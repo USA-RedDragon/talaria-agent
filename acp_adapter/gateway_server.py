@@ -122,6 +122,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # Session -> the owner's latest usage dict (``session.usage`` / ``session.stats``).
         self._usage = {}
         self._background = set()
+        # Session -> editor folder a load could not move it to while a turn ran (``_move_or_defer``).
+        self._pending_moves = {}
 
     def on_connect(self, conn):
         self._conn = conn
@@ -355,8 +357,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         if session_id != held_id:
             self._aliases[held_id] = session_id
         info = await self._attach_info(client, session_id)
+        self._pending_moves.pop(session_id, None)
         if self._moved(info, cwd):
-            info = await self._move_workspace(client, session_id, cwd)
+            info = await self._move_or_defer(client, session_id, info, cwd)
         if "cwd" not in info and self._conn:
             await self._conn.session_update(session_id=held_id, update=acp.update_agent_message_text(
                 "Attached to the gateway's existing session policy; editor cwd is not applied.\n"))
@@ -391,6 +394,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         for pending in snapshot.get("prompts", []):
             self._permission(session_id, pending)
         await self._notify_unknown(session_id)
+        if session_id in self._pending_moves and self._conn:
+            await self._conn.session_update(session_id=held_id, update=acp.update_agent_message_text(
+                f"This session is busy, so it stays in {info['cwd']} for now. It moves to "
+                f"{_translate_acp_cwd(cwd)} at your next prompt that finds it idle.\n"))
         await self._request_live_reasoning(client, session_id)
         return await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id)
 
@@ -406,6 +413,30 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         await self._mutations.apply(client, session_id, 'workspace', payload)
         self._mutations.acknowledge(session_id, 'workspace', payload)
         return await client.rpc("session.info", session_id=session_id)
+
+    async def _move_or_defer(self, client, session_id, info, cwd):
+        """Move the session to the editor's folder, or attach as a viewer of a session whose turn is
+        running (or lost): the move is idle-only, so it waits for this editor's next idle prompt."""
+        try:
+            return await self._move_workspace(client, session_id, cwd)
+        except GatewayClientError as exc:
+            if str(exc) not in {"session_busy", "unknown_execution"}:
+                raise
+        self._pending_moves[session_id] = cwd
+        return info
+
+    async def _apply_pending_move(self, session_id):
+        """The deferred move of a session loaded mid-turn; still pending while the session is busy."""
+        cwd = self._pending_moves[session_id]
+        client = await self._client()
+        try:
+            if self._moved(await client.rpc("session.info", session_id=session_id), cwd):
+                await self._move_workspace(client, session_id, cwd)
+        except GatewayClientError as exc:
+            if str(exc) not in {"session_busy", "unknown_execution"}:
+                raise
+            return
+        self._pending_moves.pop(session_id, None)
 
     async def _rebind_editor_mcp(self, client, session_id, editor):
         """The owner's ``editor_mcp`` mutation: rediscovers *editor*'s servers into the session's policy."""
@@ -666,6 +697,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             content = _content_blocks_to_openai_user_content(prompt)
             if not isinstance(content, str) or _slash_command(content) != 'discard':
                 raise GatewayClientError(self._unknown_recovery(session_id, submitted=False))
+        if session_id in self._pending_moves and session_id not in self._unacked:
+            # Not before a lost submit's retry: a move would retire the identity that retry reuses.
+            await self._apply_pending_move(session_id)
         prepared = await self._prepare_submit(session_id, prompt)
         if prepared is None:
             return PromptResponse(stop_reason='cancelled')
