@@ -37,6 +37,7 @@ from tools.process_registry_notifications import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
+from tools.process_registry_restart_handoff import ProcessHandoffMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
@@ -54,6 +55,10 @@ def _checkpoint_path() -> Path:
     return get_hermes_home() / "processes.json"
 
 MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
+# An env-backed process whose backend stops answering its probes (a device reconnecting) is
+# reported lost only after this long; until then a probe that is not an exit status is retried.
+ENV_UNREACHABLE_LOST_SECONDS = 1800
+ENV_POLL_INTERVAL_SECONDS = 2
 # Tail of the output a completion notification carries. Right for a build log; a spawner whose
 # output IS the payload (a bot DM's reply) asks for more per process (completion_output_chars).
 COMPLETION_OUTPUT_CHARS = 2000
@@ -587,6 +592,13 @@ class ProcessSession:
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
     total_output_chars: int = 0                 # Chars ever ingested (the buffer is a rolling tail)
+    # Restart handoff (terminal.process_handoff_backends): the backend that runs the process, the
+    # env log/pid/exit files and the log bytes read, and the state the next gateway reattaches from.
+    backend: str = ""
+    env_files: list[str] = field(default_factory=list)
+    env_offset: int = 0
+    reattach: dict = field(default_factory=dict)
+    handed_off: bool = False                    # handed to the next gateway: never finished here
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
     _heartbeat_seq: int = field(default=0, repr=False)
@@ -610,6 +622,7 @@ class ProcessSession:
     _reader_selectable: bool = field(default=False, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
+    _reattached: bool = field(default=False, repr=False)  # rebuilt from a handoff by this gateway
 
     def __post_init__(self):
         # A session built without an explicit owner is owned by its own task, so ownership checks compare
@@ -657,9 +670,9 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log", "backend", "reattach")
 _CHECKPOINT_DEFAULTS = {
-    f.name: ([] if f.name == "watch_patterns" else f.default)
+    f.name: ([] if f.name == "watch_patterns" else {} if f.name == "reattach" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
     if f.name in _CHECKPOINT_FIELDS
 }
@@ -672,7 +685,17 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin):
+def _last_line_int(output: str) -> Optional[int]:
+    """The integer on the last non-empty line of *output*, or None (a backend's error text)."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    try:
+        return int(lines[-1]) if lines else None
+    except ValueError:
+        return None
+
+
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin,
+                      ProcessEnvScopeMixin, ProcessHandoffMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -750,7 +773,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             now = time.time()
             with self._lock:
                 due = [s for s in self._running.values()
-                       if s.heartbeat_seconds > 0 and not s.exited
+                       if s.heartbeat_seconds > 0 and not s.exited and not s.handed_off
                        and now - s._heartbeat_last >= s.heartbeat_seconds]
             for session in due:
                 self._emit_heartbeat(session, now)
@@ -1271,14 +1294,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def spawn_via_env(
         self, env: Any, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         timeout: int = 10, owner_task_id: str = "", persist_on_release: bool = False, allow_cwd_fallback: bool = False,
-    ) -> ProcessSession:
+        backend: str = "") -> ProcessSession:
         """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
         and log to a file later execute() calls poll (no live pipe/stdin). ``persist_on_release`` keeps it out of
         agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox",
-                                    persist_on_release=persist_on_release)
+                                    persist_on_release=persist_on_release, backend=backend)
         temp_dir = self._env_temp_dir(env)
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
+        session.env_files = [log_path, pid_path, exit_path]
         q = shlex.quote
         bg_command = (
             f"mkdir -p {q(temp_dir)} && "
@@ -1418,36 +1442,54 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Background thread: poll a sandbox log file for non-local backends.
 
         One ``execute()`` per tick: the read command also reports the process
-        status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
+        status (see ``log_delta_command``). Sandboxes rate-limit exec starts.
+        Reads from ``session.env_offset``, so a reattached session resumes where the last gateway stopped."""
         q = shlex.quote
-        # Byte offset already read from the log (bytes, not chars: the shell counts bytes).
-        prev_output_bytes = 0
-        while not session.exited:
-            time.sleep(2)
+        unreachable_since = None
+        while not session.exited and not session.handed_off:
+            for _ in range(10):  # a handoff stops the poller within a tenth of the interval
+                if session.handed_off:
+                    break
+                time.sleep(ENV_POLL_INTERVAL_SECONDS / 10)
+            if session.handed_off:
+                return
             try:
                 # Read only the bytes written since the last poll, plus the process status.
                 raw = env.execute(  # absolute paths only: "/" survives the job deleting its cwd
-                    log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)),
+                    log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
                     cwd="/", timeout=10).get("output", "")
                 reply = parse_log_delta_reply(raw)
+                if reply is None and self._retries_unreachable(session):
+                    # A handoff backend that did not answer (a device that is reconnecting): not an exit.
+                    unreachable_since = unreachable_since or time.monotonic()
+                    if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
+                        continue
+                    self._finish_exited(session, -1, reason="lost", source="backend_lost")
+                    return
+                # A reattached session whose log reads shorter than what was handed over is looking in
+                # the wrong place (its device has not reconnected yet), not at a rotated log.
+                if reply is not None and reply.offset < session.env_offset and session._reattached:
+                    unreachable_since = unreachable_since or time.monotonic()
+                    if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
+                        continue
+                    self._finish_exited(session, -1, reason="lost", source="backend_lost")
+                    return
+                unreachable_since = None
                 delta = reply.delta if reply else ""
-                if reply:
-                    if reply.offset < prev_output_bytes:
-                        # Log rotated/truncated: what we hold no longer lines up. Restart.
-                        with session._lock:
-                            if session.exited:
-                                return
+                # A kill that landed after this fetch already published its output snapshot:
+                # leave the output as the kill reported it (as the PTY reader does). A handoff
+                # took the offset: the next gateway reads from there.
+                with session._lock:
+                    if session.exited or session.handed_off:
+                        return
+                    if reply is not None:
+                        if reply.offset < session.env_offset:
+                            # Log rotated/truncated: what we hold no longer lines up. Restart.
                             session.output_buffer = ""
-                    prev_output_bytes = reply.size
+                        session.env_offset = reply.size
+                    if delta:
+                        session._append_locked(delta)
                 if delta:
-                    # A kill that landed after this fetch already published its output
-                    # snapshot: leave the output as the kill reported it (as the PTY reader does).
-                    with session._lock:
-                        if session.exited:
-                            return
-                        session.output_buffer += delta
-                        if len(session.output_buffer) > session.max_output_chars:
-                            session.output_buffer = session.output_buffer[-session.max_output_chars:]
                     self._check_watch_patterns(session, delta)
                     self._emit_output(session, delta)
 
@@ -1530,6 +1572,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Mark an observed exit and finish; returns whether this call recorded the result. Under the
         session lock (like kill_process's commit) so the check-and-write is atomic against other finishers."""
         with session._lock:
+            if session.handed_off:
+                return False
             recorded = session.mark_exited(exit_code, reason, source)
         self._move_to_finished(session)
         return recorded
@@ -1540,6 +1584,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         the FIRST move enqueues the completion notification, so no duplicates.
         Returns True when this call is the one that persisted the session."""
         with self._lock:
+            if session.handed_off:
+                return False
             was_running = session.id in self._running
             if was_running:
                 session._finish_claimed = True
@@ -2128,6 +2174,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        if session.handed_off:
+            return {"status": "handed_off", "session_id": session.id,
+                    "error": "The process was handed to the next gateway; stop it there."}
         if session.exited:
             # A double-forked descendant may still be alive in the systemd scope even
             # though the main process exited — stop the scope to reap survivors.
@@ -2521,7 +2570,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             targets = [
                 s for s in (*self._running.values(), *self._finished.values())
                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
-                and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
+                and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending) and not s.handed_off
                 and not (lifecycle and s.persist_on_release)
             ]
         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]

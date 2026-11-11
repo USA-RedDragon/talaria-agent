@@ -70,7 +70,8 @@ class ProcessCheckpointMixin:
 
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
-        the process is alive (same start time) or its recorded exit is waiting to be read."""
+        the process is alive (same start time) or its recorded exit is waiting to be read; and
+        processes a restarting gateway handed to the next one, which only that one may drop."""
         from pathlib import Path
         from tools.process_registry_output_log import _exit_path, adoptable_log
         try:
@@ -78,16 +79,17 @@ class ProcessCheckpointMixin:
         except (OSError, ValueError):
             return []
         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
-                and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
-                and (_exit_path(log).exists() or self._detached_host_fate(
-                    entry.get("pid"), entry.get("host_start_time")) == "running")]
+                and (entry.get("reattach")
+                     or ((log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
+                         and (_exit_path(log).exists() or self._detached_host_fate(
+                             entry.get("pid"), entry.get("host_start_time")) == "running")))]
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many
         were recovered as detached sessions."""
         from tools.process_registry import (
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
-            _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
+            _CHECKPOINT_DEFAULTS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
 
@@ -105,13 +107,19 @@ class ProcessCheckpointMixin:
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if not pid:
-                continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
             with self._lock:
                 already_tracked = entry.get("session_id") in self._running
             if already_tracked:
+                continue
+            if entry.get("reattach"):
+                # Handed off by the last gateway's graceful restart (terminal.process_handoff_backends).
+                if self.reattach_from_checkpoint(entry):
+                    recovered += 1
+                self._requeue_watcher(entry["session_id"])
+                continue
+            if not pid:
                 continue
             if pid_scope != "host":  # in-sandbox PIDs mean nothing once the env handle is gone
                 logger.info(
@@ -162,14 +170,21 @@ class ProcessCheckpointMixin:
             recovered += 1
             logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
             # Re-enqueue watcher so gateway can resume notifications
-            if session.watcher_interval > 0:
-                self.pending_watchers.append({
-                    "session_id": session.id,
-                    "check_interval": session.watcher_interval,
-                    "session_key": session.session_key,
-                    **{key: getattr(session, f"watcher_{key}") for key in _WATCHER_ROUTE_KEYS},
-                    "notify_on_complete": session.notify_on_complete,
-                    "parent_session_id": session.parent_session_id,
-                })
+            self._requeue_watcher(session.id)
         self._write_checkpoint(extra_entries=unresolved_scope_entries)
         return recovered
+
+    def _requeue_watcher(self, session_id: str) -> None:
+        """Queue the recovered session's watcher for the gateway's startup drain."""
+        from tools.process_registry import _WATCHER_ROUTE_KEYS
+        session = self.get(session_id)
+        if session is None or session.watcher_interval <= 0:
+            return
+        self.pending_watchers.append({
+            "session_id": session.id,
+            "check_interval": session.watcher_interval,
+            "session_key": session.session_key,
+            **{key: getattr(session, f"watcher_{key}") for key in _WATCHER_ROUTE_KEYS},
+            "notify_on_complete": session.notify_on_complete,
+            "parent_session_id": session.parent_session_id,
+        })

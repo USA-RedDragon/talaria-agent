@@ -1880,6 +1880,21 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         cap = getattr(getattr(runner, "config", None), "restart_agent_cleanup_seconds", 0) or 0
         return float(cap) if cap > 0 else None
 
+    async def _stop_hand_off_processes(self) -> None:
+        """Restart only: hand the background processes of ``terminal.process_handoff_backends`` to
+        the next gateway before any kill sweep, so they keep running and it reattaches them."""
+        if not getattr(self, "_restart_requested", False):
+            return
+        from tools.process_registry_restart_handoff import configured_handoff_backends
+        backends = configured_handoff_backends()
+        if not backends:
+            return
+        from tools.process_registry import process_registry
+        try:
+            await asyncio.to_thread(process_registry.hand_off_for_restart, backends)
+        except Exception:
+            logger.warning("Background process handoff failed; they are stopped as usual", exc_info=True)
+
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
@@ -2290,6 +2305,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                 )
             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+            await GatewayRunner._stop_hand_off_processes(self)
             if ctx.timed_out:
                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left

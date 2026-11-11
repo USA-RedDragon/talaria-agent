@@ -456,6 +456,11 @@ terminal:
   # tracked process with notify_on_complete (it is not killed); the agent gets its session_id and is
   # told not to re-run it. Local backend only. 0 = off: the command runs until it exits or times out.
   auto_background_seconds: 0
+  # Backends whose background processes run outside the gateway process (ssh, a plugin backend
+  # such as a paired device) and keep running when the gateway restarts gracefully: the gateway
+  # hands them to the next gateway, which reattaches them and still sends their completion notice.
+  # Processes on the local backend always stop with the gateway. [] = stop them all, as before.
+  process_handoff_backends: []
   # A `hermes` / `hermes --tui` session's local tools (terminal, background processes, execute_code)
   # start with the launching shell's toolchain: PATH, an activated venv and CONDA_* / NODE_* / NVM_* /
   # PYENV_* (plus GOPATH, GOROOT, CARGO_HOME, RUSTUP_HOME, JAVA_HOME), for that session only, when

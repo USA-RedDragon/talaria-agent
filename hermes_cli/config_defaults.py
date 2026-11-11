@@ -310,6 +310,9 @@ DEFAULT_CONFIG = {
         "oneshot_completion_wait_seconds": 600.0,
         "process_wait_auto_notify": True,  # 2 unchanged wait/poll -> notify_on_complete + stop; False = old polling
         "auto_background_seconds": 0,  # foreground still running after N s -> notify_on_complete background process; 0 = off
+        # Backends whose background processes run outside the gateway (a remote shell, a device) and are
+        # handed to the next gateway on a graceful restart instead of killed; [] = kill them all
+        "process_handoff_backends": [],
         # Env vars passed into sandboxed terminal/execute_code (plus skill-declared required_environment_variables).
         "env_passthrough": [],
         "client_env_passthrough": [],  # Extra non-secret toolchain names a CLI/TUI client sends for its tools
