@@ -1030,7 +1030,10 @@ from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
-from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
+from tools.terminal_tool_background import (
+    _AUTO_BACKGROUND_TIMEOUT_NOTE, _YIELDED_NOTE, auto_background_seconds, spawn_background_process,
+    yield_to_background_handler,
+)
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
 
 
@@ -1414,10 +1417,17 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         return new_env
 
 
-def _yield_kwargs(command: str, **ctx) -> dict:
-    """``env.execute`` kwargs enabling yield-to-background (local backend only)."""
+def _yield_kwargs(command: str, timeout: int, **ctx) -> dict:
+    """``env.execute`` kwargs enabling yield-to-background (local backend only), plus the
+    ``terminal.auto_background_seconds`` deadline when it is on and shorter than ``timeout``."""
     handler = yield_to_background_handler(command=command, **ctx)
-    return {"yield_handler": handler} if handler is not None else {}
+    if handler is None:
+        return {}
+    kwargs = {"yield_handler": handler}
+    after = auto_background_seconds()
+    if after is not None and after < timeout:
+        kwargs["yield_after"] = after
+    return kwargs
 
 
 def _run_foreground(
@@ -1456,8 +1466,8 @@ def _run_foreground(
             result = env.execute(
                 command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
                 allow_cwd_fallback=not workdir,
-                **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
-                                task_id=task_id, session_key=session_key),
+                **_yield_kwargs(command, effective_timeout, env_type=env_type, cwd=command_cwd,
+                                effective_task_id=eff, task_id=task_id, session_key=session_key),
             )
             break
         except Exception as e:
@@ -1477,11 +1487,18 @@ def _run_foreground(
             return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
 
     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
+        session_ref = result["yielded_session_id"]
+        if result.get("yield_reason") == "auto_background":
+            status = "auto_backgrounded"
+            note = _AUTO_BACKGROUND_TIMEOUT_NOTE.format(
+                seconds=f"{result.get('yielded_after_s', 0):g}", session_id=session_ref)
+        else:
+            status, note = "yielded_to_background", _YIELDED_NOTE
         return json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
-            "status": "yielded_to_background", "session_id": result["yielded_session_id"],
-            "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
-            **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
+            "status": status, "session_id": session_ref,
+            "pid": result.get("pid"), "notify_on_complete": True, "note": note,
+            **({"cwd_fallback": fb} if (fb := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
         }, ensure_ascii=False)
     if metered:
         record_terminal_outcome(command, env_type, result)

@@ -450,6 +450,10 @@ terminal:
   # Two process_manage wait/poll calls in a row with no new output on a running background process
   # turn on notify_on_complete for it and tell the agent to stop checking; false = poll as before.
   process_wait_auto_notify: true
+  # A foreground command still running after this many seconds is moved to the background as a
+  # tracked process with notify_on_complete (it is not killed); the agent gets its session_id and is
+  # told not to re-run it. Local backend only. 0 = off: the command runs until it exits or times out.
+  auto_background_seconds: 0
   # A `hermes` / `hermes --tui` session's local tools (terminal, background processes, execute_code)
   # start with the launching shell's toolchain: PATH, an activated venv and CONDA_* / NODE_* / NVM_* /
   # PYENV_* (plus GOPATH, GOROOT, CARGO_HOME, RUSTUP_HOME, JAVA_HOME), for that session only, when
