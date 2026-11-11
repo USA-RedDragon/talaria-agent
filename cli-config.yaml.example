@@ -784,6 +784,15 @@ compression:
   # cut back; the guarantee wins over the budget by design.
   min_tail_user_messages: 1
 
+  # Keep the most recently loaded skill through compaction (default: 0 = off).
+  # When > 0, the compaction handoff carries the body of the newest skill load
+  # (skill_view of a SKILL.md, or a /skill turn) verbatim when it is at most
+  # this many characters, instead of a [SKILL_PRUNED] marker that makes the
+  # model reload it. Larger bodies and older skills keep the marker. The kept
+  # body is sent on every request until the next compaction, so keep the cap
+  # small next to the context window (e.g. 12000 chars is ~3K tokens).
+  keep_last_skill_chars: 0
+
   # Compression retry rounds before a turn gives up with "max compression
   # attempts reached" (default: 3, same as the previous hardcoded value).
   # Raise (e.g. 6) for tool-schema-heavy sessions where 3 rounds cannot bring

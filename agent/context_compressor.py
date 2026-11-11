@@ -584,7 +584,9 @@ def salvage_grown_transcript(
             and len(content) > _SALVAGE_SUMMARY_MAX_CHARS
             and _looks_like_compaction_summary(msg, content)
         ):
-            msg["content"] = elide_keeping_skill_safety_rule(content, _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+            from agent.compaction_skill_pin import active_skills_as_markers
+            msg["content"] = elide_keeping_skill_safety_rule(
+                active_skills_as_markers(content), _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -2667,7 +2669,7 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, keep_last_skill_chars: int = 0,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
@@ -2700,6 +2702,8 @@ class ContextCompressor(
         # distinct reason + rearm snapshot instead of every iteration.
         self._last_reclaim_block_warn: tuple[str, int] | None = None
         self.min_tail_user_messages = min_tail_user_messages
+        # Newest skill body up to this many chars rides the handoff instead of a reload marker. 0 = off.
+        self.keep_last_skill_chars = max(0, int(keep_last_skill_chars or 0))
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Usable input = context_length - max_tokens; only a positive int counts as a reservation.
@@ -4727,7 +4731,10 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            self._previous_summary = "\n\n".join(body for _, body in summary_hits if body) or self._previous_summary
+            from agent.compaction_skill_pin import active_skills_as_markers
+            self._previous_summary = "\n\n".join(
+                active_skills_as_markers(body) for _, body in summary_hits if body
+            ) or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:
@@ -5130,8 +5137,25 @@ Write only the summary body. Do not include any preamble or prefix."""
             )
         # Phase 4: the summary exists, so archive what the compaction drops or shortens, then assemble.
         messages, pruned_count = self._commit_window(canonical_messages, plan, pruned_count, compress_start, compress_end)
+        summary, messages = self._keep_last_skill(
+            summary, canonical_messages, messages, compress_start, max(compress_end, scan.tail_start),
+        )
         compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)
         return self._finalize_compressed(compressed, canonical_messages, n_messages, spare_pending_images, pruned_count)
+
+    def _keep_last_skill(
+        self, summary: str, canonical: list[dict[str, Any]], messages: list[dict[str, Any]], head_end: int,
+        tail_start: int,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """``compression.keep_last_skill_chars``: keep the newest skill's body across this compaction."""
+        from agent.compaction_skill_pin import keep_last_skill
+
+        summary, messages, pinned = keep_last_skill(
+            summary, canonical, messages, head_end, tail_start, self.keep_last_skill_chars,
+        )
+        if pinned and not self.quiet_mode:
+            logger.info("Compaction kept the body of skill %r on the handoff", pinned)
+        return summary, messages
 
     def _assemble_compressed(
         self, messages: list[dict[str, Any]], compress_start: int, compress_end: int, scan: _HandoffScan, summary: str,

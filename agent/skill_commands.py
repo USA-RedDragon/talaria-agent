@@ -18,6 +18,7 @@ from session_rules.turns import (
     _AUTO_LOAD_PREFIX,
     _AUTO_LOAD_SUFFIX_RE,
     _BUNDLE_MARKER,
+    _RUNTIME_NOTE,
     _SINGLE_SKILL_INSTRUCTION,
     _SINGLE_SKILL_MARKER,
     _SKILL_INVOCATION_PREFIX,
@@ -118,6 +119,22 @@ def skills_loaded_by_scaffold(content: Any) -> list[str]:
         return [n.strip() for n in loaded.group(1).split(",") if n.strip()] if loaded else []
     match = _SKILL_NAME_RE.match(content)
     return [match.group(1)] if header.endswith(_SINGLE_SKILL_MARKER) and match and match.group(1) else []
+
+
+def skill_invocation_body(content: Any) -> Optional[str]:
+    """The skill payload a single ``/skill`` turn carries inline, without the activation note, the user's
+    instruction or a runtime note; ``None`` for any other text, bundles and gateway auto-loads included."""
+    if not isinstance(content, str) or not content.startswith(_SKILL_INVOCATION_PREFIX):
+        return None
+    header, _, payload = content.partition("\n")
+    if not header.endswith(_SINGLE_SKILL_MARKER) or _BUNDLE_MARKER in header:
+        return None
+    # The instruction follows the skill body (which may quote the marker): LAST marker is the user's.
+    for marker in ("\n" + _SINGLE_SKILL_INSTRUCTION, _RUNTIME_NOTE):
+        if (cut := payload.rfind(marker)) >= 0:
+            payload = payload[:cut]
+            break
+    return payload.strip() or None
 
 
 def _resolve_skill_commands_platform() -> Optional[str]:

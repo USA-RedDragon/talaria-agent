@@ -594,6 +594,10 @@ DEFAULT_CONFIG = {
         # min_tail_user_messages: REAL (actionable) user messages guaranteed to survive in the tail.
         # 1 = single last-user anchor; raise (e.g. 3) when bulky tool outputs fill the tail budget.
         "min_tail_user_messages": 1,
+        # keep_last_skill_chars: opt-in — the handoff carries the most recently loaded skill's body
+        # (skill_view of SKILL.md or a /skill turn) verbatim when it is at most this many chars, instead
+        # of a [SKILL_PRUNED] reload marker. Larger bodies keep the marker. 0 = off.
+        "keep_last_skill_chars": 0,
         # max_attempts: retry rounds before a turn gives up with "max compression attempts reached".
         # Raise (e.g. 6) for tool-schema-heavy sessions. Validated >= 1, cap 10.
         "max_attempts": 3,
