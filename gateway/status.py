@@ -790,6 +790,15 @@ def _build_pid_record() -> dict:
     }
 
 
+def _record_from_other_pid_namespace(record: Optional[dict[str, Any]]) -> bool:
+    """True when a holder record is stamped with another PID namespace: a gateway in a sibling
+    container on the same volume, whose PID means nothing here."""
+    if not isinstance(record, dict) or not record.get("pidns"):
+        return False
+    from process_identity import persistent_record_pidns_checkable
+    return not persistent_record_pidns_checkable(str(record["pidns"]))
+
+
 def _get_code_identity_fields() -> dict[str, Any]:
     """Code identity of THIS process for ``gateway_state.json`` (restart picked up new code?).
     Lazy import keeps ``gateway.status`` free of ``hermes_cli`` at import time. Never raises.
@@ -1980,7 +1989,12 @@ def get_running_pid(
                 saw_live_pid = True
             else:
                 foreign_live_pid = True
-        if not saw_live_pid:
+        # A holder in another PID namespace (a standby in a sibling container waits on this lock)
+        # is live although its PID is not: its gateway.pid is not stale.
+        from gateway.runtime_ownership import process_ownership
+        held_elsewhere = (not process_ownership.owns(resolved_lock_path.parent)
+                          and _record_from_other_pid_namespace(records[1]))
+        if not saw_live_pid and not held_elsewhere:
             _cleanup_invalid_pid_path(
                 resolved_pid_path, cleanup_stale=cleanup_stale, unlink_lock=not foreign_live_pid
             )

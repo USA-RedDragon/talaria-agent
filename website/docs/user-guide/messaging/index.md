@@ -757,6 +757,28 @@ An installed unit (or launchd plist) belongs to the `HERMES_HOME` it pins. A gat
 If you run multiple Hermes installations on the same machine (with different `HERMES_HOME` directories), each gets its own systemd service name. The default `~/.hermes` uses `hermes-gateway`; other installations use `hermes-gateway-<hash>`. The `hermes gateway` commands automatically target the correct service for your current `HERMES_HOME`.
 :::
 
+### Standby gateway for rolling updates
+
+One gateway owns a `HERMES_HOME` at a time; a second one exits with code `1`.
+When a new gateway must replace a running one that shares the home on the same
+volume (a Kubernetes rolling update with both pods on one node, two containers
+on one volume, each in its own PID namespace), let the new one wait instead:
+
+```yaml title="~/.hermes/config.yaml"
+gateway:
+  runtime_lock_wait_seconds: 700
+```
+
+A gateway started next to a running one in the same PID namespace still refuses
+or attaches as before. The waiting gateway loads its modules and plugins first, then retries the
+profile lock and takes over within a fraction of a second of the old gateway's
+exit. It opens no store, port or platform connection until it owns the
+profile. While it waits, `gateway.standby` exists in `HERMES_HOME`, so a
+supervisor can stop the old gateway only once its successor is ready (for
+example a Kubernetes `preStop` hook that waits for the file). When the wait runs out it exits as before. Set the wait above the old
+gateway's drain (`agent.restart_drain_timeout`) plus its shutdown. The default
+`0` keeps the immediate exit.
+
 ### macOS (launchd)
 
 ```bash

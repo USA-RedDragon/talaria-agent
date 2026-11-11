@@ -1464,6 +1464,13 @@ gateway:
   # where slow storage blocks every platform. "warn" logs each call site once with
   # its stack; "raise" fails the call (CI / development). Off by default.
   # sessiondb_loop_guard: off
+  # Seconds a gateway that finds its profile owned by another gateway waits
+  # for that gateway to exit before it gives up, instead of exiting at once.
+  # It warms up first and takes over within a fraction of a second of the
+  # owner's exit: a standby for rolling updates that share HERMES_HOME
+  # (two containers on one volume, each with its own PID namespace).
+  # 0 keeps the immediate exit.
+  # runtime_lock_wait_seconds: 0
 
 # =============================================================================
 # Toolsets
