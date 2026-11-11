@@ -165,3 +165,33 @@ def test_user_yield_keeps_its_own_reason():
         for proc in procs:
             env._kill_process(proc)
         env.cleanup()
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.parametrize("command", ["echo alpha; sleep 0.8; echo omega", "echo alpha; sleep 0.8; echo omega | cat"])
+def test_adopted_command_output_carries_no_wrapper_markers(command):
+    """The wrapper prints its pipe-status and CWD marker lines after the command exits, so an adopted
+    command emits them into the registry's buffer: the completion output must not show them."""
+    from tools.environments.local import LocalEnvironment
+
+    env = LocalEnvironment()
+    sids = []
+
+    def handler(proc, output_so_far):
+        session = process_registry.adopt_local(proc, command=command, cwd="/", output_so_far=output_so_far,
+                                               notify_on_complete=False)
+        sids.append(session.id)
+        return {"output": output_so_far, "returncode": None, "yielded_session_id": session.id}
+
+    try:
+        result = env.execute(command, timeout=20, yield_handler=handler, yield_after=0.2)
+        assert result["yield_reason"] == "auto_background"
+        done = process_registry.wait(sids[0], timeout=15)
+    finally:
+        for sid in sids:
+            process_registry.kill_process(sid)
+        env.cleanup()
+    assert done["exit_code"] == 0, done
+    assert "alpha" in done["output"] and "omega" in done["output"]
+    assert "__HERMES_" not in done["output"], done["output"]
+    assert "__HERMES_" not in process_registry.get(sids[0]).output_buffer

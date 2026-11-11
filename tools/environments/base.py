@@ -9,6 +9,8 @@ or a temp file (local). Cohesive pieces live in sibling modules (``base_output``
 
 import contextvars
 import hashlib
+import contextlib
+import json
 import logging
 import os
 import shlex
@@ -571,7 +573,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         ``yield_handler(proc, output_so_far)``: when the tool thread is asked to yield
         (``tools.interrupt.request_yield`` — a user message arrived mid-command), the drain
         thread is stopped, the still-running process is handed to the handler and its dict
-        is returned as the result; the process is NOT killed.
+        is returned as the result; the process is NOT killed. ``proc._hermes_output_markers``
+        names the wrapper marker lines the process prints on exit, for the adopter to strip.
         ``yield_after`` (seconds, with ``yield_handler``): also hand the process over once it
         has run that long (``terminal.auto_background_seconds``); the handler's dict then
         carries ``yield_reason="auto_background"`` and ``yielded_after_s``. Tried once: when the handler declines
@@ -627,6 +630,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 if yield_reason is not None:
                     drain_stop.set()
                     drain_thread.join(timeout=1)
+                    with contextlib.suppress(AttributeError):
+                        proc._hermes_output_markers = tuple(m for m in (self._pipe_marker, self._cwd_marker) if m)
                     try:
                         handed = yield_handler(proc, output.render())
                     except Exception:

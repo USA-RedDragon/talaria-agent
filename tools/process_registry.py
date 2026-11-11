@@ -26,6 +26,7 @@ _IS_WINDOWS = platform.system() == "Windows"
 # See #70716.
 _IS_LINUX = platform.system() == "Linux"
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
+from tools.environments.base_session_env import _split_cwd_marker
 from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
@@ -576,6 +577,7 @@ class ProcessSession:
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
     pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
+    output_markers: tuple = ()                  # wrapper marker lines an adopted foreground command prints on exit
     # Watcher/notification routing (persisted for crash recovery)
     watcher_platform: str = ""
     watcher_chat_id: str = ""
@@ -659,6 +661,18 @@ class ProcessSession:
         self.exited, self.exit_code, self.completion_reason = True, exit_code, reason
         self.termination_source = source or self.termination_source
         return True
+
+
+def _strip_output_markers(session: ProcessSession) -> None:
+    """Remove the foreground wrapper's pipe-status and CWD marker lines from an adopted
+    command's buffer, as ``BaseEnvironment._extract_cwd_from_output`` does for a foreground result."""
+    if not session.output_markers:
+        return
+    with session._lock:
+        for marker in session.output_markers:
+            split = _split_cwd_marker(session.output_buffer, marker)
+            if split is not None:
+                session.output_buffer = split[1]
 
 
 # Watcher routing fields, in event-dict key order (``watcher_<key>`` on the session).
@@ -1273,9 +1287,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         (yield-to-background: the user sent a message while the command was running).
         The caller has stopped its own drain thread; the registry's reader continues from
         the pipe's current position and ``output_so_far`` seeds the buffer so nothing
-        already captured is lost."""
+        already captured is lost. The foreground wrapper's marker lines that the process
+        prints on exit (``proc._hermes_output_markers``) are stripped when it finishes."""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd)
         session.process = proc
+        session.output_markers = tuple(getattr(proc, "_hermes_output_markers", None) or ())
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
         session.notify_on_complete = notify_on_complete
@@ -1583,6 +1599,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         Idempotent: kill_process() and the reader thread can both call this; only
         the FIRST move enqueues the completion notification, so no duplicates.
         Returns True when this call is the one that persisted the session."""
+        _strip_output_markers(session)
         with self._lock:
             if session.handed_off:
                 return False
