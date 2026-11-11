@@ -1976,6 +1976,10 @@ DEFAULT_CONFIG = {
                 "show_tip", "desktop_project", "close_terminal",
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
+            # Tool or toolset names that are never deferred, for tools used on most turns (a
+            # plugin's browser toolset, one MCP read tool). A tool named in `defer` still defers
+            # when only its toolset is listed here. [] keeps the default split.
+            "eager": [],
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires
