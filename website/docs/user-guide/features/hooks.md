@@ -475,6 +475,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `on_session_open` | Observer | Once each time a client creates or opens a local session (CLI, TUI, Desktop, ACP, kanban/A2A workers), in the gateway under the session's profile, before its first turn; never for messaging chats. Timeout-bounded; return ignored. | `session_id`, `platform`, `reason` (`create` or `resume`) | Session identifiers only. |
 | [`filter_session_list`](#filter_session_list) | Directive/control (fail-closed) | In the gateway, once per page of a `session.list` that names an `audience`, before the page is cut to its limit; never for a listing without one. Return the ids that audience may see, or `None` for an audience the plugin does not judge. Every callback that judges it must keep an id; a listing no callback judged (none answered, each raised or timed out) is refused. Timeout-bounded. | `audience`, `session_ids` | Session identifiers and the caller's audience label only. |
 | `on_session_end` | Observer | Canonically at each turn finalization; CLI/TUI exits have additional reduced legacy shapes. Return ignored. | Canonical: `session_id`, `task_id`, `turn_id`, `completed`, `failed`, `interrupted`, `turn_exit_reason`, `model`, `platform`; exit paths may add `reason`/`api_request_id` and omit fields. | IDs, model/platform, and outcome; canonical payload has no message body. |
+| [`agent_turn_start`](#agent_turn_start) / `agent_turn_end` | Observer | Bracket every admitted `AIAgent.run_conversation()` turn: start before the loop, end in its `finally`, so the end fires on early returns and exceptions too. Not for persistence-disabled internal forks. Timeout-bounded; return ignored. | `session_id`, `turn_id`, `task_id`, `platform`, `model`; end adds `outcome` (`success`, `failed`, `cancelled`, `timed_out`) | Identifiers and outcome only; no message body. |
 | `on_session_finalize` | Observer | CLI/TUI/gateway teardown through `finalize_session`; gateway shutdown may finalize without a reset. Return ignored. | Surface-dependent `session_id`, `platform`, optionally `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
 | `on_session_reset` | Observer | CLI/TUI session boundary and gateway after the replacement session exists; return ignored. | CLI: `session_id`, `platform`, `reason`; TUI: `session_id`, `platform`; gateway: those plus `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
 | `on_session_delete` | Observer | After a session delete or deliberate archive commits (CLI, TUI, Desktop/dashboard, gateway API, sweeps, prune); return ignored. | `session_id`, `reason`, `profile`, optional `deleted_ids` (full set when more than one row went), `sessions_dir` | Session identifiers only; no message content. |
@@ -1069,7 +1070,7 @@ def my_callback(session_id: str, completed: bool, interrupted: bool,
 | `platform` | `str` | Where the session is running |
 
 **Fires:** In two places:
-1. **`agent/turn_finalizer.py`** — at the end of every `run_conversation()` call (`agent/conversation_loop.py`), after all cleanup. Always fires, even if the turn errored.
+1. **`agent/turn_finalizer.py`** — at the end of every `run_conversation()` call (`agent/conversation_loop.py`) that reaches turn finalization, after all cleanup. Some early exits (a non-retryable provider error, exhausted retries, an interrupt during the API call) return without finalization and do not fire it; use [`agent_turn_end`](#agent_turn_start) when you need a callback for every turn.
 2. **`cli.py`** — in the CLI's atexit handler, but **only** if the agent was mid-turn (`_agent_running=True`) when the exit occurred. This catches Ctrl+C and `/exit` during processing. In this case, `completed=False` and `interrupted=True`.
 
 **Return value:** Ignored. Despite its name this hook fires after **every turn**, so it can't show the user anything. To show something when a session ends, return a message from [`on_session_finalize`](#on_session_finalize).
@@ -1264,6 +1265,53 @@ def my_callback(run_dir: str, run_json_path: str, report_md_path: str, dry_run: 
 **Fires:** in the process that ran the pass (the gateway's scheduled curator tick, or `hermes curator run`), under that profile, after both files are written. A pass whose report directory could not be created fires nothing.
 
 **Return value:** Ignored. A callback that raises is logged and skipped; the curator pass is unaffected.
+
+### `agent_turn_start`
+
+`agent_turn_start` fires when an agent turn starts and `agent_turn_end` fires when it ends, whatever the outcome. Together they tell a plugin which sessions have a turn running right now. Use them instead of pairing `pre_llm_call` with `post_llm_call` or `on_session_end`: those fire only for turns that reach turn finalization, and `post_llm_call` only for turns that completed with a response.
+
+**Callback signatures:**
+
+```python
+def on_start(session_id: str, turn_id: str, task_id: str, platform: str, model: str, **kwargs):
+def on_end(session_id: str, turn_id: str, task_id: str, platform: str, model: str, outcome: str, **kwargs):
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `session_id` | `str` | The session that runs the turn. The end repeats the start's value, even when compaction gave the session a new id during the turn (see [`post_compaction`](#post_compaction)). |
+| `turn_id` | `str` | The turn's id, the same `turn_id` that `pre_llm_call`, `post_llm_call` and `on_session_end` receive |
+| `task_id` | `str` | The turn's task id |
+| `platform` | `str` | Where the turn runs (`cli`, `tui`, `telegram`, `subagent`, ...) |
+| `model` | `str` | The model at the start of the turn |
+| `outcome` | `str` | End only: `success`, `failed`, `cancelled` (interrupted) or `timed_out` |
+
+**Fires:** In `agent/turn_facade.py::run_conversation` (through `agent/turn_lifecycle_events.py`). The start fires after turn admission (the session turn lease, when the session has a state database) and before the conversation loop. The end fires in the `finally` block, before the lease is released, so with a lease the start and end of consecutive turns of one session never interleave. A turn that never gets the lease (a lease timeout or an interrupt while it waits) fires neither. Subagent turns fire both with `platform="subagent"`. Persistence-disabled internal forks, such as the background memory review, share their parent's session id and fire neither.
+
+**Return value:** Ignored.
+
+**Example — know which sessions are busy:**
+
+```python
+import threading
+
+_running: set[str] = set()
+_lock = threading.Lock()
+
+def on_start(session_id, **kwargs):
+    with _lock:
+        _running.add(session_id)
+
+def on_end(session_id, **kwargs):
+    with _lock:
+        _running.discard(session_id)
+
+def register(ctx):
+    ctx.register_hook("agent_turn_start", on_start)
+    ctx.register_hook("agent_turn_end", on_end)
+```
+
+---
 
 ### `agent_loop_stopped`
 

@@ -134,6 +134,22 @@ class SubagentReconnectResult:
     diagnostic: Optional[str] = None
 
 
+@dataclasses.dataclass(frozen=True)
+class ActiveSubagent:
+    """Snapshot of one running delegated child in this process (``delegate_task`` or ``launch``)."""
+
+    subagent_id: str
+    session_id: Optional[str]
+    parent_subagent_id: Optional[str]
+    parent_session_id: Optional[str]
+    depth: int
+    goal: Optional[str]
+    model: Optional[str]
+    status: Optional[str]
+    started_at: Optional[float]
+    steerable: bool
+
+
 @dataclasses.dataclass
 class _Record:
     handle: SubagentHandle
@@ -383,6 +399,35 @@ class SubagentLifecycleService:
                 return False
         from tools.delegate_tool_registry import steer_subagent
         return steer_subagent(record.handle.subagent_id, text.strip())
+
+    @staticmethod
+    def list_active() -> tuple[ActiveSubagent, ...]:
+        """Every running delegated child in this process, whatever launched it. Safe from any thread,
+        including outside an agent turn."""
+        from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+        with _active_subagents_lock:
+            records = [(r, _session_id_of(r.get("agent"))) for r in _active_subagents.values()]
+        return tuple(
+            ActiveSubagent(
+                subagent_id=str(r["subagent_id"]), session_id=session_id,
+                parent_subagent_id=r.get("parent_id") or None,
+                parent_session_id=r.get("owner_agent_session_id") or None,
+                depth=int(r.get("depth") or 0), goal=_clip(r.get("goal")), model=r.get("model") or None,
+                status=r.get("status") or None, started_at=r.get("started_at"),
+                steerable=bool(r.get("accepting_steer", False)),
+            )
+            for r, session_id in records if r.get("subagent_id")
+        )
+
+    @staticmethod
+    def steer_active(subagent_id: str, text: str) -> bool:
+        """Queue text for a running child listed by :meth:`list_active`, by id and without a handle.
+        This is the in-process contract of ``delegate_task``'s own steering: the caller authorizes it.
+        ``False`` for an unknown or finished child, a child that stopped accepting steering, or empty text."""
+        if not isinstance(subagent_id, str) or not subagent_id or not isinstance(text, str) or not text.strip():
+            return False
+        from tools.delegate_tool_registry import steer_subagent
+        return steer_subagent(subagent_id, text.strip())
 
     def _record(self, handle: SubagentHandle | Mapping[str, Any]) -> Optional[_Record]:
         """Registry record for a well-formed, capability-verified handle owned by the active parent."""

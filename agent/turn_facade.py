@@ -78,6 +78,7 @@ class TurnFacadeMixin:
         from agent.subagent_lifecycle import bind_subagent_parent
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
+        from agent.turn_lifecycle_events import fire_turn_end, fire_turn_start
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
 
         effective_task_id = task_id or str(uuid.uuid4())
@@ -100,6 +101,7 @@ class TurnFacadeMixin:
         token = affinity_token = acct_token = None
         task_started = task_finished = False
         relay_outcome = "failed"
+        turn_hook_payload = None
 
         try:
             # First statement of the try so the finally's note_turn_finished balances every exit.
@@ -120,6 +122,7 @@ class TurnFacadeMixin:
                 return admission.early_result
             lease = admission.lease
             conversation_history = admission.conversation_history
+            turn_hook_payload = fire_turn_start(self, turn_id=relay_turn_id, task_id=effective_task_id)
 
             relay_session_cwd, relay_turn_cwd = resolve_relay_scope_cwds(
                 self,
@@ -215,6 +218,7 @@ class TurnFacadeMixin:
             raise
         finally:
             try:
+                fire_turn_end(turn_hook_payload, outcome=relay_outcome)
                 if relay_turn is not None:
                     relay_runtime.SESSION_COORDINATOR.end_turn(relay_turn, outcome=relay_outcome)
             finally:

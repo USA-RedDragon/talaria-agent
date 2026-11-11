@@ -145,6 +145,10 @@ VALID_HOOKS: set[str] = {
     "filter_session_list",
     # on_skill_lifecycle: successful skill lifecycle facts (local skill name visible to plugins).
     "on_skill_lifecycle", "subagent_start", "subagent_stop",
+    # agent_turn_start/end: bracket every admitted AIAgent.run_conversation turn (agent/turn_lifecycle_events.py),
+    # end also on early returns and exceptions. Kwargs: session_id, turn_id, task_id, platform, model; end adds
+    # outcome ("success"|"failed"|"cancelled"|"timed_out"). Observers; returns ignored.
+    "agent_turn_start", "agent_turn_end",
     # pre_gateway_dispatch: once per incoming MessageEvent, after the internal-event guard, BEFORE
     # auth/pairing and dispatch. Kwargs: event, gateway, session_store. Return {"action": "skip",
     # "reason"} -> drop; {"action": "rewrite", "text"} -> replace event.text; "allow"/None -> normal.
