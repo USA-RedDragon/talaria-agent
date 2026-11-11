@@ -73,6 +73,23 @@ def restart_wait_socket_ticket(runner, method, path, query) -> bool:
     return (method == "POST" and path == "/api/webapp/socket-ticket"
             and parse_qs(query or "").get("socket") == [GATEWAY_SOCKET] and restart_wait_open(runner))
 
+def restart_wait_sign_in(runner, method, path) -> bool:
+    """True for a sign-in request (``/auth/...``) while *runner* is in a restart's after-turn wait: a client
+    that has no session cookie yet (a front end that just restarted) can sign in to open and answer a chat.
+    Exempts the request from the drain's refusal only: the auth routes still check credentials."""
+    return method in ("GET", "POST") and (path or "").startswith("/auth/") and restart_wait_open(runner)
+
+
+def restart_wait_plugin_socket(runner, scope_type, path) -> bool:
+    """True for a WebSocket upgrade to a plugin listed in ``gateway.restart_wait_plugin_sockets``
+    while *runner* is in a restart's after-turn wait: a plugin's own connection (a device that
+    runs the turns' commands) that dropped can reconnect while those turns finish."""
+    if scope_type != "websocket" or not restart_wait_open(runner):
+        return False
+    names = getattr(getattr(runner, "config", None), "restart_wait_plugin_sockets", None) or ()
+    return any((path or "").startswith(f"/api/plugins/{name}/") for name in names)
+
+
 # The WebSocket verbs an interactive client may still call during that wait: attach to and read the
 # parked session, answer its prompt (or interrupt the turn so the restart can finish) and commit
 # queued input for the next owner. Every other verb (config.set, session.save, rollback.restore,

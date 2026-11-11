@@ -661,6 +661,17 @@ class GatewayConfig:
     # A gateway that finds its profile owned by another gateway waits up to this long for it to exit,
     # after warming up, instead of exiting 1: a standby for rolling updates on a shared volume. 0 = off.
     runtime_lock_wait_seconds: float = 0.0
+    # SIGTERM from a supervisor takes the graceful restart path (as SIGUSR1 does) instead of the
+    # stop drain: approvals and clarify stay answerable and new input is kept for the next owner.
+    sigterm_restart_wait: bool = False
+    # Plugins whose WebSocket routes (/api/plugins/<name>/...) still accept connections during a
+    # restart's after-turn wait, so a plugin connection the running turns use can come back.
+    restart_wait_plugin_sockets: list = field(default_factory=list)
+    # On a restart stop, the idle cached agents release together within this many seconds instead of up
+    # to 30 s each, so the next gateway is not kept waiting on memory-provider teardown. 0 = upstream.
+    restart_agent_cleanup_seconds: float = 0.0
+    # Running background subagents (async delegate_task) hold a restart's after-turn wait like turns do.
+    restart_wait_delegations: bool = False
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -699,7 +710,10 @@ class GatewayConfig:
         "stt_echo_transcripts", "group_sessions_per_user", "thread_sessions_per_user",
         "max_concurrent_sessions", "multiplex_profiles",
         "on_all_adapters_down",
-        "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "loop_watchdog",
+        "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "sigterm_restart_wait",
+        "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
+        "restart_wait_delegations",
+        "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
@@ -833,6 +847,12 @@ class GatewayConfig:
             room_link_url=room_link_url if isinstance(room_link_url, str) else None,
             systemd_watchdog_seconds=systemd_watchdog_seconds,
             runtime_lock_wait_seconds=bounded_float("runtime_lock_wait_seconds", 0.0, 0.0, 86400.0),
+            sigterm_restart_wait=_coerce_bool(pick("sigterm_restart_wait"), False),
+            restart_agent_cleanup_seconds=bounded_float("restart_agent_cleanup_seconds", 0.0, 0.0, 3600.0),
+            restart_wait_delegations=_coerce_bool(pick("restart_wait_delegations"), False),
+            restart_wait_plugin_sockets=[
+                str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
+                if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],
             loop_watchdog=_coerce_bool(pick("loop_watchdog"), True),
             loop_watchdog_probe_interval_s=bounded_float("loop_watchdog_probe_interval_s", DEFAULT_LOOP_WATCHDOG_INTERVAL_S, 1.0, 3600.0),
             loop_watchdog_probe_timeout_s=bounded_float("loop_watchdog_probe_timeout_s", DEFAULT_LOOP_WATCHDOG_TIMEOUT_S, 1.0, 600.0),

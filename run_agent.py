@@ -912,7 +912,8 @@ class AIAgent(
         self._memory_provider_shutdown = True
         if self._memory_manager and self._memory_manager.claim_teardown(session_end=True):
             try:
-                self._memory_manager.on_session_end(messages or [])
+                if not getattr(self, "_memory_session_ended", False):
+                    self._memory_manager.on_session_end(messages or [])
             except Exception as e:
                 logger.warning("Memory provider on_session_end failed during shutdown: %s", e, exc_info=True)
             _quietly(lambda: self._memory_manager.shutdown_all())

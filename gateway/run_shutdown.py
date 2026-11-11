@@ -1225,6 +1225,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     async def _cleanup_agent_resources_off_loop(
         self, agent: Any, *, context: str = "", session_key: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> None:
         """Run _cleanup_agent_resources in a worker thread, bounded; on timeout the worker is left alone.
 
@@ -1245,12 +1246,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 self._run_housekeeping_in_executor(
                     self._run_release_in_profile_scope, self._cleanup_agent_resources, (agent,), session_key,
                 ),
-                timeout=self._CLEANUP_TIMEOUT_S,
+                timeout=timeout or self._CLEANUP_TIMEOUT_S,
             )
         except TimeoutError:
             logger.warning(
                 "Agent resource cleanup%s exceeded %ss; proceeding without blocking the event loop (the worker "
-                "thread is left to finish on its own). (#53175)", ctx_label, self._CLEANUP_TIMEOUT_S,
+                "thread is left to finish on its own). (#53175)", ctx_label, timeout or self._CLEANUP_TIMEOUT_S,
             )
         except Exception as cleanup_exc:
             logger.warning("Agent resource cleanup%s failed: %s (#53175)", ctx_label, cleanup_exc)
@@ -1554,7 +1555,20 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             max(0, non_cron - self._wedged_chat_agent_count())
             + _active_async_delegation_count()
             + self._restart_wait_cron_counts()["awaitable"]
+            + GatewayShutdownMixin._restart_wait_delegation_count(self)
         )
+
+    @staticmethod
+    def _restart_wait_delegation_count(runner) -> int:
+        """``gateway.restart_wait_delegations``: running background subagents (async delegate_task) hold
+        the restart wait like turns, so they finish and report to their chat instead of being interrupted."""
+        if not getattr(getattr(runner, "config", None), "restart_wait_delegations", False):
+            return 0
+        try:
+            from tools.async_delegation import active_count
+            return active_count()
+        except Exception:
+            return 0
 
     def _describe_active_work(self) -> list:
         """One dict per in-flight work unit the restart wait is holding for, so an observer
@@ -1607,6 +1621,109 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """Restart when idle: admission stays open until ``stop()`` begins (gateway/restart_when_idle.py)."""
         from gateway.restart_when_idle import request_restart
         return request_restart(self, detached=detached, via_service=via_service)
+
+    async def _await_active_work_before_drain_restart(self) -> bool:
+        """Wait for in-flight work before ``stop()`` so the requesting turn isn't force-interrupted.
+
+        Wedged turns are excluded (restart is their remedy). True when drained to zero, False when the
+        cap elapsed or only wedged work remains (caller proceeds to ``stop()``).
+        """
+        active = self._active_work_count() + GatewayShutdownMixin._restart_wait_delegation_count(self)
+        if active <= 0:
+            return True
+        if self._awaitable_work_count() <= 0:
+            logger.warning(
+                "Restart requested with %d active work unit(s), none awaitable "
+                "(%d wedged past the inactivity timeout, %d in restart-safe external cron "
+                "workers that outlive this process); skipping the after-turn wait and "
+                "proceeding to stop()/drain", active,
+                self._wedged_agent_count(), self._restart_safe_cron_count(),
+            )
+            return False
+        timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
+        if timeout <= 0:
+            logger.info(
+                "Restart requested with %d active work unit(s); "
+                "restart_after_turn_timeout=0 — entering stop()/drain immediately", active,
+            )
+            return False
+        logger.info(
+            "Restart requested with %d active work unit(s); "
+            "deferring stop() until they finish (cap=%.0fs) so in-flight "
+            "turns are not amputated (#77184)", active, timeout,
+        )
+        self._scale_to_zero_status("draining", "restart wait: status mark failed")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_status_at = 0.0
+        while self._awaitable_work_count() > 0:
+            now = loop.time()
+            if now >= deadline:
+                logger.warning(
+                    "Restart after-turn wait timed out after %.0fs with %d "
+                    "still active; proceeding to stop()/drain which may "
+                    "interrupt remaining work (#77184)", timeout, self._active_work_count(),
+                )
+                return False
+            if (now - last_status_at) >= 30.0:
+                logger.info(
+                    "Restart deferred: waiting on %d active work unit(s) "
+                    "(%d wedged and excluded, %d restart-safe and excluded; "
+                    "%.0fs remaining before force drain): %s",
+                    self._awaitable_work_count(), self._wedged_agent_count(),
+                    self._restart_safe_cron_count(), deadline - now,
+                    self._describe_active_work(),
+                )
+                self._scale_to_zero_status("draining", "restart wait: status mark failed")
+                last_status_at = now
+            await asyncio.sleep(0.1)
+        if self._active_work_count() > 0:
+            logger.warning(
+                "Restart deferred wait: %d excluded work unit(s) remain "
+                "(%d wedged, %d restart-safe external cron); proceeding to stop()/drain",
+                self._active_work_count(), self._wedged_agent_count(),
+                self._restart_safe_cron_count(),
+            )
+            return False
+        logger.info("Restart deferred wait complete — active work drained; proceeding to stop()")
+        return True
+
+    def request_drain_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
+        """The restart ``gateway.sigterm_restart_wait`` opens: refuse new turns at once, let the running
+        ones finish (capped by ``agent.restart_after_turn_timeout``), then stop. Unlike the idle restart,
+        new input waits for the next owner instead of running here."""
+        if self._restart_task_started:
+            return False
+        self._restart_requested = True
+        self._restart_detached = detached
+        self._restart_via_service = via_service
+        self._restart_task_started = True
+        # Refuse new turns; keep ``_running`` True so the active turn can still deliver its final response.
+        self._draining = True
+        from gateway.drain_control import open_restart_wait
+        open_restart_wait(self)  # clients may still answer a turn parked on approval/clarify (#139041)
+        # The restart's after-turn wait is a drain window too: pollers of GET /v1/runs/{id} must see
+        # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
+        self._mark_api_runs_shutdown_requested()
+
+        async def _run_restart() -> None:
+            await self._await_active_work_before_drain_restart()
+            # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
+            if detached:
+                with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
+                    await self._launch_detached_restart_command()
+            await asyncio.sleep(0.05)
+            await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+
+        # NOT in _background_tasks: _stop_impl cancels those, which would cancel _run_restart while it
+        # awaits _stop_task and skip _shutdown_event.set() / _exit_code = 75 (#12875). We still hold a strong reference in
+        # self._restart_task: a bare asyncio.create_task() keeps only a weak reference, so the event loop
+        # may garbage-collect a still-pending task mid-flight. The cancel loop in _stop_impl explicitly
+        # skips _restart_task for the same reason it skips _stop_task.
+        # Empty Context: /restart is handled inside the requester's profile scope, and a copied context
+        # would run the HOST restart as that profile (watcher HERMES_HOME, stop()'s flushes).
+        self._restart_task = Context().run(lambda: asyncio.create_task(_run_restart()))
+        return True
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
@@ -1721,6 +1838,47 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         return await asyncio.to_thread(
             GatewayShutdownMixin._stop_kill_tool_subprocesses, phase
         )
+
+    # The write half of a restart's agent release: queued memory work, then the providers' session-end
+    # flush (a provider may join its sync thread for up to 10 s, then flush): the upstream per-step bounds.
+    _MEMORY_FLUSH_TIMEOUT_S = 25.0
+
+    async def _flush_agent_memory_off_loop(self, agent: Any, session_key: Optional[str]) -> None:
+        if agent is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._run_housekeeping_in_executor(
+                    self._run_release_in_profile_scope, GatewayShutdownMixin._flush_agent_memory, (agent,),
+                    session_key),
+                timeout=GatewayShutdownMixin._MEMORY_FLUSH_TIMEOUT_S)
+        except TimeoutError:
+            logger.warning("Memory flush before release exceeded %ss; releasing anyway",
+                           GatewayShutdownMixin._MEMORY_FLUSH_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("Memory flush before release failed: %s", exc)
+
+    @staticmethod
+    def _flush_agent_memory(agent: Any) -> None:
+        """Drain *agent*'s queued memory writes and run the providers' session end, without the provider
+        shutdown that joins read-ahead threads; ``shutdown_memory_provider`` then skips the session end."""
+        mm = getattr(agent, "_memory_manager", None)
+        if mm is None or getattr(agent, "_memory_provider_shutdown", False):
+            return
+        if not mm.claim_teardown(session_end=True):
+            return
+        mm.flush_pending(timeout=10)
+        messages = getattr(agent, "_session_messages", None)
+        mm.on_session_end(messages if isinstance(messages, list) else [])
+        agent._memory_session_ended = True
+
+    @staticmethod
+    def _restart_agent_cleanup_cap(runner) -> Optional[float]:
+        """``gateway.restart_agent_cleanup_seconds`` on a restart stop, else None (upstream bounds)."""
+        if not getattr(runner, "_restart_requested", False):
+            return None
+        cap = getattr(getattr(runner, "config", None), "restart_agent_cleanup_seconds", 0) or 0
+        return float(cap) if cap > 0 else None
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
@@ -1861,6 +2019,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             with _cache_lock:
                 _idle_agents = list(_cache.items())
                 _cache.clear()
+            restart_cap = GatewayShutdownMixin._restart_agent_cleanup_cap(self)
+            if restart_cap:
+                # gateway.restart_agent_cleanup_seconds: the successor waits on this process, so the idle
+                # agents release together under one short bound (a memory provider's read-ahead for a
+                # next turn that never comes is left behind) instead of up to 30s each. Their queued
+                # memory writes and session-end flush run first, under their own bound, so none is cut.
+                await asyncio.gather(*(
+                    GatewayShutdownMixin._flush_agent_memory_off_loop(
+                        self, _entry[0] if isinstance(_entry, tuple) else _entry, _key)
+                    for _key, _entry in _idle_agents))
+                await asyncio.gather(*(
+                    self._cleanup_agent_resources_off_loop(
+                        _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
+                        session_key=_key, timeout=restart_cap)
+                    for _key, _entry in _idle_agents))
+                _idle_agents = []
             for _key, _entry in _idle_agents:
                 # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
                 await self._cleanup_agent_resources_off_loop(

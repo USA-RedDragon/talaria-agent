@@ -238,6 +238,17 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             planned_stop_seen[0] = True
         elif planned_stop_seen[0] and not planned_takeover:
             planned_stop = True
+        # gateway.sigterm_restart_wait: a supervisor's SIGTERM restarts like SIGUSR1, so turns finish,
+        # parked approvals stay answerable and new input is committed for the next owner. A second
+        # SIGTERM while that restart is pending, or one during a stop already under way, stops as
+        # without the setting.
+        if (received_signal == signal.SIGTERM and not planned_takeover and not planned_stop
+                and getattr(getattr(runner, "config", None), "sigterm_restart_wait", False)
+                and getattr(runner, "_stop_task", None) is None and getattr(runner, "_running", False)
+                and runner.request_drain_restart(detached=False, via_service=True)):
+            logger.info("Received SIGTERM with gateway.sigterm_restart_wait: restarting gracefully "
+                        "(active turns finish first; a second SIGTERM stops now)")
+            return
         _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
         sig_name = _shutdown_ctx["signal"] if _shutdown_ctx else None
 

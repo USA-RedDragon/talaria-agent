@@ -429,6 +429,16 @@ def _restart_wait_read(runner, scope) -> bool:
     return scope['type'] == 'http' and restart_wait_read(runner, scope.get('method'), scope.get('path'))
 
 
+def _restart_wait_sign_in(runner, scope) -> bool:
+    from gateway.drain_control import restart_wait_sign_in
+    return scope['type'] == 'http' and restart_wait_sign_in(runner, scope.get('method'), scope.get('path'))
+
+
+def _restart_wait_plugin_socket(runner, scope) -> bool:
+    from gateway.drain_control import restart_wait_plugin_socket
+    return restart_wait_plugin_socket(runner, scope['type'], scope.get('path'))
+
+
 def _restart_wait_socket_ticket(runner, scope) -> bool:
     from gateway.drain_control import restart_wait_socket_ticket
     return scope['type'] == 'http' and restart_wait_socket_ticket(
@@ -480,7 +490,9 @@ class GatewayRuntimeAPI:
             and scope['type'] == 'websocket' and scope['path'] == '/api/ws')
         if ((descriptor['state'] != 'ready' or self.runner._draining) and not draining_socket
                 and not _restart_wait_read(self.runner, scope)
-                and not _restart_wait_socket_ticket(self.runner, scope)):
+                and not _restart_wait_socket_ticket(self.runner, scope)
+                and not _restart_wait_plugin_socket(self.runner, scope)
+                and not _restart_wait_sign_in(self.runner, scope)):
             if scope['type'] == 'websocket':
                 await send({'type': 'websocket.close', 'code': 1013})
             else:
