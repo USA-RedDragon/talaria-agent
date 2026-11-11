@@ -413,7 +413,7 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
             # registers (pet, wake word, connectors) keeps its legacy handler. A legacy
             # session writer keeps the authority's -32601 (ws_legacy_fallback), as does a
             # method neither side knows, which the client's capability fallbacks key on.
-            resp = await asyncio.to_thread(dispatch_legacy, server, req, transport, actor)
+            resp = await asyncio.to_thread(dispatch_legacy, server, req, transport, actor, authority_connection)
         return resp
 
 

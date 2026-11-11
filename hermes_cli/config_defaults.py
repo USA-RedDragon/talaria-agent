@@ -1739,6 +1739,12 @@ DEFAULT_CONFIG = {
         # enabled (e.g. `elevenlabs`). False = require explicit pip install for everything beyond
         # the base set (restricted/audited/air-gapped environments).
         "allow_lazy_installs": True,
+        # Files the TUI gateway's image.render (inline transcript previews) may read: "any" local
+        # image, "workspace" (Hermes-stored media plus the connection's sessions' host working
+        # directories) or "media" (only images Hermes stored: uploads, screenshots, generated).
+        # Paths are resolved (symlinks, ..) first; the confined modes never read elsewhere in a
+        # Hermes home. Set "media" on gateways that remote clients reach.
+        "image_render_paths": "any",
     },
 
     "cron": {

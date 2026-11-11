@@ -105,11 +105,23 @@ def _(rid, params: dict) -> dict:
     # The client's terminal, never this process's env: one gateway serves many clients.
     mode = resolve_inline_mode(_display_cfg().get("inline_images", "auto"), graphics=params.get("graphics") is True,
                                detected="kitty" if params.get("terminal") == "kitty" else "unicode")
-    path = local_image_path(params.get("path"))
     try:
         cols, rows = int(params.get("cols") or 0), int(params.get("rows") or 0)
     except (TypeError, ValueError):
         return _err(rid, 4072, "cols and rows must be integers")
+    from tui_gateway.image_render_paths import allowed_path, configured_mode
+    path_mode = configured_mode(_load_cfg())
+    raw_path = params.get("path")
+    if (path_mode != "any" and isinstance(raw_path, str) and raw_path.strip()
+            and "://" not in raw_path and not raw_path.strip().startswith("data:")):
+        from hermes_constants import get_default_hermes_root
+        homes, workspaces = _image_render_scope()
+        confined = allowed_path(raw_path.strip(), mode=path_mode, homes=homes, workspaces=workspaces,
+                                protected=(get_default_hermes_root(), _hermes_home))
+        if confined is None:
+            return _err(rid, 4073, f"image path is outside what security.image_render_paths ({path_mode}) allows")
+        raw_path = str(confined)
+    path = local_image_path(raw_path)
     # A preview, whoever asks: past the TUI's own budget the reply grows by the cell (8 ints each).
     cols, rows = min(cols, _MAX_PREVIEW_COLS), min(rows, _MAX_PREVIEW_ROWS)
     image = render_inline_image(path, mode=mode, max_cols=cols, max_rows=rows) if path else None
@@ -120,6 +132,36 @@ def _(rid, params: dict) -> dict:
                          "transmit": image.transmit, "placeholder": image.placeholder})
     return _ok(rid, {"mode": "unicode", "cols": image.cols, "rows": image.rows,
                      "cells": [[[*top, *bottom] for top, bottom in row] for row in image.cells]})
+
+
+def _image_render_scope() -> tuple[list[str], list[str]]:
+    """Hermes homes and host workspaces of the sessions the requesting connection is attached to:
+    the authority's subscriptions for a legacy-fallback request (``ws_legacy_fallback``), else the
+    sidecar's own sessions on this transport."""
+    from tui_gateway.ws_legacy_fallback import fallback_connection
+    homes, workspaces = [str(get_hermes_home())], []
+    if (connection := fallback_connection()) is not None:
+        from gateway.session_policy import policy_for_source, terminal_uses_host_cwd
+        authority = connection.authority
+        homes.append(str(authority.profile_id))
+        for sid in list(connection.subscriptions):
+            live = authority.sessions.get(sid)
+            try:
+                policy = policy_for_source(authority.runner, live.source) if live is not None else None
+                if policy is not None and terminal_uses_host_cwd(json.loads(policy.terminal_json)):
+                    workspaces.append(str(policy.cwd))
+            except Exception:
+                continue
+        return homes, workspaces
+    transport = current_transport()
+    with _sessions_lock:
+        attached = [s for s in _sessions.values() if _session_transport_contains(s, transport)]
+    for session in attached:
+        if session.get("profile_home"):
+            homes.append(str(session["profile_home"]))
+        if session.get("cwd") and not _cwd_is_remote(session.get("profile_home")):
+            workspaces.append(str(session["cwd"]))
+    return homes, workspaces
 
 
 def register(server) -> None:

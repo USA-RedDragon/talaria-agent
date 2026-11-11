@@ -596,11 +596,23 @@ class AuthorityConnection:
                 'authority_epoch': self.authority.epoch,
                 'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
-                                 'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1'],
+                                 'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1',
+                                 *await asyncio.to_thread(self._image_render_capabilities)],
                 'session_create': {'sources': sorted(SURFACES),
                                    'parameters': sorted(CREATE_FIELDS | {'title'})},
                 # Main's ``gateway.ready.skin``: the canonical client's own ready carries it.
                 'skin': await asyncio.to_thread(resolved_skin)}
+
+    def _image_render_capabilities(self):
+        """``image-render-confined-v1`` while ``security.image_render_paths`` confines
+        ``image.render``; not listed when the config cannot be read."""
+        from hermes_cli.config_effective import load_user_config_effective
+        from tui_gateway.image_render_paths import CAPABILITY, configured_mode
+        try:
+            cfg = load_user_config_effective(Path(self.authority.profile_id) / 'config.yaml')
+        except Exception:
+            return []
+        return [] if configured_mode(cfg) == 'any' else [CAPABILITY]
 
     async def info(self, ref, params):
         from gateway.session_local_inventory import snapshot_info

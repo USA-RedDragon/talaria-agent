@@ -21,6 +21,8 @@ from typing import Any
 
 _connection_profile_home: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "hermes_ws_connection_profile_home", default=None)
+_fallback_connection: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "hermes_ws_fallback_connection", default=None)
 
 
 # The authority owns every session, its transcript and its admissions: a legacy handler in these
@@ -65,6 +67,11 @@ def legacy_fallback_allowed(actor: Any, method: str) -> bool:
 def connection_profile_home() -> str | None:
     """The non-launch profile home the current legacy fallback request's ticket is bound to."""
     return _connection_profile_home.get()
+
+
+def fallback_connection() -> Any:
+    """The authority connection the current legacy fallback request came in on, else None."""
+    return _fallback_connection.get()
 
 
 def _foreign_profile_home(server: Any, profile_id: Any) -> str | None:
@@ -151,9 +158,10 @@ def _own_profile_read(server: Any, req: dict, home: str) -> dict:
     return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"sessions": rows}}
 
 
-def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict | None:
-    """Run ``server.dispatch`` with the ticket's profile home bound (call from a worker thread;
-    the pool path copies this context, so long handlers see it too)."""
+def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any, connection: Any = None) -> dict | None:
+    """Run ``server.dispatch`` with the ticket's profile home and *connection* (the authority
+    connection, read through :func:`fallback_connection`) bound (call from a worker thread; the
+    pool path copies this context, so long handlers see it too)."""
     try:
         home = _foreign_profile_home(server, getattr(actor, "profile_id", None))
     except OSError:
@@ -183,8 +191,10 @@ def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict 
         if target:
             scope = server._session_profile_runtime_scope({"profile_home": target})
     token = _connection_profile_home.set(home)
+    connection_token = _fallback_connection.set(connection)
     try:
         with scope:
             return server.dispatch(req, transport)
     finally:
+        _fallback_connection.reset(connection_token)
         _connection_profile_home.reset(token)

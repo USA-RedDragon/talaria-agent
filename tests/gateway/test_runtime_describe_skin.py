@@ -47,3 +47,22 @@ async def test_runtime_describe_advertises_clarify_batch(tmp_path, monkeypatch):
     finally:
         await conn.close()
         close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('config', 'listed'), [('', False), ('security:\n  image_render_paths: any\n', False),
+                                                ('security:\n  image_render_paths: media\n', True),
+                                                ('security:\n  image_render_paths: workspace\n', True)])
+async def test_runtime_describe_says_when_image_render_is_confined(tmp_path, monkeypatch, config, listed):
+    """A client that may only preview Hermes-stored images (a relay for remote devices) keys on this."""
+    authority, _store = await _authority(tmp_path, monkeypatch)
+    home = Path(authority.profile_id)
+    (home / 'config.yaml').write_text(config)
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})
+    try:
+        described = await conn.dispatch({'id': 0, 'method': 'runtime.describe', 'params': {}})
+        assert ('image-render-confined-v1' in described['result']['capabilities']) is listed
+    finally:
+        await conn.close()
+        close_stores_under(authority.persistence.scope.profile_dir)

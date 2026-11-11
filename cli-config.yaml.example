@@ -611,6 +611,13 @@ terminal:
 #   # disable the gate; add fnmatch patterns on the basename to protect more files.
 #   protected_instruction_files: true
 #   protected_instruction_extra_patterns: []
+#   # Files image.render (the TUI's inline image previews) may read on the
+#   # gateway host: "any" local image, "workspace" (images Hermes stored plus
+#   # the host working directories of the connection's sessions) or "media"
+#   # (only images Hermes stored: uploads, screenshots, generated images).
+#   # Symlinks and ".." are resolved first. Use "media" when remote clients
+#   # reach the gateway.
+#   image_render_paths: any
 
 # =============================================================================
 # LSP Diagnostics (post-write lint for write_file / patch)
