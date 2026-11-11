@@ -149,7 +149,9 @@ model:
   #   Hermes auto-detects the model's window and sends it (Ollama otherwise
   #   defaults to 2048); context_length, if set, caps the detected value.
   #   An explicit ollama_num_ctx is sent as-is (never capped) — set it to
-  #   pin VRAM use.
+  #   pin VRAM use. It applies only while the active route is a self-hosted
+  #   server (Ollama, llama.cpp, vLLM, LM Studio); hosted and process-backed
+  #   providers in the same config keep their own window.
   #
   # ollama_num_ctx: 32768
   #

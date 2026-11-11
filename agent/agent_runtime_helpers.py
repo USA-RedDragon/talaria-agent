@@ -688,6 +688,7 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     agent._reasoning_echo_flag = rt.get("reasoning_echo_flag", False)
     agent.request_overrides = dict(rt.get("request_overrides") or {})
     agent._client_kwargs = dict(rt["client_kwargs"])
+    agent._ollama_num_ctx = rt.get("ollama_num_ctx", getattr(agent, "_ollama_num_ctx", None))
 
 
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
@@ -1970,6 +1971,8 @@ def switch_model(
     )
     if hasattr(agent, "context_compressor") and agent.context_compressor:
         _update_switch_compressor(agent, custom_providers, effective_context_length, snapshot)
+    from agent.agent_init_ollama import refresh_ollama_num_ctx
+    refresh_ollama_num_ctx(agent)
     # Re-read the per-model reasoning_effort override so it applies immediately (per-model > global;
     # YAML False = disabled).
     try:

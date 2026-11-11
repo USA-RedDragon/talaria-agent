@@ -3,8 +3,24 @@
 from __future__ import annotations
 
 from agent.agent_runtime_helpers import _ra
-from agent.model_metadata import query_ollama_num_ctx
+from agent.model_metadata import (
+    _infer_provider_from_url, detect_local_server_type, query_ollama_num_ctx,
+)
 from agent.process_transport import is_local_server
+
+
+def _route_serves_num_ctx(agent) -> bool:
+    """True when the active route is a self-hosted server Hermes recognizes (Ollama, llama.cpp,
+    vLLM, LM Studio). ``model.ollama_num_ctx`` describes that server's window; a hosted API
+    (Ollama Cloud included) or a ``process://`` provider in the same config must never be clamped
+    to it."""
+    if not agent.base_url or _infer_provider_from_url(agent.base_url) is not None:
+        return False
+    _key = agent.api_key if isinstance(agent.api_key, str) else ""
+    try:
+        return detect_local_server_type(agent.base_url, api_key=_key or "") is not None
+    except Exception:
+        return False
 
 
 def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
@@ -14,9 +30,18 @@ def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
     _override = _model_cfg.get("ollama_num_ctx") if isinstance(_model_cfg, dict) else None
     if _override is not None:
         try:
-            agent._ollama_num_ctx = int(_override)
+            _pinned = int(_override)
         except (TypeError, ValueError):
+            _pinned = None
             _ra().logger.debug("Invalid ollama_num_ctx config value: %r", _override)
+        if _pinned is not None and _route_serves_num_ctx(agent):
+            agent._ollama_num_ctx = _pinned
+        elif _pinned is not None:
+            _ra().logger.debug(
+                "model.ollama_num_ctx=%d ignored for %s at %s: not a self-hosted inference server",
+                _pinned, agent.model, agent.base_url or agent.provider,
+            )
+            return
     if agent._ollama_num_ctx is None and is_local_server(agent.base_url, agent.provider):
         try:
             # api_key may be a callable (Entra token provider); detection needs a string.
@@ -39,7 +64,7 @@ def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
             agent._ollama_num_ctx, _config_context_length,
         )
         agent._ollama_num_ctx = _config_context_length
-    if agent._ollama_num_ctx and not agent.quiet_mode:
+    if agent._ollama_num_ctx and not getattr(agent, "quiet_mode", True):
         # Name the real source: a config override is honoured on any local server, /api/show is Ollama-only.
         _ra().logger.info(
             "Local server num_ctx: will request %d tokens (%s)",
@@ -66,3 +91,19 @@ def _clamp_compressor_to_ollama_num_ctx(agent):
             model=agent.model, context_length=agent._ollama_num_ctx, base_url=agent.base_url,
             api_key=getattr(agent, "api_key", ""), provider=agent.provider, api_mode=agent.api_mode,
         )
+
+
+def refresh_ollama_num_ctx(agent) -> None:
+    """Re-resolve num_ctx for the route a live agent was just moved to (``/model``, fallback).
+
+    Construction resolves it once; without this the previous route's value kept being sent and
+    kept clamping the compressor of a hosted model, and a session moved onto Ollama sent none.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        _model_cfg = (load_config_readonly() or {}).get("model", {})
+    except Exception:
+        _model_cfg = {}
+    _configure_ollama_num_ctx(agent, _model_cfg, getattr(agent, "_config_context_length", None))
+    if getattr(agent, "context_compressor", None) is not None:
+        _clamp_compressor_to_ollama_num_ctx(agent)

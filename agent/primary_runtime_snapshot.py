@@ -37,6 +37,7 @@ def _snapshot_primary_runtime(agent):
         "compressor_provider": getattr(_cc, "provider", agent.provider),
         "compressor_context_length": _cc.context_length,
         "compressor_threshold_tokens": _cc.threshold_tokens,
+        "ollama_num_ctx": getattr(agent, "_ollama_num_ctx", None),
     }
     if agent.api_mode == "anthropic_messages":
         agent._primary_runtime.update({
@@ -74,6 +75,7 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "compressor_context_length": cc.context_length if cc else 0,
         "compressor_api_mode": getattr(cc, "api_mode", agent.api_mode),
         "compressor_threshold_tokens": cc.threshold_tokens if cc else 0,
+        "ollama_num_ctx": getattr(agent, "_ollama_num_ctx", None),
     }
     if api_mode == "anthropic_messages":
         rt.update({
