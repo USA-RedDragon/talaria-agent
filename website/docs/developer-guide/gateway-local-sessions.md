@@ -210,6 +210,12 @@ listener keeps working.
     order one unpaged read would. The store can change between calls (a conversation with a new
     message moves to the front), so a later page may repeat a row an earlier page listed: key rows
     by `session_id`. The 200 row cap per call stays.
+  Both scopes, and a `title` lookup, also take `audience`: only rows the `filter_session_list` plugin
+  hooks keep for that label (`gateway/session_listing.visible_to`), judged after every other filter and
+  before the page is cut to `limit`, so no other param widens it; a stored page's `next_cursor` is valid only with the same
+  `audience`. A listing no hook judges is refused
+  (`invalid_params`, `field: "audience"`). A front end that serves several callers on its own login sets
+  it on each caller's requests; it is a narrowing, not an identity, so any client may send it.
 - `session.transcript({session_id, subagent_id?, cursor?, limit?, order?, inline_images?})` reads a
   conversation without attaching to it (`gateway/session_stored_reads.py`). It is authorized as
   `session.resume`'s read (`SessionAuthority.authorize`, `session:read`: profile, owner or operator).
@@ -219,7 +225,7 @@ listener keeps working.
   by the stored feed's own rule, whichever lineage id is asked, and never adopted. It runs on the
   socket's concurrent read lane, so a prompt or interrupt never queues behind it. Runtimes that serve
   it advertise `session-transcript-v1` (and `session-list-picker-v1` for the `session.list` options
-  above) in `runtime.describe.capabilities`.
+  above, `session-list-audience-v1` for `audience`) in `runtime.describe.capabilities`.
   It returns `{session_id, rows, next_cursor, reset}`: display rows across the compression lineage
   (live and compaction-archived, each logical message once), oldest first within a page. Every row
   carries `row_kind` (`gateway/session_transcript_rows.py`): `"message"` is `session.resume`'s

@@ -9579,6 +9579,18 @@
             ],
             "default": null,
             "title": "Cursor"
+          },
+          "audience": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Audience"
           }
         },
         "title": "CanonicalListParams",

@@ -49,13 +49,17 @@ def current_segments(authority, session_ids):
     return authority_persistence(authority).lineage.current_segments(session_ids)
 
 
-def live_picker_page(authority, sessions, limit, workspace=None, picker=False):
-    """The live feed's page: *sessions* (newest first) in *workspace*, cut to *limit*, with the picker
-    fields when asked."""
+def live_picker_page(authority, sessions, limit, workspace=None, picker=False, audience=None):
+    """The live feed's page: *sessions* (newest first) in *workspace* and visible to *audience*
+    (``gateway.session_listing.visible_to``), cut to *limit*, with the picker fields when asked."""
     store = authority_persistence(authority)
     if workspace is not None:
         members = workspace_members(store, [row['session_id'] for row in sessions], workspace)
         sessions = [row for row in sessions if row['session_id'] in members]
+    if audience is not None:
+        from gateway.session_listing import visible_to
+        kept = visible_to(audience, [row['session_id'] for row in sessions])
+        sessions = [row for row in sessions if row['session_id'] in kept]
     page = sessions[:limit]
     if picker and page:
         segments = current_segments(authority, [row['session_id'] for row in page])

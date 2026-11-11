@@ -139,6 +139,10 @@ VALID_HOOKS: set[str] = {
     "on_session_finalize", "on_session_reset", "on_session_delete",
     # on_session_open: local session created/opened, before its first turn. Kwargs: session_id, platform, reason.
     "on_session_open",
+    # filter_session_list: a gateway ``session.list`` that names an ``audience``. Kwargs: audience, session_ids.
+    # Return the ids that audience may see, or None for an audience the plugin does not judge. Fails closed:
+    # a listing no callback judged is refused (gateway/session_listing.py).
+    "filter_session_list",
     # on_skill_lifecycle: successful skill lifecycle facts (local skill name visible to plugins).
     "on_skill_lifecycle", "subagent_start", "subagent_stop",
     # pre_gateway_dispatch: once per incoming MessageEvent, after the internal-event guard, BEFORE

@@ -473,6 +473,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `transform_api_error_classification` | Transform | On each failed provider attempt, at the top of the built-in classifier; all callbacks run, then the first dict with a valid `reason` wins (run-all-then-pick-first), and skipped valid results log a runtime warning. Python plugins only. | `provider`, `model`, `status_code`, `error_type`, `error_code`, `error_message`, `error_body`, `error`, `approx_tokens`, `context_length`, `num_messages` | `error_message` and `error_body` may contain raw provider/user data. |
 | `on_session_start` | Observer | First turn of a new session; return ignored. | `session_id`, `model`, `platform` | Identifiers and routing metadata only. |
 | `on_session_open` | Observer | Once each time a client creates or opens a local session (CLI, TUI, Desktop, ACP, kanban/A2A workers), in the gateway under the session's profile, before its first turn; never for messaging chats. Timeout-bounded; return ignored. | `session_id`, `platform`, `reason` (`create` or `resume`) | Session identifiers only. |
+| [`filter_session_list`](#filter_session_list) | Directive/control (fail-closed) | In the gateway, once per page of a `session.list` that names an `audience`, before the page is cut to its limit; never for a listing without one. Return the ids that audience may see, or `None` for an audience the plugin does not judge. Every callback that judges it must keep an id; a listing no callback judged (none answered, each raised or timed out) is refused. Timeout-bounded. | `audience`, `session_ids` | Session identifiers and the caller's audience label only. |
 | `on_session_end` | Observer | Canonically at each turn finalization; CLI/TUI exits have additional reduced legacy shapes. Return ignored. | Canonical: `session_id`, `task_id`, `turn_id`, `completed`, `failed`, `interrupted`, `turn_exit_reason`, `model`, `platform`; exit paths may add `reason`/`api_request_id` and omit fields. | IDs, model/platform, and outcome; canonical payload has no message body. |
 | `on_session_finalize` | Observer | CLI/TUI/gateway teardown through `finalize_session`; gateway shutdown may finalize without a reset. Return ignored. | Surface-dependent `session_id`, `platform`, optionally `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
 | `on_session_reset` | Observer | CLI/TUI session boundary and gateway after the replacement session exists; return ignored. | CLI: `session_id`, `platform`, `reason`; TUI: `session_id`, `platform`; gateway: those plus `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
@@ -1010,6 +1011,40 @@ def warm(session_id, platform, reason, **kwargs):
 
 def register(ctx):
     ctx.register_hook("on_session_open", warm)
+```
+
+---
+
+### `filter_session_list`
+
+Fires when a gateway client asks `session.list` for an `audience`: a label that a front end in front of the gateway sets for the people or machines it serves, such as one per remote computer. Use it to keep a listing to the sessions that audience may see when that knowledge lives in a plugin, not in Hermes. A listing without `audience` never calls it and is unchanged.
+
+**Callback signature:**
+
+```python
+def my_callback(audience: str, session_ids: list[str], **kwargs):
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `audience` | `str` | The `audience` param of the `session.list` request |
+| `session_ids` | `list[str]` | The candidate rows' `session_id` values, newest first, after every other `session.list` filter (`workspace`, hidden rows, `title`) |
+
+**Fires:** In the gateway, under the profile that serves the request, on a worker thread. On the live feed once per request; on the stored feed (`scope: "stored"`) once per batch of candidates until the page is full, so a page holds `limit` kept rows when the store has them. A `title` lookup calls it with the one resolved session.
+
+**Return value:** A list or set of the ids the audience may see (ids not in `session_ids` are ignored), or `None` when this plugin does not judge that audience. When several callbacks judge it, a row is listed only if all of them keep it. When no callback judges it (none returned an answer, or each one raised or timed out), the request fails with `invalid_params` and `field: "audience"`: a scoped listing never falls back to the unscoped one.
+
+**Example: list only the sessions bound to one remote computer:**
+
+```python
+def keep_bound(audience, session_ids, **kwargs):
+    if not audience.startswith("computer:"):
+        return None
+    computer = audience.removeprefix("computer:")
+    return [sid for sid in session_ids if bindings.owner(sid) == computer]
+
+def register(ctx):
+    ctx.register_hook("filter_session_list", keep_bound)
 ```
 
 ---

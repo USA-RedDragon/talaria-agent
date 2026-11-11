@@ -2,6 +2,7 @@
 import base64
 import binascii
 import hashlib
+import itertools
 import json
 
 from persistence.core.errors import AuthorityRefusal
@@ -100,8 +101,29 @@ def legacy_readable(authority, actor, sid):
         return False
 
 
+LIST_AUDIENCE_HOOK = 'filter_session_list'
+_AUDIENCE_BATCH = 50
+
+
+def visible_to(audience, session_ids):
+    """The ids among *session_ids* that *audience* may see, as the ``filter_session_list`` plugin hooks
+    judge them (a hook returns the ids it keeps, or None for an audience it does not judge). Every hook
+    that judges *audience* must keep an id. Fails closed: no hook judging *audience* is a refusal, so a
+    scoped listing never falls back to the unscoped one."""
+    from hermes_cli.plugins import invoke_hook
+    ids = list(dict.fromkeys(session_ids))
+    answers = [answer for answer in invoke_hook(LIST_AUDIENCE_HOOK, audience=audience, session_ids=list(ids))
+               if isinstance(answer, (list, tuple, set, frozenset))]
+    if not answers:
+        raise AuthorityRefusal('invalid_params', field='audience', detail='no plugin judges this audience')
+    kept = set(ids)
+    for answer in answers:
+        kept &= {sid for sid in answer if isinstance(sid, str)}
+    return kept
+
+
 def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, workspace=None, picker=False,
-                           query=None, cursor=None):
+                           query=None, cursor=None, audience=None):
     """Offer legacy local rows only to the same native transport that may resume them.
 
     Canonical sessions are already in the live feed. Old local rows have no policy
@@ -110,26 +132,64 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     fields, from the columns the listing already read (``gateway/session_picker_fields.py``).
     *query*: only titles or ids containing it (``list_sessions_rich(search_query=)``). *cursor*: continue after
     the page that returned it; ``next_cursor`` is None once the storage listing is exhausted.
+    *audience*: only the rows ``visible_to`` keeps for it, judged before the page is cut to *limit*.
     """
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
-    binding = (workspace, query, include_hidden)
+    binding = (workspace, query, include_hidden) if audience is None else (workspace, query, include_hidden, audience)
     offset = _decode_cursor(cursor, binding) if cursor is not None else 0
     if not _native_reader(authority, actor):
+        if audience is not None:
+            visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
+    store = authority_persistence(authority)
+    candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query)
+    sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
+    while len(sessions) < limit:
+        # A scoped page judges candidates in batches: one hook call per batch, not per row.
+        wanted = limit - len(sessions) if audience is None else max(limit - len(sessions), _AUDIENCE_BATCH)
+        batch = list(itertools.islice(candidates, wanted))
+        judged = batch
+        if audience is not None:
+            kept = visible_to(audience, [row['session_id'] for row, *_ in batch])
+            judged = [item for item in batch if item[0]['session_id'] in kept]
+        taken = judged[:limit - len(sessions)]
+        for row, source, _after, _last in taken:
+            sessions.append(row)
+            sources.append(source)
+        if len(taken) < len(judged):
+            offset, exhausted = taken[-1][2], False  # the page is full and kept rows wait for the next one
+            break
+        if len(batch) < wanted:
+            exhausted = True
+            break
+        offset, exhausted = batch[-1][2], batch[-1][3]
+    if exhausted:
+        offset = None
+    if picker and sessions:
+        from gateway.session_picker_fields import fill_picker_fields
+        fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)])
+    return {'sessions': sessions, 'scope': 'stored',
+            'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
+
+
+def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query):
+    """Each stored row the picker may list, newest first, from storage *offset*, as
+    ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``."""
     from gateway.session_local_migration import legacy_row
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
-    store = authority_persistence(authority)
     own_profile = _own_profile(store)
     rule = owner_rule()
     listing = SessionQuery(exclude_sources=_excluded_sources(), order=SessionOrder.LAST_ACTIVE,
                            include_hidden=include_hidden, workspace_key=workspace, search_text=query)
-    sessions, seen, sources, exhausted = [], set(), [], False  # sources: (first row, current segment, listed row)
-    while len(sessions) < limit:
+    seen = set()
+    while True:
         rows = store.sessions.list_sessions(listing, SessionWindow(limit=_BATCH, offset=offset), compact_rows=True)
         end = offset + len(rows)
+        short = len(rows) < _BATCH
         for entry in rows:
             offset += 1
+            last = short and offset == end
             row = entry.session
             local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
             if not local and _messaging_platform(row.source) is None:
@@ -145,34 +205,20 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
                 if (row.profile_name in (None, '', own_profile) and mountable(authority, root)
                         and root not in seen):
                     seen.add(root)
-                    sessions.append(_picker_row(root, row, tip, root))
-                    sources.append((root, sid, entry))
-                if len(sessions) == limit:
-                    break
+                    yield _picker_row(root, row, tip, root), (root, sid, entry), offset, last
                 continue
             closed = _closed_local_session(authority, actor, row, tip)
             if closed is not None:
                 if closed['id'] not in seen:
                     seen.add(closed['id'])
-                    sessions.append(closed)
-                    sources.append((closed['id'], sid, entry))
-                if len(sessions) == limit:
-                    break
+                    yield closed, (closed['id'], sid, entry), offset, last
                 continue
             if not legacy_readable(authority, actor, sid):
                 continue
-            sessions.append(_picker_row(row.session_id, row, tip, sid))
-            sources.append((entry.lineage_root_id or row.session_id, sid, entry))
-            if len(sessions) == limit:
-                break
-        if len(rows) < _BATCH:
-            exhausted = offset == end
-            break
-    if picker and sessions:
-        from gateway.session_picker_fields import fill_picker_fields
-        fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)])
-    return {'sessions': sessions, 'scope': 'stored',
-            'next_cursor': None if exhausted else _encode_cursor(offset, binding)}
+            yield (_picker_row(row.session_id, row, tip, sid), (entry.lineage_root_id or row.session_id, sid, entry),
+                   offset, last)
+        if short:
+            return
 
 
 def _closed_local_session(authority, actor, row, tip):

@@ -5387,6 +5387,7 @@ export interface CanonicalListParams {
   picker?: boolean
   query?: string | null
   cursor?: string | null
+  audience?: string | null
 }
 export interface CanonicalListResult {
   sessions: CanonicalSessionListRow[]

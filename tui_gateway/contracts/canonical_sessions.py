@@ -184,6 +184,9 @@ class CanonicalListParams(ProfileParams):
     # ``query`` and ``include_hidden``.
     query: str | None = None
     cursor: str | None = None
+    # Only conversations this audience may see, as ``filter_session_list`` plugin hooks judge it
+    # (``gateway/session_listing.visible_to``), with every other param. Refused when no hook judges it.
+    audience: str | None = None
 
 
 class CanonicalSessionListRow(Result):
