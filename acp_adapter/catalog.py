@@ -7,12 +7,36 @@ from acp_adapter.session import (
 )
 
 
+DEFAULT_LIST_SOURCES = ("acp",)
+
+
+def list_sources(hermes_home):
+    """``sessions.acp_list_sources`` from *hermes_home*'s own config.yaml: the session sources
+    ``session/list`` offers (``hermes sessions list --source`` labels). The default when the key is
+    unset, empty or unreadable."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(hermes_home))
+    try:
+        sessions_cfg = load_config_readonly().get("sessions") or {}
+    except Exception:
+        return DEFAULT_LIST_SOURCES
+    finally:
+        reset_hermes_home_override(token)
+    raw = sessions_cfg.get("acp_list_sources") if isinstance(sessions_cfg, dict) else None
+    if isinstance(raw, str):
+        raw = [raw]
+    sources = tuple(dict.fromkeys(str(item).strip() for item in raw or () if str(item).strip()))
+    return sources or DEFAULT_LIST_SOURCES
+
+
 def _store_scope(home):
     """The profile scope of *home*, a profile's folder."""
     return profile_scope(home=Path(home))
 
 
-def read_catalog_rows(home):
+def read_catalog_rows(home, sources=DEFAULT_LIST_SOURCES):
     scope = _store_scope(home)
     if not store_exists(scope):
         return {}
@@ -21,8 +45,8 @@ def read_catalog_rows(home):
     # The owner stores an editor thread as ``local`` with ``created_source='acp'``; the surface
     # labels match both in SQL, before the LIMIT.
     with open_persistence_reader(scope.profile_dir) as persistence:
-        expanded = SurfaceLabelReader(persistence)._expand(["acp"])
-        query = (SessionQuery(sources=("acp",)) if expanded is None
+        expanded = SurfaceLabelReader(persistence)._expand(list(sources))
+        query = (SessionQuery(sources=tuple(sources)) if expanded is None
                  else SessionQuery(sources=tuple(expanded[0]), local_created_sources=tuple(expanded[1])))
         entries = persistence.sessions.list_sessions(query, SessionWindow(limit=1000))
         rows = [entry.as_list_row() for entry in entries]
@@ -65,7 +89,7 @@ def catalog_sessions(home, cwd=None):
     normalized = _normalize_cwd_for_compare(cwd) if cwd else None
     owners = read_local_owners(home)
     results = {}
-    for sid, row in read_catalog_rows(home).items():
+    for sid, row in read_catalog_rows(home, list_sources(home)).items():
         # The listing projects a compressed chat's tip; the editor must hold the logical id.
         sid = row.get("_lineage_root_id") or sid
         sid = owners.get(sid, sid)

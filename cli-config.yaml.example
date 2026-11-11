@@ -1136,6 +1136,10 @@ hosted_rooms:
 # It replaces dashboard.ws_orphan_reap_grace_s / startup_orphan_sweep for these
 # sessions; while it is unset, their opt-outs (0 / false) still turn it off.
 #
+# An ACP editor's session list (session/list) offers only sessions an editor
+# started (acp_list_sources: [acp]). Add tui, gui (Desktop) or cli to also offer
+# the chats those surfaces started, so the editor can open them too.
+#
 # Uncomment to change the defaults shown; auto_prune: true bounds the file,
 # auto_prune: false keeps every ended session and silences the low-disk prompt.
 # sessions:
@@ -1145,6 +1149,7 @@ hosted_rooms:
 #   min_vacuum_interval_days: 30
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
+#   acp_list_sources: [acp]
 
 # Optional direct endpoint for autonomous Bot Mode rooms spanning gateways.
 # Leave unset for the safe default: Desktop coordinates cross-gateway rooms and

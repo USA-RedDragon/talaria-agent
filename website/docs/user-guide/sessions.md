@@ -142,6 +142,13 @@ Each session is tagged with its source platform:
 
 A session compressed mid-conversation continues under the same source: the compression child of a `--source tool` or `oneshot` run is tagged the same way, so it inherits the same picker visibility.
 
+An ACP editor's session list offers only sessions an editor started. To also offer chats started in the TUI, Desktop or the CLI, list those sources in `sessions.acp_list_sources` (default `[acp]`). The editor's folder filter still applies:
+
+```yaml
+sessions:
+  acp_list_sources: [acp, tui, gui, cli]
+```
+
 ## CLI Session Resume
 
 Resume previous conversations from the CLI using `--continue` or `--resume`:
