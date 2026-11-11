@@ -1311,6 +1311,7 @@ def run_compress_context_with_progress_timeout(
 
 from agent.conversation_compression_checkpoint import _checkpoint_blocked, _checkpoint_incapable
 from agent.conversation_compression_feasibility import lazy_compression_feasibility_check
+from agent.conversation_compression_route import _aux_inherits_main_route, keeps_main_model_summariser
 
 
 def _refresh_persisted_compression_guards(compressor: Any, *, include_cooldown: bool = True) -> None:
@@ -1937,15 +1938,6 @@ def _lower_threshold_to_aux_context(
     )
 
 
-def _aux_inherits_main_route(agent: Any, aux_model: str, aux_base_url: str) -> bool:
-    """True when the auxiliary compression client is the main model on the main endpoint."""
-    from hermes_cli.route_identity import normalize_route_base_url
-    if str(aux_model or "").strip().lower() != str(getattr(agent, "model", "") or "").strip().lower():
-        return False
-    main_base = normalize_route_base_url(str(getattr(agent, "base_url", "") or ""))
-    return not main_base or normalize_route_base_url(aux_base_url) == main_base
-
-
 def _configured_compression_context_length(agent: Any) -> Optional[int]:
     """``auxiliary.compression.context_length`` as configured now (a session's side tasks follow its
     profile, so the value captured at agent start can belong to an earlier summariser)."""
@@ -1980,7 +1972,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
     """Warn at session start if the aux compression context is below the threshold.
     Called from ``AIAgent.__init__`` (CLI sees it via ``_vprint``); the gateway wires ``status_callback``
     later, so ``replay_compression_warning`` resends it."""
-    if not agent.compression_enabled:
+    if not agent.compression_enabled or keeps_main_model_summariser(agent):
         return
     try:
         from agent.auxiliary_client import (
@@ -2039,6 +2031,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
                 aux_model, base_url=aux_base_url, api_key=aux_api_key, config_context_length=_aux_cfg_ctx,
                 provider=_aux_provider, custom_providers=_configured_custom_providers(agent),
             )
+        if keeps_main_model_summariser(agent, aux_context):
+            return
         # Aux model must meet MINIMUM_CONTEXT_LENGTH like the main model, else it cannot summarise a full window.
         if aux_context and aux_context < MINIMUM_CONTEXT_LENGTH:
             raise ValueError(

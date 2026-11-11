@@ -1013,6 +1013,10 @@ compression:
 #     provider: "auto"
 #     model: ""
 #     # max_concurrency: 2    # Optional: cap simultaneous compression calls
+#     # main_model_providers: [anthropic]  # Chats on these main providers summarise on
+#                                         # their own main model, at their own threshold.
+#     # main_model_when_larger: false     # true: also any chat whose window is larger
+#                                         # than the compression model's.
 #     # no_progress_timeout: 60   # Codex/Responses-only: seconds a stream may go without a
 #                                 # substantive event before it fails fast (default: 60).
 #                                 # Independent of "timeout" above (the overall request

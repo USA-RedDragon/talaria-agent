@@ -24,11 +24,13 @@ def _mark_checked(agent: Any, route: tuple) -> None:
 
 def compression_route_identity() -> tuple:
     """The configured compression route a probe measures: the task's provider, model, URL and context
-    length, the URL of a ``providers:`` / ``custom_providers:`` entry the task names, and the context pin
-    a provider entry sets for the compression model at the route's URL. A config this
+    length, the URL of a ``providers:`` / ``custom_providers:`` entry the task names, the context pin
+    a provider entry sets for the compression model at the route's URL, and which chats summarise on their
+    own main model (``main_model_providers``, ``main_model_when_larger``). A config this
     cannot read yields ``("unreadable",)``: the main request carries on and the probe reports the problem."""
     try:
-        return _route_identity()
+        from agent.conversation_compression_route import main_model_route_identity
+        return _route_identity() + main_model_route_identity()
     except Exception:
         logger.debug("Compression route unreadable for the feasibility latch", exc_info=True)
         return ("unreadable",)
@@ -63,11 +65,9 @@ def _drop_stale_ceiling(agent: Any) -> None:
     clear_cooldown = getattr(compressor, "_clear_compression_failure_cooldown", None)
     if callable(clear_cooldown):
         clear_cooldown()
-    if getattr(compressor, "_aux_context_ceiling", None) is not None:
-        compressor._aux_context_ceiling = None
-        compressor.update_model(compressor.model, compressor.context_length, base_url=compressor.base_url,
-                                api_key=compressor.api_key, provider=compressor.provider,
-                                api_mode=compressor.api_mode)
+    compressor._aux_context_window = None
+    from agent.conversation_compression_route import restore_main_window_trigger
+    restore_main_window_trigger(compressor)
 
 
 def revalidate_compression_feasibility(agent: Any) -> None:

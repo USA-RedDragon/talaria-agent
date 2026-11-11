@@ -1211,6 +1211,17 @@ auxiliary:
 ```
 Points at a custom OpenAI-compatible endpoint, authenticated with `api_key`. Without one, Hermes reuses the main model's key only on the main endpoint's exact origin, and `OPENAI_API_KEY` only on OpenAI hosts or the exact `OPENAI_BASE_URL` it is paired with.
 
+**Keep large-context chats on their own model:**
+```yaml
+auxiliary:
+  compression:
+    model: qwen3:4b
+    base_url: http://localhost:11434/v1
+    main_model_providers: [anthropic, openrouter]  # these chats summarise on their own main model
+    main_model_when_larger: false                  # true: also any chat whose window is larger than the compression model's
+```
+A chat whose current main provider is in `main_model_providers` sends its compression summary to its own main model on its own endpoint, and its trigger follows its own window and `compression.threshold` (Hermes does not lower it to the compression model's window). With `main_model_when_larger: true` the same applies to any chat whose main context window is larger than the compression model's measured window. Every other chat uses the configured compression route. Hermes checks the chat's provider each time it compresses, so a chat switched to another model mid-session follows the new route. Both settings are off by default.
+
 ### How the three knobs interact
 
 | `auxiliary.compression.provider` | `auxiliary.compression.base_url` | Result |
