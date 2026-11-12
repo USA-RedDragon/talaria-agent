@@ -1943,16 +1943,24 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.warning("Gateway API reads did not end cleanly before the stores close", exc_info=True)
         logger.info("Shutdown phase: listener reads ended at +%.2fs", elapsed())
 
-    async def stop_handover_listener(self) -> None:
+    async def stop_handover_listener(self, relay_to: tuple[str, int] | None = None) -> None:
         """Close a handover listener; the process bootstrap calls this once the profile is released.
-        Health keeps answering until the listener stops accepting."""
+        Health keeps answering until the listener stops accepting. With *relay_to* (the successor's
+        address, ``gateway.restart_listener_relay_seconds``) the listener relays to it first."""
         handle = getattr(self, "session_api", None)
         if (not getattr(self, "_listener_handover", None) or handle is None
                 or getattr(self, "_handover_listener_closing", False)):
             return
         self._handover_listener_closing = True
-        from gateway.run_api import stop_gateway_api
-        await stop_gateway_api(handle)
+        from gateway.run_api import relay_gateway_api, stop_gateway_api
+        seconds = float(getattr(getattr(self, "config", None), "restart_listener_relay_seconds", 0) or 0)
+        if relay_to is not None and seconds > 0:
+            started = time.monotonic()
+            relayed, unrelayed = await relay_gateway_api(handle, relay_to, seconds)
+            logger.info("Listener relayed %d connection(s) to the next gateway at %s:%d in %.1fs (%d not reached)",
+                        relayed, relay_to[0], relay_to[1], time.monotonic() - started, unrelayed)
+        else:
+            await stop_gateway_api(handle)
         self._listener_handover = None
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:

@@ -817,8 +817,17 @@ def _host_lock_held_by_predecessor(home) -> bool:
 def _write_standby_marker(path) -> None:
     from gateway.status import _build_pid_record
     from utils import atomic_json_write
+    record = {**_build_pid_record(), "since": time.time()}
     try:
-        atomic_json_write(path, {**_build_pid_record(), "since": time.time()}, indent=None)
+        # Where the gateway being replaced relays to (gateway.restart_listener_relay_seconds).
+        from gateway.listener_relay import standby_listener_record
+        listener = standby_listener_record(path.parent)
+        if listener is not None:
+            record["listener"] = listener
+    except Exception:
+        logger.debug("Standby listener address unknown", exc_info=True)
+    try:
+        atomic_json_write(path, record, indent=None)
     except OSError:
         logger.debug("Could not write %s", path, exc_info=True)
 
@@ -909,16 +918,32 @@ def _start_gateway_reserve_profiles(profile_homes) -> bool:
     return True
 
 
-async def _release_profile_then_close_listener(runner) -> None:
+def _listener_relay_target(runner) -> Optional[tuple]:
+    """``gateway.restart_listener_relay_seconds``: the waiting standby's listener address, read while
+    this gateway still owns the profile (the standby removes its marker once it took over)."""
+    if (runner is None or not getattr(runner, "_listener_handover", None)
+            or not float(getattr(getattr(runner, "config", None), "restart_listener_relay_seconds", 0) or 0) > 0):
+        return None
+    try:
+        from gateway.listener_relay import successor_target
+        from gateway.run import get_hermes_home
+        return successor_target(get_hermes_home() / STANDBY_MARKER)
+    except Exception:
+        logger.debug("No listener relay target", exc_info=True)
+        return None
+
+
+async def _release_profile_then_close_listener(runner, relay_to=None) -> None:
     """``gateway.restart_listener_handover``: the profile lock is released; give up the host gateway
-    role too (a standby waits for both), then close the listener that answered health until now."""
+    role too (a standby waits for both), then close the listener that answered health until now,
+    after relaying to the successor at *relay_to* when there is one."""
     from gateway import host_rendezvous as hr
     try:
         hr.release_role(hr.ROLE_GATEWAY)
     except Exception:
         logger.debug("Host gateway role release failed; it ends with the process", exc_info=True)
     try:
-        await runner.stop_handover_listener()
+        await runner.stop_handover_listener(relay_to)
     except Exception:
         logger.warning("Handover listener did not close cleanly", exc_info=True)
 
@@ -1283,6 +1308,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             if _control_server is not None:
                 await _control_server.stop()
             remove_pid_file()
+            relay_to = _listener_relay_target(runner)
             release_gateway_runtime_lock()
             if runner is not None and getattr(runner, "_listener_handover", None):
-                await _release_profile_then_close_listener(runner)
+                await _release_profile_then_close_listener(runner, relay_to)

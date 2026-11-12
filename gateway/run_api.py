@@ -431,6 +431,20 @@ async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
     await asyncio.shield(asyncio.gather(handle.task, return_exceptions=True))
 
 
+async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], seconds: float) -> tuple[int, int]:
+    """``gateway.restart_listener_relay_seconds``: stop serving on the listener but keep its socket
+    open, so connections that arrive meanwhile wait in its backlog, then relay what it accepts to the
+    successor at *target* for *seconds* (``gateway.listener_relay.relay_listener``)."""
+    from gateway.listener_relay import relay_listener
+    sock = handle.socket.dup()
+    try:
+        await stop_gateway_api(handle)
+    except BaseException:
+        sock.close()
+        raise
+    return await relay_listener(sock, target, seconds)
+
+
 def seal_gateway_api(handle: GatewayAPIHandle) -> None:
     """``gateway.restart_listener_handover``, where the stop would close the listener: from here it
     serves only the handover's reads and refuses every other request and socket, and every open
