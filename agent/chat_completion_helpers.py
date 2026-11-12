@@ -604,7 +604,7 @@ def _touch_stale_kill_activity(agent, elapsed: float) -> None:
 
 def _stale_breaker_open(agent) -> bool:
     """The consecutive-stale streak reached the give-up threshold."""
-    giveup = stale_giveup()
+    giveup = stale_giveup(agent)
     return giveup > 0 and _stale_streak(agent) >= giveup
 
 

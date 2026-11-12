@@ -1327,6 +1327,12 @@ DEFAULT_CONFIG = {
         # children fail only from real errors (API, tools, iteration budget). A progressing child (including one
         # waiting on a multi-minute completion) restarts the window; a frozen one is caught.
         "child_timeout_seconds": 0,
+        # Subagent-only patience with an unresponsive provider (null = inherit). stream_stale_giveup: consecutive
+        # stale streams (no chunk within the stale timeout) before the child's calls fail, in place of
+        # HERMES_STREAM_STALE_GIVEUP (5). auto_recovery_cycles: the overload/outage wait ladder, in place of
+        # agent.auto_recovery_cycles (5). 1 and 0 make a background child fail fast on a queued or overloaded model.
+        "stream_stale_giveup": None,
+        "auto_recovery_cycles": None,
         # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
         "reasoning_effort": "",
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.

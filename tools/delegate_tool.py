@@ -206,6 +206,38 @@ def _apply_child_compression_cap(child, delegation_cfg: dict) -> None:
         cc._apply_threshold_tokens_cap()
 
 
+def _child_patience_value(delegation_cfg: dict, key: str) -> Optional[int]:
+    """``delegation.<key>`` as a count >= 0, or None (unset or invalid: the child inherits)."""
+    raw = (delegation_cfg or {}).get(key)
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        logger.warning("delegation.%s=%r is not a whole number >= 0; children inherit the global value", key, raw)
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning("delegation.%s=%r is not a whole number >= 0; children inherit the global value", key, raw)
+        return None
+    return value
+
+
+def _apply_child_provider_patience(child, delegation_cfg: dict) -> None:
+    """Optional subagent-only patience with an unresponsive provider. A background child has no one
+    watching its countdown, so an operator may want it to fail fast where the parent keeps waiting:
+    ``delegation.stream_stale_giveup`` (consecutive stale streams before the child's calls fail,
+    in place of HERMES_STREAM_STALE_GIVEUP) and ``delegation.auto_recovery_cycles`` (in place of
+    ``agent.auto_recovery_cycles``, the overload/outage wait ladder). Unset: the child inherits."""
+    giveup = _child_patience_value(delegation_cfg, "stream_stale_giveup")
+    if giveup is not None:
+        child._stream_stale_giveup = giveup
+    cycles = _child_patience_value(delegation_cfg, "auto_recovery_cycles")
+    if cycles is not None:
+        child._auto_recovery_cycles = cycles
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -369,6 +401,7 @@ def _build_child_agent(
     child._inherited_cache_scope = sibling_cache_scope(parent_agent)
     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
     _apply_child_compression_cap(child, delegation_cfg)
+    _apply_child_provider_patience(child, delegation_cfg)
     # Ownership chain for action=list/steer/stop; weakref so a finished parent
     # can be collected while a detached child record lingers in the registry.
     try:

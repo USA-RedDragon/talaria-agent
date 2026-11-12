@@ -31,8 +31,13 @@ def _streams_llamacpp(agent) -> bool:
     return is_managed_provider(str(getattr(agent, "provider", "") or ""), str(getattr(agent, "base_url", "") or ""))
 
 
-def stale_giveup() -> int:
-    """Consecutive stale attempts after which calls fail at once; 0 turns the breaker off."""
+def stale_giveup(agent=None) -> int:
+    """Consecutive stale attempts after which calls fail at once; 0 turns the breaker off. An
+    agent's own ``_stream_stale_giveup`` (a subagent's ``delegation.stream_stale_giveup``) wins
+    over HERMES_STREAM_STALE_GIVEUP."""
+    own = getattr(agent, "_stream_stale_giveup", None)
+    if isinstance(own, int) and not isinstance(own, bool) and own >= 0:
+        return own
     return env_int("HERMES_STREAM_STALE_GIVEUP", 5)
 
 
@@ -59,7 +64,7 @@ def retry_recovered_local_server(agent) -> bool:
     ``/health`` even while its model is stuck, so one more stale attempt shuts the breaker again."""
     from agent.chat_completion_helpers import _stale_streak
 
-    giveup, streak = stale_giveup(), _stale_streak(agent)
+    giveup, streak = stale_giveup(agent), _stale_streak(agent)
     if giveup <= 0 or streak < giveup or not _streams_llamacpp(agent) or not _local_server_answers(agent):
         return False
     logger.info("Local model server answers its health check after %d stale attempts; trying once more.", streak)
