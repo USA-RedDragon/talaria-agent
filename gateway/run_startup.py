@@ -1543,13 +1543,19 @@ class GatewayStartupMixin:
         ):
             self._schedule_update_notification_watch()
 
+    def _connected_adapters_push(self) -> bool:
+        """True when a connected adapter (a secondary profile's too) can push messages."""
+        maps = [getattr(self, "adapters", None) or {}, *(getattr(self, "_profile_adapters", None) or {}).values()]
+        return any(getattr(adapter, "supports_async_delivery", True) for adapters in maps for adapter in adapters.values())
+
     async def _start_finish_wiring(self, connected_count: int) -> None:
         """Post-connect wiring: services, boot notifications, startup restore, recovered watchers."""
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         from gateway.shutdown_flush import recover_gateway_pending
         await self._start_post_connect_services(connected_count)
-        # Let fresh adapters settle before lifecycle sends (helps Discord thread deliveries).
-        if connected_count > 0:
+        # Let fresh adapters settle before lifecycle sends (helps Discord thread deliveries). Only an
+        # adapter that pushes messages gets those sends; a request/response one (the API server) does not.
+        if connected_count > 0 and self._connected_adapters_push():
             await asyncio.sleep(1.0)
         # Before _send_restart_notification() unlinks the marker: did we boot from a chat /restart?
         # One-shot signal for _is_stale_restart_redelivery.
