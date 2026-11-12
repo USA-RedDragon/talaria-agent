@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["DelegationLedger"]
 
-_IN_FLIGHT = ("running",)
+_IN_FLIGHT = ("running", "handed_off")
 
 
 def _json_value(value: Any) -> Any:
@@ -136,7 +136,7 @@ class DelegationLedger:
     def record_unit_child(self, *, delegation_id: DelegationId, entry: JsonValue) -> None:
         stored_entry = _json_value(entry)
         row = self._ledger().get(str(delegation_id))
-        if row is None or row["state"] != "running":
+        if row is None or row["state"] not in _IN_FLIGHT:
             return
         partial = row["result"] or {}
         index = stored_entry.get("task_index") if isinstance(stored_entry, dict) else None
@@ -162,12 +162,12 @@ class DelegationLedger:
 
     def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
         now = time.time()
-        rows = sorted((row for row in self._ledger().values() if row["state"] != "running"
+        rows = sorted((row for row in self._ledger().values() if row["state"] not in _IN_FLIGHT
                        and row["delivery_state"] == DeliveryState.PENDING and row["event"] is not None), key=_replay_order)
         return self._offer(rows, now)
 
     def has_replayable_completions(self) -> bool:
-        return any(row["state"] != "running" and row["delivery_state"] == DeliveryState.PENDING and row["event"] is not None
+        return any(row["state"] not in _IN_FLIGHT and row["delivery_state"] == DeliveryState.PENDING and row["event"] is not None
                    for row in self._ledger().values())
 
     def _offer(self, rows: list[dict[str, Any]], now: float) -> tuple[PendingCompletion, ...]:
@@ -215,7 +215,35 @@ class DelegationLedger:
             origin_ui_session_id=row["origin_ui_session_id"], parent_session_id=row["parent_session_id"],
             dispatched_at=row["dispatched_at"], owner_pid=row.get("owner_pid"), owner_started_at=row.get("owner_birth"),
             task=copy.deepcopy(row["task"]), origin_session_id=row["origin_session_id"], result=copy.deepcopy(row["result"]),
-            state=row["state"], updated_at=row["updated_at"]) for row in self._ledger().values() if row["state"] in _IN_FLIGHT)
+            state=row["state"], updated_at=row["updated_at"]) for row in self._ledger().values() if row["state"] == "running")
+
+    def mark_delegations_handed_off(self, *, delegation_ids: Sequence[DelegationId], now: float) -> None:
+        for delegation_id in delegation_ids:
+            row = self._ledger().get(str(delegation_id))
+            if row is not None and row["state"] == "running":
+                row.update(state="handed_off", updated_at=now)
+
+    def record_delegation_handoff(self, *, delegation_id: DelegationId, update_task: Any, kept: JsonValue, owner_pid: int, now: float) -> Optional[bool]:
+        row = self._ledger().get(str(delegation_id))
+        if row is None:
+            return None
+        task = _json_value(update_task(_json_object(row["task"])))
+        if row["state"] not in _IN_FLIGHT or row.get("owner_pid") != owner_pid:
+            return False
+        row.update(state="handed_off", updated_at=now, task=task, result={"results": _json_value(kept), "partial": True})
+        return True
+
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
+        rows = sorted((row for row in self._ledger().values() if row["state"] == "handed_off"),
+                      key=lambda row: (row["dispatched_at"], row["delegation_id"]))
+        for row in rows:
+            row.update(state="running", owner_pid=owner.pid, owner_birth=owner.started_at, updated_at=now)
+        return tuple(InflightDelegation(
+            delegation_id=DelegationId(row["delegation_id"]), origin_session=row["origin_session"],
+            origin_ui_session_id=row["origin_ui_session_id"], parent_session_id=row["parent_session_id"],
+            dispatched_at=row["dispatched_at"], owner_pid=owner.pid, owner_started_at=owner.started_at,
+            task=_json_object(row["task"]), origin_session_id=row["origin_session_id"], result=_json_object(row["result"]),
+            state="running", updated_at=now) for row in rows)
 
     # ── delivery claims ──────────────────────────────────────────────────
 

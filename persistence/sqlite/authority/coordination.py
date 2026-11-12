@@ -462,21 +462,21 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             conn.execute(
                 "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep, (cutoff,))
             terminal_count = conn.execute(
-                "SELECT COUNT(*) FROM async_delegations WHERE state!='running'" + keep
+                "SELECT COUNT(*) FROM async_delegations WHERE state NOT IN ('running','handed_off')" + keep
             ).fetchone()[0]
             if terminal_count > DELEGATION_MAX_RETAINED_TERMINAL:
                 conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
                          SELECT delegation_id FROM async_delegations
-                         WHERE state!='running'{keep}
+                         WHERE state NOT IN ('running','handed_off'){keep}
                          ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
                                   updated_at ASC LIMIT ?
                        )""", (terminal_count - DELEGATION_MAX_RETAINED_TERMINAL,))
             pending_count = conn.execute("""SELECT COUNT(*) FROM async_delegations
-                   WHERE state!='running' AND delivery_state='pending'""").fetchone()[0]
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'""").fetchone()[0]
             if pending_count > DELEGATION_MAX_DURABLE_PENDING:
                 conn.execute("""DELETE FROM async_delegations WHERE delegation_id IN (
                          SELECT delegation_id FROM async_delegations
-                         WHERE state!='running' AND delivery_state='pending'
+                         WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'
                          ORDER BY updated_at ASC LIMIT ?
                        )""", (pending_count - DELEGATION_MAX_DURABLE_PENDING,))
         with translated():
@@ -503,14 +503,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         """Merge one finished child of a still-running unit into the stored partial by ``task_index``; the caller
         redacts ``entry``, and the stored partial holds only entries redacted that way."""
         def _do(conn):
-            row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state='running'",
+            row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state IN ('running','handed_off')",
                                (delegation_id,)).fetchone()
             if row is None:
                 return
             partial = json.loads(row[0] or "{}") or {}
             results = [r for r in partial.get("results") or [] if r.get("task_index") != entry.get("task_index")]
             results.append(entry)
-            conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
+            conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state IN ('running','handed_off')",
                          (json.dumps({"results": results, "partial": True}), time.time(), delegation_id))
         with translated():
             self._ledger_write(_do)
@@ -543,7 +543,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         def _do(conn):
             rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
                    FROM async_delegations
-                   WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending' AND event_json IS NOT NULL
                    ORDER BY completed_at, delegation_id""").fetchall()
             return _replay_pending(conn, rows, now)
         with translated():
@@ -558,7 +558,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
                           owner_pid, owner_started_at, delivery_attempts
                    FROM async_delegations
-                   WHERE state!='running' AND delivery_state='pending'
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'
                      AND event_json IS NOT NULL AND updated_at < ?
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
                    ORDER BY completed_at, delegation_id""",
@@ -711,7 +711,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         def _read(conn):
             return conn.execute(
                 f"""SELECT delegation_id, state, dispatched_at, completed_at, task_json, result_json FROM async_delegations
-                    WHERE ({owner_sql}) AND state!='running' AND completed_at >= ?
+                    WHERE ({owner_sql}) AND state NOT IN ('running','handed_off') AND completed_at >= ?
                     ORDER BY completed_at DESC LIMIT ?""",
                 (*(val for _, val in selectors), cutoff, limit)).fetchall()
         with translated():
@@ -723,6 +723,54 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     # The candidates of ``recover_abandoned_delegations``, with the ``updated_at`` its conditional update
     # compares.
+    # ── restart handoff (delegation.restart_handoff) ──
+
+    def mark_delegations_handed_off(self, *, delegation_ids: Sequence[DelegationId], now: float) -> None:
+        def _do(conn):
+            for delegation_id in delegation_ids:
+                conn.execute("UPDATE async_delegations SET state='handed_off', updated_at=? "
+                             "WHERE delegation_id=? AND state='running'", (now, delegation_id))
+        with translated():
+            self._ledger_write(_do)
+
+    def record_delegation_handoff(self, *, delegation_id: DelegationId, update_task: Any, kept: JsonValue,
+                                  owner_pid: int, now: float) -> Optional[bool]:
+        def _do(conn):
+            row = conn.execute("SELECT task_json FROM async_delegations WHERE delegation_id=?",
+                               (delegation_id,)).fetchone()
+            if row is None:
+                return None
+            task = update_task(_json_object(row[0]))
+            return bool(conn.execute("""UPDATE async_delegations SET state='handed_off', updated_at=?, task_json=?,
+                          result_json=?
+                   WHERE delegation_id=? AND state IN ('running','handed_off') AND owner_pid=?""",
+                         (now, json.dumps(task), json.dumps({"results": kept, "partial": True}), delegation_id,
+                          owner_pid)).rowcount)
+        with translated():
+            return self._ledger_write(_do)
+
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
+        def _do(conn):
+            rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id, parent_session_id,
+                          dispatched_at, task_json, origin_session_id, result_json
+                   FROM async_delegations WHERE state='handed_off' ORDER BY dispatched_at, delegation_id""").fetchall()
+            claimed = []
+            for row in rows:
+                if conn.execute("""UPDATE async_delegations SET state='running', owner_pid=?, owner_started_at=?,
+                       updated_at=? WHERE delegation_id=? AND state='handed_off'""",
+                                (owner.pid, owner.started_at, now, row[0])).rowcount:
+                    claimed.append(row)
+            return claimed
+        with translated():
+            rows = self._ledger_write(_do)
+        return tuple(InflightDelegation(
+            delegation_id=DelegationId(delegation_id), origin_session=session_key or "",
+            origin_ui_session_id=origin_ui or "", parent_session_id=parent_id, dispatched_at=dispatched_at,
+            owner_pid=owner.pid, owner_started_at=owner.started_at, task=_json_object(task_json),
+            origin_session_id=origin_sid or "", result=_json_object(result_json), state="running", updated_at=now)
+            for (delegation_id, session_key, origin_ui, parent_id, dispatched_at, task_json, origin_sid,
+                 result_json) in rows)
+
     def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
         def _read(conn):
             return conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
@@ -742,7 +790,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def has_replayable_completions(self) -> bool:
         def _read(conn):
             return conn.execute("""SELECT 1 FROM async_delegations
-                   WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending' AND event_json IS NOT NULL
                    LIMIT 1""").fetchone()
         with translated():
             return self._ledger_read(_read) is not None
@@ -752,7 +800,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         def _read(conn):
             return conn.execute("""SELECT DISTINCT owner_pid, owner_started_at
                    FROM async_delegations
-                   WHERE state!='running' AND delivery_state='pending'
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'
                      AND event_json IS NOT NULL AND updated_at < ?
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
                 (now - DELEGATION_ORPHAN_STALE_SECONDS, now - DELEGATION_CLAIM_STALE_SECONDS)).fetchall()
@@ -764,7 +812,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         def _read(conn):
             return conn.execute("""SELECT delegation_id, owner_pid, owner_started_at, updated_at
                    FROM async_delegations
-                   WHERE state!='running' AND delivery_state='pending'
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'
                      AND event_json IS NOT NULL AND updated_at < ?
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
                    ORDER BY completed_at, delegation_id""",
@@ -784,7 +832,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             return conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
                           owner_pid, owner_started_at, delivery_attempts
                    FROM async_delegations
-                   WHERE state!='running' AND delivery_state='pending'
+                   WHERE state NOT IN ('running','handed_off') AND delivery_state='pending'
                      AND event_json IS NOT NULL AND updated_at < ?
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
                    ORDER BY completed_at, delegation_id""",

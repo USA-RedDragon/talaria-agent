@@ -1332,6 +1332,11 @@ DEFAULT_CONFIG = {
         # Background fan-outs return as ONE message when the whole call finishes. true = each task
         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.
         "independent_completions": False,
+        # A graceful gateway restart hands running background subagents to the next gateway, which resumes each
+        # from its stored transcript; false = they are interrupted, as before. Grace: how long a running tool call
+        # may finish before the subagent stops anyway (that call then reads as interrupted).
+        "restart_handoff": False,
+        "restart_handoff_grace_seconds": 30,
         "gateway_mode": "auto",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off
         # Orchestrator role controls. Depth floored at 1, no ceiling; each level multiplies cost.
         "max_spawn_depth": 1,  # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper

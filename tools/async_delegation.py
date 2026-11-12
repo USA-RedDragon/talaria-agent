@@ -162,7 +162,8 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
         owner_started_at = None
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", *_ROUTING_KEYS)
+        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts",
+                    "handoff", *_ROUTING_KEYS)
         if key in record}
     try:  # where the children's terminals started; lets recovery add a git-state hint
         task_payload["owner_cwd"] = os.getcwd()
@@ -203,10 +204,13 @@ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
     result at finalize); ``recover_abandoned_delegations`` replays it. Best-effort: a failed write costs recovery
     fidelity, never the live result."""
     entry = redact_child_result(entry)
-    if isinstance(entry.get("task_index"), int):  # a stall or runner crash keeps it (``_keep_finished_children``)
-        with _records_lock:
-            if (record := _records.get(delegation_id)) is not None and record.get("status") in _ACTIVE_STATES:
-                record.setdefault("_finished_children", {})[entry["task_index"]] = entry
+    with _records_lock:
+        record = _records.get(delegation_id)
+        if record is not None and record.get("_handoff") and entry.get("status") in _RESUMABLE_STATUSES:
+            return  # stopped for a restart handoff: unfinished, the next gateway resumes it
+        if isinstance(entry.get("task_index"), int) and record is not None and record.get("status") in _ACTIVE_STATES:
+            # a stall or runner crash keeps it (``_keep_finished_children``)
+            record.setdefault("_finished_children", {})[entry["task_index"]] = entry
     if remote := worker_ledger():
         return remote.child(delegation_id, entry)
     try:
@@ -810,6 +814,7 @@ def _dispatch_admitted(
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
+    handoff: Optional[dict[str, Any]] = None, handoff_fn: Optional[Callable[[float, dict], None]] = None,
 ) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
@@ -835,6 +840,8 @@ def _dispatch_admitted(
         **({"task_transcripts": dict(task_transcripts)} if task_transcripts else {}),
         # Which of the call's ``goals`` this unit runs (None = all of them).
         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
+        # What the next gateway needs to resume the unit's children (``hand_off_for_restart``).
+        **({"handoff": handoff, "handoff_fn": handoff_fn} if handoff and handoff_fn else {}),
         # The one stale-monitor thread serves every profile and starts with an empty Context;
         # a forced finalization runs under the dispatcher's so it settles the same state.db.
         "_context": contextvars.copy_context(),
@@ -853,10 +860,29 @@ def _dispatch_admitted(
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
+    try:
+        _submit_worker(executor, delegation_id, runner, classify, crash_result, label, dispatched_at)
+    except Exception as exc:  # pragma: no cover — pool submit failure is rare
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        if remote := worker_ledger():
+            remote.unscheduled(delegation_id)
+        else:
+            with _DB_LOCK, _ledger() as store:
+                store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
+        return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+    if progress_fn is not None:
+        _ensure_stale_monitor()
+    return {"status": "dispatched", "delegation_id": delegation_id}
 
+
+def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, Any]], classify, crash_result,
+                   label: str, dispatched_at: float) -> None:
+    """Run ``runner`` for the registered record on ``executor`` and finalize it with the outcome."""
     from tools.approval_notify_lease import acquire, run as run_with_notify_lease
-    lease = acquire(session_key)
     with _records_lock:
+        record = _records.get(delegation_id) or {}
+        lease = acquire(record.get("session_key") or "")
         record["_approval_lease"] = lease
 
     def _worker() -> None:
@@ -893,20 +919,10 @@ def _dispatch_admitted(
                 retirement.release()
 
         future.add_done_callback(worker_done)
-    except Exception as exc:  # pragma: no cover — pool submit failure is rare
+    except Exception:
         retirement.release()
         lease.release()
-        with _records_lock:
-            _records.pop(delegation_id, None)
-        if remote := worker_ledger():
-            remote.unscheduled(delegation_id)
-        else:
-            with _DB_LOCK, _ledger() as store:
-                store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
-        return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
-    if progress_fn is not None:
-        _ensure_stale_monitor()
-    return {"status": "dispatched", "delegation_id": delegation_id}
+        raise
 
 
 def dispatch_async_delegation(
@@ -945,12 +961,14 @@ def dispatch_async_delegation_batch(
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
+    handoff: Optional[dict[str, Any]] = None, handoff_fn: Optional[Callable[[float, dict], None]] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
     "total_duration_seconds": N}`` dict. The unit occupies ONE async slot — or joins the slot named
     by ``slot_key`` (in-unit parallelism is bounded separately) — and produces a SINGLE completion
-    event carrying per-task ``results``."""
+    event carrying per-task ``results``. ``handoff`` (JSON) and ``handoff_fn(deadline, state)`` let a graceful
+    restart hand the unit to the next gateway (``hand_off_for_restart``); without them it is interrupted."""
     delegation_id = delegation_id or _new_delegation_id()
     # ``goals`` is the whole call (result task_index indexes it); the unit's own goals label the record.
     unit_goals = [goals[i] for i in task_indexes] if task_indexes is not None else list(goals)
@@ -962,7 +980,7 @@ def dispatch_async_delegation_batch(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
-        task_indexes=task_indexes, task_transcripts=task_transcripts,
+        task_indexes=task_indexes, task_transcripts=task_transcripts, handoff=handoff, handoff_fn=handoff_fn,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
@@ -1001,12 +1019,16 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         record["completed_at"] = time.time()
         record["interrupt_fn"] = None  # drop the closure; child is done
         record["progress_fn"] = None  # stop stale-monitor sampling
+        record.pop("handoff_fn", None)
         snapshot = dict(record)
     lease = snapshot.get("_approval_lease")
     if lease is not None:
         lease.release()
-    final = result(snapshot) if callable(result) else result
-    _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
+    final = _keep_finished_children(snapshot, result(snapshot) if callable(result) else result, status)
+    if snapshot.get("_handoff") and _hand_off_unit(snapshot, final):
+        status = "handed_off"
+    else:
+        _push_completion_event(snapshot, final, status)
     with _records_lock:
         if delegation_id in _records:
             _records[delegation_id]["status"] = status
@@ -1131,6 +1153,182 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
         logger.error("Async delegation batch %s: failed to enqueue task failure notice: %s", delegation_id, exc)
+
+
+# ── Restart handoff (delegation.restart_handoff) ────────────────────────────
+# A child that stopped for the handoff with one of these is resumed by the next gateway; any other
+# entry (completed, or a failure of its own) is the child's result and is kept.
+_RESUMABLE_STATUSES = frozenset({"interrupted", "stalled"})
+
+
+def hand_off_for_restart(grace_seconds: float, timeout_seconds: float) -> int:
+    """Restart only: hand every running unit dispatched with a ``handoff`` to the next gateway; returns how many.
+
+    Each unit's row turns ``handed_off`` first, so a process killed from here on is still resumed. Its
+    ``handoff_fn(deadline, state)`` then stops each child at a clean point: out of its tool call, or at
+    ``grace_seconds`` at the latest. When the unit finalizes, children that finished keep their entries and the
+    others are left for the next gateway (``adopt_handed_off_delegations``). Waits up to ``timeout_seconds``."""
+    require_ledger_owner()
+    with _records_lock:
+        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES and callable(r.get("handoff_fn"))]
+        for record in targets:
+            record.update(_handoff=True, _handoff_state={},
+                          _handoff_finished=frozenset(record.get("_finished_children") or ()))
+    if not targets:
+        return 0
+    ids = [r["delegation_id"] for r in targets]
+    now = time.time()
+    with _DB_LOCK, _ledger() as store:
+        store.coordination.mark_delegations_handed_off(delegation_ids=ids, now=now)
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    for record in targets:
+        threading.Thread(target=_call_handoff, args=(record, deadline), daemon=True,
+                         name=f"async-delegate-handoff-{record['delegation_id']}").start()
+    end = time.monotonic() + max(grace_seconds, timeout_seconds)
+    while time.monotonic() < end:
+        with _records_lock:
+            if not any((_records.get(i) or {}).get("status") in _LIVE_STATES for i in ids):
+                break
+        time.sleep(0.2)
+    with _records_lock:
+        handed = sum(1 for i in ids if (_records.get(i) or {}).get("status") == "handed_off")
+        unsettled = sum(1 for i in ids if (_records.get(i) or {}).get("status") in _LIVE_STATES)
+    if unsettled:
+        logger.warning("Restart handoff: %d background delegation(s) did not stop in time; the next gateway "
+                       "resumes them from their stored transcripts", unsettled)
+    if handed:
+        logger.info("Handed %d background delegation(s) to the next gateway", handed)
+    return handed
+
+
+def _call_handoff(record: dict[str, Any], deadline: float) -> None:
+    fn, state = record.get("handoff_fn"), record.get("_handoff_state")
+    if not callable(fn):
+        return
+    try:
+        fn(deadline, state)
+    except Exception:
+        logger.warning("Async delegation %s: restart handoff failed to stop its children", record.get("delegation_id"),
+                       exc_info=True)
+
+
+def _hand_off_unit(record: dict[str, Any], result: dict[str, Any]) -> bool:
+    """Persist a unit stopped by ``hand_off_for_restart`` as ``handed_off``. False when nothing is left to resume
+    (every child finished) or the write fails: the unit is then delivered as usual."""
+    indexes = list(record.get("task_indexes") or range(len(record.get("goals") or [])))
+    entries = {r["task_index"]: r for r in result.get("results") or []
+               if isinstance(r, dict) and isinstance(r.get("task_index"), int)}
+    finished = record.get("_handoff_finished") or frozenset()
+    resume = [i for i in indexes
+              if i not in finished and (entries.get(i) or {}).get("status", "interrupted") in _RESUMABLE_STATUSES]
+    if not resume:
+        return False
+    kept = [redact_child_result(entries[i]) for i in indexes if i in entries and i not in resume]
+    try:
+        if not _persist_handoff(record["delegation_id"], kept, resume, record.get("_handoff_state") or {}):
+            logger.warning("Async delegation %s: another gateway owns it now; not delivered here",
+                           record.get("delegation_id"))
+            return True
+    except Exception:
+        logger.error("Async delegation %s: could not record the restart handoff; delivering it as interrupted",
+                     record.get("delegation_id"), exc_info=True)
+        return False
+    logger.info("Async delegation %s: %d child(ren) handed to the next gateway, %d finished",
+                record.get("delegation_id"), len(resume), len(kept))
+    return True
+
+
+def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict) -> bool:
+    """Record the handoff on the unit's row; False when this process no longer owns the row."""
+    now = time.time()
+
+    def update_task(task: dict) -> dict:
+        spec = task.get("handoff") if isinstance(task.get("handoff"), dict) else {}
+        children = spec.get("children") if isinstance(spec.get("children"), dict) else {}
+        for key, extra in state.items():
+            if isinstance(children.get(key), dict) and isinstance(extra, dict):
+                children[key].update(extra)
+        task["handoff"] = {**spec, "children": children, "resume": list(resume), "handed_off_at": now}
+        return task
+
+    with _DB_LOCK, _ledger() as store:
+        written = store.coordination.record_delegation_handoff(
+            delegation_id=delegation_id, update_task=update_task, kept=kept, owner_pid=os.getpid(), now=now)
+    if written is None:
+        raise LookupError(delegation_id)
+    return written
+
+
+def _handoff_fallback_result(record: dict[str, Any], kept: dict, error: str) -> dict[str, Any]:
+    """Combined result for an adopted unit that cannot run: the kept entries, every other child interrupted."""
+    indexes = record.get("task_indexes") or range(len(record.get("goals") or []))
+    return {"results": [kept.get(i) or {"task_index": i, "status": "interrupted", "summary": None, "error": error,
+                                        "api_calls": 0, "duration_seconds": 0} for i in indexes]}
+
+
+def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple]) -> int:
+    """Gateway start: claim this home's ``handed_off`` units and run each as a live unit of this process.
+
+    ``make_runner(unit)`` receives the unit's record fields plus ``kept`` (task_index -> entry of a child that
+    already finished) and returns ``(runner, interrupt_fn, progress_fn, handoff_fn)``. The runner's combined result
+    finalizes the unit like a first run: one completion event and the usual delivery. The claim is one conditional
+    update, so two processes never both adopt a unit. Returns how many were adopted."""
+    require_ledger_owner()
+    if not _ledger_exists():
+        return 0
+    try:
+        from gateway.status import get_process_start_time
+        owner_started_at = get_process_start_time(os.getpid())
+    except Exception:
+        owner_started_at = None
+    from persistence.authority.coordination import OwnerStamp
+    now = time.time()
+    with _DB_LOCK, _ledger() as store:
+        claimed = store.coordination.claim_handed_off_delegations(
+            owner=OwnerStamp(pid=os.getpid(), started_at=owner_started_at), now=now)
+    for row in claimed:
+        delegation_id, session_key, origin_ui, parent_id = (row.delegation_id, row.origin_session,
+                                                             row.origin_ui_session_id, row.parent_session_id)
+        dispatched_at, origin_sid = row.dispatched_at, row.origin_session_id
+        task, partial = dict(row.task or {}), dict(row.result or {})
+        kept = {r["task_index"]: r for r in partial.get("results") or []
+                if isinstance(r, dict) and isinstance(r.get("task_index"), int)}
+        spec = task.get("handoff") if isinstance(task.get("handoff"), dict) else {}
+        record: dict[str, Any] = {
+            "delegation_id": delegation_id, "goal": task.get("goal", ""), "goals": list(task.get("goals") or []),
+            "context": task.get("context"), "toolsets": task.get("toolsets"), "role": task.get("role"),
+            "model": task.get("model"), "session_key": session_key or "", "origin_ui_session_id": origin_ui or "",
+            "origin_session_id": origin_sid or "", "parent_session_id": parent_id,
+            **{k: task[k] for k in _ROUTING_KEYS if task.get(k)},
+            "status": "running", "dispatched_at": dispatched_at or now, "completed_at": None, "is_batch": True,
+            "slot_key": spec.get("slot_key") or delegation_id, "handoff": spec,
+            **({"task_transcripts": dict(task["task_transcripts"])} if task.get("task_transcripts") else {}),
+            **({"task_indexes": list(task["task_indexes"])} if task.get("task_indexes") is not None else {}),
+            "_finished_children": dict(kept), "_context": contextvars.copy_context(),
+            "_progress_token": None, "_progress_ts": now, "_interrupted_at": None,
+            "_home": hermes_home_key(get_hermes_home())}
+        try:
+            runner, interrupt_fn, progress_fn, handoff_fn = make_runner({**record, "kept": dict(kept)})
+        except Exception as exc:
+            logger.warning("Async delegation %s: cannot resume after the restart", delegation_id, exc_info=True)
+            fallback = _handoff_fallback_result(record, kept, f"Could not be resumed after a gateway restart: {exc}")
+            runner, interrupt_fn, progress_fn, handoff_fn = (lambda f=fallback: f), None, None, None
+        record.update(interrupt_fn=interrupt_fn, progress_fn=progress_fn,
+                      **({"handoff_fn": handoff_fn} if callable(handoff_fn) else {}))
+        with _records_lock:
+            _records[delegation_id] = record
+            live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
+        try:
+            _submit_worker(_get_executor(max(_DEFAULT_MAX_ASYNC_CHILDREN, live_units)), delegation_id, runner,
+                           _batch_status, _batch_crash, " batch", record["dispatched_at"])
+        except Exception as exc:  # pragma: no cover - pool submit failure is rare
+            logger.error("Async delegation %s: could not schedule the resumed unit", delegation_id, exc_info=True)
+            _finalize(delegation_id, _handoff_fallback_result(record, kept, f"Could not be resumed: {exc}"), "error")
+            continue
+        if progress_fn is not None:
+            _ensure_stale_monitor()
+        logger.info("Adopted background delegation %s from the previous gateway", delegation_id)
+    return len(claimed)
 
 
 # ── Stale monitor ───────────────────────────────────────────────────────────
@@ -1290,7 +1488,8 @@ def list_async_delegations() -> list[dict[str, Any]]:
     with _records_lock:
         items = []
         for r in _records.values():
-            item = {k: v for k, v in r.items() if k not in {"interrupt_fn", "progress_fn"} and not k.startswith("_")}
+            item = {k: v for k, v in r.items()
+                    if k not in {"interrupt_fn", "progress_fn", "handoff", "handoff_fn"} and not k.startswith("_")}
             status = r.get("status")
             if status in _ACTIVE_STATES:
                 if r.get("_progress_ts"):

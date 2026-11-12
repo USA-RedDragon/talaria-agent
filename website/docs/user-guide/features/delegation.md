@@ -240,6 +240,47 @@ process disappears while it is still running is recorded as `unknown`, because
 Hermes cannot prove whether its external side effects happened. Pending and
 delivered records are bounded and profile-local.
 
+### Background subagents across a gateway restart (opt-in)
+
+Set `delegation.restart_handoff: true` to keep background subagents working
+across a graceful gateway restart (a restart stop, such as `hermes gateway
+restart` or a SIGTERM with `gateway.sigterm_restart_wait`). By default a
+restart interrupts them and the parent gets interrupted results.
+
+With the option on, a restart stop does this before the gateway stops its
+background processes:
+
+1. Each running child stops at a clean point: when it is not inside a tool
+   call, or after `delegation.restart_handoff_grace_seconds` (default 30) at
+   the latest. A tool call cut at that bound gets the result "cancelled:
+   gateway restart" in the child's transcript. A model call that was running
+   is sent again after the restart.
+2. The delegation stays in the `state.db` ledger with the state `handed_off`:
+   the children that finished keep their results, and each other child keeps
+   its stored session, `subagent_id`, goal, context, role and route. Routes
+   are stored without credentials.
+3. The child keeps its tool state, so its background processes go to the next
+   gateway with the others (`terminal.process_handoff_backends`). After the
+   restart the child can still poll them with the `process` tool.
+
+When the next gateway starts, it resumes each unfinished child from its stored
+transcript on the same route and model, under the same delegation id, with a
+message that tells the child the gateway restarted. If the process stopped
+while a tool call ran, the call gets an "interrupted by a gateway restart"
+result first, so the child sees that the call was cut. When every child is
+done, the delegation completes once and its result is delivered as usual,
+with the results of the children that had finished before the restart.
+
+A child whose stored session is missing, or whose route no longer resolves to
+the one it ran on, is reported as interrupted, as without the option. If the
+next gateway starts with the option off, the handed-off delegation is
+delivered at once as interrupted. A crash (no graceful stop) still records the
+delegation as `unknown`. Delegations started by a multiplexed secondary
+profile, and all delegations while `delegation.worktree_isolation` is on, are
+not handed off. A resumed child starts a new iteration budget, and the next
+gateway shows its progress in `/agents` but does not stream it into the
+parent's chat.
+
 ### Child background-process notifications
 
 Background processes a subagent starts (e.g. `npm ci` with
@@ -730,7 +771,7 @@ Top-level model-facing `delegate_task` calls run in the background automatically
 - Normal follow-up messages do not cancel background children, and neither does stopping the current turn: Ctrl+C, Esc, the Desktop/TUI Stop button and an ACP cancel end only the turn. The `/stop` command (gateway `/stop` — also when the session is idle after the dispatching turn ended — or CLI `/stop`) ends the session's running background delegations, and closing or resetting the owning session does the same.
 - Explicit session close/reset interrupts that session's background children. In the CLI and TUI, the gateway owns the session and the client only views it: when the last viewer exits or runs `/new` (a TUI resume switch counts too), the gateway interrupts that session's background children at once and refuses new ones for it until a viewer opens the session again. A plain detach cancels nothing: closing Desktop, a dropped connection, or exiting while another viewer is still attached leaves the work running. Background processes (`terminal(background=true)`) end when their session ends, unless they were started with `persist_on_release=true`.
 - A background child's final result (including an interrupted one) or a `notify_on_complete` process exit for a CLI, TUI, Desktop or web session runs as the parent's turn whether or not a viewer is attached, so the work carries on while your laptop sleeps, the connection drops or the tab is closed. Results for a chat you closed (exit, `/new`, or a TUI resume or branch switch) are written into that session as a note instead, and the next turn reads it (for example after `hermes chat --resume`). A watch-pattern notice, the early per-task failure notice and a manual cron run's result (`cronjob_manage(action='run')`) are also notes while no viewer is attached. A result with a failed child (an error, a timeout, a provider refusal, a stuck child a stall watchdog had to stop, or an unknown outcome after a restart) wakes the parent at most three times in a row while nobody is watching: a further failure is written as a note until you attach or send a message, so a parent that keeps re-dispatching into the same failure cannot loop. Successful results and `notify_on_complete` process exits (whatever their exit code) have no such limit. When a child failed for a reason that repeats on the same model (a safety-filter refusal `content_policy_blocked`, billing, authentication, an unknown model), the result tells the parent not to re-dispatch it unchanged: use a different model, or report it. Messaging chats have no viewers and are unchanged: their completions still start a turn.
-- A Hermes process restart does **not** resume a running child unless `delegation.auto_resume` is on. Its attempt becomes `unknown` because Hermes cannot prove which side effects happened. The child stays continuable with `action="continue"` for `delegation.resumable_ttl_hours`.
+- A Hermes process restart does **not** resume a running child unless `delegation.auto_resume` is on. Its attempt becomes `unknown` because Hermes cannot prove which side effects happened. The child stays continuable with `action="continue"` for `delegation.resumable_ttl_hours`. The exception is a graceful gateway restart with `delegation.restart_handoff` on ([Background subagents across a gateway restart](#background-subagents-across-a-gateway-restart-opt-in)).
 - A child that completed before restart but whose result was not delivered is restored and routed back through the owning session's normal checks.
 - Stopped children return a structured result (`status="interrupted"`, `exit_reason="interrupted"`) whose `summary` is the last text the child produced before the stop (the interrupt placeholder moves to `error`). The stop recurses down the spawn tree — an orchestrator child's synchronous workers are interrupted first and their partial results roll up into the child's own interrupted result — and each background unit's result re-enters the conversation right away as its normal completion notice (`Subagent Task Interrupted: …`), so nothing waits for the child to exhaust its budget.
 
@@ -811,6 +852,8 @@ delegation:
   max_iterations: 250                       # Max turns per child (default: 250)
   # max_concurrent_children: 10             # Parallel children per batch (default: 10)
   # independent_completions: false          # true = each task/group returns as it finishes (default: one message per call)
+  # restart_handoff: false                  # true = background subagents resume after a graceful gateway restart
+  # restart_handoff_grace_seconds: 30       # how long a running tool call may finish before the restart stops it
   # gateway_mode: auto                      # auto | inline | background (see Messaging chats without interim messages)
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.

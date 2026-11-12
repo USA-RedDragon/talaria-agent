@@ -240,6 +240,8 @@ def _build_child_agent(
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
+    # A child resumed after a gateway restart (tools/delegate_tool_handoff.py) keeps its stored session and id.
+    resume_session_id: Optional[str] = None,
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -329,7 +331,7 @@ def _build_child_agent(
                     ),
                     session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
                     request_overrides=request_overrides,
-                    session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
+                    session_id=resume_session_id or session_id or getattr(child_session_db, "reserved_session_id", None),
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
                     # A profile route carries that profile's identity (its SOUL.md under the bound home).
@@ -556,6 +558,7 @@ def _build_children(
             child._live_transcript_path = str(_writer.path)
         if route.report() is not None:
             child._delegate_route = route.report()
+        child._delegate_task_route = route  # what a restart handoff records (tools/delegate_tool_handoff.py)
         if live_deleg_id:
             child._delegation_id = live_deleg_id
             _ident_ref = getattr(child, "_progress_identity_ref", None)

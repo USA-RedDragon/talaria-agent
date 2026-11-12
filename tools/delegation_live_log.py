@@ -117,6 +117,18 @@ class LiveTranscriptWriter:
             self.event("user", "kickoff: " + goal_line
                        + (f" | context: {_one_line(context, _KICKOFF_MAX)}" if context else ""))
 
+    @classmethod
+    def reopen(cls, delegation_id: str, task_index: int, path: Any) -> "LiveTranscriptWriter":
+        """Append to the transcript an earlier process wrote for this task (a child resumed after a restart)."""
+        writer = cls.__new__(cls)
+        writer.delegation_id, writer.task_index = delegation_id, task_index
+        writer._lock = threading.Lock()
+        writer._stream_buf, writer._stream_len = [], 0
+        writer.path = Path(path)
+        writer._ok = writer.path.is_file()
+        writer.marker("resumed after a gateway restart")
+        return writer
+
     def event(self, role: str, text: str) -> None:
         """Append one ``HH:MM:SS role | text`` line. Single choke point: every typed
         helper funnels through here so one redaction covers everything."""

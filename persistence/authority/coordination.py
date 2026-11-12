@@ -303,6 +303,7 @@ class DelegationState(StrEnum):
     """The delegation states the ledger stores: the active and recovery states and the completion statuses."""
 
     RUNNING = "running"
+    HANDED_OFF = "handed_off"
     STALLING = "stalling"
     COMPLETED = "completed"
     ERROR = "error"
@@ -653,6 +654,18 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
         """One read: every ``running`` delegation row."""
+        ...
+
+    def mark_delegations_handed_off(self, *, delegation_ids: Sequence[DelegationId], now: float) -> None:
+        """Restart handoff: each ``running`` row of ``delegation_ids`` becomes ``handed_off`` (``updated_at`` ``now``), in one write; other rows are left alone. A ``handed_off`` row counts as in flight everywhere a ``running`` one does."""
+        ...
+
+    def record_delegation_handoff(self, *, delegation_id: DelegationId, update_task: Callable[[dict], dict], kept: JsonValue, owner_pid: int, now: float) -> Optional[bool]:
+        """In one write, while the row is ``running`` or ``handed_off`` and stamped with ``owner_pid``: the task payload becomes ``update_task(stored task)``, the result ``{results: kept, partial: true}``, the state ``handed_off``. True when written, False when another owner holds the row, None when the row is missing."""
+        ...
+
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
+        """In one write: every ``handed_off`` row (dispatch time then id) becomes ``running`` under ``owner``; returns the rows this call claimed, so two processes never both claim one."""
         ...
 
     def has_replayable_completions(self) -> bool:

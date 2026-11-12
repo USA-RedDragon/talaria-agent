@@ -446,7 +446,9 @@ def _units_of(batch: _Batch) -> list[_Batch]:
 def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
     """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
     from tools.async_delegation import dispatch_async_delegation_batch
+    from tools.delegate_tool_handoff import unit_handoff
     child_agents = [c for (_, _, c) in unit.children]
+    handoff, handoff_fn = unit_handoff(unit, slot_key or unit_id)
 
     def _interrupt():
         for c in child_agents:
@@ -466,7 +468,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
         task_transcripts={str(i): str(unit.live_writers[i].path) for i, _, _ in unit.children
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
                           and unit.live_writers[i].path is not None},
-        progress_fn=lambda: _batch_progress_token(child_agents), **routing,
+        progress_fn=lambda: _batch_progress_token(child_agents), handoff=handoff, handoff_fn=handoff_fn, **routing,
     )
 
 def _restore_parent_cancellation(unit: _Batch) -> None:

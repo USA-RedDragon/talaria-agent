@@ -131,6 +131,15 @@ def _close_child(child: Any, log_message: str) -> None:
         if callable(close):
             close()
 
+def _release_handed_off_child(child: Any) -> None:
+    """Teardown for a child stopped for a gateway restart handoff: release its clients and session handle but keep
+    its tool state (background processes, terminal) for the next gateway, and leave its session row open."""
+    with _quiet("Failed to release a handed-off child", exc_info=True):
+        child.release_clients()
+        child._end_session_on_close = False
+        child._finalize_owned_session_row()
+
+
 def _with_children_lock(parent_agent: Any, op: str, child: Any) -> None:
     """``parent_agent._active_children.<op>(child)`` under the parent's lock when it has one."""
     lock = getattr(parent_agent, "_active_children_lock", None)
@@ -892,16 +901,19 @@ class _ChildRun:
         # action='continue': the child picks up where it stopped (its last cwd, its own worktree), not the parent's.
         resumed = getattr(self.child, "_delegate_continue_workspace", None)
         resumed = resumed if isinstance(resumed, dict) else None
+        # A child resumed after a gateway restart continues in the directory it had reached.
+        resume = getattr(self.child, "_delegate_resume", None)
+        resume = resume if isinstance(resume, dict) else None
         with _quiet("Child cwd seed failed: %s"):
             from tools.terminal_tool import get_session_cwd, record_session_cwd, register_container_alias
-            parent_cwd = get_session_cwd(self.parent_task_id)
+            parent_cwd = (resume or {}).get("cwd") or get_session_cwd(self.parent_task_id)
             with child_profile_scope(self.child):
                 record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
             register_container_alias(self.child_task_id, self.parent_task_id)
 
         if resumed is not None:
             self.worktree_info = resumed.get("worktree")
-        else:
+        elif resume is None:
             self.worktree_info = _create_isolated_worktree(self.parent_agent, self.parent_task_id, self.subagent_id)
         if self.worktree_info is not None and resumed is None:
             with _quiet("worktree cwd seed failed: %s"), child_profile_scope(self.child):
@@ -1007,6 +1019,12 @@ class _ChildRun:
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        # Resumed after a gateway restart: continue the stored transcript instead of starting the goal again.
+        handoff = getattr(child, "_delegate_resume", None)
+        handoff = handoff if isinstance(handoff, dict) else {}
+        if handoff.get("history"):
+            resume = {"conversation_history": handoff["history"]}
+            user_message = handoff["message"]
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
@@ -1247,9 +1265,13 @@ class _ChildRun:
             finish()
 
     def close_resources(self) -> None:
-        """Close only after the worker exits; continuation stays blocked through the entire tail."""
+        """Close only after the worker exits; continuation stays blocked through the entire tail. A child
+        stopped for a restart handoff keeps what the next gateway resumes it with."""
         child = self.child
-        _close_child(child, "Failed to close child agent after delegation")
+        if getattr(child, "_delegate_restart_handoff", False) is True:
+            _release_handed_off_child(child)
+        else:
+            _close_child(child, "Failed to close child agent after delegation")
         # The child's execute_code kernels live exactly as long as the child (pinned against the LRU
         # cap while it runs); dispose them here so they never squat the cap after the child is gone.
         with _quiet("Failed to dispose child execute_code kernels: %s"):

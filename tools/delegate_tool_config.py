@@ -165,6 +165,20 @@ def _get_worktree_isolation() -> bool:
     working copy. Git-only and local-backend-only; otherwise silently ignored."""
     return bool(_load_config().get("worktree_isolation", False))
 
+def _get_restart_handoff() -> bool:
+    """delegation.restart_handoff (bool, default False): a graceful gateway restart hands running background
+    subagents to the next gateway, which resumes them from their stored transcripts (tools/delegate_tool_handoff.py).
+    Off = they are interrupted and their parent gets the interrupted results."""
+    return is_truthy_value(_load_config().get("restart_handoff", False))
+
+def _get_restart_handoff_grace_seconds() -> float:
+    """delegation.restart_handoff_grace_seconds (default 30): how long a restart handoff waits for each child to
+    finish its running tool call before it stops the child anyway (the call then reads as interrupted)."""
+    return _knob(
+        "restart_handoff_grace_seconds", None, lambda v: min(600.0, max(0.0, float(v))), 30.0,
+        "delegation.restart_handoff_grace_seconds=%r is not a number; using 30",
+    )
+
 def _get_max_async_children() -> int:
     """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
     dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then

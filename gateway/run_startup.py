@@ -1191,6 +1191,12 @@ class GatewayStartupMixin:
             recovered += self._recover_secondary_process_checkpoints(process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
+        # Background subagents the previous gateway handed off on a graceful restart resume here, after
+        # their background processes were reattached above (delegation.restart_handoff).
+        with _log_suppressed(logging.WARNING, "Could not resume handed-off background delegations: %s"):
+            from tools.delegate_tool_handoff import resume_handed_off_delegations
+            if resumed := resume_handed_off_delegations():
+                logger.info("Resumed %d background delegation(s) handed off by the previous gateway", resumed)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
