@@ -713,6 +713,10 @@ class GatewayConfig:
     # the profile, before it exits. A read-ahead for a next turn that never comes no longer holds the stop, nor
     # the executor quiesce (which then skipped the SessionDB close). 0 = they shut down inside the stop.
     restart_memory_shutdown_after_release_seconds: float = 0.0
+    # During a restart's after-turn wait, an interactive WebSocket may also call the read-only verbs a front end
+    # polls (subagent and process lists, delegation status, transcripts, config and model reads, the command
+    # catalog) instead of getting runtime_draining for them. False = only the wait's own verbs.
+    restart_wait_ws_reads: bool = False
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -756,7 +760,8 @@ class GatewayConfig:
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
         "restart_ticket_handover", "restart_listener_relay_close_sockets", "restart_reads_grace_seconds",
-        "restart_socket_close_delay_seconds", "restart_memory_shutdown_after_release_seconds", "loop_watchdog",
+        "restart_socket_close_delay_seconds", "restart_memory_shutdown_after_release_seconds",
+        "restart_wait_ws_reads", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
@@ -904,6 +909,7 @@ class GatewayConfig:
             restart_socket_close_delay_seconds=bounded_float("restart_socket_close_delay_seconds", 0.0, 0.0, 60.0),
             restart_memory_shutdown_after_release_seconds=bounded_float(
                 "restart_memory_shutdown_after_release_seconds", 0.0, 0.0, 600.0),
+            restart_wait_ws_reads=_coerce_bool(pick("restart_wait_ws_reads"), False),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],

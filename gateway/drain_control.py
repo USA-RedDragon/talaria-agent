@@ -134,9 +134,22 @@ RESTART_WAIT_WS_METHODS = frozenset({
 })
 
 
+# ``gateway.restart_wait_ws_reads``: read-only verbs a front end polls while it shows a chat (the hub's
+# Activity panel, transcript, settings and command menus). They change no state, so the wait may answer them
+# like the GET reads it serves over HTTP.
+RESTART_WAIT_WS_READS = frozenset({
+    "subagent.list", "subagent.tail", "subagent.roster", "process.list", "session.control.read",
+    "delegation.status", "session.transcript", "session.context_breakdown", "session.active_list",
+    "commands.catalog", "config.get", "model.options",
+})
+
+
 def ws_method_refused_while_draining(runner, method) -> bool:
     """True when an interactive WebSocket verb must be refused because *runner* is draining."""
-    return bool(getattr(runner, "_draining", False)) and method not in RESTART_WAIT_WS_METHODS
+    if not getattr(runner, "_draining", False) or method in RESTART_WAIT_WS_METHODS:
+        return False
+    reads = bool(getattr(getattr(runner, "config", None), "restart_wait_ws_reads", False))
+    return not (reads and method in RESTART_WAIT_WS_READS)
 
 _DRAIN_REQUEST_FILENAME = ".drain_request.json"
 # Drain-gated lifecycle actions complete in minutes; an hour bounds the wedge a leaked
