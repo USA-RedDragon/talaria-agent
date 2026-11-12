@@ -108,6 +108,7 @@ _TOPLEVEL_BRIDGE: tuple = (
     ("listener_start_hold_seconds", "listener_start_hold_seconds", "nested", None, None),
     ("restart_listener_relay_seconds", "restart_listener_relay_seconds", "nested", None, None),
     ("restart_listener_hold_seconds", "restart_listener_hold_seconds", "nested", None, None),
+    ("stop_trace", "stop_trace", "nested", None, None),
     ("streaming", "streaming", "dict", None, None),
     *_presence(
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",

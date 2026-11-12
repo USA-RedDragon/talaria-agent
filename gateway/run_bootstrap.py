@@ -214,6 +214,8 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     planned_stop_seen = [False]
 
     def shutdown_signal_handler(received_signal=None):
+        from gateway import stop_trace
+        stop_trace.arm(runner, f"signal {received_signal!r}")
         # Planned --replace takeover (sibling marked this PID): exit 0 so systemd won't revive us.
         def _takeover() -> bool:
             from gateway.status import consume_takeover_marker_for_self
@@ -570,6 +572,8 @@ async def _start_gateway_shutdown_tail(
     # cron_thread.join() would block the loop, so that delivery could never run — it timed out and the
     # message was silently dropped (#58818). Awaiting keeps the loop alive so the in-flight delivery
     # finishes before we tear down.
+    from gateway.stop_trace import mark as _mark
+    _mark("tail: cron and housekeeping threads")
     cron_stop.set()
     _stop_cron_provider(cron_provider)
     if not await _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
@@ -578,8 +582,10 @@ async def _start_gateway_shutdown_tail(
     await _await_thread_exit(housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT)
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
+    _mark("tail: planned-stop watcher")
     _planned_stop_watcher_stop.set()
     _planned_stop_watcher_thread.join(timeout=2)
+    _mark("tail: MCP shutdown")
 
     # Never suppressed: a raise here is a real teardown failure (it once hid a changed signature,
     # leaving every MCP connection and the shared loop up while the gateway reported a clean exit).
@@ -1277,6 +1283,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             try:
                 await runner.stop()
             finally:
+                from gateway.stop_trace import mark as _mark
+                _mark("bootstrap: shutdown tail")
                 verdict = await _start_gateway_shutdown_tail(
                     runner, _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread,
                     _planned_stop_watcher_stop, _planned_stop_watcher_thread, _signal_initiated_shutdown)
@@ -1287,7 +1295,10 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         try:
             if runner is not None:
                 from gateway.run_runtime import drain_gateway_runtime
+                from gateway.stop_trace import mark as _mark
+                _mark("bootstrap: drain_gateway_runtime")
                 await drain_gateway_runtime(runner)
+                _mark("bootstrap: final stop()")
                 # Startup may have opened adapters before an exception or an early exit verdict. The
                 # same stop path owns their writers and DB handles on every exit, but when no stop ran
                 # yet this is cleanup, not a shutdown: keep startup_failed and the crash markers.
@@ -1305,10 +1316,14 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         finally:
             if _planned_stop_watcher_stop is not None:
                 _planned_stop_watcher_stop.set()
+            from gateway import stop_trace
+            stop_trace.mark("bootstrap: control server stop")
             if _control_server is not None:
                 await _control_server.stop()
+            stop_trace.mark("bootstrap: pid file and lock release")
             remove_pid_file()
             relay_to = _listener_relay_target(runner)
             release_gateway_runtime_lock()
+            stop_trace.finish("bootstrap: lock released")
             if runner is not None and getattr(runner, "_listener_handover", None):
                 await _release_profile_then_close_listener(runner, relay_to)

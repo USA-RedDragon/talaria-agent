@@ -1698,6 +1698,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._restart_detached = detached
         self._restart_via_service = via_service
         self._restart_task_started = True
+        from gateway import stop_trace
+        stop_trace.arm(self, "restart requested")
         # Refuse new turns; keep ``_running`` True so the active turn can still deliver its final response.
         self._draining = True
         from gateway.drain_control import open_restart_wait
@@ -2371,7 +2373,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
+            from gateway.stop_trace import mark as _mark
             try:
+                _mark("stop: begin_teardown")
                 await GatewayRunner._stop_begin_teardown(self, ctx)
                 timeout = effective_stop_drain_timeout(self)
                 if timeout < self._restart_drain_timeout:
@@ -2380,17 +2384,26 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                         "timeout of %.0fs — launchd SIGKILLs past it",
                         timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                     )
+                _mark("stop: drain_active_work")
                 await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+                _mark("stop: hand_off_delegations")
                 await GatewayRunner._stop_hand_off_delegations(self, ctx)
+                _mark("stop: hand_off_processes")
                 await GatewayRunner._stop_hand_off_processes(self)
                 if ctx.timed_out:
                     await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+                _mark("stop: settle_gateway_runtime")
                 from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
                 await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
+                _mark("stop: finalize_agents_and_adapters")
                 await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
+                _mark("stop: release_runtime_state")
                 await GatewayRunner._stop_release_runtime_state(self, ctx)
+                _mark("stop: end_listener_reads")
                 await GatewayRunner._stop_end_listener_reads(self, ctx)
+                _mark("stop: quiesce_and_close_session_dbs")
                 GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+                _mark("stop: persist_exit_state")
                 await GatewayRunner._stop_persist_exit_state(self, ctx)
             finally:
                 from gateway.drain_control import HANDOVER_READS
@@ -2399,6 +2412,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 # A process bootstrap closes the handover listener only after it released the profile.
                 if not getattr(self, "_listener_outlives_stop", False):
                     await GatewayRunner.stop_handover_listener(self)
+                _mark("stop: done")
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False
@@ -2410,6 +2424,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _stop_guards = getattr(self, "_stop_loop_liveness_guards", None)
         if callable(_stop_guards):
             _stop_guards()
+        from gateway import stop_trace
+        stop_trace.arm(self, "stop()")
         if restart:
             self._restart_requested = True
             self._restart_detached = detached_restart
