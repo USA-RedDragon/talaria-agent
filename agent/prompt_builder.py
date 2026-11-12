@@ -1034,8 +1034,10 @@ def build_environment_hints() -> str:
 
 
 # Marks the runtime block after project prose for persisted-prompt cwd validation.
-RUNTIME_ENVIRONMENT_HEADING = "# Hermes runtime environment"
-RUNTIME_ENVIRONMENT_END = "<!-- End Hermes runtime environment -->"
+RUNTIME_ENVIRONMENT_HEADING = "# Runtime environment"
+RUNTIME_ENVIRONMENT_END = "<!-- End runtime environment -->"
+# The markers stored prompts carry from before the rename; readers accept both.
+LEGACY_RUNTIME_ENVIRONMENT_MARKERS = (("# Hermes runtime environment", "<!-- End Hermes runtime environment -->"),)
 
 CONTEXT_FILE_MAX_CHARS = 20_000
 CONTEXT_TRUNCATE_HEAD_RATIO = 0.7

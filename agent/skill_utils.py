@@ -290,7 +290,16 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     platform_disabled = (skills_cfg.get("platform_disabled") or {}).get(resolved_platform) if resolved_platform else None
     if platform_disabled is not None:
         disabled |= _normalize_string_set(platform_disabled)
-    return disabled - ESSENTIAL_SKILLS
+    return disabled - essential_skills()
+
+
+def essential_skills() -> frozenset:
+    """``ESSENTIAL_SKILLS``, or none when ``agent.product_help_guidance`` is false: the prompt paragraph that
+    points at the hermes-agent skill is then left out, so the skill may be disabled like any other."""
+    agent_cfg = _load_raw_config().get("agent")
+    if isinstance(agent_cfg, dict) and agent_cfg.get("product_help_guidance", True) is False:
+        return frozenset()
+    return ESSENTIAL_SKILLS
 
 
 def parse_config_string_list(value) -> list[str]:

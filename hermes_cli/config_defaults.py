@@ -175,6 +175,9 @@ DEFAULT_CONFIG = {
         # read-only commands) into one batched turn; the runtime already runs them concurrently. ~70
         # cached tokens. False disables.
         "parallel_tool_call_guidance": True,
+        # Prompt paragraph that points the model at the Hermes docs (or the hermes-agent skill) for questions
+        # about Hermes itself. False drops it, both variants, and lets skills.disabled list hermes-agent.
+        "product_help_guidance": True,
         # Toolchain probe: surfaces Python/pip/uv/PEP-668 state in the system prompt only when
         # something non-default is detected (no pip module, pip/python mismatch, PEP 668 without
         # uv); zero tokens when clean. Skipped for docker/modal/ssh backends (own probe).

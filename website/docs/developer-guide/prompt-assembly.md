@@ -46,7 +46,7 @@ provider cache reuses. A session with no workspace snapshot keeps its trailing g
 tier; the runtime environment block always ends the volatile tier.
 
 Consequence for stored prompts: `_stored_prompt_matches_runtime()` (`agent/conversation_loop.py`) reads
-the first host-info paragraph after the rendered `# Hermes runtime environment` boundary, with a
+the first host-info paragraph after the rendered `# Runtime environment` boundary (or the `# Hermes runtime environment` one older stored prompts carry), with a
 closing marker at the absolute end distinguishing this layout from legacy prose quoting the heading.
 The runtime boundary follows all project, operator, memory and plugin text, so examples in those
 blocks do not masquerade as the runtime cwd. Model/provider are read before the runtime boundary,
