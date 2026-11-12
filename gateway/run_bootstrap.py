@@ -716,23 +716,80 @@ STANDBY_MARKER = "gateway.standby"
 _RUNTIME_LOCK_PREWARM_MODULES = (
     "gateway.run_runtime", "gateway.run_startup", "gateway.run_api", "gateway.run_adapters",
     "gateway.session_authorities", "run_agent", "model_tools", "tui_gateway.server",
+    # What the boot after the lock imports on its way to READY, by the module that pulls each subtree in.
+    "gateway.session_authority", "gateway.session_bot", "gateway.session_hosted_controls",
+    "gateway.session_hosted_service", "gateway.session_viewer_close", "gateway.hosted_room_discussion",
+    "gateway.control_socket", "gateway.lifecycle_ledger", "gateway.channel_directory", "gateway.delivery_ledger",
+    "gateway.shutdown_flush", "gateway.restart_notice", "gateway.cron_store_notices", "gateway.run_heartbeat_restore",
+    "gateway.runtime_downgrade_exit", "gateway.scale_to_zero", "cron.scheduler_thread", "cron.scheduler_provider",
+    "tui_gateway.hosted_room_service", "tools.tool_search_catalog", "tools.mcp_tool", "tools.read_extract",
+    "tools.skills_sync", "tools.connectors.gateway.bridge", "hermes_cli.tools_config", "hermes_cli.model_switch",
+    "hermes_cli.observability.relay_shared_metrics", "hermes_cli.nous_auth_keepalive", "hermes_platform.declaration",
+    "agent.monitoring.gateway_health_export",
 )
 
 
-def _prewarm_before_runtime_lock() -> None:
+def _prewarm_platform_adapters(config) -> None:
+    """Import the module of each enabled built-in platform adapter (the API server's pulls in aiohttp)."""
+    import importlib
+    from gateway.run import _BUILTIN_ADAPTERS
+    for platform, platform_config in (getattr(config, "platforms", None) or {}).items():
+        spec = _BUILTIN_ADAPTERS.get(platform)
+        if spec is not None and getattr(platform_config, "enabled", False):
+            try:
+                importlib.import_module(f"gateway.platforms.{spec[0]}")
+            except Exception:
+                logger.debug("Prewarm import of the %s adapter failed", spec[0], exc_info=True)
+
+
+def _prewarm_listener_server() -> None:
+    """Build and load (never bind) the gateway listener's server config: uvicorn imports its server,
+    supervisors and protocol implementations there."""
+    from gateway.run import get_hermes_home
+    from gateway.run_api import _listener_gate
+    from gateway.webapp_listener import listener_plan
+    from hermes_cli.web_server_lifecycle import build_listener_server
+
+    async def app(scope, receive, send):  # never served
+        return None
+
+    host, port, webapp, _reason = listener_plan(get_hermes_home())
+    config, _server = build_listener_server(app, host, port, auth_required=bool(_listener_gate(host, webapp)[0]),
+                                            timeout_graceful_shutdown=5, lifespan="off")
+    config.load()
+
+
+def _prewarm_read_caches(config) -> None:
+    """Fill the caches of bundled files the boot after the lock fills anyway: the platform
+    access-policy manifests (the startup policy check itself, which only reads). Nothing read from the
+    profile is cached here: the gateway that owns it may still change it."""
+    if config is not None:
+        from gateway.run import _own_policy_open_startup_violation
+        _own_policy_open_startup_violation(config)
+
+
+def _prewarm_before_runtime_lock(config=None) -> None:
     """Imports and plugin discovery that the boot after the lock runs anyway (the dashboard too when
-    the listener mounts it before it serves), done while another gateway still owns the profile so
-    the takeover after it exits is short. Opens no profile store."""
+    the listener mounts it before it serves, the adapters of the enabled built-in platforms and the
+    listener's server), done while another gateway still owns the profile so the takeover after it
+    exits is short, plus the caches of bundled files it fills. Opens no profile store and caches
+    nothing read from it."""
     import importlib
     for name in _RUNTIME_LOCK_PREWARM_MODULES:
         try:
             importlib.import_module(name)
-        except Exception:
+        except (Exception, SystemExit):  # the boot after the lock reports it
             logger.debug("Prewarm import of %s failed", name, exc_info=True)
+    for step in (lambda: _prewarm_platform_adapters(config), _prewarm_listener_server,
+                 lambda: _prewarm_read_caches(config)):
+        try:
+            step()
+        except (Exception, SystemExit):  # the boot after the lock reports it
+            logger.debug("Prewarm step failed", exc_info=True)
     try:
         from hermes_cli.plugins import discover_plugins
         discover_plugins()
-    except Exception:
+    except (Exception, SystemExit):
         logger.debug("Prewarm plugin discovery failed", exc_info=True)
     try:
         from gateway.run import get_hermes_home
@@ -777,7 +834,7 @@ def _remove_predecessor_pid_file() -> None:
         path.unlink(missing_ok=True)
 
 
-async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> Optional[float]:
+async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, config=None) -> Optional[float]:
     """``gateway.runtime_lock_wait_seconds``: a standby gateway (the new pod of a rolling update on a
     shared volume) warms up, then waits for the gateway that owns the profile to exit instead of
     exiting 1, and takes over within one poll of it. When the wait runs out the boot goes on and
@@ -791,7 +848,7 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> 
     homes = [launch_home, *(home for _, home in profile_homes)]
     started = time.monotonic()
     deadline = started + wait_s
-    _prewarm_before_runtime_lock()
+    _prewarm_before_runtime_lock(config)
     marker = launch_home / STANDBY_MARKER
     waited = False
     try:
@@ -1064,7 +1121,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     lock_wait_s = float(getattr(resolved_config, "runtime_lock_wait_seconds", 0) or 0)
     took_over_after_s = None
     if lock_wait_s > 0:
-        took_over_after_s = await _start_gateway_wait_for_runtime_lock(profile_homes, lock_wait_s)
+        took_over_after_s = await _start_gateway_wait_for_runtime_lock(profile_homes, lock_wait_s,
+                                                                       config=resolved_config)
     if not _start_gateway_reserve_profiles(profile_homes):
         return False
     # Freeze discovery: later profile additions must restart and reserve before opening stores.

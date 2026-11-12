@@ -16,7 +16,7 @@ def home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr("gateway.run.get_hermes_home", lambda: home)
-    monkeypatch.setattr(run_bootstrap, "_prewarm_before_runtime_lock", lambda: None)
+    monkeypatch.setattr(run_bootstrap, "_prewarm_before_runtime_lock", lambda config=None: None)
     monkeypatch.setattr(run_bootstrap, "RUNTIME_LOCK_POLL_S", 0.02)
     yield home
     process_ownership.close()
@@ -102,7 +102,7 @@ async def test_standby_also_waits_out_the_predecessor_host_lock(home, monkeypatc
 
 def test_prewarm_runs_before_the_wait(home, monkeypatch):
     calls = []
-    monkeypatch.setattr(run_bootstrap, "_prewarm_before_runtime_lock", lambda: calls.append("prewarm"))
+    monkeypatch.setattr(run_bootstrap, "_prewarm_before_runtime_lock", lambda config=None: calls.append("prewarm"))
     monkeypatch.setattr(run_bootstrap, "_host_lock_held_by_predecessor", lambda _home: False)
     asyncio.run(run_bootstrap._start_gateway_wait_for_runtime_lock([], 1))
     assert calls == ["prewarm"]
@@ -239,3 +239,42 @@ async def test_wait_reports_how_long_it_waited_for_the_caller_to_log(home, monke
     owner.close()
     waited = await asyncio.wait_for(waiter, 5)
     assert waited is not None and waited >= 0.2
+
+
+def test_prewarm_covers_what_the_boot_after_the_lock_repeats(tmp_path, monkeypatch):
+    """The enabled built-in adapter's module, the listener's server stack and the bundled policy
+    manifests are ready before the lock; nothing in the profile is opened, written or cached (the
+    display language and the models.dev catalog are the profile's and may change until takeover)."""
+    import sys
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+    calls = []
+    monkeypatch.setattr("agent.i18n.t", lambda key, **kw: calls.append("i18n") or key)
+    monkeypatch.setattr("gateway.run._own_policy_open_startup_violation", lambda config: calls.append("policy"))
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev",
+                        lambda force_refresh=False, *, allow_network=True: calls.append(("models_dev", allow_network)))
+    loaded = []
+    import uvicorn
+    real_load = uvicorn.Config.load
+    monkeypatch.setattr(uvicorn.Config, "load", lambda self: loaded.append((self.host, self.port)) or real_load(self))
+    config = GatewayConfig(platforms={Platform.API_SERVER: PlatformConfig(enabled=True)})
+    before = set(tmp_path.rglob("*"))
+    run_bootstrap._prewarm_before_runtime_lock(config)
+    assert "gateway.platforms.api_server" in sys.modules
+    assert loaded == [("127.0.0.1", 0)]
+    assert calls == ["policy"]
+    assert not (tmp_path / "state.db").exists()
+    assert {p for p in set(tmp_path.rglob("*")) - before if p.suffix in {".db", ".lock"}} == set()
+
+
+def test_prewarm_skips_the_adapter_of_a_disabled_platform(monkeypatch):
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    imported = []
+    import importlib
+    real = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name, package=None: imported.append(name) or real(name))
+    run_bootstrap._prewarm_platform_adapters(GatewayConfig(platforms={Platform.WEBHOOK: PlatformConfig(enabled=False)}))
+    run_bootstrap._prewarm_platform_adapters(None)
+    assert imported == []
