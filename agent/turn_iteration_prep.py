@@ -178,7 +178,13 @@ def prepare_iteration(
     # break the prompt cache — same contract as apply_pending_steer_to_tool_results).
     _pre_api_steer = agent._drain_pending_steer()
     if _pre_api_steer:
-        _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer)
+        _turn_idx = None
+        if user_message is not None:
+            _turn_idx = current_turn_user_idx
+            if not _anchors_current_turn(messages, _turn_idx, user_message):
+                from agent.turn_context import reanchor_current_turn_user_idx
+                _turn_idx = reanchor_current_turn_user_idx(messages, user_message)
+        _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer, turn_user_idx=_turn_idx)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.
@@ -281,10 +287,14 @@ def _previous_tool_round(messages: Any) -> list:
     return []
 
 
-def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str) -> None:
-    """Append the steer marker as a standalone user row after the newest tool message; with no
-    tool message, put the text back so the post-tool-execution drain delivers it later."""
-    for _si in range(len(messages) - 1, -1, -1):
+def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str,
+                                           turn_user_idx: Any = None) -> None:
+    """Append the steer marker as a standalone user row after the newest tool message of this turn
+    (after ``turn_user_idx``, this turn's user row); with none yet, put the text back so the
+    post-tool-execution drain delivers it later. A tool message before the turn's user row belongs
+    to an earlier turn: a steer placed there reads as replayed history, not as a new message."""
+    _stop = turn_user_idx if isinstance(turn_user_idx, int) and turn_user_idx >= 0 else -1
+    for _si in range(len(messages) - 1, _stop, -1):
         _sm = messages[_si]
         if isinstance(_sm, dict) and _sm.get("role") == "tool":
             from agent.prompt_builder import steer_user_row

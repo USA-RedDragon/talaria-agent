@@ -756,7 +756,47 @@ class TestPreApiCallSteerDrain:
         assert "focus on error handling" in messages[-1]["content"]
         assert agent._pending_steer is None
 
+    def test_pre_api_drain_never_lands_in_an_earlier_turn(self):
+        """A steer drained before the turn's first tool result waits for the post-tool drain,
+        with its ticket: a tool row before the turn's prompt belongs to an earlier turn, and a
+        steer placed there reads as replayed history."""
+        from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
 
+        agent = _bare_agent()
+        messages = [
+            {"role": "user", "content": "earlier turn"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc1", "function": {"name": "terminal", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "content": "ok", "tool_call_id": "tc1"},
+            {"role": "assistant", "content": "earlier reply"},
+            {"role": "user", "content": "this turn"},
+        ]
+        before = [dict(m) for m in messages]
+        agent.steer("also do this", ticket="adm-1")
+        _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer(), turn_user_idx=4)
+        assert messages == before
+        assert agent._pending_steer == "also do this"
+        assert agent.withdraw_steer("adm-1") is True
+
+    def test_pre_api_drain_lands_after_a_tool_result_behind_an_earlier_steer(self):
+        from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
+        from agent.prompt_builder import steer_user_row
+
+        agent = _bare_agent()
+        messages = [
+            {"role": "user", "content": "this turn"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc1", "function": {"name": "terminal", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "content": "ok", "tool_call_id": "tc1"},
+            steer_user_row("first"),
+        ]
+        agent.steer("second")
+        _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer(), turn_user_idx=0)
+        assert messages[3]["role"] == "user" and "second" in messages[3]["content"]
+        assert "first" in messages[4]["content"]
+        assert agent._pending_steer is None
 
 
 class TestSteerMarkerContract:
