@@ -232,7 +232,14 @@ def _notice_lines(results) -> list[str]:
     return ["", *notice] if notice else []
 
 
-def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_goal: bool) -> list[str]:
+def _ran_on_line(entry: dict) -> str | None:
+    """``Ran on route <label>: <model> via <provider>.`` for a result that names what its child ran on."""
+    ran_on = entry.get("ran_on")
+    return f"Ran on {ran_on}." if isinstance(ran_on, str) and ran_on else None
+
+
+def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_goal: bool,
+              with_model: bool = True) -> list[str]:
     """Shared preamble: title, intro, blank, dispatch time, [goal], context/toolsets, role+model."""
     lines = [title, intro, ""]
     dispatched_at = evt.get("dispatched_at")
@@ -245,7 +252,7 @@ def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_go
         lines.append(f"Context you provided: {evt['context']}")
     if evt.get("toolsets"):
         lines.append(f"Toolsets: {', '.join(evt['toolsets'])}")
-    lines.append(f"Role: {evt.get('role') or 'leaf'}" + (f"   Model: {evt['model']}" if evt.get("model") else ""))
+    lines.append(f"Role: {evt.get('role') or 'leaf'}" + (f"   Model: {evt['model']}" if with_model and evt.get("model") else ""))
     return lines
 
 
@@ -262,6 +269,7 @@ def _format_task_failure_notice(evt: dict, deleg_id: str) -> str:
         "warning so you can re-dispatch or investigate now instead of then.",
         f"Task: {goal}" if goal else "",
         f"Status: {r.get('status', '?')}   Duration: {r.get('duration_seconds', '?')}s" + (f"\nError: {err}" if err else ""),
+        _ran_on_line(r) or "",
     ]
     if r.get("live_transcript"):
         lines.append(f"Live transcript: {r['live_transcript']}")
@@ -292,6 +300,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     n, n_unit = len(goals) or len(results), len(results) or len(goals)
     group = evt.get("group")
     unit = f"group '{group}' ({n_unit} subagent(s))" if group is not None else f"{n_unit} subagent(s)"
+    # Each task names its own route below; the unit's one model would misreport a batch on several routes.
+    per_task_routes = bool(results) and all(_ran_on_line(r) for r in results)
     lines = _preamble(
         evt,
         f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
@@ -299,7 +309,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         "below. Any other units from the same delegate_task call report separately as they finish. You may have "
         "moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting "
         "on siblings, end your turn after acting on this one.",
-        completed_at, with_goal=False)
+        completed_at, with_goal=False, with_model=not per_task_routes)
     lines[-1] += f"   Total duration: {evt.get('total_duration_seconds', evt.get('duration_seconds', '?'))}s"
     lines += _recovery_lines(evt)
     if evt.get("stalled_after_quiet_seconds") is not None and any(r.get("status") in _STOPPED for r in results):
@@ -321,6 +331,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
                   + (f", {r['duration_seconds']}s" if r.get("duration_seconds") is not None else "")
                   + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else ""))
         lines += ["", header + ") ---"]
+        if ran_on := _ran_on_line(r):
+            lines.append(ran_on)
         if r_status in _DONE and r_summary:
             if r_truncated:
                 lines.append(_TRUNCATED_SUMMARY_NOTE)
@@ -376,7 +388,9 @@ def _format_async_delegation(evt: dict) -> str:
         "A background subagent you dispatched earlier has finished. You may "
         "have moved on since dispatching it; the full task source is below so "
         "you can act on the result or re-dispatch if things have changed.",
-        completed_at, with_goal=True)
+        completed_at, with_goal=True, with_model=not _ran_on_line(evt))
+    if ran_on := _ran_on_line(evt):
+        lines.append(ran_on)
     lines += _notice_lines([evt]) + [
         f"Status: {status}" + (f"   API calls: {evt['api_calls']}" if evt.get("api_calls") is not None else "")
         + f"   Duration: {evt.get('duration_seconds', '?')}s"

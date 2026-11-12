@@ -1068,6 +1068,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         payload = {
             "summary": result.get("summary"), "error": result.get("error"),
             **({"api_calls": result["api_calls"]} if result.get("api_calls") is not None else {}),
+            **({"ran_on": result["ran_on"]} if result.get("ran_on") else {}),
             "duration_seconds": result.get("duration_seconds", round(completed_at - dispatched_at, 2))}
     evt = {
         "type": "async_delegation", "delegation_id": record.get("delegation_id"),

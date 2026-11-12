@@ -167,6 +167,8 @@ def test_labelled_route_result_reports_what_the_child_ran_on():
     assert _fabricated_entry(1, "error", "boom", local)["route"] == {
         "backend": "route-fields", "label": "local", "provider": "custom", "model": "qwen3-local",
         "reasoning_effort": "none", "service_tier": "normal"}
+    assert entry["ran_on"] == "route deep: gpt-6-astra via openai-codex"
+    assert _fabricated_entry(1, "error", "boom", local)["ran_on"] == "route local: qwen3-local via custom"
 
 
 def test_every_backend_routed_result_names_its_backend_and_the_default_keeps_its_shape():
@@ -182,8 +184,19 @@ def test_every_backend_routed_result_names_its_backend_and_the_default_keeps_its
     _, _, (routed,) = _spawn([{**LOCAL, "reasoning_effort": "high"}])
     assert entry_of(routed)["route"] == {"backend": "route-fields", "provider": "custom", "model": "qwen3-local",
                                          "reasoning_effort": "high", "service_tier": "normal"}
+    assert entry_of(routed)["ran_on"] == "the default subagent route: qwen3-local via custom"
     _, _, (plain,) = _spawn([None], cfg=LOCAL, provider=get_active_provider({}))
-    assert "route" not in entry_of(plain)
+    assert "route" not in entry_of(plain) and "ran_on" not in entry_of(plain)
+
+
+def test_ran_on_names_a_fallback_provider_that_took_over():
+    from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+
+    _, _, (child,) = _spawn([{**LOCAL, "label": "local"}])
+    child.provider, child.model, child._fallback_activated = "openrouter", "qwen/qwen3-coder", True
+    entry = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
+                                _SchemaOutcome(None, None, [], 0))
+    assert entry["ran_on"] == "route local: qwen/qwen3-coder via openrouter (a fallback provider took over)"
 
 
 def test_an_inherited_fast_tier_is_reported_as_what_ran():
