@@ -130,6 +130,26 @@ class RuntimeMetaMixin:
             if staged.authority["meta"].get(DEFERRED_PICK_PREFIX + session_id) == stored:
                 del staged.authority["meta"][DEFERRED_PICK_PREFIX + session_id]
 
+    def superseded_pick_tokens(self, session_id: str) -> tuple[str, ...]:
+        stored = self._state().snapshot["meta"].get("gateway.superseded_pick.v1." + session_id)
+        return tuple(json.loads(stored)) if stored else ()
+
+    def settle_deferred_pick(self, epoch: int, *, session_id: str, settle: Any) -> None:
+        slot_key, tokens_key = DEFERRED_PICK_PREFIX + session_id, "gateway.superseded_pick.v1." + session_id
+        with self._state().transaction() as staged:
+            meta = staged.authority["meta"]
+            self._state().require_epoch(staged.authority, epoch)
+            stored = meta.get(slot_key)
+            slot, tokens = settle(stored, list(json.loads(meta[tokens_key])) if tokens_key in meta else [])
+            if slot is None:
+                meta.pop(slot_key, None)
+            elif slot != stored:
+                meta[slot_key] = slot
+            if tokens:
+                meta[tokens_key] = json.dumps(list(tokens))
+            else:
+                meta.pop(tokens_key, None)
+
     def mark_deferred_pick_asked(self, session_id: str, *, stored: str, confirm: str) -> None:
         try:
             value = canonical_json({**json.loads(stored), "awaiting_confirm": confirm})

@@ -1156,6 +1156,13 @@ hosted_rooms:
 # tool is cut short). When the turn makes no further tool call, the result
 # runs or is noted after the turn as before.
 #
+# A model pick made while a turn runs waits for the turn boundary, where a
+# guarded one (cost, data policy, large context) is asked and stays stored.
+# newest_pick_supersedes: true lets a later pick settle it: a later pick that
+# is asked replaces it (a viewer that attaches is asked about the newest), one
+# that is refused or resets to the default clears it, and the confirmation of
+# a replaced or cleared pick is refused. false (default) leaves it stored.
+#
 # An ACP editor's session list (session/list) offers only sessions an editor
 # started (acp_list_sources: [acp]). Add tui, gui (Desktop) or cli to also offer
 # the chats those surfaces started, so the editor can open them too.
@@ -1170,6 +1177,7 @@ hosted_rooms:
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
 #   mid_turn_subagent_results: false
+#   newest_pick_supersedes: false
 #   acp_list_sources: [acp]
 
 # Optional direct endpoint for autonomous Bot Mode rooms spanning gateways.

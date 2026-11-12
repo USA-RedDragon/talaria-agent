@@ -9,7 +9,7 @@ Each verb converts its typed parameters to its body's arguments, runs one body (
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from persistence.authority.admissions import GateRefusal
@@ -172,6 +172,14 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             stored = _runtime_picks.deferred_pick(self._store.holder(), session_id)
         return None if stored is None else StoredDeferredPick(pick=json.loads(stored), stored=stored)
+
+    def superseded_pick_tokens(self, session_id: str) -> tuple[str, ...]:
+        with refused():
+            return _runtime_picks.superseded_pick_tokens(self._store.holder(), session_id)
+
+    def settle_deferred_pick(self, epoch: int, *, session_id: str, settle: Callable[[str | None, list[str]], tuple[str | None, list[str]]]) -> None:
+        with refused():
+            _runtime_picks.settle_deferred_pick(self._store.holder(), epoch=epoch, session_id=session_id, settle=settle)
 
     def prepare_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams) -> dict[str, Any] | SessionRuntimeState:
         with refused():

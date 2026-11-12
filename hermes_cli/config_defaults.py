@@ -2306,6 +2306,10 @@ DEFAULT_CONFIG = {
         # A background subagent's result that arrives while its local session's turn runs rides that turn's next
         # tool result instead of waiting behind the turn; it goes back to the queue when no tool result takes it.
         "mid_turn_subagent_results": False,
+        # A model pick settles the pick still stored for its session (made while a turn ran, or asked at the
+        # turn boundary): one that is asked replaces it, one that is refused or resets to the default clears
+        # it, and the confirm token of a replaced or cleared pick is refused. false = the stored pick stays.
+        "newest_pick_supersedes": False,
     },
     # First-touch onboarding hints (agent/onboarding.py), each latched under `seen` once shown.
     "onboarding": {

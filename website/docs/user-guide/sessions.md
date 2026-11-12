@@ -1288,6 +1288,25 @@ or is stopped first, the result goes back to its place in the queue and runs
 or is noted after the turn as before. Only a result dispatched from the same
 conversation is handed over; an idle session is unchanged.
 
+**Stale model picks.** A model pick made while a turn runs is kept until the
+turn ends. If its target is guarded (cost, data policy or a large context), it
+is then asked and stays stored, and a viewer that attaches later is asked
+again. By default a later pick that is itself asked or refused leaves that
+stored pick in place, so the next viewer is asked about the older model, whose
+confirmation still applies it. Set `sessions.newest_pick_supersedes: true` so
+each newer pick settles it:
+
+```yaml
+sessions:
+  newest_pick_supersedes: true
+```
+
+A later pick that is asked replaces the stored one, so a viewer is asked about
+the newest. A later pick that is refused (the model does not resolve) or resets
+to the default clears it. The confirmation of a replaced or cleared pick is
+refused with `pick_superseded`. A pick that applies or is deferred already
+replaced it. A level set with `/reasoning` is not part of this.
+
 ### Oversized-Transcript Guards
 
 Two limits stop a runaway transcript from being loaded into memory all at once

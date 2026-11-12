@@ -8,7 +8,7 @@ Owner checks arrive as data: ``live_guard`` is the gateway's runtime-coordinatio
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
@@ -559,6 +559,14 @@ class SessionRuntimeRepository(Protocol):
 
     def replace_deferred_pick(self, session_id: str, *, stored: str, pick: Mapping[str, Any]) -> str:
         """Store ``pick`` in canonical JSON as the slot while it still holds exactly ``stored``, and return that text whether or not it was stored: the caller's next compare token (gateway/session_deferred_pick.py:119-125). No epoch fence; an unencodable pick is ``invalid_params``."""
+        ...
+
+    def superseded_pick_tokens(self, session_id: str) -> tuple[str, ...]:
+        """``sessions.newest_pick_supersedes``: the confirm tokens of the session's picks a newer pick replaced or cleared, oldest first; ``()`` when none."""
+        ...
+
+    def settle_deferred_pick(self, epoch: int, *, session_id: str, settle: Callable[[str | None, list[str]], tuple[str | None, list[str]]]) -> None:
+        """One write under the epoch fence: ``settle(stored slot text or None, superseded tokens)`` returns ``(slot, tokens)``; the slot is stored as given (None deletes it, the same text leaves it), the tokens replace the list (empty deletes it)."""
         ...
 
     def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any]) -> dict[str, Any]:

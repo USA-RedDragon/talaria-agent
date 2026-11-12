@@ -11,6 +11,9 @@ from functools import partial
 
 from gateway.session_messaging_picks import CHAT_PICKS, is_chat_pick
 from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.session_pick_supersede import (
+    refuse_superseded_confirm, settle_newer_pick, stored_pick, supersede_enabled,
+)
 from persistence.core.errors import MUTATION_GUARD_REFUSALS, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -131,16 +134,29 @@ async def _owned_mutation(authority, actor, ref, params):
             result = await _mutate_session(authority, actor, ref, params, commit_lock=live.mutation_lock, owner=owner)
     else:
         async with live.mutation_lock:
+            supersede = params.get('operation') == 'model' and await asyncio.to_thread(supersede_enabled, authority)
+            before = None
+            if supersede:
+                await asyncio.to_thread(refuse_superseded_confirm, authority, ref.session_id, params.get('payload'))
+                before = await asyncio.to_thread(stored_pick, authority, ref.session_id)
             try:
                 result = await _mutate_session(authority, actor, ref, params, owner=owner)
             except (AuthorityRefusal, *MUTATION_GUARD_REFUSALS) as exc:
                 # A pick on a running session is for the next turn (the running turn keeps its route).
                 if (params.get('operation') not in {'model', 'reasoning'}
                         or getattr(exc, 'reason', 'session_busy') != 'session_busy'):
+                    if before is not None and isinstance(exc, AuthorityRefusal):
+                        await asyncio.to_thread(settle_newer_pick, authority, actor, ref, params, before, exc)
                     raise
                 from gateway.session_deferred_pick import defer_pick
                 # Its own BEGIN IMMEDIATE: off the loop, like the receipt commit.
-                return await asyncio.to_thread(defer_pick, authority, actor, ref, params)
+                result = await asyncio.to_thread(defer_pick, authority, actor, ref, params)
+                if before is not None:
+                    await asyncio.to_thread(settle_newer_pick, authority, actor, ref, params, before, result)
+                return result
+            if supersede and isinstance(result, dict) and (
+                    before is not None or result.get('status') == 'confirmation_required'):
+                await asyncio.to_thread(settle_newer_pick, authority, actor, ref, params, before, result)
     if params.get('operation') in {*_POLICY, 'compress', 'reset'} and not is_chat_pick(live, params['operation']):
         authority._schedule(ref)
     return result

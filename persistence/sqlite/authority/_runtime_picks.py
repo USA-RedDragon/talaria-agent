@@ -284,3 +284,37 @@ def mark_deferred_pick_asked(holder, session_id, stored, confirm):
     holder._execute_write(lambda conn: conn.execute(
         'UPDATE state_meta SET value=? WHERE key=? AND value=?',
         (value, DEFERRED_PICK_PREFIX + session_id, stored)))
+
+
+SUPERSEDED_PICK_PREFIX = 'gateway.superseded_pick.v1.'
+
+
+def superseded_pick_tokens(holder, session_id):
+    """The confirm tokens of the session's replaced or cleared picks, oldest first."""
+    with holder._read_ctx() as conn:
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (SUPERSEDED_PICK_PREFIX + session_id,)).fetchone()
+    return tuple(json.loads(row[0])) if row else ()
+
+
+def settle_deferred_pick(holder, *, epoch, session_id, settle):
+    """One write: ``settle(stored slot or None, tokens)`` returns ``(slot, tokens)``; ``slot`` is the text to keep
+    (the same text leaves the row alone), None deletes it; an empty ``tokens`` deletes the token list."""
+    key, tokens_key = DEFERRED_PICK_PREFIX + session_id, SUPERSEDED_PICK_PREFIX + session_id
+
+    def write(conn):
+        _epoch(conn, epoch)
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        stored = row[0] if row else None
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (tokens_key,)).fetchone()
+        slot, tokens = settle(stored, list(json.loads(row[0])) if row else [])
+        if slot is None:
+            conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+        elif slot != stored:
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                         (key, slot))
+        if tokens:
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                         (tokens_key, json.dumps(list(tokens))))
+        else:
+            conn.execute('DELETE FROM state_meta WHERE key=?', (tokens_key,))
+    holder._execute_write(write)
