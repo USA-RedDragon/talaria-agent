@@ -320,6 +320,28 @@ class InterruptControlMixin:
         self._turn_user_intervened = True
         return True
 
+    def request_tool_yield(self, tool_call_id: Optional[str] = None) -> int:
+        """Ask the running tool workers to yield: a foreground terminal command hands its live
+        process to the background registry and returns; other tools ignore the request. With
+        ``tool_call_id`` only the worker running that call is asked. Returns how many workers were
+        asked (0 when no tool batch is executing or no worker runs that call)."""
+        if not getattr(self, "_executing_tools", False):
+            return 0
+        tracker = getattr(self, "_tool_worker_threads", None)
+        tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
+        if tracker is None or tracker_lock is None:
+            return 0
+        with tracker_lock:
+            if tool_call_id is None:
+                worker_tids = list(tracker)
+            else:
+                call_ids = getattr(self, "_tool_worker_call_ids", None)
+                call_ids = call_ids if isinstance(call_ids, dict) else {}
+                worker_tids = [tid for tid in tracker if call_ids.get(tid) == tool_call_id]
+        for tid in worker_tids:
+            _request_yield(tid)
+        return len(worker_tids)
+
     def redirect(self, text: str) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
@@ -350,13 +372,7 @@ class InterruptControlMixin:
         if getattr(self, "_executing_tools", False):
             accepted = self.steer(cleaned)
             if accepted:
-                tracker = getattr(self, "_tool_worker_threads", None)
-                tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
-                if tracker is not None and tracker_lock is not None:
-                    with tracker_lock:
-                        worker_tids = list(tracker)
-                    for tid in worker_tids:
-                        _request_yield(tid)
+                self.request_tool_yield()
             return accepted
 
         _model_active = getattr(self, "_model_request_active", None)

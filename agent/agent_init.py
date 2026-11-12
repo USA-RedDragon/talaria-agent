@@ -444,6 +444,8 @@ _CONTROL_STATE: dict[str, Any] = {
     # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
     "_tool_worker_threads": set,
     "_tool_worker_threads_lock": threading.Lock,
+    # Worker tid -> the tool_call_id it runs, so a yield request can target one call.
+    "_tool_worker_call_ids": dict,
     # Subagent delegation: depth (0 = top-level) and running children (interrupt propagation).
     "_delegate_depth": 0,
     "_active_children": list,

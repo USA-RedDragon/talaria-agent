@@ -272,3 +272,26 @@ def test_dict_error_result_reaches_the_model_from_a_concurrent_worker(monkeypatc
     (tool_msg,) = [m for m in messages if m.get("role") == "tool"]
     assert "thread did not return a result" not in str(tool_msg["content"])
     agent._invoke_tool.assert_called_once()
+
+
+def test_concurrent_workers_record_their_tool_call_id(monkeypatch):
+    """Each worker maps its tid to the call it runs while it runs it, so a yield request
+    (``session.background_tool`` with ``tool_call_id``) reaches exactly that worker."""
+    agent = _make_agent(monkeypatch)
+    agent._tool_worker_call_ids = {}
+    agent._tool_guardrails = MagicMock()
+    agent._tool_guardrails.before_call = lambda name, args: MagicMock(allows_execution=True)
+    seen = {}
+
+    def _invoke(name, args, task_id, call_id, **kw):
+        with agent._tool_worker_threads_lock:
+            seen[call_id] = agent._tool_worker_call_ids.get(threading.current_thread().ident)
+        return json.dumps({"ok": name})
+
+    agent._invoke_tool = MagicMock(side_effect=_invoke)
+    msg = _FakeAssistantMsg([_FakeToolCall("tool_a", "tc_a"), _FakeToolCall("tool_b", "tc_b")])
+
+    agent._execute_tool_calls_concurrent(msg, [], "test_task")
+
+    assert seen == {"tc_a": "tc_a", "tc_b": "tc_b"}
+    assert agent._tool_worker_call_ids == {} and agent._tool_worker_threads == set()

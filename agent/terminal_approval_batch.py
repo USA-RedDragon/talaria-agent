@@ -78,7 +78,7 @@ class _TerminalSlot:
         pc, batch = self.parsed, self.batch
         ref = pc.ref(batch.task_id)
         try:
-            with te._registered_tool_worker(batch.agent) as tid:
+            with te._registered_tool_worker(batch.agent, ref.call_id) as tid:
                 self.tids.append(tid)
                 self.check_cancelled()
                 dispatch = te._resolve_sequential_dispatch(batch.agent, ref, batch.messages)
@@ -160,14 +160,15 @@ def bind_prepared_dispatch(dispatch):
     slot = _slot.get()
     if slot is None:
         return dispatch
-    from agent.tool_executor import _registered_tool_worker
+    from agent.tool_executor import _pairing_tool_call_id, _registered_tool_worker
 
+    call_id = _pairing_tool_call_id(slot.parsed.tool_call)
     owner_tid = threading.get_ident()
 
     def tracked(*args, **kwargs):
         if threading.get_ident() == owner_tid:
             return dispatch(*args, **kwargs)
-        with _registered_tool_worker(slot.batch.agent) as tid:
+        with _registered_tool_worker(slot.batch.agent, call_id) as tid:
             slot.tids.append(tid)
             slot.check_cancelled()
             return dispatch(*args, **kwargs)

@@ -558,17 +558,24 @@ class _ConcurrentToolAuthorizationGate:
 
 
 @contextlib.contextmanager
-def _registered_tool_worker(agent):
-    """Track this worker tid for interrupt fan-out (``AIAgent.interrupt()``); on ANY exit
-    (incl. BaseException) discard it and clear its interrupt bit so a recycled tid starts clean."""
+def _registered_tool_worker(agent, call_id: str | None = None):
+    """Track this worker tid for interrupt fan-out (``AIAgent.interrupt()``) and, with ``call_id``,
+    for a yield aimed at that tool call (``AIAgent.request_tool_yield``); on ANY exit (incl.
+    BaseException) discard it and clear its interrupt bit so a recycled tid starts clean."""
     tid = threading.current_thread().ident
+    call_ids = getattr(agent, "_tool_worker_call_ids", None)
+    call_ids = call_ids if isinstance(call_ids, dict) else None
     with agent._tool_worker_threads_lock:
         agent._tool_worker_threads.add(tid)
+        if call_ids is not None and call_id:
+            call_ids[tid] = call_id
     try:
         yield tid
     finally:
         with agent._tool_worker_threads_lock:
             agent._tool_worker_threads.discard(tid)
+            if call_ids is not None:
+                call_ids.pop(tid, None)
         with contextlib.suppress(Exception):
             _ra()._set_interrupt(False, tid)
 
@@ -962,7 +969,7 @@ def _run_sequential_tool_execution_middleware(
         worker_tid: list[int] = []
 
     def _run() -> _ManagedToolResult:
-        with _registered_tool_worker(agent) as tid:
+        with _registered_tool_worker(agent, tool_call_id) as tid:
             worker_tid.append(tid)
             return _run_agent_tool_execution_middleware(agent, authorization_gate=authorization_gate, **kwargs)
 
@@ -1423,7 +1430,7 @@ class _ConcurrentBatch:
     def run_worker(self, index: int, start_order: int) -> None:
         """Worker function executed in a thread."""
         agent, pc = self.agent, self.parsed_calls[index]
-        with _registered_tool_worker(agent) as _worker_tid:
+        with _registered_tool_worker(agent, _pairing_tool_call_id(pc.tool_call)) as _worker_tid:
             # An interrupt may have fanned out before our registration; apply it to our tid.
             if agent._interrupt_requested:
                 _interrupt_worker_tids(agent, [_worker_tid], reason=getattr(agent, "_tool_interrupt_reason", None))

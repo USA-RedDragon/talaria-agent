@@ -322,6 +322,17 @@ class CanonicalCorrectionResult(RootModel):
     root: CanonicalCorrectionAck | CanonicalVoiceStopped
 
 
+class CanonicalBackgroundToolParams(CanonicalControlParams):
+    tool_call_id: str | None = None
+
+
+class CanonicalBackgroundToolResult(Result):
+    status: Literal['requested', 'none']
+    count: int
+    execution_generation: int
+    authority_epoch: int
+
+
 class CanonicalApprovalParams(CanonicalControlParams):
     prompt_id: str
     choice: str
@@ -383,3 +394,13 @@ canonical_method('prompt.replace_queued', params=CanonicalReplaceQueuedParams, r
                      "at the back of the FIFO, in one write bound to the replaced admission. "
                      "Refusals: admission_started, admission_conflict (the submission_id replaced "
                      "another admission), queue_full, unsupported_control, not_found.")
+canonical_method('session.background_tool', params=CanonicalBackgroundToolParams,
+                 result=CanonicalBackgroundToolResult,
+                 doc="Ask the running generation's tool workers to yield: a foreground terminal "
+                     "command hands its live process to the background registry (notify on "
+                     "complete) and its tool call returns; other tools ignore the request. "
+                     "tool_call_id narrows it to the worker running that call. 'requested' with "
+                     "count = workers asked; 'none' when no agent runs tools or no worker runs "
+                     "tool_call_id. Advertised as runtime.describe capability tool-background-v1. "
+                     "Refusals: invalid_params, permission_denied, unsupported_control (managed "
+                     "worker), stale_generation.")

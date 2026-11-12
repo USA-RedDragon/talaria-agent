@@ -5534,6 +5534,18 @@ export interface CanonicalReplaceQueuedParams {
   display_kind?: 'hidden' | null
   title_preview?: string | null
 }
+export interface CanonicalBackgroundToolParams {
+  profile?: string | null
+  session_id: string
+  execution_generation: number
+  tool_call_id?: string | null
+}
+export interface CanonicalBackgroundToolResult {
+  status: 'requested' | 'none'
+  count: number
+  execution_generation: number
+  authority_epoch: number
+}
 export interface CanonicalConfigGetResult {
   value?: string | null
   display?: string | null
@@ -7282,6 +7294,8 @@ export interface CanonicalRpcMethods {
   'session.account_usage': { params: SessionAccountUsageParams; result: SessionAccountUsage }
   /** The classic CLI's /goal, /subgoal, /loop, /heartbeat manager calls (state writes, the goal judge, quality gates), run by the owner on the session's row. */
   'session.automation': { params: SessionAutomationParams; result: SessionAutomationResult }
+  /** Ask the running generation's tool workers to yield: a foreground terminal command hands its live process to the background registry (notify on complete) and its tool call returns; other tools ignore the request. tool_call_id narrows it to the worker running that call. 'requested' with count = workers asked; 'none' when no agent runs tools or no worker runs tool_call_id. Advertised as runtime.describe capability tool-background-v1. Refusals: invalid_params, permission_denied, unsupported_control (managed worker), stale_generation. */
+  'session.background_tool': { params: CanonicalBackgroundToolParams; result: CanonicalBackgroundToolResult }
   'session.create': { params: CanonicalCreateParams; result: CanonicalSnapshot }
   /** Drop this connection's subscription; a stale subscription id answers detached=false. end_reason (snake_case): the viewer is closing the conversation; the last viewer leaving an idle local session ends its row with that reason. */
   'session.detach': { params: SessionDetachParams; result: SessionDetachResult }
@@ -7350,6 +7364,7 @@ export const CANONICAL_RPC_METHODS = [
   'runtime.describe',
   'session.account_usage',
   'session.automation',
+  'session.background_tool',
   'session.create',
   'session.detach',
   'session.events.since',

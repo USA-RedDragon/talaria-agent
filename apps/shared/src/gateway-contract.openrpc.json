@@ -8304,6 +8304,82 @@
         "title": "CanonicalAttachment",
         "type": "object"
       },
+      "CanonicalBackgroundToolParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "execution_generation": {
+            "title": "Execution Generation",
+            "type": "integer"
+          },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Call Id"
+          }
+        },
+        "required": [
+          "session_id",
+          "execution_generation"
+        ],
+        "title": "CanonicalBackgroundToolParams",
+        "type": "object"
+      },
+      "CanonicalBackgroundToolResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": [
+              "requested",
+              "none"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "execution_generation": {
+            "title": "Execution Generation",
+            "type": "integer"
+          },
+          "authority_epoch": {
+            "title": "Authority Epoch",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "count",
+          "execution_generation",
+          "authority_epoch"
+        ],
+        "title": "CanonicalBackgroundToolResult",
+        "type": "object"
+      },
       "CanonicalBotCancelParams": {
         "additionalProperties": false,
         "properties": {
@@ -51450,6 +51526,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SessionAutomationResult"
+        }
+      }
+    },
+    {
+      "name": "session.background_tool",
+      "summary": "Ask the running generation's tool workers to yield: a foreground terminal command hands its live process to the background registry (notify on complete) and its tool call returns; other tools ignore the request. tool_call_id narrows it to the worker running that call. 'requested' with count = workers asked; 'none' when no agent runs tools or no worker runs tool_call_id. Advertised as runtime.describe capability tool-background-v1. Refusals: invalid_params, permission_denied, unsupported_control (managed worker), stale_generation.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalBackgroundToolParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalBackgroundToolResult"
         }
       }
     },
