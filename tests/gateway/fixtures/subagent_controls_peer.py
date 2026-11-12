@@ -44,21 +44,30 @@ async def probe():
         created = await rpc(ws, 'session.create', request_id='controls-owner', source='gui', toolsets=[])
         sid = created['result']['session_id']
         live = authority.sessions[sid]
-        parent, other_parent = Agent(), Agent()
-        parent.session_id, other_parent.session_id = sid, 'foreign-session'
+        parent, other_parent, replaced_parent = Agent(), Agent(), Agent()
+        parent.session_id, other_parent.session_id, replaced_parent.session_id = sid, 'foreign-session', sid
         with runner._agent_cache_lock:
             runner._agent_cache[live.route] = (parent, 'fixture')
         children = {}
         try:
-            for name, ancestor in [('owned', parent), ('sibling', other_parent)]:
+            # 'rebuilt': a background child of this conversation whose parent agent object was
+            # replaced (a cached-agent rebuild or idle eviction); the dock still lists it.
+            for name, ancestor in [('owned', parent), ('sibling', other_parent), ('rebuilt', replaced_parent)]:
                 child = children[name] = Agent()
                 child._subagent_id = name
                 child._delegate_parent_ref = weakref.ref(ancestor)
                 child._parent_session_id = ancestor.session_id
+                child._session_db = authority.persistence
+                child._live_transcript_path = str(home / (name + '.transcript'))
+                Path(child._live_transcript_path).write_text(name + ' transcript')
                 _register_child(child, ancestor, name + '-goal', owner_session_id=None,
                                 owner_transport=None, owner_session_record=None)
+            listed = await rpc(ws, 'subagent.list', session_id=sid)
+            receipt['listed'] = sorted(row['subagent_id'] for row in listed['result']['subagents'])
+            receipt['tail'] = {name: (await rpc(ws, 'subagent.tail', session_id=sid, subagent_id=name))['result']['text']
+                               for name in ('owned', 'sibling', 'rebuilt')}
             # The exact Desktop producer frames (subagent-controls.tsx).
-            for name in ('owned', 'sibling'):
+            for name in ('owned', 'sibling', 'rebuilt'):
                 steer = await rpc(ws, 'subagent.steer', session_id=sid, subagent_id=name, text='check ' + name)
                 stop = await rpc(ws, 'subagent.interrupt', session_id=sid, subagent_id=name)
                 receipt[name] = {'steer': steer.get('result', steer.get('error')),

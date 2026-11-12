@@ -36,8 +36,9 @@ def handlers(connection):
 
 
 async def subagent_control(connection, ref, params, *, steer):
-    """Desktop's per-child Steer / Stop: only a child of THIS session's live agent (the
-    ``subagent.list`` rule). The sidecar handler never held an authority session."""
+    """Desktop's per-child Steer / Stop: only a child ``subagent.list`` shows for THIS session,
+    including one whose parent agent was rebuilt or evicted. The sidecar handler never held an
+    authority session."""
     fields = {'session_id', 'profile', 'subagent_id'} | ({'text'} if steer else set())
     if (set(params) - fields or not ref.session_id or any(not isinstance(params.get(k), str) or not params[k]
                                                            for k in fields - {'profile'})):
@@ -48,7 +49,8 @@ async def subagent_control(connection, ref, params, *, steer):
     live, sub = connection.authority.sessions[ref.session_id], params['subagent_id']
     with live.event_stream.lock:
         _require_current_route(connection.authority, ref)
-        child = next((r['agent'] for r in _owner_objects(connection.authority, ref)[1] if r.get('subagent_id') == sub), None)
+        records = _owner_objects(connection.authority, ref, include_fallback_evicted=True)[1]
+        child = next((r['agent'] for r in records if r.get('subagent_id') == sub), None)
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
         return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
@@ -263,7 +265,7 @@ def _project(authority, ref, params, kind):
         # route moved on to another conversation.
         return {'control': control_snapshot(authority, ref)}
     _require_current_route(authority, ref)
-    agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind == 'subagents')
+    agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind in ('subagents', 'tail'))
     if kind == 'subagents':
         return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
     if kind == 'tail':
@@ -563,7 +565,8 @@ def _owned_by_lineage(record, target_sids, expected_db):
     child whose durable owner id is in this session's compression lineage, written to the same
     profile's store. Without it every cached-agent rebuild (``/reasoning``, ``/model``, a
     policy refresh, idle eviction) hid still-running children from the dock while the status bar
-    kept counting them. Control and tail stay pinned to the resident parent."""
+    kept counting them. Steer, Stop and tail resolve the same roster, so every listed child can be
+    stopped, as ``delegate_task(action="stop")`` already allows."""
     if not target_sids or record.get('owner_agent_session_id') not in target_sids:
         return False
     expected = _store_key(expected_db)
