@@ -1939,8 +1939,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         elapsed = ctx.elapsed if ctx.started_at is not None else (lambda: 0.0)  # a stop that failed at once
         # Bounded like the listener's own graceful shutdown, within what the watchdog leash has left.
         budget = max(0.0, min(5.0, _effective_watchdog_leash(self) - elapsed() - 5.0))
+        # gateway.restart_reads_grace_seconds: requests still running get that long, and so do the ones
+        # cancelled after it to unwind; a long poll in a worker thread no longer holds the stop.
+        grace = float(getattr(getattr(self, "config", None), "restart_reads_grace_seconds", 0) or 0)
+        unwind = {}
+        if grace > 0:
+            budget = min(budget, grace)
+            unwind = {"unwind_timeout": grace}
         try:
-            await end_gateway_api_reads(self, handle, budget)
+            await end_gateway_api_reads(self, handle, budget, **unwind)
         except Exception:
             logger.warning("Gateway API reads did not end cleanly before the stores close", exc_info=True)
         logger.info("Shutdown phase: listener reads ended at +%.2fs", elapsed())

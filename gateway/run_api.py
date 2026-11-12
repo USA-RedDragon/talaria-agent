@@ -486,11 +486,17 @@ def seal_gateway_api(handle: GatewayAPIHandle) -> None:
             logger.debug("Gateway API connection shutdown failed", exc_info=True)
 
 
-async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float) -> None:
+async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float, *,
+                                unwind_timeout: float | None = None) -> None:
     """``gateway.restart_listener_handover``: before the stores close, the listener stops serving the
     dashboard. Health alone answers from here; requests already in it get *timeout* seconds, then are
     cancelled (a read a cancelled request runs in a worker thread finishes on its own, on its
-    read-only connection), and the dashboard mount closes."""
+    read-only connection), and the dashboard mount closes.
+
+    A cancelled request whose handler runs in a worker thread ends only when that thread returns: a
+    long poll (the hub's device-plugin request bus waits up to 25 s) kept the stop waiting that long.
+    With *unwind_timeout* (``gateway.restart_reads_grace_seconds``) the stop waits at most that long
+    for the cancelled requests and leaves the rest to end on their own."""
     from gateway.drain_control import HANDOVER_HEALTH
     seal_gateway_api(handle)
     runner._listener_handover = HANDOVER_HEALTH
@@ -502,7 +508,13 @@ async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float
             task.cancel()
         if pending:
             logger.warning("Cancelled %d gateway API request(s) still running before the stores close", len(pending))
-            await asyncio.gather(*pending, return_exceptions=True)
+            if unwind_timeout is None:
+                await asyncio.gather(*pending, return_exceptions=True)
+            else:
+                _unwound, stuck = await asyncio.wait(pending, timeout=max(0.0, unwind_timeout))
+                if stuck:
+                    logger.info("Left %d cancelled gateway API request(s) in worker threads to end on their own",
+                                len(stuck))
     await handle.app.close()
 
 

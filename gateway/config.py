@@ -698,6 +698,10 @@ class GatewayConfig:
     # window ends gets a close frame with code 1012 (service restart) instead of a cut connection, so its
     # client reconnects at once. False = cut.
     restart_listener_relay_close_sockets: bool = False
+    # With restart_listener_handover: dashboard requests still running when a restart stop seals the listener
+    # get this many seconds, and so do the ones cancelled after it to unwind; a long poll that runs in a worker
+    # thread is left to end on its own instead of holding the stop. 0 = 5 s, then until they ended.
+    restart_reads_grace_seconds: float = 0.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -740,7 +744,7 @@ class GatewayConfig:
         "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
-        "restart_ticket_handover", "restart_listener_relay_close_sockets",
+        "restart_ticket_handover", "restart_listener_relay_close_sockets", "restart_reads_grace_seconds",
         "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -885,6 +889,7 @@ class GatewayConfig:
             stop_trace=_coerce_bool(pick("stop_trace"), False),
             restart_ticket_handover=_coerce_bool(pick("restart_ticket_handover"), False),
             restart_listener_relay_close_sockets=_coerce_bool(pick("restart_listener_relay_close_sockets"), False),
+            restart_reads_grace_seconds=bounded_float("restart_reads_grace_seconds", 0.0, 0.0, 60.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],
