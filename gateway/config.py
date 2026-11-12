@@ -702,6 +702,11 @@ class GatewayConfig:
     # get this many seconds, and so do the ones cancelled after it to unwind; a long poll that runs in a worker
     # thread is left to end on its own instead of holding the stop. 0 = 5 s, then until they ended.
     restart_reads_grace_seconds: float = 0.0
+    # With restart_listener_hold_seconds: a Webapp WebSocket kept through the restart wait stays open through the
+    # stop (its session still ends there) and gets its close frame (1012) this many seconds after the gateway that
+    # took over answered ready, so its client's one reconnect reaches that gateway directly instead of a socket the
+    # old listener relays and closes again when the relay window ends. 0 = close when the stop ends the session.
+    restart_socket_close_delay_seconds: float = 0.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -745,7 +750,7 @@ class GatewayConfig:
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
         "restart_ticket_handover", "restart_listener_relay_close_sockets", "restart_reads_grace_seconds",
-        "loop_watchdog",
+        "restart_socket_close_delay_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
@@ -890,6 +895,7 @@ class GatewayConfig:
             restart_ticket_handover=_coerce_bool(pick("restart_ticket_handover"), False),
             restart_listener_relay_close_sockets=_coerce_bool(pick("restart_listener_relay_close_sockets"), False),
             restart_reads_grace_seconds=bounded_float("restart_reads_grace_seconds", 0.0, 0.0, 60.0),
+            restart_socket_close_delay_seconds=bounded_float("restart_socket_close_delay_seconds", 0.0, 0.0, 60.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],
