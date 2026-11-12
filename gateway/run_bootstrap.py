@@ -777,11 +777,12 @@ def _remove_predecessor_pid_file() -> None:
         path.unlink(missing_ok=True)
 
 
-async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> None:
+async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> Optional[float]:
     """``gateway.runtime_lock_wait_seconds``: a standby gateway (the new pod of a rolling update on a
     shared volume) warms up, then waits for the gateway that owns the profile to exit instead of
     exiting 1, and takes over within one poll of it. When the wait runs out the boot goes on and
-    refuses exactly as it does without the wait."""
+    refuses exactly as it does without the wait. Returns how long it waited before it took over,
+    None when it did not wait; the caller logs it once logging is set up."""
     import asyncio
     from gateway.run import get_hermes_home
     from gateway.runtime_ownership import OwnershipConflict, process_ownership
@@ -800,9 +801,9 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> 
                 break
             except OwnershipConflict:
                 if time.monotonic() >= deadline:
-                    return
+                    return None
             except OSError:
-                return
+                return None
             if not waited:
                 logger.info("Another gateway owns %s; waiting up to %.0fs for it to exit", launch_home, wait_s)
                 _write_standby_marker(marker)
@@ -815,9 +816,10 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float) -> 
     finally:
         if waited:
             marker.unlink(missing_ok=True)
-    if waited:
-        _remove_predecessor_pid_file()
-        logger.info("Took over %s after waiting %.1fs", launch_home, time.monotonic() - started)
+    if not waited:
+        return None
+    _remove_predecessor_pid_file()
+    return time.monotonic() - started
 
 
 def _start_gateway_reserve_profiles(profile_homes) -> bool:
@@ -1060,8 +1062,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
     from gateway.status import remove_pid_file, release_gateway_runtime_lock
     lock_wait_s = float(getattr(resolved_config, "runtime_lock_wait_seconds", 0) or 0)
+    took_over_after_s = None
     if lock_wait_s > 0:
-        await _start_gateway_wait_for_runtime_lock(profile_homes, lock_wait_s)
+        took_over_after_s = await _start_gateway_wait_for_runtime_lock(profile_homes, lock_wait_s)
     if not _start_gateway_reserve_profiles(profile_homes):
         return False
     # Freeze discovery: later profile additions must restart and reserve before opening stores.
@@ -1080,6 +1083,10 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     _planned_stop_watcher_stop = None
     try:
         _start_gateway_configure_logging(verbosity)
+        if took_over_after_s is not None:  # the wait ran before gateway.log was set up
+            from gateway.run import get_hermes_home
+            logger.info("Took over %s after waiting %.1fs for the previous gateway", get_hermes_home(),
+                        took_over_after_s)
 
         # A platform plugin owed to the credentials this profile has installs beside the start, never
         # long ahead of it: one landing within the head start is in the runner's config; a slower one

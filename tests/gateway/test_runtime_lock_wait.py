@@ -224,3 +224,18 @@ def test_prewarm_survives_a_dashboard_that_exits_at_import(tmp_path, monkeypatch
 
     monkeypatch.setattr(importlib, "import_module", import_module)
     run_bootstrap._prewarm_before_runtime_lock()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+async def test_wait_reports_how_long_it_waited_for_the_caller_to_log(home, monkeypatch):
+    monkeypatch.setattr(run_bootstrap, "_host_lock_held_by_predecessor", lambda _home: False)
+    assert await run_bootstrap._start_gateway_wait_for_runtime_lock([], 30) is None
+    process_ownership.close()
+    owner = ProfileOwnership()
+    owner.reserve([home])
+    waiter = asyncio.create_task(run_bootstrap._start_gateway_wait_for_runtime_lock([], 30))
+    await asyncio.sleep(0.2)
+    owner.close()
+    waited = await asyncio.wait_for(waiter, 5)
+    assert waited is not None and waited >= 0.2
