@@ -1357,5 +1357,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             _export_tickets_for_successor(runner)
             release_gateway_runtime_lock()
             stop_trace.finish("bootstrap: lock released")
+            # gateway.restart_memory_shutdown_after_release_seconds: alongside the listener's relay.
+            deferred_memory = None
+            if runner is not None and getattr(runner, "_deferred_memory_shutdowns", None):
+                from gateway.run_shutdown import GatewayShutdownMixin
+                deferred_memory = asyncio.ensure_future(
+                    GatewayShutdownMixin.finish_deferred_memory_shutdowns(runner))
             if runner is not None and getattr(runner, "_listener_handover", None):
                 await _release_profile_then_close_listener(runner, relay_to)
+            if deferred_memory is not None:
+                await deferred_memory

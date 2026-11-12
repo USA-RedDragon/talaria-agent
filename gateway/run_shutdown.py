@@ -1875,6 +1875,61 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         agent._memory_session_ended = True
 
     @staticmethod
+    def _memory_shutdown_after_release(runner) -> float:
+        """``gateway.restart_memory_shutdown_after_release_seconds``, 0 = off."""
+        return float(getattr(getattr(runner, "config", None), "restart_memory_shutdown_after_release_seconds", 0) or 0)
+
+    @staticmethod
+    def _defer_memory_shutdowns(runner, idle_agents) -> None:
+        """``gateway.restart_memory_shutdown_after_release_seconds``: each idle agent whose queued writes and
+        session end were flushed shuts its memory providers down on a thread of its own, started now; the cleanup
+        that follows skips that step, so neither it nor the executor quiesce waits for a provider's threads (a
+        provider read-ahead for a next turn that never comes). The process joins them after the release."""
+        if GatewayShutdownMixin._memory_shutdown_after_release(runner) <= 0:
+            return
+        deferred = getattr(runner, "_deferred_memory_shutdowns", None)
+        if deferred is None:
+            deferred = []
+            runner._deferred_memory_shutdowns = deferred
+        for key, entry in idle_agents:
+            agent = entry[0] if isinstance(entry, tuple) else entry
+            manager = getattr(agent, "_memory_manager", None)
+            # Only after a finished flush: otherwise the cleanup still runs the session end, which must not race
+            # the providers' shutdown.
+            if (manager is None or not callable(getattr(manager, "detach_shutdown", None))
+                    or not getattr(agent, "_memory_session_ended", False)
+                    or getattr(agent, "_memory_provider_shutdown", False)):
+                continue
+            shutdown = manager.detach_shutdown()
+            from contextvars import copy_context
+            thread = threading.Thread(
+                target=copy_context().run, args=(runner._run_release_in_profile_scope, shutdown, (), key),
+                name=f"memory-shutdown-{len(deferred)}", daemon=True)
+            thread.start()
+            deferred.append(thread)
+
+    @staticmethod
+    async def finish_deferred_memory_shutdowns(runner) -> None:
+        """After the profile is released: wait for the memory-provider shutdowns the stop left running, up to
+        ``gateway.restart_memory_shutdown_after_release_seconds``, so the process does not exit under them."""
+        threads = list(getattr(runner, "_deferred_memory_shutdowns", None) or ())
+        if not threads:
+            return
+        deadline = time.monotonic() + GatewayShutdownMixin._memory_shutdown_after_release(runner)
+
+        def join() -> list:
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            return [thread.name for thread in threads if thread.is_alive()]
+
+        left = await asyncio.to_thread(join)
+        if left:
+            logger.warning("Memory provider shutdown of %d idle agent(s) still running at exit: %s",
+                           len(left), ", ".join(left))
+        else:
+            logger.info("Memory providers of %d idle agent(s) shut down after the release", len(threads))
+
+    @staticmethod
     def _restart_agent_cleanup_cap(runner) -> Optional[float]:
         """``gateway.restart_agent_cleanup_seconds`` on a restart stop, else None (upstream bounds)."""
         if not getattr(runner, "_restart_requested", False):
@@ -2132,6 +2187,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     GatewayShutdownMixin._flush_agent_memory_off_loop(
                         self, _entry[0] if isinstance(_entry, tuple) else _entry, _key)
                     for _key, _entry in _idle_agents))
+                GatewayShutdownMixin._defer_memory_shutdowns(self, _idle_agents)
                 await asyncio.gather(*(
                     self._cleanup_agent_resources_off_loop(
                         _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",

@@ -913,8 +913,20 @@ class MemoryManager:
             self.flush_pending(timeout=10)
             self.shutdown_all()
 
+    def detach_shutdown(self) -> Callable[[], None]:
+        """Take ``shutdown_all()`` out of this manager's teardown and return it: later ``shutdown_all()`` calls
+        (``shutdown_memory_provider``, ``close()``) do nothing, and the caller runs the returned one once, on its
+        own thread (a restart stop with ``gateway.restart_memory_shutdown_after_release_seconds``)."""
+        self._shutdown_detached = True
+        return self._shutdown_all_now
+
     def shutdown_all(self) -> None:
         """Drain the background executor (bounded), then shut providers down in reverse order."""
+        if getattr(self, "_shutdown_detached", False):
+            return
+        self._shutdown_all_now()
+
+    def _shutdown_all_now(self) -> None:
         self._drain_sync_executor()
         self._each_provider("shutdown failed", lambda p: p.shutdown(), level=logging.WARNING,
                             providers=self._providers[::-1])
