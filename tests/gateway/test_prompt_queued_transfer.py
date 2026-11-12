@@ -13,6 +13,7 @@ from agent.interrupt_control import InterruptControlMixin
 from gateway import session_finite, session_queued_controls
 from gateway.session_contract import SessionRef
 from persistence_assembly import store_location
+from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_prompt_queued_controls import Turn, _call, _completions, _connection, _ledger, interactive
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -532,3 +533,12 @@ def test_only_interactive_local_sessions_are_offered_queued_controls(tmp_path, m
             interactive(authority.persistence, source=source)
             controls = session_queued_controls.queued_controls(authority, row)
             assert controls == (['steer', 'replace'] if offered else []), (source, controls)
+        # A surface's row reads ``local`` after its first turn: its creator decides, also once the
+        # cache is gone (an owner restart, a retired session).
+        for created, offered in (('desktop', True), ('tui', True), ('cli', True), ('acp', True), ('cron', False),
+                                 (None, False)):
+            authority.launch_sources = {}
+            raw_holder(authority.persistence)._execute_write(lambda conn, c=created: conn.execute(
+                "UPDATE sessions SET source='local', created_source=? WHERE id='s'", (c,)))
+            controls = session_queued_controls.queued_controls(authority, row)
+            assert controls == (['steer', 'replace'] if offered else []), ('local', created, controls)

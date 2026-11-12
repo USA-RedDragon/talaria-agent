@@ -41,10 +41,12 @@ def _interactive(authority, session_id):
     counts, a write). Under WAL it takes the lock-free reader pool, as ``_pending_rows`` does there."""
     sources = authority.launch_sources
     if session_id not in sources:
-        found = authority_persistence(authority).sessions.list_row(session_id)
+        found = authority_persistence(authority).sessions.get(session_id)
         if found is None:
             return False
-        sources[session_id] = found.source
+        # The first turn's routing write relabels a surface's row ``local``; its surface is then
+        # created_source, as the local listings read it.
+        sources[session_id] = found.created_source if found.source == 'local' else found.source
     return sources[session_id] in _INTERACTIVE_SOURCES
 
 
