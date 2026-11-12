@@ -229,6 +229,13 @@ def child_task_message(goal: str, context: Optional[str]) -> str:
     register_stable_prefix(prefix)
     return prefix + goal
 
+PARENT_REPLY_NOTE = (
+    "To answer your parent mid-run, call agent_send(to=\"parent\", text=...). A message from your parent reaches "
+    "you with a tool result while you work; the final summary you return is read only when you finish."
+)
+
+def has_parent_messaging(agent) -> bool:
+    return "agent_send" in (getattr(agent, "valid_tool_names", None) or ())
 
 def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     """Best-effort local workspace hint for child prompts: only a concrete

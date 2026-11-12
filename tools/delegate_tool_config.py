@@ -177,6 +177,12 @@ def _get_keep_child_processes() -> bool:
     child's teardown kills them and the parent's result lists them as ``orphaned_processes``."""
     return is_truthy_value(_load_config().get("keep_child_processes", False))
 
+def _get_parent_reply_guidance() -> bool:
+    """delegation.parent_reply_guidance (bool, default False): a subagent that holds ``agent_send`` is told it can
+    answer its parent mid-run with ``agent_send(to="parent", ...)``, in its system prompt and in each steer the parent
+    sends it through ``delegate_task``."""
+    return is_truthy_value(_load_config().get("parent_reply_guidance", False))
+
 def _get_restart_handoff_grace_seconds() -> float:
     """delegation.restart_handoff_grace_seconds (default 30): how long a restart handoff waits for each child to
     finish its running tool call before it stops the child anyway (the call then reads as interrupted)."""

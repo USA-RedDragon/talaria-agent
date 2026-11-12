@@ -343,7 +343,13 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     if outcome is None:
         return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
     status, note, failure = outcome
-    ok = interrupt_subagent(sid) if action == "stop" else steer_subagent(sid, message.strip())
+    text = (message or "").strip()
+    if action == "steer":
+        from tools.delegate_tool_config import _get_parent_reply_guidance
+        from tools.delegate_tool_progress import PARENT_REPLY_NOTE, has_parent_messaging
+        if _get_parent_reply_guidance() and has_parent_messaging(record.get("agent")):
+            text = f"{text}\n\n({PARENT_REPLY_NOTE})"
+    ok = interrupt_subagent(sid) if action == "stop" else steer_subagent(sid, text)
     if ok:
         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
     return tool_error(failure.format(sid=sid))

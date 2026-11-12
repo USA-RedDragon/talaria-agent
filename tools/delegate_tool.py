@@ -384,6 +384,10 @@ def _build_child_agent(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )
+    from tools.delegate_tool_config import _get_parent_reply_guidance
+    from tools.delegate_tool_progress import PARENT_REPLY_NOTE, has_parent_messaging
+    if _get_parent_reply_guidance() and has_parent_messaging(child):
+        child.ephemeral_system_prompt = f"{child.ephemeral_system_prompt}\n\n{PARENT_REPLY_NOTE}"
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     _apply_child_cache_ttl(child)
     if child_session_db is not None:

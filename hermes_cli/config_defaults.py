@@ -1350,6 +1350,9 @@ DEFAULT_CONFIG = {
         # process_manage handoff does) instead of being killed: tracked, readable and stoppable there, and
         # out of agent-lifecycle cleanup. Only an explicit kill or deleting the parent's session stops them.
         "keep_child_processes": False,
+        # A subagent that holds agent_send is told it can answer its parent mid-run with
+        # agent_send(to="parent", ...), in its system prompt and in each steer sent through delegate_task.
+        "parent_reply_guidance": False,
         "gateway_mode": "auto",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off
         # Orchestrator role controls. Depth floored at 1, no ceiling; each level multiplies cost.
         "max_spawn_depth": 1,  # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper

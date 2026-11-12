@@ -2025,6 +2025,9 @@ delegation:
                                               # its parent instead of being killed: the parent can poll, wait on and
                                               # kill them, and gets their completion. Only an explicit kill or
                                               # deleting the parent's session stops them.
+  # parent_reply_guidance: false              # Tell a subagent that has the agent_send tool it can answer its parent
+                                              # mid-run with agent_send(to="parent", ...): in its system prompt and
+                                              # in each steer sent through delegate_task.
   # max_spawn_depth: 1                        # Delegation tree depth cap (floor: 1, no ceiling, default: 1 = flat).
                                               # Raise to 2 to allow workers to spawn their own subagents.
                                               # The runtime decides from depth which children may delegate.
