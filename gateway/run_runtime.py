@@ -811,10 +811,13 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
             import logging
             logging.getLogger(__name__).warning('ACP sessions of %s not ended at shutdown',
                                                 getattr(authority, 'profile_id', '?'), exc_info=True)
-    from gateway.run_api import stop_gateway_api
+    from gateway.run_api import seal_gateway_api, stop_gateway_api
     store = getattr(runner, 'session_ticket_store', None)
     if store is not None:
         store.revoke()
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
-        await stop_gateway_api(handle)
+        if getattr(runner, '_listener_handover', None):
+            seal_gateway_api(handle)  # it serves only the handover's reads from here
+        else:
+            await stop_gateway_api(handle)

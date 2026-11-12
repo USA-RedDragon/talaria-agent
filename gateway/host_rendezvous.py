@@ -743,6 +743,21 @@ def _handle_terminating_signal(signum, frame) -> None:
     raise SystemExit(128 + int(signum))
 
 
+def release_role(role: str) -> None:
+    """Clear ``role``'s record + token and release its lock now, before this process exits, and
+    disarm the exit cleanup: a successor may publish its own record from here on, and that cleanup
+    compares only PIDs, which are equal across PID namespaces."""
+    role = _validated_role(role)
+    with contextlib.suppress(ValueError):
+        _cleanup_roles.remove(role)
+    _cleanup_role(role)
+
+
+def _cleanup_role_on_exit(role: str) -> None:
+    if role in _cleanup_roles:
+        _cleanup_role(role)
+
+
 def cleanup_on_exit(role: str) -> None:
     """Clear ``role``'s record + token and release its lock on exit — SIGTERM included.
 
@@ -763,7 +778,7 @@ def cleanup_on_exit(role: str) -> None:
     role = _validated_role(role)
     if role not in _cleanup_roles:
         _cleanup_roles.append(role)
-        atexit.register(_cleanup_role, role)
+        atexit.register(_cleanup_role_on_exit, role)
     if threading.current_thread() is not threading.main_thread():
         return
     for name in ("SIGTERM", "SIGBREAK"):

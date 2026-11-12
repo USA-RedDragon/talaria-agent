@@ -850,6 +850,20 @@ def _start_gateway_reserve_profiles(profile_homes) -> bool:
     return True
 
 
+async def _release_profile_then_close_listener(runner) -> None:
+    """``gateway.restart_listener_handover``: the profile lock is released; give up the host gateway
+    role too (a standby waits for both), then close the listener that answered health until now."""
+    from gateway import host_rendezvous as hr
+    try:
+        hr.release_role(hr.ROLE_GATEWAY)
+    except Exception:
+        logger.debug("Host gateway role release failed; it ends with the process", exc_info=True)
+    try:
+        await runner.stop_handover_listener()
+    except Exception:
+        logger.warning("Handover listener did not close cleanly", exc_info=True)
+
+
 def _start_gateway_install_signal_handlers(loop, shutdown_signal_handler, restart_signal_handler) -> None:
     """SIGINT/SIGTERM drain, SIGUSR1 restart; main thread only."""
     import signal
@@ -1082,6 +1096,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         finally:
             unpin_launch_store(_launch_store_pin)
         await initialize_gateway_runtime(runner)
+        # A restart stop's handover listener (gateway.restart_listener_handover) closes in the finally
+        # below, once the profile is released.
+        runner._listener_outlives_stop = True
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
         # See #82936.
@@ -1202,3 +1219,5 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 await _control_server.stop()
             remove_pid_file()
             release_gateway_runtime_lock()
+            if runner is not None and getattr(runner, "_listener_handover", None):
+                await _release_profile_then_close_listener(runner)

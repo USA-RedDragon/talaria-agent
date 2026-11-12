@@ -47,6 +47,8 @@ class GatewayAPIHandle:
     socket: socket.socket
     #: A specific-address Webapp bind's loopback socket on the same port (``loopback_companion``).
     companion: socket.socket | None = None
+    #: The :class:`GatewayRuntimeAPI` in front of ``app``.
+    api: Any = None
 
 
 class ListenerAddressError(OSError):
@@ -316,7 +318,7 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
         # Loading the ASGI graph may fail too; it owns the same bound socket.
         if not config.loaded:
             config.load()
-        config.loaded_app = GatewayRuntimeAPI(config.loaded_app, runner, mount)
+        api = config.loaded_app = GatewayRuntimeAPI(config.loaded_app, runner, mount)
         # A gated listener needs the dashboard's auth providers (and refuses to start without one);
         # an already-imported dashboard costs nothing to mount now; the Webapp serves its page and
         # mints launch links from the start.
@@ -357,7 +359,7 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
         # The address the socket bound, never a name: native clients accept only a numeric loopback
         # origin, and ``localhost`` may resolve to either family.
         api_origin=dial_origin(listener.getsockname()[0], state.bound_port),
-        server=server, task=task, app=mount, socket=listener, companion=companion,
+        server=server, task=task, app=mount, socket=listener, companion=companion, api=api,
     )
 
 
@@ -429,6 +431,41 @@ async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
     await asyncio.shield(asyncio.gather(handle.task, return_exceptions=True))
 
 
+def seal_gateway_api(handle: GatewayAPIHandle) -> None:
+    """``gateway.restart_listener_handover``, where the stop would close the listener: from here it
+    serves only the handover's reads and refuses every other request and socket, and every open
+    connection ends as in the listener's own shutdown (WebSockets close with 1012, idle HTTP
+    connections close, busy ones after their response), while the listener keeps accepting."""
+    if handle.api is None or handle.api.sealed:
+        return
+    handle.api.sealed = True
+    state = getattr(handle.server, "server_state", None)
+    for connection in list(getattr(state, "connections", ())):
+        try:
+            connection.shutdown()
+        except Exception:
+            logger.debug("Gateway API connection shutdown failed", exc_info=True)
+
+
+async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float) -> None:
+    """``gateway.restart_listener_handover``: before the stores close, the listener stops serving the
+    dashboard. Health alone answers from here; requests already in it get *timeout* seconds, then are
+    cancelled (a read a cancelled request runs in a worker thread finishes on its own, on its
+    read-only connection), and the dashboard mount closes."""
+    from gateway.drain_control import HANDOVER_HEALTH
+    seal_gateway_api(handle)
+    runner._listener_handover = HANDOVER_HEALTH
+    tasks = set(getattr(handle.api, "inflight", ()) or ())
+    if tasks:
+        _done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
+        for task in pending:
+            task.cancel()
+        if pending:
+            logger.warning("Cancelled %d gateway API request(s) still running before the stores close", len(pending))
+            await asyncio.gather(*pending, return_exceptions=True)
+    await handle.app.close()
+
+
 def _embedded_chat_enabled() -> bool:
     """``web_server._DASHBOARD_EMBEDDED_CHAT_ENABLED`` without importing the dashboard (always True
     unless a loaded dashboard says otherwise)."""
@@ -439,6 +476,11 @@ def _embedded_chat_enabled() -> bool:
 def _restart_wait_read(runner, scope) -> bool:
     from gateway.drain_control import restart_wait_read
     return scope['type'] == 'http' and restart_wait_read(runner, scope.get('method'), scope.get('path'))
+
+
+def _handover_read(runner, scope) -> bool:
+    from gateway.drain_control import handover_read
+    return scope['type'] == 'http' and handover_read(runner, scope.get('method'), scope.get('path'))
 
 
 def _restart_wait_sign_in(runner, scope) -> bool:
@@ -467,8 +509,42 @@ class GatewayRuntimeAPI:
     """
     def __init__(self, app, runner, web_app):
         self.app, self.runner, self.web_app = app, runner, web_app
+        #: Tasks of the requests in progress (``end_gateway_api_reads`` waits for them).
+        self.inflight: set = set()
+        #: Set by :func:`seal_gateway_api`: only a restart stop's handover reads are served.
+        self.sealed = False
 
     async def __call__(self, scope, receive, send):
+        task = asyncio.current_task()
+        self.inflight.add(task)
+        try:
+            return await self._call(scope, receive, send)
+        finally:
+            self.inflight.discard(task)
+
+    async def _serve_sealed(self, scope, receive, send):
+        """A sealed listener serves the handover's reads (the dashboard's while the stores are open,
+        health itself once they close) and refuses everything else."""
+        from gateway.drain_control import HANDOVER_HEALTH
+        from starlette.responses import JSONResponse
+        if _handover_read(self.runner, scope):
+            if getattr(self.runner, '_listener_handover', None) != HANDOVER_HEALTH:
+                return await self.app(scope, receive, send)
+            from hermes_cli.version_info import get_version_info
+            info = get_version_info()
+            return await JSONResponse({
+                'ok': True, 'version': info.base_version, 'displayVersion': info.display_version,
+                'commit': info.commit, 'auth_required': bool(getattr(self.web_app.state, 'auth_required', False)),
+            })(scope, receive, send)
+        if scope['type'] == 'websocket':
+            await send({'type': 'websocket.close', 'code': 1013})
+        elif scope['type'] == 'http':
+            await JSONResponse({'error': 'gateway_not_ready', 'state': 'draining'}, status_code=503)(
+                scope, receive, send)
+
+    async def _call(self, scope, receive, send):
+        if self.sealed:
+            return await self._serve_sealed(scope, receive, send)
         if scope['type'] != 'websocket' or scope.get('path') != '/api/ws':
             return await self._serve(scope, receive, send)
         started = accepted = False
@@ -502,6 +578,7 @@ class GatewayRuntimeAPI:
             and scope['type'] == 'websocket' and scope['path'] == '/api/ws')
         if ((descriptor['state'] != 'ready' or self.runner._draining) and not draining_socket
                 and not _restart_wait_read(self.runner, scope)
+                and not _handover_read(self.runner, scope)
                 and not _restart_wait_socket_ticket(self.runner, scope)
                 and not _restart_wait_plugin_socket(self.runner, scope)
                 and not _restart_wait_sign_in(self.runner, scope)):

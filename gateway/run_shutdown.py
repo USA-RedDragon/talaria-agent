@@ -1918,11 +1918,49 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         except Exception:
             logger.warning("Background process handoff failed; they are stopped as usual", exc_info=True)
 
+    def _begin_listener_handover(self) -> None:
+        """``gateway.restart_listener_handover``: a restart stop keeps the listener bound until the profile
+        is released, serving health and the restart wait's reads while the stores are open."""
+        handle = getattr(self, "session_api", None)
+        if (not getattr(self, "_restart_requested", False) or handle is None or handle.task.done()
+                or not getattr(getattr(self, "config", None), "restart_listener_handover", False)):
+            return
+        from gateway.drain_control import HANDOVER_READS
+        self._listener_handover = HANDOVER_READS
+
+    async def _stop_end_listener_reads(self, ctx: GatewayShutdownMixin._StopContext) -> None:
+        """Before the stores close, a handover listener stops serving reads; health still answers."""
+        handle = getattr(self, "session_api", None)
+        if not getattr(self, "_listener_handover", None) or handle is None:
+            return
+        from gateway.run_api import end_gateway_api_reads
+        elapsed = ctx.elapsed if ctx.started_at is not None else (lambda: 0.0)  # a stop that failed at once
+        # Bounded like the listener's own graceful shutdown, within what the watchdog leash has left.
+        budget = max(0.0, min(5.0, _effective_watchdog_leash(self) - elapsed() - 5.0))
+        try:
+            await end_gateway_api_reads(self, handle, budget)
+        except Exception:
+            logger.warning("Gateway API reads did not end cleanly before the stores close", exc_info=True)
+        logger.info("Shutdown phase: listener reads ended at +%.2fs", elapsed())
+
+    async def stop_handover_listener(self) -> None:
+        """Close a handover listener; the process bootstrap calls this once the profile is released.
+        Health keeps answering until the listener stops accepting."""
+        handle = getattr(self, "session_api", None)
+        if (not getattr(self, "_listener_handover", None) or handle is None
+                or getattr(self, "_handover_listener_closing", False)):
+            return
+        self._handover_listener_closing = True
+        from gateway.run_api import stop_gateway_api
+        await stop_gateway_api(handle)
+        self._listener_handover = None
+
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
         ctx.started_at = time.monotonic()
         self._running = False
+        GatewayShutdownMixin._begin_listener_handover(self)
         self._clear_plugin_message_injector()
         self._draining = True
         from gateway.run_runtime import drain_gateway_runtime
@@ -2319,25 +2357,34 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
-            await GatewayRunner._stop_begin_teardown(self, ctx)
-            timeout = effective_stop_drain_timeout(self)
-            if timeout < self._restart_drain_timeout:
-                logger.warning(
-                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
-                    "timeout of %.0fs — launchd SIGKILLs past it",
-                    timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
-                )
-            await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
-            await GatewayRunner._stop_hand_off_delegations(self, ctx)
-            await GatewayRunner._stop_hand_off_processes(self)
-            if ctx.timed_out:
-                await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
-            from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
-            await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
-            await GatewayRunner._stop_release_runtime_state(self, ctx)
-            GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
-            await GatewayRunner._stop_persist_exit_state(self, ctx)
+            try:
+                await GatewayRunner._stop_begin_teardown(self, ctx)
+                timeout = effective_stop_drain_timeout(self)
+                if timeout < self._restart_drain_timeout:
+                    logger.warning(
+                        "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
+                        "timeout of %.0fs — launchd SIGKILLs past it",
+                        timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
+                    )
+                await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+                await GatewayRunner._stop_hand_off_delegations(self, ctx)
+                await GatewayRunner._stop_hand_off_processes(self)
+                if ctx.timed_out:
+                    await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+                from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
+                await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
+                await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
+                await GatewayRunner._stop_release_runtime_state(self, ctx)
+                await GatewayRunner._stop_end_listener_reads(self, ctx)
+                GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+                await GatewayRunner._stop_persist_exit_state(self, ctx)
+            finally:
+                from gateway.drain_control import HANDOVER_READS
+                if getattr(self, "_listener_handover", None) == HANDOVER_READS:  # a phase raised before it
+                    await GatewayRunner._stop_end_listener_reads(self, ctx)
+                # A process bootstrap closes the handover listener only after it released the profile.
+                if not getattr(self, "_listener_outlives_stop", False):
+                    await GatewayRunner.stop_handover_listener(self)
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False
