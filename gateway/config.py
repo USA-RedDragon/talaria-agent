@@ -691,6 +691,9 @@ class GatewayConfig:
     # Debug: a stop writes a timing trace (phase marks, asyncio task and thread stacks every 100 ms) to
     # $HERMES_HOME/stop-trace/<pid>.log until shortly after the profile is released. False = no trace.
     stop_trace: bool = False
+    # With restart_listener_relay_seconds: the stopping gateway hands its unused socket tickets to the one
+    # that takes the profile over, so a dial with a ticket the old gateway minted still opens there.
+    restart_ticket_handover: bool = False
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -733,6 +736,7 @@ class GatewayConfig:
         "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
+        "restart_ticket_handover",
         "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -875,6 +879,7 @@ class GatewayConfig:
             restart_listener_relay_seconds=bounded_float("restart_listener_relay_seconds", 0.0, 0.0, 600.0),
             restart_listener_hold_seconds=bounded_float("restart_listener_hold_seconds", 0.0, 0.0, 600.0),
             stop_trace=_coerce_bool(pick("stop_trace"), False),
+            restart_ticket_handover=_coerce_bool(pick("restart_ticket_handover"), False),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],

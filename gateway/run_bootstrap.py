@@ -1076,6 +1076,36 @@ def _start_gateway_early_environment_probe() -> None:
         logger.debug("early environment probe did not start", exc_info=True)
 
 
+def _import_handed_over_tickets(config) -> None:
+    """``gateway.restart_ticket_handover``: before the listener opens, load the socket tickets the
+    previous gateway handed over (``gateway.ticket_handover``)."""
+    from gateway import ticket_handover
+    if not ticket_handover.enabled(config):
+        return
+    from gateway.run import get_hermes_home
+    try:
+        loaded = ticket_handover.import_tickets(get_hermes_home())
+    except Exception:
+        logger.warning("Could not load the socket tickets the previous gateway handed over", exc_info=True)
+        return
+    if loaded:
+        logger.info("Loaded %d socket ticket(s) the previous gateway handed over", loaded)
+
+
+def _export_tickets_for_successor(runner) -> None:
+    """``gateway.restart_ticket_handover``: just before a restart releases the profile, hand the unused
+    socket tickets to the gateway that takes it over."""
+    from gateway import ticket_handover
+    if (runner is None or not getattr(runner, "_restart_requested", False)
+            or not ticket_handover.enabled(getattr(runner, "config", None))):
+        return
+    from gateway.run import get_hermes_home
+    try:
+        ticket_handover.export_tickets(get_hermes_home())
+    except Exception:
+        logger.warning("Could not hand the socket tickets to the next gateway", exc_info=True)
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
@@ -1166,6 +1196,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     if not _start_gateway_claim_pid_file(force=force):
         release_gateway_runtime_lock()
         return False
+    _import_handed_over_tickets(resolved_config)
 
     _control_server = None
     runner = None
@@ -1323,6 +1354,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             stop_trace.mark("bootstrap: pid file and lock release")
             remove_pid_file()
             relay_to = _listener_relay_target(runner)
+            _export_tickets_for_successor(runner)
             release_gateway_runtime_lock()
             stop_trace.finish("bootstrap: lock released")
             if runner is not None and getattr(runner, "_listener_handover", None):
