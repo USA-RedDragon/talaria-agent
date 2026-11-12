@@ -58,10 +58,26 @@ _RESTART_WAIT_READS = re.compile(
     r"|sessions/[^/]+(?:/messages(?:/around)?|/timeline)?)")
 
 
+def restart_hold_configured(runner) -> bool:
+    """``gateway.restart_listener_hold_seconds`` with the handover and relay it builds on: a restart
+    stop holds what it would refuse and forwards it to the gateway that takes over."""
+    cfg = getattr(runner, "config", None)
+    return (float(getattr(cfg, "restart_listener_hold_seconds", 0) or 0) > 0
+            and bool(getattr(cfg, "restart_listener_handover", False))
+            and float(getattr(cfg, "restart_listener_relay_seconds", 0) or 0) > 0)
+
+
+def _held_read(runner, method, path) -> bool:
+    """With the hold, every GET (and HEAD) is a read the stopping gateway serves while its stores are
+    open; without it, only the allowlist below."""
+    if method in ("GET", "HEAD") and restart_hold_configured(runner):
+        return True
+    return method == "GET" and bool(_RESTART_WAIT_READS.fullmatch(path or ""))
+
+
 def restart_wait_read(runner, method, path) -> bool:
     """True for an allowlisted read request while *runner* is in a restart's after-turn wait."""
-    return (method == "GET" and bool(_RESTART_WAIT_READS.fullmatch(path or ""))
-            and restart_wait_open(runner))
+    return _held_read(runner, method, path) and restart_wait_open(runner)
 
 
 # ``gateway.restart_listener_handover``: what a restart stop's listener still serves. READS while the
@@ -73,9 +89,11 @@ HANDOVER_HEALTH = "health"
 def handover_read(runner, method, path) -> bool:
     """True for a GET the listener of *runner*'s restart stop still serves (``_listener_handover``)."""
     stage = getattr(runner, "_listener_handover", None)
-    if method != "GET" or stage not in (HANDOVER_READS, HANDOVER_HEALTH):
-        return False
-    return path == "/api/health" if stage == HANDOVER_HEALTH else bool(_RESTART_WAIT_READS.fullmatch(path or ""))
+    if stage == HANDOVER_READS and not restart_hold_configured(runner):
+        return method == "GET" and bool(_RESTART_WAIT_READS.fullmatch(path or ""))
+    # With gateway.restart_listener_hold_seconds the stop serves health alone: a read that needs the
+    # dashboard's sign-in waits behind the stop's own work there, so it is held for the successor.
+    return stage in (HANDOVER_READS, HANDOVER_HEALTH) and method == "GET" and path == "/api/health"
 
 
 def restart_wait_socket_ticket(runner, method, path, query) -> bool:

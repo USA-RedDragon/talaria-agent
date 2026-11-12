@@ -431,12 +431,28 @@ async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
     await asyncio.shield(asyncio.gather(handle.task, return_exceptions=True))
 
 
-async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], seconds: float) -> tuple[int, int]:
+async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], seconds: float, *,
+                            keep_connections: bool = False) -> tuple[int, int]:
     """``gateway.restart_listener_relay_seconds``: stop serving on the listener but keep its socket
     open, so connections that arrive meanwhile wait in its backlog, then relay what it accepts to the
-    successor at *target* for *seconds* (``gateway.listener_relay.relay_listener``)."""
+    successor at *target* for *seconds* (``gateway.listener_relay.relay_listener``).
+
+    With *keep_connections* (``gateway.restart_listener_hold_seconds``) the listener only stops
+    accepting: the connections it has keep running, forwarding their held and later requests to the
+    successor, and the server stops once the relay window is over."""
     from gateway.listener_relay import relay_listener
     sock = handle.socket.dup()
+    if keep_connections:
+        try:
+            for server in list(getattr(handle.server, "servers", None) or ()):
+                server.close()
+        except BaseException:
+            sock.close()
+            raise
+        try:
+            return await relay_listener(sock, target, seconds)
+        finally:
+            await stop_gateway_api(handle)
     try:
         await stop_gateway_api(handle)
     except BaseException:
@@ -453,8 +469,16 @@ def seal_gateway_api(handle: GatewayAPIHandle) -> None:
     if handle.api is None or handle.api.sealed:
         return
     handle.api.sealed = True
+    from gateway.drain_control import restart_hold_configured
+    hold = restart_hold_configured(getattr(handle.api, "runner", None))
     state = getattr(handle.server, "server_state", None)
     for connection in list(getattr(state, "connections", ())):
+        scope = getattr(connection, "scope", None) or {}
+        # gateway.restart_listener_hold_seconds: a held request goes to the successor, and an HTTP
+        # connection stays open (its next request is held too) instead of closing under a client
+        # that is about to reuse it. Sockets end, as their sessions do.
+        if scope.get(HELD_SCOPE_KEY) or (hold and scope.get("type") != "websocket"):
+            continue
         try:
             connection.shutdown()
         except Exception:
@@ -469,7 +493,8 @@ async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float
     from gateway.drain_control import HANDOVER_HEALTH
     seal_gateway_api(handle)
     runner._listener_handover = HANDOVER_HEALTH
-    tasks = set(getattr(handle.api, "inflight", ()) or ())
+    # Held requests do not use the stores; they wait for the successor.
+    tasks = set(getattr(handle.api, "inflight", ()) or ()) - set(getattr(handle.api, "held", ()) or ())
     if tasks:
         _done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
         for task in pending:
@@ -498,6 +523,8 @@ def _handover_read(runner, scope) -> bool:
 
 
 _START_HOLD_POLL_S = 0.02
+#: Marks the scope of a request a restart stop holds for the successor (restart_listener_hold_seconds).
+HELD_SCOPE_KEY = 'hermes.listener_held'
 
 
 async def _hold_while_starting(runner, descriptor) -> None:
@@ -544,6 +571,13 @@ class GatewayRuntimeAPI:
         self.inflight: set = set()
         #: Set by :func:`seal_gateway_api`: only a restart stop's handover reads are served.
         self.sealed = False
+        #: ``gateway.restart_listener_hold_seconds``: tasks of the requests held for the successor,
+        #: the successor's address once the profile is released (False: there is none), and until
+        #: when a forward may retry its connect.
+        self.held: set = set()
+        self.successor = None
+        self.forward_deadline = 0.0
+        self._released: asyncio.Event | None = None
 
     async def __call__(self, scope, receive, send):
         task = asyncio.current_task()
@@ -552,6 +586,55 @@ class GatewayRuntimeAPI:
             return await self._call(scope, receive, send)
         finally:
             self.inflight.discard(task)
+
+    def forward_to(self, target, seconds: float = 0.0) -> None:
+        """The profile is released: held requests, and every later one, go to the successor at
+        *target* for *seconds*; with no *target* the held ones get the refusal they were spared."""
+        self.forward_deadline = asyncio.get_running_loop().time() + max(0.0, seconds)
+        self.successor = tuple(target) if target is not None else False
+        if self._released is not None:
+            self._released.set()
+
+    async def _forward_held(self, scope, receive, send) -> bool:
+        """``gateway.restart_listener_hold_seconds``: a restart stop holds a request it would refuse
+        until the profile is released and forwards it to the successor. False (refuse as before)
+        without the key, without a successor, or once the bound passed."""
+        from gateway.drain_control import restart_hold_configured
+        if (scope['type'] not in {'http', 'websocket'} or not restart_hold_configured(self.runner)
+                or not getattr(self.runner, '_restart_requested', False)):
+            return False
+        target = await self._await_successor(
+            scope, float(getattr(self.runner.config, 'restart_listener_hold_seconds', 0) or 0))
+        if target is None:
+            return False
+        from gateway.listener_forward import forward
+        await forward(scope, receive, send, target, self.forward_deadline)
+        return True
+
+    async def _hold_or_refuse(self, scope, receive, send, state='draining'):
+        """:meth:`_forward_held`, else the not-ready answer (WebSocket: close 1013)."""
+        if await self._forward_held(scope, receive, send):
+            return
+        if scope['type'] == 'websocket':
+            await send({'type': 'websocket.close', 'code': 1013})
+        elif scope['type'] == 'http':
+            from starlette.responses import JSONResponse
+            await JSONResponse({'error': 'gateway_not_ready', 'state': state}, status_code=503)(
+                scope, receive, send)
+
+    async def _await_successor(self, scope, seconds):
+        scope[HELD_SCOPE_KEY] = True  # seal_gateway_api leaves its connection open
+        task = asyncio.current_task()
+        self.held.add(task)
+        if self.successor is None:
+            if self._released is None:
+                self._released = asyncio.Event()
+            try:
+                await asyncio.wait_for(self._released.wait(), max(0.0, seconds))
+            except TimeoutError:
+                self.held.discard(task)
+                return None
+        return self.successor or None
 
     async def _serve_sealed(self, scope, receive, send):
         """A sealed listener serves the handover's reads (the dashboard's while the stores are open,
@@ -567,13 +650,13 @@ class GatewayRuntimeAPI:
                 'ok': True, 'version': info.base_version, 'displayVersion': info.display_version,
                 'commit': info.commit, 'auth_required': bool(getattr(self.web_app.state, 'auth_required', False)),
             })(scope, receive, send)
-        if scope['type'] == 'websocket':
-            await send({'type': 'websocket.close', 'code': 1013})
-        elif scope['type'] == 'http':
-            await JSONResponse({'error': 'gateway_not_ready', 'state': 'draining'}, status_code=503)(
-                scope, receive, send)
+        return await self._hold_or_refuse(scope, receive, send)
 
     async def _call(self, scope, receive, send):
+        if self.successor and scope['type'] in {'http', 'websocket'}:
+            # Released: everything this listener still gets (on a connection it already had) goes on.
+            from gateway.listener_forward import forward
+            return await forward(scope, receive, send, self.successor, self.forward_deadline)
         if self.sealed:
             return await self._serve_sealed(scope, receive, send)
         if scope['type'] != 'websocket' or scope.get('path') != '/api/ws':
@@ -615,6 +698,8 @@ class GatewayRuntimeAPI:
                 and not _restart_wait_socket_ticket(self.runner, scope)
                 and not _restart_wait_plugin_socket(self.runner, scope)
                 and not _restart_wait_sign_in(self.runner, scope)):
+            if await self._forward_held(scope, receive, send):
+                return
             if scope['type'] == 'websocket':
                 await send({'type': 'websocket.close', 'code': 1013})
             else:
@@ -630,7 +715,7 @@ class GatewayRuntimeAPI:
             return await self.app(scope, receive, send)
         original_receive = receive
         allow_draining = False
-        admitted_in_wait = False
+        admitted_in_wait = kept_in_wait = False
         from gateway.drain_control import restart_wait_open
 
         async def receive_admitted():
@@ -638,8 +723,10 @@ class GatewayRuntimeAPI:
             # Only a socket admitted INTO the restart wait (to answer a parked prompt) outlives it. One
             # opened before the wait is cut as before: its client reconnects to the next owner, and a
             # held one (a kanban worker polling its card) would otherwise pin the drain to its cap.
+            # With gateway.restart_listener_hold_seconds a Webapp socket opened before the wait is kept
+            # too: it already passed the same gate a dial-back in the wait would.
             if ((descriptor['state'] != 'ready' or self.runner._draining) and not allow_draining
-                    and not (admitted_in_wait and restart_wait_open(self.runner))):
+                    and not ((admitted_in_wait or kept_in_wait) and restart_wait_open(self.runner))):
                 return {'type': 'websocket.disconnect', 'code': 1013}
             return message
 
@@ -656,17 +743,18 @@ class GatewayRuntimeAPI:
         # Origin, #147361). Origin is client-controlled, so this reaches no gate an Origin could not.
         native_peer = bool(ws.client) and ws.client.host in {'127.0.0.1', '::1'}
         if reason == 'none' or ws.headers.get('origin') or (reason == 'ok' and not native_peer):
-            if draining_socket:
+            from gateway.drain_control import restart_hold_configured
+            if draining_socket or restart_hold_configured(self.runner):
                 # Let a Webapp tab's ticket reach its normal upgrade gate during restart wait: only a
                 # surface that mints browser tickets redeems one there (elsewhere the loopback gate
                 # takes ``?token=``).
                 from hermes_cli.web_server_surface import policy
-                admitted_in_wait = (reason == 'ok' and 'internal' not in ws.query_params
-                                    and policy(state).gateway_ticket
-                                    and restart_wait_open(self.runner))
-                if not admitted_in_wait:
-                    await ws.close(code=1013)
-                    return
+                webapp_socket = (reason == 'ok' and 'internal' not in ws.query_params
+                                 and policy(state).gateway_ticket)
+                kept_in_wait = webapp_socket and not draining_socket
+                admitted_in_wait = webapp_socket and restart_wait_open(self.runner)
+                if draining_socket and not admitted_in_wait:
+                    return await self._hold_or_refuse(scope, original_receive, send)
             return await self.app(scope, receive, send)
         if (reason != 'ok' or not _embedded_chat_enabled()
                 or ws_host_origin_reason(ws, state) is not None or ws_client_reason(ws, state) is not None

@@ -185,7 +185,7 @@ async def test_stop_handover_listener_relays_only_with_a_target_and_the_key(monk
     from gateway.run import GatewayRunner
     calls = []
 
-    async def fake_relay(handle, target, window):
+    async def fake_relay(handle, target, window, keep_connections=False):
         calls.append(("relay", target, window))
         return 1, 0
 

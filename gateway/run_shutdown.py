@@ -1952,11 +1952,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 or getattr(self, "_handover_listener_closing", False)):
             return
         self._handover_listener_closing = True
+        from gateway.drain_control import restart_hold_configured
         from gateway.run_api import relay_gateway_api, stop_gateway_api
         seconds = float(getattr(getattr(self, "config", None), "restart_listener_relay_seconds", 0) or 0)
+        hold = restart_hold_configured(self)
+        api = getattr(handle, "api", None)
+        if hold and api is not None and hasattr(api, "forward_to"):
+            # gateway.restart_listener_hold_seconds: what the stop held goes to the successor now.
+            api.forward_to(relay_to if seconds > 0 else None, seconds)
         if relay_to is not None and seconds > 0:
             started = time.monotonic()
-            relayed, unrelayed = await relay_gateway_api(handle, relay_to, seconds)
+            relayed, unrelayed = await relay_gateway_api(handle, relay_to, seconds, keep_connections=hold)
             logger.info("Listener relayed %d connection(s) to the next gateway at %s:%d in %.1fs (%d not reached)",
                         relayed, relay_to[0], relay_to[1], time.monotonic() - started, unrelayed)
         else:

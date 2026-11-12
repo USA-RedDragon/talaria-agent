@@ -683,6 +683,11 @@ class GatewayConfig:
     # seconds and relays each connection to the standby that takes over (gateway.standby names its
     # address), retrying until it listens, instead of closing. 0 = it closes at the release.
     restart_listener_relay_seconds: float = 0.0
+    # With restart_listener_relay_seconds: a request or WebSocket upgrade the stopping gateway would
+    # refuse (503 / close 1013) waits up to this many seconds for the profile release instead, and is
+    # then forwarded to the gateway that took over. Every GET is served in the restart wait, health alone
+    # once the stop begins, and sockets opened before the restart wait stay open through it. 0 = refuse.
+    restart_listener_hold_seconds: float = 0.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -724,7 +729,7 @@ class GatewayConfig:
         "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "sigterm_restart_wait",
         "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
-        "restart_listener_relay_seconds",
+        "restart_listener_relay_seconds", "restart_listener_hold_seconds",
         "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -865,6 +870,7 @@ class GatewayConfig:
             restart_listener_handover=_coerce_bool(pick("restart_listener_handover"), False),
             listener_start_hold_seconds=bounded_float("listener_start_hold_seconds", 0.0, 0.0, 600.0),
             restart_listener_relay_seconds=bounded_float("restart_listener_relay_seconds", 0.0, 0.0, 600.0),
+            restart_listener_hold_seconds=bounded_float("restart_listener_hold_seconds", 0.0, 0.0, 600.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],
