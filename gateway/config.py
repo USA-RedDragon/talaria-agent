@@ -676,6 +676,9 @@ class GatewayConfig:
     # 200 throughout and the restart wait's reads until the stores close, so a successor's readiness
     # takes over from this one's without a gap. False = the listener closes as the stop begins.
     restart_listener_handover: bool = False
+    # While the gateway starts, a request to its listener waits up to this many seconds for READY instead
+    # of the 503 ``gateway_not_ready`` answer (a WebSocket instead of close 1013). 0 = answer at once.
+    listener_start_hold_seconds: float = 0.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -716,7 +719,7 @@ class GatewayConfig:
         "on_all_adapters_down",
         "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "sigterm_restart_wait",
         "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
-        "restart_wait_delegations", "restart_listener_handover",
+        "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -855,6 +858,7 @@ class GatewayConfig:
             restart_agent_cleanup_seconds=bounded_float("restart_agent_cleanup_seconds", 0.0, 0.0, 3600.0),
             restart_wait_delegations=_coerce_bool(pick("restart_wait_delegations"), False),
             restart_listener_handover=_coerce_bool(pick("restart_listener_handover"), False),
+            listener_start_hold_seconds=bounded_float("listener_start_hold_seconds", 0.0, 0.0, 600.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],

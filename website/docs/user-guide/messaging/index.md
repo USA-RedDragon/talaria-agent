@@ -811,7 +811,9 @@ fails for the whole shutdown and the successor's boot. Set
 restart until the gateway releases the profile: `GET /api/health` answers 200
 throughout, and the reads a client needs to find its chats keep working until
 the stores close. Sockets and writes are refused from the start of the stop as
-before.
+before. A gateway that is still starting answers `503` (`gateway_not_ready`)
+until it is ready; set `gateway.listener_start_hold_seconds` (for example `30`)
+to have such requests wait for it instead, up to that many seconds.
 
 ### macOS (launchd)
 
