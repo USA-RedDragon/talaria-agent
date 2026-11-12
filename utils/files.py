@@ -675,20 +675,32 @@ _YAML_FILE_CACHE: dict = {}
 _YAML_FILE_CACHE_LOCK = threading.Lock()
 
 
+def _load_yaml_file_cached(path: str | Path, encoding: str) -> Any:
+    path = Path(path)
+    sig = file_cache_version(path)
+    key = (os.path.abspath(path), encoding)
+    with _YAML_FILE_CACHE_LOCK:
+        cached = _YAML_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    with open(path, encoding=encoding) as f:
+        data = fast_safe_load(f)
+    with _YAML_FILE_CACHE_LOCK:
+        _YAML_FILE_CACHE[key] = (sig, data)
+    return data
+
+
 def load_yaml_file_readonly(path: str | Path) -> Any:
     """``fast_safe_load`` of a file, re-parsed only when its :func:`file_cache_version` changes.
 
     Returns the cached object itself — callers must never mutate it. Parse errors propagate and
     are not cached; a missing file raises ``FileNotFoundError`` like ``open`` does."""
-    path = Path(path)
-    sig = file_cache_version(path)
-    key = str(path)
-    with _YAML_FILE_CACHE_LOCK:
-        cached = _YAML_FILE_CACHE.get(key)
-        if cached is not None and cached[0] == sig:
-            return cached[1]
-    with open(path, encoding="utf-8") as f:
-        data = fast_safe_load(f)
-    with _YAML_FILE_CACHE_LOCK:
-        _YAML_FILE_CACHE[key] = (sig, data)
-    return data
+    return _load_yaml_file_cached(path, "utf-8")
+
+
+def load_yaml_file(path: str | Path) -> Any:
+    """``fast_safe_load`` of a file (a byte-order mark is skipped) as a private copy the caller may
+    change, parsed again only when its :func:`file_cache_version` changes. Errors as
+    :func:`load_yaml_file_readonly`."""
+    import copy
+    return copy.deepcopy(_load_yaml_file_cached(path, "utf-8-sig"))

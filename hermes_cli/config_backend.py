@@ -7,8 +7,9 @@ the hermes home (profile): one multiplexed process serves N profiles, and every 
 already keys on the config path, so a backend keeps per-home state.
 
 :class:`FileBackend` (the default) is today's behaviour byte for byte:
-the version is the ``file_signature`` stat tuple, reads are ``open`` + ``fast_safe_load`` and raise
-exactly what those raise (``FileNotFoundError`` for an absent file, ``OSError``, YAML errors), and
+the version is the ``file_signature`` stat tuple, reads parse with ``fast_safe_load`` (an unchanged
+file once, through ``utils.load_yaml_file``, each caller getting its own copy) and raise
+exactly what ``open`` + ``fast_safe_load`` raise (``FileNotFoundError`` for an absent file, ``OSError``, YAML errors), and
 writes are the ruamel round-trip writers in ``utils``. Callers keep their own error handling, so a
 backend whose layer always exists simply never takes the "no file" branches. Every other kind
 (``HERMES_CONFIG_BACKEND=<kind>``, e.g. ``remote``) is the package ``plugins/config_backends/<kind>/``,
@@ -207,9 +208,8 @@ class FileBackend:
 
     @staticmethod
     def read_path(path: Path) -> Any:
-        from utils import fast_safe_load
-        with open(path, encoding="utf-8-sig") as f:
-            return fast_safe_load(f)
+        from utils import load_yaml_file
+        return load_yaml_file(path)
 
     @staticmethod
     def read_path_readonly(path: Path) -> Any:

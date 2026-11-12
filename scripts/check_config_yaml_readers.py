@@ -62,7 +62,8 @@ CONFIG_PATH_EXPR_RE = re.compile(r"""["']config\.yaml["']|\w*config_path\(\)""")
 CONFIG_PARAM_NAMES = {"config_path", "cfg_path", "config_yaml_path"}
 PATH_METHOD_READS = {"open", "read_text", "read_bytes", "stat", "exists", "is_file"}
 FUNC_READS = {
-    "exists", "isfile", "open", "getmtime", "getsize", "stat", "load_yaml_file_readonly", "fast_safe_load",
+    "exists", "isfile", "open", "getmtime", "getsize", "stat", "load_yaml_file_readonly", "load_yaml_file",
+    "fast_safe_load",
     # Every PyYAML entry point that parses a stream, not just safe_load.
     "safe_load", "safe_load_all", "full_load", "full_load_all", "unsafe_load", "unsafe_load_all",
     "load_all", "compose", "compose_all",
