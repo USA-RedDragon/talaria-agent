@@ -176,6 +176,9 @@ class SessionAuthority:
         # session -> (generation, {admission_id: delivered}): queued admissions prompt.steer_queued handed
         # to that running claim (gateway/session_queued_controls.py); its settlement decides each one.
         self.steer_transfers = {}
+        # session -> admission ids of background subagent results waiting for a running turn's agent
+        # (``sessions.mid_turn_subagent_results``, gateway/session_completion_steer.py); adopt_agent offers them.
+        self.completion_offers = {}
         self.launch_sources = {}  # session -> its frozen launch source (session_queued_controls)
         # Closed local conversations ``session_retirement`` let go (a restored one may linger here until
         # it is deleted or retired again): their source and frozen policy stay on the local adapter.
@@ -1076,6 +1079,9 @@ class SessionAuthority:
             latched, steers = self.pending_steers.pop(session_id, (None, ()))
             for text in steers if latched == generation else ():
                 agent.steer(text)
+        if self.completion_offers.get(session_id):
+            from gateway.session_completion_steer import offer_waiting
+            offer_waiting(self, session_id)
 
     def check_approval_generation(self, session_id, generation):
         handle = self._handle(SessionRef(self.profile_id, session_id))

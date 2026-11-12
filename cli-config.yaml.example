@@ -1150,6 +1150,12 @@ hosted_rooms:
 # It replaces dashboard.ws_orphan_reap_grace_s / startup_orphan_sweep for these
 # sessions; while it is unset, their opt-outs (0 / false) still turn it off.
 #
+# A background subagent's result that arrives while the session's turn is
+# running waits behind that turn. mid_turn_subagent_results: true hands it to
+# the running turn instead: it rides the turn's next tool result (no running
+# tool is cut short). When the turn makes no further tool call, the result
+# runs or is noted after the turn as before.
+#
 # An ACP editor's session list (session/list) offers only sessions an editor
 # started (acp_list_sources: [acp]). Add tui, gui (Desktop) or cli to also offer
 # the chats those surfaces started, so the editor can open them too.
@@ -1163,6 +1169,7 @@ hosted_rooms:
 #   min_vacuum_interval_days: 30
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
+#   mid_turn_subagent_results: false
 #   acp_list_sources: [acp]
 
 # Optional direct endpoint for autonomous Bot Mode rooms spanning gateways.

@@ -2296,6 +2296,9 @@ DEFAULT_CONFIG = {
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
+        # A background subagent's result that arrives while its local session's turn runs rides that turn's next
+        # tool result instead of waiting behind the turn; it goes back to the queue when no tool result takes it.
+        "mid_turn_subagent_results": False,
     },
     # First-touch onboarding hints (agent/onboarding.py), each latched under `seen` once shown.
     "onboarding": {

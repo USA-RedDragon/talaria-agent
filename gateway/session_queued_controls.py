@@ -91,11 +91,23 @@ def steer_transfers(authority, session_id, generation):
     if entry is None or entry[0] != generation:
         return None
     adopted_generation, agent = authority.adopted.get(session_id, (None, None))
-    withdraw = getattr(agent, 'withdraw_steer', None) if adopted_generation == generation else None
+    if adopted_generation != generation:
+        agent = None
     for admission_id, delivered in entry[1].items():
-        if delivered and callable(withdraw) and withdraw(admission_id):
+        if delivered and agent is not None and _withdraw(agent, admission_id):
             entry[1][admission_id] = False
     return dict(entry[1])
+
+
+def _withdraw(agent, admission_id):
+    """True when no drain of the turn consumed the transfer: a steer (``withdraw_steer``), or a background
+    result handed over as a notice (``agent.background_notices``)."""
+    from agent.background_notices import withdraw
+    notice = withdraw(agent, admission_id)
+    if notice is not None:
+        return notice
+    withdraw_steer = getattr(agent, 'withdraw_steer', None)
+    return callable(withdraw_steer) and bool(withdraw_steer(admission_id))
 
 
 def _register(authority, session_id, generation, admission_id):

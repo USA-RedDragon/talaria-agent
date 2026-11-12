@@ -1581,6 +1581,25 @@ def refused_for_session(token: Any) -> bool:
         return token in _refused
 
 
+def refused_dispatch(delegation_ids) -> bool:
+    """Whether the session that dispatched any of *delegation_ids* is closed to new dispatches: its
+    record's own route or parent row is refused, as a new dispatch from it would be."""
+    with _records_lock:
+        records = [_records[i] for i in delegation_ids if i in _records]
+        return any((field, record.get(field)) in _refused_by for record in records for field in _FENCED_FIELDS)
+
+
+def dispatching_sessions(delegation_ids) -> Optional[set]:
+    """The ``parent_session_id`` of each of *delegation_ids*' records, or None when any record is not in this
+    process (a completion replayed after a restart) or names no parent."""
+    with _records_lock:
+        records = [_records.get(i) for i in delegation_ids]
+    parents = {record.get("parent_session_id") for record in records if record is not None}
+    if not delegation_ids or None in records or not all(isinstance(p, str) and p for p in parents):
+        return None
+    return parents
+
+
 def allow_for_session(token: Any) -> None:
     """Lift ONE session's refusal: a viewer attached again, or the owner retired its live state."""
     with _records_lock:
