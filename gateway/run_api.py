@@ -249,13 +249,32 @@ def _listener_public_url(webapp) -> str | None:
     return None if webapp is None else webapp.public_url
 
 
-async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, webapp=None) -> GatewayAPIHandle:
-    global _ACTIVE_RUNNER
-    from gateway.webapp_listener import dial_origin, loopback_companion
+def _listener_gate(host: str, webapp) -> tuple:
+    """``(auth_required, trusted_public_hosts)`` of a listener bound to *host* serving *webapp*."""
     from hermes_cli.web_server_boundary import (
         _dashboard_public_hosts, listener_auth_required, public_hosts_engage_gate, public_url_hosts,
         should_require_auth,
     )
+    public_url = _listener_public_url(webapp)
+    if public_url is None:
+        trusted = _dashboard_public_hosts()
+        return listener_auth_required(host, trusted), trusted
+    # What web_server._configure_auth_gate decides for a listener that declares its public URL.
+    trusted = public_url_hosts(public_url)
+    return should_require_auth(host) or public_hosts_engage_gate(trusted), trusted
+
+
+def dashboard_mounted_at_start(home) -> bool:
+    """Whether the gateway listener for *home* mounts the dashboard before it serves (the Webapp, or
+    a gated bind), so its import is on the path to READY."""
+    from gateway.webapp_listener import listener_plan
+    host, _port, webapp, _reason = listener_plan(home)
+    return webapp is not None or bool(_listener_gate(host, webapp)[0])
+
+
+async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, webapp=None) -> GatewayAPIHandle:
+    global _ACTIVE_RUNNER
+    from gateway.webapp_listener import dial_origin, loopback_companion
     from hermes_cli.web_server_lifecycle import build_listener_server
 
     # Existing routers/auth helpers share one process-local app. Never rebind it
@@ -266,14 +285,7 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     if _ACTIVE_RUNNER is not None or (
             loaded_app is not None and getattr(loaded_app.state, "gateway_runner", None) is not None):
         raise RuntimeError("gateway API already started")
-    public_url = _listener_public_url(webapp)
-    if public_url is None:
-        trusted = _dashboard_public_hosts()
-        auth_required = listener_auth_required(host, trusted)
-    else:
-        # What web_server._configure_auth_gate decides for a listener that declares its public URL.
-        trusted = public_url_hosts(public_url)
-        auth_required = should_require_auth(host) or public_hosts_engage_gate(trusted)
+    auth_required, trusted = _listener_gate(host, webapp)
     state = types.SimpleNamespace(
         bound_host=host, bound_port=None, auth_required=auth_required,
         loopback_companion=loopback_companion(host) if webapp is not None else None,

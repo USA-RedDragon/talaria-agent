@@ -183,3 +183,44 @@ async def test_wait_keeps_the_startup_watchdog_from_firing(home, monkeypatch):
     finally:
         owner.close()
     assert len(kicks) >= 3
+
+
+def _prewarmed_modules(monkeypatch):
+    import importlib
+    imported = []
+    monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+    monkeypatch.setattr(importlib, "import_module", lambda name, package=None: imported.append(name))
+    return imported
+
+
+def test_prewarm_imports_the_dashboard_the_webapp_listener_mounts(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
+    (tmp_path / "config.yaml").write_text("webapp:\n  enabled: true\n", encoding="utf-8")
+    imported = _prewarmed_modules(monkeypatch)
+    run_bootstrap._prewarm_before_runtime_lock()
+    assert "hermes_cli.web_server" in imported
+
+
+def test_prewarm_leaves_the_dashboard_lazy_on_a_private_listener(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
+    imported = _prewarmed_modules(monkeypatch)
+    run_bootstrap._prewarm_before_runtime_lock()
+    assert "hermes_cli.web_server" not in imported
+    assert "gateway.run_api" in imported
+
+
+def test_prewarm_survives_a_dashboard_that_exits_at_import(tmp_path, monkeypatch):
+    import importlib
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
+    (tmp_path / "config.yaml").write_text("webapp:\n  enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+
+    def import_module(name, package=None):
+        if name == "hermes_cli.web_server":
+            raise SystemExit("fastapi is not installed")
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    run_bootstrap._prewarm_before_runtime_lock()

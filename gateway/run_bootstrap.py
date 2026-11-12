@@ -720,8 +720,9 @@ _RUNTIME_LOCK_PREWARM_MODULES = (
 
 
 def _prewarm_before_runtime_lock() -> None:
-    """Imports and plugin discovery that the boot after the lock runs anyway, done while another
-    gateway still owns the profile so the takeover after it exits is short. Opens no profile store."""
+    """Imports and plugin discovery that the boot after the lock runs anyway (the dashboard too when
+    the listener mounts it before it serves), done while another gateway still owns the profile so
+    the takeover after it exits is short. Opens no profile store."""
     import importlib
     for name in _RUNTIME_LOCK_PREWARM_MODULES:
         try:
@@ -733,6 +734,13 @@ def _prewarm_before_runtime_lock() -> None:
         discover_plugins()
     except Exception:
         logger.debug("Prewarm plugin discovery failed", exc_info=True)
+    try:
+        from gateway.run import get_hermes_home
+        from gateway.run_api import dashboard_mounted_at_start
+        if dashboard_mounted_at_start(get_hermes_home()):
+            importlib.import_module("hermes_cli.web_server")
+    except (Exception, SystemExit):  # the dashboard exits at import when it cannot load; the boot reports it
+        logger.debug("Prewarm dashboard import failed", exc_info=True)
 
 
 def _host_lock_held_by_predecessor(home) -> bool:
