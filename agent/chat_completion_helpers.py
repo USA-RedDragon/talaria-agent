@@ -602,12 +602,17 @@ def _touch_stale_kill_activity(agent, elapsed: float) -> None:
         logger.debug("stale activity touch failed", exc_info=True)
 
 
+def _stale_breaker_open(agent) -> bool:
+    """The consecutive-stale streak reached the give-up threshold."""
+    giveup = stale_giveup()
+    return giveup > 0 and _stale_streak(agent) >= giveup
+
+
 def _check_stale_giveup(agent) -> None:
     """Raise immediately when the consecutive-stale streak is past the
     give-up threshold — no network attempt, no stale-timeout wait."""
-    _giveup = stale_giveup()
     _streak = _stale_streak(agent)
-    if _giveup > 0 and _streak >= _giveup:
+    if _stale_breaker_open(agent):
         raise RuntimeError(
             "Provider has been unresponsive (no response received) for "
             f"{_streak} consecutive stale attempts — aborting this call to "
@@ -3549,22 +3554,24 @@ class _StreamingCall(StreamingWaitMonitor):
             return True
 
         if _is_transient or _is_empty_stream:
-            # Transient network / timeout error: retry with a fresh connection first.
-            if attempt < max_retries:
+            # Transient network / timeout error: retry with a fresh connection first. A stale kill
+            # that opened the breaker ends the call: the next call would be refused anyway, and each
+            # reconnect to an unresponsive provider costs another full stale window.
+            if attempt < max_retries and not _stale_breaker_open(self.agent):
                 self._retry_after_drop(e, attempt, max_retries, mid_tool_call=False, reason="stream_retry_cleanup")
                 return True
             # Exhausted: log full diagnostics (chain, headers, bytes/elapsed).
-            self.agent._log_stream_retry(kind="exhausted", error=e, attempt=max_retries + 1,
+            self.agent._log_stream_retry(kind="exhausted", error=e, attempt=attempt + 1,
                 max_attempts=max_retries + 1, mid_tool_call=False, diag=self.clients.diag)
             # Empty stream: "connection failed" would send users chasing network issues.
             if _is_stream_parse_err or _is_empty_stream:
                 _what = ("Provider returned malformed streaming data after" if _is_stream_parse_err
                          else "Provider returned an empty response stream after")
                 self.agent._buffer_diagnostic_status(
-                    f"❌ {_what} {max_retries + 1} attempts. The provider may be experiencing issues — try again in a moment.")
+                    f"❌ {_what} {attempt + 1} attempts. The provider may be experiencing issues — try again in a moment.")
             else:
                 from agent.stream_diag import buffer_connect_exhausted_notice
-                buffer_connect_exhausted_notice(self.agent, e, attempts=max_retries + 1, base_url=self.agent.base_url)
+                buffer_connect_exhausted_notice(self.agent, e, attempts=attempt + 1, base_url=self.agent.base_url)
         else:
             self._maybe_disable_streaming(e)
             logger.exception("Streaming failed before delivery: %s", e)
@@ -3757,11 +3764,12 @@ class _StreamingCall(StreamingWaitMonitor):
         # connection, so shut down the killed attempt's own socket too — still
         # shutdown-only, never close (see the helper).
         _killed_response = self._attempt_stream_response
+        # Counted before the abort wakes the worker, which reads the breaker to decide on a reconnect.
+        self._count_stale_attempt()
         with contextlib.suppress(Exception):
             self._cancel_current_stream_attempt("stale_stream_kill")
             self.clients.close_once("stale_stream_kill")
         self._shutdown_stale_attempt_socket(_killed_response)
-        self._count_stale_attempt()
         self._rearm_or_abandon_after_kill(elapsed)
 
     def _abort_for_interrupt(self, stale_elapsed: float) -> None:

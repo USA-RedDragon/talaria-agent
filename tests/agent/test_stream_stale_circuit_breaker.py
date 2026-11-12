@@ -200,3 +200,44 @@ class TestStreamStaleCircuitBreaker:
         kills = sum("Stream stale for" in r.getMessage() for r in caplog.records)
         assert kills >= 2, f"scenario needs the timer to re-fire; saw {kills} kill(s)"
         assert agent._consecutive_stale_streams == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_stale_kill_that_opens_the_breaker_ends_the_call(monkeypatch):
+    """A provider that holds the stream open with keepalives and never sends a chunk was
+    reconnected HERMES_STREAM_RETRIES times inside one call even after the breaker opened, so
+    the streak overshot the threshold and each extra reconnect cost a full stale window
+    (3 per call by default; 6 windows, 18 minutes, before a 5-attempt breaker refused a call)."""
+    monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "0.1")
+    monkeypatch.setenv("HERMES_STREAM_STALE_GIVEUP", "2")
+    monkeypatch.setenv("HERMES_STREAM_RETRIES", "5")
+    agent = _make_anthropic_agent()
+    agent._consecutive_stale_streams = 0
+    opened = []
+
+    def _stream_side_effect(*args, **kwargs):
+        unblock = threading.Event()
+        agent._abort_request_anthropic_client = lambda *a, **k: unblock.set()
+
+        def _blocking_gen():
+            unblock.wait(timeout=5.0)
+            raise httpx.ReadError("stream aborted by the stale detector")
+            yield
+
+        opened.append(unblock)
+        cm = MagicMock()
+        stream = MagicMock()
+        stream.__iter__ = MagicMock(return_value=_blocking_gen())
+        cm.__enter__ = MagicMock(return_value=stream)
+        cm.__exit__ = MagicMock(return_value=False)
+        return cm
+
+    agent._anthropic_client.messages.stream.side_effect = _stream_side_effect
+    with pytest.raises(httpx.ReadError):
+        agent._interruptible_streaming_api_call({})
+
+    assert len(opened) == 2
+    assert agent._consecutive_stale_streams == 2
+    with pytest.raises(RuntimeError, match="2 consecutive stale attempts"):
+        agent._interruptible_streaming_api_call({})
+    assert len(opened) == 2
