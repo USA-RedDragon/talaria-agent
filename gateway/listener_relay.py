@@ -28,6 +28,15 @@ CONNECT_RETRY_S = 0.05
 CONNECT_ATTEMPT_TIMEOUT_S = 1.0
 # Relayed connections still open when the window ends get this long to finish.
 DRAIN_S = 5.0
+# With gateway.restart_listener_relay_close_sockets: how long a relayed WebSocket may take to reach the
+# end of the frame the successor is sending when the window ends, before it is cut anyway.
+CLOSE_BOUNDARY_S = 2.0
+# A server's close frame with code 1012 (service restart): the client reconnects, now to the successor.
+SERVICE_RESTART_CLOSE = b"\x88\x02\x03\xf4"
+# The close frame goes out this long after the other relayed connections were cut, so a client that
+# reconnects at once does not reuse a pooled HTTP connection of the relay that is being cut.
+CLOSE_DELAY_S = 0.5
+_HEAD_LIMIT = 65536
 _WILDCARD_HOSTS = {"", "0.0.0.0", "::"}
 
 
@@ -82,8 +91,132 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         pass
 
 
-async def _relay_connection(reader, writer, target, connect_deadline: float) -> bool:
-    """Relay one accepted connection to *target*; False when the successor never listened in time."""
+class _ServerFrames:
+    """Follows the successor's side of a relayed connection: its HTTP response head, then, after a
+    ``101`` upgrade, the WebSocket frames (unmasked, RFC 6455 5.2), so the relay knows when it sits
+    between two frames and may add a close frame of its own."""
+
+    def __init__(self):
+        self.head = bytearray()
+        self.websocket: bool | None = None  # None while the head is still arriving
+        self._partial = bytearray()  # the start of a frame whose header is incomplete
+        self._skip = 0  # bytes of the current frame still to come
+
+    @property
+    def between_frames(self) -> bool:
+        return self.websocket is True and self._skip == 0 and not self._partial
+
+    def feed(self, data: bytes) -> None:
+        if self.websocket is None:
+            self.head += data
+            end = self.head.find(b"\r\n\r\n")
+            if end < 0:
+                if len(self.head) > _HEAD_LIMIT:
+                    self.websocket = False
+                return
+            status = bytes(self.head[:self.head.find(b"\r\n")]).split()
+            self.websocket = len(status) > 1 and status[1] == b"101"
+            data = bytes(self.head[end + 4:])
+            self.head.clear()
+        if not self.websocket:
+            return
+        pos = 0
+        while pos < len(data):
+            if self._skip:
+                n = min(self._skip, len(data) - pos)
+                self._skip -= n
+                pos += n
+                continue
+            self._partial += data[pos:]
+            pos = len(data)
+            while self._partial:
+                total = _frame_length(self._partial)
+                if total is None:
+                    break
+                if len(self._partial) >= total:
+                    del self._partial[:total]
+                    continue
+                self._skip = total - len(self._partial)
+                self._partial.clear()
+
+
+def _frame_length(buf) -> int | None:
+    """Header plus payload length of the frame *buf* starts with; None while its header is incomplete."""
+    if len(buf) < 2:
+        return None
+    size = buf[1] & 0x7F
+    header = 2 + (4 if buf[1] & 0x80 else 0)
+    if size == 126:
+        header += 2
+        if len(buf) < 4:
+            return None
+        size = int.from_bytes(buf[2:4], "big")
+    elif size == 127:
+        header += 8
+        if len(buf) < 10:
+            return None
+        size = int.from_bytes(buf[2:10], "big")
+    return header + size
+
+
+async def _pipe_to_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                          closing: asyncio.Event) -> None:
+    """The successor-to-client half of a relay that ends a WebSocket cleanly: once *closing* is set other
+    connections are cut, and a WebSocket gets a close frame (1012) :data:`CLOSE_DELAY_S` later, between
+    two frames."""
+    frames = _ServerFrames()
+    loop = asyncio.get_running_loop()
+    boundary_deadline = None
+    close_at = None
+    try:
+        while True:
+            if closing.is_set():
+                if frames.websocket is not True:
+                    return
+                close_at = close_at or loop.time() + CLOSE_DELAY_S
+                if loop.time() >= close_at:  # until then it keeps relaying
+                    if frames.between_frames:
+                        writer.write(SERVICE_RESTART_CLOSE)
+                        await writer.drain()
+                        return
+                    boundary_deadline = boundary_deadline or loop.time() + CLOSE_BOUNDARY_S
+                    if loop.time() >= boundary_deadline:
+                        return
+            read = asyncio.ensure_future(reader.read(65536))
+            waits = {read}
+            closed = None
+            if not closing.is_set():
+                closed = asyncio.ensure_future(closing.wait())
+                waits.add(closed)
+            if closed is not None:
+                timeout = None
+            elif loop.time() < close_at:
+                timeout = close_at - loop.time()
+            else:
+                timeout = CLOSE_BOUNDARY_S
+            done, _ = await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if closed is not None and not closed.done():
+                closed.cancel()
+            if read not in done:
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+                continue
+            data = read.result()
+            if not data:
+                if writer.can_write_eof():
+                    writer.write_eof()
+                return
+            writer.write(data)
+            await writer.drain()
+            frames.feed(data)
+    except (OSError, RuntimeError):
+        pass
+
+
+async def _relay_connection(reader, writer, target, connect_deadline: float,
+                            closing: asyncio.Event | None = None) -> bool:
+    """Relay one accepted connection to *target*; False when the successor never listened in time.
+    With *closing*, a relayed WebSocket ends with a close frame once it is set (see :func:`relay_listener`)."""
     loop = asyncio.get_running_loop()
     try:
         while True:
@@ -96,7 +229,16 @@ async def _relay_connection(reader, writer, target, connect_deadline: float) -> 
                     return False
                 await asyncio.sleep(CONNECT_RETRY_S)
         try:
-            await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
+            if closing is None:
+                await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
+            else:
+                to_upstream = asyncio.ensure_future(_pipe(reader, upstream_writer))
+                to_client = asyncio.ensure_future(_pipe_to_client(upstream_reader, writer, closing))
+                try:
+                    await to_client  # the client's half ends with it: the close was sent, or a side ended
+                finally:
+                    to_upstream.cancel()
+                    await asyncio.gather(to_upstream, return_exceptions=True)
         finally:
             upstream_writer.close()
         return True
@@ -104,20 +246,27 @@ async def _relay_connection(reader, writer, target, connect_deadline: float) -> 
         writer.close()
 
 
-async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: float) -> tuple[int, int]:
+async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: float, *,
+                         close_sockets: bool = False) -> tuple[int, int]:
     """Accept on the listening *sock* for *seconds* and relay each connection to *target*; then close
     it, give the open relays :data:`DRAIN_S` and cut the rest. Returns ``(relayed, unrelayed)``:
-    connections that reached the successor and those that did not."""
+    connections that reached the successor and those that did not.
+
+    With *close_sockets* (``gateway.restart_listener_relay_close_sockets``) a relayed WebSocket still
+    open when the window ends gets a close frame with code 1012 (service restart) between two of the
+    successor's frames instead of a cut connection, so its client reconnects at once, now straight to
+    the successor."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
     tasks: set[asyncio.Task] = set()
     counts = [0, 0]
+    closing = asyncio.Event() if close_sockets else None
 
     async def handle(reader, writer):
         task = asyncio.current_task()
         tasks.add(task)
         try:
-            counts[0 if await _relay_connection(reader, writer, target, deadline + DRAIN_S) else 1] += 1
+            counts[0 if await _relay_connection(reader, writer, target, deadline + DRAIN_S, closing) else 1] += 1
         except Exception:
             counts[1] += 1
             logger.debug("Listener relay connection failed", exc_info=True)
@@ -129,8 +278,12 @@ async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: 
         await asyncio.sleep(max(0.0, deadline - loop.time()))
     finally:
         server.close()
+        if closing is not None:
+            closing.set()
         if tasks:
-            _done, pending = await asyncio.wait(set(tasks), timeout=DRAIN_S)
+            # A WebSocket finishing its frame before the close may take up to CLOSE_BOUNDARY_S.
+            drain = DRAIN_S if closing is None else max(DRAIN_S, CLOSE_DELAY_S + CLOSE_BOUNDARY_S + 0.5)
+            _done, pending = await asyncio.wait(set(tasks), timeout=drain)
             for task in pending:
                 task.cancel()
             if pending:

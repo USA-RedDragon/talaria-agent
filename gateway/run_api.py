@@ -432,7 +432,7 @@ async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
 
 
 async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], seconds: float, *,
-                            keep_connections: bool = False) -> tuple[int, int]:
+                            keep_connections: bool = False, close_sockets: bool = False) -> tuple[int, int]:
     """``gateway.restart_listener_relay_seconds``: stop serving on the listener but keep its socket
     open, so connections that arrive meanwhile wait in its backlog, then relay what it accepts to the
     successor at *target* for *seconds* (``gateway.listener_relay.relay_listener``).
@@ -441,6 +441,7 @@ async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], s
     accepting: the connections it has keep running, forwarding their held and later requests to the
     successor, and the server stops once the relay window is over."""
     from gateway.listener_relay import relay_listener
+    closing = {"close_sockets": True} if close_sockets else {}  # gateway.restart_listener_relay_close_sockets
     sock = handle.socket.dup()
     if keep_connections:
         try:
@@ -450,7 +451,7 @@ async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], s
             sock.close()
             raise
         try:
-            return await relay_listener(sock, target, seconds)
+            return await relay_listener(sock, target, seconds, **closing)
         finally:
             await stop_gateway_api(handle)
     try:
@@ -458,7 +459,7 @@ async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], s
     except BaseException:
         sock.close()
         raise
-    return await relay_listener(sock, target, seconds)
+    return await relay_listener(sock, target, seconds, **closing)
 
 
 def seal_gateway_api(handle: GatewayAPIHandle) -> None:

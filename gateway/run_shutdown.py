@@ -1964,7 +1964,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             api.forward_to(relay_to if seconds > 0 else None, seconds)
         if relay_to is not None and seconds > 0:
             started = time.monotonic()
-            relayed, unrelayed = await relay_gateway_api(handle, relay_to, seconds, keep_connections=hold)
+            # gateway.restart_listener_relay_close_sockets: relayed WebSockets end with a close frame.
+            closing = ({"close_sockets": True} if getattr(getattr(self, "config", None),
+                                                          "restart_listener_relay_close_sockets", False) else {})
+            relayed, unrelayed = await relay_gateway_api(handle, relay_to, seconds, keep_connections=hold,
+                                                         **closing)
             logger.info("Listener relayed %d connection(s) to the next gateway at %s:%d in %.1fs (%d not reached)",
                         relayed, relay_to[0], relay_to[1], time.monotonic() - started, unrelayed)
         else:
