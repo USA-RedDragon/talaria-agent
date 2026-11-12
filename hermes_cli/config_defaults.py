@@ -2310,6 +2310,9 @@ DEFAULT_CONFIG = {
         # turn boundary): one that is asked replaces it, one that is refused or resets to the default clears
         # it, and the confirm token of a replaced or cleared pick is refused. false = the stored pick stays.
         "newest_pick_supersedes": False,
+        # A turn lease row this process wrote whose turn already ended (its release write failed) is
+        # reclaimed at once instead of blocking picks, resets and compress until its 300 s TTL runs out.
+        "reclaim_orphaned_turn_leases": False,
     },
     # First-touch onboarding hints (agent/onboarding.py), each latched under `seen` once shown.
     "onboarding": {

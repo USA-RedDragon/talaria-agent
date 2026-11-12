@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.agent_init_session import agent_interface
 from process_identity import holder_namespace_token
+import persistence.core.turn_holders as turn_holders
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -125,6 +126,9 @@ class DurableTurnLease:
                 self.db.release_session_turn_lease(self.session_id, self.holder)
         except Exception:
             logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+        finally:
+            # The turn is over either way: a row the release could not delete is now an orphan.
+            turn_holders.released(self.holder)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
@@ -280,6 +284,17 @@ class TurnLeaseAdmission:
     conversation_history: Optional[list[dict[str, Any]]] = None
 
 
+def _reclaim_orphaned_leases() -> bool:
+    """``sessions.reclaim_orphaned_turn_leases``; False when the config cannot be read."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        sessions = (load_config_readonly() or {}).get("sessions")
+    except Exception:
+        return False
+    return isinstance(sessions, dict) and sessions.get("reclaim_orphaned_turn_leases") is True
+
+
 def _committed_lease_expiry(db, store, session_id: str, holder: str, floor: float) -> float:
     """The admitted row's committed ``expires_at``; when unreadable, ``floor + TTL`` (taken before
     acquisition, so never later than the real expiry). Overstating it lets a successor reclaim the
@@ -360,19 +375,27 @@ def admit_durable_turn_lease(
             f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."
         )
 
+    turn_holders.set_enabled(_reclaim_orphaned_leases())
+    # Registered before the row can exist, so no mutation ever reads a live turn's row as orphaned.
+    turn_holders.admitted(holder)
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
     wait = dict(
         ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
         should_abort=lambda: getattr(agent, "_interrupt_requested", False),
     )
-    if store is not None:
-        from persistence.authority.coordination import acquire_turn_lease_waiting
+    try:
+        if store is not None:
+            from persistence.authority.coordination import acquire_turn_lease_waiting
 
-        acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
-    else:
-        acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
+            acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
+        else:
+            acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
+    except BaseException:
+        turn_holders.released(holder)
+        raise
     if not acquired:
+        turn_holders.released(holder)
         admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
                                                             waited=announced)
         return admission

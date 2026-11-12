@@ -1163,6 +1163,12 @@ hosted_rooms:
 # that is refused or resets to the default clears it, and the confirmation of
 # a replaced or cleared pick is refused. false (default) leaves it stored.
 #
+# A turn releases its session lease when it ends. If that write fails (the
+# state.db write lock held too long), the lease stays until it expires, up to
+# 300 seconds, and model picks on the idle chat wait for the next turn.
+# reclaim_orphaned_turn_leases: true frees a lease the same gateway process
+# wrote once no turn of that process holds it. false (default) waits it out.
+#
 # An ACP editor's session list (session/list) offers only sessions an editor
 # started (acp_list_sources: [acp]). Add tui, gui (Desktop) or cli to also offer
 # the chats those surfaces started, so the editor can open them too.
@@ -1178,6 +1184,7 @@ hosted_rooms:
 #   orphan_end_grace_s: 300
 #   mid_turn_subagent_results: false
 #   newest_pick_supersedes: false
+#   reclaim_orphaned_turn_leases: false
 #   acp_list_sources: [acp]
 
 # Optional direct endpoint for autonomous Bot Mode rooms spanning gateways.

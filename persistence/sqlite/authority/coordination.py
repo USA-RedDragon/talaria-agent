@@ -31,6 +31,7 @@ from persistence.authority.coordination import (
 )
 from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
+from persistence.core.turn_holders import orphaned
 
 from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.compression import _session_turn_lease_key_on_conn
@@ -270,7 +271,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
             return _claim_lease_row(
                 conn, "session_turn_leases", "conversation_id", conversation_id, holder, now, expires_at,
-                lambda h, e: float(e) <= now or holder_process_is_dead(h),
+                lambda h, e: float(e) <= now or holder_process_is_dead(h) or orphaned(h),
             )[0]
         with translated():
             return bool(store._execute_write(_do, patience_s=patience_s))

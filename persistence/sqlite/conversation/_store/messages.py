@@ -174,7 +174,8 @@ def _check_transcript_write_guards(holder: StoreHolder, conn, session_id: str, c
                     "WHERE conversation_id = ? AND holder = ?",
                     (now + max(0.1, float(turn_lease_ttl_seconds)), conversation_id, turn_lease_holder))
         elif lease is not None:
-            if not _stale_holder(lease, now):
+            from persistence.core.turn_holders import orphaned
+            if not _stale_holder(lease, now) and not orphaned(lease["holder"]):
                 raise SessionTurnLeaseLostError(
                     f"Session has an active turn lease; refusing transcript mutation for {session_id!r}")
             # Same reclaim rule as acquisition; deleting also fences a stale late flush after the mutation.
