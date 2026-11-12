@@ -6,7 +6,7 @@ branch/compress/model still require their own prepared runtime publication.
 """
 import asyncio
 import logging
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from functools import partial
 
 from gateway.session_messaging_picks import CHAT_PICKS, is_chat_pick
@@ -307,7 +307,16 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
         # retired-media owner check is a messages-table pass (exact retries repeat it too).
         from session_retention import collect_retired_media
         await asyncio.to_thread(collect_retired_media, store, store.scope.profile_dir)
+        await asyncio.to_thread(_reap_kept_processes, ref.session_id, result)
     return result
+
+
+def _reap_kept_processes(session_id, receipt):
+    """Deleting a chat stops the processes its subagents left running for it (delegation.keep_child_processes)."""
+    from tools.process_registry import process_registry
+    ids = {session_id, *((receipt or {}).get('deleted_ids') or ())}
+    with suppress(Exception):
+        process_registry.reap_kept(ids)
 
 
 async def _project_result(authority, ref, live, params, result, editor_servers, *, applied):

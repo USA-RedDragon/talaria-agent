@@ -171,6 +171,12 @@ def _get_restart_handoff() -> bool:
     Off = they are interrupted and their parent gets the interrupted results."""
     return is_truthy_value(_load_config().get("restart_handoff", False))
 
+def _get_keep_child_processes() -> bool:
+    """delegation.keep_child_processes (bool, default False): background processes a subagent leaves running when it
+    ends move to its parent (``ProcessRegistry.keep_for_parent``) instead of being killed with the child. Off = the
+    child's teardown kills them and the parent's result lists them as ``orphaned_processes``."""
+    return is_truthy_value(_load_config().get("keep_child_processes", False))
+
 def _get_restart_handoff_grace_seconds() -> float:
     """delegation.restart_handoff_grace_seconds (default 30): how long a restart handoff waits for each child to
     finish its running tool call before it stops the child anyway (the call then reads as interrupted)."""

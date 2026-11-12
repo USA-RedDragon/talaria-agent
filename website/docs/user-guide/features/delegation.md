@@ -281,6 +281,24 @@ not handed off. A resumed child starts a new iteration budget, and the next
 gateway shows its progress in `/agents` but does not stream it into the
 parent's chat.
 
+### Keep a subagent's background processes (opt-in)
+
+By default a subagent's teardown kills the background processes it still
+runs, and the parent's result lists them as terminated. Set
+`delegation.keep_child_processes: true` to move them to the parent instead,
+as `process_manage(action="handoff")` does for one process:
+
+- The parent owns them: it can poll, wait on, read and kill them with the
+  `process` tool, and their completion notices reach the parent's chat. The
+  parent's result names each one as handed off.
+- They leave agent-lifecycle cleanup, like `persist_on_release` processes, so
+  the parent's own teardown does not kill them either.
+- An explicit kill (the `process` tool, `/stop`) stops them, and so does
+  deleting the parent's session.
+
+A child stopped for a restart handoff keeps its processes; they go to the
+next gateway with it.
+
 ### Child background-process notifications
 
 Background processes a subagent starts (e.g. `npm ci` with

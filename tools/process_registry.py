@@ -573,6 +573,7 @@ class ProcessSession:
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
+    kept_from_child: bool = False               # moved to the parent when its subagent ended (keep_child_processes)
     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
@@ -684,7 +685,7 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log", "backend", "reattach")
+    "heartbeat_seconds", "persist_on_release", "output_log", "backend", "reattach", "kept_from_child", "handoff_note")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else {} if f.name == "reattach" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -2530,6 +2531,31 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session.session_key = to_session_key
             session.handoff_note = note
             return session
+
+    def keep_for_parent(self, session_id: str, *, from_owner: str, to_owner: str, to_task_id: str,
+                        to_session_key: str, note: str) -> Optional[ProcessSession]:
+        """``transfer_ownership`` for a process its subagent left running at the end (``delegation.keep_child_processes``):
+        it also leaves agent-lifecycle cleanup, as ``persist_on_release`` does, so the parent's own teardown keeps it
+        too. An explicit kill or ``reap_kept`` (deleting the parent's session) stops it."""
+        session = self.transfer_ownership(session_id, from_owner=from_owner, to_owner=to_owner, to_task_id=to_task_id,
+                                          to_session_key=to_session_key, note=note)
+        if session is None:
+            return None
+        with self._lock:
+            session.persist_on_release = True
+            session.kept_from_child = True
+        self._write_checkpoint()
+        return session
+
+    def reap_kept(self, session_keys) -> int:
+        """Kill the running processes kept from subagents for any of ``session_keys`` (a deleted session's ids).
+        Returns how many it stopped."""
+        keys = {str(k) for k in session_keys if k}
+        with self._lock:
+            targets = [s.id for s in self._running.values()
+                       if s.kept_from_child and not s.exited and not s.handed_off and s.session_key in keys]
+        results = [self.kill_process(sid, source="session.delete", consume_output=True) for sid in targets]
+        return sum(r.get("status") in {"killed", "already_exited"} for r in results)
 
     def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
         """Active processes for a gateway session key. Processes older than

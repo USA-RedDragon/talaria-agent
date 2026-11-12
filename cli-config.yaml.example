@@ -2021,6 +2021,10 @@ delegation:
                                               # false = they are interrupted and the parent gets interrupted results.
   # restart_handoff_grace_seconds: 30         # How long a running tool call may finish before the subagent stops
                                               # anyway; that call then reads as interrupted (gateway restart).
+  # keep_child_processes: false               # A subagent's background processes still running when it ends move to
+                                              # its parent instead of being killed: the parent can poll, wait on and
+                                              # kill them, and gets their completion. Only an explicit kill or
+                                              # deleting the parent's session stops them.
   # max_spawn_depth: 1                        # Delegation tree depth cap (floor: 1, no ceiling, default: 1 = flat).
                                               # Raise to 2 to allow workers to spawn their own subagents.
                                               # The runtime decides from depth which children may delegate.

@@ -1346,6 +1346,10 @@ DEFAULT_CONFIG = {
         # may finish before the subagent stops anyway (that call then reads as interrupted).
         "restart_handoff": False,
         "restart_handoff_grace_seconds": 30,
+        # A subagent's background processes still running when it ends move to its parent (as
+        # process_manage handoff does) instead of being killed: tracked, readable and stoppable there, and
+        # out of agent-lifecycle cleanup. Only an explicit kill or deleting the parent's session stops them.
+        "keep_child_processes": False,
         "gateway_mode": "auto",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off
         # Orchestrator role controls. Depth floored at 1, no ceiling; each level multiplies cost.
         "max_spawn_depth": 1,  # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper

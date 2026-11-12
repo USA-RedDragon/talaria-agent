@@ -1190,11 +1190,40 @@ class _ChildRun:
             else:
                 entry["stale_paths"] = mod_paths
 
+    def keep_background_processes(self) -> list[dict[str, Any]]:
+        """``delegation.keep_child_processes``: move the background processes the child leaves running to the parent
+        (``ProcessRegistry.keep_for_parent``) so its teardown does not kill them. Not for a child stopped for a restart
+        handoff, whose processes go to the next gateway with it. Returns the moved ones as handoff records."""
+        from tools.delegate_tool_config import _get_keep_child_processes
+        child = self.child
+        if not _get_keep_child_processes() or getattr(child, "_delegate_restart_handoff", False) is True:
+            return []
+        parent = self.parent_agent
+        parent_owner = str(getattr(parent, "_current_task_id", "") or getattr(parent, "session_id", "") or "")
+        if not parent_owner:
+            return []
+        from tools.process_registry import process_registry
+        from tools.terminal_tool import _resolve_container_task_id
+        owners = {self.child_task_id, *(getattr(child, "_process_owner_task_ids", None) or ())} - {"", None}
+        note = (f"left running by subagent {self.subagent_id or self.child_task_id} when it ended; kept for you "
+                "(delegation.keep_child_processes)")
+        kept = []
+        for owner in sorted(owners):
+            for session in process_registry.running_owned_by(owner):
+                moved = process_registry.keep_for_parent(
+                    session.id, from_owner=owner, to_owner=parent_owner,
+                    to_task_id=_resolve_container_task_id(parent_owner),
+                    to_session_key=str(getattr(parent, "session_id", "") or ""), note=note)
+                if moved is not None:
+                    kept.append({"session_id": moved.id, "command": redact_child_text(moved.command, force=False)[:200],
+                                 "note": note})
+        return kept
+
     def account_background_processes(self, entry: dict[str, Any]) -> None:
         """Name the child's background processes on the result BEFORE ``cleanup`` kills them: handed-off ones now
         belong to the parent (their completion lands in the parent's chat); anything else still running is about to be
         terminated, and the parent must hear that from the runtime rather than trust a child's "watcher running"."""
-        handed = list(getattr(self.child, "_handed_off_processes", None) or [])
+        handed = list(getattr(self.child, "_handed_off_processes", None) or []) + self.keep_background_processes()
         if handed:
             entry["handed_off_processes"] = handed
         with _quiet(None):
@@ -1281,6 +1310,7 @@ class _ChildRun:
             if self.subagent_id:
                 _mark_subagent_resumable(self.subagent_id, retained)
 
+        self._close_deferred = close_deferred  # a child still running past its timeout takes its processes along
         if close_deferred:
             _defer_close_after_timeout(child, self.deferred_future, cleanup=finish)
         else:
@@ -1293,6 +1323,9 @@ class _ChildRun:
         if getattr(child, "_delegate_restart_handoff", False) is True:
             _release_handed_off_child(child)
         else:
+            if not getattr(self, "_close_deferred", False):
+                with _quiet("Failed to keep a subagent's background processes: %s"):
+                    self.keep_background_processes()
             _close_child(child, "Failed to close child agent after delegation")
         # The child's execute_code kernels live exactly as long as the child (pinned against the LRU
         # cap while it runs); dispose them here so they never squat the cap after the child is gone.
