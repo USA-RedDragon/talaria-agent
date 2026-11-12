@@ -2,6 +2,7 @@
 Import-light by design: no tool registry, CLI config, or provider resolution."""
 
 import ast
+import copy
 import hashlib
 import logging
 import os
@@ -219,18 +220,38 @@ def _config_cache_key(config_path: Path) -> Optional[tuple[Any, ...]]:
     return None if version is None else (str(config_path), *version)
 
 
+def _managed_config_version() -> Optional[tuple[Any, ...]]:
+    """Cache signature of the managed config.yaml, or None when there is no managed scope or file."""
+    from hermes_cli.managed_scope import get_managed_dir
+    from utils import file_cache_version
+
+    managed_dir = get_managed_dir()
+    if managed_dir is None:
+        return None
+    try:
+        return file_cache_version(managed_dir / "config.yaml")
+    except OSError:
+        return None
+
+
 def _load_raw_config() -> dict[str, Any]:
-    """Read config.yaml with a version-keyed cache (no hermes_cli.config import)."""
+    """config.yaml with the managed overlay on top, with a version-keyed cache (no hermes_cli.config
+    import). The overlay matters where config.yaml lacks the managed values: Hermes writes config.yaml
+    without them."""
     from agent.safe_worker_policy import worker_config_snapshot
     from hermes_cli.config_backend import config_exists, read_config_doc
+    from hermes_cli.managed_scope import apply_managed_overlay
 
     snapshot = worker_config_snapshot()
     if snapshot is not None:
         return snapshot
     config_path = get_config_path()
+    managed_version = _managed_config_version()
     if not config_exists(config_path):
-        return {}
+        return apply_managed_overlay({}) if managed_version is not None else {}
     cache_key = _config_cache_key(config_path)
+    if cache_key is not None:
+        cache_key = (*cache_key, managed_version)
     with _RAW_CONFIG_CACHE_LOCK:
         cached = _RAW_CONFIG_CACHE.get(cache_key) if cache_key is not None else None
     if cached is not None:
@@ -241,7 +262,9 @@ def _load_raw_config() -> dict[str, Any]:
         logger.debug("Could not read skill config %s: %s", config_path, e)
         return {}
     if not isinstance(parsed, dict):
-        return {}
+        parsed = {}
+    if managed_version is not None:
+        parsed = apply_managed_overlay(copy.deepcopy(parsed))
     if cache_key is not None:
         with _RAW_CONFIG_CACHE_LOCK:
             _RAW_CONFIG_CACHE[cache_key] = parsed
