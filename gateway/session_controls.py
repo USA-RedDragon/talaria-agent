@@ -684,7 +684,10 @@ class AuthorityConnection:
             sessions.append({'session_id': entry.session_id, 'id': entry.session_id, 'title': row.get('title') or '',
                              'source': row.get('source'), 'started_at': row.get('started_at'),
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
-                             'running': entry.handle.execution_state == 'running'})
+                             # A subagent's approval waits on the session: it is not idle, and a watcher that
+                             # follows running sessions must follow it to see the approval.
+                             'running': entry.handle.execution_state == 'running' or entry.live.controls.has_background(
+                                 entry.session_id, entry.handle.execution_generation)})
         sessions.sort(key=lambda row: row['started_at'] or 0, reverse=True)
         from gateway.session_picker_fields import live_picker_page
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker,

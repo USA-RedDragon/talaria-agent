@@ -784,7 +784,29 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 logger.debug("resume_typing_for_chat after clarify answer failed", exc_info=True)
         return response, answered
 
+    def _background_approval_notify(self, approval_data: dict) -> None:
+        """The approval of a subagent. It is bound to the session, not to this turn: a background subagent asks
+        after the turn that started it ended, and the card stays answerable until it is answered or times out."""
+        if not approval_data.get("subagent"):
+            # Only a subagent asks once the turn is over; any other waiter has no card to answer.
+            raise RuntimeError("the turn that could ask this approval has ended")
+        owner = self._approval_owner
+        try:
+            self._render_approval_sync(approval_data)
+        except Exception:
+            if owner is None:
+                raise
+            logger.warning("Subagent approval card rendering failed; the session prompt stands", exc_info=True)
+        if owner is not None:
+            from gateway import local_viewer_events
+            authority, session_id, _generation = owner
+            authority.register_background_approval(
+                session_id, self._ctx.session_key, approval_data,
+                timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
+
     def _approval_notify_sync(self, approval_data: dict) -> None:
+        if approval_data.get("subagent"):
+            return self._background_approval_notify(approval_data)
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
             authority.check_approval_generation(session_id, generation)
@@ -1078,7 +1100,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         """Run the turn with the per-session gateway approval callback registered: dangerous-command
         approval blocks the agent thread (mirrors CLI input()); the callback bridges sync→async."""
         from gateway.run import _wrap_current_message_with_observed_context
-        from tools.approval import register_gateway_notify, unregister_gateway_notify
+        from tools.approval import register_gateway_notify
         from tools.approval_context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
         session_key = ctx.session_key or ""
@@ -1148,7 +1170,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 _settle_api_runtime_lock(agent, result, captured)
             return result
         finally:
-            unregister_gateway_notify(session_key)
+            # A background subagent outlives this turn: the notifier stays for its approvals, and an approval it
+            # already waits on is not withdrawn with the turn.
+            from tools.approval import has_subagent_approval, release_gateway_turn
+            from tools.async_delegation import has_live_for_session
+            keep = False
+            with suppress(Exception):
+                keep = bool(session_key) and (has_subagent_approval(session_key)
+                                              or has_live_for_session(session_key=session_key))
+            release_gateway_turn(session_key, self._background_approval_notify if keep else None)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.
             with suppress(Exception):

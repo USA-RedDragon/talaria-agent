@@ -15,8 +15,21 @@ class PendingControls:
         self.events = events
         self.pending = PromptTable()  # a prompt leaving it is settled for observers
         self.remote_responders = {}
+        # Prompts of subagents: bound to the session, not to the turn that was running when they were raised, so
+        # a background subagent's approval outlives its parent's turn.
+        self.background = set()
 
-    def register(self, session_id, route, generation, data, *, timeout_s=None):
+    def is_background(self, prompt_id):
+        with self.events.lock:
+            return prompt_id in self.background
+
+    def has_background(self, session_id, generation):
+        """Whether a subagent's approval still waits on this session."""
+        with self.events.lock:
+            self.snapshot(session_id, generation)
+            return bool(self.background & self.pending.keys())
+
+    def register(self, session_id, route, generation, data, *, timeout_s=None, background=False):
         from gateway.run import _redact_approval_command
         with self.events.lock:
             prompt_id = data['request_id']
@@ -30,12 +43,16 @@ class PendingControls:
                       'command': _redact_approval_command(data.get('command', '')),
                       'description': _redact_approval_command(data.get('description', '')),
                       'choices': choices}
+            if data.get('subagent'):
+                prompt['subagent'] = str(data['subagent'])  # the goal of the subagent that asks
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
                 prompt['choices'] = ['once', 'deny']
             if timeout_s is not None:
                 prompt['timeout_s'] = timeout_s
             self.pending[prompt_id] = (route, prompt)
+            if background:
+                self.background.add(prompt_id)
             self.events.publish(session_id, prompt, event_type='approval.request')
 
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
@@ -66,8 +83,9 @@ class PendingControls:
                 active = (prompt_id in self.remote_responders or
                           (not route.event.is_set() if prompt['kind'] == 'clarify' else
                            any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))))
-                if prompt['execution_generation'] != generation or not active:
+                if not active or (prompt['execution_generation'] != generation and prompt_id not in self.background):
                     del self.pending[prompt_id]
+                    self.background.discard(prompt_id)
                     self.remote_responders.pop(prompt_id, None)
                     self.events.publish(session_id, {'prompt_id': prompt_id,
                         'execution_generation': prompt['execution_generation']}, event_type=prompt['kind'] + '.settled')
@@ -91,6 +109,7 @@ class PendingControls:
                 self.remote_responders[prompt_id](kind, prompt_id, response[field])
                 del self.remote_responders[prompt_id]
                 del self.pending[prompt_id]
+                self.background.discard(prompt_id)
                 self.events.publish(session_id, {'prompt_id': prompt_id, 'execution_generation': generation},
                                     event_type=kind + '.settled')
                 return {'status': 'resolved', 'prompt_id': prompt_id}

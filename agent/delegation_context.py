@@ -13,6 +13,9 @@ from contextvars import ContextVar, Token
 from typing import Iterator, Mapping, MutableMapping, overload
 
 _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_context", default=False)
+# The goal of the delegate_task child running here: an approval it raises names it, so the user can tell which
+# subagent is asking.
+_DELEGATED_CHILD_GOAL: ContextVar[str] = ContextVar("hermes_delegated_child_goal", default="")
 # Any in-process execution that is NOT the dispatcher-owned worker (cron jobs). Kept separate
 # so delegate_task-specific behaviour (subprocess env scrubbing, its error strings) is unchanged.
 _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatcher_owned_context", default=False)
@@ -26,18 +29,25 @@ KANBAN_ENV_KEYS: tuple[str, ...] = (
 
 
 @contextmanager
-def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
+def delegated_child_context(session_id: str | None = None, goal: str | None = None) -> Iterator[None]:
     """Mark child execution and isolate its task-local session identity. Even a context
     entered without an id must restore the parent's session ContextVar (child
-    construction calls ``set_current_session_id``)."""
+    construction calls ``set_current_session_id``). ``goal`` is what the child was asked to do."""
     token = _DELEGATED_CHILD_CONTEXT.set(True)
+    goal_token = _DELEGATED_CHILD_GOAL.set(" ".join(str(goal or "").split()))
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
         with scoped_current_session_id(session_id):
             yield
     finally:
+        _DELEGATED_CHILD_GOAL.reset(goal_token)
         _DELEGATED_CHILD_CONTEXT.reset(token)
+
+
+def delegated_child_goal() -> str:
+    """The goal of the delegate_task child running here, one line; ``""`` outside a child or with no goal."""
+    return _DELEGATED_CHILD_GOAL.get()
 
 
 def is_delegated_child_context() -> bool:

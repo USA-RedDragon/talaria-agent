@@ -9944,6 +9944,18 @@
             "default": null,
             "title": "Description"
           },
+          "subagent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subagent"
+          },
           "edit": {
             "anyOf": [
               {

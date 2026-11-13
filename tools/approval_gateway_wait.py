@@ -161,6 +161,25 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
     return _finish(payload, resolved, choice, getattr(leader, "reason", None), coalesced=True, **extra)
 
 
+_SUBAGENT_GOAL_CHARS = 160
+
+
+def _name_subagent(approval_data: dict) -> dict:
+    """The approval of a delegate_task child, marked with ``subagent`` (its goal, one line) and a description that
+    says which subagent asks: the card is shown in the parent's chat, where the user sees only the command.
+    Unchanged outside a child."""
+    from agent.delegation_context import delegated_child_goal, is_delegated_child_context
+    if not is_delegated_child_context():
+        return approval_data
+    goal = delegated_child_goal()
+    if len(goal) > _SUBAGENT_GOAL_CHARS:
+        goal = goal[:_SUBAGENT_GOAL_CHARS - 1].rstrip() + "\u2026"
+    label = f'Subagent "{goal}"' if goal else "A subagent"
+    description = str(approval_data.get("description") or "").strip()
+    return {**approval_data, "subagent": goal or "subagent",
+            "description": f"{label} asks: {description}" if description else f"{label} asks to run this."}
+
+
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
                             identity: str | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block until resolved or timed
@@ -178,6 +197,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     from tools import approval as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
+    approval_data = _name_subagent(approval_data)
     primary_key = approval_data.get("pattern_key", "")
     if surface == "gateway":
         surface = _ctx.gateway_approval_surface()

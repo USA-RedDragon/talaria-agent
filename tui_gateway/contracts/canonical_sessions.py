@@ -105,6 +105,8 @@ class CanonicalPendingPrompt(Result):
     choices: list[str]
     command: str | None = None
     description: str | None = None
+    # The goal of the subagent that asks: a subagent's approval belongs to the session, not to one turn.
+    subagent: str | None = None
     edit: dict[str, JsonValue] | None = None
     question: str | None = None
     multi_select: bool | None = None

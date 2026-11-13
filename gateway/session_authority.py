@@ -1123,6 +1123,16 @@ class SessionAuthority:
             from gateway.session_prompt_hooks import control_opened
             control_opened(self, session_id, live.controls, data['request_id'])
 
+    def register_background_approval(self, session_id, route, data, *, timeout_s=None):
+        """A subagent's approval: it belongs to the session, not to the running execution. A background
+        subagent asks after its parent's turn ended, and the prompt stays answerable until it is answered or
+        times out, whatever turn runs by then."""
+        live = self.sessions[session_id]
+        with live.event_stream.lock:
+            row = authority_persistence(self).sessions.get(session_id)
+            generation = row.runtime_generation if row is not None else 0
+            live.controls.register(session_id, route, generation, data, timeout_s=timeout_s, background=True)
+
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
         live = self.sessions[session_id]
         with live.event_stream.lock:
@@ -1142,7 +1152,9 @@ class SessionAuthority:
                 raise AuthorityRefusal("permission_denied")
             if type(generation) is not int:
                 raise AuthorityRefusal("stale_generation")
-            self.check_approval_generation(ref.session_id, generation)
+            # A subagent's prompt answers whichever turn (or none) runs now: it was never bound to one.
+            if not (kind == "approval" and isinstance(prompt_id, str) and live.controls.is_background(prompt_id)):
+                self.check_approval_generation(ref.session_id, generation)
             if not isinstance(prompt_id, str) or not prompt_id:
                 raise AuthorityRefusal("invalid_params")
             return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind)

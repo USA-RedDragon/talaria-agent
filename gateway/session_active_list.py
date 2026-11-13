@@ -21,6 +21,8 @@ def _status(live, handle, pending) -> str:
         asked = live.controls.snapshot(sid, handle.execution_generation) or open_requests(live.event_stream, sid)
         return 'waiting' if asked else 'working'
     # Admitted, not yet claimed by the drain: the turn exists, its agent has not started.
+    if live.controls.has_background(handle.ref.session_id, handle.execution_generation):
+        return 'waiting'  # a subagent's approval waits on the idle session
     return 'starting' if any(row['status'] == 'queued' for row in pending) else 'idle'
 
 
