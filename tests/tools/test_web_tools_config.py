@@ -705,7 +705,7 @@ class TestCheckWebApiKey:
             invalidate_check_fn_cache()
             names = {d["function"]["name"]
                      for d in model_tools.get_tool_definitions(enabled_toolsets=["web"])}
-            assert names == set()
+            assert names == {"web_extract"}  # xai cannot serve web_search; http-fetch still extracts
 
             monkeypatch.setenv("TAVILY_API_KEY", "tavily-test-key")
             invalidate_check_fn_cache()

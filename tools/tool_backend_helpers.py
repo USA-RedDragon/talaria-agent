@@ -267,6 +267,25 @@ def selection_exists(section: str) -> bool:
     return raw is not None and any(str(raw.get(key) or "").strip() for key in extra)
 
 
+# Bundled web backends that cannot extract; used where the registry is not loaded (config checks).
+SEARCH_ONLY_WEB_BACKENDS = frozenset({"searxng", "brave-free", "ddgs", "openai-native", "xai"})
+
+
+def web_backend_supports(name: str, capability: str) -> bool:
+    """True when web backend *name* can serve *capability* (``search`` or ``extract``). Reads the
+    registered provider when there is one, else the bundled-backend table; an unknown name is True
+    (the strict-selection error reports it)."""
+    name = (name or "").strip().lower()
+    try:
+        from agent.web_search_registry import get_provider
+        provider = get_provider(name)
+        if provider is not None:
+            return bool(provider.supports_search() if capability == "search" else provider.supports_extract())
+    except Exception:
+        pass
+    return not (capability == "extract" and name in SEARCH_ONLY_WEB_BACKENDS)
+
+
 def selection_error(section: str, selection_name: str, failure: str) -> str:
     """The uniform honest-error contract for a selected-but-broken provider."""
     return (f"{section} is configured to use {selection_name} (set via hermes "

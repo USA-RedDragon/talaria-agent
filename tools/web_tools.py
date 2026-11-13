@@ -18,7 +18,7 @@ _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_paralle
 
 from plugins.web.firecrawl.provider import _is_tool_gateway_ready, check_firecrawl_api_key
 from tools.debug_helpers import DebugSession
-from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists
+from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists, web_backend_supports
 from tools.url_safety import async_is_safe_url
 from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_search
 from tools.web_tools_truncate import _effective_char_limit, _trim_results, _truncate_results, convert_base64_images_to_links
@@ -115,7 +115,7 @@ def _get_backend() -> str:
     return _autodetect_backend() or _keyless_backend() or "firecrawl"  # default (backward compat)
 
 
-def _autodetect_backend() -> Optional[str]:
+def _autodetect_backend(capability: str = "search") -> Optional[str]:
     """Autodetect rungs above the keyless tier, or None. Explicit user credentials beat the managed-gateway
     probe (a Nous OAuth token's tier may not grant web access; the gateway then fails at runtime with no
     fallback). Free tiers trail paid."""
@@ -128,7 +128,8 @@ def _autodetect_backend() -> Optional[str]:
         ("brave-free", _has_env("BRAVE_SEARCH_API_KEY")), ("ddgs", _ddgs_package_importable()),
     )
     for backend, available in backend_candidates:
-        if available:
+        # Capability-aware: an extract walk never lands on a search-only backend (SearXNG, Brave, ddgs).
+        if available and web_backend_supports(backend, capability):
             return backend
 
     # Plugin-contributed providers (built-ins are covered above); probe the held object directly.
@@ -136,6 +137,7 @@ def _autodetect_backend() -> Optional[str]:
         if (
             provider.name not in _LEGACY_WEB_BACKENDS
             and _runs_client_side(provider)
+            and web_backend_supports(provider.name, capability)
             and _probe(provider, "is_available")
         ):
             return provider.name
@@ -198,10 +200,22 @@ def _get_search_backend() -> str:
 
 
 def _get_extract_backend() -> str:
-    """Backend for web_extract: ``web.extract_backend`` (strict, no probe) > ``web.backend`` > autodetect.
+    """Backend for web_extract: ``web.extract_backend`` (strict, no probe), else the shared ``web.backend``
+    when it can extract, else an extract-capable autodetect, the keyless tier, and the built-in
+    ``http-fetch`` last. Only an explicit ``web.extract_backend`` naming a search-only backend is an
+    error (see ``_resolve_extract_provider``); an unpinned walk never ends there or on nothing.
     A ``nous`` pin is managed Firecrawl; the client picks the gateway route for that capability."""
     pin = _configured_backend("extract_backend")
-    return "firecrawl" if pin == NOUS_MANAGED_PROVIDER else pin or _get_backend()
+    if pin:
+        return "firecrawl" if pin == NOUS_MANAGED_PROVIDER else pin
+    shared = _configured_backend()
+    if shared:
+        shared = "firecrawl" if shared == NOUS_MANAGED_PROVIDER else shared
+        if web_backend_supports(shared, "extract"):
+            return shared
+    elif read_selection("web") is not None:
+        return "firecrawl"
+    return _autodetect_backend("extract") or _keyless_backend() or "http-fetch"
 
 
 def _ddgs_package_importable() -> bool:
@@ -300,6 +314,13 @@ def _ensure_web_plugins_loaded() -> None:
     except Exception as exc:
         # Warning, not debug: a broken plugin import is otherwise invisible.
         logger.warning("Web plugin discovery failed (non-fatal): %s", exc)
+    try:  # the built-in keyless extractor is not a plugin; make it pinnable by name
+        from agent.web_search_registry import HTTP_FETCH_NAME, get_provider, register_provider
+        from tools.web_http_fetch import http_fetch_provider
+        if get_provider(HTTP_FETCH_NAME) is None:
+            register_provider(http_fetch_provider())
+    except Exception as exc:
+        logger.debug("http-fetch registration failed: %s", exc)
 
 
 def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str] = None) -> Optional[str]:
@@ -511,6 +532,8 @@ def check_web_api_key() -> bool:
         _ensure_web_plugins_loaded()
         from agent.web_search_registry import get_active_search_provider, get_active_extract_provider
         for provider in (get_active_search_provider(), get_active_extract_provider()):
+            if provider is not None and getattr(provider, "name", None) == "http-fetch":
+                continue  # the built-in extractor needs nothing, so it says nothing about web_search
             if provider is not None and getattr(provider, "name", None) in _WEB_CHECK_SKIP:
                 # The registry's single-eligible / legacy walk picked a built-in that _get_backend
                 # never autodetects (the explicit-config case was handled above): the dispatcher
@@ -579,12 +602,19 @@ registry.register(
     check_fn=check_web_api_key, requires_env=_web_requires_env(), emoji="🔍",
     max_result_size_chars=100_000,
 )
+
+
+def check_web_extract_available() -> bool:
+    """``web_extract`` always has a provider: the built-in keyless ``http-fetch`` is the last rung."""
+    return True
+
+
 registry.register(
     name="web_extract", toolset="web", schema=WEB_EXTRACT_SCHEMA,
     handler=lambda args, **kw: web_extract_tool(
         args.get("urls", [])[:5] if isinstance(args.get("urls"), list) else [], "markdown",
         char_limit=args.get("char_limit"),
     ),
-    check_fn=check_web_api_key, requires_env=_web_requires_env(), is_async=True, emoji="📄",
+    check_fn=check_web_extract_available, requires_env=_web_requires_env(), is_async=True, emoji="📄",
     max_result_size_chars=100_000,
 )

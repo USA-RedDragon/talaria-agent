@@ -12,8 +12,9 @@ provider configured as ``web.extract_backend`` falls through):
 3. Legacy preference walk (``_LEGACY_PREFERENCE``) filtered by availability —
    the historic ``tools.web_tools._get_backend()`` order, so installs that never
    set a config key keep landing on the same provider.
-4. Keyless free-tier walk (``_KEYLESS_PREFERENCE``), last resort.
-5. ``None`` — the tool points the user at ``hermes tools``.
+4. Keyless free-tier walk (``_KEYLESS_PREFERENCE``).
+5. Extract only: the built-in ``http-fetch`` provider (plain HTTP GET, no key), so an unpinned
+   extract never ends empty. Search: ``None``, the tool points the user at ``hermes tools``.
 """
 
 from __future__ import annotations
@@ -31,6 +32,9 @@ _registry: ProviderRegistry[WebSearchProvider] = ProviderRegistry(
     label="Web", provider_cls=WebSearchProvider, logger=logger,
 )
 _registry.export(globals())
+
+# Built-in keyless extractor (tools/web_http_fetch.py): the last extract rung, never in a search walk.
+HTTP_FETCH_NAME = "http-fetch"
 
 def _read_config_key(*path: str) -> Optional[str]:
     """Resolve a dotted config key from ``config.yaml``. Returns None on miss."""
@@ -147,7 +151,21 @@ def _resolve(configured: Optional[str], *, capability: str) -> Optional[WebSearc
             except Exception as exc:
                 logger.debug("provider %s.is_keyless_available() raised %s", name, exc)
 
+    if capability == "extract":
+        # Last rung: the built-in plain HTTP fetch, so an unpinned web_extract always has a provider.
+        return snapshot.get(HTTP_FETCH_NAME) or _http_fetch_provider()
+
     return None
+
+
+def _http_fetch_provider() -> Optional[WebSearchProvider]:
+    try:
+        from tools.web_http_fetch import http_fetch_provider
+
+        return http_fetch_provider()
+    except Exception as exc:
+        logger.debug("built-in http-fetch provider unavailable: %s", exc)
+        return None
 
 
 def _keyless_tier_enabled() -> bool:

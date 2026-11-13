@@ -58,6 +58,30 @@ def _validate_timezone(config: dict[str, Any], issues: list[ConfigIssue]) -> Non
         _issue(issues, "error", f"timezone {name!r} is not a valid IANA zone name", hint)
 
 
+def _validate_web_backends(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
+    """A web backend pinned for a capability it lacks fails every call; report it at startup instead."""
+    web_cfg = config.get("web")
+    if not isinstance(web_cfg, dict):
+        return
+    try:
+        from tools.tool_backend_helpers import web_backend_supports
+    except Exception:
+        return
+    # A capability pin on a backend that lacks the capability fails every call; it is a config error.
+    _extract = str(web_cfg.get("extract_backend") or "").strip().lower()
+    if _extract and not web_backend_supports(_extract, "extract"):
+        _issue(issues, "error",
+               f"web.extract_backend is '{_extract}', which is search-only and cannot extract URL content — "
+               "web_extract will fail until it is changed",
+               "Remove web.extract_backend (the default works with no key) or set it to firecrawl, tavily, "
+               "keenable, exa, parallel or http-fetch")
+    if str(web_cfg.get("search_backend") or "").strip().lower() == "http-fetch":
+        _issue(issues, "error",
+               "web.search_backend is 'http-fetch', which only fetches pages and cannot search — "
+               "web_search will fail until it is changed",
+               "Set web.search_backend to a search provider such as searxng, brave-free, ddgs or exa")
+
+
 def _container_slots() -> dict[str, str]:
     """Dotted key -> ``"list"``/``"mapping"`` for every slot the schema fixes to a container:
     ``DEFAULT_CONFIG`` (sections included) plus the known-container table for roots it omits."""

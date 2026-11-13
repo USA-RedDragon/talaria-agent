@@ -21,7 +21,7 @@ logger = logging.getLogger("tools.web_tools")
 
 _NO_RESULT_ERROR = "Extract backend returned no result for this URL"
 _DEFAULT_EXTRACT_TIMEOUT_S = 120.0
-_EXTRACT_BACKENDS_HINT = "firecrawl, tavily, keenable, exa, or parallel."
+_EXTRACT_BACKENDS_HINT = "firecrawl, tavily, keenable, exa, parallel, or http-fetch (or remove it; the default needs no key)."
 _INVALID_ITEM_ERROR = (
     "Invalid URL item at index {}: expected a URL string or an object with a string 'url' or 'href' field"
 )
@@ -114,8 +114,10 @@ def _validate_extract_urls(urls: list[Any]):
 def _resolve_extract_provider(backend: str):
     """Resolve the extract provider for *backend*; returns ``(provider, error_json)``.
 
-    A registered search-only backend is a typed error (never a silent switch). An unregistered name with
-    a stored web selection is a strict-selection error; with no selection, fall through to the walk.
+    ``backend`` comes from ``_get_extract_backend``, which never returns a search-only backend unless
+    ``web.extract_backend`` pins one: that config error is the only search-only case, a typed error
+    (never a silent switch). An unregistered name with a stored web selection is a strict-selection
+    error; with no selection, fall through to the walk, which ends on the built-in http-fetch.
     """
     from agent.web_search_registry import get_active_extract_provider, get_provider as _wsp_get_provider
     provider = _wsp_get_provider(backend) if backend else None
@@ -123,13 +125,18 @@ def _resolve_extract_provider(backend: str):
         return provider, None
     if provider is not None:
         return None, _extract_error_json(
-            f"{provider.display_name} is a search-only backend and cannot extract URL content. "
-            "Set web.extract_backend to " + _EXTRACT_BACKENDS_HINT
+            f"web.extract_backend is set to '{provider.name}', but {provider.display_name} is search-only and "
+            "cannot extract URL content. Set web.extract_backend to " + _EXTRACT_BACKENDS_HINT
         )
     if backend and selection_exists("web"):
         return None, _extract_error_json(_strict_selection_error("extract", backend))
     provider = get_active_extract_provider()
-    if provider is None:
+    if provider is None:  # registry unavailable (import failure): the built-in extractor still works
+        try:
+            from tools.web_http_fetch import http_fetch_provider
+            return http_fetch_provider(), None
+        except Exception:
+            pass
         fallback = "No web extract provider configured. Set web.extract_backend to " + _EXTRACT_BACKENDS_HINT
         return None, _extract_error_json(_no_provider_error("extract", fallback))
     return provider, None
