@@ -160,8 +160,13 @@ class ProactivePruneMixin:
         if 0 < boundary < len(messages) and messages[boundary].get("role") == "tool":
             boundary = self._align_boundary_backward(messages, boundary)
         protect_tail = len(messages) - boundary
+        # compression.keep_last_skill_chars: the skill the next compaction would keep stays whole here too;
+        # a prune that demoted it first would leave compaction only a reload marker to carry.
+        from agent.compaction_skill_pin import keepable_newest_skill
+        _keep = keepable_newest_skill(messages, getattr(self, "keep_last_skill_chars", 0))
         pruned_msgs, pruned_count = self._prune_old_tool_results(
             messages, protect_tail_count=protect_tail, protect_tail_tokens=None, min_prune_chars=self.proactive_prune_min_result_chars,
+            keep_skills=frozenset([_keep] if _keep else []),
         )
         kept = _keep_running_turn(messages, pruned_msgs, turn_start)
         if kept is None:

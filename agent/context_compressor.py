@@ -3154,10 +3154,12 @@ class ContextCompressor(
     def _prune_old_tool_results(
         self, messages: list[dict[str, Any]], protect_tail_count: int,
         protect_tail_tokens: int | None = None, min_prune_chars: int = _PRUNE_MIN_CHARS,
+        keep_skills: frozenset[str] = frozenset(),
     ) -> tuple[list[dict[str, Any]], int]:
         """Project old tool-result bodies to bounded summaries without rewriting tool-call arguments.
         Returns ``(messages, count)``; token budget (when given) takes priority over the
-        message-count floor."""
+        message-count floor. ``keep_skills`` names more skills whose skill_view bodies the ordinary
+        passes spare."""
         if not messages:
             return messages, 0
         result = [m.copy() for m in messages]
@@ -3173,7 +3175,7 @@ class ContextCompressor(
         # Just-loaded / tail-referenced skills keep full skill_view bodies through the ordinary passes.
         # Without this, a skill loaded moments before a compaction can be demoted to metadata while the
         # model still believes its instructions are in context. See #32106.
-        protected_skills = _collect_protected_skill_names(result, prune_boundary)
+        protected_skills = _collect_protected_skill_names(result, prune_boundary) | {s.lower() for s in keep_skills}
         # Pass 2: summarize old tool results. Tool-call arguments are canonical execution
         # records and are never rewritten; summary input is bounded separately by
         # _render_tool_call_for_summary().

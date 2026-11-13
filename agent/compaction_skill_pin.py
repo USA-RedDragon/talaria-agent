@@ -155,3 +155,17 @@ def keep_last_skill(
     if held:
         return summary, working, None
     return summary + _redact_compaction_text(active_skill_block(name, body)), working, name
+
+
+def keepable_newest_skill(messages: list[dict[str, Any]], max_chars: int) -> Optional[str]:
+    """Name of the newest skill load in *messages* when its body is whole and at most *max_chars* (the skill
+    ``keep_last_skill`` would carry), else ``None``; always ``None`` with ``max_chars <= 0``."""
+    if max_chars <= 0:
+        return None
+    from agent.context_compressor import _tool_calls_by_id
+
+    calls = _tool_calls_by_id(messages)
+    load = next(filter(None, (_skill_load(m, calls) for m in reversed(messages))), None)
+    if load is None or load[1] is None or len(load[1]) > max_chars:
+        return None
+    return load[0]
