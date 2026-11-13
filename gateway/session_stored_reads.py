@@ -55,6 +55,9 @@ _INT_MAX = 2 ** 63
 # Reads retried while a page's read transaction ends early (each attempt is one bounded page).
 _STABLE_READS = 4
 TRANSCRIPT_FIELDS = frozenset({'session_id', 'profile', 'subagent_id', 'cursor', 'limit', 'order', 'inline_images'})
+# ``tool_details``: the most chars of a tool result, or of one string argument of a call, that a row carries.
+TRANSCRIPT_FIELDS |= {'tool_details'}
+MAX_TOOL_DETAILS = 65536
 
 
 def handlers(connection):
@@ -366,7 +369,8 @@ def _entries(rows, handoffs, chosen):
             for index, slot in sorted(chosen)]
 
 
-def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None):
+def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None,
+              tool_details=0):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -388,7 +392,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
             return project_entries(entries, lambda marked: display_projection(
-                _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images))
+                _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images,
+                tool_details=tool_details))
         projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])
@@ -473,34 +478,39 @@ def _unproven(store, target, lineage, order, limit, result, whole, page):
     return rows, key, (target, through, _UNPROVEN_STATE), True, whole
 
 
-def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images):
+def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images, tool_details=0):
     """The reply fields ``rows``, ``next_cursor`` and ``reset`` of one page of physical *target*."""
+    page = {'tool_details': tool_details} if tool_details else {}
     rows, key, poll, reset, whole = _poll(store, target, lineage, binding[2], held, limit,
-                                          profile_home=profile_home, inline_images=inline_images)
+                                          profile_home=profile_home, inline_images=inline_images, **page)
     next_cursor = _encode_cursor(binding, key, poll, whole) if key is not None or binding[2] == 'oldest' else None
     return {'rows': rows, 'next_cursor': next_cursor, 'reset': reset}
 
 
 def _transcript_params(params):
-    """``(limit, order, inline_images, subagent_id, cursor)`` of a valid request."""
+    """``(limit, order, inline_images, subagent_id, cursor, tool_details)`` of a valid request."""
     if set(params) - TRANSCRIPT_FIELDS or not isinstance(params.get('session_id'), str) or not params['session_id']:
         raise AuthorityRefusal('invalid_params')
     limit, cursor, subagent_id = params.get('limit', 100), params.get('cursor'), params.get('subagent_id')
     order, inline_images = params.get('order', 'oldest'), params.get('inline_images', False)
+    tool_details = params.get('tool_details', 0)
+    if type(tool_details) is not int or not 0 <= tool_details <= MAX_TOOL_DETAILS:
+        raise AuthorityRefusal('invalid_params')
     if (type(limit) is not int or not 1 <= limit <= MAX_PAGE_ROWS or not isinstance(cursor, (str, type(None)))
             or order not in ('oldest', 'latest') or type(inline_images) is not bool
             or not (subagent_id is None or (isinstance(subagent_id, str) and subagent_id))):
         raise AuthorityRefusal('invalid_params')
-    return limit, order, inline_images, subagent_id, cursor
+    return limit, order, inline_images, subagent_id, cursor, tool_details
 
 
 async def transcript(connection, ref, params):
-    limit, order, inline_images, subagent_id, cursor = _transcript_params(params)
+    limit, order, inline_images, subagent_id, cursor, tool_details = _transcript_params(params)
     binding = (ref.session_id, subagent_id, order)
     held = None if cursor is None else _decode_cursor(cursor, binding)
     if subagent_id is not None:
         from gateway.session_transcript_subagent import subagent_transcript
-        return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images)
+        return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
+                                         tool_details=tool_details)
     target = _readable_target(connection, ref, params)
     authority = connection.authority
 
@@ -508,5 +518,5 @@ async def transcript(connection, ref, params):
         store = authority_persistence(authority)
         return {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
-            profile_home=authority.profile_id, inline_images=inline_images)}
+            profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details)}
     return await asyncio.to_thread(read)

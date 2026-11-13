@@ -44806,6 +44806,11 @@
             "default": false,
             "title": "Inline Images",
             "type": "boolean"
+          },
+          "tool_details": {
+            "default": 0,
+            "title": "Tool Details",
+            "type": "integer"
           }
         },
         "required": [

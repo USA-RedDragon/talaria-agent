@@ -2271,6 +2271,9 @@ DEFAULT_CONFIG = {
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,
+        # Store how long each tool call ran and whether it failed with its result (display_metadata.tool_outcome),
+        # so transcript readers (session.transcript) can show it after the turn. Off: results stored as before.
+        "tool_outcome_metadata": False,
         # Session sources an ACP editor's session/list offers (`hermes sessions list --source` labels).
         # Default: editor threads only. Add tui, gui or cli to also offer chats those surfaces started.
         "acp_list_sources": ["acp"],

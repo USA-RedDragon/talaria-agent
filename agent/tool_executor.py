@@ -47,7 +47,7 @@ from agent.inline_tool_executors import (
     is_memory_provider_tool,
     tool_hook_ids,
 )
-from agent.message_metadata import stamp_data_use
+from agent.message_metadata import TOOL_OUTCOME, _set_display_metadata_key, stamp_data_use
 from agent.session_persistence import sync_rewritten_tool_rows
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _is_destructive_command, _append_subdir_hint_to_multimodal,
@@ -230,6 +230,20 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) 
         from storage_errors import classify_persistence_error
         agent._last_persistence_error_cause = classify_persistence_error(exc)
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
+        return False
+
+
+def _tool_outcome_metadata_enabled() -> bool:
+    """sessions.tool_outcome_metadata (bool, default False): each stored tool result carries how long its
+    call ran and whether it failed, as ``display_metadata.tool_outcome``. Unreadable config: off."""
+    try:
+        from hermes_cli.config import load_config
+        from utils import is_truthy_value
+
+        cfg = load_config() or {}
+        sessions = cfg.get("sessions") if isinstance(cfg, dict) else None
+        return is_truthy_value(sessions.get("tool_outcome_metadata", False)) if isinstance(sessions, dict) else False
+    except Exception:
         return False
 
 
@@ -1198,6 +1212,9 @@ def _commit_tool_result(
         except Exception as callback_error:
             logging.debug("Tool result metadata callback error: %s", callback_error)
     stamp_data_use(tool_message, sorted(data_use))
+    if not blocked and _tool_outcome_metadata_enabled():
+        _set_display_metadata_key(tool_message, TOOL_OUTCOME,
+                                  {"duration_ms": max(0, int(tool_duration * 1000)), "is_error": bool(is_error)})
     messages.append(tool_message)
     if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
         return None

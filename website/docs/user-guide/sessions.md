@@ -1270,6 +1270,17 @@ an interrupted turn stays open until you Discard it. A viewer that reconnects
 within the grace keeps the session open. Ending is non-destructive: the session
 stays resumable, and its next message reopens it on the same id.
 
+**Tool timing in stored transcripts.** Set `sessions.tool_outcome_metadata: true`
+to store how long each tool call ran and whether it failed with its result, so
+a transcript reader (`session.transcript`) can show it after the turn:
+
+```yaml
+sessions:
+  tool_outcome_metadata: true
+```
+
+The model never sees it; results are stored as before when it is off.
+
 **Subagent results during a running turn.** A background subagent's result
 that arrives while its session's turn is still running waits behind that
 turn, so the agent learns of it only after it ends the turn. Set

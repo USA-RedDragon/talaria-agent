@@ -216,7 +216,7 @@ listener keeps working.
   `audience`. A listing no hook judges is refused
   (`invalid_params`, `field: "audience"`). A front end that serves several callers on its own login sets
   it on each caller's requests; it is a narrowing, not an identity, so any client may send it.
-- `session.transcript({session_id, subagent_id?, cursor?, limit?, order?, inline_images?})` reads a
+- `session.transcript({session_id, subagent_id?, cursor?, limit?, order?, inline_images?, tool_details?})` reads a
   conversation without attaching to it (`gateway/session_stored_reads.py`). It is authorized as
   `session.resume`'s read (`SessionAuthority.authorize`, `session:read`: profile, owner or operator).
   Like `session.info` that check publishes the conversation's route entry in `authority.sessions`
@@ -240,6 +240,12 @@ listener keeps working.
   once), and at most 2 MiB of JSON, cut between tool groups (a tool result whose call sits on another
   page is still labelled from it); a single larger row keeps only its role, kind, time, ids and the
   head of its text and carries `truncated: true`. Images read `[image]` unless `inline_images: true`.
+  `tool_details: N` (1-65536 chars; runtimes advertise `transcript-tool-details-v1`) adds what a reader
+  needs to show each tool call after the turn: an assistant row also lists its `tool_calls` (`id`,
+  `name`, `args` with each string cut to N chars) and is kept when it has no text, and a tool row carries
+  `result` (its stored text, cut to N chars) and `result_size` (the full length). With
+  `sessions.tool_outcome_metadata` on, a tool row's `display_metadata.tool_outcome` also says how long
+  the call ran (`duration_ms`) and whether it failed (`is_error`).
   The cursor is opaque and bound to the session, the child and the order.
   `order: "oldest"` (the default) is also the poll: `next_cursor` is never null; read until a page is
   empty, then keep that cursor and pass it again for the rows written since. The cursor holds the

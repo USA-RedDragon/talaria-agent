@@ -294,9 +294,44 @@ def _remember_tool_call_args(tool_calls: list, tool_call_args: dict) -> None:
             tool_call_args[tc_id] = (fn["name"], args)
 
 
-def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
+def _capped_text(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit]
+
+
+def _capped_args(args: Any, limit: int) -> Any:
+    """Tool-call arguments for a ``tool_details`` read: each string value cut to *limit* chars."""
+    if isinstance(args, dict):
+        return {key: _capped_args(value, limit) for key, value in args.items()}
+    if isinstance(args, list):
+        return [_capped_args(value, limit) for value in args]
+    return _capped_text(args, limit) if isinstance(args, str) else args
+
+
+def _tool_call_details(tool_calls: list, limit: int) -> list[dict]:
+    """``tool_calls`` of an assistant row for a ``tool_details`` read: id, name and capped arguments."""
+    out = []
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            args = {}
+        out.append({"id": str(tc.get("id") or ""), "name": str(fn["name"]),
+                    "args": _capped_args(args if isinstance(args, dict) else {}, limit)})
+    return out
+
+
+def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True,
+                         tool_details: int = 0) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
-    so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
+    so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment.
+
+    ``tool_details`` (chars, 0 = off) is the ``session.transcript`` option of the same name: an assistant row
+    also lists its ``tool_calls`` (id, name, arguments with each string cut to that many chars) and is kept
+    when it has no text, and a tool row carries ``result`` (its stored text, cut to that many chars) and
+    ``result_size`` (the full length). A row without a stored row id (a page's call context) lists no calls."""
     from agent.history_commentary import project_history_commentary
     from session_rules.turns import withheld_prompt_text
 
@@ -336,7 +371,11 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             args = tc_args or {}
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
             labels = _bridged_tool_labels(name, args)
-            messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
+            details = {}
+            if tool_details:
+                full = _coerce_message_text(m.get("content"), image_urls=False)
+                details = {"result": _capped_text(full, tool_details), "result_size": len(full)}
+            messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args), **details,
                              # Edit cards and settled clarify cards need the original result; other
                              # tool outputs remain omitted from this compact display projection.
                              **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage", "clarify"} else {}),
@@ -346,9 +385,14 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             continue
         # Assistant detail sidecars can carry the only visible reply or reasoning after resume/reload.
         has_assistant_detail = role == "assistant" and any(m.get(key) for key in _HISTORY_ASSISTANT_DETAIL_KEYS)
-        if not content_text.strip() and not has_assistant_detail:
+        calls = (_tool_call_details(m["tool_calls"], tool_details)
+                 if tool_details and role == "assistant" and m.get("tool_calls") and m.get("_row_id") is not None
+                 else [])
+        if not content_text.strip() and not has_assistant_detail and not calls:
             continue
         msg = {"role": role, "text": content_text}
+        if calls:
+            msg["tool_calls"] = calls
         # Authoring time (Unix seconds) for display.timestamps; display-only.
         # Display-only: never fed back into model context. See #41531.
         ts = m.get("timestamp")

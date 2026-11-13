@@ -5662,6 +5662,7 @@ export interface StoredTranscriptParams {
   limit?: number
   order?: 'oldest' | 'latest'
   inline_images?: boolean
+  tool_details?: number
 }
 export interface StoredTranscriptResult {
   session_id: string

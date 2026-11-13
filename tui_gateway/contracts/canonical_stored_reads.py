@@ -22,6 +22,11 @@ class StoredTranscriptParams(CanonicalSessionParams):
     order: Literal['oldest', 'latest'] = 'oldest'
     # Image parts as stored (data URLs); by default they read ``[image]``, as a byte-bounded resume shows them.
     inline_images: bool = False
+    # Tool details, up to this many chars (1-65536; 0 or omitted: off): an assistant row also lists its
+    # ``tool_calls`` (id, name, arguments with each string cut to the bound) and is kept without text, and a
+    # tool row carries ``result`` (its stored text, cut) and ``result_size``. runtime.describe advertises it
+    # as ``transcript-tool-details-v1``.
+    tool_details: int = 0
 
 
 class StoredTranscriptRow(TranscriptMessage):

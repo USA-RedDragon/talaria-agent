@@ -58,6 +58,9 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
 
 # Connector data-use requirement on a tool message; persisted inside ``display_metadata``, never sent to a model.
 DATA_USE = "data_use"
+# How long a tool call ran and whether it failed (``{"duration_ms", "is_error"}``), inside a tool message's
+# ``display_metadata`` while sessions.tool_outcome_metadata is on; never sent to a model.
+TOOL_OUTCOME = "tool_outcome"
 
 
 def _set_display_metadata_key(message: MutableMapping[str, Any], key: str, value: Any) -> None:

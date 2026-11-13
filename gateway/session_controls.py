@@ -120,13 +120,16 @@ _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info',
                                'approval.respond', 'clarify.respond'})
 
 
-def display_projection(history, profile_home, image_urls=True):
+def display_projection(history, profile_home, image_urls=True, tool_details=0):
     """Main's TUI display rows for a snapshot's stored rows: the sidecar's own
     ``_history_to_messages`` (compaction handoffs stripped, ``/steer`` unwrapped, tool rows
     labelled from the paired assistant ``tool_calls``), never a re-implementation. ``image_urls=False``:
-    image parts read ``[image]``."""
+    image parts read ``[image]``. ``tool_details``: ``session.transcript``'s option of that name (0 = off)."""
     from tui_gateway import server
     rows = [{**row, '_row_id': row['row_id']} if 'row_id' in row else row for row in history]
+    if tool_details:
+        return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls,
+                                           tool_details=tool_details)
     return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls)
 
 
@@ -597,7 +600,7 @@ class AuthorityConnection:
                 'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1', 'session-list-audience-v1',
-                                 'tool-background-v1',
+                                 'tool-background-v1', 'transcript-tool-details-v1',
                                  *await asyncio.to_thread(self._image_render_capabilities)],
                 'session_create': {'sources': sorted(SURFACES),
                                    'parameters': sorted(CREATE_FIELDS | {'title'})},
