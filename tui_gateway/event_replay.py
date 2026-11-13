@@ -35,6 +35,32 @@ _REPLAY_SESSIONS_MAX = 64
 _REPLAY_BUFFER_BYTES_MAX = 4 * 1024 * 1024
 _REPLAY_PROCESS_BYTES_MAX = 64 * 1024 * 1024
 
+# gateway.replay_buffer_events: the event count cap per session, read once per process. A long
+# reply streams thousands of small deltas, so 512 events hold only its last few KB and a client
+# that resumes mid-reply cannot replay its start. 0 drops the count cap: the byte caps above still
+# bound memory. _UNREAD until read; None when config.yaml does not set it (upstream's cap applies).
+_UNREAD = object()
+_replay_events_config: object = _UNREAD
+
+
+def _events_cap() -> int:
+    """The per-session event count cap; 0 is none. Unset, bad or unreadable config keeps _REPLAY_BUFFER_MAX."""
+    global _replay_events_config
+    if _replay_events_config is _UNREAD:
+        value = None
+        try:
+            from hermes_cli.config import load_config
+
+            cfg = load_config() or {}
+            gateway = cfg.get("gateway") if isinstance(cfg, dict) else None
+            raw = gateway.get("replay_buffer_events") if isinstance(gateway, dict) else None
+            if raw is not None and not isinstance(raw, bool) and int(raw) >= 0:
+                value = int(raw)
+        except Exception:
+            value = None
+        _replay_events_config = value
+    return _REPLAY_BUFFER_MAX if _replay_events_config is None else _replay_events_config
+
 _replay_lock = threading.Lock()
 # sid -> deque of (seq, frozen params JSON bytes without the server-owned seq, retained bytes).
 # Bytes detach the replay ring from the live event object: later caller mutation cannot grow or
@@ -85,6 +111,7 @@ def _stamp_event(obj: dict) -> None:
     # be serialized before sequence assignment without retaining the mutable params dict.
     payload = _freeze_params(params)
     size = len(payload)
+    cap = _events_cap()  # outside the lock: the first call reads config.yaml
     with _replay_lock:
         global _replay_total_bytes
         _drain_released_locked()
@@ -106,7 +133,7 @@ def _stamp_event(obj: dict) -> None:
         buf.append((seq, payload, size))
         _replay_buffer_bytes[sid] += size
         _replay_total_bytes += size
-        while len(buf) > _REPLAY_BUFFER_MAX or _replay_buffer_bytes[sid] > _REPLAY_BUFFER_BYTES_MAX:
+        while (cap and len(buf) > cap) or _replay_buffer_bytes[sid] > _REPLAY_BUFFER_BYTES_MAX:
             evicted_seq, _event, evicted_size = buf.popleft()
             _replay_buffer_bytes[sid] -= evicted_size
             _replay_total_bytes -= evicted_size
@@ -215,7 +242,8 @@ def latest_seq(sid: str) -> int:
 def reset_replay_state() -> None:
     """Test hook."""
     with _replay_lock:
-        global _replay_total_bytes
+        global _replay_total_bytes, _replay_events_config
+        _replay_events_config = _UNREAD
         _replay_buffers.clear()
         _replay_buffer_bytes.clear()
         _replay_evicted_through.clear()

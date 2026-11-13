@@ -1509,6 +1509,12 @@ gateway:
   # 0 keeps the immediate exit.
   # runtime_lock_wait_seconds: 0
 
+  # Most events each chat keeps for clients that reconnect (session.events.since).
+  # A long reply streams thousands of small deltas, so 512 hold only its last few
+  # KB and a client that reattaches mid-reply cannot replay its start. 0 bounds
+  # the replay by its byte caps alone (4 MiB per chat, 64 MiB in all).
+  # replay_buffer_events: 512
+
   # Treat a supervisor's SIGTERM (Kubernetes, docker stop) like SIGUSR1: a
   # graceful restart that lets active turns finish (agent.restart_after_turn_timeout)
   # while clients can still answer approvals and clarify questions, and new
