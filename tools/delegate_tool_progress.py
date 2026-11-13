@@ -366,6 +366,9 @@ class _ChildProgressRelay:
         for src, dst in (("session_id", "child_session_id"), ("delegation_id", "delegation_id")):
             if self.session_ref.get(src):
                 kw[dst] = str(self.session_ref[src])
+        if self.subagent_id is not None:  # a resumed child's registry record starts at its count before the restart
+            with _active_subagents_lock:
+                self.tool_count = max(self.tool_count, (_active_subagents.get(self.subagent_id) or {}).get("tool_count") or 0)
         kw["tool_count"] = self.tool_count
         return kw
 
@@ -441,6 +444,8 @@ class _ChildProgressRelay:
         if self.subagent_id is not None:
             with _active_subagents_lock:
                 rec = _active_subagents.get(self.subagent_id)
+                # A child resumed after a restart is registered with the count it had before.
+                self.tool_count = max(self.tool_count, ((rec or {}).get("tool_count") or 0) + 1)
                 if rec is not None:
                     rec["tool_count"] = self.tool_count
                     rec["last_tool"] = tool_name or ""

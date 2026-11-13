@@ -462,6 +462,15 @@ def _register_child(
     _register_subagent(record)
     return record["subagent_id"]
 
+def _resumed_number(child: Any, name: str, kind: type) -> Any:
+    """What a child resumed after a gateway restart carries from before it (its original start, its tool count);
+    None for any other child, test doubles included."""
+    value = getattr(child, name, None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return kind(value)
+
+
 def _subagent_record(
     child: Any, parent_agent: Any, goal: str, *, owner_session_id: Optional[str], owner_transport: Any,
     owner_session_record: Any, status: str = "running",
@@ -485,7 +494,8 @@ def _subagent_record(
         "goal": goal,
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
         "model": _str_or_none(getattr(child, "model", None)),
-        "started_at": time.time(), "status": status, "tool_count": 0, "agent": child,
+        "started_at": _resumed_number(child, "_delegate_started_at", float) or time.time(), "status": status,
+        "tool_count": _resumed_number(child, "_delegate_tool_count", int) or 0, "agent": child,
         # Owning conversation's durable session id (same lineage completion delivery routes by), sourced from the
         # child's stamp so it survives a parent_agent rebuild between dispatch and run; used for list/steer/stop
         # ownership when the weakref chain breaks.
@@ -894,7 +904,10 @@ class _ChildRun:
         return entry
 
     def elapsed(self) -> float:
-        return round(time.monotonic() - self.child_start, 2)
+        """Seconds since the child started; a child resumed after a gateway restart counts from its original start."""
+        ran = time.monotonic() - self.child_start
+        started = _resumed_number(self.child, "_delegate_started_at", float)
+        return round(max(ran, time.time() - started) if started else ran, 2)
 
     def relay_text(self, delta: str) -> None:
         """Stream callback forwarding the child's reply text up the progress relay so gateway watch windows mirror it

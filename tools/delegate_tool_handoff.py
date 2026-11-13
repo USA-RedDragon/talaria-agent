@@ -197,9 +197,27 @@ def _in_tool(child: Any) -> bool:
         return False
 
 
+def _registry_progress(child: Any) -> dict[str, Any]:
+    """The start time and tool count the child's registry record shows now. The next gateway carries both on, so a
+    handed-off child's start, elapsed time and tool count do not restart."""
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    subagent_id = getattr(child, "_subagent_id", None)
+    if not isinstance(subagent_id, str) or not subagent_id:
+        return {}
+    with _active_subagents_lock:
+        rec = _active_subagents.get(subagent_id) or {}
+        started, count = rec.get("started_at"), rec.get("tool_count")
+    out: dict[str, Any] = {}
+    if isinstance(started, (int, float)) and not isinstance(started, bool) and started > 0:
+        out["started_at"] = float(started)
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        out["tool_count"] = count
+    return out
+
+
 def _child_state(child: Any) -> dict[str, Any]:
     """What the child reached that only this process knows: its working directory and current session id."""
-    state: dict[str, Any] = {"session_id": getattr(child, "session_id", None)}
+    state: dict[str, Any] = {"session_id": getattr(child, "session_id", None), **_registry_progress(child)}
     try:
         from tools.delegate_tool_routes import child_profile_scope
         from tools.terminal_tool import get_session_cwd
@@ -457,10 +475,24 @@ class _ResumedUnit:
             child._delegation_id = live
             if isinstance(ident := getattr(child, "_progress_identity_ref", None), dict):
                 ident["delegation_id"] = live
+        self._carry_progress(child, spec, history)
         # No stored turn means the child never started its conversation: it starts on its goal.
         child._delegate_resume = {"cwd": spec.get("cwd"), **({"history": history, "message": RESUME_MESSAGE}
                                                               if history else {})}
         return child
+
+    def _carry_progress(self, child: Any, spec: dict, history: list) -> None:
+        """The resumed child keeps its original start (recorded when the last gateway stopped it, else the unit's
+        dispatch time) and counts tools on from the stored count (else the tool results of its stored transcript),
+        so its row, elapsed time and tool count carry on across the restart instead of starting over."""
+        started, count = spec.get("started_at"), spec.get("tool_count")
+        if not isinstance(started, (int, float)) or isinstance(started, bool) or started <= 0:
+            started = self.unit.get("dispatched_at")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            count = sum(1 for m in history if isinstance(m, dict) and m.get("role") == "tool")
+        if isinstance(started, (int, float)) and not isinstance(started, bool) and started > 0:
+            child._delegate_started_at = float(started)
+        child._delegate_tool_count = count
 
     def _attach_transcript(self, index: int, spec: dict, child: Any) -> None:
         path = spec.get("transcript")
