@@ -1488,6 +1488,10 @@ DEFAULT_CONFIG = {
         # review fork. true = ALWAYS stage (SKILL.md too large for an inline prompt): /skills
         # pending, /skills diff <id>, /skills approve|reject <id>.
         "write_approval": False,
+        # skill_manage create looks for installed skills whose name or description overlaps the new one
+        # (token overlap, 0..1). A best match at or above this is refused with the top 3 matches unless the
+        # create carries why_new. 0 = off (upstream's behavior).
+        "create_overlap_threshold": 0.0,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
         # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
