@@ -85,6 +85,9 @@ class SubscriptionSnapshot:
     # The running reply's text so far in its current segment and the stream sequence it is current as of
     # (``{"text", "sequence"}``), None when no reply text streams. Frames after ``sequence`` carry the rest.
     inflight_reply: JsonObject | None = None
+    # The running execution's frames so far, deltas joined, and the sequence they are current as of
+    # (``{"events", "sequence"}``), None when no execution runs. Frames after ``sequence`` carry the rest.
+    inflight_turn: JsonObject | None = None
 
 
 class SessionAuthority(Protocol):

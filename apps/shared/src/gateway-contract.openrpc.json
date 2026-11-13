@@ -9588,6 +9588,29 @@
         "title": "CanonicalInflightReply",
         "type": "object"
       },
+      "CanonicalInflightTurn": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "sequence"
+        ],
+        "title": "CanonicalInflightTurn",
+        "type": "object"
+      },
       "CanonicalListParams": {
         "additionalProperties": false,
         "properties": {
@@ -11478,6 +11501,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/CanonicalInflightReply"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "inflight_turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalInflightTurn"
               },
               {
                 "type": "null"

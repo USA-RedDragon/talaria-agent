@@ -417,13 +417,16 @@ class SessionAuthority:
             # Read under the same lock as the sequence: the text holds every delta up to it and none after.
             reply = live.event_stream.reply_for(active_generation) if active_generation is not None else ''
             inflight = {'text': reply, 'sequence': sequence} if reply else None
+            # The running turn's frames up to the same sequence: the viewer shows them, then the frames after.
+            frames = live.event_stream.turn_for(active_generation) if active_generation is not None else []
+            turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
             if history:
                 history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
             else:
                 history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
             snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                        transcript_target=target, inflight_reply=inflight)
+                                        transcript_target=target, inflight_reply=inflight, inflight_turn=turn)
         from gateway.session_viewer_close import cancel_persisted_close
         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach
@@ -1107,6 +1110,7 @@ class SessionAuthority:
             live.event_stream.note_progress(generation, event_type, payload)
             delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
             live.event_stream.note_reply(generation, event_type, payload)
+            live.event_stream.note_turn(generation, event_type, payload)
             from gateway.session_api_turn import publish_api_event
             observed = publish_api_event(self, session_id, event_type, payload)
             return bool(delivered or observed)

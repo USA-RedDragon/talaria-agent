@@ -146,6 +146,11 @@ class CanonicalInflightReply(Result):
     sequence: int
 
 
+class CanonicalInflightTurn(Result):
+    events: list[dict[str, JsonValue]]
+    sequence: int
+
+
 class CanonicalSnapshot(Result):
     session_id: str
     stored_session_id: str
@@ -174,6 +179,10 @@ class CanonicalSnapshot(Result):
     # A running reply's text so far (its current segment) and the event sequence it is current as of:
     # a viewer shows it, then applies only frames after ``sequence``. Absent when no reply text streams.
     inflight_reply: CanonicalInflightReply | None = None
+    # The running turn's frames so far, deltas joined, as ``session.events.since`` returns frames, and the
+    # sequence they are current as of: a viewer shows them, then applies only frames after ``sequence``.
+    # Absent when no turn runs.
+    inflight_turn: CanonicalInflightTurn | None = None
 
 
 class CanonicalListParams(ProfileParams):

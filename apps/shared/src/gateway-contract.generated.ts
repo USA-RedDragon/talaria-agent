@@ -5296,6 +5296,7 @@ export interface CanonicalSnapshot {
   todo_state?: TodoState | null
   open_requests?: OpenRequestEntry[] | null
   inflight_reply?: CanonicalInflightReply | null
+  inflight_turn?: CanonicalInflightTurn | null
 }
 export interface CanonicalPendingAdmission {
   admission_id: string
@@ -5366,6 +5367,10 @@ export interface CanonicalSnapshotInfo {
 }
 export interface CanonicalInflightReply {
   text: string
+  sequence: number
+}
+export interface CanonicalInflightTurn {
+  events: Record<string, unknown>[]
   sequence: number
 }
 export interface CanonicalResumeParams {
