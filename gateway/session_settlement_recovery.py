@@ -127,6 +127,11 @@ def owner_stop_notice(captured, outcome, row=None):
     cause = ((captured or {}).get('result') or {}).get('interrupt_message') if outcome == 'interrupted' else None
     notice = {_INTERRUPT_REASON_GATEWAY_RESTART: RESTART_INTERRUPT_NOTICE,
               _INTERRUPT_REASON_GATEWAY_SHUTDOWN: SHUTDOWN_INTERRUPT_NOTICE}.get(cause)
+    if notice is RESTART_INTERRUPT_NOTICE:
+        from gateway import turn_handoff
+        if turn_handoff.handing_off():
+            # gateway.restart_turn_handoff: the next gateway continues it; nobody has to resend anything.
+            notice = turn_handoff.HANDOFF_NOTICE
     if notice is not None and row is not None:
         from gateway.session_unattended_unknown import is_unattended
         if is_unattended(row):

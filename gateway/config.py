@@ -717,6 +717,12 @@ class GatewayConfig:
     # polls (subagent and process lists, delegation status, transcripts, config and model reads, the command
     # catalog) instead of getting runtime_draining for them. False = only the wait's own verbs.
     restart_wait_ws_reads: bool = False
+    # A restart hands running turns to the next gateway instead of waiting for them: after
+    # restart_turn_handoff_wait_seconds, each running turn of a canonical session is stopped like a user's Stop, and
+    # the gateway that takes the profile over queues a continuation turn for it. False = the restart waits for turns
+    # (agent.restart_after_turn_timeout) and the stop drains them (agent.restart_drain_timeout).
+    restart_turn_handoff: bool = False
+    restart_turn_handoff_wait_seconds: float = 0.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -761,7 +767,7 @@ class GatewayConfig:
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
         "restart_ticket_handover", "restart_listener_relay_close_sockets", "restart_reads_grace_seconds",
         "restart_socket_close_delay_seconds", "restart_memory_shutdown_after_release_seconds",
-        "restart_wait_ws_reads", "loop_watchdog",
+        "restart_wait_ws_reads", "restart_turn_handoff", "restart_turn_handoff_wait_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
@@ -910,6 +916,8 @@ class GatewayConfig:
             restart_memory_shutdown_after_release_seconds=bounded_float(
                 "restart_memory_shutdown_after_release_seconds", 0.0, 0.0, 600.0),
             restart_wait_ws_reads=_coerce_bool(pick("restart_wait_ws_reads"), False),
+            restart_turn_handoff=_coerce_bool(pick("restart_turn_handoff"), False),
+            restart_turn_handoff_wait_seconds=bounded_float("restart_turn_handoff_wait_seconds", 0.0, 0.0, 3600.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],

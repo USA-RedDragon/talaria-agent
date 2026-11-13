@@ -1176,6 +1176,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 await self._deliver_session_end_messages(messages, session_key=session_key)
             except Exception:
                 logger.debug("Session-end plugin message delivery failed for %s", session_key, exc_info=True)
+            from gateway import turn_handoff
+            restart_cap = GatewayShutdownMixin._restart_agent_cleanup_cap(self)
+            if restart_cap and turn_handoff.handing_off():
+                # gateway.restart_turn_handoff: a handed-off turn's agent is released like an idle one (its memory
+                # writes and session end flushed first, the providers' shutdown after the release), so a memory
+                # read-ahead does not hold the stop for the 30 s cleanup bound.
+                await GatewayShutdownMixin._flush_agent_memory_off_loop(self, agent, session_key)
+                GatewayShutdownMixin._defer_memory_shutdowns(self, [(session_key, agent)])
+                await self._cleanup_agent_resources_off_loop(
+                    agent, context="shutdown finalize", session_key=session_key, timeout=restart_cap)
+                continue
             # Off-loop + bounded: a wedged memory provider here used to hang the whole shutdown so
             # SIGTERM never completed.
             await self._cleanup_agent_resources_off_loop(agent, context="shutdown finalize", session_key=session_key)
@@ -1640,7 +1651,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 self._wedged_agent_count(), self._restart_safe_cron_count(),
             )
             return False
-        timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
+        from gateway import turn_handoff
+        handoff = turn_handoff.enabled(self)
+        if handoff:
+            # gateway.restart_turn_handoff: running turns go to the next gateway, which continues them, instead
+            # of holding this one (and every new turn of the profile) for up to restart_after_turn_timeout.
+            timeout = turn_handoff.wait_seconds(self)
+            if timeout <= 0:
+                logger.info("Restart requested with %d active work unit(s); handing running turns to the "
+                            "next gateway (gateway.restart_turn_handoff)", active)
+                return False
+        else:
+            timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
         if timeout <= 0:
             logger.info(
                 "Restart requested with %d active work unit(s); "
@@ -1659,6 +1681,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         while self._awaitable_work_count() > 0:
             now = loop.time()
             if now >= deadline:
+                if handoff:
+                    logger.info("Restart wait of %.0fs over with %d active work unit(s); handing running turns "
+                                "to the next gateway (gateway.restart_turn_handoff)", timeout,
+                                self._active_work_count())
+                    return False
                 logger.warning(
                     "Restart after-turn wait timed out after %.0fs with %d "
                     "still active; proceeding to stop()/drain which may "
@@ -2072,8 +2099,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         settle_home_online_notice_debt(self)
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
 
-    async def _stop_drain_active_work(self, timeout: float, ctx: GatewayShutdownMixin._StopContext) -> None:
-        """Pre-mark resume_pending, drain agents/cron/API work into ``ctx``."""
+    async def _stop_drain_active_work(self, timeout: float, ctx: GatewayShutdownMixin._StopContext,
+                                      agent_timeout: Optional[float] = None) -> None:
+        """Pre-mark resume_pending, drain agents/cron/API work into ``ctx``. ``agent_timeout``: the chat
+        turns' own drain budget when it differs from ``timeout`` (``gateway.restart_turn_handoff``: 0)."""
         from gateway.run import GatewayRunner
         # Pre-mark resume_pending BEFORE the drain so a mid-drain SIGKILL still leaves a durable marker.
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
@@ -2101,7 +2130,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 _cron_at_start, _api_at_start, _deleg_at_start, _cron_timeout, _cron_drain_cfg, timeout,
             )
         _drain_started_at = time.monotonic()
-        ctx.active_agents, ctx.timed_out = await self._drain_active_agents(timeout, _cron_timeout)
+        ctx.active_agents, ctx.timed_out = await self._drain_active_agents(
+            timeout if agent_timeout is None else agent_timeout, _cron_timeout)
         ctx.drain_elapsed = time.monotonic() - _drain_started_at
         logger.info(
             "Shutdown phase: drain done at +%.2fs (drain took %.2fs, timed_out=%s, active_at_start=%d, "
@@ -2121,6 +2151,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     await self.async_session_store.clear_resume_pending(_sk)
                 except Exception as _e:
                     logger.debug("clear_resume_pending after drain failed for %s: %s", _sk, _e)
+
+    @staticmethod
+    def _export_handed_off_turns(runner) -> None:
+        """``gateway.restart_turn_handoff``: before the interrupt, name the canonical turns it stops, so the
+        gateway that takes the profile over continues them (``gateway.turn_handoff``)."""
+        from gateway import turn_handoff
+        if not turn_handoff.enabled(runner):
+            return
+        from gateway.run import get_hermes_home
+        try:
+            count = turn_handoff.export_turns(runner, get_hermes_home())
+        except Exception:
+            logger.warning("Could not hand the running turns to the next gateway", exc_info=True)
+            return
+        if count:
+            logger.info("Shutdown phase: handing %d running turn(s) to the next gateway", count)
 
     async def _stop_interrupt_remaining_work(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Drain timed out: mark resume_pending, interrupt, settle, kill tool subprocesses, notify cron."""
@@ -2452,7 +2498,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                         timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                     )
                 _mark("stop: drain_active_work")
-                await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+                from gateway import turn_handoff
+                if turn_handoff.enabled(self):
+                    # The restart wait already ended for the handoff: chat turns are stopped now, not drained; cron
+                    # and API runs keep their own drain floor. The turns are named for the next gateway first; one that
+                    # still completes on its own here is skipped there.
+                    GatewayShutdownMixin._export_handed_off_turns(self)
+                    await GatewayRunner._stop_drain_active_work(self, timeout, ctx, agent_timeout=0.0)
+                else:
+                    await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
                 _mark("stop: hand_off_delegations")
                 await GatewayRunner._stop_hand_off_delegations(self, ctx)
                 _mark("stop: hand_off_processes")
