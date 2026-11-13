@@ -1,0 +1,205 @@
+"""Per-chat dispatch lanes on one WebSocket.
+
+A frame naming a chat (``params.session_id``) runs on that chat's lane: in arrival order with the
+chat's other frames, never behind another chat's handler. Frames without a chat keep the serial lane,
+and a chat frame starts only after every frame read before it on that lane has finished.
+
+The real ``handle_ws`` dispatcher; only ``_dispatch_request`` is a gated async stand-in.
+"""
+import asyncio
+import json
+
+import pytest
+
+from tui_gateway import server
+from tui_gateway import ws as ws_mod
+
+
+class Socket:
+    def __init__(self):
+        self.inbound = asyncio.Queue()
+        self.received = 0
+        self.sent = []
+        self.fail_ids = set()
+
+    async def accept(self):
+        pass
+
+    async def send_text(self, line):
+        frame = json.loads(line)
+        if frame.get("id") in self.fail_ids:
+            raise RuntimeError("peer gone")
+        self.sent.append(frame)
+
+    async def receive_text(self):
+        item = await self.inbound.get()
+        if item is None:
+            raise ws_mod._WebSocketDisconnect()
+        self.received += 1
+        return json.dumps(item)
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    gates, log = {}, []
+
+    async def dispatch(authority, req, method, transport):
+        log.append(f"start:{req['id']}")
+        try:
+            gate = gates.get(req["id"])
+            if gate is not None:
+                await gate.wait()
+        except asyncio.CancelledError:
+            log.append(f"cancelled:{req['id']}")
+            raise
+        log.append(f"done:{req['id']}")
+        return {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+
+    monkeypatch.setattr(ws_mod, "_dispatch_request", dispatch)
+    monkeypatch.setattr(ws_mod, "_start_backend_liveness", lambda: None)
+    monkeypatch.setattr(server, "_ensure_skin_watcher", lambda: None)
+    monkeypatch.setattr(server, "_ensure_lease_watcher", lambda: None)
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+    monkeypatch.setattr(server, "_close_sessions_for_transport", lambda transport, end_reason: (log.append("teardown"), (0, 0))[1])
+    return Socket(), gates, log
+
+
+def rpc(req_id, method, session_id=None):
+    return {"jsonrpc": "2.0", "id": req_id, "method": method,
+            "params": {} if session_id is None else {"session_id": session_id}}
+
+
+async def settle(predicate, timeout=5.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            return False
+        await asyncio.sleep(0.01)
+    return True
+
+
+@pytest.mark.asyncio
+async def test_a_chat_waiting_on_its_lock_does_not_hold_other_frames(rig):
+    sock, gates, log = rig
+    gates["stuck"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("stuck", "prompt.submit", "a"))
+    sock.inbound.put_nowait(rpc("list", "session.list"))
+    sock.inbound.put_nowait(rpc("other", "prompt.submit", "b"))
+    sock.inbound.put_nowait(rpc("attach", "image.attach_bytes", "b"))
+    try:
+        assert await settle(lambda: {"done:list", "done:other", "done:attach"} <= set(log)), log
+        assert "done:stuck" not in log
+    finally:
+        release.set()
+    assert await settle(lambda: "done:stuck" in log)
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(task, 10)
+    assert {frame["id"] for frame in sock.sent if "id" in frame} == {"stuck", "list", "other", "attach"}
+
+
+@pytest.mark.asyncio
+async def test_one_chats_frames_keep_arrival_order(rig):
+    sock, gates, log = rig
+    gates["submit"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("submit", "prompt.submit", "a"))
+    sock.inbound.put_nowait(rpc("interrupt", "session.interrupt", "a"))
+    sock.inbound.put_nowait(rpc("info", "session.info", "a"))
+    assert await settle(lambda: "start:submit" in log)
+    assert not await settle(lambda: "start:interrupt" in log, timeout=0.5), "a chat's later frame overtook its running one"
+    release.set()
+    assert await settle(lambda: "done:info" in log)
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(task, 10)
+    assert [e for e in log if e.startswith("start:")] == ["start:submit", "start:interrupt", "start:info"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_frame_waits_for_the_connection_frames_read_before_it(rig):
+    """Connection-wide state a client sets first (``client.capabilities``) is in place for its chat frames."""
+    sock, gates, log = rig
+    gates["caps"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("caps", "client.capabilities"))
+    sock.inbound.put_nowait(rpc("submit", "prompt.submit", "a"))
+    assert await settle(lambda: "start:caps" in log)
+    assert not await settle(lambda: "start:submit" in log, timeout=0.5), "a chat frame overtook an earlier connection frame"
+    release.set()
+    assert await settle(lambda: "done:submit" in log)
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(task, 10)
+
+
+@pytest.mark.asyncio
+async def test_waiting_chat_frames_keep_reader_backpressure(rig):
+    sock, gates, log = rig
+    gates[0] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    burst = ws_mod._WS_DISPATCH_QUEUE_MAX * 4
+    for n in range(burst):
+        sock.inbound.put_nowait(rpc(n, "prompt.submit", "a"))
+    try:
+        assert not await settle(lambda: sock.inbound.empty(), timeout=2.0)
+        bound = ws_mod._WS_DISPATCH_QUEUE_MAX + ws_mod._WS_CHAT_LANE_WAITING_MAX + 2
+        assert sock.received <= bound, (sock.received, bound)
+        assert [e for e in log if e.startswith("start:")] == ["start:0"]
+    finally:
+        release.set()
+    assert await settle(lambda: sock.inbound.empty())
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(task, 30)
+    assert len(sock.sent) == burst + 1  # gateway.ready + one reply per frame
+    assert [e for e in log if e.startswith("start:")] == [f"start:{n}" for n in range(burst)]
+
+
+@pytest.mark.asyncio
+async def test_hang_up_finishes_frames_read_before_it(rig):
+    """As on the serial lane: a viewer leaving never drops a chat's frames already read, and the
+    transport teardown runs after them."""
+    sock, gates, log = rig
+    gates["submit"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("submit", "prompt.submit", "a"))
+    sock.inbound.put_nowait(rpc("interrupt", "session.interrupt", "a"))
+    assert await settle(lambda: sock.received == 2 and "start:submit" in log)
+    sock.inbound.put_nowait(None)
+    assert not await settle(lambda: "teardown" in log, timeout=1.0), "teardown ran under a chat's running frame"
+    release.set()
+    await asyncio.wait_for(task, 10)
+    assert log[-3:] == ["start:interrupt", "done:interrupt", "teardown"]
+
+
+@pytest.mark.asyncio
+async def test_server_shutdown_does_not_wait_for_a_chat_frame(rig):
+    sock, gates, log = rig
+    gates["submit"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("submit", "prompt.submit", "a"))
+    try:
+        assert await settle(lambda: "start:submit" in log)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert task in done, "socket shutdown still waits for the chat's frame"
+        assert "cancelled:submit" in log
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_chat_reply_ends_the_link_and_drops_the_chats_unstarted_frames(rig):
+    sock, gates, log = rig
+    gates["first"] = release = asyncio.Event()
+    sock.fail_ids.add("first")
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("first", "prompt.submit", "a"))
+    sock.inbound.put_nowait(rpc("second", "session.interrupt", "a"))
+    assert await settle(lambda: sock.received == 2 and "start:first" in log)
+    release.set()
+    await asyncio.wait_for(task, 10)
+    assert "start:second" not in log
+    assert log[-1] == "teardown"

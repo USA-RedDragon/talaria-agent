@@ -113,6 +113,16 @@ _WS_WAITING_READ_LIMIT = 8
 # Bounded under the Desktop's 30 s request deadline; a start still running then is refused
 # retryably (``runtime_draining``).
 _WS_PROFILE_START_WAIT_S = 20.0
+# A frame naming a chat (``params.session_id``) dispatches on that chat's own lane, in arrival order
+# with the chat's other frames. On the serial lane a handler waiting on one chat (its mutation lock
+# behind a turn-start claim or a model switch, a held SQLite writer) left every later frame on the
+# socket unanswered: one user's hub socket carries all of that user's chats, so ``session.list`` and
+# every other chat's submit timed out behind it. Frames without a chat stay on the serial lane, and a
+# chat frame is routed only once every frame read before it there has finished, so connection-wide
+# state a client sets first (``client.capabilities``) is in place for it. Replies carry their request
+# ids, so replies of different chats may cross. At most this many chat frames wait; one more parks the
+# dispatcher, then the reader, as a busy handler does.
+_WS_CHAT_LANE_WAITING_MAX = 256
 # A viewer's answer to an open server→client request (its response frame, a batch clarify's
 # ``clarify.lock``) settles in memory and never queues: the serial lane may be running the very handler
 # that waits for it (a plugin slash command's ``ctx.ask_choice`` under ``slash.exec``).
@@ -122,6 +132,14 @@ _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
 def _answers_open_request(req: Any) -> bool:
     from tui_gateway.server_requests import is_response_frame
     return isinstance(req, dict) and (req.get("method") in _WS_ANSWER_METHODS or is_response_frame(req))
+
+
+def _chat_lane_key(req: Any) -> str | None:
+    """The chat a frame names (``params.session_id``), whose lane it dispatches on; None for a frame
+    of the connection. Keyed on the id alone: a chat's frames with and without ``profile`` share one lane."""
+    params = req.get("params") if isinstance(req, dict) else None
+    session_id = params.get("session_id") if isinstance(params, dict) else None
+    return session_id if isinstance(session_id, str) and session_id else None
 
 # Per-token streaming frames are coalesced: buffered and flushed as a batch on a short timer instead
 # of waking the loop once per token (each wakeup competes with the agent turn for the GIL). Keep this
@@ -481,6 +499,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     # leaves, so a start that ends a moment later (before the lane resumes) cannot run them.
     held_waiting: dict[str, asyncio.Event] = {}
     held_dropped: set[str] = set()
+    # Frames per chat, in arrival order (the head is running); one lane task drains each, and the
+    # entry goes when its lane ends. Waiting frames count against ``chat_room``.
+    chat_lanes: dict[str, collections.deque] = {}
+    chat_lane_tasks: set[asyncio.Task] = set()
+    chat_room = asyncio.Semaphore(_WS_CHAT_LANE_WAITING_MAX)
 
     def _client_left() -> None:
         """At the disconnect, with no yield: drop every lane whose start has not ended yet. A lane that
@@ -592,6 +615,51 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 lane.cancel()
         await asyncio.gather(*held_lanes, return_exceptions=True)
 
+    async def _dispatch_chat_lane(key: str) -> None:
+        """Dispatch one chat's frames in arrival order until none waits. After a reply could not be
+        sent the frames that have not started are dropped, as the serial lane drops its queue."""
+        frames = chat_lanes[key]
+        try:
+            while frames and not send_failed.done():
+                try:
+                    await _dispatch_one(frames[0])
+                finally:
+                    frames.popleft()
+                    chat_room.release()
+        except _SendFailed:
+            if not send_failed.done():
+                send_failed.set_result(None)
+        finally:
+            for _ in frames:
+                chat_room.release()
+            frames.clear()
+            del chat_lanes[key]  # no yield since the last check: a frame routed later starts a new lane
+
+    def _finish_chat_lane(task: asyncio.Task) -> None:
+        chat_lane_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # _dispatch_one answers its own crashes; nothing else is expected here
+
+    async def _queue_on_chat_lane(key: str, req: Any) -> None:
+        await _unless_dispatch_failed(chat_room.acquire())
+        frames = chat_lanes.get(key)
+        if frames is not None:
+            frames.append(req)
+            return
+        chat_lanes[key] = collections.deque([req])
+        lane = asyncio.create_task(_dispatch_chat_lane(key))
+        chat_lane_tasks.add(lane)
+        lane.add_done_callback(_finish_chat_lane)
+
+    async def _end_chat_lanes() -> None:
+        """Chat frames read before the disconnect finish, as the serial lane's queue does, unless the
+        connection itself was cancelled (server shutdown)."""
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            for lane in chat_lane_tasks:
+                lane.cancel()
+        await asyncio.gather(*chat_lane_tasks, return_exceptions=True)
+
     async def _next_request() -> Any:
         """The next queued frame, or ``stop`` once the read lane failed to send a reply."""
         step = asyncio.ensure_future(pending.get())
@@ -602,7 +670,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         return stop
 
     async def _dispatch_loop() -> None:
-        """Dispatch controls in arrival order; bounded expensive read-only projections run alongside them."""
+        """Dispatch controls in arrival order: a chat's on its own lane, the connection's here; bounded
+        expensive read-only projections run alongside them."""
         while (req := await _next_request()) is not stop:
             req_method = req.get("method") if isinstance(req, dict) else None
             if req_method in _WS_CONCURRENT_READ_METHODS:
@@ -611,6 +680,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 task.add_done_callback(_finish_concurrent_read)
                 continue
             if await _hold_for_profile_start(req):
+                continue
+            if (key := _chat_lane_key(req)) is not None:
+                await _queue_on_chat_lane(key, req)
                 continue
             await _dispatch_one(req)
 
@@ -739,6 +811,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 _log.error("ws dispatcher failed peer=%s", peer, exc_info=failure)
         await _end_reads()
         await _end_held()
+        await _end_chat_lanes()
         if authority_connection is not None:
             # After the dispatcher drained: an in-flight authority call must not see its connection closed.
             await authority_connection.close()
