@@ -1004,6 +1004,10 @@ DEFAULT_CONFIG = {
         # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
         # 10x-100x under the provider bill.
         "show_token_analytics": False,
+        # Removing the main model's provider here (an API key, a sign-in, a custom endpoint) also drops
+        # model.default and model.provider, so new chats are refused as no_model_configured instead of
+        # failing on authentication against a provider that has no credential.
+        "detach_removed_default": False,
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).
         "trusted_proxies": [],

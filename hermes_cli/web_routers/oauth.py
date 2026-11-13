@@ -796,6 +796,7 @@ async def disconnect_oauth_provider(provider_id: str, request: Request, profile:
             if not cleared:
                 raise _disconnect_http_error(409, provider["name"])
             _log.info("oauth/disconnect: %s", provider_id)
+            _detach_removed_default([provider_id])
             return {"ok": True, "provider": provider_id}
         try:
             from hermes_cli.auth import clear_provider_auth, invalidate_nous_auth_status_cache
@@ -805,6 +806,7 @@ async def disconnect_oauth_provider(provider_id: str, request: Request, profile:
             if not cleared:
                 raise _disconnect_http_error(409, provider["name"])
             _log.info("oauth/disconnect: %s (cleared=%s)", provider_id, cleared)
+            _detach_removed_default([provider_id])
             return {"ok": True, "provider": provider_id}
         except HTTPException:
             raise
@@ -813,6 +815,13 @@ async def disconnect_oauth_provider(provider_id: str, request: Request, profile:
             raise _disconnect_http_error(500, provider["name"])
 
     return await scoped_to_thread(profile, _run)
+
+
+def _detach_removed_default(providers: list) -> None:
+    """``dashboard.detach_removed_default``: a disconnect that removed the default model's provider also drops
+    the default, so new chats are refused as having no model instead of failing on authentication."""
+    from hermes_cli.web_routers.config_env import detach_removed_default
+    detach_removed_default(providers)
 
 
 # In-browser device-code sessions: /start spawns a poller thread and returns the
