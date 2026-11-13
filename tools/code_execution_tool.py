@@ -649,7 +649,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
         try:
-            env.execute(f"rm -rf {quoted_sandbox_dir}", cwd="/", timeout=15)
+            env.execute(f"rm -rf {quoted_sandbox_dir}", cwd="", timeout=15)
         except Exception:
             logger.debug("Failed to clean up remote sandbox %s", sandbox_dir)
     result = _remote_result(status, stdout_text, exec_start,
@@ -684,10 +684,15 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
-            if "OK" not in py_check.get("output", ""):
+            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="", timeout=15)
+            py_out = str(py_check.get("output", "") if isinstance(py_check, dict) else py_check or "")
+            if "OK" not in py_out:
+                seen = py_out.strip()[:300] or "no output"
                 return _error_result(f"Python 3 is not available in the {env_type} terminal "
-                                     "environment. Install Python to use execute_code with remote backends.")
+                                     "environment. Install Python to use execute_code with remote backends. "
+                                     f"(Checked `command -v python3` in the environment's working directory; "
+                                     f"exit {py_check.get('returncode') if isinstance(py_check, dict) else '?'}, "
+                                     f"output: {seen})")
             # Session-kernel path: one persistent kernel per owner on the
             # run-to-completion transport. Spawn failure falls OPEN to the per-call
             # path below so a degraded remote host never blocks execution.

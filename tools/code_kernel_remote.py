@@ -101,8 +101,8 @@ if __name__ == "__main__":
 
 
 def _sh(env, cmd: str, timeout: int = 15) -> str:
-    """Run *cmd* on the remote from ``/`` and return its output text."""
-    result = env.execute(cmd, cwd="/", timeout=timeout)
+    """Run *cmd* on the remote in the env's own working directory and return its output text."""
+    result = env.execute(cmd, cwd="", timeout=timeout)
     return (result.get("output", "") if isinstance(result, dict) else "") or ""
 
 
