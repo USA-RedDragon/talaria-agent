@@ -156,6 +156,23 @@ def _open_child_persistence(child_session_db) -> Any:
     child's owner-reserved store, which has no store of its own."""
     from persistence_assembly import Persistence
     return child_session_db if isinstance(child_session_db, Persistence) else None
+def _bind_approval_review_root(child, parent_agent, goal) -> None:
+    """Smart approval (provenance) judges a child's actions against the root chat's user messages; the goal is
+    the parent's text, never the user's. The root chat is named by session id and read live from the session
+    store at each review (a nested child inherits its parent's root), so messages the user writes after the
+    spawn count; the root agent object is kept only for rows of its running turn not yet flushed."""
+    import weakref as _weakref
+    _root = getattr(parent_agent, "_approval_review_root", None)
+    _root = _root() if callable(_root) else _root
+    try:
+        child._approval_review_root = _weakref.ref(_root if _root is not None else parent_agent)
+    except TypeError:
+        child._approval_review_root = None
+    _session = getattr(parent_agent, "_approval_review_root_session", None)
+    if not (isinstance(_session, str) and _session):
+        _session = getattr(parent_agent, "session_id", None)
+    child._approval_review_root_session = _session if isinstance(_session, str) and _session else None
+    child._approval_review_goal = goal
 
 
 def _apply_child_cache_ttl(child) -> None:
@@ -399,16 +416,7 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
-    # Smart approval (provenance) judges a child's actions against the root chat's user messages; the goal is
-    # the parent's text, never the user's.
-    import weakref as _weakref
-    _root = getattr(parent_agent, "_approval_review_root", None)
-    _root = _root() if callable(_root) else _root
-    try:
-        child._approval_review_root = _weakref.ref(_root if _root is not None else parent_agent)
-    except TypeError:
-        child._approval_review_root = None
-    child._approval_review_goal = goal
+    _bind_approval_review_root(child, parent_agent, goal)
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
