@@ -247,6 +247,9 @@ def _closed_local_session(authority, actor, row, tip):
 def _stored_closed(authority, actor, owner):
     """Boot leaves an ended session unrestored and a listing never restores one (a worker thread): judge
     its stored receipt as ``authorize`` and ``closed_and_unviewed`` would after a restore. No viewer.
+    A row that is open but not in memory is offered too: a chat reopened by a later touch and then
+    retired idle (``gateway/session_retirement.py``) keeps ``ended_at`` NULL, and neither feed would
+    list it. Boot restores open rows, so only a retired or refused one gets here.
     The stored receipt is judged by the checks a restore runs on it (``restorable_receipt``); the
     restore's live route check (another session on its route) stays the restore's."""
     from gateway.session_local_recovery import restorable_receipt
@@ -259,5 +262,4 @@ def _stored_closed(authority, actor, owner):
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
     return ((same_owner(receipt['principal_id'], actor.subject) or 'session:operator' in actor.capabilities)
-            and row is not None and row.ended_at is not None
-            and not store.admissions.list(session_id=owner))
+            and row is not None and not store.admissions.list(session_id=owner))
