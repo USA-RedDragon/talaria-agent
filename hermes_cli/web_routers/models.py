@@ -110,6 +110,21 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
         pool.shutdown(wait=False)
 
 
+def _managed_default_info(profile: Optional[str]) -> dict:
+    """``dashboard.managed_read_only``: ``{managed: true, managed_source}`` when the deployment pins the main
+    model, else ``{}``. The managed scope overlays every profile's config, so it pins theirs too."""
+    from hermes_cli import dashboard_managed
+    if not dashboard_managed.enabled(_load_config_scoped(profile)) or not dashboard_managed.default_managed():
+        return {}
+    return {"managed": True, "managed_source": dashboard_managed.source()}
+
+
+def _refuse_managed_default(profile: Optional[str]) -> None:
+    from hermes_cli import dashboard_managed
+    if _managed_default_info(profile):
+        raise HTTPException(status_code=dashboard_managed.CONFLICT, detail=dashboard_managed.default_refusal())
+
+
 @router.get("/api/model/info")
 def get_model_info(profile: Optional[str] = None):
     """Resolved metadata for the configured model: auto-detected vs configured
@@ -122,7 +137,7 @@ def get_model_info(profile: Optional[str] = None):
         config_ctx = model_cfg.get("context_length") if isinstance(model_cfg, dict) else None
 
         if not model_name:
-            return dict(_EMPTY_MODEL_INFO, provider=provider)
+            return dict(_EMPTY_MODEL_INFO, provider=provider, **_managed_default_info(profile))
 
         try:
             # config_context_length=None: ignore the override — we want the auto value.
@@ -148,6 +163,7 @@ def get_model_info(profile: Optional[str] = None):
             "config_context_length": config_ctx_int,
             "effective_context_length": config_ctx_int or auto_ctx,  # what the agent actually uses
             "capabilities": caps,
+            **_managed_default_info(profile),
         }
     except HTTPException:
         # Unknown/invalid profile must surface as 404, not degrade into a
@@ -417,6 +433,9 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
         if skew_msg:
             _log.warning("POST /api/model/set refused: %s", skew_msg)
             raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
+        if scope == "main":
+            # Before the price warning: a pinned default is no choice to confirm.
+            await asyncio.to_thread(_refuse_managed_default, body.profile or profile)
 
         # Expensive-model warning runs BEFORE the profile scope is entered: _profile_scope
         # must never be held across an await (the RLock is reentrant per-thread, so a second

@@ -346,7 +346,27 @@ def _get_env_vars_sync(profile: Optional[str] = None):
         row["category"] = "custom"
         row["is_password"] = True
         result[var_name] = row
+    from hermes_cli import dashboard_managed
+    if not _is_other_profile(profile) and dashboard_managed.enabled():
+        # A key the deployment sets is no .env row: say where it comes from, never what it is.
+        for var_name, row in result.items():
+            origin = dashboard_managed.env_origin(var_name, env_on_disk)
+            if origin == "managed":
+                row["managed"] = True
+            elif origin == "environment":
+                row["in_environment"] = True
     return result
+
+
+def _refuse_deployment_env(key: str, profile: Optional[str]) -> None:
+    """``dashboard.managed_read_only``: 409 for a write of a key the deployment sets. The process
+    environment belongs to the launch profile only."""
+    from hermes_cli import dashboard_managed
+    if _is_other_profile(profile) or not dashboard_managed.enabled():
+        return
+    refusal = dashboard_managed.env_refusal(key, load_env())
+    if refusal:
+        raise HTTPException(status_code=dashboard_managed.CONFLICT, detail=refusal)
 
 
 @router.put("/api/env")
@@ -358,6 +378,7 @@ async def set_env_var(body: EnvVarUpdate, profile: Optional[str] = None):
     # Display-only previews (sentinel or legacy mask) must never gain write authority.
     if is_redacted_credential_preview(body.value):
         raise HTTPException(status_code=400, detail=REDACTED_CREDENTIAL_WRITE_DETAIL)
+    await asyncio.to_thread(_refuse_deployment_env, body.key, body.profile or profile)
     with _env_write_errors("PUT /api/env failed"):
         return await scoped_to_thread(body.profile or profile, lambda: _save_env_credential(body.key, body.value, body.provider_setup))
 
@@ -555,12 +576,39 @@ def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
             model_cfg.get("context_length"), True, model_cfg, True, "direct-config",
         ))
 
-    return {
-        "endpoints": endpoints,
-        "current": {
-            "provider": current_provider, "model": current_model, "base_url": current_base_url,
-        },
-    }
+    current = {"provider": current_provider, "model": current_model, "base_url": current_base_url}
+    from hermes_cli import dashboard_managed
+    if dashboard_managed.enabled(cfg):
+        # What the deployment sets: shown, but not editable here (the writes below refuse with 409).
+        for e in endpoints:
+            e["managed"] = dashboard_managed.endpoint_managed(e["id"], e["source"], e["name"])
+        current["managed"] = dashboard_managed.default_managed()
+        if current["managed"]:
+            current["managed_source"] = dashboard_managed.source()
+    return {"endpoints": endpoints, "current": current}
+
+
+def _refuse_managed_endpoint(cfg: dict[str, Any], endpoint_id: str, *, default: bool = False,
+                             endpoint: bool = True) -> None:
+    """``dashboard.managed_read_only``: 409 for a write of an endpoint the deployment config defines
+    (*endpoint*), or of the main model it pins (*default*). Runs in the caller's profile scope."""
+    from hermes_cli import dashboard_managed
+    if not dashboard_managed.enabled(cfg):
+        return
+    if default and dashboard_managed.default_managed():
+        raise HTTPException(status_code=dashboard_managed.CONFLICT, detail=dashboard_managed.default_refusal())
+    if not endpoint:
+        return
+    stored_key, entry = _resolve_custom_endpoint_entry(cfg.get("providers"), endpoint_id)
+    if entry is not None:
+        managed, name = dashboard_managed.endpoint_managed(str(stored_key), "providers", entry.get("name")), entry.get("name") or stored_key
+    else:
+        managed, name = dashboard_managed.endpoint_managed(endpoint_id, "custom_providers"), endpoint_id
+        for legacy in get_compatible_custom_providers(cfg):
+            if not legacy.get("provider_key") and _custom_endpoint_id(legacy.get("name") or "") == _custom_endpoint_id(endpoint_id):
+                name = legacy.get("name") or name
+    if managed:
+        raise HTTPException(status_code=dashboard_managed.CONFLICT, detail=dashboard_managed.endpoint_refusal(name))
 
 
 def _pop_legacy_custom_provider(cfg: dict[str, Any], provider_key: str) -> Optional[dict[str, Any]]:
@@ -624,6 +672,9 @@ def detach_removed_default(providers: List[str]) -> bool:
         current = str(model_cfg.get("provider") or "").strip().lower().removeprefix("custom:")
         if current not in wanted:
             return False
+        from hermes_cli import dashboard_managed
+        if dashboard_managed.enabled(cfg) and dashboard_managed.default_managed():
+            return False  # the deployment pins it; a save would only strip its route keys
         _drop_default_model(model_cfg)
         cfg["model"] = model_cfg
         save_config(cfg)
@@ -917,6 +968,7 @@ def upsert_custom_endpoint(body: CustomEndpointUpdate, profile: Optional[str] = 
             providers = cfg.get("providers")
             created = _resolve_custom_endpoint_entry(
                 providers if isinstance(providers, dict) else {}, body.id or body.name)[1] is None
+            _refuse_managed_endpoint(cfg, body.id or _custom_endpoint_id(body.name or ""), default=bool(body.make_default))
             endpoint_id, _entry = _write_custom_endpoint(cfg, body)
             # make_default: the model route and the provider definition it names are one change,
             # so a lock on either refuses both (never a model.provider naming an omitted entry).
@@ -950,6 +1002,9 @@ def activate_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
         with _config_profile_scope(profile), CONFIG_MUTATION_LOCK:  # RMW span
             cfg = load_config()
             stored_key, entry = _resolve_custom_endpoint_entry(cfg.get("providers"), endpoint_id)
+            # A pinned default refuses; so does a managed custom_providers row, which activation would copy
+            # into providers: in config.yaml next to the deployment's own entry.
+            _refuse_managed_endpoint(cfg, endpoint_id, default=True, endpoint=entry is None)
             if entry is None:
                 # A legacy ``custom_providers:`` row: the main slot names providers by
                 # key, so promote the entry to ``providers.<key>`` (the v12 shape the
@@ -1002,6 +1057,7 @@ def delete_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
     ):
         with _config_profile_scope(profile), CONFIG_MUTATION_LOCK:  # RMW span
             cfg = load_config()
+            _refuse_managed_endpoint(cfg, endpoint_id)
             providers = cfg.get("providers")
             stored_key, entry = _resolve_custom_endpoint_entry(providers, endpoint_id)
             if entry is not None and isinstance(providers, dict):
@@ -1250,6 +1306,7 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
     # ones kept providers alive in the model picker), the affected providers'
     # model-cache rows, and value-matched config.yaml api_key mirrors.
     # OAuth/device-code/manual pool entries for the same provider are preserved.
+    await asyncio.to_thread(_refuse_deployment_env, body.key, body.profile or profile)
     with _env_write_errors("DELETE /api/env failed"):
         from hermes_cli.credential_lifecycle import remove_provider_env_credential
 

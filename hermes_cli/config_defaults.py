@@ -1008,6 +1008,11 @@ DEFAULT_CONFIG = {
         # model.default and model.provider, so new chats are refused as no_model_configured instead of
         # failing on authentication against a provider that has no credential.
         "detach_removed_default": False,
+        # The model setup routes (custom endpoints, API keys, the main model) mark what the deployment sets
+        # (the managed scope's main model and endpoints, keys in the managed .env or the process environment)
+        # and refuse to change it with 409: a save there was overridden or came back on the next start, and a
+        # key saved to .env hid the deployment's key for good.
+        "managed_read_only": False,
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).
         "trusted_proxies": [],

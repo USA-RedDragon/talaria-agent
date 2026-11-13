@@ -638,6 +638,18 @@ def _provider_entry(cfg: dict, provider: str) -> Any:
     return providers_cfg.get(provider) if isinstance(providers_cfg, dict) else None
 
 
+def _is_custom_route(cfg: dict, provider: str) -> bool:
+    """True when *provider* is a custom endpoint (bare ``custom``/``local``, ``custom:<name>``, a ``providers``
+    entry or a ``custom_providers`` row), whose address and wire protocol live in ``model``."""
+    from hermes_cli.config import get_compatible_custom_providers
+
+    name = str(provider or "").strip()
+    lowered = name.lower()
+    if lowered in {"custom", "local"} or lowered.startswith("custom:") or isinstance(_provider_entry(cfg, name), dict):
+        return True
+    return any(lowered == str(e.get("name") or "").strip().lower() for e in get_compatible_custom_providers(cfg))
+
+
 def _prepare_main_assignment(cfg: dict, provider: str, model: str, base_url: str, api_key: str) -> "tuple[str, ModelSwitchResult]":
     """Validation half of a main-slot assignment: ``(effective base_url, switch result)``.
     ``switch_model`` fetches catalogs / probes endpoints, so callers run this BEFORE taking
@@ -698,6 +710,13 @@ def _apply_main_assignment_sync(cfg: dict, provider: str, model: str, base_url: 
         # ANOTHER host shares the selector's name, and hydrating from it would pair the new URL with
         # that host's key. A block for the same host (its ``key_env``) still supplies the credential.
         _resolve_assignment_credentials(model_cfg, provider, provider_entry)
+    from hermes_cli import dashboard_managed
+    from hermes_cli.model_assignment import drop_model_key
+    if dashboard_managed.enabled(cfg) and not _is_custom_route(cfg, provider):
+        # Hermes resolves a built-in provider's address and wire protocol itself. Written here they outlived
+        # the provider, and applied to a main model the managed scope pins (whose own keys a save strips).
+        for key in ("base_url", "api_mode"):
+            drop_model_key(model_cfg, key)
     cfg["model"] = model_cfg
     if shared_envs and stored_key != api_key:
         # This endpoint's rows (and the key_env just copied from one) leave the variable it shares
