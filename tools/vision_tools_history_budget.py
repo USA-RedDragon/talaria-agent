@@ -26,6 +26,11 @@ _DEFAULT_EMBED_TARGET_BYTES = 256 * 1024
 _MIN_EMBED_TARGET_BYTES = 64 * 1024
 _MAX_EMBED_TARGET_BYTES = 4 * 1024 * 1024
 
+# Long-edge cap of one embedded image (``vision.embed_max_dimension``). Anthropic rejects more than 8000 px.
+_DEFAULT_EMBED_MAX_DIMENSION = 1568
+_MIN_EMBED_MAX_DIMENSION = 256
+_MAX_EMBED_MAX_DIMENSION = 8000
+
 # Delegated subagents run unattended and cannot be steered mid-loop from the CLI, so they get a
 # cap by default; the main agent stays unlimited unless the user sets ``vision.max_calls_per_image``.
 _SUBAGENT_REPEAT_CAP = 3
@@ -54,6 +59,25 @@ def resolve_embed_target_bytes() -> int:
     except (TypeError, ValueError, OverflowError):
         return _DEFAULT_EMBED_TARGET_BYTES
     return min(max(target, _MIN_EMBED_TARGET_BYTES), _MAX_EMBED_TARGET_BYTES)
+
+
+def resolve_embed_max_dimension() -> int:
+    """``vision.embed_max_dimension`` (long edge in px) clamped to 256..8000; the 1568 default on a bad value."""
+    raw = _cfg_vision("embed_max_dimension", default=_DEFAULT_EMBED_MAX_DIMENSION)
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("boolean is not a dimension")
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return _DEFAULT_EMBED_MAX_DIMENSION
+    return min(max(value, _MIN_EMBED_MAX_DIMENSION), _MAX_EMBED_MAX_DIMENSION)
+
+
+def resolve_resize_mode() -> str:
+    """``vision.resize_mode``: ``fit`` scales once to the long-edge cap and keeps PNG when it fits the byte
+    budget; ``halve`` (default, and for any other value) is the older step-wise halving to JPEG."""
+    raw = _cfg_vision("resize_mode", default="halve")
+    return "fit" if isinstance(raw, str) and raw.strip().lower() == "fit" else "halve"
 
 
 def resolve_repeat_cap() -> int:

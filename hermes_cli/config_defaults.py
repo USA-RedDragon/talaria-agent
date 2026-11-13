@@ -1215,6 +1215,12 @@ DEFAULT_CONFIG = {
         # Byte budget for one embedded image (clamped 64 KiB..4 MiB). Raise it for dense phone
         # screenshots of tables the model calls "unreadable" at 256 KB.
         "embed_target_bytes": 256 * 1024,
+        # Long edge of one embedded image in px (clamped 256..8000). Current Claude models read 2000 px.
+        "embed_max_dimension": 1568,
+        # "halve": scale an oversized image down by halves and re-encode it as JPEG. "fit": scale once to
+        # embed_max_dimension and keep the original format (PNG stays PNG) while it fits embed_target_bytes,
+        # then fall back to JPEG quality steps and halving, so small text stays readable.
+        "resize_mode": "halve",
         # How often vision_analyze may embed the SAME image (region crops included) per session.
         # null = 3 inside delegated subagents (they run unattended), unlimited for the main agent;
         # an explicit number applies everywhere; 0 = unlimited.

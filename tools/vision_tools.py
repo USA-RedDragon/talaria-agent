@@ -44,6 +44,8 @@ from tools.vision_tools_history_budget import (
     repeat_refusal as _repeat_refusal,
     resolve_repeat_cap as _resolve_repeat_cap,
     resolve_embed_target_bytes as _resolve_embed_target_bytes,
+    resolve_embed_max_dimension as _resolve_embed_max_dimension,
+    resolve_resize_mode as _resolve_resize_mode,
 )
 from tools.vision_tools_image_prep import (
     _VISION_MAX_VALIDATED_AGGREGATE_PIXELS,
@@ -425,7 +427,8 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
                               max_base64_bytes: int = _RESIZE_TARGET_BYTES,
                               max_dimension: Optional[int] = None,
                               scale_out: Optional[dict] = None,
-                              force_jpeg: bool = False) -> str:
+                              force_jpeg: bool = False,
+                              mode: Optional[str] = None) -> str:
     """Base64 data URL, progressively downscaled with Pillow while over budget.
 
     Halves dimensions (aspect-preserving, 64px floor) up to 4 times; JPEG also walks a
@@ -440,6 +443,9 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     MB byte cap. force_jpeg: Re-encode as JPEG even for PNG input when a resize is needed. History-reuse
     embeds (#92699) opt in so a text-heavy screenshot keeps its readable resolution and shrinks via JPEG
     quality instead. Images already under both caps are returned unchanged (still PNG).
+    ``mode``: ``fit`` or ``halve``; None reads ``vision.resize_mode`` (default ``halve``). ``fit`` scales once to
+    fit ``max_dimension``, keeps PNG (ignoring ``force_jpeg``) while it fits the byte budget, then tries the JPEG
+    quality ladder at that size, and only then halves.
     """
     file_size = image_path.stat().st_size
     estimated_b64 = (file_size * 4) // 3 + 100  # base64 ~4/3 + data URL header
@@ -460,8 +466,9 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     logger.info("Image file is %.1f MB (estimated base64 %.1f MB, limit %.1f MB, max_dimension=%s), auto-resizing...",
                 file_size / (1024 * 1024), estimated_b64 / (1024 * 1024),
                 max_base64_bytes / (1024 * 1024), max_dimension)
-    # JPEG for photos (smaller), PNG for transparency — unless force_jpeg.
-    is_png = (mime_type or _determine_mime_type(image_path)) == "image/png" and not force_jpeg
+    fit = (mode or _resolve_resize_mode()) == "fit"
+    # JPEG for photos (smaller), PNG for transparency — unless force_jpeg (fit keeps PNG: it is lossless).
+    is_png = (mime_type or _determine_mime_type(image_path)) == "image/png" and (fit or not force_jpeg)
     pil_format, out_mime = ("PNG", "image/png") if is_png else ("JPEG", "image/jpeg")
     try:
         img = Image.open(image_path)
@@ -479,7 +486,36 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     def _record_scale(w: int, h: int) -> None:
         if scale_out is not None and (w, h) != orig_dims:
             scale_out.update(orig_width=orig_dims[0], orig_height=orig_dims[1], new_width=w, new_height=h)
-    for attempt in range(5):
+    first_attempt = 0
+    if fit:
+        # One scale to the long-edge cap, then the original format, then JPEG quality steps at that size.
+        longest = max(img.width, img.height)
+        if max_dimension is not None and longest > max_dimension:
+            if img.mode not in {"RGB", "RGBA", "L", "LA"}:
+                img = img.convert("RGBA" if "transparency" in img.info or "A" in img.mode else "RGB")
+            ratio = max_dimension / longest
+            img = img.resize((max(int(round(img.width * ratio)), 1), max(int(round(img.height * ratio)), 1)),
+                             Image.LANCZOS)
+            prev_dims = (img.width, img.height)
+            logger.info("Scaled to fit %dx%d (max_dimension=%d)", img.width, img.height, max_dimension)
+        stages = [("PNG", "image/png", None)] if is_png else []
+        stages += [("JPEG", "image/jpeg", q) for q in (85, 70, 50)]
+        for fmt, stage_mime, q in stages:
+            frame = img if fmt == "PNG" or img.mode in {"RGB", "L"} else img.convert("RGB")
+            buf = BytesIO()
+            frame.save(buf, format=fmt, **({} if q is None else {"quality": q}))
+            candidate = f"data:{stage_mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+            if len(candidate) <= max_base64_bytes:
+                logger.info("Fit-resized image fits: %.1f MB (%s, quality=%s, %dx%d)",
+                            len(candidate) / (1024 * 1024), fmt, q, img.width, img.height)
+                _record_scale(img.width, img.height)
+                return candidate
+        # Still over budget: halve from the fitted size with JPEG, as the halve mode does.
+        is_png, pil_format, out_mime, quality_steps = False, "JPEG", "image/jpeg", (85, 70, 50)
+        if img.mode not in {"RGB", "L"}:
+            img = img.convert("RGB")
+        first_attempt = 1
+    for attempt in range(first_attempt, 5):
         if attempt > 0:
             # Halve, then re-derive from whichever axis hit the 64px floor so both shrink equally.
             new_w, new_h = max(int(img.width * 0.5), 64), max(int(img.height * 0.5), 64)
@@ -731,12 +767,13 @@ async def _vision_analyze_native(
         # limits — history embeds are sized smaller so repeated vision_analyze turns don't blow the context
         # (#92699).
         embed_target_bytes = _resolve_embed_target_bytes()
+        embed_max_dimension = _resolve_embed_max_dimension()
         _over_dims = await _run_encode_on_cpu_executor(
-            _image_exceeds_dimension, prepared.path, _EMBED_MAX_DIMENSION)
+            _image_exceeds_dimension, prepared.path, embed_max_dimension)
         if len(image_data_url) > embed_target_bytes or _over_dims:
             image_data_url = await _resize_prepared(
                 prepared, _scale_info,
-                max_base64_bytes=embed_target_bytes, max_dimension=_EMBED_MAX_DIMENSION, force_jpeg=True)
+                max_base64_bytes=embed_target_bytes, max_dimension=embed_max_dimension, force_jpeg=True)
             # Reject rather than embed a session-wedging payload.
             if len(image_data_url) > _MAX_BASE64_BYTES:
                 return tool_error(_too_large_message(image_data_url), success=False)
