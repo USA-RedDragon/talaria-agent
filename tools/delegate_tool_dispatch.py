@@ -70,7 +70,12 @@ class _Batch:
 
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from tools.delegate_tool import _run_single_child
-        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
+        from tools.delegate_tool_registry import claim_queued_child
+        goal, cancelled = claim_queued_child(child, task["goal"])
+        if cancelled:  # stopped while its unit waited in the queue (delegation.at_capacity: queue)
+            _release_unstarted_child(self, child)
+            return _fabricated_entry(i, "interrupted", "Stopped while queued; it never started", child)
+        return _run_single_child(task_index=i, goal=goal, child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
 
 
 def _announce_batch(parent_agent, n_tasks: int, live_deleg_id: Optional[str]) -> None:
@@ -281,9 +286,9 @@ _SYNC_FALLBACK_NOTES = {
         "job, a Kanban worker, or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
     ),
     "at_capacity": (
-        "The background delegation pool was at capacity (delegation.max_concurrent_children), so the subagent(s) ran "
-        "SYNCHRONOUSLY and the result is included above. Raise "
-        "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
+        "The background delegation pool was at capacity (delegation.max_concurrent_children, counted over every chat "
+        "because delegation.at_capacity is 'sync'), so the subagent(s) ran SYNCHRONOUSLY and the result is included "
+        "above. delegation.at_capacity: queue counts it per chat and queues the call instead."
     ),
 }
 
@@ -392,6 +397,15 @@ _BACKGROUND_NOTES = {
         "after you END YOUR TURN: do anything that does not depend on them, then stop with a one-line status. Do not "
         "poll transcripts or artifacts to wait for them."
     ),
+    "queued": (
+        "Nothing is blocked: {limit}, so this call is QUEUED. It starts on its own when one of them finishes "
+        "(first in, first out). Steer or stop a queued subagent like a running one; a steer joins its goal when it "
+        "starts."
+    ),
+    "queued_some": (
+        "Nothing is blocked: {limit}, so {q} of the {k} units are QUEUED: each starts on its own when one of them "
+        "finishes (first in, first out)."
+    ),
     "control_hint": (
         "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "
         "children, action='steer' with subagent_id + message to redirect one, action='stop' with subagent_id to end "
@@ -449,16 +463,44 @@ def _units_of(batch: _Batch) -> list[_Batch]:
         members.setdefault(key, []).append((i, t, c))
     return [replace(batch, children=ch, group=(key[1] if key[0] == "g" else None)) for key, ch in members.items()]
 
-def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
-    """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
-    from tools.async_delegation import dispatch_async_delegation_batch
+def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict,
+                   queue: bool = False) -> dict:
+    """Hand ONE unit to the async registry; the runner joins on that unit's children only. ``queue``
+    (``delegation.at_capacity: queue``): a full pool queues the unit instead of rejecting it."""
+    from tools.async_delegation import dispatch_async_delegation_batch, release_queued
     from tools.delegate_tool_handoff import unit_handoff
     child_agents = [c for (_, _, c) in unit.children]
     handoff, handoff_fn = unit_handoff(unit, slot_key or unit_id)
 
     def _interrupt():
         for c in child_agents:
+            c._queued_cancelled = True  # a child that has not started yet never does
             _signal_child_stop(c, "Async delegation cancelled")
+
+    queue_kwargs: dict[str, Any] = {}
+    if queue:
+        from tools.delegate_tool_child_run import _subagent_record
+        from tools.delegate_tool_registry import _unregister_subagent, register_queued_children
+
+        def _cancel_child(child):
+            child._queued_cancelled = True
+            if all(getattr(c, "_queued_cancelled", False) is True for c in child_agents):
+                release_queued(unit_id)  # nothing left to wait for: settle the unit now
+
+        records = []
+        for _, task, child in unit.children:
+            record = _subagent_record(child, unit.parent_agent, task["goal"], status="queued", **unit.owner_kwargs())
+            if record is not None:
+                records.append({**record, "on_cancel": partial(_cancel_child, child)})
+
+        def _release():
+            for _, _, child in unit.children:
+                if isinstance(sid := getattr(child, "_subagent_id", None), str):
+                    _unregister_subagent(sid, agent=child)
+                _release_unstarted_child(unit, child)
+
+        queue_kwargs = dict(queue_at_capacity=True, on_queued=partial(register_queued_children, records),
+                            release_fn=_release)
 
     return dispatch_async_delegation_batch(
         # Call-wide goals: completion formatting indexes them by task_index.
@@ -475,6 +517,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
                           and unit.live_writers[i].path is not None},
         progress_fn=lambda: _batch_progress_token(child_agents), handoff=handoff, handoff_fn=handoff_fn, **routing,
+        **queue_kwargs,
     )
 
 def _restore_parent_cancellation(unit: _Batch) -> None:
@@ -503,8 +546,14 @@ def _dispatch_background(batch: _Batch) -> str:
         parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
     )
 
+    from tools.delegate_tool_config import _get_max_concurrent_children_total, _get_queue_at_capacity
+    queue = _get_queue_at_capacity()
+    if queue:
+        routing["max_total"] = _get_max_concurrent_children_total()
     units = [replace(unit, refused=[]) for unit in _units_of(batch)]
     dispatched: list[tuple[_Batch, str]] = []
+    queued: list[str] = []
+    queued_by: Optional[str] = None
     inline_results: list[dict] = []
     slot_key: Optional[str] = None
     for k, unit in enumerate(units):
@@ -518,10 +567,13 @@ def _dispatch_background(batch: _Batch) -> str:
         # unsubmitted units must still receive parent stops while a fallback runs.
         for _, _, child in unit.children:
             _detach_child(parent_agent, child)
-        dispatch = _dispatch_unit(unit, unit_id, slot_key, routing)
-        if dispatch.get("status") == "dispatched":
+        dispatch = _dispatch_unit(unit, unit_id, slot_key, routing, queue=queue)
+        if dispatch.get("status") in ("dispatched", "queued"):
             slot_key = slot_key or dispatch["delegation_id"]
             dispatched.append((unit, dispatch["delegation_id"]))
+            if dispatch["status"] == "queued":
+                queued.append(dispatch["delegation_id"])
+                queued_by = queued_by or dispatch.get("queued_by")
             continue
         _restore_parent_cancellation(unit)
         if not dispatched and batch.detached_only:
@@ -537,6 +589,15 @@ def _dispatch_background(batch: _Batch) -> str:
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
         inline_results.extend(_execute_and_aggregate(unit)["results"])
     payload = _dispatched_payload(batch, dispatched)
+    if queued:
+        limit = (f"the gateway already runs {routing.get('max_total')} background delegations over all chats "
+                 "(delegation.max_concurrent_children_total)" if queued_by == "total" else
+                 f"this chat already runs {routing['max_async_children']} background delegations "
+                 "(delegation.max_concurrent_children, per chat)")
+        payload.update(status="queued", queued_units=queued, note=(
+            _BACKGROUND_NOTES["queued"].format(limit=limit) if len(queued) == len(dispatched)
+            else _BACKGROUND_NOTES["queued_some"].format(limit=limit, q=len(queued), k=len(dispatched)))
+            + " " + payload["note"])
     if inline_results:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)

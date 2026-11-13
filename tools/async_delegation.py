@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import collections
 import contextvars
+import itertools
+import json
 import logging
 import os
 import threading
@@ -102,8 +104,33 @@ _monitor_lock = threading.Lock()
 _monitor_thread: Optional[threading.Thread] = None
 _monitor_stop = threading.Event()
 
-_LIVE_STATES = {"running", "stalling", "finalizing"}
+# "queued" (delegation.at_capacity: queue): admitted while the pool was full, waiting for a slot. Live work that
+# holds no slot: it starts (``_start_queued``) when a slot frees, oldest first.
+_LIVE_STATES = {"queued", "running", "stalling", "finalizing"}
 _ACTIVE_STATES = ("running", "stalling")
+_STOPPABLE_STATES = (*_ACTIVE_STATES, "queued")
+_queue_seq = itertools.count()
+
+
+def _chat_of(record: dict[str, Any]) -> str:
+    """The chat a unit counts against under ``delegation.at_capacity: queue``: its routing key (stable across the
+    chat's compression rotations), else the dispatching session. Only top-level delegations reach this pool (a
+    subagent's own children run inside it), so a chat's whole spawn tree counts here through its root."""
+    return str(record.get("session_key") or record.get("parent_session_id") or "")
+
+
+def _capacity_blocked(record: dict[str, Any], records, cap: int, total_cap: int) -> Optional[str]:
+    """Why ``record`` cannot take a slot now: "chat" (its chat runs ``cap`` units), "total" (the process runs
+    ``total_cap``), or None. A unit whose call already holds a slot (``slot_key``) always fits."""
+    slots = {r.get("slot_key") or r["delegation_id"]: _chat_of(r) for r in records if r.get("status") in _ACTIVE_STATES}
+    if record["slot_key"] in slots:
+        return None
+    chat = _chat_of(record)
+    if sum(1 for owner in slots.values() if owner == chat) >= max(1, cap):
+        return "chat"
+    if total_cap > 0 and len(slots) >= total_cap:
+        return "total"
+    return None
 # Routing origin persisted at dispatch so a restart-recovered completion can
 # reconstruct a full SessionSource (scope_id drives relay tenant egress).
 _ROUTING_KEYS = ("scope_id", "user_id", "user_name")
@@ -815,11 +842,18 @@ def _dispatch_admitted(
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
     handoff: Optional[dict[str, Any]] = None, handoff_fn: Optional[Callable[[float, dict], None]] = None,
+    queue_at_capacity: bool = False, on_queued: Optional[Callable[[], None]] = None,
+    release_fn: Optional[Callable[[], None]] = None, max_total: int = 0,
 ) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
     and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
-    can't pile up unbounded background work. ``slot_key`` names the pool slot the unit occupies
+    can't pile up unbounded background work, unless ``queue_at_capacity`` (``delegation.at_capacity: queue``):
+    then ``max_async_children`` caps the units of the dispatching chat only (``_chat_of``) and ``max_total``
+    (0 = none) the whole process, and a unit over a cap is recorded ``queued`` and starts when its chat (or the
+    process) frees a slot, oldest first; ``on_queued`` runs (under the
+    registry lock, before it can start) when it is queued, and ``release_fn`` releases its never-started children
+    when a restart hands it off while still queued. ``slot_key`` names the pool slot the unit occupies
     (default: its own id); the units of one delegate_task call share the first unit's id so
     splitting a call into per-group completions never consumes more capacity than the call did."""
     worker_ledger()  # refuse unbound workers before publishing a live record
@@ -852,11 +886,47 @@ def _dispatch_admitted(
         if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
-            return {"status": "rejected", "error": capacity_error}
+        if queue_at_capacity:
+            # Per chat: max_async_children caps this chat's units, max_total (0 = none) the whole process. FIFO:
+            # while an older unit of the same chat (or any unit, at the process cap) waits, a new one waits too.
+            blocked = _capacity_blocked(record, _records.values(), max_async_children, max_total)
+            chat = _chat_of(record)
+            waiting = any(r.get("status") == "queued" and (_chat_of(r) == chat or max_total > 0)
+                          for r in _records.values())
+            queued = blocked is not None or waiting
+        else:
+            if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
+                return {"status": "rejected", "error": capacity_error}
+            queued = False
+        if queued:
+            record.update(
+                status="queued", _queued_seq=next(_queue_seq), _max_async_children=max_async_children,
+                _max_total=max_total,
+                _queued_run=(runner, classify, crash_result, label),
+                # The dispatching thread's context and approval callbacks, for a start from another thread.
+                _launcher=propagate_context_to_thread(lambda fn: fn()), _persisted=False,
+                **({"_release_fn": release_fn} if callable(release_fn) else {}))
         _records[delegation_id] = record
+        if queued and on_queued is not None:
+            on_queued()
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
     _persist_dispatch(record)
+    if queued:
+        with _records_lock:
+            record["_persisted"] = True  # its row exists: a start (and its completion write) may follow
+        _start_queued()
+        with _records_lock:
+            still_queued = record.get("status") == "queued"
+            position = 1 + sum(1 for r in _records.values() if r.get("status") == "queued"
+                               and r.get("_queued_seq", 0) < record.get("_queued_seq", 0))
+        if still_queued:
+            if progress_fn is not None:
+                _ensure_stale_monitor()
+            with _records_lock:
+                reason = _capacity_blocked(record, _records.values(), max_async_children, max_total) or "chat"
+            return {"status": "queued", "delegation_id": delegation_id, "queue_position": position,
+                    "queued_by": reason}
+        return {"status": "dispatched", "delegation_id": delegation_id}
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
@@ -877,7 +947,7 @@ def _dispatch_admitted(
 
 
 def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, Any]], classify, crash_result,
-                   label: str, dispatched_at: float) -> None:
+                   label: str, dispatched_at: float, launcher: Optional[Callable] = None) -> None:
     """Run ``runner`` for the registered record on ``executor`` and finalize it with the outcome."""
     from tools.approval_notify_lease import acquire, run as run_with_notify_lease
     with _records_lock:
@@ -909,7 +979,9 @@ def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, 
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
     try:
-        future = executor.submit(propagate_context_to_thread(_worker))
+        future = executor.submit(launcher, _worker) if launcher is not None else executor.submit(
+            propagate_context_to_thread(_worker))
+
         def worker_done(completed):
             try:
                 lease.release()
@@ -923,6 +995,62 @@ def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, 
         retirement.release()
         lease.release()
         raise
+
+
+def _start_queued(force=()) -> int:
+    """Start queued units: each in ``force`` at once (a stopped unit, whose children only settle), then the oldest
+    whose chat has a free slot (or whose call already holds one) while the process cap allows. FIFO per chat: a
+    unit that cannot start holds the later ones of its chat; one held by the process cap holds every later one.
+    Returns how many started."""
+    force, starts = set(force), []
+    with _records_lock:
+        waiting = sorted((r for r in _records.values() if r.get("status") == "queued" and r.get("_persisted")),
+                         key=lambda r: r.get("_queued_seq", 0))
+        picked = [r for r in waiting if r["delegation_id"] in force]
+        for r in picked:
+            r["status"] = "running"
+        held_chats = set()
+        for r in waiting:
+            if r["delegation_id"] in force or _chat_of(r) in held_chats:
+                continue
+            blocked = _capacity_blocked(r, _records.values(), int(r.get("_max_async_children") or 1),
+                                        int(r.get("_max_total") or 0))
+            if blocked == "total":
+                break
+            if blocked == "chat":
+                held_chats.add(_chat_of(r))
+                continue
+            r["status"] = "running"  # takes its slot before the next unit is weighed
+            picked.append(r)
+        for r in picked:
+            r.update(status="running", _progress_ts=time.time(), dispatched_at=r.get("dispatched_at") or time.time())
+            r.pop("_release_fn", None)
+            starts.append((r["delegation_id"], r.pop("_queued_run"), r.pop("_launcher", None), r.get("dispatched_at"),
+                           r.get("progress_fn") is not None, int(r.get("_max_async_children") or 1)))
+        live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
+    monitor = False
+    for delegation_id, (runner, classify, crash_result, label), launcher, dispatched_at, monitored, cap in starts:
+        logger.info("Starting queued async delegation%s %s", label, delegation_id)
+        try:
+            _submit_worker(_get_executor(max(cap, live_units)), delegation_id, runner, classify, crash_result, label,
+                           dispatched_at, launcher)
+        except Exception as exc:  # pragma: no cover - pool submit failure is rare
+            logger.error("Async delegation %s: could not start it from the queue", delegation_id, exc_info=True)
+            _finalize(delegation_id, crash_result(f"Failed to start queued async delegation{label}: {exc}", 0), "error")
+            continue
+        monitor = monitor or monitored
+    if monitor:
+        _ensure_stale_monitor()
+    return len(starts)
+
+
+def release_queued(delegation_id: str) -> bool:
+    """Start one queued unit now, outside the pool limit: every child of it was stopped while queued, so it only
+    settles their results. False when it is not queued."""
+    with _records_lock:
+        if (_records.get(delegation_id) or {}).get("status") != "queued":
+            return False
+    return bool(_start_queued(force=[delegation_id]))
 
 
 def dispatch_async_delegation(
@@ -946,7 +1074,8 @@ def dispatch_async_delegation(
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or run this task synchronously (background=false). "
-            "Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."))
+            "This cap counts every chat because delegation.at_capacity is 'sync'; 'queue' counts it per chat and "
+            "queues the call."))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation %s (session_key=%s): %s",
                     delegation_id, session_key or "<cli>", (goal or "")[:80])
@@ -962,6 +1091,8 @@ def dispatch_async_delegation_batch(
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
     handoff: Optional[dict[str, Any]] = None, handoff_fn: Optional[Callable[[float, dict], None]] = None,
+    queue_at_capacity: bool = False, on_queued: Optional[Callable[[], None]] = None,
+    release_fn: Optional[Callable[[], None]] = None, max_total: int = 0,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -981,13 +1112,17 @@ def dispatch_async_delegation_batch(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
         task_indexes=task_indexes, task_transcripts=task_transcripts, handoff=handoff, handoff_fn=handoff_fn,
+        queue_at_capacity=queue_at_capacity, on_queued=on_queued, release_fn=release_fn, max_total=max_total,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
-            "config.yaml to allow more concurrent background units."))
+            "(its result will re-enter the chat). This cap counts every chat because "
+            "delegation.at_capacity is 'sync'; 'queue' counts it per chat and queues the call."))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation batch %s (%d task(s), session_key=%s)",
                     delegation_id, n, session_key or "<cli>")
+    elif handle["status"] == "queued":
+        logger.info("Queued async delegation batch %s (%d task(s), session_key=%s, position %d): the pool is full",
+                    delegation_id, n, session_key or "<cli>", handle.get("queue_position", 0))
     return handle
 
 
@@ -1037,6 +1172,7 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
             _records[delegation_id].pop("_context", None)
             _records[delegation_id].pop("_finished_children", None)
         _prune_completed_locked()
+    _start_queued()  # this unit's slot is free: the oldest queued unit takes it
 
 
 def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:
@@ -1175,8 +1311,16 @@ def hand_off_for_restart(grace_seconds: float, timeout_seconds: float) -> int:
         for record in targets:
             record.update(_handoff=True, _handoff_state={},
                           _handoff_finished=frozenset(record.get("_finished_children") or ()))
+        # Queued units never started: handed off whole, and the next gateway queues them again.
+        queued = [r for r in _records.values() if r.get("status") == "queued" and callable(r.get("handoff_fn"))
+                  and r.get("_persisted")]
+        for record in queued:
+            record["status"] = "handed_off"
+            record.pop("_queued_run", None)
+            record.pop("_launcher", None)
+    queued_handed = _hand_off_queued(queued)
     if not targets:
-        return 0
+        return queued_handed
     ids = [r["delegation_id"] for r in targets]
     now = time.time()
     with _DB_LOCK, _ledger() as store:
@@ -1199,6 +1343,31 @@ def hand_off_for_restart(grace_seconds: float, timeout_seconds: float) -> int:
                        "resumes them from their stored transcripts", unsettled)
     if handed:
         logger.info("Handed %d background delegation(s) to the next gateway", handed)
+    return handed + queued_handed
+
+
+def _hand_off_queued(records: list[dict[str, Any]]) -> int:
+    """Record each queued unit as handed off with every task to resume, then release its unstarted children."""
+    handed = 0
+    for record in records:
+        indexes = list(record.get("task_indexes") or range(len(record.get("goals") or [])))
+        try:
+            if _persist_handoff(record["delegation_id"], [], indexes, {}, queued=True,
+                                max_async_children=record.get("_max_async_children"),
+                                max_total=record.get("_max_total")):
+                handed += 1
+        except Exception:
+            logger.error("Async delegation %s: could not hand the queued unit to the next gateway",
+                         record.get("delegation_id"), exc_info=True)
+        release = record.pop("_release_fn", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:
+                logger.debug("Async delegation %s: releasing queued children failed", record.get("delegation_id"),
+                              exc_info=True)
+    if handed:
+        logger.info("Handed %d queued background delegation(s) to the next gateway", handed)
     return handed
 
 
@@ -1239,8 +1408,10 @@ def _hand_off_unit(record: dict[str, Any], result: dict[str, Any]) -> bool:
     return True
 
 
-def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict) -> bool:
-    """Record the handoff on the unit's row; False when this process no longer owns the row."""
+def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict, *, queued: bool = False,
+                     max_async_children: Optional[int] = None, max_total: Optional[int] = None) -> bool:
+    """Record the handoff on the unit's row; False when this process no longer owns the row. ``queued``: the unit
+    never started, and the next gateway queues it again under ``max_async_children``."""
     now = time.time()
 
     def update_task(task: dict) -> dict:
@@ -1249,7 +1420,12 @@ def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict) 
         for key, extra in state.items():
             if isinstance(children.get(key), dict) and isinstance(extra, dict):
                 children[key].update(extra)
-        task["handoff"] = {**spec, "children": children, "resume": list(resume), "handed_off_at": now}
+        task["handoff"] = {**spec, "children": children, "resume": list(resume), "handed_off_at": now,
+                           "queued": bool(queued)}
+        if queued and max_async_children:
+            task["handoff"]["max_async_children"] = int(max_async_children)
+        if queued and max_total:
+            task["handoff"]["max_total"] = int(max_total)
         return task
 
     with _DB_LOCK, _ledger() as store:
@@ -1316,6 +1492,16 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple]) -> int:
             runner, interrupt_fn, progress_fn, handoff_fn = (lambda f=fallback: f), None, None, None
         record.update(interrupt_fn=interrupt_fn, progress_fn=progress_fn,
                       **({"handoff_fn": handoff_fn} if callable(handoff_fn) else {}))
+        if spec.get("queued"):  # it never started: queue it again, behind nothing older than itself
+            record.update(status="queued", _queued_seq=next(_queue_seq), _persisted=True,
+                          _max_async_children=int(spec.get("max_async_children") or _DEFAULT_MAX_ASYNC_CHILDREN),
+                          _max_total=int(spec.get("max_total") or 0),
+                          _queued_run=(runner, _batch_status, _batch_crash, " batch"),
+                          _launcher=propagate_context_to_thread(lambda fn: fn()))
+            with _records_lock:
+                _records[delegation_id] = record
+            logger.info("Adopted queued background delegation %s from the previous gateway", delegation_id)
+            continue
         with _records_lock:
             _records[delegation_id] = record
             live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
@@ -1329,6 +1515,7 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple]) -> int:
         if progress_fn is not None:
             _ensure_stale_monitor()
         logger.info("Adopted background delegation %s from the previous gateway", delegation_id)
+    _start_queued()
     return len(claimed)
 
 
@@ -1488,10 +1675,15 @@ def list_async_delegations() -> list[dict[str, Any]]:
     samplers: dict[str, Callable] = {}
     with _records_lock:
         items = []
+        order = sorted((r.get("_queued_seq", 0), r["delegation_id"]) for r in _records.values()
+                       if r.get("status") == "queued")
+        positions = {delegation_id: k + 1 for k, (_, delegation_id) in enumerate(order)}
         for r in _records.values():
             item = {k: v for k, v in r.items()
                     if k not in {"interrupt_fn", "progress_fn", "handoff", "handoff_fn"} and not k.startswith("_")}
             status = r.get("status")
+            if status == "queued":
+                item["queue_position"] = positions.get(r["delegation_id"])
             if status in _ACTIVE_STATES:
                 if r.get("_progress_ts"):
                     item["seconds_since_progress"] = round(now - r["_progress_ts"], 1)
@@ -1542,8 +1734,17 @@ def interrupt_all(reason: str = "shutdown", *, resumable: bool = False) -> int:
         from tools.delegate_tool_resumable import note_gateway_shutdown
         note_gateway_shutdown()
     with _records_lock:
-        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES]
-    return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
+        targets = [r for r in _records.values() if r.get("status") in _STOPPABLE_STATES]
+    return _interrupt_with_queued(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
+
+
+def _interrupt_with_queued(targets: list[dict[str, Any]], caller: str, reason: str, msg: str) -> int:
+    """``_interrupt_records``, then start each stopped queued unit at once so its children settle as interrupted."""
+    queued = [r["delegation_id"] for r in targets if r.get("status") == "queued"]
+    count = _interrupt_records(targets, caller, reason, msg)
+    if queued:
+        _start_queued(force=queued)
+    return count
 
 
 def interrupt_for_session(
@@ -1551,7 +1752,7 @@ def interrupt_for_session(
 ) -> int:
     """Signal running async delegations owned by ONE ending session to stop (any
     selector matches, see ``_session_records``). Returns how many."""
-    targets = _session_records(_ACTIVE_STATES, session_key, origin_ui_session_id, parent_session_id)
+    targets = _session_records(_STOPPABLE_STATES, session_key, origin_ui_session_id, parent_session_id)
     # Its children already waiting to resume must not wake up after the person stopped or closed it.
     from tools.delegate_tool_auto_resume import supersede_for_session
     try:
@@ -1559,7 +1760,7 @@ def interrupt_for_session(
                               parent_session_id=parent_session_id, reason=reason)
     except Exception:  # health: allow BLE001 -- the interrupt itself must still run
         logger.warning("could not cancel automatic resumes for an ending session", exc_info=True)
-    return _interrupt_records(
+    return _interrupt_with_queued(
         targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
 
 

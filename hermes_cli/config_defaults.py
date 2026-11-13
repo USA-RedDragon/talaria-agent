@@ -1352,6 +1352,13 @@ DEFAULT_CONFIG = {
         "reasoning_effort": "",
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
         "max_concurrent_children": 10,
+        # A background call that finds the pool full: "queue" (default) makes max_concurrent_children a per-chat cap
+        # and returns at once, starting the call when its chat frees a slot (FIFO), listed as queued, steerable and
+        # stoppable; "sync" (upstream's behavior) counts it over the whole process and runs the call in the turn
+        # (the chat waits for it, with no card).
+        "at_capacity": "queue",
+        # With at_capacity: queue, the most background units the whole process runs over every chat (0 = no cap).
+        "max_concurrent_children_total": 0,
         "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
         # Background fan-outs return as ONE message when the whole call finishes. true = each task
         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.

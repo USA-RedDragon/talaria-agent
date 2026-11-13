@@ -56,6 +56,31 @@ def _register_subagent(record: dict[str, Any]) -> None:
     with _active_subagents_lock:
         _active_subagents[sid] = record
 
+def register_queued_children(records: list[dict[str, Any]]) -> None:
+    """List the children of a queued background unit (``status`` "queued"): list, steer and stop reach them before
+    they start. A steer is kept for the child's goal; a stop calls the record's ``on_cancel``."""
+    with _active_subagents_lock:
+        for record in records:
+            record.setdefault("accepting_steer", True)
+            _active_subagents[record["subagent_id"]] = record
+
+def claim_queued_child(child: Any, goal: str) -> tuple[str, bool]:
+    """A queued child is starting: ``(goal with the steers it got while queued, whether it was stopped)``. Closes
+    its queued record to new steers (the running record replaces it); a stopped one leaves the registry."""
+    sid = getattr(child, "_subagent_id", None)
+    with _active_subagents_lock:
+        record = _active_subagents.get(sid) if isinstance(sid, str) else None
+        if record is not None and record.get("agent") is child and record.get("status") in ("queued", "cancelled"):
+            record["accepting_steer"] = False
+        steers = list(getattr(child, "_queued_steers", None) or [])
+        cancelled = getattr(child, "_queued_cancelled", False) is True
+    if cancelled and isinstance(sid, str):
+        _unregister_subagent(sid, agent=child)
+    if steers:
+        goal = (f"{goal}\n\n[While this task waited in the queue, the parent sent these course corrections:]\n"
+                + "\n".join(f"- {text}" for text in steers))
+    return goal, cancelled
+
 def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool = False) -> Optional[dict[str, Any]]:
     """Retain attribution and trusted owners; cleanup callers hold readiness at stopping until resources close."""
     with _active_subagents_lock:
@@ -136,6 +161,17 @@ def interrupt_subagent(subagent_id: str) -> bool:
     grandchildren via AIAgent.interrupt()). True iff a matching subagent was found."""
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
+        on_cancel = None
+        if record is not None and record.get("status") == "queued":
+            record.update(status="cancelled", accepting_steer=False)
+            on_cancel = record.get("on_cancel")
+    if on_cancel is not None:  # never started: it settles as interrupted without running
+        try:
+            on_cancel()
+            return True
+        except Exception as exc:
+            logger.debug("interrupt_subagent(%s) of a queued child failed: %s", subagent_id, exc)
+            return False
     agent = record.get("agent") if record else None
     if agent is None:
         return False
@@ -192,6 +228,10 @@ def steer_subagent(
         agent = record.get("agent")
         if agent is None:
             return False
+        if record.get("status") == "queued":  # not started: the text joins its goal when it starts
+            queued_steers = getattr(agent, "_queued_steers", None)
+            agent._queued_steers = [*(queued_steers if isinstance(queued_steers, list) else []), text]
+            return True
         try:
             return bool(agent.steer(text))
         except Exception as exc:
@@ -210,7 +250,8 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
         return None, None
 
 # Registry record fields never exposed to the TUI/RPC snapshot.
-_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer"})
+_PRIVATE_RECORD_KEYS = frozenset({
+    "agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer", "on_cancel"})
 
 def list_active_subagents() -> list[dict[str, Any]]:
     """Copy of the running subagent tree ({subagent_id, parent_id, depth, goal, model,

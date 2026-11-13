@@ -112,6 +112,20 @@ def _get_max_concurrent_children() -> int:
         )
     return result
 
+def _get_queue_at_capacity() -> bool:
+    """delegation.at_capacity: "queue" (the default) counts ``max_concurrent_children`` per chat and queues a
+    background call over it (it starts when the chat frees a slot); "sync" opts back into upstream's process-wide
+    count, where a call the full pool rejects runs synchronously in the turn."""
+    return str(_load_config().get("at_capacity") or "queue").strip().lower() != "sync"
+
+def _get_max_concurrent_children_total() -> int:
+    """delegation.max_concurrent_children_total (default 0 = none): with ``at_capacity: queue``, the most background
+    units the whole process runs, over every chat; ``max_concurrent_children`` is then each chat's own cap."""
+    return _knob(
+        "max_concurrent_children_total", None, lambda v: max(0, int(v)), 0,
+        "delegation.max_concurrent_children_total=%r is not a valid integer; no process-wide cap",
+    )
+
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
     completion messages that land as each finishes. Off = one consolidated message when the whole call is done."""
@@ -192,9 +206,9 @@ def _get_restart_handoff_grace_seconds() -> float:
     )
 
 def _get_max_async_children() -> int:
-    """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
-    dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
-    runs synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
+    """Concurrency cap for background delegations == delegation.max_concurrent_children. Per chat with
+    ``delegation.at_capacity: queue`` (the default; a call over it is queued); with ``sync`` it is counted over the
+    whole process and a new async dispatch is REJECTED, so the caller runs it synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
     if _load_config().get("max_async_children") is not None:
         _warn_once(
             "_LEGACY_MAX_ASYNC_WARNED", "delegation.max_async_children is deprecated and ignored; "
