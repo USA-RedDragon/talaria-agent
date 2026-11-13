@@ -24,6 +24,7 @@ def nous_is_the_only_working_provider():
          patch.object(aux, "_try_configured_fallback_chain", return_value=(None, None, "")), \
          patch.object(aux, "_try_main_fallback_chain", return_value=(None, None, "")), \
          patch.object(aux, "_try_openrouter", return_value=(None, None)), \
+         patch.object(aux, "_nous_signed_in", return_value=True), \
          patch.object(aux, "_try_nous", return_value=(MagicMock(name="nous"), "nous-model")):
         yield
 

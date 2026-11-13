@@ -233,7 +233,10 @@ def _nous_credential_present(exc: BaseException) -> bool:
     with no stored state is the normal condition for users who never chose Nous; the auto-route walk
     hits it on every discovery pass and must not warn (the ladder already logs its own summary).
     """
-    if getattr(exc, "code", None):
+    from hermes_cli.auth import _NOUS_AUTH_MISSING_CODES
+
+    code = getattr(exc, "code", None)
+    if code and code not in _NOUS_AUTH_MISSING_CODES:
         return True
     from hermes_cli.auth import get_provider_auth_state
 
