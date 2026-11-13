@@ -48,6 +48,10 @@ def _is_sealed(project_root: Path) -> bool:
     return True
 
 
+#: PM packages that only the Docker image's build stage uses (pnpm installs the JS workspaces).
+DOCKER_BUILD_ONLY_TOOLS = frozenset({"pnpm"})
+
+
 def check_runtime(project_root: Path) -> str | None:
     """One passive startup verdict; callers only choose stderr or logging."""
     import pm
@@ -57,9 +61,13 @@ def check_runtime(project_root: Path) -> str | None:
         return None  # A developer's checkout does not owe managed products.
 
     problems = pm.activate()
+    steward = sealed_steward(Path(project_root))
+    if steward == "docker":
+        # The image's build stage installs these and the runtime stage never carries them, so the
+        # lockfile's pin for them is never "installed" in a sealed docker tree: not drift.
+        problems = [p for p in problems if p.split(":", 1)[0] not in DOCKER_BUILD_ONLY_TOOLS]
     if not problems:
         return None
-    steward = sealed_steward(Path(project_root))
     remedy = (f"this {steward}-managed install must rebuild the artifact to fix"
               if steward else "run `hermes pm install`")
     return f"install out of sync ({'; '.join(problems)}) — {remedy}"
