@@ -1855,6 +1855,12 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         with suppress(Exception):
             _bind_session_state(session_db=context_engine_session_db(agent, session_db), session_id=agent.session_id,
                                 **context_engine_persistence(_bind_session_state, persistence))
+    # context.collapse_agent_messages (false): older relayed agent messages without their instructions.
+    _ctx_section = _agent_cfg.get("context") if isinstance(_agent_cfg, dict) else None
+    agent._collapse_agent_messages = is_truthy_value(
+        (_ctx_section if isinstance(_ctx_section, dict) else {}).get("collapse_agent_messages"), default=False)
+    with suppress(Exception):
+        agent.context_compressor.collapse_agent_messages = agent._collapse_agent_messages
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor

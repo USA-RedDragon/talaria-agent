@@ -1458,6 +1458,7 @@ def build_api_messages(
     replayed verbatim."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
+    from agent.agent_message_headers import collapse_agent_message, collapse_enabled
     from agent.replay_cleanup import canonicalize_replay_history
 
     has_current = isinstance(current_turn_user_idx, int) and 0 <= current_turn_user_idx < len(messages)
@@ -1474,7 +1475,8 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
-    canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+    replayed_prefix = canonicalize_replay_history(messages[:split], now=turn_now)
+    canonical_messages = replayed_prefix + messages[split:]
 
     api_messages = []
     for idx, msg in enumerate(canonical_messages):
@@ -1515,6 +1517,9 @@ def build_api_messages(
             # prefix stays byte-stable. User rows carry the injection sidecar; user
             # and assistant rows may carry a sanitize-divergence sidecar.
             api_msg["content"] = _api_content
+        if idx < len(replayed_prefix) and msg.get("role") == "user" and collapse_enabled(agent):
+            # context.collapse_agent_messages: an older relayed agent message keeps its header and body.
+            api_msg["content"] = collapse_agent_message(api_msg.get("content"))
 
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.

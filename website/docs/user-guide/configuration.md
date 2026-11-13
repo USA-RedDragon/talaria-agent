@@ -1400,6 +1400,13 @@ context:
 
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 
+```yaml
+context:
+  collapse_agent_messages: false   # true: older relayed agent messages lose their instructions paragraph
+```
+
+A hub that relays messages between agents opens each one with `[Agent message am_<id> from <sender>]` and a paragraph of instructions (who wrote it, that it is never the user's approval, how to answer). With `collapse_agent_messages: true`, user rows before the current turn keep the header line and the body, and the paragraph becomes a one-line note with the same facts, on the wire and in the compaction summarizer's input. The turn that reads a message still gets it whole. Each new turn then re-sends the previous turn once without prompt cache when that turn held an agent message.
+
 See [Memory Providers](./features/memory-providers.md) for the analogous single-select system for memory plugins.
 
 ## Iteration Budget

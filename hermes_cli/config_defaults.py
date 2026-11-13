@@ -1278,6 +1278,11 @@ DEFAULT_CONFIG = {
     # plugins/context_engine/<name>/ or ~/.hermes/plugins/.
     "context": {
         "engine": "compressor",
+        # Older turns' relayed agent messages ([Agent message am_... from ...], sent by a hub) keep their
+        # header line and body; the instructions paragraph becomes a one-line note. The turn that reads
+        # a message still gets it whole. Each new turn then re-sends the previous turn once without
+        # prompt cache when that turn held an agent message.
+        "collapse_agent_messages": False,
         # Return freed glibc pages at agent/TUI cleanup boundaries (no-op elsewhere).
         "memory_trim": {
             "enabled": True,

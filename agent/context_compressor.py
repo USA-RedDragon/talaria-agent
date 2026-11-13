@@ -2713,6 +2713,9 @@ class ContextCompressor(
         self.min_tail_user_messages = min_tail_user_messages
         # Newest skill body up to this many chars rides the handoff instead of a reload marker. 0 = off.
         self.keep_last_skill_chars = max(0, int(keep_last_skill_chars or 0))
+        # context.collapse_agent_messages (set by agent init): relayed agent messages reach the summarizer
+        # with a one-line note instead of their instructions paragraph.
+        self.collapse_agent_messages = False
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Usable input = context_length - max_tokens; only a positive int counts as a reservation.
@@ -3298,6 +3301,10 @@ class ContextCompressor(
             content = msg.get("content")
             if isinstance(content, list):
                 content = "\n".join(_summary_part_text(part) for part in content if isinstance(part, (dict, str)))
+            if role == "user" and getattr(self, "collapse_agent_messages", False) and content:
+                # context.collapse_agent_messages: a relayed agent message without its instructions paragraph.
+                from agent.agent_message_headers import collapse_agent_message_text
+                content = collapse_agent_message_text(content)
             content = _redact_compaction_text(content or "")
             content = _MEDIA_DIRECTIVE_RE.sub("[media attachment]", content)
             # Strip inline <think>-style blocks: scratch work wastes summarizer context and risks being kept as fact.
