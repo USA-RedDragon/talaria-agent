@@ -313,6 +313,12 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
     ),
     "session_search": _session_search,
     "memory": _memory,
+    # compression.decision_ledger_chars: reads the ledger from the live transcript.
+    "ledger": _tool(
+        "tools.ledger_tool", "ledger_tool", ("action", "action", "list"), ("kind", "kind"), ("text", "text"),
+        ("id", "id"), ("note", "note"), ("query", "query"),
+        messages=lambda agent, ctx: ctx.messages, tool_call_id=lambda agent, ctx: ctx.tool_call_id,
+    ),
     "clarify": _tool(
         "tools.clarify_tool", "clarify_tool", ("questions", "questions"),
         callback=lambda agent, ctx: agent.clarify_callback,

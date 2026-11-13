@@ -1126,6 +1126,7 @@ compression:
   proactive_prune_min_result_chars: 8000            # Prune's summarize pass only touches tool results larger than this (clamped >= 200)
   proactive_prune_min_reclaim_tokens: 4096          # Prune only commits when it reclaims at least this many tokens (0 = commit any)
   keep_last_skill_chars: 0                          # Opt-in: the handoff keeps the newest skill body up to this many chars instead of a reload marker (0 = off)
+  decision_ledger_chars: 0                          # Opt-in: a decision ledger rides every handoff verbatim, bounded to this many chars, plus the ledger tool (0 = off)
 
 # The summarization model/provider is configured under auxiliary:
 auxiliary:

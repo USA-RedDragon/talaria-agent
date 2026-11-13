@@ -2716,6 +2716,8 @@ class ContextCompressor(
         # context.collapse_agent_messages (set by agent init): relayed agent messages reach the summarizer
         # with a one-line note instead of their instructions paragraph.
         self.collapse_agent_messages = False
+        # compression.decision_ledger_chars (set by agent init): the decision ledger rides the handoff. 0 = off.
+        self.decision_ledger_chars = 0
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Usable input = context_length - max_tokens; only a positive int counts as a reservation.
@@ -4761,8 +4763,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
             from agent.compaction_skill_pin import active_skills_as_markers
+            from agent.decision_ledger import strip_block
+            # The ledger rides outside the summary: the summarizer never rewrites it.
             self._previous_summary = "\n\n".join(
-                active_skills_as_markers(body) for _, body in summary_hits if body
+                strip_block(active_skills_as_markers(body)) for _, body in summary_hits if body
             ) or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
@@ -5169,6 +5173,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         summary, messages = self._keep_last_skill(
             summary, canonical_messages, messages, compress_start, max(compress_end, scan.tail_start),
         )
+        summary = self._attach_decision_ledger(
+            summary, canonical_messages, compress_start, max(compress_end, scan.tail_start),
+        )
         compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)
         return self._finalize_compressed(compressed, canonical_messages, n_messages, spare_pending_images, pruned_count)
 
@@ -5185,6 +5192,24 @@ Write only the summary body. Do not include any preamble or prefix."""
         if pinned and not self.quiet_mode:
             logger.info("Compaction kept the body of skill %r on the handoff", pinned)
         return summary, messages
+
+    def _attach_decision_ledger(
+        self, summary: str, canonical: list[dict[str, Any]], start: int, end: int,
+    ) -> str:
+        """``compression.decision_ledger_chars``: capture the rows leaving the context and re-attach the ledger."""
+        if getattr(self, "decision_ledger_chars", 0) <= 0:
+            return summary
+        from agent.decision_ledger import attach
+
+        try:
+            return attach(summary, canonical, start, end, self.decision_ledger_chars,
+                          getattr(self, "_session_id", "") or "")
+        except Exception as exc:  # the ledger must never cost a compaction
+            logger.warning("Decision ledger update failed; the previous one is carried as is: %s", exc)
+            from agent.decision_ledger import from_messages, render
+
+            block = render(from_messages(canonical[:end]))
+            return f"{summary.rstrip()}\n\n{block}" if block else summary
 
     def _assemble_compressed(
         self, messages: list[dict[str, Any]], compress_start: int, compress_end: int, scan: _HandoffScan, summary: str,

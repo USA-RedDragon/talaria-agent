@@ -20,6 +20,7 @@ _HERMES_CORE_TOOLS = [
     "text_to_speech",
     "todo_list", "memory",
     "session_search",
+    "ledger",  # offered only with compression.decision_ledger_chars
     "clarify",
     "execute_code", "delegate_task",
     "cronjob_manage",
@@ -121,7 +122,8 @@ TOOLSETS = {
         ["read_file", "write_file", "patch", "search_files"],
     ),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
-    "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
+    # ledger (compression.decision_ledger_chars) rides with task planning: its check_fn offers it only when set.
+    "todo": _ts("Task planning and tracking for multi-step work", ["todo_list", "ledger"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),
     "context_engine": _ts("Runtime tools exposed by the active context engine"),
     "session_search": _ts("Search and recall past conversations with summarization", ["session_search"]),

@@ -601,6 +601,11 @@ DEFAULT_CONFIG = {
         # (skill_view of SKILL.md or a /skill turn) verbatim when it is at most this many chars, instead
         # of a [SKILL_PRUNED] reload marker. Larger bodies keep the marker. 0 = off.
         "keep_last_skill_chars": 0,
+        # decision_ledger_chars: opt-in — a decision ledger (the user's approvals and answers with the
+        # question each answered, dispatched work with ids, tags, open questions) is captured by rule at
+        # each compaction and re-attached verbatim on the handoff, bounded to this many chars; older settled
+        # entries move to $HERMES_HOME/decision-ledger/. Also offers the ledger tool. 0 = off.
+        "decision_ledger_chars": 0,
         # max_attempts: retry rounds before a turn gives up with "max compression attempts reached".
         # Raise (e.g. 6) for tool-schema-heavy sessions. Validated >= 1, cap 10.
         "max_attempts": 3,

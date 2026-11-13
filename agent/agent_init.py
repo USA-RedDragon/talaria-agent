@@ -1861,6 +1861,12 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         (_ctx_section if isinstance(_ctx_section, dict) else {}).get("collapse_agent_messages"), default=False)
     with suppress(Exception):
         agent.context_compressor.collapse_agent_messages = agent._collapse_agent_messages
+    # compression.decision_ledger_chars (0 = off): the decision ledger rides every handoff, bounded to N chars.
+    _comp_section = _agent_cfg.get("compression") if isinstance(_agent_cfg, dict) else None
+    _comp_section = _comp_section if isinstance(_comp_section, dict) else {}
+    with suppress(Exception):
+        agent.context_compressor.decision_ledger_chars = max(
+            0, _parse_config_int(_comp_section.get("decision_ledger_chars", 0), 0))
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor
