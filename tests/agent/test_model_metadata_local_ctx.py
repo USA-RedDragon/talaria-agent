@@ -840,7 +840,7 @@ class TestLocalContextProbeTTLCache:
     def test_second_call_within_ttl_does_not_reprobe(self):
         from agent.model_metadata import _query_local_context_length
 
-        show_resp = self._make_resp(200, {"model_info": {"llama.context_length": 32768}})
+        show_resp = self._make_resp(200, {"parameters": "num_ctx 32768", "model_info": {"llama.context_length": 32768}})
         models_resp = self._make_resp(404, {})
         client_mock = MagicMock()
         client_mock.__enter__ = lambda s: client_mock
@@ -861,7 +861,7 @@ class TestLocalContextProbeTTLCache:
     def test_different_key_still_probes(self):
         from agent.model_metadata import _query_local_context_length
 
-        show_resp = self._make_resp(200, {"model_info": {"llama.context_length": 32768}})
+        show_resp = self._make_resp(200, {"parameters": "num_ctx 32768", "model_info": {"llama.context_length": 32768}})
         models_resp = self._make_resp(404, {})
         client_mock = MagicMock()
         client_mock.__enter__ = lambda s: client_mock
