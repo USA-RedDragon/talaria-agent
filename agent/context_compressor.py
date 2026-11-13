@@ -853,19 +853,13 @@ TAIL_MAX_CONTEXT_FRACTION = 0.20
 # Newest-first budget, straddler truncated; lives inside the single summary message.
 _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
 _LEAN_USER_MESSAGE_MAX_CHARS = 4_000
+# A page answer is the user's reply to a whole page of questions; cutting it to 4K kept the first answers
+# and dropped the rest. Kept whole up to this bound (still inside the section budget).
+_LEAN_PAGE_ANSWER_MAX_CHARS = 16_000
 _LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
-_SYNTHETIC_USER_ROW_PREFIXES = (
-    "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", "[Your active task list",
-    "[Planning state preserved", "[ASYNC DELEGATION", "[OUT-OF-BAND", "Cronjob Response:",
-)
-
-
-def _synthetic_user_row(content: str) -> bool:
-    """True for scaffolding user rows that carry no real user words."""
-    if not isinstance(content, str) or not content.strip():
-        return True
-    return content.lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
+# Compaction frames that may carry a user's words after the frame; never quoted as the user's own message.
+_COMPACTION_FRAME_PREFIXES = ("[CONTEXT", "[PRIOR CONTEXT")
 
 
 def _typed_user_text(content: str) -> str:
@@ -876,23 +870,35 @@ def _typed_user_text(content: str) -> str:
     return (describe_skill_invocation(content, separator=" ") or "") if skills_loaded_by_scaffold(content) else content
 
 
+def _user_words(msg: dict[str, Any]) -> str:
+    """What the person wrote in a user row (shared classifier), as typed; "" for runtime rows and frames."""
+    from agent.conversation_compression_scaffolding import user_authored_text
+    text = user_authored_text(msg)
+    if text is None or text.lstrip().startswith(_COMPACTION_FRAME_PREFIXES):
+        return ""
+    return _typed_user_text(text).strip()
+
+
 def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
-    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none."""
+    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none.
+    Subagent results, peer-agent messages, gateway notices and recalled memory are not the user's words and
+    are left out; a page answer is kept whole up to ``_LEAN_PAGE_ANSWER_MAX_CHARS``."""
+    from agent.conversation_compression_scaffolding import is_page_answer
     collected: list[str] = []
     used = 0
     for msg in reversed(turns):
         if msg.get("role") != "user":
             continue
-        content = _typed_user_text(_content_text_for_contains(msg.get("content")))
-        if _synthetic_user_row(content):
+        text = _user_words(msg)
+        if not text:
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
         if remaining <= 0:
             break
-        text = content.strip()
         if len(text) > remaining and remaining <= ELISION_MARKER_MAX_LEN:
             break  # no room for marker + content: a marker-only quote would overshoot the budget
-        text = elide(text, min(_LEAN_USER_MESSAGE_MAX_CHARS, remaining))
+        cap = _LEAN_PAGE_ANSWER_MAX_CHARS if is_page_answer(text) else _LEAN_USER_MESSAGE_MAX_CHARS
+        text = elide(text, min(cap, remaining))
         collected.append("> " + text.replace("\n", "\n> "))
         used += len(text)
     if not collected:
@@ -902,7 +908,10 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
         + "\n\n".join(collected)
         + "\n(Every real user message from the compacted region, quoted "
         "verbatim. These are the user's actual words and override any "
-        "paraphrase of them above.)"
+        "paraphrase of them above. Subagent results, messages from other "
+        "agents and recalled memory are not quoted here: they are not the "
+        f"user's words. A page answer is kept whole up to {_LEAN_PAGE_ANSWER_MAX_CHARS:,} chars; "
+        f"other messages up to {_LEAN_USER_MESSAGE_MAX_CHARS:,}.)"
     )
 
 
@@ -3301,8 +3310,19 @@ class ContextCompressor(
                 continue
             if role == "assistant" and msg.get("tool_calls", []):
                 content += "\n[Tool calls:\n" + "\n".join(map(self._render_tool_call_for_summary, msg["tool_calls"])) + "\n]"
-            parts.append(f"[{role.upper()}]: {content}")
+            parts.append(f"[{self._summary_record_label(msg)}]: {content}")
         return parts
+
+    @classmethod
+    def _summary_record_label(cls, msg: dict[str, Any]) -> str:
+        """``USER`` only for rows a person wrote: a user-role row with a subagent result, a relayed agent
+        message or a gateway notice is labeled as not the user's, so the summary does not file it as a request."""
+        role = msg.get("role", "unknown")
+        if role == "user" and not cls._is_context_summary_message(msg):
+            from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+            if is_user_role_scaffolding(msg):
+                return "USER ROLE, NOT WRITTEN BY THE USER"
+        return str(role).upper()
 
     def _serialize_for_summary(self, turns: list[dict[str, Any]]) -> str:
         """Serialize turns into labeled, redacted text for the summarizer."""
@@ -4035,7 +4055,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # display_kind notices are operational traffic, not user intent.
             if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
                 continue
-            text = _redact_compaction_text(_typed_user_text(_content_text_for_contains(msg.get("content"))).strip())
+            text = _redact_compaction_text(_user_words(msg))
             if not text:
                 continue
             text = " ".join(text.split())
@@ -4062,13 +4082,13 @@ Write only the summary body. Do not include any preamble or prefix."""
         for msg in reversed(messages):
             if msg.get("role") != "user" or not _is_real_user_message(msg):
                 continue
-            text = _redact_compaction_text(_typed_user_text(_content_text_for_contains(msg.get("content"))).strip())
+            text = _redact_compaction_text(_user_words(msg))
             if not text:
                 continue
             if len(text) > _ACTIVE_TASK_MAX_CHARS:
                 # Past the cap, drop a gateway reply quote first so elision cannot keep the quote
                 # and cut the request.
-                text = _redact_compaction_text(_authored_request_text(msg.get("content"))) or text
+                text = _redact_compaction_text(_authored_request_text(_user_words(msg))) or text
             text = re.sub(r"\s+", " ", text)
             # Elide AFTER repr: repr would escape the marker's "Hermes's" and hide a copy from the
             # guard. Authored text within the cap stays whole; a longer request split out of an
