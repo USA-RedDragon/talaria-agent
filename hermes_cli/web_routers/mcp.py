@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_mcp import _mcp_oauth_flows, _mcp_server_summary, normalize_mcp_server_create
 from hermes_cli.web_models import MCPCatalogInstall, MCPEnabledToggle, MCPServerCreate, MCPServersReplace
@@ -154,7 +155,7 @@ async def add_mcp_server(body: MCPServerCreate, profile: Optional[str] = None):
     except Exception as exc:
         _log.exception("POST /api/mcp/servers failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _mcp_server_summary(name, server_config)
+    return await live_answer(_mcp_server_summary(name, server_config), "mcp", body.profile or profile)
 
 
 @router.put("/api/mcp/servers")
@@ -177,7 +178,7 @@ async def replace_mcp_servers(body: MCPServersReplace, profile: Optional[str] = 
     ok, issues = await asyncio.to_thread(_run)
     if not ok:
         raise HTTPException(status_code=400, detail="; ".join(issues))
-    return {"ok": True}
+    return await live_answer({"ok": True}, "mcp", body.profile or profile)
 
 
 @router.delete("/api/mcp/servers/{name}")
@@ -198,7 +199,7 @@ async def remove_mcp_server(name: str, profile: Optional[str] = None):
 
     if not await asyncio.to_thread(_run):
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
-    return {"ok": True}
+    return await live_answer({"ok": True}, "mcp", profile)
 
 
 @router.post("/api/mcp/servers/{name}/test")
@@ -392,7 +393,7 @@ async def set_mcp_server_enabled(name: str, body: MCPEnabledToggle, profile: Opt
             save_config(cfg)
         return {"ok": True, "name": name, "enabled": bool(body.enabled)}
 
-    return await asyncio.to_thread(_run)
+    return await live_answer(await asyncio.to_thread(_run), "mcp", body.profile or profile)
 
 
 def _catalog_entry_json(entry: Any, installed: bool, enabled: bool) -> dict[str, Any]:
@@ -535,4 +536,4 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
     except Exception as exc:
         _log.exception("install_mcp_catalog_entry failed")
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"ok": True, "name": name, "background": False}
+    return await live_answer({"ok": True, "name": name, "background": False}, "mcp", effective_profile)

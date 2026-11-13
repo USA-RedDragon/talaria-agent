@@ -538,6 +538,9 @@ class ToolsetToggle(BaseModel):
     enabled: bool
     profile: Optional[str] = None
 
+class LiveApply(BaseModel):
+    kinds: list[str]
+
 class ToolsetProviderSelect(BaseModel):
     provider: str
     # Web-only scope 'search' | 'extract'; omitted → whole-provider (legacy web.backend path).

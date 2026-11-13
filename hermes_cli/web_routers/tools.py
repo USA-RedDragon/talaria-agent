@@ -15,8 +15,9 @@ from fastapi import APIRouter, HTTPException
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _plugin_terminal_backend_rows
 from starlette.concurrency import run_in_threadpool
+from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_models import (
-    TerminalBackendSelect, ToolsetEnvUpdate, ToolsetModelSelect, ToolsetPostSetup,
+    LiveApply, TerminalBackendSelect, ToolsetEnvUpdate, ToolsetModelSelect, ToolsetPostSetup,
     ToolsetProviderSelect, ToolsetToggle)
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_routers._common import (
@@ -217,6 +218,19 @@ def _bad_request(detail: str) -> HTTPException:
     return HTTPException(status_code=400, detail=detail)
 
 
+@router.post("/api/dashboard/apply-live")
+async def apply_to_live_chats(body: LiveApply):
+    """Apply saved changes to open chats on demand, for changes a background action made (a skill
+    install or uninstall). 409 while ``dashboard.apply_to_live_chats`` is off."""
+    from hermes_cli import dashboard_live
+
+    if not body.kinds or any(k not in dashboard_live.KINDS for k in body.kinds):
+        raise _bad_request(f"kinds must be some of: {', '.join(dashboard_live.KINDS)}")
+    if not dashboard_live.enabled():
+        raise HTTPException(status_code=409, detail="dashboard.apply_to_live_chats is off")
+    return {"ok": True, "applied_live": await asyncio.to_thread(dashboard_live.apply, body.kinds)}
+
+
 def _no_models(name: str) -> dict:
     return {"name": name, "has_models": False, "models": [], "current": None, "default": None}
 
@@ -331,9 +345,9 @@ async def toggle_toolset(name: str, body: ToolsetToggle, profile: Optional[str] 
         except Exception:
             _log.exception("install-on-enable post-setup spawn failed for %s", name)
 
-    return {
+    return await live_answer({
         "ok": True, "name": name, "platform": target_platform, "enabled": body.enabled,
-        "post_setup_started": post_setup_started}
+        "post_setup_started": post_setup_started}, "tools", scope_profile)
 
 
 @router.get("/api/tools/toolsets/{name}/config")
@@ -616,7 +630,8 @@ async def save_toolset_env(name: str, body: ToolsetEnvUpdate, profile: Optional[
         return saved, skipped, status
 
     saved, skipped, status = await asyncio.to_thread(_run)
-    return {"ok": True, "name": name, "saved": saved, "skipped": skipped, "is_set": status}
+    return await live_answer(
+        {"ok": True, "name": name, "saved": saved, "skipped": skipped, "is_set": status}, "tools", body.profile or profile)
 
 
 @router.post("/api/tools/toolsets/{name}/post-setup")

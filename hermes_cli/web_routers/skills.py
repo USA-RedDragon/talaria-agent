@@ -12,6 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
+from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
 from hermes_cli.web_models import (
@@ -447,7 +448,7 @@ async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
             save_disabled_skills(config, disabled)
         return {"ok": True, "name": body.name, "enabled": body.enabled}
 
-    return await asyncio.to_thread(_run)
+    return await live_answer(await asyncio.to_thread(_run), "prompt", body.profile or profile)
 
 
 @router.get("/api/skills/content")
@@ -483,7 +484,7 @@ async def create_skill(body: SkillCreate, profile: Optional[str] = None):
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to create skill."))
     _clear_skills_prompt_cache()
-    return result
+    return await live_answer(result, "prompt", body.profile or profile)
 
 
 @router.put("/api/skills/content")
@@ -497,4 +498,4 @@ async def update_skill_content(body: SkillContentUpdate, profile: Optional[str] 
         status = 404 if "not found" in str(err).lower() else 400
         raise HTTPException(status_code=status, detail=err)
     _clear_skills_prompt_cache()
-    return result
+    return await live_answer(result, "prompt", body.profile or profile)

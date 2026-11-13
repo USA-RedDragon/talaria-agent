@@ -1013,6 +1013,10 @@ DEFAULT_CONFIG = {
         # and refuse to change it with 409: a save there was overridden or came back on the next start, and a
         # key saved to .env hid the deployment's key for good.
         "managed_read_only": False,
+        # Toolset, MCP server, skill and SOUL.md changes saved through the dashboard apply to open chats from
+        # their next message (tool lists are rebuilt, MCP servers reconnected, system prompts rebuilt once)
+        # instead of only to chats started after the change. See hermes_cli/dashboard_live.py.
+        "apply_to_live_chats": False,
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).
         "trusted_proxies": [],

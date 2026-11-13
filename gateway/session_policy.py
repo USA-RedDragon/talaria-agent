@@ -1195,8 +1195,12 @@ def policy_turn_toolsets(authority, policy, config, session_id):
     (``agent.onboarding_session.onboarding_chat_toolsets``)."""
     from agent.onboarding_session import onboarding_chat_toolsets
     from gateway.session_persistence import authority_persistence
+    from hermes_cli.dashboard_live import session_toolsets
+    toolsets = session_toolsets(authority, policy)
+    if toolsets is None:
+        toolsets = policy.current_toolsets(config)
     store = authority_persistence(authority) if authority is not None else None
-    return onboarding_chat_toolsets(list(policy.current_toolsets(config)), store, session_id, persistence=store)
+    return onboarding_chat_toolsets(list(toolsets), store, session_id, persistence=store)
 
 
 def local_desktop_turn(runner, source, scope):

@@ -958,7 +958,9 @@ async def update_profile_soul(name: str, body: ProfileSoulUpdate):
     except OSError as e:
         _log.exception("PUT /api/profiles/%s/soul failed", name)
         raise HTTPException(status_code=500, detail=f"Could not write SOUL.md: {e}")
-    return {"ok": True}
+    from hermes_cli.dashboard_live import answer as live_answer
+
+    return await live_answer({"ok": True}, "prompt", name)
 
 
 @router.put("/api/profiles/{name}/description")
