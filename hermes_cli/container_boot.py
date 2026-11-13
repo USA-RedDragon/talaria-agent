@@ -119,6 +119,8 @@ def reconcile_profile_gateways(
     legacy_default_state = _maybe_migrate_legacy_gateway_run_state(
         hermes_home, container_argv=container_argv, dry_run=dry_run)
     default_prior_state = legacy_default_state or _read_desired_state(hermes_home)
+    autostart = _container_autostarts_gateways(
+        tuple(container_argv) if container_argv is not None else _read_container_argv())
     # The root slot INHERITS every named slot's autostart intent, because it is the one process
     # that serves them. Without this an image only ever driven as `hermes -p coder gateway start`
     # booted with ZERO gateways: it has no root state (or "stopped"), every named slot is now
@@ -126,7 +128,7 @@ def reconcile_profile_gateways(
     # looks healthy while nothing is listening.
     fold = fold_named_slot_intent(
         default_prior_state, ((name, prior) for name, _dir, prior in named if name not in standalone))
-    folded, default_should_start = list(fold.folded), fold.root_should_start
+    folded, default_should_start = list(fold.folded), fold.root_should_start and autostart
     # A foreground `gateway run --no-supervise` CMD IS the container's one gateway; booting the
     # s6 root slot from persisted intent as well puts two pollers on one bot token (#152152).
     # A standalone profile's foreground gateway serves only that profile, so the root slot stays.
@@ -134,7 +136,7 @@ def reconcile_profile_gateways(
         tuple(container_argv) if container_argv is not None else _read_container_argv(), hermes_home)
     if foreground is not None and foreground not in standalone:
         default_should_start = False
-    if folded and default_prior_state not in _AUTOSTART_STATES:
+    if folded and default_prior_state not in _AUTOSTART_STATES and autostart:
         log.warning("%s", boot_notice(folded, foreground=not default_should_start))
     if not dry_run:
         _cleanup_stale_runtime_files(hermes_home)
@@ -145,7 +147,8 @@ def reconcile_profile_gateways(
     for name, entry, prior_state in named:
         # Registered down unless standalone: any other started named slot IS a second gateway on this host.
         # ...and a standalone profile the CMD already serves in the foreground stays down too.
-        should_start = name in standalone and prior_state in _AUTOSTART_STATES and name != foreground
+        should_start = (autostart and name in standalone and prior_state in _AUTOSTART_STATES
+                        and name != foreground)
         if not dry_run:
             _cleanup_stale_runtime_files(entry)
             _register_service(scandir, name, start=should_start)
@@ -295,6 +298,27 @@ def _is_dashboard_container(argv: Sequence[str]) -> bool:
     """True when the container's command is the dashboard (which never supervises gateways)."""
     args = _strip_container_argv_prefix(argv)
     return bool(args) and args[0] == "dashboard"
+
+
+def _container_autostarts_gateways(argv: Sequence[str]) -> bool:
+    """Whether this container boots gateways from their persisted run intent.
+
+    A container whose command is a one-shot (a setup or init script, `hermes config set`, a
+    shell) must not start a gateway just because the volume it shares says one was running.
+    The default command and `gateway ...` boot them; `HERMES_CONTAINER_AUTOSTART_GATEWAYS`
+    (1 or 0) decides for any other command.
+    """
+    raw = os.environ.get("HERMES_CONTAINER_AUTOSTART_GATEWAYS", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    args = _strip_container_argv_prefix(argv)
+    while args and args[0] in ("-p", "--profile"):
+        args = args[2:]
+    while args and args[0].startswith("-") and args[0] not in ("-p", "--profile"):
+        args = args[1:]
+    return not args or args[0] == "gateway"
 
 
 def _read_desired_state(profile_dir: Path) -> str | None:

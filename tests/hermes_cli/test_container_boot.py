@@ -355,3 +355,53 @@ def test_a_stopped_fleet_still_boots_nothing(tmp_path: Path) -> None:
 
     assert [a.action for a in actions] == ["registered"] * 3
     assert not any(a.folded_into_root for a in actions)
+
+
+# ---------------------------------------------------------------------------
+# A one-shot container on the same volume does not start a gateway
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "starts"),
+    [
+        ((), True),
+        (("/opt/hermes/docker/main-wrapper.sh", "gateway", "run"), True),
+        (("/opt/hermes/docker/main-wrapper.sh", "-p", "coder", "gateway", "run"), True),
+        (("/opt/hermes/docker/main-wrapper.sh", "sh", "/setup.sh"), False),
+        (("/opt/hermes/docker/main-wrapper.sh", "config", "set", "model", "x"), False),
+        (("/opt/hermes/docker/main-wrapper.sh", "-p", "coder", "config", "set"), False),
+    ],
+)
+def test_only_the_default_or_gateway_command_boots_a_gateway(
+    tmp_path: Path, argv: tuple[str, ...], starts: bool,
+) -> None:
+    hermes_home = tmp_path / "data"
+    hermes_home.mkdir()
+    _seed_default_root(hermes_home, state="running")
+    solo = _make_profile(hermes_home, "solo", state=None, desired_state="running")
+    (solo / "config.yaml").write_text("gateway:\n  standalone: true\n")
+
+    actions = reconcile_profile_gateways(
+        hermes_home=hermes_home, scandir=tmp_path / "svc", dry_run=True, container_argv=argv)
+
+    assert [a.action for a in actions] == (["started"] if starts else ["registered"]) * 2
+
+
+def test_the_autostart_variable_decides_for_any_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hermes_home = tmp_path / "data"
+    hermes_home.mkdir()
+    _seed_default_root(hermes_home, state="running")
+    one_shot = ("/opt/hermes/docker/main-wrapper.sh", "sh", "/setup.sh")
+
+    monkeypatch.setenv("HERMES_CONTAINER_AUTOSTART_GATEWAYS", "1")
+    actions = reconcile_profile_gateways(
+        hermes_home=hermes_home, scandir=tmp_path / "svc", dry_run=True, container_argv=one_shot)
+    assert [a.action for a in actions] == ["started"]
+
+    monkeypatch.setenv("HERMES_CONTAINER_AUTOSTART_GATEWAYS", "0")
+    actions = reconcile_profile_gateways(
+        hermes_home=hermes_home, scandir=tmp_path / "svc", dry_run=True, container_argv=())
+    assert [a.action for a in actions] == ["registered"]
