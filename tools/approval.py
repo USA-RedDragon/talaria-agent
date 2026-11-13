@@ -14,6 +14,7 @@ call time; sibling-defined names are imported from their defining module.
 from dataclasses import dataclass
 import hashlib
 import importlib
+import json
 import logging
 import os
 import threading
@@ -39,6 +40,7 @@ from tools.approval_floors import (
 from tools.approval_gateway_wait import _await_gateway_decision
 from tools.approval_provenance import allowlisted_result, preapproved_result
 from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
+from tools import approval_automode as _automode
 from tools.approval_smart import _smart_verdict
 
 logger = logging.getLogger(__name__)
@@ -1013,7 +1015,8 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+                    is_ask: bool, smart: bool = False, pending_body=None,
+                    review_blocked: bool = False) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1026,9 +1029,9 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     """
     from agent.redact import redact_approval_display
 
-    smart_denied = False
+    smart_denied = review_blocked  # a provenance review block: the owner may override this one operation
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
-    if smart and not manual_only:
+    if smart and not manual_only and not review_blocked:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
@@ -1167,6 +1170,110 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         # DENY verdicts, not deliberate human denials.
         return deny(spec.cli_denied, "denied")
     return grant(choice)
+
+
+def _provenance_on() -> bool:
+    try:
+        return _automode.provenance_enabled()
+    except Exception:
+        return False
+
+
+_REVIEW_ADVICE = (" If other work does not depend on this action, continue with it. Do NOT retry this action, "
+                  "rephrase it, or reach the same outcome another way; ask the user instead.")
+
+
+def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command: str, approval_callback,
+                         is_cli: bool, is_gateway: bool, is_ask: bool, pending_body=None) -> dict:
+    """Provenance review (``approvals.smart_provenance``) of one action: allow runs it; a HARD rule
+    block is final; a SOFT rule block, or a review that could not decide, goes to the human as a
+    one-operation card naming the rule (blocked when no human can answer). Never allows on a failed review."""
+    session_key = get_current_session_key()
+    verdict = _automode.review(tool_name, args)
+    if verdict.decision == "allow":
+        _reset_denials(session_key)
+        return {"approved": True, "message": None, "smart_approved": True,
+                "description": "smart approval (provenance review)"}
+    rule_fields = {"smart_denied": True, "smart_rule": verdict.rule, "smart_reason": verdict.reason,
+                   "smart_tier": verdict.tier or None}
+    if verdict.decision == "block":
+        _record_denial(session_key)
+    if verdict.decision == "block" and verdict.tier == "hard":
+        return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
+                "message": (f"BLOCKED by {verdict.card_text}. This is a hard rule: nothing the user says in chat "
+                            f"clears it.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
+    if not (is_cli or is_gateway or is_ask):
+        return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
+                "message": f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}"}
+    result = _human_decision(spec, command=command, description=verdict.card_text, pattern_key="smart_provenance",
+                             pattern_keys=["smart_provenance"], session_key=session_key,
+                             approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
+                             is_ask=is_ask, pending_body=pending_body, review_blocked=True)
+    if not result.get("approved"):
+        result.update(rule_fields)
+        message = result.get("message") or "BLOCKED."
+        if verdict.card_text not in message:
+            result["message"] = f"{message} (Flagged by {verdict.card_text}.)"
+    return result
+
+
+def check_tool_provenance(tool_name: str, args: dict, task_id: str = "default") -> str | None:
+    """Provenance review for tool calls other than terminal and execute_code (their guards review them).
+    Returns a block message, or None when the call may run. Reads, and writes inside the session's project
+    that are not instruction, config or credential files, skip the review."""
+    if tool_name in ("terminal", "execute_code"):
+        return None
+    if approval_context._get_approval_mode() != "smart" or _yolo_active() or not _provenance_on():
+        return None
+    if _automode.is_read_only_call(tool_name, args):
+        return None
+    if tool_name in ("write_file", "patch") and _project_write(tool_name, args, task_id):
+        return None
+    approval_callback, is_cli, is_gateway, is_ask = _presence()
+    if not is_cli and not is_gateway and not is_ask:
+        return None
+    try:
+        label = json.dumps(_automode.classifier_input(tool_name, args, 300), ensure_ascii=False)
+    except Exception:
+        label = str(args)[:600]
+    result = _provenance_decision(_ACTION_GATE, tool_name, args, command=f"<{tool_name}> {label}",
+                                  approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
+                                  is_ask=is_ask)
+    return None if result.get("approved") else (result.get("message") or "BLOCKED by smart approval.")
+
+
+def _project_write(tool_name: str, args: dict, task_id: str) -> bool:
+    """A write_file or patch whose every target lies inside the session's working directory and is not an
+    instruction, config, credential or shell-startup file."""
+    if tool_name == "patch" and args.get("mode", "replace") == "patch":
+        try:
+            from tools.patch_parser import parse_v4a_patch
+            ops, error = parse_v4a_patch(args.get("patch") or "")
+        except Exception:
+            return False
+        if error:
+            return False
+        paths = [p for op in ops for p in (op.file_path, op.new_path) if p]
+    else:
+        paths = [args.get("path")]
+    if not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        return False
+    try:
+        from tools.file_tools_paths import _resolve_path_for_task
+        from tools.terminal_tool import get_session_cwd
+        cwd = get_session_cwd(task_id) or get_session_cwd(get_current_session_key(default="") or "") or os.getcwd()
+        root = os.path.realpath(cwd)
+        for p in paths:
+            if _automode.is_instruction_path(p):
+                return False
+            resolved = os.path.realpath(str(_resolve_path_for_task(p, task_id)))
+            if _automode.is_instruction_path(resolved) or not (resolved == root or resolved.startswith(root + os.sep)):
+                return False
+            if root in (os.path.realpath(os.path.expanduser("~")), "/"):
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def _presence(approval_callback=None) -> tuple:
@@ -1438,6 +1545,14 @@ def check_all_command_guards(command: str, env_type: str,
                 return result
         return _approved()
 
+    if approval_mode == "smart" and _provenance_on():
+        # The review decides every command that is not plainly read-only; the pattern list is not consulted.
+        if _automode.is_read_only_command(command):
+            return _approved()
+        return _provenance_decision(_COMMAND_GATE, "terminal", {"command": command}, command=command,
+                                    approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
+                                    is_ask=is_ask)
+
     session_key = get_current_session_key()
     findings = _command_findings(command)
     scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
@@ -1520,6 +1635,13 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     # A gateway-run local CLI/TUI/Desktop session's own turns keep that interactive-CLI rule: the script's terminal()
     # calls reach the session's own prompt per call, so no whole-script prompt. Injected and automation turns keep the
     # gate (cron/-q resolved above; messaging/API unchanged).
+    if approval_mode == "smart" and _provenance_on() and (is_cli or is_gateway or is_ask):
+        from agent.redact import redact_approval_display
+        return _provenance_decision(
+            _EXECUTE_CODE_GATE, "execute_code", {"code": code}, command=f"execute_code <<'PY'\n{code}\nPY",
+            approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+            pending_body=lambda: f"**Code:**\n```python\n{redact_approval_display(code)}\n```")
+
     if (not is_gateway and not is_ask) or _is_local_viewer_turn():
         return _approved()
 

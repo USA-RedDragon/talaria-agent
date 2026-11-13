@@ -700,9 +700,18 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
             **tool_hook_ids(agent, ref.task_id, ref.call_id),
             middleware_trace=list(ref.trace),
         )
-        return block_msg, (ref.args if modified_args is None else modified_args)
+        final_args = ref.args if modified_args is None else modified_args
     except Exception:
-        return None, ref.args
+        block_msg, final_args = None, ref.args
+    if block_msg is None:
+        from tools.approval import check_tool_provenance
+        try:
+            block_msg = check_tool_provenance(ref.name, final_args if isinstance(final_args, dict) else {},
+                                              ref.task_id or "default")
+        except Exception:
+            logger.warning("Smart approval (provenance) review of %s failed; blocking it", ref.name, exc_info=True)
+            block_msg = f"BLOCKED: the smart approval review of {ref.name} failed, so it did not run."
+    return block_msg, final_args
 
 
 def _dispatch_authorized_once(

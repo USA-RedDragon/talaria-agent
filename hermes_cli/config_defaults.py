@@ -1691,6 +1691,17 @@ DEFAULT_CONFIG = {
         # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",
+        # Provenance review (smart mode only): every non-read-only tool call is judged in two stages against
+        # the user's own messages and the session's earlier tool calls (never tool results), with hard,
+        # soft and allow rules; a block names its rule. False keeps the pattern-flagged guardian above.
+        "smart_provenance": False,
+        # Stage 1 (one-token block check) and stage 2 (reasoning) models: a model name on the approval
+        # task's provider, or {provider, model, base_url}. Empty uses auxiliary.approval.
+        "smart_fast_model": "",
+        "smart_model": "",
+        # Extra rules: {hard_block: [...], soft_block: [...], allow: [...], environment: [...]}; each rule
+        # is {name, must_name, text} or "Name: text".
+        "smart_rules": {},
         # After this many consecutive guardian DENYs in a session, the deny message escalates to a
         # hard-stop (report to user / ask for /approve). Approval resets; 0 off.
         "denial_breaker_threshold": 3,

@@ -399,6 +399,16 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # Smart approval (provenance) judges a child's actions against the root chat's user messages; the goal is
+    # the parent's text, never the user's.
+    import weakref as _weakref
+    _root = getattr(parent_agent, "_approval_review_root", None)
+    _root = _root() if callable(_root) else _root
+    try:
+        child._approval_review_root = _weakref.ref(_root if _root is not None else parent_agent)
+    except TypeError:
+        child._approval_review_root = None
+    child._approval_review_goal = goal
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
