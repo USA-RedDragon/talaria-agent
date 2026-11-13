@@ -712,21 +712,64 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
+def _bulk_delete_notice(count, verb) -> str:
+    """The line a bulk delete prints: how many, and (with the trash on) how to bring them back."""
+    line = f"{verb} {count} session(s)."
+    from session_rules.trash import configured_trash_days
+    if count and configured_trash_days():
+        line += (f" They are in the trash for {configured_trash_days():g} days: list with `hermes sessions trash`, "
+                 "restore one with `hermes sessions restore <id>`.")
+    return line
+
+
+def _cmd_trash(args, *, persistence=None):
+    from hermes_cli.session_filters import format_epoch
+    from session_rules.trash import configured_trash_days
+    rows = persistence.sessions.list_trash()
+    if not rows:
+        print("The trash is empty.")
+        return
+    days = configured_trash_days()
+    print(f"{'ID':<28} {'Deleted':<17} {'Msgs':>5}  {'Purged':<17} Title\n" + "─" * 100)
+    for r in rows:
+        purged = format_epoch(r.expires_at) if r.expires_at else "next delete"
+        extra = f" (+{r.children} child)" if r.children else ""
+        print(f"{r.session_id:<28} {format_epoch(r.deleted_at):<17} {r.message_count:>5}  {purged:<17} "
+              f"{(r.title or '')[:36]}{extra}{' [pinned]' if r.pinned else ''}")
+    print(f"\nRestore one with: hermes sessions restore <id>. Chats leave the trash after {days:g} days.")
+
+
+def _cmd_restore(args, *, persistence=None):
+    root = persistence.sessions.resolve_trashed_id(args.session_id)
+    if root is None:
+        print(f"No trashed session matches '{args.session_id}'. List them with: hermes sessions trash")
+        return 1
+    restored = persistence.sessions.restore(root)
+    if not restored:
+        print(f"Session '{root}' was not in the trash.")
+        return 1
+    kids = len(restored) - 1
+    print(f"Restored session '{root}'" + (f" and {kids} child session{'' if kids == 1 else 's'}" if kids else "") + ".")
+
+
 def _cmd_delete(args, *, persistence=None):
-    resolved_session_id = persistence.sessions.resolve_id(args.session_id)
+    purge = bool(getattr(args, "purge", False))
+    resolved_session_id = persistence.sessions.resolve_id(args.session_id) or (
+        persistence.sessions.resolve_trashed_id(args.session_id) if purge else None)
     if not resolved_session_id:
         return _not_found(args.session_id)
     # The delete is honored (explicit id), but a pin is a "keep" flag: say so instead of silently destroying it.
     record = persistence.sessions.get(resolved_session_id)
     _pinned_note = " (this session is PINNED)" if record is not None and record.pinned else ""
     if not args.yes:
-        refused = _confirm_or_exit_code(f"Delete session '{resolved_session_id}'{_pinned_note} and all its messages? [y/N] ")
+        what = ("PERMANENTLY delete (no trash, cannot be restored)" if purge else "Move to the trash")
+        refused = _confirm_or_exit_code(f"{what} session '{resolved_session_id}'{_pinned_note} and all its messages? [y/N] ")
         if refused is not None:
             return refused
     elif _pinned_note:
         print(f"Warning: deleting a pinned session '{resolved_session_id}'.")
     try:
-        if not _delete(persistence, resolved_session_id):
+        if not _delete(persistence, resolved_session_id, purge=purge):
             return _not_found(args.session_id)
     except SessionWriteGuarded as exc:
         print(f"Cannot delete active session: {exc}")
@@ -742,7 +785,12 @@ def _cmd_delete(args, *, persistence=None):
         else:
             print(f"Cannot delete session '{resolved_session_id}': {exc.reason}")
         return 1
-    print(f"Deleted session '{resolved_session_id}'.")
+    from session_rules.trash import configured_trash_days
+    if purge or not configured_trash_days():
+        print(f"Deleted session '{resolved_session_id}'.")
+    else:
+        print(f"Moved session '{resolved_session_id}' to the trash. "
+              f"Restore: hermes sessions restore {resolved_session_id} (list: hermes sessions trash).")
 
 
 #: Age floor for `prune --never-active`; generous: a young never-active row may be a chat nobody replied to yet.
@@ -906,7 +954,7 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         from hermes_cli.gateway_client import GatewayClientError
         from hermes_cli.sessions_owner import owner_prune, report_owner_failure
         try:
-            print(f"Pruned {owner_prune(args.owner_endpoint, filters=filters)['deleted']} session(s).")
+            print(_bulk_delete_notice(owner_prune(args.owner_endpoint, filters=filters)['deleted'], "Pruned"))
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
@@ -915,7 +963,7 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
             **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=_media_root())
         after_sessions_removed(persistence, persistence.scope.profile_dir, outcome.deleted_ids, reason="prune",
                                sessions_dir=_sessions_dir())
-        print(f"Pruned {outcome.count} session(s).")
+        print(_bulk_delete_notice(outcome.count, "Pruned"))
     else:
         from session_retention import archive_sessions
         archived = archive_sessions(persistence, persistence.scope.profile_dir, **bounds, criteria=criteria)
@@ -1461,8 +1509,9 @@ _PRE_DB_HANDLERS = {
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
 }
-_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
+_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned", "trash"})
 _DB_HANDLERS = {
+    "trash": _cmd_trash, "restore": _cmd_restore,
     "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),

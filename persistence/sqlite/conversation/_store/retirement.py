@@ -173,7 +173,7 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def retire_prunable(conn, session_ids, *, media_root):
+def retire_prunable(conn, session_ids, *, media_root, fence=True):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -193,6 +193,8 @@ def retire_prunable(conn, session_ids, *, media_root):
         whole = conversations.get(sid, (sid,))
         return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
     quiet = [sid for sid in session_ids if removable(sid)]
+    if not fence:  # a trash move fences its own routes and keeps the rest
+        return quiet
     derived |= _derived_api_sessions(conn, quiet)
     retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)
     return quiet

@@ -114,7 +114,15 @@ def collect_retired_media(store, store_home) -> None:
 
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*.
+
+    A delete that moved chats to the trash (``TrashedIds``) removed nothing: plugins and memory providers hear only of the
+    ids the trash's expiry purged in the same call."""
+    from persistence.conversation.sessions import TrashedIds
+    if isinstance(removed_ids, TrashedIds):
+        if not removed_ids.purged:
+            return
+        removed_ids, reason, primary = removed_ids.purged, "delete", None
     emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
     collect_retired_media(store, store_home)
     for session_id in removed_ids:
@@ -212,6 +220,9 @@ def run_auto_prune_and_vacuum(
         # Startup-watchdog leases: each long step is I/O-bound (near-zero CPU), which the
         # watchdog's CPU fallback misreads as a parked deadlock; the lease is renewed per step.
         report_startup_progress(900.0, phase="state_db_auto_prune")
+        purged = store.sessions.purge_expired_trash(media_root=media_root)
+        if purged:
+            after_sessions_removed(store, store_home, purged, reason="delete", sessions_dir=sessions_dir)
         outcome = store.maintenance.prune_sessions(
             older_than_days=retention_days, exclude_active_write_guards=True, media_root=media_root)
         after_sessions_removed(store, store_home, outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)

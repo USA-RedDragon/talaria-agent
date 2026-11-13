@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from session_rules.activity import ActivityProvenance, bound_activity_description, normalize_activity_provenance
 from persistence.sqlite._state.errors import SessionActiveWriteGuardError
+from persistence.sqlite._state.trash import TRASH_PREFIX, not_trashed_sql, soft_delete_enabled
 from persistence.sqlite._state.common import _shape_preview
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _sql_json_extract
@@ -165,6 +166,7 @@ def _session_filter_where(
         where.append("s.archived = 1")
     elif not include_archived:
         where.append("s.archived = 0")
+    where.append(not_trashed_sql("s"))  # a trashed chat is in no list or count
     return where, params
 
 
@@ -244,6 +246,8 @@ def _delete_delegate_children(conn, parent_ids: list[str], *, media_root: str) -
         # FK safety: orphan any untagged stragglers pointing at a doomed row.
         conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
         conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+        for sid in chunk:
+            conn.execute("DELETE FROM state_meta WHERE key = ?", (TRASH_PREFIX + sid,))
     return ids
 
 
@@ -803,7 +807,7 @@ def get_session(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
         "COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved "
         "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-        "LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ?",
+        f"LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ? AND {not_trashed_sql('s')}",
         (session_id,),
     )
     return _session_row_dict(row) if row else None
@@ -813,7 +817,7 @@ def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(
         "SELECT id, source, title, started_at, ended_at, message_count, model, hidden, archived "
-        "FROM sessions WHERE id = ?",
+        f"FROM sessions WHERE id = ? AND {not_trashed_sql('sessions')}",
         (session_id,),
     )
     return dict(row) if row else None
@@ -848,7 +852,7 @@ def resolve_session_id(holder: StoreHolder, session_id_or_prefix: str) -> Option
     if exact:
         return exact["id"]
     matches = holder._read_all(
-        "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY started_at DESC LIMIT 2",
+        f"SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' AND {not_trashed_sql('sessions')} ORDER BY started_at DESC LIMIT 2",
         (f"{_escape_like(session_id_or_prefix)}%",),
     )
     return matches[0]["id"] if len(matches) == 1 else None
@@ -1675,10 +1679,12 @@ def delete_session(
     expected_delete_ids: Optional[list[str]] = None,
     expected_display_messages: Optional[dict[str, list[dict[str, Any]]]] = None,
     exclude_active_write_guards: bool = False,
-    include_compression_chain: bool = False, *, media_root: str,
+    include_compression_chain: bool = False, *, media_root: str, purge: bool = False,
 ) -> tuple[str, ...]:
     """Delete a session and its messages; delegate children cascade, branch/compression children
-    are orphaned. Optional expected ids fence delegate drift; expected display snapshots fence
+    are orphaned. Unless ``purge`` (or ``sessions.trash_days`` is 0), the chat and its delegate
+    children go to the trash instead (hidden, restorable, rows kept; see ``_store/trash``), returned
+    as ``TrashedIds``. Optional expected ids fence delegate drift; expected display snapshots fence
     transcript drift. Both checks run inside the same write transaction as deletion.
     With ``exclude_active_write_guards``, raises :class:`SessionActiveWriteGuardError` if the row
     is protected by an active turn lease or compression lock.
@@ -1695,9 +1701,10 @@ def delete_session(
         return delete_sessions(holder,
             [session_id], sessions_dir=sessions_dir,
             exclude_active_write_guards=exclude_active_write_guards,
-            include_compression_chain=True, media_root=media_root,
+            include_compression_chain=True, media_root=media_root, purge=purge,
         )[1]
     removed_ids: list[str] = []
+    soft = not purge and soft_delete_enabled()
     expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
     def _do(conn):
         if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
@@ -1722,9 +1729,16 @@ def delete_session(
             for covered_id, expected in expected_display_messages.items()
         ):
             return False
+        if soft:
+            from persistence.sqlite.conversation._store.trash import trash_in_transaction
+            removed_ids.extend(trash_in_transaction(
+                conn, {sid: session_id for sid in [*scope, *_collect_delegate_child_ids(conn, scope)]}))
+            return True
         from persistence.sqlite.conversation._store.retirement import retire_sessions
+        from persistence.sqlite.conversation._store.trash import forget_trash_marks
         retire_sessions(conn, scope, media_root=media_root)
         delegate_ids = _delete_delegate_children(conn, scope, media_root=media_root)
+        forget_trash_marks(conn, scope)
         for sid in scope:  # orphan remaining children (branches) so FK is satisfied
             conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (sid,))
             conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
@@ -1732,8 +1746,22 @@ def delete_session(
         _delete_unreferenced_system_prompts(conn)
         removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)])
         return True
-    holder._execute_write(_do)
+    deleted = holder._execute_write(_do)
+    if soft:
+        return _trashed(holder, removed_ids if deleted else [], media_root)
     return tuple(removed_ids)
+
+
+def _trashed(holder: StoreHolder, trashed: list, media_root: str, *, purge: bool = True):
+    """A soft delete's result: the trashed ids, and the ids the trash's expiry purged after it."""
+    from persistence.conversation.sessions import TrashedIds
+    purged: tuple = ()
+    if trashed and purge:
+        from persistence.sqlite.conversation._store.trash import expired_trash_roots
+        roots = expired_trash_roots(holder)
+        if roots:
+            purged = delete_sessions(holder, roots, media_root=media_root, purge=True)[1]
+    return TrashedIds(tuple(dict.fromkeys(trashed)), purged)
 
 
 def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_root: str) -> tuple[str, ...]:
@@ -1796,9 +1824,10 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
 def delete_sessions(
     holder: StoreHolder, session_ids: list[str], sessions_dir: Optional[Path] = None,
     exclude_active_write_guards: bool = False, skipped_ids: Optional[list[str]] = None,
-    include_compression_chain: bool = False, *, media_root: str,
+    include_compression_chain: bool = False, *, media_root: str, purge: bool = False,
 ) -> tuple[int, tuple[str, ...]]:
-    """Bulk delete with :meth:`delete_session` semantics per row, in ONE transaction. Unknown ids
+    """Bulk delete with :meth:`delete_session` semantics per row, in ONE transaction. A bulk delete
+    goes to the trash (restorable) unless ``purge`` (the trash's own expiry) or ``trash_days`` is 0. Unknown ids
     are skipped (UI selection can race another tab's delete). With ``exclude_active_write_guards``, rows
     protected by an active turn lease or compression lock are skipped and, when given, appended
     to ``skipped_ids`` so callers can tell the user. Returns the number deleted.
@@ -1813,6 +1842,7 @@ def delete_sessions(
     if not unique_ids:
         return 0, ()
     removed_ids: list[str] = []
+    soft = not purge and soft_delete_enabled()
     def _do(conn):
         existing = [row["id"] for chunk in _id_chunks(unique_ids) for row in conn.execute(
             f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})", chunk,
@@ -1857,9 +1887,20 @@ def delete_sessions(
             if not existing:
                 return 0
             expanded = expand(existing)
+        if soft:
+            from persistence.sqlite.conversation._store.trash import trash_in_transaction
+            roots: dict = {}
+            for sid in existing:
+                members = expand([sid])
+                for member in [*members, *_collect_delegate_child_ids(conn, members)]:
+                    roots.setdefault(member, sid)
+            removed_ids.extend(trash_in_transaction(conn, roots))
+            return len(existing)
         from persistence.sqlite.conversation._store.retirement import retire_sessions
+        from persistence.sqlite.conversation._store.trash import forget_trash_marks
         retire_sessions(conn, expanded, media_root=media_root)
         delegate_ids = _delete_delegate_children(conn, expanded, media_root=media_root)
+        forget_trash_marks(conn, expanded)
         for chunk in _id_chunks(expanded):
             ph = _session_ids_placeholders(chunk)
             conn.execute(  # orphan children whose parent is in the kill list (FK)
@@ -1874,12 +1915,14 @@ def delete_sessions(
         # 3 rows, however many physical links those rows had.
         return len(existing)
     count = holder._execute_write(_do)
+    if soft:
+        return count, _trashed(holder, removed_ids if count else [], media_root)
     return count, tuple(removed_ids)
 
 
 _EMPTY_SESSION_WHERE = (
     "message_count = 0 AND ended_at IS NOT NULL AND archived = 0 AND NOT EXISTS ("
-    "SELECT 1 FROM messages WHERE messages.session_id = sessions.id)"
+    "SELECT 1 FROM messages WHERE messages.session_id = sessions.id) AND " + not_trashed_sql("sessions")
 )
 
 
@@ -1892,14 +1935,19 @@ def delete_empty_sessions(holder: StoreHolder, sessions_dir: Optional[Path] = No
     """Delete every empty, ended, non-archived session in one transaction, orphaning (not cascading)
     children; transcript files are swept too."""
     removed_ids: list[str] = []
+    soft = soft_delete_enabled()
     def _do(conn):
         session_ids = {row["id"] for row in conn.execute(
             f"SELECT id FROM sessions WHERE {_EMPTY_SESSION_WHERE}"
         ).fetchall()}
         from persistence.sqlite.conversation._store.retirement import retire_prunable
-        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root, fence=not soft)
         if not session_ids:
             return 0
+        if soft:
+            from persistence.sqlite.conversation._store.trash import trash_in_transaction
+            removed_ids.extend(trash_in_transaction(conn, {sid: sid for sid in session_ids}, reason="clean"))
+            return len(session_ids)
         for chunk in _id_chunks(session_ids):
             ph = _session_ids_placeholders(chunk)
             conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
@@ -1911,4 +1959,6 @@ def delete_empty_sessions(holder: StoreHolder, sessions_dir: Optional[Path] = No
         _delete_unreferenced_system_prompts(conn)
         return len(session_ids)
     holder._execute_write(_do)
+    if soft:
+        return _trashed(holder, removed_ids, media_root, purge=False)
     return tuple(removed_ids)

@@ -13,8 +13,10 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
+from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
+    TrashedIds, TrashedSession,
     ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
@@ -126,7 +128,10 @@ def _ids(values: Sequence[str]) -> tuple[SessionId, ...]:
 
 
 def _removed(values: Sequence[str]) -> tuple[SessionId, ...]:
-    """Removed or archived ids, each once (a write retried on a busy store reports its ids again)."""
+    """Removed or archived ids, each once (a write retried on a busy store reports its ids again). A soft
+    delete's ``TrashedIds`` stays one, with its purged ids."""
+    if isinstance(values, TrashedIds):
+        return TrashedIds(_ids(tuple(dict.fromkeys(values))), _ids(tuple(dict.fromkeys(values.purged))))
     return _ids(tuple(dict.fromkeys(values)))
 
 
@@ -383,6 +388,7 @@ class SQLiteSessionRepository:
         refuse_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder, session_id):
@@ -395,7 +401,7 @@ class SQLiteSessionRepository:
                 ),
                 exclude_active_write_guards=refuse_guarded,
                 include_compression_chain=include_compression_chain,
-                media_root=media_root,
+                media_root=media_root, purge=purge,
             )
         return _removed(removed)
 
@@ -406,13 +412,14 @@ class SQLiteSessionRepository:
         skip_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> DeleteManyOutcome:
         holder = self._store.holder()
         skipped: list[str] = []
         with refusals(holder):
             deleted, removed = delete_sessions(holder,
                 list(session_ids), exclude_active_write_guards=skip_guarded, skipped_ids=skipped,
-                include_compression_chain=include_compression_chain, media_root=media_root,
+                include_compression_chain=include_compression_chain, media_root=media_root, purge=purge,
             )
         return DeleteManyOutcome(deleted=deleted, skipped_guarded=_ids(skipped), removed_ids=_removed(removed))
 
@@ -425,6 +432,38 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         with refusals(holder):
             return _removed(delete_empty_sessions(holder, media_root=media_root))
+
+    def list_trash(self) -> tuple[TrashedSession, ...]:
+        from persistence.sqlite.conversation._store.trash import list_trash
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = list_trash(holder)
+        return tuple(TrashedSession(
+            session_id=SessionId(r["id"]), title=r["title"], source=r["source"] or "", pinned=r["pinned"],
+            deleted_at=r["deleted_at"], expires_at=r["expires_at"], message_count=r["message_count"],
+            children=r["children"], reason=r["reason"]) for r in rows)
+
+    def resolve_trashed_id(self, id_or_prefix: str) -> Optional[SessionId]:
+        from persistence.sqlite.conversation._store.trash import resolve_trashed_id
+        holder = self._store.holder()
+        with refusals(holder):
+            found = resolve_trashed_id(holder, id_or_prefix)
+        return SessionId(found) if found else None
+
+    def restore(self, id_or_prefix: str) -> tuple[SessionId, ...]:
+        from persistence.sqlite.conversation._store.trash import restore_session
+        holder = self._store.holder()
+        with refusals(holder):
+            return _ids(restore_session(holder, id_or_prefix))
+
+    def purge_expired_trash(self, *, media_root: str, days: Optional[float] = None) -> tuple[SessionId, ...]:
+        from persistence.sqlite.conversation._store.trash import expired_trash_roots
+        holder = self._store.holder()
+        with refusals(holder):
+            roots = expired_trash_roots(holder, days)
+            if not roots:
+                return ()
+            return _removed(delete_sessions(holder, roots, media_root=media_root, purge=True)[1])
 
     def create_exclusive(
         self,
@@ -1047,7 +1086,8 @@ class SQLiteSessionRepository:
                 "s.archived, s.runtime_revision, s.runtime_generation, "
                 "(SELECT t.ended_at FROM state_meta m JOIN sessions t ON t.id = CASE WHEN json_valid(m.value) "
                 "THEN json_extract(m.value, '$.entry.session_id') END WHERE m.key = ? || s.id) AS target_ended_at "
-                "FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))", (POLICY_PREFIX, ids)).fetchall()
+                "FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?)) "
+                f"AND {not_trashed_sql('s')}", (POLICY_PREFIX, ids)).fetchall()
             pending = conn.execute(
                 "SELECT target_session_id, admission_id, seq, status FROM session_admissions "
                 "WHERE target_session_id IN (SELECT value FROM json_each(?)) "

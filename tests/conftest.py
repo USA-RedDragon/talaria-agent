@@ -1709,3 +1709,25 @@ def real_bash() -> str:
             if candidate.exists():
                 return str(candidate)
     return found or "bash"
+
+
+@pytest.fixture(autouse=True)
+def _session_trash_off(_hermetic_environment, monkeypatch):
+    """Upstream tests assert a delete removes the rows; the trash (sessions.trash_days, default 7)
+    is off here. The env var is set directly, not through ``monkeypatch``, so a test's
+    ``monkeypatch.undo()`` does not turn the trash back on. Tests of the trash take ``trash_on``."""
+    previous = os.environ.get("HERMES_SESSIONS_TRASH_DAYS")
+    os.environ["HERMES_SESSIONS_TRASH_DAYS"] = "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("HERMES_SESSIONS_TRASH_DAYS", None)
+        else:
+            os.environ["HERMES_SESSIONS_TRASH_DAYS"] = previous
+
+
+@pytest.fixture
+def trash_on(_session_trash_off, monkeypatch):
+    """The trash as shipped: a delete keeps the chat for 7 days."""
+    monkeypatch.setenv("HERMES_SESSIONS_TRASH_DAYS", "7")

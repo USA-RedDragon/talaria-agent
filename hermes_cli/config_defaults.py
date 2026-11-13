@@ -2318,6 +2318,10 @@ DEFAULT_CONFIG = {
         # auto_prune key, every surface asks once the disk holding state.db runs low
         # (hermes_cli/prune_advisor.py); either answer writes the key and ends the question.
         "auto_prune": False,
+        # A delete (CLI, gateway/hub API, prune, clean) moves the chat to a trash for this many days:
+        # hidden everywhere, restorable (`hermes sessions trash`, `hermes sessions restore <id>`),
+        # then purged. `hermes sessions delete --purge <id>` removes one at once. 0 = delete at once.
+        "trash_days": 7,
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
         # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,

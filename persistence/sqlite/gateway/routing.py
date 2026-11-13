@@ -576,6 +576,7 @@ class SQLiteRoutingRepository:
                    AND COALESCE(s.input_tokens, 0) = 0
                    AND COALESCE(s.output_tokens, 0) = 0
                    AND COALESCE(s.pinned, 0) = 0
+                   AND NOT EXISTS (SELECT 1 FROM state_meta _t WHERE _t.key = 'gateway.trash.v1.' || s.id)
                    AND COALESCE(s.archived, 0) = 0
                    AND s.started_at IS NOT NULL
                    AND s.started_at < ?

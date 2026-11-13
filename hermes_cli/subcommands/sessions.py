@@ -143,9 +143,19 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="md/qmd only: after verified single-session export, delete that session (needs --yes)")
     _flag(sessions_export, "--force", help="md/qmd only: overwrite an existing export file")
 
-    sessions_delete = sessions_subparsers.add_parser("delete", help="Delete a specific session")
+    sessions_delete = sessions_subparsers.add_parser(
+        "delete", help="Delete a specific session (moves it to the trash; --purge removes it at once)")
     sessions_delete.add_argument("session_id", help="Session ID to delete")
     add_yes_flag(sessions_delete, "Skip confirmation")
+    _flag(sessions_delete, "--purge",
+        help="Delete now, with no trash: the chat cannot be restored. Takes the id of one chat, "
+             "trashed or not")
+
+    sessions_subparsers.add_parser(
+        "trash", help="List deleted sessions that can still be restored (id, title, deleted, messages)")
+    sessions_restore = sessions_subparsers.add_parser(
+        "restore", help="Bring a deleted session back from the trash, with its children")
+    sessions_restore.add_argument("session_id", help="Session ID from `hermes sessions trash`")
 
     sessions_prune = sessions_subparsers.add_parser(
         "prune", help="Delete old sessions (filterable by time window, source, title, ...)")

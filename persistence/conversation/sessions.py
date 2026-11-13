@@ -51,6 +51,8 @@ __all__ = [
     "CronRunIdentity",
     "DeclaredScopeIdentity",
     "DeleteManyOutcome",
+    "TrashedIds",
+    "TrashedSession",
     "LiveListingFacts",
     "LiveListingRow",
     "NewSession",
@@ -631,6 +633,35 @@ class DeclaredScopeIdentity:
     source: str
 
 
+class TrashedIds(tuple):
+    """Ids a delete moved to the trash (``sessions.trash_days``): hidden and restorable, nothing removed. Truthy when it
+    trashed anything, like a removed-ids tuple. ``purged`` are the ids the trash's expiry hard-deleted in the same call:
+    only those get the post-delete work (plugin hook, transcript files)."""
+
+    purged: tuple
+
+    def __new__(cls, ids: Sequence[SessionId] = (), purged: Sequence[SessionId] = ()):
+        self = super().__new__(cls, ids)
+        self.purged = tuple(purged)
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class TrashedSession:
+    """One chat in the trash (the one the user deleted): its children count, messages (its own and its children's),
+    when it was deleted and when the trash purges it (None with ``trash_days`` 0: on the next delete)."""
+
+    session_id: SessionId
+    title: Optional[str]
+    source: str
+    pinned: bool
+    deleted_at: float
+    expires_at: Optional[float]
+    message_count: int
+    children: int
+    reason: str
+
+
 @dataclass(frozen=True, slots=True)
 class DeleteManyOutcome:
     """``deleted`` counts the requested ids that existed and went; ``skipped_guarded`` the requested ids kept by a live lease (sorted); ``removed_ids`` every row removed."""
@@ -1036,8 +1067,9 @@ class SessionRepository(Protocol):
         refuse_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> tuple[SessionId, ...]:
-        """Delete the session with its local lineage and recursive delegate children, retiring every id and orphaning other children, in one transaction; returns the removed ids (empty: nothing deleted). ``expected_ids`` and ``expected_display`` fence drift (a mismatch deletes nothing); ``refuse_guarded`` raises ``SessionWriteGuarded`` when a target holds a live lease; ``include_compression_chain`` deletes the whole compression chain as ``delete_many`` does. ``media_root`` is the profile's retained media root, resolved by the caller: a retired admission's media, with the hosted documents its prompt names under that root, become retired-media candidates."""
+        """With ``sessions.trash_days`` above 0 and no ``purge``, the session and its children go to the trash instead (``TrashedIds``: hidden, restorable, rows kept). Delete the session with its local lineage and recursive delegate children, retiring every id and orphaning other children, in one transaction; returns the removed ids (empty: nothing deleted). ``expected_ids`` and ``expected_display`` fence drift (a mismatch deletes nothing); ``refuse_guarded`` raises ``SessionWriteGuarded`` when a target holds a live lease; ``include_compression_chain`` deletes the whole compression chain as ``delete_many`` does. ``media_root`` is the profile's retained media root, resolved by the caller: a retired admission's media, with the hosted documents its prompt names under that root, become retired-media candidates."""
         ...
 
     def delete_many(
@@ -1047,8 +1079,9 @@ class SessionRepository(Protocol):
         skip_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> DeleteManyOutcome:
-        """Delete every existing id like ``delete``, in one transaction; unknown ids are skipped. ``skip_guarded`` keeps a root whose lineage or delegate cascade holds a live lease; ``include_compression_chain`` expands each id to its compression chain; ``media_root`` as for ``delete``."""
+        """Trash (or with ``purge`` delete) every existing id like ``delete``, in one transaction; unknown ids are skipped. ``skip_guarded`` keeps a root whose lineage or delegate cascade holds a live lease; ``include_compression_chain`` expands each id to its compression chain; ``media_root`` as for ``delete``."""
         ...
 
     def delete_if_empty(self, session_id: SessionId, *, media_root: str) -> tuple[SessionId, ...]:
@@ -1057,6 +1090,22 @@ class SessionRepository(Protocol):
 
     def delete_empty(self, *, media_root: str) -> tuple[SessionId, ...]:
         """Delete every ended, unarchived row with no messages whose ledger is idle, orphaning children; returns the removed ids; ``media_root`` as for ``delete``."""
+        ...
+
+    def list_trash(self) -> tuple[TrashedSession, ...]:
+        """The chats in the trash, newest deletion first."""
+        ...
+
+    def resolve_trashed_id(self, id_or_prefix: str) -> Optional[SessionId]:
+        """Exact id, else the single unambiguous prefix, among the trashed chats."""
+        ...
+
+    def restore(self, id_or_prefix: str) -> tuple[SessionId, ...]:
+        """Bring a trashed chat back with its children and pin; returns the ids restored (empty: nothing matched)."""
+        ...
+
+    def purge_expired_trash(self, *, media_root: str, days: Optional[float] = None) -> tuple[SessionId, ...]:
+        """Hard-delete the chats trashed more than *days* (default ``sessions.trash_days``) ago; returns the removed ids."""
         ...
 
     def backfill_repo_roots(self, cwd_to_root: Mapping[str, str]) -> None:

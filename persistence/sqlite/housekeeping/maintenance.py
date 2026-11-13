@@ -14,6 +14,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
+from persistence.sqlite._state.trash import not_trashed_sql, soft_delete_enabled
+from persistence.conversation.sessions import TrashedIds
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
 from persistence.core.errors import ExportTooLarge
 from persistence.core.identity import SessionId
@@ -171,6 +173,7 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
     # Pinned is a durable "keep" flag: bulk prune/delete/archive exclude pinned rows unless opted in.
     if not include_pinned:
         clauses.append(_not_pinned_sql())
+    clauses.append(not_trashed_sql("s"))  # the trash has its own expiry; a prune never touches it
     return " AND ".join(clauses), params
 
 
@@ -245,15 +248,20 @@ class SQLiteSessionMaintenance(SessionPortability):
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
         where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
         removed_ids: list[str] = []
+        soft = soft_delete_enabled()
         def _do(conn):
             cursor = conn.execute(f"SELECT s.id FROM sessions s WHERE {where}", where_params)
             session_ids = {row["id"] for row in cursor.fetchall()}
             if exclude_active_write_guards:
                 session_ids -= _guarded_ids(holder, conn, session_ids)
-            session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+            session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root, fence=not soft)
             prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
             if not session_ids:
                 return 0
+            if soft:  # restorable for sessions.trash_days; the purge is what removes rows
+                from persistence.sqlite.conversation._store.trash import trash_in_transaction
+                removed_ids.extend(trash_in_transaction(conn, {sid: sid for sid in session_ids}, reason="prune"))
+                return len(session_ids)
             # Batched: a cron-heavy store prunes tens of thousands of ids in one call.
             for chunk in _id_chunks(session_ids):
                 ph = _placeholders(chunk)
@@ -266,6 +274,11 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             holder = self._store.holder()
             count = holder._execute_write(_do)
+            if soft:
+                from persistence.sqlite.conversation._store.sessions import _trashed
+                trashed = _trashed(holder, removed_ids if count else [], media_root)
+                return PruneResult(count=count, deleted_ids=TrashedIds(
+                    tuple(SessionId(sid) for sid in trashed), tuple(SessionId(sid) for sid in trashed.purged)))
         return PruneResult(count=count, deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:

@@ -17,6 +17,7 @@ from persistence import (
 )
 from persistence.conversation.messages import TranscriptRead, TranscriptView
 from persistence.conversation.sessions import (
+    TrashedSession,
     END_REASON_COMPRESSION,
     RETAG_GATE_PREFIX,
     RETAG_SOURCE_FROM,
@@ -221,6 +222,7 @@ class SessionDeleteMixin:
         refuse_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> tuple[SessionId, ...]:
         scope = self._backend.scope
         if include_compression_chain:
@@ -246,6 +248,7 @@ class SessionDeleteMixin:
         skip_guarded: bool = False,
         include_compression_chain: bool = False,
         media_root: str,
+        purge: bool = False,
     ) -> DeleteManyOutcome:
         scope = self._backend.scope
         table = self._table(scope)
@@ -280,6 +283,21 @@ class SessionDeleteMixin:
             and self._message_count(scope, row) == 0
             and not any(other["parent_session_id"] == session_id for other in table.values())
         )
+
+    # ── trash ─────────────────────────────────────────────────────────────
+    # The reference deletes at once (``sessions.trash_days`` 0, upstream's behavior): its trash is always empty.
+
+    def list_trash(self) -> tuple[TrashedSession, ...]:
+        return ()
+
+    def resolve_trashed_id(self, id_or_prefix: str) -> Optional[SessionId]:
+        return None
+
+    def restore(self, id_or_prefix: str) -> tuple[SessionId, ...]:
+        return ()
+
+    def purge_expired_trash(self, *, media_root: str, days: Optional[float] = None) -> tuple[SessionId, ...]:
+        return ()
 
     def delete_if_empty(self, session_id: SessionId, *, media_root: str) -> tuple[SessionId, ...]:
         # A guarded row, or an empty reset tip that is still its conversation's current target, is no candidate.

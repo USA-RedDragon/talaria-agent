@@ -6,6 +6,7 @@ from __future__ import annotations
 import time
 
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
+from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.gateway.routing import route_namespace
 
@@ -176,8 +177,10 @@ _PEER_SELECT_HEAD = """
 # ordinary way: a reset-boundary row ended after this row's last activity blocks recovery (the NOT
 # EXISTS below). ``pending``/``failed``/NULL handoffs are untouched.
 _HANDOFF_OWNED_ROW_SQL = "(s.handoff_state = 'completed')"
+_NOT_TRASHED_SQL = not_trashed_sql("s")
 _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = ?
                   AND s.source = ?
+                  AND {_NOT_TRASHED_SQL}
                   {_DELEGATE_CHILD_EXCLUSION_SQL}
                   AND (s.ended_at IS NULL OR s.end_reason IN ({_RECOVERABLE_END_REASONS_SQL})
                        OR {_HANDOFF_OWNED_ROW_SQL})
@@ -195,6 +198,7 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = 
                 LIMIT 1
                 """
 _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.source = ?
+                  AND {_NOT_TRASHED_SQL}
                   AND COALESCE(s.user_id, '') = COALESCE(?, '')
                   AND COALESCE(s.chat_id, '') = COALESCE(?, '')
                   AND COALESCE(s.chat_type, '') = COALESCE(?, '')

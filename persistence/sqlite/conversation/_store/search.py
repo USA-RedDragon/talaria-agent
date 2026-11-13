@@ -7,6 +7,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Collection, Optional
+from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.sqlite._state.common import fts_rebuild_admission
 from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER
 from persistence.sqlite._state.health import note_storage_error
@@ -207,6 +208,7 @@ def _search_filter_clauses(
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
+    where.append(not_trashed_sql("s"))  # a trashed chat's messages stay out of every search
     if source_filter is not None:
         where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)

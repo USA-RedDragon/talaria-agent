@@ -68,7 +68,16 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
     from ..conversation._store.retirement import retire_sessions
     targets = delete_targets(conn, session_id, owner)
     require_idle(holder, conn, targets)
+    from persistence.sqlite._state.trash import soft_delete_enabled
+    from ..conversation._store.trash import forget_trash_marks, trash_in_transaction
+    if soft_delete_enabled():
+        # The hub's and gateway's delete: the chat and its children go to the trash, restorable.
+        for sid in targets:  # the route starts a new conversation, as after a hard delete
+            _bump_conversation_generation(holder, conn, sid, 'session_reset')
+        trash_in_transaction(conn, {sid: session_id for sid in targets})
+        return set(), {'deleted_ids': targets, 'trashed': True}
     retire_sessions(conn, targets, media_root=media_root)
+    forget_trash_marks(conn, targets)
     for sid in targets:
         _bump_conversation_generation(holder, conn, sid, 'session_reset')
         conn.execute('UPDATE sessions SET parent_session_id=NULL, runtime_revision=runtime_revision+1 WHERE parent_session_id=?', (sid,))

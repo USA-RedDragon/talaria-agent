@@ -18,7 +18,7 @@ from tests.gateway.test_normal_runtime_boot import control
 
 
 @contextmanager
-def daemon(tmp_path):
+def daemon(tmp_path, trash_days=0):
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700, exist_ok=True)
     user.mkdir(exist_ok=True)
@@ -32,6 +32,7 @@ def daemon(tmp_path):
         'model': {'provider': 'custom', 'default': 'native-http-fixture',
                   'base_url': 'http://127.0.0.1:1/v1'},
         'auxiliary': {'title_generation': {'enabled': False}},
+        'sessions': {'trash_days': trash_days},  # 0: a delete removes rows, as these tests expect
     }))
     root = Path(__file__).resolve().parents[2]
     env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}

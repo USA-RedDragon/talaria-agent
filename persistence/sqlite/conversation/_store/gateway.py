@@ -23,6 +23,7 @@ def list_gateway_sessions(
             LEFT JOIN system_prompts sp
               ON sp.hash = sessions.system_prompt_hash
             WHERE session_key IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM state_meta _t WHERE _t.key = 'gateway.trash.v1.' || sessions.id)
               AND started_at = (
                   SELECT MAX(s2.started_at) FROM sessions s2
                   WHERE s2.session_key = sessions.session_key
