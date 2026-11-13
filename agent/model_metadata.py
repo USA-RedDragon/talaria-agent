@@ -636,14 +636,49 @@ def _ollama_served_context(client, server_url: str, bare_model: str, show: dict[
     if served is None:
         served = _ollama_show_context({"parameters": show.get("parameters") or ""}, gguf_first=False)
     if served is None:
-        try:  # a load with no prompt runs nothing; the server picks the window and /api/ps reports it
-            client.post(f"{server_url}/api/generate", json={"model": bare_model, "prompt": "", "stream": False}, timeout=30.0)
+        try:  # a load with no prompt runs nothing; the server picks the window and /api/ps reports it.
+            # A large model takes a while to load, so the wait is long: a timeout here would fall to
+            # the 4096 default below and refuse a model the server serves at 64K+.
+            client.post(f"{server_url}/api/generate", json={"model": bare_model, "prompt": "", "stream": False}, timeout=_OLLAMA_LOAD_TIMEOUT_SECONDS)
             served = _ollama_loaded_context(client, server_url, bare_model)
         except Exception:
             served = None
     if served is None:
+        logger.warning(
+            "Ollama at %s did not say what window it serves %s (not loaded, no num_ctx, load failed); "
+            "assuming Ollama's default %s tokens. Set model.context_length in config.yaml to the "
+            "server's OLLAMA_CONTEXT_LENGTH to override.", server_url, bare_model, f"{OLLAMA_DEFAULT_NUM_CTX:,}")
         served = OLLAMA_DEFAULT_NUM_CTX
     return min(served, maximum) if maximum else served
+
+
+#: Longest wait for the empty-prompt load in ``_ollama_served_context``.
+_OLLAMA_LOAD_TIMEOUT_SECONDS = 180.0
+
+
+def _self_hosted_url(base_url: str) -> bool:
+    """True when *base_url* is no known hosted provider (ollama.com included): a server its
+    operator runs, whose window is a runtime setting rather than the model's trained maximum."""
+    return bool(base_url) and _infer_provider_from_url(base_url) is None
+
+
+def _self_hosted_server(base_url: str, api_key: str = "", provider: str = "") -> bool:
+    """A server that serves its own window (Ollama, llama.cpp, vLLM, LM Studio), on any host: a
+    local address, or a hostname the probe waterfall recognizes (TTL-cached). Locality alone
+    missed an Ollama behind a DNS name or a reverse proxy, which then got the trained maximum."""
+    if not base_url:
+        return False
+    from hermes_cli.runtime_provider_backends import _is_external_process_provider
+    if _is_external_process_provider(str(provider or "")):
+        return False
+    if is_local_endpoint(base_url):
+        return True
+    if not _self_hosted_url(base_url):
+        return False
+    try:
+        return detect_local_server_type(base_url, api_key=api_key) is not None
+    except Exception:
+        return False
 
 
 # (host, canonical paths, model ids, context) — see _endpoint_scoped_context_length.
@@ -1476,19 +1511,29 @@ def _is_ollama_server(base_url: str, api_key: str) -> bool:
 
 
 def query_ollama_num_ctx(model: str, base_url: str, api_key: str = "") -> Optional[int]:
-    """Ollama ``/api/show`` context (Modelfile num_ctx, else GGUF max); the value to send as ``num_ctx``."""
-    bare_model, server_url = _strip_provider_prefix(model), _server_root(base_url)
-    if not _is_ollama_server(base_url, api_key):
+    """The window a self-hosted Ollama serves *model* with (see ``_ollama_served_context``); the
+    value to send as ``num_ctx``. Not the GGUF maximum: Ollama's OpenAI-compatible ``/v1`` ignores
+    ``options.num_ctx``, so a maximum sent there was a window the server never allocated, and it
+    lifted the agent's window past what Ollama truncates at. Short-TTL memo only, no disk cache:
+    a restart with another ``OLLAMA_CONTEXT_LENGTH`` must show on the next session."""
+    bare_model = _strip_provider_prefix(model)
+    if not bare_model or not _self_hosted_url(base_url) or not _is_ollama_server(base_url, api_key):
         return None
-    _disk_key = f"{server_url}|{bare_model}"
-    disk_hit = _local_probe_disk_get("ollama_num_ctx", _disk_key)
-    if isinstance(disk_hit, int) and disk_hit > 0:
-        return disk_hit
-    data = _ollama_show(server_url, api_key, bare_model)
-    ctx = _ollama_show_context(data, gguf_first=False) if data is not None else None
-    if ctx is not None:
-        _local_probe_disk_put("ollama_num_ctx", _disk_key, ctx)
-    return ctx
+    return _memo_local_probe(("ollama_served", bare_model, base_url.rstrip("/")), lambda: _query_ollama_served_uncached(bare_model, base_url, api_key))
+
+
+def _query_ollama_served_uncached(bare_model: str, base_url: str, api_key: str = "") -> Optional[int]:
+    import httpx
+    server_url = _server_root(base_url)
+    if _endpoint_blackholed(server_url):
+        return None
+    try:
+        with httpx.Client(timeout=5.0, headers=_auth_headers(api_key), verify=model_metadata_http.resolve_verify(server_url)) as client:
+            resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
+            return _ollama_served_context(client, server_url, bare_model, resp.json()) if resp.status_code == 200 else None
+    except Exception as exc:
+        _note_if_connect_timeout(exc, server_url)
+        return None
 
 
 def query_ollama_supports_vision(model: str, base_url: str, api_key: str = "") -> Optional[bool]:
@@ -1533,6 +1578,10 @@ def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = ""
     server_url = _server_root(base_url)
     if _endpoint_blackholed(server_url):
         return None
+    # A self-hosted Ollama on any host (a DNS name, a reverse proxy) serves its runtime window, not
+    # the GGUF maximum this probe returns for hosted Ollama.
+    if _self_hosted_url(base_url) and _is_ollama_server(base_url, api_key):
+        return query_ollama_num_ctx(model, base_url, api_key=api_key)
     data = _ollama_show(server_url, api_key, model, timeout=5.0, note_blackhole=True)
     # Hosted Ollama: the GGUF max is authoritative (the operator may have capped num_ctx arbitrarily).
     return _ollama_show_context(data, gguf_first=True, minimum=1024) if data is not None else None
@@ -2037,7 +2086,7 @@ def _validate_cached_context_length(model: str, base_url: str, cached: int, *, a
     # _query_local_context_length prefers num_ctx from Modelfile, while _query_ollama_api_show returns the
     # GGUF training max first which can be larger and would create a false-safe window for compression
     # (#63122). Non-local endpoints preserve the existing GGUF-first behavior.
-    if is_local_endpoint(base_url):
+    if _self_hosted_server(base_url, api_key):
         return _reconcile_local_cached_context_length(model, base_url, cached, api_key=api_key)
     return cached
 
@@ -2102,7 +2151,7 @@ def _resolve_custom_endpoint_context_length(model: str, base_url: str, api_key: 
         return context_length
     # Local endpoints: the num_ctx-aware probe first — _query_ollama_api_show is GGUF-first, which
     # can be larger and create a false-safe compression window.
-    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if _is_local_server(base_url, provider) else None
+    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if _self_hosted_server(base_url, api_key, provider) else None
     if local_ctx:
         return local_ctx
     # 2b. Ollama native /api/show (GGUF-first for non-local). Non-Ollama servers 404/405 quickly.
@@ -2359,7 +2408,7 @@ def get_model_context_length(
             else:
                 return or_ctx
     # 7. Local server before hardcoded defaults: vLLM's ``--max-model-len`` beats the ``llama`` 131072 row.
-    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if _is_local_server(base_url, provider) else None
+    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if _self_hosted_server(base_url, api_key, provider) else None
     if local_ctx:
         return local_ctx
     # 8. Hardcoded defaults: `key in model` only — the reverse would let "claude-sonnet-4" match "claude-sonnet-4-6" and return 1M.

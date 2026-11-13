@@ -18,12 +18,16 @@ from agent.model_metadata import query_ollama_num_ctx, query_ollama_supports_vis
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def _mock_httpx_client(show_response_data, status_code=200):
-    """Create a mock httpx.Client context manager that returns given /api/show data."""
+def _mock_httpx_client(show_response_data, status_code=200, loaded=None):
+    """Create a mock httpx.Client context manager that returns given /api/show data, and an
+    /api/ps that lists *loaded* (``[(name, context_length)]``)."""
     mock_resp = MagicMock(status_code=status_code)
     mock_resp.json.return_value = show_response_data
+    ps_resp = MagicMock(status_code=200)
+    ps_resp.json.return_value = {"models": [{"name": n, "context_length": c} for n, c in (loaded or [])]}
     mock_client = MagicMock()
     mock_client.post.return_value = mock_resp
+    mock_client.get.return_value = ps_resp
     mock_ctx = MagicMock()
     mock_ctx.__enter__ = MagicMock(return_value=mock_client)
     mock_ctx.__exit__ = MagicMock(return_value=False)
@@ -33,13 +37,13 @@ def _mock_httpx_client(show_response_data, status_code=200):
 class TestQueryOllamaNumCtx:
     """Test the Ollama /api/show context length query."""
 
-    def test_returns_context_from_model_info(self):
-        """Should extract context_length from GGUF model_info metadata."""
+    def test_returns_the_served_window_not_model_info(self):
+        """The loaded window (/api/ps), not the GGUF maximum: Ollama's /v1 ignores options.num_ctx."""
         show_data = {
             "model_info": {"llama.context_length": 131072},
             "parameters": "",
         }
-        mock_ctx, _ = _mock_httpx_client(show_data)
+        mock_ctx, _ = _mock_httpx_client(show_data, loaded=[("llama3.1:8b", 65536)])
 
         with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"):
             # httpx is imported inside the function — patch the module import
@@ -47,7 +51,7 @@ class TestQueryOllamaNumCtx:
             with patch.object(httpx, "Client", return_value=mock_ctx):
                 result = query_ollama_num_ctx("llama3.1:8b", "http://localhost:11434/v1")
 
-        assert result == 131072
+        assert result == 65536
 
     def test_prefers_explicit_num_ctx_from_modelfile(self):
         """If the Modelfile sets num_ctx explicitly, that should take priority."""
@@ -73,7 +77,7 @@ class TestQueryOllamaNumCtx:
             "model_info": {"qwen2.context_length": 32768},
             "parameters": "",
         }
-        mock_ctx, mock_client = _mock_httpx_client(show_data)
+        mock_ctx, mock_client = _mock_httpx_client(show_data, loaded=[("qwen2.5:7b", 32768)])
 
         with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"):
             import httpx
@@ -81,7 +85,7 @@ class TestQueryOllamaNumCtx:
                 result = query_ollama_num_ctx("local:qwen2.5:7b", "http://localhost:11434/v1")
 
         # Verify the post was called with stripped name (no "local:" prefix)
-        call_args = mock_client.post.call_args
+        call_args = mock_client.post.call_args_list[0]
         assert call_args.kwargs["json"]["name"] == "qwen2.5:7b"
         assert result == 32768
 

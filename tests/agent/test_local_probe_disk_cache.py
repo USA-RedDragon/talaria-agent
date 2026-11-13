@@ -86,33 +86,35 @@ class TestDetectLocalServerTypeDiskL2:
 
 
 class TestOllamaNumCtxDiskL2:
-    def test_disk_hit_skips_api_show(self):
+    def test_stale_disk_entry_is_not_served(self):
+        """An older build persisted the GGUF maximum as num_ctx; it must never be read back."""
         _clear_in_proc()
         MM._local_probe_disk_put("server_type", "http://127.0.0.1:11434", "ollama")
         MM._local_probe_disk_put(
             "ollama_num_ctx", "http://127.0.0.1:11434|llama3", 131072
         )
-        with patch("httpx.Client") as mock_client:
+        with patch("agent.model_metadata._query_ollama_served_uncached", return_value=8192) as probe:
             ctx = MM.query_ollama_num_ctx("llama3", "http://127.0.0.1:11434/v1")
-        assert ctx == 131072
-        mock_client.assert_not_called()
+        assert ctx == 8192
+        probe.assert_called_once()
 
-    def test_successful_show_persists(self):
+    def test_served_window_is_not_persisted(self):
+        """The served window changes with a server restart; only the short in-process memo keeps it."""
         _clear_in_proc()
         MM._local_probe_disk_put("server_type", "http://127.0.0.1:11434", "ollama")
         resp = MagicMock(status_code=200)
         resp.json.return_value = {
-            "parameters": "",
-            "model_info": {"llama.context_length": 8192},
+            "parameters": "num_ctx 8192",
+            "model_info": {"llama.context_length": 131072},
         }
+        ps = MagicMock(status_code=200)
+        ps.json.return_value = {"models": []}
         client = MagicMock()
         client.post.return_value = resp
+        client.get.return_value = ps
         client.__enter__ = lambda s: client
         client.__exit__ = lambda s, *a: False
         with patch("httpx.Client", return_value=client):
             ctx = MM.query_ollama_num_ctx("llama3", "http://127.0.0.1:11434/v1")
         assert ctx == 8192
-        assert (
-            MM._local_probe_disk_get("ollama_num_ctx", "http://127.0.0.1:11434|llama3")
-            == 8192
-        )
+        assert MM._local_probe_disk_get("ollama_num_ctx", "http://127.0.0.1:11434|llama3") is None

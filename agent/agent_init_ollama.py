@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from agent.agent_runtime_helpers import _ra
 from agent.model_metadata import (
-    _infer_provider_from_url, detect_local_server_type, query_ollama_num_ctx,
+    _infer_provider_from_url, _is_ollama_server, detect_local_server_type, query_ollama_num_ctx,
 )
 from agent.process_transport import is_local_server
 
@@ -24,8 +24,9 @@ def _route_serves_num_ctx(agent) -> bool:
 
 
 def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
-    # Ollama defaults num_ctx to 2048, so detect the max window and send num_ctx per request.
-    # model.ollama_num_ctx overrides; model.context_length caps the detected value (VRAM).
+    # num_ctx is the window the server serves: model.ollama_num_ctx if set, else model.context_length
+    # (the user's word wins over any probe), else the window Ollama reports it serves. Never the
+    # GGUF maximum: Ollama's /v1 ignores options.num_ctx, so a larger value was never allocated.
     agent._ollama_num_ctx: int | None = None
     _override = _model_cfg.get("ollama_num_ctx") if isinstance(_model_cfg, dict) else None
     if _override is not None:
@@ -42,34 +43,29 @@ def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
                 _pinned, agent.model, agent.base_url or agent.provider,
             )
             return
-    if agent._ollama_num_ctx is None and is_local_server(agent.base_url, agent.provider):
+    if agent._ollama_num_ctx is None and (is_local_server(agent.base_url, agent.provider) or _route_serves_num_ctx(agent)):
         try:
             # api_key may be a callable (Entra token provider); detection needs a string.
             _key = agent.api_key if isinstance(agent.api_key, str) else ""
-            _detected = query_ollama_num_ctx(agent.model, agent.base_url, api_key=_key or "")
-            if _detected and _detected > 0:
-                agent._ollama_num_ctx = _detected
+            if _config_context_length:
+                # An explicit model.context_length is the window on an Ollama route, larger or
+                # smaller than a probe would say: the user's word wins, so no probe (it may load
+                # the model) and the compressor clamp below cannot undercut it.
+                if _is_ollama_server(agent.base_url, _key or ""):
+                    agent._ollama_num_ctx = _config_context_length
+            else:
+                _detected = query_ollama_num_ctx(agent.model, agent.base_url, api_key=_key or "")
+                if _detected and _detected > 0:
+                    agent._ollama_num_ctx = _detected
         except Exception as exc:
             _ra().logger.debug("Local server num_ctx detection failed: %s", exc)
-    # Cap auto-detected num_ctx to the explicit context_length (GGUF metadata can advertise
-    # 256K+ and Ollama would allocate that much VRAM); never override an explicit num_ctx.
-    if (
-        agent._ollama_num_ctx
-        and _config_context_length
-        and _override is None
-        and agent._ollama_num_ctx > _config_context_length
-    ):
-        _ra().logger.info(
-            "Ollama num_ctx capped: %d -> %d (model.context_length override)",
-            agent._ollama_num_ctx, _config_context_length,
-        )
-        agent._ollama_num_ctx = _config_context_length
     if agent._ollama_num_ctx and not getattr(agent, "quiet_mode", True):
         # Name the real source: a config override is honoured on any local server, /api/show is Ollama-only.
         _ra().logger.info(
             "Local server num_ctx: will request %d tokens (%s)",
             agent._ollama_num_ctx,
-            "model.ollama_num_ctx" if _override is not None else "model max from Ollama /api/show",
+            "model.ollama_num_ctx" if _override is not None else
+            "model.context_length" if _config_context_length else "the window Ollama serves",
         )
 
 
