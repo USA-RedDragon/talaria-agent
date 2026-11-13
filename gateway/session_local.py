@@ -346,6 +346,12 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
         if policy.model is None:
             from hermes_cli.anon_auth import GUEST_MODEL
             policy = replace(policy, model=_resolve_gateway_model(policy.config()) or None)
+            if policy.model is None:
+                # No model named, none in config.yaml, no welcome trial: a policy with no model is refused
+                # by ``restore_policy`` as ``storage_unavailable``, which reads as a broken store.
+                raise AuthorityRefusal(
+                    'no_model_configured', field='model',
+                    detail='No model is configured. Choose one with `hermes model`, then start the chat again.')
             if policy.model == GUEST_MODEL:
                 # Follows its profile, so the provider the user connects later replaces the trial model.
                 marks[FOLLOW_ADOPTED] = True
