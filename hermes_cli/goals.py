@@ -663,6 +663,30 @@ def clear_goal(session_id: str) -> None:
     save_goal(session_id, state)
 
 
+def list_active_goals() -> list[tuple[str, GoalState]]:
+    """``[(session_id, GoalState), ...]`` for every ``active`` goal in the cached store; ``[]`` on any
+    DB error. The gateway's goal-resume watcher scans it, like ``loops.list_active_loops``."""
+    db = _get_session_db()
+    if db is None:
+        return []
+    prefix = _meta_key("")
+    try:
+        rows = list(db.state_meta.list_prefix(prefix))
+    except Exception as exc:
+        logger.debug("GoalManager: list_meta_prefix failed: %s", exc)
+        return []
+    out: list[tuple[str, GoalState]] = []
+    for entry in rows:
+        session_id, raw = entry.key[len(prefix):], entry.value
+        try:
+            state = GoalState.from_json(raw) if session_id and raw else None
+        except Exception:
+            state = None
+        if state is not None and state.status == "active":
+            out.append((session_id, state))
+    return out
+
+
 def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason: str = "") -> bool:
     """Carry a persistent /goal from a parent session to its continuation. Best-effort, never raises
     (a failure here must not block compression). Returns True when a goal was migrated.
