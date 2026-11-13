@@ -82,6 +82,9 @@ class SubscriptionSnapshot:
     prompts: tuple[JsonObject, ...]
     # The physical transcript a history-less attach resolved under the stream lock (``history=False``).
     transcript_target: str | None = None
+    # The running reply's text so far in its current segment and the stream sequence it is current as of
+    # (``{"text", "sequence"}``), None when no reply text streams. Frames after ``sequence`` carry the rest.
+    inflight_reply: JsonObject | None = None
 
 
 class SessionAuthority(Protocol):

@@ -33,6 +33,28 @@ class SessionEvents:
         # The running execution's open tool calls and its last frame time; a hosted room's info
         # poll reports them so the room shows which tool a member is in (``progress_for``).
         self._progress = None
+        # The running execution's reply text so far, in its current segment (``note_reply``); a resume
+        # hands it with the snapshot so a viewer that joins mid-reply needs no replay of its deltas.
+        self._reply = None
+
+    def note_reply(self, generation, event_type, payload):
+        """Record one execution frame's effect on the reply text (the caller holds ``lock`` across the
+        frame's ``publish`` and this, so the text matches the stream's sequence at every point)."""
+        reply = self._reply
+        if reply is None or reply['generation'] != generation:
+            reply = self._reply = {'generation': generation, 'text': ''}
+        text = payload.get('text') if isinstance(payload, dict) else None
+        if event_type == 'message.delta' and isinstance(text, str):
+            reply['text'] += text
+        elif event_type in ('message.delta', 'message.interim', 'message.start', 'message.complete',
+                            'tool.start', 'tool.generating'):
+            # A segment boundary: the next text is a new reply box.
+            reply['text'] = ''
+
+    def reply_for(self, generation):
+        """The reply text *generation* has streamed in its current segment, '' when none (caller holds ``lock``)."""
+        reply = self._reply
+        return reply['text'] if reply is not None and reply['generation'] == generation else ''
 
     def note_progress(self, generation, event_type, payload):
         """Record one execution frame (the caller holds ``lock`` and passed the generation fence)."""

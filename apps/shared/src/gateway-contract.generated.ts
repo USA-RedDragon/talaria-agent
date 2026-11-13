@@ -5295,6 +5295,7 @@ export interface CanonicalSnapshot {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   open_requests?: OpenRequestEntry[] | null
+  inflight_reply?: CanonicalInflightReply | null
 }
 export interface CanonicalPendingAdmission {
   admission_id: string
@@ -5362,6 +5363,10 @@ export interface CanonicalSnapshotInfo {
   tool_count?: number | null
   credential_hint?: string | null
   config_warning?: string | null
+}
+export interface CanonicalInflightReply {
+  text: string
+  sequence: number
 }
 export interface CanonicalResumeParams {
   profile?: string | null

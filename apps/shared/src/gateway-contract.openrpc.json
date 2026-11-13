@@ -9569,6 +9569,25 @@
         "title": "CanonicalGroupsPeerRevokeParams",
         "type": "object"
       },
+      "CanonicalInflightReply": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text",
+          "sequence"
+        ],
+        "title": "CanonicalInflightReply",
+        "type": "object"
+      },
       "CanonicalListParams": {
         "additionalProperties": false,
         "properties": {
@@ -11454,6 +11473,17 @@
             ],
             "default": null,
             "title": "Open Requests"
+          },
+          "inflight_reply": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalInflightReply"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [

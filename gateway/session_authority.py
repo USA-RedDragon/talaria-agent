@@ -414,13 +414,16 @@ class SessionAuthority:
             active_generation = handle.execution_generation if handle.execution_state == "running" else None
             prompts = live.controls.snapshot(ref.session_id, active_generation)
             epoch, sequence = live.event_stream.watermark()
+            # Read under the same lock as the sequence: the text holds every delta up to it and none after.
+            reply = live.event_stream.reply_for(active_generation) if active_generation is not None else ''
+            inflight = {'text': reply, 'sequence': sequence} if reply else None
             if history:
                 history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
             else:
                 history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
             snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                        transcript_target=target)
+                                        transcript_target=target, inflight_reply=inflight)
         from gateway.session_viewer_close import cancel_persisted_close
         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach
@@ -1103,6 +1106,7 @@ class SessionAuthority:
                 return False
             live.event_stream.note_progress(generation, event_type, payload)
             delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
+            live.event_stream.note_reply(generation, event_type, payload)
             from gateway.session_api_turn import publish_api_event
             observed = publish_api_event(self, session_id, event_type, payload)
             return bool(delivered or observed)

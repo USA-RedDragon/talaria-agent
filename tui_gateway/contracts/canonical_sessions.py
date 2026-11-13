@@ -141,6 +141,11 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     config_warning: str | None = None
 
 
+class CanonicalInflightReply(Result):
+    text: str
+    sequence: int
+
+
 class CanonicalSnapshot(Result):
     session_id: str
     stored_session_id: str
@@ -166,6 +171,9 @@ class CanonicalSnapshot(Result):
     todo_state: TodoState | None = None
     # The owner's server→client requests still unanswered (``session_server_requests.open_requests``).
     open_requests: list[OpenRequestEntry] | None = None
+    # A running reply's text so far (its current segment) and the event sequence it is current as of:
+    # a viewer shows it, then applies only frames after ``sequence``. Absent when no reply text streams.
+    inflight_reply: CanonicalInflightReply | None = None
 
 
 class CanonicalListParams(ProfileParams):
