@@ -82,6 +82,10 @@ def _rescue_eligible(provider) -> bool:
     if not _keyless_rescue_enabled() or provider is None:
         return False
     try:
+        # A server-side-only provider (openai-native) fails with a clear message on a transport that
+        # cannot host it; rerouting to another backend would hide that the selection is wrong.
+        if not getattr(provider, "runs_client_side", lambda: True)():
+            return False
         from plugins.web.keyless_mcp import _KEYLESS_RING
         name = getattr(provider, "name", "")
         return name not in _KEYLESS_RING or not _ring_vendor_keyless(name)

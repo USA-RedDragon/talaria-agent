@@ -74,6 +74,13 @@ class WebSearchProvider(ProviderBase):
         """True if this provider implements :meth:`search`."""
         return True
 
+    def runs_client_side(self) -> bool:
+        """False for a provider that never runs a search in Hermes itself (it only declares a
+        server-side tool to a transport, e.g. ``openai-native``). Such a provider is never picked
+        by autodetect or the availability walk, and a failed call on it is not rescued by the
+        keyless ring; only an explicit ``web.search_backend`` / ``web.backend`` selects it."""
+        return True
+
     def is_keyless_available(self) -> bool:
         """True when this provider can serve calls WITHOUT credentials (public anonymous
         free tiers such as Exa / Parallel MCP); used only when NO provider is configured or

@@ -133,9 +133,22 @@ def _autodetect_backend() -> Optional[str]:
 
     # Plugin-contributed providers (built-ins are covered above); probe the held object directly.
     for provider in _list_registered_web_providers():
-        if provider.name not in _LEGACY_WEB_BACKENDS and _probe(provider, "is_available"):
+        if (
+            provider.name not in _LEGACY_WEB_BACKENDS
+            and _runs_client_side(provider)
+            and _probe(provider, "is_available")
+        ):
             return provider.name
     return None
+
+
+def _runs_client_side(provider) -> bool:
+    """False for a provider that only declares a server-side tool (openai-native); autodetect never picks it."""
+    try:
+        return bool(provider.runs_client_side())
+    except Exception as exc:
+        logger.debug("web provider %r.runs_client_side() raised: %s", getattr(provider, "name", provider), exc)
+        return True
 
 
 def _keyless_backend() -> Optional[str]:

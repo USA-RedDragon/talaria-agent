@@ -116,7 +116,15 @@ def _resolve(configured: Optional[str], *, capability: str) -> Optional[WebSearc
 
     # Fallbacks are availability-filtered so a registered-but-keyless provider
     # never becomes "active" on a fresh install.
-    eligible = [p for p in snapshot.values() if _capable(p) and _available(p)]
+    # A provider that only declares a server-side tool (``runs_client_side()`` False) is never a
+    # fallback for client-side search; only an explicit selection (above) reaches it.
+    def _client_ok(p: WebSearchProvider) -> bool:
+        try:
+            return capability != "search" or bool(p.runs_client_side())
+        except Exception:
+            return True
+
+    eligible = [p for p in snapshot.values() if _capable(p) and _client_ok(p) and _available(p)]
     if len(eligible) == 1:
         return eligible[0]
 
