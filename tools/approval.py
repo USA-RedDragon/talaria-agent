@@ -549,8 +549,11 @@ def _persist_choice(session_key: str, choice: str, keys: list[str]) -> None:
 def _read_permanent_allowlist() -> set:
     """``command_allowlist`` of the active profile's config as a set (empty on malformed input)."""
     from hermes_cli.config import load_config_readonly
-    config = load_config_readonly()
-    raw = config.get("command_allowlist")
+    return _allowlist_entries(load_config_readonly().get("command_allowlist"))
+
+
+def _allowlist_entries(raw) -> set:
+    """A ``command_allowlist`` value as a set (empty on malformed input)."""
     legacy = isinstance(raw, str)
     if legacy:
         # Old config-set versions serialized list values as scalar strings.
@@ -612,21 +615,28 @@ def save_permanent_allowlist(patterns: set):
     ``patterns`` may only ADD: an entry left out of it is not removed, because the
     on-disk list wins for anything this process did not approve itself. Remove
     entries by editing ``command_allowlist`` in config.yaml.
+
+    Only ``command_allowlist`` is written, read and written under the cross-process config lock:
+    rewriting the whole merged config here dropped every managed setting from a config.yaml
+    that holds them, and an unlocked read-modify-write lost a concurrent process's entry.
     """
     try:
-        from hermes_cli.config import load_config, save_config
-        config = load_config()
-        on_disk = set(config.get("command_allowlist", []) or [])
-        with _lock:
-            key = _baseline_key()
-            baseline = _permanent_baseline_by_home.get(key, set())
-            merged = on_disk | (set(patterns) - baseline)
-            config["command_allowlist"] = sorted(merged)
-            save_config(config)
-            _permanent_baseline_by_home[key] = set(merged)
-            governing = _permanent_set()
-            governing.clear()
-            governing.update(merged)
+        from hermes_cli import config as config_mod
+        config_path = config_mod.get_config_path()
+        with config_mod.config_write_lock(config_path):
+            raw = config_mod.require_readable_config_before_write(config_path).get("command_allowlist")
+            on_disk = _allowlist_entries(raw)
+            with _lock:
+                key = _baseline_key()
+                baseline = _permanent_baseline_by_home.get(key, set())
+                merged = on_disk | (set(patterns) - baseline)
+                if raw != sorted(merged) and not config_mod.write_user_config_key(
+                        config_path, "command_allowlist", sorted(merged)):
+                    return
+                _permanent_baseline_by_home[key] = set(merged)
+                governing = _permanent_set()
+                governing.clear()
+                governing.update(merged)
     except Exception as e:
         logger.warning("Could not save allowlist: %s", e)
 

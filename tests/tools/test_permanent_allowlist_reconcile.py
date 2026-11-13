@@ -21,19 +21,31 @@ import pytest
 from tools import approval
 
 
+class _ConfigFile:
+    """``store["command_allowlist"]`` reads and writes the real config.yaml of a scratch home."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __getitem__(self, key):
+        import hermes_yaml as yaml
+        return (yaml.safe_load(self.path.read_text()) or {}).get(key, [])
+
+    def __setitem__(self, key, value):
+        import hermes_yaml as yaml
+        data = yaml.safe_load(self.path.read_text()) or {}
+        data[key] = list(value)
+        self.path.write_text(yaml.safe_dump(data))
+
+
 @pytest.fixture
-def fake_config(monkeypatch):
-    """A dict standing in for config.yaml, plus a clean module baseline."""
-    store = {"command_allowlist": []}
-
-    def _load():
-        return {"command_allowlist": list(store["command_allowlist"])}
-
-    def _save(config):
-        store["command_allowlist"] = list(config.get("command_allowlist", []))
-
-    monkeypatch.setattr("hermes_cli.config.load_config", _load, raising=False)
-    monkeypatch.setattr("hermes_cli.config.save_config", _save, raising=False)
+def fake_config(monkeypatch, tmp_path):
+    """A scratch home whose config.yaml holds the allowlist, plus a clean module baseline."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text("command_allowlist: []\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    store = _ConfigFile(home / "config.yaml")
 
     saved_approved = set(approval._permanent_approved)
     saved_baseline = dict(approval._permanent_baseline_by_home)
@@ -112,10 +124,10 @@ def test_save_failure_is_logged_not_raised(fake_config, monkeypatch, caplog):
     """The existing contract: a config write failure must not break approval."""
     _start_process_with(fake_config, ["ls *"])
 
-    def _boom():
+    def _boom(*_args, **_kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr("hermes_cli.config.load_config", _boom, raising=False)
+    monkeypatch.setattr("hermes_cli.config.require_readable_config_before_write", _boom, raising=False)
     approval.approve_permanent("docker *")
     with caplog.at_level(logging.WARNING, logger=approval.logger.name):
         approval.save_permanent_allowlist(approval._permanent_approved)   # must not raise

@@ -2234,18 +2234,89 @@ _FALLBACK_COMMENT = """
 """
 
 
-def _strip_managed_keys_for_save(config: dict[str, Any]) -> dict[str, Any]:
-    """Drop every leaf the managed layer pins (bulk safety net; single-key ``config set``
-    hard-rejects) and tell the user what was not saved."""
+_MISSING = object()
+
+
+def _raw_leaf(raw: Any, dotted: str) -> Any:
+    """The value at a dotted managed leaf of the raw file, or ``_MISSING``."""
+    node = raw
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def _strip_managed_keys_for_save(config: dict[str, Any], on_disk: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Keep every leaf the managed layer pins as it is on disk (bulk safety net; single-key
+    ``config set`` hard-rejects) and tell the user what was not saved.
+
+    The caller's value of a managed leaf is the managed one (``load_config`` overlays it), so it
+    is never written. The file's own value stays: a deployment that renders the managed values
+    into config.yaml (an init merge) must not lose them to the first unrelated save."""
     managed_keys = managed_scope.managed_config_keys()
     if not managed_keys:
         return config
     config, _stripped = _strip_dotted_keys(copy.deepcopy(config), managed_keys)
-    if _stripped:
+    not_saved = set(_stripped)
+    for dotted in managed_keys:
+        value = _raw_leaf(on_disk or {}, dotted)
+        if value is _MISSING:
+            continue
+        *parents, leaf = dotted.split(".")
+        node = config
+        for part in parents:
+            child = node.get(part)
+            if not isinstance(child, dict):
+                child = node[part] = {}
+            node = child
+        node[leaf] = copy.deepcopy(value)
+        not_saved.discard(dotted)
+    if not_saved:
         print(
-            f"Note: {len(_stripped)} managed setting(s) were not saved "
-            f"(managed by your administrator): {', '.join(sorted(_stripped))}", file=sys.stderr)
+            f"Note: {len(not_saved)} managed setting(s) were not saved "
+            f"(managed by your administrator): {', '.join(sorted(not_saved))}", file=sys.stderr)
     return config
+
+
+_CONFIG_WRITE_LOCK_HOLDERS: dict[str, Any] = {}
+_CONFIG_WRITE_LOCK_HOLDERS_GUARD = threading.Lock()
+
+
+@contextmanager
+def config_write_lock(config_path: Optional[Path] = None):
+    """Serialize a read-modify-write of config.yaml across threads and processes.
+
+    ``_CONFIG_LOCK`` is per process; the gateway, the ACP host, cron and session workers share one
+    config.yaml, and two unlocked read-then-replace cycles keep only the last writer's change.
+    Reentrant per thread (``hermes_cli.auth._file_lock``), taken after ``_CONFIG_LOCK``."""
+    from hermes_cli.auth import _file_lock
+
+    path = Path(config_path) if config_path is not None else get_config_path()
+    with _CONFIG_WRITE_LOCK_HOLDERS_GUARD:
+        holder = _CONFIG_WRITE_LOCK_HOLDERS.setdefault(str(path), threading.local())
+    with _CONFIG_LOCK, _file_lock(
+        path.with_name(path.name + ".lock"), holder, 15.0,
+        f"Timed out waiting for the config file lock ({path})",
+    ):
+        yield
+
+
+def write_user_config_key(config_path: Path, key_path: str, value: Any) -> bool:
+    """Set ONE key of the user config file and leave every other byte of it alone.
+
+    For state a caller owns end to end (``command_allowlist``): read the current value with
+    ``require_readable_config_before_write`` under ``config_write_lock``, compute, then call this.
+    Unlike ``save_config`` it never rewrites the document from a merged load, so managed and
+    default-valued settings in the file stay. False (nothing written) on a package-managed install."""
+    if is_managed():
+        managed_error("save configuration")
+        return False
+    from hermes_cli.config_backend import write_config_key
+    with config_write_lock(config_path):
+        write_config_key(config_path, key_path, value)
+        _RAW_CONFIG_CACHE.pop(str(config_path), None)
+    return True
 
 
 def _commented_sections_for_save(normalized: dict[str, Any]) -> Optional[str]:
@@ -2275,8 +2346,15 @@ def save_config(
 
         config_path = get_config_path()
         _refuse_failed_read(config_path, config)
-        config = _strip_managed_keys_for_save(config)
+        _raw_for_paths, current_normalized = _save_config_locked(
+            config, config_path, strip_defaults, preserve_keys, merge_existing)
+    from hermes_cli.observability.shared_metrics_disabled import record_config_saved
+    record_config_saved(_raw_for_paths, current_normalized)
 
+
+def _save_config_locked(config, config_path, strip_defaults, preserve_keys, merge_existing):
+    """``save_config``'s read-merge-write, under the cross-process config lock."""
+    with config_write_lock(config_path):
         ensure_hermes_home()
         # Explicit user paths come from the RAW dict BEFORE normalisation (which may inject
         # agent.max_turns) so _strip_default_values keeps exactly what the user set. The
@@ -2285,6 +2363,7 @@ def save_config(
         # strip pass drop every user section whose value matches a default (#113301).
         from hermes_cli.config_backend import keeping_read_base
         _raw_for_paths = keeping_read_base(lambda: require_readable_config_before_write(config_path))
+        config = _strip_managed_keys_for_save(config, _raw_for_paths)
         from hermes_cli.config_worker_save import rebase_for_save  # frozen-worker writes + merge_existing
         config = rebase_for_save(config, _raw_for_paths, merge_existing)
 
@@ -2304,8 +2383,7 @@ def save_config(
         _secure_file(config_path)
         _RAW_CONFIG_CACHE.pop(str(config_path), None)
         _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
-    from hermes_cli.observability.shared_metrics_disabled import record_config_saved
-    record_config_saved(_raw_for_paths, current_normalized)
+    return _raw_for_paths, current_normalized
 
 
 def load_env() -> dict[str, str]:
