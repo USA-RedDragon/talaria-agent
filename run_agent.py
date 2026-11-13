@@ -1410,6 +1410,8 @@ class AIAgent(
             background=not (getattr(self, "_delegate_depth", 0) > 0), images=function_args.get("images"),
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
+            delegation_id=function_args.get("delegation_id"), task_index=function_args.get("task_index"),
+            limit=function_args.get("limit"), after=function_args.get("after"), max_chars=function_args.get("max_chars"),
         )
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")

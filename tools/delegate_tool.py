@@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
 tool calls or reasoning.
 """
 
+import json
 import logging
 import time
 import weakref
@@ -596,12 +597,18 @@ def _build_children(
         if route.report() is not None:
             child._delegate_route = route.report()
         child._delegate_task_route = route  # what a restart handoff records (tools/delegate_tool_handoff.py)
+        child._delegation_task_index = i
         if live_deleg_id:
             child._delegation_id = live_deleg_id
             _ident_ref = getattr(child, "_progress_identity_ref", None)
             if isinstance(_ident_ref, dict):
                 _ident_ref["delegation_id"] = live_deleg_id
         children.append((i, t, child))
+    if live_deleg_id and children:
+        from tools.delegation_live_log import record_manifest_children
+        record_manifest_children(
+            live_deleg_id, str(getattr(parent_agent, "session_id", "") or ""),
+            {i: getattr(c, "_subagent_id", None) for (i, _, c) in children}, home=_parent_live_home(parent_agent))
     return children, None
 
 
@@ -655,7 +662,9 @@ def delegate_task(
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
-    credentials_cfg: Optional[dict[str, Any]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None, delegation_id: Optional[str] = None,
+    task_index: Optional[int] = None, limit: Optional[int] = None, after: Optional[int] = None,
+    max_chars: Optional[int] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -671,10 +680,16 @@ def delegate_task(
     if normalized_action == "continue":
         from tools.delegate_tool_continue import continue_subagent
         return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
+    if normalized_action == "transcript":
+        from tools.delegate_tool_transcript import read_subagent_transcript
+        result = read_subagent_transcript(
+            parent_agent, subagent_id=subagent_id, delegation_id=delegation_id, task_index=task_index,
+            limit=limit, after=after, max_chars=max_chars)
+        return tool_error(result["error"]) if "error" in result else json.dumps(result, ensure_ascii=False)
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, or continue.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, continue, or transcript.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
@@ -815,7 +830,9 @@ _DESCRIPTION_DELIVERY = (
     "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
     "as a new message when subagents finish{delivery}. Background results are delivered only "
     "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
-    "wait or poll on transcripts, artifact files, or CI for a child.\n\n"
+    "wait or poll on transcripts, artifact files, or CI for a child. "
+    "While children run, `action` (list/steer/stop) controls them live; `action='transcript'` reads a child's steps, "
+    "running or finished.\n\n"
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
@@ -955,11 +972,22 @@ DELEGATE_TASK_SCHEMA = {
                 "'list' = ids/goals/status/transcripts; 'steer' = queue "
                 "course-correction text into one child without stopping it; 'stop' = end one child "
                 "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
+                "it resumes its own conversation and returns like a spawn; 'transcript' = read "
+                "a child's steps (assistant text, tool calls and cut results, times), running or finished: "
+                "subagent_id, or delegation_id + task_index; newest `limit` entries unless `after` is set. "
                 "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue"],
+                enum=["spawn", "list", "steer", "stop", "continue", "transcript"],
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list'); for action='transcript' it names the child."),
+            "delegation_id": _p("string", "For action='transcript' without subagent_id: the delegation_id of the spawn response."),
+            "task_index": _p("integer", "For action='transcript' with delegation_id: the task's index (default 0)."),
+            "limit": _p("integer", "For action='transcript': entries per page (default 20, max 200)."),
+            "after": _p(
+                "integer",
+                "For action='transcript': read forward from this entry index (the previous page's next_after); "
+                "omit for the newest entries.",
+            ),
+            "max_chars": _p("integer", "For action='transcript': most chars of entries per page (default 20000)."),
             "message": _p(
                 "string",
                 "Required for action='steer': the course correction, delivered to the child as a user "
@@ -972,7 +1000,8 @@ DELEGATE_TASK_SCHEMA = {
 }
 
 
-_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "message"})
+_LIVE_CONTROL_PARAMS = frozenset({
+    "action", "subagent_id", "message", "delegation_id", "task_index", "limit", "after", "max_chars"})
 
 
 def oneshot_delegate_function(function: dict) -> dict:
@@ -1046,7 +1075,8 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
-        parent_agent=kw.get("parent_agent"),
+        parent_agent=kw.get("parent_agent"), delegation_id=args.get("delegation_id"), task_index=args.get("task_index"),
+        limit=args.get("limit"), after=args.get("after"), max_chars=args.get("max_chars"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

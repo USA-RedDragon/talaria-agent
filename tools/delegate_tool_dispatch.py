@@ -398,8 +398,9 @@ _BACKGROUND_NOTES = {
         "one early."
     ),
     "live_transcripts_hint": (
-        "Each subagent streams a human-readable transcript of its operations to the file listed above (append-only, "
-        "one per task). Read or `tail -f` these paths at any time to watch a child work while it runs."
+        "Read what a child did, while it runs or after, with delegate_task(action='transcript', subagent_id=...) "
+        "(or delegation_id + task_index): its steps, tool calls and cut results (the newest entries by default), "
+        "`after` to read on. The files listed above hold the same in short form, but your terminal may not reach them."
     ),
 }
 
