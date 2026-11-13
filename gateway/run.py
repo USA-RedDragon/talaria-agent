@@ -4045,7 +4045,7 @@ class GatewayRunner(
         ("compression", "proactive_prune_min_result_chars"),
         ("compression", "proactive_prune_min_reclaim_tokens"),
         ("compression", "min_tail_user_messages"), ("compression", "keep_last_skill_chars"),
-        ("compression", "decision_ledger_chars"),
+        ("compression", "decision_ledger_chars"), ("compression", "summary_style"),
         ("agent", "disabled_toolsets"),
         ("memory", "provider"), ("context", "collapse_agent_messages"), ("checkpoints", "enabled"), ("checkpoints", "max_snapshots"),
         ("checkpoints", "max_total_size_mb"), ("checkpoints", "max_file_size_mb"))

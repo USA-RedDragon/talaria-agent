@@ -606,6 +606,12 @@ DEFAULT_CONFIG = {
         # each compaction and re-attached verbatim on the handoff, bounded to this many chars; older settled
         # entries move to $HERMES_HOME/decision-ledger/. Also offers the ledger tool. 0 = off.
         "decision_ledger_chars": 0,
+        # summary_style: "legacy" = upstream's 13-section summary; "structured" = Claude Code's nine
+        # sections in at most about 2,000 words; "compact" = three short model sections (request, key
+        # facts one per line, current work) for small models. Both new styles copy the user's messages,
+        # agents' approval claims and touched files by code (not the model) and validate the reply: an
+        # empty or headless reply gets a simpler prompt, then a summary built without a model.
+        "summary_style": "legacy",
         # max_attempts: retry rounds before a turn gives up with "max compression attempts reached".
         # Raise (e.g. 6) for tool-schema-heavy sessions. Validated >= 1, cap 10.
         "max_attempts": 3,

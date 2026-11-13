@@ -2718,6 +2718,9 @@ class ContextCompressor(
         self.collapse_agent_messages = False
         # compression.decision_ledger_chars (set by agent init): the decision ledger rides the handoff. 0 = off.
         self.decision_ledger_chars = 0
+        # compression.summary_style (set by agent init): "legacy" (upstream) or "structured" (Claude Code's layout).
+        self.summary_style = "legacy"
+        self._last_structured_summary_path = ""
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Usable input = context_length - max_tokens; only a positive int counts as a reservation.
@@ -3663,6 +3666,20 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         has_user_turn = getattr(self, "_summary_has_user_turn", None)
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
+        if getattr(self, "summary_style", "legacy") in ("structured", "compact"):
+            try:
+                summary = self._structured_summary(
+                    content_to_summarize, turns_to_summarize, focus_topic, memory_context, prompt_started_at,
+                    typed_turns,
+                )
+                summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names)
+                from agent.conversation_compression import _raise_if_stale_attempt
+
+                _raise_if_stale_attempt(self)
+                self._record_summary_success(summary)
+                return self._with_summary_prefix(summary)
+            except Exception as e:  # health: allow BLE001 -- same summary boundary as below
+                return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
         messages = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
         messages[1:1] = typed_turns
         try:
@@ -3690,6 +3707,71 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             return self._with_summary_prefix(summary)
         except Exception as e:  # health: allow BLE001 -- unchanged summary boundary: every failure goes to _on_summary_failure
             return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
+
+    # Failures of a reply's content (not of the call): the structured style retries with a simpler prompt.
+    _CONTENT_FAILURES = ("returned empty content", "returned refusal content", _TRUNCATED_SUMMARY_MARKER)
+
+    def _structured_summary(
+        self, content_to_summarize: str, turns_to_summarize: list[dict[str, Any]], focus_topic: Optional[str],
+        memory_context: str, prompt_started_at: float, typed_turns: Optional[list[dict[str, Any]]] = None,
+    ) -> str:
+        """``compression.summary_style: structured``: Claude Code's nine sections, validated. A reply that is
+        empty, headless or too short gets one simpler four-section call, then a deterministic skeleton, so the
+        result is never empty on any model. Section 6 (the user's messages) and the touched-files list are
+        written by code. Transport failures still raise into the usual failure path.
+
+        With *typed_turns* (lean mode) the prompt is the system message and the turns follow it in their
+        real roles, as upstream's typed summarizer input sends them."""
+        from agent import compaction_structured as cs
+        from agent.agent_runtime_helpers import strip_think_blocks
+
+        style = self.summary_style
+        previous = cs.strip_deterministic(self._previous_summary or "")
+        memory_section = _memory_provider_section(memory_context)
+        body, path = None, "skeleton"
+        for simple in (False, True):
+            if typed_turns:
+                prompt = cs.build_prompt(cs.TYPED_TURNS_FOLLOW, previous, focus_topic, memory_section,
+                                         simple=simple, style=style)
+                request = [{"role": "system", "content": prompt}, *typed_turns,
+                           {"role": "user", "content": cs.TYPED_TURNS_END}]
+            else:
+                prompt = cs.build_prompt(content_to_summarize, previous, focus_topic, memory_section,
+                                         simple=simple, style=style)
+                request = [{"role": "user", "content": prompt}]
+            try:
+                reply = self._call_summary_llm(request, prompt_started_at)
+            except RuntimeError as exc:
+                if not any(marker in str(exc) for marker in self._CONTENT_FAILURES):
+                    raise
+                reply = ""
+            reply = strip_think_blocks(None, reply).strip() or reply
+            body = cs.normalize(_redact_compaction_text(reply), simple=simple, style=style)
+            if body:
+                path = "simple" if simple else "structured"
+                break
+            logger.warning(
+                "Compaction summary %s unusable (%d chars)%s", "retry" if simple else "reply", len(reply or ""),
+                "; building it without a model" if simple else "; retrying with a simpler prompt",
+            )
+        if not body:
+            body = cs.skeleton(self._previous_summary or "", self._fallback_anchors(turns_to_summarize),
+                               len(turns_to_summarize), style=style)
+        self._last_structured_summary_path = path
+        users = cs.user_messages_section(self._previous_summary or "", turns_to_summarize, style=style)
+        marker = "\n\n" + cs.heading(7)
+        if style == "structured" and marker in body:
+            body = body.replace(marker, "\n\n" + users + marker, 1)
+        else:
+            body = f"{body}\n\n{users}"
+        claims = cs.claims_section(self._previous_summary or "", turns_to_summarize)
+        if claims:
+            body += "\n\n" + claims
+        files = cs.touched_files_section(self._previous_summary or "", turns_to_summarize)
+        if files:
+            body += "\n\n" + files
+        body += _build_recovery_footer(getattr(self, "_session_id", "") or "", len(turns_to_summarize))
+        return _redact_compaction_text(body)
 
     def _record_summary_success(self, summary: str) -> None:
         """A healthy summary becomes the iterative base and clears the failure state."""
