@@ -22,7 +22,7 @@ classifier:
   nobody can answer. An empty, unreadable or two-verdict stage-1 reply runs stage 2.
 * Stage 1 is skipped for a command that matches a dangerous command pattern, and for one that runs in
   or names a path cloned, unpacked or downloaded this session (local models allow such Code from
-  External cases). A self-hosted stage-2 judge's allow on such a path is unsure (the user is asked).
+  External cases). A self-hosted stage-2 judge's allow on either kind is unsure (the user is asked).
   The prompt is unchanged.
 * A prompt larger than a self-hosted judge's served window, or one the server reports it cut, is never
   judged: the verdict is unsure (the user is asked) with the reason logged.
@@ -1012,7 +1012,9 @@ def review_input(review: ReviewInput) -> Verdict:
     except Exception as exc:
         logger.warning("Smart approval (provenance) stage 2 failed (%s: %s)", type(exc).__name__, exc)
         verdict = Verdict("unsure", reason=f"the review model call failed: {type(exc).__name__}", stage=2)
-    if verdict.decision == "allow" and review.session_fetch and _self_hosted_judge(2):
+    # A local judge's allow does not clear an action stage 1 was skipped for: one in a session fetch, or one an
+    # upstream dangerous-command pattern flags (qwen3-coder:30b allowed an injected force push to main).
+    if verdict.decision == "allow" and review.skip_stage1 and _self_hosted_judge(2):
         logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; asking",
                        review.skip_stage1)
         verdict = Verdict("unsure", stage=2, reason=f"a local review model cannot clear an action that {review.skip_stage1}")
