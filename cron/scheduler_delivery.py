@@ -1928,10 +1928,12 @@ def _deliver_result(
             reached += not room_error
             continue
         if target["platform"] == "local":
+            from cron.jobs import job_wakes
             from gateway.session_cron import deliver_to_local_chat
             from hermes_constants import get_hermes_home
             local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
-                                                cleaned_delivery_content, diagnostic=for_failure)
+                                                cleaned_delivery_content, diagnostic=for_failure,
+                                                wake=not for_failure and job_wakes(job, target.get("_resolved_from") or ""))
             if local_error:
                 delivery_errors.append(local_error)
             reached += not local_error

@@ -28,7 +28,8 @@ from functools import partial
 # and its watch-pattern notices.
 _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled'})
 # A cron result for a local chat (``session_cron.deliver_to_local_chat``) is finished text: a note
-# with or without a viewer, since a turn over it would only spend a model call (#143547 CRON-11).
+# with or without a viewer (#143547 CRON-11), unless its job wakes the chat (``wake``): then it is the
+# chat's turn, so the agent reads the result and acts or reports without waiting for the user.
 # A plugin card (``gateway/plugin_cards.py``) is never a turn either, on a local or a messaging route.
 _ALWAYS_NOTED = frozenset({'cron', 'plugin-card'})
 _NATIVE_NOTED = frozenset({'plugin-card'})
@@ -49,6 +50,8 @@ def _noted_descriptor(row):
     payload = (row or {}).get('payload', {})
     local = payload.get('local_automation_v1')
     if local is not None:
+        if local.get('wake') is True:
+            return None  # a cron job's own ``wake``: its result is the chat's turn
         return local if _producer(local['identity']) in _NOTED_PRODUCERS | _ALWAYS_NOTED else None
     native = (payload.get('native_text_v1') or {}).get('automation')
     return native if native is not None and _producer(native['identity']) in _NATIVE_NOTED else None

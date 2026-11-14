@@ -1715,6 +1715,27 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
+def _normalize_wake(value: Any) -> Optional[bool]:
+    """``wake``: True starts a turn in the chat a result is delivered to, False leaves the result as a
+    note there, None = the default (``job_wakes``)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError("wake must be true, false, or null (use the default).")
+
+
+def job_wakes(job: dict[str, Any], resolved_from: Optional[str] = None) -> bool:
+    """Whether a result delivered into a chat of this app starts a turn there. The job's own ``wake``
+    wins; else it does when the result goes back to the chat the job was created in (deliver ``origin``,
+    ``resolved_from`` as ``_resolve_single_delivery_target`` tags it), and is a note anywhere else."""
+    if isinstance(job.get("wake"), bool):
+        return job["wake"]
+    if resolved_from is None:
+        origin = job.get("origin") or {}
+        tokens = [t.strip().lower() for t in str(job.get("deliver") or "").split(",")]
+        resolved_from = "origin" if origin.get("platform") == "local" and "origin" in tokens else ""
+    return resolved_from == "origin"
+
+
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1732,6 +1753,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "wake": _normalize_wake,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1747,6 +1769,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "wake": _normalize_wake,
 }
 
 
@@ -1795,6 +1818,7 @@ def create_job(
     reasoning_effort: Optional[str] = None,
     failure_deliver: Optional[str] = None,
     catch_up: Optional[bool] = None,
+    wake: Optional[bool] = None,
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: bool = False,
@@ -1905,7 +1929,7 @@ def create_job(
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
-        ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]), ("wake", f["wake"]),
     ):
         if value is not None:
             job[key] = value

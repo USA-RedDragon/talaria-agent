@@ -523,6 +523,9 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
         result["context_from"] = external_refs
     if isinstance(job.get("attach_to_session"), bool):
         result["attach_to_session"] = job["attach_to_session"]
+    from cron.jobs import job_wakes
+    if job.get("origin") or isinstance(job.get("wake"), bool):
+        result["wake"] = job_wakes(job)
     return result
 
 
