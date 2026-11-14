@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -27,6 +28,8 @@ from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
+
+logger = logging.getLogger(__name__)
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
@@ -1123,11 +1126,33 @@ class SessionAuthority:
             from gateway.session_prompt_hooks import control_opened
             control_opened(self, session_id, live.controls, data['request_id'])
 
+    def _background_live(self, session_id, what):
+        """The live session a subagent's *what* registers on, or None. A background subagent outlives the
+        memory of its parent chat: an idle conversation retires (``session_retirement``) and a restarted
+        gateway starts without it, yet the subagent asks later. A retired one is restored here; one that
+        cannot be (a restart of a local conversation, a deleted one) leaves only the viewers' copy of the
+        prompt unregistered: the chat adapter shows the card and takes its answer without it. Never a
+        ``KeyError`` out of the subagent's tool call, which ended the subagent with the session id as its error."""
+        live = self.sessions.get(session_id)
+        if live is None:
+            from gateway.session_retirement import restore_retired
+            try:
+                restore_retired(self, session_id)
+            except Exception:
+                logger.warning("Subagent %s: conversation %s could not be restored", what, session_id, exc_info=True)
+            live = self.sessions.get(session_id)
+        if live is None:
+            logger.warning("Subagent %s not registered with viewers: conversation %s is not in memory "
+                           "(retired while idle, or the gateway restarted); the card stands", what, session_id)
+        return live
+
     def register_background_approval(self, session_id, route, data, *, timeout_s=None):
         """A subagent's approval: it belongs to the session, not to the running execution. A background
         subagent asks after its parent's turn ended, and the prompt stays answerable until it is answered or
         times out, whatever turn runs by then."""
-        live = self.sessions[session_id]
+        live = self._background_live(session_id, 'approval')
+        if live is None:
+            return
         with live.event_stream.lock:
             row = authority_persistence(self).sessions.get(session_id)
             generation = row.runtime_generation if row is not None else 0
@@ -1136,7 +1161,9 @@ class SessionAuthority:
     def register_background_clarify(self, session_id, entry, *, timeout_s=None):
         """A subagent's question: it belongs to the session, not to the running execution (see
         ``register_background_approval``), so it stays answerable after its parent's turn ended."""
-        live = self.sessions[session_id]
+        live = self._background_live(session_id, 'question')
+        if live is None:
+            return
         with live.event_stream.lock:
             row = authority_persistence(self).sessions.get(session_id)
             generation = row.runtime_generation if row is not None else 0

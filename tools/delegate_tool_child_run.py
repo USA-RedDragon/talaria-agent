@@ -199,6 +199,25 @@ def _detach_child(parent_agent: Any, child: Any) -> None:
     except (ValueError, UnboundLocalError) as e:
         logger.debug("Could not remove child from active_children: %s", e)
 
+def describe_exception(exc: BaseException) -> str:
+    """An exception as a child's error text: ``Type: message (at file:line in function)``. ``str(KeyError(k))`` is
+    only the quoted key, so a missing session id reached the parent as the whole error; a KeyError says its key is
+    missing, and the innermost frame says where."""
+    name = type(exc).__name__
+    message = f"missing key {exc.args[0]!r}" if isinstance(exc, KeyError) and len(exc.args) == 1 else str(exc)
+    text = f"{name}: {message}" if message else name
+    try:
+        import traceback
+        frames = traceback.extract_tb(exc.__traceback__)
+        if frames:
+            last = frames[-1]
+            tail = "/".join(last.filename.replace("\\", "/").split("/")[-2:])
+            text += f" (at {tail}:{last.lineno} in {last.name})"
+    except Exception:
+        pass
+    return text
+
+
 def _signal_child_stop(child: Any, *reason: str, tool_reason: str = "parent delegation ended") -> None:
     """Cooperative interrupt so the child's worker thread can exit cleanly. ``tool_reason`` is the
     fixed cause the child's tools see (a pending approval wait reports it instead of a user deny)."""
@@ -1191,7 +1210,7 @@ class _ChildRun:
             if diagnostic_path:
                 logger.warning("Subagent %d 0-API-call timeout — diagnostic written to %s", task_index, diagnostic_path)
         if not is_timeout:
-            _err = str(exc)
+            _err = describe_exception(exc)
         elif stale_after is not None:
             _err = (
                 f"Subagent stopped making progress after {child_api_calls} API call(s) — no activity for "
@@ -1223,7 +1242,7 @@ class _ChildRun:
             "_child_role": getattr(child, "_delegate_role", None),
             "diagnostic_path": diagnostic_path,
         }
-        _error_entry = self.finish_failed(_error_entry, _late_pending_steer, preview=f"Timed out after {duration}s" if is_timeout else str(exc))
+        _error_entry = self.finish_failed(_error_entry, _late_pending_steer, preview=f"Timed out after {duration}s" if is_timeout else _err)
         close_deferred = is_timeout and not future.done()
         if close_deferred:
             self.deferred_future = future

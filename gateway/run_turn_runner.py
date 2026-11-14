@@ -795,7 +795,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             fallback=_text_fallback)
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
-            authority.sessions[session_id].controls.snapshot(session_id, generation)
+            # A subagent's card outlives the conversation's memory (retired idle, or a restart): nothing to snapshot.
+            if (live := authority.sessions.get(session_id)) is not None:
+                live.controls.snapshot(session_id, generation)
         # Branch on the explicit flag, never on the text: a real answer can start with '[' (a
         # "[A] staging" label, "[urgent] ..." free text) and must not be mistaken for a sentinel.
         if not answered:
