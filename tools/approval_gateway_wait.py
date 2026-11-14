@@ -10,6 +10,8 @@ threads (parallel subagents, execute_code RPC handlers) can block concurrently
 call time.
 """
 
+import contextlib
+import contextvars
 import hashlib
 import logging
 import threading
@@ -21,6 +23,19 @@ from tools import approval_context as _ctx
 from tools.approval_human_wait import activity_heartbeat, human_wait_window
 
 logger = logging.getLogger("tools.approval")
+
+# A ``tools.approval_automode.HeldReview`` for the approval the current thread is about to raise: the wait
+# polls it, and resolves the request as ``once`` when a re-review after the user's new message allows it.
+_held_review: contextvars.ContextVar = contextvars.ContextVar("approval_held_review", default=None)
+
+
+@contextlib.contextmanager
+def held_review(watch):
+    token = _held_review.set(watch)
+    try:
+        yield watch
+    finally:
+        _held_review.reset(token)
 
 
 class _ApprovalEntry:
@@ -70,7 +85,7 @@ def _same_answerers(leader: dict, follower: dict) -> bool:
 
 
 def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
-                timeout_s: int | None = None) -> str:
+                timeout_s: int | None = None, tick=None) -> str:
     """Wait on *event* until it fires, the turn is interrupted, or approvals.timeout
     elapses; returns ``"set"`` | ``"interrupted"`` | ``"timeout"``. Polls in ~1s
     slices so activity heartbeats reach the agent's inactivity tracker every ~10s —
@@ -99,6 +114,11 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
             if event.wait(timeout=min(1.0, remaining)):
                 return "set"
             heartbeat()
+            if tick is not None:
+                try:
+                    tick()
+                except Exception:
+                    logger.debug("approval wait tick failed", exc_info=True)
 
 
 def _cancel_cause(state: str, entry) -> str | None:
@@ -303,7 +323,15 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             human.outcome = "notify_failed"
             return {"resolved": False, "choice": None, "notify_failed": True}
 
-        state = _poll_event(entry.event, session_key, timeout_s=timeout_s,
+        watch = _held_review.get()
+
+        def _tick() -> None:
+            # The user wrote in the chat and a re-review now allows the action: settle the card as ``once``.
+            if watch.tick():
+                _approval.resolve_gateway_approval(session_key, "once", request_id=entry.data.get("request_id"))
+
+        poll_kw = {"tick": _tick} if watch is not None else {}
+        state = _poll_event(entry.event, session_key, timeout_s=timeout_s, **poll_kw,
                             interrupt_log="Approval wait interrupted — returning deny for session %s")
         cancelled = _cancel_cause(state, entry)
         if state == "interrupted":

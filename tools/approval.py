@@ -1051,7 +1051,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
                     is_ask: bool, smart: bool = False, pending_body=None,
-                    review_blocked: bool = False) -> dict:
+                    review_blocked: bool = False, card_extra: dict | None = None, on_choice=None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1092,16 +1092,20 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         # Consent is an allow-list, not a deny-list: normalize the answer, then refuse anything
         # that is not one of CONSENT_ANSWERS rather than executing it. See the constant for why.
         choice = canonical_approval_choice(choice)
-        if choice not in CONSENT_ANSWERS:
+        # "source" (grant the clone's source for this chat) is consent only on a card that offered it.
+        source_grant = choice == "source" and on_choice is not None
+        if choice not in CONSENT_ANSWERS and not source_grant:
             logger.warning(
                 "approval: refusing unrecognized approval answer %r (pattern_key=%s, session=%s); "
                 "only %s count as consent",
                 choice, pattern_key, session_key, "/".join(sorted(CONSENT_ANSWERS)))
             return _denied(_UNRECOGNIZED_ANSWER, pattern_key=pattern_key,
                            description=description, outcome="unrecognized_answer", noun=spec.noun)
+        if on_choice is not None:
+            on_choice(choice)
         # A smart-DENY owner override or a manual-only class is always one operation, even if an older
         # client returns "session" or "always".
-        if not one_shot:
+        if not one_shot and not source_grant:
             _persist_choice(session_key, choice, pattern_keys)
         if spec.user_approved:
             return _user_approved(session_key, description)
@@ -1141,6 +1145,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             }
             if smart_denied:
                 data["smart_denied"] = True
+            data.update(card_extra or {})
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
@@ -1224,7 +1229,8 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     block is final; a SOFT rule block, or a review that could not decide, goes to the human as a
     one-operation card naming the rule (blocked when no human can answer). Never allows on a failed review."""
     session_key = get_current_session_key()
-    verdict = _automode.review(tool_name, args)
+    agent, cwd = _automode._current_agent(), _automode._cwd()
+    verdict = _automode.review(tool_name, args, agent=agent, cwd=cwd)
     if verdict.decision == "allow":
         _reset_denials(session_key)
         return {"approved": True, "message": None, "smart_approved": True,
@@ -1240,10 +1246,32 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     if not (is_cli or is_gateway or is_ask):
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
                 "message": f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}"}
-    result = _human_decision(spec, command=command, description=verdict.card_text, pattern_key="smart_provenance",
-                             pattern_keys=["smart_provenance"], session_key=session_key,
-                             approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
-                             is_ask=is_ask, pending_body=pending_body, review_blocked=True)
+    # The card can grant the clone's source for the chat ("Always allow code from this source in this chat").
+    source = verdict.detail.get("fetch_source") or ""
+    card_extra = {"grant_source": source} if source and _automode.grant_chat(agent)[0] else {}
+
+    def on_choice(choice: str) -> None:
+        if choice == "source" and source:
+            from tools.approval_chat_grants import record_card_grant
+            sid, db, _root = _automode.grant_chat(agent)
+            if record_card_grant(db, sid, source) is None:
+                logger.warning("Smart approval: could not record the card grant for %s", source)
+
+    watch = None
+    try:
+        watch = _automode.HeldReview(tool_name, args, agent=agent, cwd=cwd)
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): no held-card re-review: %s", exc)
+    from tools.approval_gateway_wait import held_review
+    with held_review(watch):
+        result = _human_decision(spec, command=command, description=verdict.card_text, pattern_key="smart_provenance",
+                                 pattern_keys=["smart_provenance"], session_key=session_key,
+                                 approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
+                                 is_ask=is_ask, pending_body=pending_body, review_blocked=True,
+                                 card_extra=card_extra, on_choice=on_choice)
+    if result.get("approved") and watch is not None and watch.cleared is not None:
+        result.update({"smart_approved": True, "description": "smart approval (provenance review) after the user's "
+                                                              "message in the chat"})
     if not result.get("approved"):
         result.update(rule_fields)
         message = result.get("message") or "BLOCKED."

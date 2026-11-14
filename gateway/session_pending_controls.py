@@ -38,6 +38,9 @@ class PendingControls:
                 choices.append('session')
             if data.get('allow_permanent', True) and not data.get('smart_denied', False):
                 choices.append('always')
+            if data.get('grant_source'):
+                # Smart approval: "Always allow code from this source in this chat" (a chat grant, never config).
+                choices.append('source')
             prompt = {'kind': 'approval', 'prompt_id': prompt_id,
                       'execution_generation': generation,
                       'command': _redact_approval_command(data.get('command', '')),
@@ -45,6 +48,8 @@ class PendingControls:
                       'choices': choices}
             if data.get('subagent'):
                 prompt['subagent'] = str(data['subagent'])  # the goal of the subagent that asks
+            if data.get('grant_source'):
+                prompt['grant_source'] = _redact_approval_command(str(data['grant_source']))
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
                 prompt['choices'] = ['once', 'deny']

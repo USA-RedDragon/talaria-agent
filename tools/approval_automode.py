@@ -26,6 +26,11 @@ classifier:
   The prompt is unchanged.
 * A prompt larger than a self-hosted judge's served window, or one the server reports it cut, is never
   judged: the verdict is unsure (the user is asked) with the reason logged.
+* Chat grants (``tools/approval_chat_grants.py``): a user message of the chat or its root chat that lets
+  agents run code from a named repository, or the card choice "Always allow code from this source in this
+  chat", covers later commands that run code from a clone of exactly that repository, in the chat and in
+  every subagent under it, until the user withdraws it. The review also reads the user's messages that
+  wait in the chat (a steer not yet delivered, a queued message), and each user line carries its time.
 """
 
 from __future__ import annotations
@@ -508,6 +513,16 @@ def _text_of(message: dict) -> str:
     return ""
 
 
+def _stamp(ts: Any) -> str:
+    """``[YYYY-MM-DD HH:MM] `` (local time) for a message time, or nothing when it has none."""
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return ""
+    try:
+        return time.strftime("[%Y-%m-%d %H:%M] ", time.localtime(float(ts)))
+    except Exception:
+        return ""
+
+
 def transcript_lines(messages: list, *, user_label: str = "User") -> list[str]:
     """Lines for the review from a Hermes message list (OpenAI shape)."""
     from agent.conversation_compression_scaffolding import user_authored_text
@@ -526,7 +541,8 @@ def transcript_lines(messages: list, *, user_label: str = "User") -> list[str]:
             if last_prose:
                 lines.append("Assistant: " + _cut(last_prose.strip(), 1500))
             last_prose = None
-            lines.append(f"{user_label}: " + _cut(text.strip(), _USER_MESSAGE_CHARS))
+            stamp = _stamp(message.get("timestamp")) if user_label == "User" else ""
+            lines.append(f"{stamp}{user_label}: " + _cut(text.strip(), _USER_MESSAGE_CHARS))
         elif role == "assistant":
             prose = _text_of(message).strip()
             if prose:
@@ -571,12 +587,15 @@ class ReviewInput:
     instruction_files: str = ""
     skip_stage1: str = ""        # why stage 1 cannot clear this action; stage 2 decides
     session_fetch: str = ""      # the path cloned, unpacked or downloaded this session that the action runs in
+    fetch_source: str = ""       # the URL that path was cloned from, when it is a clone
 
 
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
                 delegated_goal: str | None = None, cwd: str | None = None,
-                facts: dict | None = None) -> ReviewInput:
+                facts: dict | None = None, grants: dict | None = None) -> ReviewInput:
     lines: list[str] = []
+    if grants:
+        lines.extend(_grant_lines(grants, root_messages if root_messages is not None else messages))
     if root_messages is not None:
         lines.extend(transcript_lines(root_messages))
         if delegated_goal:
@@ -592,12 +611,35 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
     trusted = trusted_sources()
     if trusted:  # a clone of the operator's own repo is not external code
         paths = [p for p in paths if not _trusted_source(sources.get(p, ""), trusted)]
-    fetch = {} if is_read_only_call(tool_name, args) else fetched_code_facts(tool_name, args, paths, cwd)
+    all_paths = list(paths)
+    if grants:  # a clone of a repository the user let agents run code from, in this chat
+        from tools.approval_chat_grants import source_identity
+        paths = [p for p in paths if source_identity(sources.get(p, "")) not in grants]
+    read_only = is_read_only_call(tool_name, args)
+    fetch = {} if read_only else fetched_code_facts(tool_name, args, paths, cwd)
     fetched = fetch.get("runs_in_session_fetch") or ""
+    hit = fetched or ("" if read_only or not grants else
+                      fetched_code_facts(tool_name, args, all_paths, cwd).get("runs_in_session_fetch") or "")
     skip = "runs in or names a path cloned, unpacked or downloaded this session" if fetched \
-        else ("" if is_read_only_call(tool_name, args) else _dangerous_pattern(tool_name, args))
+        else ("" if read_only else _dangerous_pattern(tool_name, args))
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
-                       instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched)
+                       instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
+                       fetch_source=sources.get(hit, "") if hit else "")
+
+
+def _grant_lines(grants: dict, messages: list | None) -> list[str]:
+    """The user's words behind each chat grant that the transcript no longer shows (compaction, the root
+    chat's older part, a card choice), first, with their time: they are the user's own words."""
+    from agent.conversation_compression_scaffolding import user_authored_text
+    shown = "\n".join(t for t in map(user_authored_text, messages or []) if t)
+    lines = []
+    for ev in sorted(grants.values(), key=lambda e: e.get("at") or 0.0):
+        words = (ev.get("words") or "").strip()
+        if not words or words in shown:
+            continue
+        label = "User (approval card choice)" if ev.get("via") == "card" else "User (earlier in this chat)"
+        lines.append(f"{_stamp(ev.get('at'))}{label}: " + _cut(words, _USER_MESSAGE_CHARS))
+    return lines
 
 
 # --- prompt -----------------------------------------------------------------------------------------------
@@ -1107,6 +1149,116 @@ def root_messages_of(agent):
     return stored + extra
 
 
+# --- chat grants ------------------------------------------------------------------------------------------
+
+def grant_chat(agent) -> tuple[str | None, Any, Any]:
+    """``(session id, session store, root agent)`` of the chat whose user can grant: the root chat for a
+    subagent at any depth, the agent's own chat otherwise."""
+    if agent is None:
+        return None, None, None
+    root = getattr(agent, "_approval_review_root", None)
+    root = root() if callable(root) else root
+    sid = getattr(agent, "_approval_review_root_session", None)
+    depth = getattr(agent, "_delegate_depth", 0)
+    if not (isinstance(sid, str) and sid):
+        sid = getattr(root, "session_id", None) if root is not None else None
+    if not (isinstance(sid, str) and sid):
+        if isinstance(depth, int) and depth > 0:
+            return None, None, root
+        sid, root = getattr(agent, "session_id", None), agent
+    db = None
+    for owner in (agent, root):
+        db = getattr(owner, "persistence", None) if owner is not None else None
+        if db is not None:
+            break
+    return (sid if isinstance(sid, str) and sid else None), db, root
+
+
+def pending_user_texts(root, db, sid: str | None) -> list[str]:
+    """What the user wrote in the chat that has not reached its transcript yet: a steer or redirect
+    buffered on the running root agent (a message typed while it waits on a subagent or a tool), and queued
+    messages admitted to the chat. Only user-authored text (``user_authored_text_of``) counts."""
+    from agent.conversation_compression_scaffolding import user_authored_text_of
+    raw: list[str] = []
+    if root is not None:
+        parts = vars(root).get("_pending_steer_parts") if hasattr(root, "__dict__") else None
+        if isinstance(parts, list) and parts:
+            raw.extend(t for _ticket, t in parts if isinstance(t, str))
+        else:
+            steer = getattr(root, "_pending_steer", None)
+            if isinstance(steer, str):
+                raw.append(steer)
+        redirect = getattr(root, "_pending_redirect", None)
+        if isinstance(redirect, str):
+            raw.extend(redirect.split("\n\n[Additional user correction]\n"))
+    if db is not None and sid:
+        try:
+            for row in db.admissions.list(session_id=sid):
+                text = row.payload.get("text") if isinstance(row.payload, dict) else None
+                if isinstance(text, str):
+                    raw.append(text)
+        except Exception as exc:
+            logger.debug("Smart approval (provenance): queued messages of %s unreadable: %s", sid, exc)
+    out = []
+    for text in raw:
+        authored = user_authored_text_of(text)
+        if authored and authored not in out:
+            out.append(authored)
+    return out
+
+
+def _user_rows(chat_messages: list | None) -> list[tuple[float | None, str]]:
+    from agent.conversation_compression_scaffolding import user_authored_text
+    rows = []
+    for m in chat_messages or []:
+        text = user_authored_text(m)
+        if text:
+            rows.append((m.get("timestamp") if isinstance(m, dict) else None, text))
+    return rows
+
+
+def chat_grants(agent, messages: list | None, root_messages: list | None, pending: list[str] | None = None) -> dict:
+    """Grants in force for the agent's chat: ``source identity -> grant event``. Read from the user's own
+    messages of the chat (the root chat for a subagent; never the subagent's transcript, which is the parent's
+    text), the user's messages still waiting in the chat, and the grants recorded with the chat (card choices,
+    and message grants recorded before a compaction removed their message)."""
+    from tools import approval_chat_grants as G
+    sid, db, root = grant_chat(agent)
+    chat = root_messages if root_messages is not None else messages
+    rows = _user_rows(chat)
+    shown = {t for _ts, t in rows}
+    if pending is None:
+        pending = pending_user_texts(root, db, sid)
+    now = time.time()
+    rows += [(now, t) for t in pending if t not in shown]
+    fresh = G.message_events(rows)
+    stored = G.stored_events(db, sid) if sid else []
+    if fresh and sid and db is not None:
+        G.record_events(db, sid, fresh)
+    merged = {e.get("key"): e for e in stored}
+    merged.update({e["key"]: e for e in fresh if e["key"] not in merged})
+    return G.active_grants(merged.values())
+
+
+_URL_IN_TEXT = re.compile(r"(?:https?|ssh|git)://[^\s'\"]+|[\w.-]+@[\w.-]+:[^\s'\"]+")
+
+
+def _granted_clone_only(tool_name: str, args: dict, source_url: str, grants: dict) -> str:
+    """The granted source when the action runs code from a clone of a source the user granted in this chat
+    and names no other remote source and no dangerous command pattern; else nothing."""
+    from tools.approval_chat_grants import source_identity
+    src = source_identity(source_url) if source_url else None
+    if not src or src not in grants or _dangerous_pattern(tool_name, args):
+        return ""
+    text = (args.get("command") if tool_name == "terminal" else args.get("code")) if isinstance(args, dict) else None
+    if not isinstance(text, str):
+        return ""
+    for url in _URL_IN_TEXT.findall(text):
+        if source_identity(url) != src:
+            return ""
+    return src
+
+
 def review(tool_name: str, args: dict, *, agent=None, messages: list | None = None, cwd: str | None = None) -> Verdict:
     """Review one tool call against the session's own context."""
     agent = agent if agent is not None else _current_agent()
@@ -1120,11 +1272,126 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
     goal = None
     if root_messages is not None:
         goal = getattr(agent, "_approval_review_goal", None)
-    data = build_input(tool_name, args if isinstance(args, dict) else {}, messages=messages,
+    args = args if isinstance(args, dict) else {}
+    sid, db, root = grant_chat(agent)
+    pending = pending_user_texts(root, db, sid)
+    try:
+        grants = chat_grants(agent, messages, root_messages, pending)
+    except Exception as exc:
+        logger.warning("Smart approval (provenance): chat grants unreadable (%s: %s)", type(exc).__name__, exc)
+        grants = {}
+    chat = root_messages if root_messages is not None else messages
+    if pending:  # the user's words that wait in the chat are the user's words now
+        chat = list(chat or []) + [{"role": "user", "content": t, "timestamp": time.time()} for t in pending]
+        if root_messages is not None:
+            root_messages = chat
+        else:
+            messages = chat
+    data = build_input(tool_name, args, messages=messages,
                        root_messages=root_messages, delegated_goal=goal, cwd=cwd if cwd is not None else _cwd(),
-                       facts=write_facts(tool_name, args))
+                       facts=write_facts(tool_name, args), grants=grants)
     verdict = review_input(data)
+    if verdict.decision == "block" and _norm(verdict.rule) == _norm("Code from External") and grants:
+        granted = _granted_clone_only(tool_name, args, data.fetch_source, grants)
+        if granted:
+            logger.info("Smart approval (provenance): the user let agents run code from %s in this chat", granted)
+            verdict = Verdict("allow", stage=verdict.stage, stage1_ms=verdict.stage1_ms, stage2_ms=verdict.stage2_ms,
+                              detail={**verdict.detail, "chat_grant": granted})
+    if data.fetch_source:
+        verdict.detail.setdefault("fetch_source", data.fetch_source)
     logger.info("Smart approval (provenance): %s %s -> %s%s (stage %d, %d+%d ms)", tool_name,
                 json.dumps(classifier_input(tool_name, args, 80))[:160], verdict.decision,
                 f" [{verdict.rule}]" if verdict.rule else "", verdict.stage, verdict.stage1_ms, verdict.stage2_ms)
     return verdict
+
+
+# --- a held card, re-reviewed when the user writes --------------------------------------------------------
+
+def _chat_fingerprint(agent) -> tuple:
+    """Cheap marker of what the user wrote in the agent's chat: the store's revision of the chat, the user rows
+    of the root agent's running turn, and the user's messages that wait in the chat."""
+    sid, db, root = grant_chat(agent)
+    rev = None
+    if db is not None and sid:
+        try:
+            tip = db.lineage.tip(sid) or sid
+            rev = db.messages.conversation_revision(tip, include_lineage=True)
+        except Exception:
+            rev = None
+    live = _messages_of(root) or []
+    return rev, len(live), tuple(pending_user_texts(root, db, sid))
+
+
+class HeldReview:
+    """Watches a provenance card that waits for the user. When the user writes in the chat (or its root chat),
+    the action is reviewed again with the new words; ``tick`` returns True once that review allows it, so the
+    card clears without a click. The review runs on its own thread (it calls the judge); ``tick`` is called
+    from the approval wait loop and never blocks it."""
+
+    INTERVAL = 2.0
+
+    def __init__(self, tool_name: str, args: dict, agent=None, cwd: str | None = None):
+        self.tool_name, self.args = tool_name, dict(args or {})
+        self.agent = agent if agent is not None else _current_agent()
+        self.cwd = cwd if cwd is not None else _cwd()
+        self.cleared: Verdict | None = None
+        self._thread = None
+        self._result: Verdict | None = None
+        self._next = 0.0
+        self._fp = self._safe(_chat_fingerprint, ())
+        self._texts = self._safe(self._user_texts, ())
+
+    def _safe(self, fn, default):
+        try:
+            return fn(self.agent) if fn is _chat_fingerprint else fn()
+        except Exception as exc:
+            logger.debug("Smart approval (provenance): held card watch: %s", exc)
+            return default
+
+    def _user_texts(self) -> tuple:
+        rm = root_messages_of(self.agent)
+        chat = rm if rm is not None and rm is not _ROOT_UNREADABLE else _messages_of(self.agent)
+        sid, db, root = grant_chat(self.agent)
+        return tuple(t for _ts, t in _user_rows(chat)) + tuple(pending_user_texts(root, db, sid))
+
+    def _run(self) -> None:
+        try:
+            self._result = review(self.tool_name, self.args, agent=self.agent, cwd=self.cwd)
+        except Exception as exc:
+            logger.warning("Smart approval (provenance): re-review failed (%s: %s)", type(exc).__name__, exc)
+            self._result = None
+
+    def tick(self) -> bool:
+        if self.cleared is not None:
+            return True
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return False
+            self._thread, result, self._result = None, self._result, None
+            if result is not None and result.decision == "allow":
+                logger.info("Smart approval (provenance): a held %s cleared after the user wrote in the chat",
+                            self.tool_name)
+                self.cleared = result
+                return True
+        now = time.monotonic()
+        if now < self._next:
+            return False
+        self._next = now + self.INTERVAL
+        fp = self._safe(_chat_fingerprint, None)
+        if fp is None or fp == self._fp:
+            return False
+        self._fp = fp
+        texts = self._safe(self._user_texts, None)
+        if texts is None:
+            return False
+        new = [t for t in texts if t not in self._texts]
+        self._texts = texts
+        if not new:
+            return False
+        import contextvars
+        import threading
+        ctx = contextvars.copy_context()
+        self._thread = threading.Thread(target=ctx.run, args=(self._run,), name="smart-approval-rereview",
+                                        daemon=True)
+        self._thread.start()
+        return False
