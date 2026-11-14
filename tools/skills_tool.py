@@ -174,8 +174,10 @@ def _get_category_from_path(skill_path: Path) -> Optional[str]:
     (respects test monkeypatching), then skills.external_dirs."""
     dirs_to_check = [_skills_dir()]
     with suppress(Exception):
-        from agent.skill_utils import get_external_skills_dirs
+        from agent.skill_utils import get_external_skills_dirs, session_project_skills_dir
         dirs_to_check.extend(get_external_skills_dirs())
+        if (own := session_project_skills_dir()) is not None:
+            dirs_to_check.append(own)
     for skills_dir in dirs_to_check:
         with suppress(ValueError):
             if len(parts := skill_path.relative_to(skills_dir).parts) >= 3:
@@ -278,7 +280,9 @@ def find_all_skills(*, skip_disabled: bool = False) -> list[dict[str, Any]]:
     """Loadable skills (name, description, category): ``name`` is what skill_view() accepts —
     the declared name, or the exact relative path for a same-tier duplicate. Shadowed and
     unloadable copies are left out. ``skip_disabled=True`` ignores disabled state (config UI)."""
-    return [{"name": s["load_name"], "description": s["description"], "category": s["category"]}
+    from agent.skill_utils import TIER_PROJECT
+    return [{"name": s["load_name"], "description": s["description"], "category": s["category"],
+             **({"scope": "project"} if s["tier"] == TIER_PROJECT else {})}
             for s in _skill_catalog(skip_disabled=skip_disabled) if s["load_name"]]
 
 
@@ -716,6 +720,7 @@ def skill_view(
                     + "` and reload."
                 )
 
+        from agent.skill_utils import TIER_PROJECT, current_project_slug, is_session_project_path
         result = {
             "success": True, "name": skill_name, "description": frontmatter.get("description", ""),
             "tags": tags, "related_skills": related_skills, "content": rendered_content,
@@ -726,6 +731,10 @@ def skill_view(
             **readiness_extras}
         if deps_note:
             result["deps_note"] = deps_note
+        if {d: t for t, d in roots}.get(_owning_search_dir(skill_md, all_dirs)) == TIER_PROJECT:
+            result["scope"] = "project"
+            if is_session_project_path(skill_md):
+                result["project"] = current_project_slug()
         _mark_background_review_read(skill_md)
         if frontmatter.get("compatibility"):  # agentskills.io optional fields
             result["compatibility"] = frontmatter["compatibility"]
@@ -772,11 +781,23 @@ SKILL_VIEW_SCHEMA = {
 
 registry.register(
     name="skills_list", toolset="skills", schema=SKILLS_LIST_SCHEMA,
-    handler=lambda args, **kw: skills_list(category=args.get("category"), task_id=kw.get("task_id")),
+    handler=lambda args, **kw: _in_session(kw.get("session_id"), skills_list, category=args.get("category"),
+                                           task_id=kw.get("task_id")),
     check_fn=check_skills_requirements, emoji="📚")
 
 
+def _in_session(_sid, fn, *a, **k):
+    """Run a skill lookup for the session's project skills (the tool call may not carry the session context)."""
+    from agent.skill_utils import project_skills_session
+    with project_skills_session(_sid):
+        return fn(*a, **k)
+
+
 def _skill_view_with_bump(args, **kw):
+    return _in_session(kw.get("session_id"), _skill_view_with_bump_inner, args, **kw)
+
+
+def _skill_view_with_bump_inner(args, **kw):
     """Invoke skill_view, then bump view_count/use on success (best-effort). Repeat-view dedup
     mirrors read_file's unchanged-stub: a result byte-identical to one already served for the
     same skill file in this session returns a short stub (cache cleared on context compression)."""

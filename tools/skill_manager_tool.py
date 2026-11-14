@@ -208,8 +208,76 @@ def _description_preview(content: str) -> str:
     return ""
 
 
-def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
-    """New-skill dir; honors ``skills.create_dir`` (e.g. a shared fleet dir)."""
+SCOPES = ("project", "global")
+_lookup_scope: _ctxvars.ContextVar[Optional[str]] = _ctxvars.ContextVar("skill_lookup_scope", default=None)
+_NO_PROJECT = ("This chat has no project to keep a project skill for (a project is the git repository of the "
+               "folder the chat is bound to with /device <device> <dir>). Use scope='global' for a skill "
+               "that applies across projects.")
+_PLACEMENT = ("Say where this skill belongs with scope on the op. scope='project': knowledge about this one "
+              "codebase, its layout, commands, people or conventions, and a project-specific lesson found "
+              "while using a global skill. scope='global': only a procedure that applies across projects, "
+              "written generically (no project names, repo paths, hostnames or usernames, none of one "
+              "project's quirks).")
+
+
+def _validate_scope(scope: Optional[str]) -> Optional[str]:
+    if scope is None or scope in SCOPES:
+        return None
+    return f"Invalid scope '{scope}'. Use 'project' or 'global'."
+
+
+def _project_skills_dir() -> Optional[Path]:
+    """The current chat's project skills dir (it may not exist yet), or None outside a project."""
+    from agent.skill_utils import session_project_skills_dir
+    return session_project_skills_dir()
+
+
+def _in_project_dir(path: Path, project_dir: Optional[Path]) -> bool:
+    if project_dir is None:
+        return False
+    with suppress(OSError):
+        return Path(path).resolve().is_relative_to(project_dir.resolve())
+    return False
+
+
+def _create_scope(scope: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(scope, error)`` of a create: with a project in the chat the agent must choose; without one
+    the skill is global and 'project' is refused."""
+    has_project = _project_skills_dir() is not None
+    if scope is None:
+        return ("global", None) if not has_project else (None, _PLACEMENT)
+    if scope == "project" and not has_project:
+        return None, _NO_PROJECT
+    return scope, None
+
+
+def _scope_result(result: dict[str, Any], skill_dir: Path, text: str = "") -> dict[str, Any]:
+    """In a chat with a project, say which scope the skill is in, and warn when a global skill's new text
+    names the project (so it can be generalized, or moved with scope='project')."""
+    project_dir = _project_skills_dir()
+    if project_dir is None:
+        return result
+    from agent.skill_utils import current_project_slug, current_project_terms
+    if _in_project_dir(skill_dir, project_dir):
+        result.update(scope="project", project=current_project_slug())
+        return result
+    result["scope"] = "global"
+    low = text.lower()
+    named = sorted({t for t in current_project_terms() if len(t) >= 3 and t.lower() in low})[:5]
+    if named:
+        result["scope_warning"] = (
+            f"This global skill now mentions the current project ({', '.join(named)}). A global skill must "
+            "work for any project: remove project names, repo paths, hostnames and usernames, or move the "
+            "project-specific part into a project skill (scope='project') and keep only the generic "
+            "procedure here.")
+    return result
+
+
+def _resolve_skill_dir(name: str, category: str | None = None, scope: str | None = None) -> Path:
+    """New-skill dir; honors ``skills.create_dir`` (e.g. a shared fleet dir). ``scope`` 'project' is the
+    current project's skills dir."""
+    if scope == "project" and (project_dir := _project_skills_dir()) is not None:
+        return project_dir / (category or "") / name
     base = _skills_dir()
     try:
         from agent.skill_utils import get_skill_create_dir
@@ -248,7 +316,7 @@ def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
     return None
 
 
-def _find_skill(name: str) -> Optional[dict[str, Any]]:
+def _find_skill(name: str, scope: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Find a skill (local skills dir, then skills.external_dirs) -> ``{"path": Path}`` | None.
 
     Accepts the bare dir name (``axolotl``; matches category-nested skills too) and the
@@ -265,6 +333,19 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     nothing: like skill_view's same-tier collision refusal, refusing to guess beats
     silently mutating the wrong skill; the directory name still resolves."""
     from agent.skill_utils import get_all_skills_dirs
+    scope = scope or _lookup_scope.get()
+    project_dir = _project_skills_dir()
+    if project_dir is not None and scope != "global":
+        # The project's own skill wins over a global one of the same name, as skill_view resolves them.
+        found = _find_skill_in((project_dir,), name)
+        if found is not None or scope == "project":
+            return found
+    if scope == "project":
+        return None
+    return _find_skill_in(get_all_skills_dirs(), name)
+
+
+def _find_skill_in(roots, name: str) -> Optional[dict[str, Any]]:
     local_root = None
     if "/" in name or "\\" in name:
         try:
@@ -276,7 +357,7 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
             local_root = _skills_dir()
     display_matches: list[Path] = []
     seen_display: set = set()
-    for skills_dir in get_all_skills_dirs():
+    for skills_dir in roots:
         if not skills_dir.exists():
             continue
         for skill_dir in _iter_skill_dirs(skills_dir):
@@ -469,16 +550,19 @@ def _clip(text: str, n: int, ellipsis: str) -> str:
 # --- Core actions -------------------------------------------------------------
 
 def _create_skill(name: str, content: str, category: str | None = None,
-                  why_new: str | None = None) -> dict[str, Any]:
-    if err := (_validate_name(name) or _validate_category(category)
+                  why_new: str | None = None, scope: str | None = None) -> dict[str, Any]:
+    if err := (_validate_name(name) or _validate_category(category) or _validate_scope(scope)
                or _validate_frontmatter(content) or _validate_content_size(content)):
         return _err(err)
-    if existing := _find_skill(name):
+    target_scope, scope_err = _create_scope(scope)
+    if scope_err:
+        return _err(scope_err)
+    if existing := _find_skill(name, scope=target_scope):
         return _err(f"A skill named '{name}' already exists at {existing['path']}.")
     from tools.skill_overlap import check_create
     if overlap := check_create(name, content, why_new):  # skills.create_overlap_threshold
         return overlap
-    skill_dir = _resolve_skill_dir(name, category)
+    skill_dir = _resolve_skill_dir(name, category, target_scope)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(skill_dir.parent)
     try:
@@ -510,7 +594,7 @@ def _create_skill(name: str, content: str, category: str | None = None,
                 f"skill_manage(action='write_file', name='{name}', file_path='references/example.md', "
                 "file_content='...')"}
     _attach_lint_findings(_add_description_prompt_preview(result, content), skill_md)
-    return result
+    return _scope_result(result, skill_dir, f"{name}\n{content}")
 
 
 def _edit_skill(name: str, content: str) -> dict[str, Any]:
@@ -524,7 +608,7 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
     result = {
         "success": True, "message": f"Skill '{name}' updated (full rewrite).",
         "path": str(skill_dir), "_change": {"description": _description_preview(content)}}
-    return _add_description_prompt_preview(result, content)
+    return _scope_result(_add_description_prompt_preview(result, content), skill_dir, content)
 
 
 def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | None = None,
@@ -578,7 +662,7 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
     # (oversized-body, incident-log-shape) — a clean patch attaches nothing and stays quiet.
     if not file_path:
         _attach_lint_findings(result, target, before=content)
-    return result
+    return _scope_result(result, skill_dir, new_string)
 
 
 def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, Any]:
@@ -615,7 +699,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
                 "_archived": True}
     shutil.rmtree(skill_dir)
     _rmdir_if_empty(skill_dir.parent, skills_root)  # empty category dir, never the root
-    return {"success": True, "message": f"Skill '{name}' deleted.{absorbed_note}"}
+    return _scope_result({"success": True, "message": f"Skill '{name}' deleted.{absorbed_note}"}, skill_dir)
 
 
 def _rmdir_if_empty(parent: Path, stop: Path) -> None:
@@ -645,7 +729,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> dict[str, Any]:
     # that crosses the line so the review fork sees it in the same turn.
     if file_path.startswith("references/") and (skill_dir / "SKILL.md").exists():
         _attach_lint_findings(result, skill_dir / "SKILL.md")
-    return result
+    return _scope_result(result, skill_dir, file_content)
 
 
 def _remove_file(name: str, file_path: str) -> dict[str, Any]:
@@ -666,7 +750,7 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
         return read_guard
     target.unlink()
     _rmdir_if_empty(target.parent, skill_dir)
-    return {"success": True, "message": f"File '{file_path}' removed from skill '{name}'."}
+    return _scope_result({"success": True, "message": f"File '{file_path}' removed from skill '{name}'."}, skill_dir)
 
 
 # --- Main entry point ---------------------------------------------------------
@@ -700,8 +784,10 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
     if action not in _ACTION_HANDLERS or _skill_gate_bypass.get():
         return None
     def _staging(wa):
+        from agent.skill_utils import current_project_slug
         payload = {"action": action, "name": name,
-                   **{k: v for k, v in payload_kwargs.items() if v is not None}}
+                   **{k: v for k, v in payload_kwargs.items() if v is not None},
+                   **({"project": slug} if (slug := current_project_slug()) else {})}
         gist_kw = {k: payload_kwargs.get(k) or ""
                    for k in ("content", "file_path", "old_string", "new_string")}
         return payload, wa.skill_gist(action, name, **gist_kw)
@@ -709,7 +795,7 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
-                 "absorbed_into", "operations", "why_new")
+                 "absorbed_into", "operations", "why_new", "scope", "project")
 
 
 def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
@@ -747,7 +833,7 @@ def _act_patch(a):
 # action -> handler(args dict) returning a result dict, or a tool_error JSON string for
 # argument-shape errors. "edit" is a legacy alias for a full rewrite (not in the schema).
 _ACTION_HANDLERS = {
-    "create": lambda a: _create_skill(a["name"], a["content"], a["category"], a.get("why_new")),
+    "create": lambda a: _create_skill(a["name"], a["content"], a["category"], a.get("why_new"), a.get("scope")),
     "edit": lambda a: _edit_skill(a["name"], a["content"]),
     "patch": _act_patch,
     "delete": lambda a: _delete_skill(a["name"], absorbed_into=a["absorbed_into"]),
@@ -796,9 +882,26 @@ def skill_manage(
     action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
     file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
     replace_all: bool = False, absorbed_into: str | None = None, task_id: str | None = None,
-    session_id: str | None = None, operations=None, why_new: str | None = None) -> str:
+    session_id: str | None = None, operations=None, why_new: str | None = None,
+    scope: str | None = None, project: str | None = None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
-    see _skill_manage_batch) overrides the flat fields."""
+    see _skill_manage_batch) overrides the flat fields. ``scope`` ('project' or 'global') picks where a
+    create goes, and which copy another action edits when a project and a global skill share a name;
+    ``project`` (a staged write's replay) names the project whose skills it uses when no chat does."""
+    from agent.skill_utils import (
+        current_project_slug, project_skills_project, project_skills_session, session_hint)
+    if project and current_project_slug() != project:
+        with project_skills_project(project):
+            return skill_manage(
+                action, name, content, category, file_path, file_content, old_string, new_string, replace_all,
+                absorbed_into, task_id, session_id, operations, why_new, scope)
+    if session_id and session_hint() != session_id:
+        with project_skills_session(session_id):
+            return skill_manage(
+                action, name, content, category, file_path, file_content, old_string, new_string, replace_all,
+                absorbed_into, task_id, session_id, operations, why_new, scope)
+    if (scope_err := _validate_scope(scope)) is not None:
+        return tool_error(scope_err, success=False)
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
@@ -808,7 +911,7 @@ def skill_manage(
     # of origin; bypassed when replaying an approved staged write.
     args = dict(content=content, category=category, file_path=file_path, file_content=file_content,
                 old_string=old_string, new_string=new_string, replace_all=replace_all,
-                absorbed_into=absorbed_into, why_new=why_new)
+                absorbed_into=absorbed_into, why_new=why_new, scope=scope)
     if (gate_result := _apply_skill_write_gate(action, name, **args)) is not None:
         return gate_result
     if (shape_err := _op_shape_error(action, args)) is not None:
@@ -820,6 +923,14 @@ def skill_manage(
     # A mutation is read-modify-write even when its action eventually delegates
     # to a helper: guards, ledger capture, patch matching, validation, rollback,
     # and the atomic replacement all belong to the same ownership window.
+    lookup_token = _lookup_scope.set(scope)
+    try:
+        return _skill_manage_locked(action, name, args, file_path, absorbed_into, task_id, session_id)
+    finally:
+        _lookup_scope.reset(lookup_token)
+
+
+def _skill_manage_locked(action, name, args, file_path, absorbed_into, task_id, session_id) -> str:
     with _skill_mutation_lock(name):
         # Ledger pre-capture: telemetry, not a gate — failures must NEVER block the mutation. delete
         # destroys the whole package (consolidation may have re-homed support files first), so
@@ -861,7 +972,14 @@ def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
         "rule per lesson, references/ named by topic. Extend an existing skill "
         "when one covers the topic; create only for a new topic (a create that overlaps an "
         "installed skill is refused with the matches unless it carries why_new, one short "
-        "sentence on why none of them fits). skill_view() shows format conventions."
+        "sentence on why none of them fits). skill_view() shows format conventions.\n\n"
+        "WHERE: in a chat with a project (a git repository on a bound device folder) every create names a scope. "
+        "scope='project': knowledge about that one codebase (its layout, commands, people or conventions) and any "
+        "project-specific lesson you find while using a global skill; it loads only in that project's chats and "
+        "their subagents, and wins over a global skill of the same name there. scope='global': only a procedure "
+        "that applies across projects, written for generic use: no project names, repo paths, hostnames, "
+        "usernames or one project's quirks (put those in a project skill). Other ops act on the project skill "
+        "first; add scope to reach the global one of the same name. Without a project, every skill is global."
     )
 
 
@@ -885,11 +1003,21 @@ _FILE_PATH = {
 }  # stated once (write_file); patch/remove_file point at it
 
 
+_SCOPE_CREATE = {"type": "string", "enum": list(SCOPES),
+                 "description": "Where the new skill lives: 'project' for this codebase's own knowledge, 'global' "
+                                "for a generic procedure that applies across projects. Required in a chat with a "
+                                "project."}
+_SCOPE_OTHER = {"type": "string", "enum": list(SCOPES),
+                "description": "Only when a project skill and a global skill share the name: which one to act on "
+                               "(default: the project's)."}
+
+
 def _op_schema(action: str, props: dict, required: tuple) -> dict:
     """One self-contained per-action op shape. ``additionalProperties: false`` is what lets a
     grammar-constrained backend refuse another action's text slot outright."""
     return {"type": "object", "additionalProperties": False,
-            "properties": {"name": _NAME, "action": {"type": "string", "enum": [action]}, **props},
+            "properties": {"name": _NAME, "action": {"type": "string", "enum": [action]},
+                           "scope": _SCOPE_CREATE if action == "create" else _SCOPE_OTHER, **props},
             "required": ["name", "action", *required]}
 
 

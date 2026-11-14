@@ -213,7 +213,8 @@ def build_memory_guidance(
         "Skills come first: when you learn something while doing a task — a "
         "procedure, a pitfall, and the user's preferences and corrections "
         "for that kind of work — record it in the skill you used or built "
-        "for the task (skill_manage), where it loads only when relevant. "
+        "for the task (skill_manage), where it loads only when relevant (a skill about one project's codebase "
+        "is a project skill, scope='project'; a global skill must be generic). "
         if skill_manage_available else
         "Task-specific knowledge — procedures, pitfalls, and the user's preferences "
         "and corrections for that kind of work — belongs in skills, not in memory, "
@@ -258,7 +259,13 @@ SESSION_SEARCH_GUIDANCE = (
 # to save as a skill" and "fix it with skill_manage(action='patch')") and skill_manage's own schema. The
 # [SKILL_PRUNED] reload rule that followed moved to the compaction summary, the only place markers exist
 # (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
-SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
+SKILLS_GUIDANCE = (
+    "When you work out a non-trivial workflow, record it with skill_manage for future reuse. In a chat with a "
+    "project, knowledge about that one codebase (layout, commands, people, conventions) goes in a project skill "
+    "(scope='project'); a global skill is only for a procedure that applies across projects and is written "
+    "generically, with no project names, repo paths, hostnames or usernames. A project-specific lesson found "
+    "while using a global skill goes in a project skill."
+)
 
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"

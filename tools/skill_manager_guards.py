@@ -77,13 +77,13 @@ def _reset_background_review_read_marks() -> None:
 
 def _resolved_roots(skill_path: Path):
     """``(resolved skill_path, [(root, resolved_root), ...])`` over every resolvable skills root."""
-    from agent.skill_utils import get_all_skills_dirs
+    from agent.skill_utils import get_all_skills_dirs, session_project_skills_dir
     try:
         resolved = skill_path.resolve()
     except OSError:
         resolved = skill_path
     roots = []
-    for root in get_all_skills_dirs():
+    for root in [*([own] if (own := session_project_skills_dir()) is not None else []), *get_all_skills_dirs()]:
         with suppress(OSError):
             roots.append((root, root.resolve()))
     return resolved, roots

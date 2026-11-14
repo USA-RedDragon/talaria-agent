@@ -86,7 +86,7 @@ def _op_shape_error(action: str, args: dict):
 def _validate_batch_ops(operations, default_name, tool_error):
     """Shape checks with no side effects. Returns (names, None) or (None, error_json)."""
     from tools.skill_manager_guards import _background_review_preflight
-    from tools.skill_manager_tool import _validate_category
+    from tools.skill_manager_tool import _create_scope, _validate_category, _validate_scope
     def fail(i, msg):
         return None, tool_error(f"operations[{i}]{msg}", success=False)
     names = []
@@ -108,6 +108,9 @@ def _validate_batch_ops(operations, default_name, tool_error):
         # so it returns a JSON error (not a TypeError) and never leaks the snapshot tempdir.
         if act == "create" and (cat_err := _validate_category(op.get("category"))) is not None:
             return fail(i, f" ({act} on '{nm}'): {cat_err}")
+        scope_err = _validate_scope(op.get("scope")) or (act == "create" and _create_scope(op.get("scope"))[1])
+        if scope_err:
+            return fail(i, f" ({act} on '{nm}'): {scope_err}")
         names.append(nm)
         if act == "create" and nm in names[:-1]:
             return fail(i, f": create for '{nm}' must precede that skill's other ops.")
@@ -237,7 +240,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         if not nm:
             return tool_error("operations[0] (delete) needs a 'name'.", success=False)
         return _smt.skill_manage(action="delete", name=nm, task_id=task_id, session_id=session_id,
-                                 absorbed_into=operations[0].get("absorbed_into"))
+                                 absorbed_into=operations[0].get("absorbed_into"), scope=operations[0].get("scope"))
     names, err = _validate_batch_ops(operations, default_name, tool_error)
     if err is not None:
         return err
@@ -246,7 +249,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         def _staging(wa):
             acts = ", ".join(op["action"] for op in operations)
             gist = f"batch({len(operations)} ops: {acts}) on {', '.join(sorted(set(names)))}"
-            return {"action": "batch", "operations": operations}, gist
+            from agent.skill_utils import current_project_slug
+            return {"action": "batch", "operations": operations,
+                    **({"project": slug} if (slug := current_project_slug()) else {})}, gist
         staged = _smt._run_write_gate(_staging)
         if staged is not None:
             return staged
@@ -255,9 +260,16 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
     # between the snapshot and a rollback would be silently reverted.
     with _smt._skill_mutation_locks(names):
         snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
-        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
+        # The scope each skill of the batch lives in, from its first op, so a project skill and a global one
+        # that share a name are never mixed up by the snapshot, the later ops or the rollback.
+        scope_of: dict = {}
+        for i, op in enumerate(operations):
+            scope_of.setdefault(names[i], _smt._create_scope(op.get("scope"))[0] if op.get("action") == "create"
+                                else op.get("scope"))
+        find_skill = lambda nm: _smt._find_skill(nm, scope=scope_of.get(nm))  # noqa: E731
+        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"), scope_of[names[i]])
                           for i, op in enumerate(operations) if op.get("action") == "create"}
-        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
+        snapshots, snap_err = _snapshot_skills(names, snap_root, find_skill, create_targets)
         if snap_err is not None:
             shutil.rmtree(snap_root, ignore_errors=True)
             return tool_error(snap_err, success=False)
@@ -267,14 +279,15 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         token = _smt._skill_gate_bypass.set(True)
         try:
             for i, op in enumerate(operations):
-                raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
-                                              task_id=task_id, session_id=session_id)
+                raw = _smt._skill_manage_from(
+                    {**op, "name": names[i], "operations": None, "scope": op.get("scope") or scope_of[names[i]]},
+                    task_id=task_id, session_id=session_id)
                 try:
                     parsed = json.loads(raw)
                 except Exception:
                     parsed = {"success": False, "error": "unparseable op result"}
                 if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                    note, rollback_failed = _rollback(snapshots, find_skill, results)
                     fail = {  # key order is wire-visible
                         "success": False,
                         "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
@@ -288,6 +301,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                     return json.dumps(fail, ensure_ascii=False)
                 entry = {"name": names[i], "action": op["action"],
                          "file_path": op.get("file_path"), "success": True}
+                if parsed.get("scope"):
+                    entry.update({k: parsed[k] for k in ("scope", "project", "scope_warning") if parsed.get(k)})
                 # Advisory payloads (linter findings, org-sharing note) ride on the op result; the
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
