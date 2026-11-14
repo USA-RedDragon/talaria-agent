@@ -656,8 +656,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if self._approval_owner is not None and result.success:
             authority, session_id, generation = self._approval_owner
             from gateway import local_viewer_events
-            authority.register_clarify(session_id, generation, entry,
-                                       timeout_s=local_viewer_events.prompt_timeout_s(self, "clarify"))
+            timeout_s = local_viewer_events.prompt_timeout_s(self, "clarify")
+            if entry.subagent:
+                # A subagent's question belongs to the chat, not to this turn's generation. The card is out
+                # already: a viewer that cannot list it does not withdraw it.
+                try:
+                    authority.register_background_clarify(session_id, entry, timeout_s=timeout_s)
+                except Exception:
+                    logger.warning("Subagent question registration failed; the card stands", exc_info=True)
+            else:
+                authority.register_clarify(session_id, generation, entry, timeout_s=timeout_s)
         return result
 
     def _clarify_callback_sync(self, questions) -> dict:
@@ -700,9 +708,38 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
+    def _background_clarify_ask(self, questions, goal: str) -> dict:
+        """The questions of a background subagent (``tools/delegate_tool_clarify.py``), shown in this chat as the
+        chat's own question cards, each naming the subagent that asks. Same reply as ``_clarify_callback_sync``.
+        The card belongs to the chat, not to the turn that spawned the subagent: it is shown and answered after
+        that turn ended, and it waits the clarify timeout."""
+        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE
+        from tools.clarify_gateway import CANCELLED, SKIPPED
+        if _finite_viewer_turn():
+            from gateway.session_finite import finite_clarify_reply
+            return finite_clarify_reply()
+        answers: dict[str, Any] = {}
+        reply: dict[str, Any] = {"answers": answers, "outcome": "submitted"}
+        platform = getattr(getattr(self._ctx, "source", None), "platform", None)
+        hint = "" if platform == Platform.LOCAL else f"\n{t('gateway.clarify.skip_hint')}"
+        for entry in questions:
+            question = f'Subagent "{goal}" asks: {entry["question"]}{hint}'
+            raw, answered = self._ask_clarify_question(
+                question, entry["choices"], bool(entry["multi_select"]), rearm=False, subagent=goal)
+            if raw == CANCELLED:
+                reply["outcome"] = "cancelled"
+                break
+            if not answered:
+                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
+                break
+            answers[entry["qid"]] = None if raw == SKIPPED else raw
+        return reply
+
+    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True, subagent: str = "") -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
-        Returns ``(response, answered)``; the caller decides what "no answer" means."""
+        Returns ``(response, answered)``; the caller decides what "no answer" means. A subagent's card
+        (``subagent`` = its goal) leaves this turn's stream and typing alone: the turn may be over."""
         from gateway.run_turn_runner_clarify_delivery import (
             UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, text_fallback_coro)
         from tools import clarify_gateway as clarify_mod
@@ -726,24 +763,25 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             return None if coro is None else self._schedule(coro, "Clarify text fallback failed to schedule")
         entry = clarify_mod.register(
             clarify_id=clarify_id, session_key=session_key, question=question, choices=choices,
-            multi_select=bool(multi_select),
+            multi_select=bool(multi_select), subagent=subagent,
         )
-        # Unlike approval, clarify passes reopen=True so the continuation re-opens a native stream
-        # below the question; if the re-seed fails the consumer degrades to send() automatically.
-        self._close_native_stream_boundary("Clarify", t("gateway.clarify.native_stream_placeholder"), reopen=True)
-        # Pause typing: a "thinking..." status must not obscure the prompt or block an "Other" reply
-        # on platforms that disable input while typing (Slack Assistant).
-        with suppress(Exception):
-            ctx._status_adapter.pause_typing_for_chat(ctx._status_chat_id)
-        # Ordering barrier: flush buffered assistant prose BEFORE the poll, which goes out on a
-        # separate agent-thread-blocking path and would otherwise render ABOVE its own explanation.
-        # Best-effort + short timeout so the agent thread never hangs if the consumer isn't running.
-        flush = getattr(self._stream_consumer(), "flush_pending_sync", None)
-        try:
-            if callable(flush):
-                flush(timeout=3.0)
-        except Exception:
-            logger.debug("Stream-consumer flush before clarify prompt failed", exc_info=True)
+        if not subagent:
+            # Unlike approval, clarify passes reopen=True so the continuation re-opens a native stream
+            # below the question; if the re-seed fails the consumer degrades to send() automatically.
+            self._close_native_stream_boundary("Clarify", t("gateway.clarify.native_stream_placeholder"), reopen=True)
+            # Pause typing: a "thinking..." status must not obscure the prompt or block an "Other" reply
+            # on platforms that disable input while typing (Slack Assistant).
+            with suppress(Exception):
+                ctx._status_adapter.pause_typing_for_chat(ctx._status_chat_id)
+            # Ordering barrier: flush buffered assistant prose BEFORE the poll, which goes out on a
+            # separate agent-thread-blocking path and would otherwise render ABOVE its own explanation.
+            # Best-effort + short timeout so the agent thread never hangs if the consumer isn't running.
+            flush = getattr(self._stream_consumer(), "flush_pending_sync", None)
+            try:
+                if callable(flush):
+                    flush(timeout=3.0)
+            except Exception:
+                logger.debug("Stream-consumer flush before clarify prompt failed", exc_info=True)
         fut = self._schedule(
             self._send_shared_clarify(entry, **send_kwargs),
             "Clarify send failed to schedule",
@@ -1107,6 +1145,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         token = set_current_session_key(session_key)
         from gateway.run_turn_runner_approval_transport import approval_transport
         register_gateway_notify(session_key, approval_transport(self))
+        if session_key:
+            from tools.clarify_gateway import register_subagent_asker
+            register_subagent_asker(session_key, self._background_clarify_ask)
         try:
             run_message = self._native_image_run_message()
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
@@ -1180,10 +1221,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                                               or has_live_for_session(session_key=session_key))
             release_gateway_turn(session_key, self._background_approval_notify if keep else None)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
-            # run (interrupt, completion, gateway shutdown). Idempotent.
+            # run (interrupt, completion, gateway shutdown). Idempotent. A background subagent's question
+            # stays, with the asker that shows the next one, while the chat has live subagents.
             with suppress(Exception):
-                from tools.clarify_gateway import clear_session
-                clear_session(session_key)
+                from tools.clarify_gateway import (
+                    clear_session, has_subagent_pending, unregister_subagent_asker)
+                keep_clarify = keep or has_subagent_pending(session_key)
+                if not keep_clarify:
+                    unregister_subagent_asker(session_key)
+                clear_session(session_key, keep_subagent=keep_clarify)
             reset_current_session_key(token)
 
     def _finish_stream_consumer(self, result, agent_history, stream_consumer):

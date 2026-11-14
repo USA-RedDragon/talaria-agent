@@ -501,7 +501,9 @@ class GatewayInboundMixin(
         steer this caller is about to accept then lands on the unblocked turn.
         """
         from tools import clarify_gateway as _clarify_mod
-        pending = _clarify_mod.get_pending_for_session(session_key, include_choice_prompts=True)
+        # A subagent's question does not own the turn: the turn is not parked in it.
+        pending = _clarify_mod.get_pending_for_session(
+            session_key, include_choice_prompts=True, include_subagent=False)
         if pending is None:
             return False
         released = await self._release_pending_clarify(pending, source)

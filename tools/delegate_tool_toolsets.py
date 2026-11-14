@@ -54,21 +54,25 @@ def _expand_parent_toolsets(parent_toolsets: set) -> set:
         )
     return expanded
 
-def _strip_blocked_tools(toolsets: list[str]) -> list[str]:
+def _blocked_names(allow_clarify: bool = False) -> set:
+    """``DELEGATE_BLOCKED_TOOLS``, less ``clarify`` for a child that may ask the user (tools/delegate_tool_clarify.py)."""
+    return set(DELEGATE_BLOCKED_TOOLS) - ({"clarify"} if allow_clarify else set())
+
+def _strip_blocked_tools(toolsets: list[str], allow_clarify: bool = False) -> list[str]:
     """Remove toolsets whose tools are ALL blocked (derived from DELEGATE_BLOCKED_TOOLS so the two can't drift) plus
     composite toolsets children must never get (``delegation``, ``kanban``)."""
     blocked_toolset_names = {"delegation", "kanban"} | {
         name
         for name in TOOLSETS
         if (resolved_tools := resolve_toolset(name, include_registry=False))
-        and all(tool in DELEGATE_BLOCKED_TOOLS for tool in resolved_tools)
+        and all(tool in _blocked_names(allow_clarify) for tool in resolved_tools)
     }
     return [t for t in toolsets if t not in blocked_toolset_names]
 
-def _blocked_toolsets_for_role(role: str) -> list[str]:
+def _blocked_toolsets_for_role(role: str, allow_clarify: bool = False) -> list[str]:
     """One-tool deny toolsets for the role; passed as ``disabled_toolsets`` so
     blocked names inside mixed bundles are subtracted AFTER composite expansion."""
-    blocked_names = set(DELEGATE_BLOCKED_TOOLS)
+    blocked_names = _blocked_names(allow_clarify)
     if role == "orchestrator":
         blocked_names.discard("delegate_task")
     return sorted(
@@ -76,7 +80,7 @@ def _blocked_toolsets_for_role(role: str) -> list[str]:
     )
 
 def _resolve_child_toolsets(
-    parent_agent, toolsets: Optional[list[str]], effective_role: str
+    parent_agent, toolsets: Optional[list[str]], effective_role: str, allow_clarify: bool = False
 ) -> tuple[list[str], list[str]]:
     """``(enabled_toolsets, disabled_toolsets)`` for a child. Children never gain tools the parent lacks: explicit
     ``toolsets`` are intersected with the parent's (composite-expanded) set, else the parent's enabled set is
@@ -108,7 +112,7 @@ def _resolve_child_toolsets(
         child_toolsets = parent_enabled
     else:
         child_toolsets = sorted(parent_toolsets) or DEFAULT_TOOLSETS
-    child_toolsets = _strip_blocked_tools(child_toolsets)
+    child_toolsets = _strip_blocked_tools(child_toolsets, allow_clarify)
 
     raw_parent_disabled = getattr(parent_agent, "disabled_toolsets", None)
     inherited_disabled = (
@@ -119,6 +123,6 @@ def _resolve_child_toolsets(
         if "delegation" not in child_toolsets:
             child_toolsets.append("delegation")
     child_disabled_toolsets = list(
-        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"])
+        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role, allow_clarify) + ["kanban"])
     )
     return child_toolsets, child_disabled_toolsets

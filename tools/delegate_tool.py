@@ -316,7 +316,11 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, toolsets, effective_role)
+    # A direct child of a chat that can show its question may ask the user (tools/delegate_tool_clarify.py).
+    from tools.delegate_tool_clarify import asking_session_key, child_clarify_callback
+    ask_session_key = asking_session_key(parent_agent, child_depth)
+    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
+        parent_agent, toolsets, effective_role, allow_clarify=bool(ask_session_key))
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
@@ -374,7 +378,8 @@ def _build_child_agent(
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
                     side_agent=True,
                     skip_context_files=True, skip_memory=not child_checkpoint_required,
-                    memory_agent_context="subagent", clarify_callback=None,
+                    memory_agent_context="subagent",
+                    clarify_callback=child_clarify_callback(ask_session_key, goal),
                     thinking_callback=(
                         (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
                         if child_progress_cb else None

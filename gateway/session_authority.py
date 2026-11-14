@@ -1133,6 +1133,15 @@ class SessionAuthority:
             generation = row.runtime_generation if row is not None else 0
             live.controls.register(session_id, route, generation, data, timeout_s=timeout_s, background=True)
 
+    def register_background_clarify(self, session_id, entry, *, timeout_s=None):
+        """A subagent's question: it belongs to the session, not to the running execution (see
+        ``register_background_approval``), so it stays answerable after its parent's turn ended."""
+        live = self.sessions[session_id]
+        with live.event_stream.lock:
+            row = authority_persistence(self).sessions.get(session_id)
+            generation = row.runtime_generation if row is not None else 0
+            live.controls.register_clarify(session_id, generation, entry, timeout_s=timeout_s, background=True)
+
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
         live = self.sessions[session_id]
         with live.event_stream.lock:
@@ -1153,7 +1162,7 @@ class SessionAuthority:
             if type(generation) is not int:
                 raise AuthorityRefusal("stale_generation")
             # A subagent's prompt answers whichever turn (or none) runs now: it was never bound to one.
-            if not (kind == "approval" and isinstance(prompt_id, str) and live.controls.is_background(prompt_id)):
+            if not (isinstance(prompt_id, str) and live.controls.is_background(prompt_id)):
                 self.check_approval_generation(ref.session_id, generation)
             if not isinstance(prompt_id, str) or not prompt_id:
                 raise AuthorityRefusal("invalid_params")

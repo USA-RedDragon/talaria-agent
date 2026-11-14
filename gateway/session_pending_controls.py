@@ -16,7 +16,7 @@ class PendingControls:
         self.pending = PromptTable()  # a prompt leaving it is settled for observers
         self.remote_responders = {}
         # Prompts of subagents: bound to the session, not to the turn that was running when they were raised, so
-        # a background subagent's approval outlives its parent's turn.
+        # a background subagent's approval or question outlives its parent's turn.
         self.background = set()
 
     def is_background(self, prompt_id):
@@ -24,7 +24,7 @@ class PendingControls:
             return prompt_id in self.background
 
     def has_background(self, session_id, generation):
-        """Whether a subagent's approval still waits on this session."""
+        """Whether a subagent's approval or question still waits on this session."""
         with self.events.lock:
             self.snapshot(session_id, generation)
             return bool(self.background & self.pending.keys())
@@ -55,7 +55,7 @@ class PendingControls:
                 self.background.add(prompt_id)
             self.events.publish(session_id, prompt, event_type='approval.request')
 
-    def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
+    def register_clarify(self, session_id, generation, entry, *, timeout_s=None, background=False):
         from gateway.run import _redact_approval_command
         with self.events.lock:
             prompt = {"kind": "clarify", "prompt_id": entry.clarify_id,
@@ -63,9 +63,13 @@ class PendingControls:
                       "question": _redact_approval_command(entry.question),
                       "choices": [_redact_approval_command(c) for c in entry.choices or []],
                       "multi_select": entry.multi_select}
+            if getattr(entry, "subagent", ""):
+                prompt["subagent"] = str(entry.subagent)  # the goal of the subagent that asks
             if timeout_s is not None:
                 prompt["timeout_s"] = timeout_s
             self.pending[entry.clarify_id] = (entry, prompt)
+            if background:
+                self.background.add(entry.clarify_id)
             self.events.publish(session_id, prompt, event_type="clarify.request")
 
     def waiting_kinds(self):

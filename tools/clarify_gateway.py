@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +29,17 @@ class _ClarifyEntry:
     awaiting_text: bool = False  # set when user picked "Other" or clarify is open-ended
     # Who may answer it from a chat (``gateway.approval_actor.clarify_refusal``).
     authority: Optional[dict] = None
+    subagent: str = ""  # goal of the delegate_task child that asks; "" for the chat's own question
 
 
 _lock = threading.RLock()
 _entries: dict[str, _ClarifyEntry] = {}  # clarify_id -> entry (button callbacks)
 _session_index: dict[str, list[str]] = {}  # session_key -> [clarify_id] FIFO (text intercept, cleanup)
+
+# Per-session askers of subagents (session key -> ``asker(questions, goal) -> reply``): how a child's clarify reaches
+# the chat that spawned it. Set by the chat's turn runner while the chat can show a question; a background child
+# outlives the turn that started it, so the turn's end keeps it while the chat has live subagents.
+_subagent_askers: dict[str, Callable[[list, str], dict]] = {}
 
 # Outcomes for typed clarify replies. Gateway cancels the pending prompt on
 # free prose (deadlock break) but keeps it armed for a retryable bad selection.
@@ -47,7 +53,7 @@ CANCELLED = "\x00cancelled"
 
 
 def register(clarify_id: str, session_key: str, question: str, choices: Optional[list[str]],
-             multi_select: bool = False, authority: Optional[dict] = None) -> _ClarifyEntry:
+             multi_select: bool = False, authority: Optional[dict] = None, subagent: str = "") -> _ClarifyEntry:
     """Register a pending clarify request; caller then blocks on ``wait_for_response``.
     Open-ended (no choices) entries start in text mode: the next message IS the response.
     *authority* says who may answer it; default: the current turn's actor, approvers and admins."""
@@ -55,7 +61,8 @@ def register(clarify_id: str, session_key: str, question: str, choices: Optional
         from tools.approval_context import prompt_authority
         authority = prompt_authority()
     entry = _ClarifyEntry(clarify_id, session_key, question, list(choices) if choices else None,
-                          bool(multi_select) and bool(choices), awaiting_text=not bool(choices), authority=authority)
+                          bool(multi_select) and bool(choices), awaiting_text=not bool(choices), authority=authority,
+                          subagent=str(subagent or ""))
     with _lock:
         _entries[clarify_id] = entry
         _session_index.setdefault(session_key, []).append(clarify_id)
@@ -125,14 +132,25 @@ def get_pending(clarify_id: str) -> Optional[_ClarifyEntry]:
         return entry if entry is not None and not entry.event.is_set() else None
 
 
-def get_pending_for_session(session_key: str, *, include_choice_prompts: bool = False) -> Optional[_ClarifyEntry]:
+def _captures_text(entry: _ClarifyEntry, include_choice_prompts: bool, include_subagent: bool = True) -> bool:
+    """Whether a typed message in the chat may answer ``entry``. A subagent's card belongs to the chat, not to a
+    running turn: it takes typed text only once it waits for free text, so a message meant for the idle chat is
+    never read as the answer to a choice card (and never cancels it as prose)."""
+    if entry.subagent:
+        return include_subagent and entry.awaiting_text
+    return include_choice_prompts or entry.awaiting_text
+
+
+def get_pending_for_session(session_key: str, *, include_choice_prompts: bool = False,
+                            include_subagent: bool = True) -> Optional[_ClarifyEntry]:
     """Oldest pending entry awaiting free text (open-ended, or after "Other");
     ``include_choice_prompts=True`` returns the oldest unresolved entry of any kind (user
-    typed at an active choice prompt: resolve it rather than queue a follow-up turn)."""
+    typed at an active choice prompt: resolve it rather than queue a follow-up turn). A subagent's
+    entry counts only while it awaits free text; ``include_subagent=False`` leaves them out."""
     with _lock:
         for cid in _session_index.get(session_key) or []:
             entry = _entries.get(cid)
-            if entry is not None and (include_choice_prompts or entry.awaiting_text):
+            if entry is not None and _captures_text(entry, include_choice_prompts, include_subagent):
                 return entry
         return None
 
@@ -256,26 +274,59 @@ def mark_awaiting_text(clarify_id: str) -> bool:
 
 
 def has_pending(session_key: str) -> bool:
-    """True when this session has at least one pending clarify entry."""
+    """True when this session has at least one pending clarify entry that a typed message may answer."""
     with _lock:
-        return any(_entries.get(cid) is not None for cid in _session_index.get(session_key) or [])
+        return any((e := _entries.get(cid)) is not None and _captures_text(e, True)
+                   for cid in _session_index.get(session_key) or [])
 
 
-def clear_session(session_key: str) -> int:
+def clear_session(session_key: str, *, keep_subagent: bool = False) -> int:
     """Drop every pending clarify for a session (``/new``, shutdown, cached-agent eviction) so
     blocked agent threads don't outlive it; returns how many were cancelled. First-writer-wins: an already-set entry was answered for
     real, so it is dropped but its response preserved. The loop stays inside the lock so a button
     callback cannot slip between pop and check; entries go regardless of state so a cleared
-    session is never resurrected by late callbacks."""
+    session is never resurrected by late callbacks. ``keep_subagent`` (a turn's end) leaves the questions
+    of subagents waiting: a background subagent outlives the turn that started it."""
     with _lock:
         cancelled = 0
-        for entry in (_entries.pop(cid, None) for cid in list(_session_index.pop(session_key, []) or [])):
+        kept: list[str] = []
+        for cid in list(_session_index.pop(session_key, []) or []):
+            entry = _entries.get(cid)
+            if keep_subagent and entry is not None and entry.subagent and not entry.event.is_set():
+                kept.append(cid)
+                continue
+            _entries.pop(cid, None)
             if entry is None or entry.event.is_set():
                 continue
             entry.response = CANCELLED
             entry.event.set()
             cancelled += 1
+        if kept:
+            _session_index[session_key] = kept
     return cancelled
+
+
+def has_subagent_pending(session_key: str) -> bool:
+    """True when a subagent of this session waits on a question."""
+    with _lock:
+        return any((e := _entries.get(cid)) is not None and e.subagent and not e.event.is_set()
+                   for cid in _session_index.get(session_key) or [])
+
+
+def register_subagent_asker(session_key: str, asker: Callable[[list, str], dict]) -> None:
+    """Let the subagents of ``session_key`` ask the user through ``asker(questions, goal)``."""
+    with _lock:
+        _subagent_askers[session_key] = asker
+
+
+def unregister_subagent_asker(session_key: str) -> None:
+    with _lock:
+        _subagent_askers.pop(session_key, None)
+
+
+def get_subagent_asker(session_key: str) -> Optional[Callable[[list, str], dict]]:
+    with _lock:
+        return _subagent_askers.get(session_key)
 
 
 def resolve_clarify_timeout(config: dict) -> int:
