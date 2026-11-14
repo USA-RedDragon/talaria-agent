@@ -15,6 +15,7 @@ import base64
 import contextlib
 import hashlib
 import json
+from tools.approval_guidance import GUIDANCE
 import logging
 import re
 import secrets
@@ -441,7 +442,7 @@ def _consent_error(server_name: str, args: dict) -> Optional[str]:
         return tool_error("The event subscription was blocked: the approval system was unavailable.")
     if answer == "accept":
         return None
-    return tool_error("The user did not approve this event subscription. Do not retry without explicit user direction.")
+    return tool_error("The user did not approve this event subscription." + GUIDANCE)
 
 
 def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, needs_consent: bool = False):

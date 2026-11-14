@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import inspect
 import json
+from tools.approval_guidance import GUIDANCE
 import time
 from contextlib import asynccontextmanager
 from functools import partial
@@ -304,7 +305,7 @@ def _ask_for_call(server_name: str, tool_name: str, charge, booked: Optional[lis
     if over and charge is not None:
         return tool_error(charge.refusal(spent))
     return tool_error(f"The user did not approve running write-capable MCP tool '{tool_name}' on untrusted server "
-                      f"'{server_name}'. The command was NOT run. Do not retry without explicit user direction.")
+                      f"'{server_name}'. The command was NOT run." + GUIDANCE)
 
 
 def _check_circuit_breaker(server_name: str) -> Optional[str]:

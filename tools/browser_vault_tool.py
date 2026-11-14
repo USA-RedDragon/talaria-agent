@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, Optional
 
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
+from tools.approval_guidance import GUIDANCE
 
 logger = logging.getLogger(__name__)
 
@@ -712,7 +713,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         return json.dumps(page)
     if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page.origin):
         return json.dumps({"success": False, "error_type": "payment_declined",
-                           "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
+                           "error": "The user did not confirm filling this payment card." + GUIDANCE})
 
     with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)

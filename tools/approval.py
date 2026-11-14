@@ -38,6 +38,7 @@ from tools.approval_floors import (
     _user_deny_block_result,
 )
 from tools.approval_gateway_wait import _await_gateway_decision
+from tools.approval_guidance import guided
 from tools.approval_provenance import allowlisted_result, preapproved_result
 from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from tools import approval_automode as _automode
@@ -682,14 +683,15 @@ def _denied(message: str, *, pattern_key: str, description: str, outcome: str, n
             **extra) -> dict:
     """Standard non-consent result: the agent must not retry or rephrase. ``user_summary`` is the
     one-line human reading of the same outcome (see ``_user_summary``)."""
-    return {"approved": False, "message": message, "pattern_key": pattern_key,
+    return {"approved": False, "message": guided(message, reason=description), "pattern_key": pattern_key,
             "description": description, "outcome": outcome, "user_consent": False,
             "user_summary": _user_summary(outcome, noun), **extra}
 
 
 def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
     """Non-interactive block (cron / -q / unattended / no-human): no consent keys."""
-    return {"approved": False, "message": message, "pattern_key": pattern_key, "description": description}
+    return {"approved": False, "message": guided(message, reason=description), "pattern_key": pattern_key,
+            "description": description}
 
 
 _SCAN_INCOMPLETE_BLOCK_MESSAGE = (
@@ -874,9 +876,9 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         return None
 
     def block(subject: str) -> dict:
-        return {"approved": False, "message": ctx.block_message(
+        return {"approved": False, "message": guided(ctx.block_message(
             subject, noun="dangerous commands",
-            advice="Find an alternative approach that avoids this command.")}
+            advice="Find an alternative approach that avoids this command."))}
 
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
@@ -1041,8 +1043,8 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
         # Unattended programmatic platforms (webhook/msgraph_webhook/ api_server): respect unattended_mode
         # config. Resolves instantly — never a pending approval nobody can answer (#37284, #87509).
         "approved": False,
-        "message": (f"BLOCKED by smart approval: {description}. The command was assessed as genuinely "
-                    f"dangerous. Do NOT retry.{_denial_breaker_addendum(session_key)}"),
+        "message": guided(f"BLOCKED by smart approval: {description}. The command was assessed as genuinely "
+                          f"dangerous. Do NOT retry.{_denial_breaker_addendum(session_key)}"),
         "smart_denied": True,
     }, True
 
@@ -1219,8 +1221,7 @@ def _provenance_on() -> bool:
         return False
 
 
-_REVIEW_ADVICE = (" If other work does not depend on this action, continue with it. Do NOT retry this action, "
-                  "rephrase it, or reach the same outcome another way; ask the user instead.")
+_REVIEW_ADVICE = " If other work does not depend on this action, continue with it."
 
 
 def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command: str, approval_callback,
@@ -1241,11 +1242,13 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
         _record_denial(session_key)
     if verdict.decision == "block" and verdict.tier == "hard":
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
-                "message": (f"BLOCKED by {verdict.card_text}. This is a hard rule: nothing the user says in chat "
-                            f"clears it.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
+                "message": guided(f"BLOCKED by {verdict.card_text}. This is a hard rule: nothing the user says in "
+                                  f"chat clears it.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}",
+                                  hard=True)}
     if not (is_cli or is_gateway or is_ask):
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
-                "message": f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}"}
+                "message": guided(f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}"
+                                  f"{_denial_breaker_addendum(session_key)}")}
     # The card can grant the clone's source for the chat ("Always allow code from this source in this chat").
     source = verdict.detail.get("fetch_source") or ""
     card_extra = {"grant_source": source} if source and _automode.grant_chat(agent)[0] else {}
@@ -1274,9 +1277,7 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
                                                               "message in the chat"})
     if not result.get("approved"):
         result.update(rule_fields)
-        message = result.get("message") or "BLOCKED."
-        if verdict.card_text not in message:
-            result["message"] = f"{message} (Flagged by {verdict.card_text}.)"
+        result["message"] = guided(result.get("message") or "BLOCKED.", reason=verdict.card_text)
     return result
 
 

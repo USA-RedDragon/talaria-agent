@@ -710,7 +710,9 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
                                               ref.task_id or "default")
         except Exception:
             logger.warning("Smart approval (provenance) review of %s failed; blocking it", ref.name, exc_info=True)
-            block_msg = f"BLOCKED: the smart approval review of {ref.name} failed, so it did not run."
+            from tools.approval_guidance import guided
+            block_msg = guided(f"BLOCKED: the smart approval review of {ref.name} failed, so it did not run.",
+                               reason="the smart approval review could not decide")
     return block_msg, final_args
 
 

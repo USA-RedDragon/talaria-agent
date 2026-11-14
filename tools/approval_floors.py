@@ -15,6 +15,7 @@ import time
 import uuid
 from tools import approval_context as _ctx
 from tools.approval_ansi_c import expand_ansi_c_quotes
+from tools.approval_guidance import guided
 from utils import unlink_files_older_than
 from tools.approval_detection import (
     _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _deny_command_variants)
@@ -46,11 +47,12 @@ def _match_user_deny_rule(command: str) -> str | None:
 
 def _user_deny_block_result(pattern: str) -> dict:
     """Build the standard block result for an ``approvals.deny`` match."""
-    return {"approved": False, "user_deny": True, "message": (
+    return {"approved": False, "user_deny": True, "message": guided(
         f"BLOCKED: this command matches the user-defined deny rule "
         f"'{pattern}' (approvals.deny in config.yaml). It cannot be "
         "executed via the agent — not even with --yolo, /yolo, or "
-        "approvals.mode=off. Do NOT retry or rephrase this command; the user has explicitly forbidden it.")}
+        "approvals.mode=off. Do NOT retry or rephrase this command; the user has explicitly forbidden it.",
+        hard=True)}
 
 
 def _save_blocked_payload(command: str) -> str | None:
@@ -111,16 +113,18 @@ def _hardline_block_result(description: str, command: str = "") -> dict:
         saved = _save_blocked_payload(command) if command else None
         message += _RECOVERY_PREFIX + (f"Your command was saved to {saved} for the user to review. " if saved else "")
         message += _RECOVERY_STEPS
+    if description not in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION):
+        message = guided(message, hard=True)
     return {"approved": False, "hardline": True, "message": message}
 
 
 def _sudo_stdin_block_result(description: str) -> dict:
     """Build the standard block result for sudo stdin guard."""
-    return {"approved": False, "message": (
+    return {"approved": False, "message": guided(
         f"BLOCKED: {description}. "
         "Do not pipe passwords to 'sudo -S' — this is a brute-force "
         "attack vector. Set SUDO_PASSWORD in your .env file if the "
-        "agent needs passwordless sudo, or run the sudo command manually in your own terminal.")}
+        "agent needs passwordless sudo, or run the sudo command manually in your own terminal.", hard=True)}
 
 
 # Shell control characters that make a command compound when they appear OUTSIDE quotes. Inside quotes they are

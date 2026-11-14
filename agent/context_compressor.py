@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+from tools.approval_guidance import NO_WORKAROUND
 import logging
 import sqlite3
 import re
@@ -1909,6 +1910,8 @@ def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> 
         outcome = "BLOCKED, not run"
         if "NOT consented" in error:
             outcome += "; the user did NOT consent, do not retry or reach the same outcome another way"
+        elif NO_WORKAROUND in error:
+            outcome += "; do not work around it, ask the user for explicit authorization"
     else:
         return None
     target = _str_arg(args, "command") or _str_arg(args, "path")

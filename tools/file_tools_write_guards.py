@@ -18,6 +18,7 @@ from pathlib import Path
 from agent.file_safety import deny_key, get_nt_namespace_error
 from hermes_constants import get_hermes_home, named_profile_home
 from tools import file_state
+from tools.approval_guidance import GUIDANCE
 from tools.binary_extensions import (
     has_binary_extension,
     has_opaque_document_extension,
@@ -281,7 +282,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
         "attempt the same edit via another path (terminal, execute_code, "
-        "etc.).")
+        "etc.)." + GUIDANCE)
     timed_out = blocked.format(why="approval prompt timed out without a user response. Silence is not consent.")
     denied = blocked.format(why="was denied by the user.")
 
@@ -396,7 +397,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
         blocked = (
             f"BLOCKED: write to {noun} ({display_targets}) "
             "{why} Do NOT retry it via another path (terminal, execute_code) "
-            "without the user's explicit consent.")
+            "without the user's explicit consent." + GUIDANCE)
 
         try:
             import tools.approval as _approval

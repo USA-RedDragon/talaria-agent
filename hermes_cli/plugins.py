@@ -1323,7 +1323,9 @@ def _resolve_block_from_details(
         # plugin flagged for approval.
         return f"BLOCKED: plugin approval gate failed for {tool_name}"
     if not result.get("approved"):
-        return str(result.get("message") or f"BLOCKED: plugin approval required for {tool_name}")
+        from tools.approval_guidance import guided
+        return guided(str(result.get("message") or f"BLOCKED: plugin approval required for {tool_name}"),
+                      reason=str(details.message or ""))
     return None
 
 
