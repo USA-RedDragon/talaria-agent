@@ -840,9 +840,10 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         if position not in _facade().SYSTEM_PROMPT_SECTION_POSITIONS:
             raise ValueError("system prompt section position must be one of: "
                              + ", ".join(sorted(_facade().SYSTEM_PROMPT_SECTION_POSITIONS)))
-        if (isinstance(max_chars, bool) or not isinstance(max_chars, int)
-                or not 0 < max_chars <= _facade().MAX_SYSTEM_PROMPT_SECTION_CHARS):
-            raise ValueError(f"system prompt section max_chars must be between 1 and {_facade().MAX_SYSTEM_PROMPT_SECTION_CHARS}")
+        ceiling = _facade().system_prompt_section_ceiling(_facade().MAX_SYSTEM_PROMPT_SECTION_CHARS)
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or not 0 < max_chars <= ceiling:
+            raise ValueError(f"system prompt section max_chars must be between 1 and {ceiling} "
+                             "(plugins.max_section_chars raises the limit)")
         existing = self._manager._system_prompt_sections.get(id)
         if existing is not None:
             raise ValueError(f"system prompt section {id!r} is already registered by plugin {existing.plugin!r}")

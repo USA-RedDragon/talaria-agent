@@ -146,9 +146,10 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     exact canonical container emitted by core is accepted — user/project text
     may resemble a frame."""
     from hermes_cli.plugins import (
-        MAX_SYSTEM_PROMPT_SECTION_CHARS, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
-        RenderedPluginSystemPromptSection, format_system_prompt_sections,
+        PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
+        RenderedPluginSystemPromptSection, format_system_prompt_sections, system_prompt_section_ceiling,
     )
+    ceiling = system_prompt_section_ceiling()
     start = prompt.rfind(PLUGIN_SECTIONS_START)
     end = prompt.find(PLUGIN_SECTIONS_END, start + len(PLUGIN_SECTIONS_START)) if start >= 0 else -1
     if end < 0:
@@ -161,7 +162,7 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     for match in _PLUGIN_SECTION_FRAME_RE.finditer(framed):
         content_len = int(match.group("chars"))
         content = framed[match.end() : match.end() + content_len]
-        if content_len > MAX_SYSTEM_PROMPT_SECTION_CHARS or len(content) != content_len:
+        if content_len > ceiling or len(content) != content_len:
             continue
         restored.append(RenderedPluginSystemPromptSection(id=match.group("id"), content=content,
                                                           position="after_memory", plugin="persisted-prompt"))

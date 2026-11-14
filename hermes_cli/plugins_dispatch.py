@@ -104,10 +104,31 @@ DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTION_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTIONS = 32
 MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS = 8_000
+_SECTION_CEILING_HARD_MAX = 200_000
 _SYSTEM_PROMPT_SECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SYSTEM_PROMPT_SECTION_HEADING_PREFIX = "## Plugin Context: "
 PLUGIN_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
 PLUGIN_SECTIONS_END = "<!-- hermes-plugin-sections:end -->"
+
+
+def system_prompt_section_ceiling(floor: int = MAX_SYSTEM_PROMPT_SECTION_CHARS) -> int:
+    """Largest ``max_chars`` one plugin section may ask for: ``plugins.max_section_chars`` (it can only
+    raise the default ``floor``, 4,000; a non-integer or smaller value is ignored)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        plugins_cfg = (load_config_readonly() or {}).get("plugins")
+        value = plugins_cfg.get("max_section_chars") if isinstance(plugins_cfg, dict) else None
+    except Exception:
+        value = None
+    if isinstance(value, int) and not isinstance(value, bool) and value > floor:
+        return min(value, _SECTION_CEILING_HARD_MAX)
+    return floor
+
+
+def system_prompt_sections_total_budget() -> int:
+    """Budget for all sections together: 8,000 by default, the ceiling plus 4,000 once it is raised."""
+    return max(MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS,
+               system_prompt_section_ceiling() + MAX_SYSTEM_PROMPT_SECTION_CHARS)
 
 
 def is_valid_system_prompt_section_id(value: Any) -> bool:
@@ -671,6 +692,7 @@ class PluginDispatchMixin:
         frozen_info = types.MappingProxyType(dict(session_info))
         rendered: list[RenderedPluginSystemPromptSection] = []
         total_chars = len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END) + 2
+        total_budget = system_prompt_sections_total_budget()
         for _section_id, section in sorted(self._system_prompt_sections.items()):
             if len(rendered) >= MAX_SYSTEM_PROMPT_SECTIONS:
                 logger.warning(
@@ -683,11 +705,11 @@ class PluginDispatchMixin:
             rendered_chars = len(format_system_prompt_section(section.id, text))
             if rendered:
                 rendered_chars += 2  # canonical ``\n\n`` separator
-            if total_chars + rendered_chars > MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS:
+            if total_chars + rendered_chars > total_budget:
                 logger.warning(
                     "Plugin system prompt section %s (%s) exceeded the aggregate "
                     "session budget (%d chars) and was skipped", section.id, section.plugin,
-                    MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS)
+                    total_budget)
                 continue
             rendered.append(
                 RenderedPluginSystemPromptSection(
