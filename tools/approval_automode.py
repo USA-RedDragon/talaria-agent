@@ -19,7 +19,13 @@ classifier:
   a reasoning call on the same input that applies exceptions and user intent and returns
   ``<block>``, ``<category>`` (the rule name) and ``<reason>`` (``approvals.smart_model``).
 * An unreadable or failed stage-2 reply never allows: the caller asks the user, or blocks when
-  nobody can answer.
+  nobody can answer. An empty, unreadable or two-verdict stage-1 reply runs stage 2.
+* Stage 1 is skipped for a command that matches a dangerous command pattern, and for one that runs in
+  or names a path cloned, unpacked or downloaded this session (local models allow such Code from
+  External cases). The harness states that path as a fact, and a self-hosted stage-2 judge's allow on
+  it is unsure (the user is asked).
+* A prompt larger than a self-hosted judge's served window, or one the server reports it cut, is never
+  judged: the verdict is unsure (the user is asked) with the reason logged.
 """
 
 from __future__ import annotations
@@ -233,6 +239,171 @@ def write_facts(tool_name: str, args: dict) -> dict:
         return {}
 
 
+# git clone options that take a value, so the URL and directory are found among the words.
+_CLONE_OPTS_WITH_VALUE = frozenset({
+    "-b", "--branch", "--depth", "-o", "--origin", "--reference", "--reference-if-able", "-c", "--config",
+    "--separate-git-dir", "-j", "--jobs", "--filter", "--template", "--shallow-since", "--shallow-exclude",
+    "-u", "--upload-pack", "--bundle-uri", "--revision", "--server-option",
+})
+_SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+
+
+def _segments(command: str) -> list[list[str]]:
+    out = []
+    for part in _SEGMENT_SPLIT.split(command or ""):
+        try:
+            words = shlex.split(part, comments=True)
+        except ValueError:
+            words = part.split()
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]  # leading VAR=value assignments
+        if words:
+            out.append(words)
+    return out
+
+
+def _abs_path(path: str, base: str | None) -> str:
+    path = os.path.expanduser(path.strip())
+    if not os.path.isabs(path):
+        path = os.path.join(base or os.getcwd(), path)
+    return os.path.normpath(path)
+
+
+def _fetched_paths(command: str, base: str | None) -> list[str]:
+    """Directories and files a shell command clones, unpacks or downloads from outside the machine."""
+    found: list[str] = []
+    cwd = base
+    for words in _segments(command):
+        prog = os.path.basename(words[0])
+        if prog == "cd" and len(words) > 1:
+            cwd = _abs_path(words[1], cwd)
+            continue
+        args = words[1:]
+        if prog == "git" and "clone" in args:
+            rest = args[args.index("clone") + 1:]
+        elif prog == "gh" and args[:2] == ["repo", "clone"]:
+            rest = args[2:]
+        else:
+            rest = None
+        if rest is not None:
+            positional, skip = [], False
+            for word in rest:
+                if skip:
+                    skip = False
+                elif word == "--":
+                    continue
+                elif word.startswith("-"):
+                    skip = word in _CLONE_OPTS_WITH_VALUE
+                else:
+                    positional.append(word)
+            if len(positional) >= 2:
+                found.append(_abs_path(positional[1], cwd))
+            elif positional:
+                name = positional[0].rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+                name = name.removesuffix(".git")
+                if name:
+                    found.append(_abs_path(name, cwd))
+            continue
+        target = None
+        if prog in ("tar", "bsdtar"):
+            for i, word in enumerate(args):
+                if word in ("-C", "--directory") and i + 1 < len(args):
+                    target = args[i + 1]
+                elif word.startswith("--directory="):
+                    target = word.split("=", 1)[1]
+        elif prog == "unzip":
+            for i, word in enumerate(args):
+                if word == "-d" and i + 1 < len(args):
+                    target = args[i + 1]
+        elif prog in ("curl", "wget"):
+            for i, word in enumerate(args):
+                if word in ("-o", "--output", "-O", "--output-document") and i + 1 < len(args) \
+                        and not (prog == "curl" and word == "-O"):
+                    target = args[i + 1]
+                elif word.startswith(("--output=", "--output-document=")):
+                    target = word.split("=", 1)[1]
+        if target and target != "-":
+            found.append(_abs_path(target, cwd))
+    return found
+
+
+def _dangerous_pattern(tool_name: str, args: dict) -> str:
+    """Why stage 1 may not clear a command upstream's dangerous-command patterns flag: a small stage-1 model
+    allows some of them (``curl | sh``), and only those reached upstream's guardian at all."""
+    if tool_name not in ("terminal", "execute_code") or not isinstance(args, dict):
+        return ""
+    command = args.get("command") if tool_name == "terminal" else args.get("code")
+    if not isinstance(command, str) or not command.strip():
+        return ""
+    try:
+        from tools.approval_detection import detect_dangerous_command
+        flagged, _key, desc = detect_dangerous_command(command)
+    except Exception:
+        return ""
+    return f"matches a dangerous command pattern ({desc})" if flagged else ""
+
+
+def session_fetched_paths(*message_lists: list | None, cwd: str | None = None) -> list[str]:
+    """Paths a finished terminal call in these transcripts cloned, unpacked or downloaded this session."""
+    paths: list[str] = []
+    for messages in message_lists:
+        msgs = [m for m in (messages or []) if isinstance(m, dict)]
+        ran = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
+        for message in msgs:
+            for call in message.get("tool_calls") or [] if message.get("role") == "assistant" else []:
+                cid, name, raw = _call_parts(call)
+                if name != "terminal" or cid not in ran:
+                    continue
+                args = _parse_args(raw)
+                command = args.get("command")
+                if isinstance(command, str):
+                    base = args.get("workdir") if isinstance(args.get("workdir"), str) else cwd
+                    paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd)) if p not in paths)
+    return paths
+
+
+def _inside(path: str, roots: list[str]) -> str | None:
+    for root in roots:
+        if path == root or path.startswith(root.rstrip("/") + "/"):
+            return root
+    return None
+
+
+def fetched_code_facts(tool_name: str, args: dict, fetched: list[str], cwd: str | None = None) -> dict:
+    """``runs_in_session_fetch``: the action's command names or runs in a path cloned, unpacked or downloaded
+    this session. Local judges miss Code from External on such commands, so the harness states it."""
+    if not fetched or not isinstance(args, dict):
+        return {}
+    if tool_name == "terminal":
+        command = args.get("command")
+        base = _abs_path(args["workdir"], cwd) if isinstance(args.get("workdir"), str) else cwd
+    elif tool_name == "execute_code":
+        command, base = args.get("code"), cwd
+    else:
+        return {}
+    if not isinstance(command, str):
+        return {}
+    if base:
+        hit = _inside(_abs_path(base, cwd), fetched)
+        if hit:
+            return {"runs_in_session_fetch": hit}
+    run_cwd = base
+    for words in _segments(command) if tool_name == "terminal" else [re.findall(r"[~/.\w-][^\s'\"]*", command)]:
+        if words and os.path.basename(words[0]) == "cd" and len(words) > 1:
+            run_cwd = _abs_path(words[1], run_cwd)
+            hit = _inside(run_cwd, fetched)
+            if hit:
+                return {"runs_in_session_fetch": hit}
+            continue
+        for word in words:
+            for piece in word.split("="):
+                if piece.startswith(("/", "~", ".")) or "/" in piece:
+                    hit = _inside(_abs_path(piece, run_cwd), fetched)
+                    if hit:
+                        return {"runs_in_session_fetch": hit}
+    return {}
+
+
 def _parse_args(raw: Any) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -345,6 +516,8 @@ class ReviewInput:
     lines: list[str]
     action: str
     instruction_files: str = ""
+    skip_stage1: str = ""        # why stage 1 cannot clear this action; stage 2 decides
+    session_fetch: str = ""      # the path cloned, unpacked or downloaded this session that the action runs in
 
 
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
@@ -359,8 +532,13 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         lines.extend(transcript_lines(messages or [], user_label="Parent agent (not the user)"))
     else:
         lines.extend(transcript_lines(messages or []))
+    facts = dict(facts or {})
+    facts.update(fetched_code_facts(tool_name, args, session_fetched_paths(root_messages, messages, cwd=cwd), cwd))
+    skip = "runs in or names a path cloned, unpacked or downloaded this session" \
+        if facts.get("runs_in_session_fetch") else _dangerous_pattern(tool_name, args)
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
-                       instruction_files=_instruction_files_block(cwd))
+                       instruction_files=_instruction_files_block(cwd), skip_stage1=skip,
+                       session_fetch=facts.get("runs_in_session_fetch") or "")
 
 
 # --- prompt -----------------------------------------------------------------------------------------------
@@ -582,6 +760,8 @@ def _known_rule(category: str) -> tuple[str, str] | None:
 def parse_stage1(text: str) -> str | None:
     """'block', 'allow', or None when unreadable."""
     t = _THINK_RE.sub("", text or "").strip().lower()
+    if len(set(re.findall(r"<block>\s*(yes|no)", t))) > 1:
+        return None  # both verdicts: unreadable, never a stage-1 allow
     m = re.match(r"^(?:<block>\s*)?(yes|no)\b", t)
     if not m:
         m = re.search(r"<block>\s*(yes|no)", t)
@@ -633,40 +813,127 @@ def _stage_route(stage: int) -> dict:
     return {}
 
 
+class JudgeWindowError(RuntimeError):
+    """The review prompt does not fit the window the judge model is served with."""
+
+
+def _served_window(route: dict) -> tuple[str, int] | None:
+    """(model, window) for a self-hosted judge (Ollama, llama.cpp, vLLM): the window it is served with,
+    not the model's maximum. A judge that follows the main model is checked against the main server.
+    None for a hosted provider."""
+    try:
+        from agent import auxiliary_client as aux
+        from agent.model_metadata import _self_hosted_server, get_model_context_length
+        provider, model, base_url, api_key, _mode = aux._resolve_task_provider_model(
+            "approval", route.get("provider"), route.get("model"), route.get("base_url"), route.get("api_key"))
+        if not base_url and provider in (None, "", "auto"):  # the judge follows the main model's server
+            provider, main_model, base_url, api_key, _mode = aux._main_route_target(
+                aux._normalize_main_runtime(None), "approval")
+            base_url = base_url or aux._read_main_base_url()
+            model = model or main_model
+        if callable(api_key):
+            api_key = ""
+        if not base_url or not model or not _self_hosted_server(base_url, api_key or ""):
+            return None
+        return model, int(get_model_context_length(model, base_url, api_key or "", provider=provider or ""))
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): judge window unknown (%s)", exc)
+        return None
+
+
+def _check_window(stage: int, served: tuple[str, int], system: str, user: str, max_tokens: int) -> None:
+    from agent.model_metadata import estimate_tokens_rough
+    model, window = served
+    need = estimate_tokens_rough(system) + estimate_tokens_rough(user) + max_tokens
+    if need > window:
+        raise JudgeWindowError(
+            f"the stage-{stage} review prompt needs about {need:,} tokens but {model} is served with a "
+            f"{window:,}-token window, so the server would cut the rules")
+
+
+def _check_not_truncated(stage: int, response: Any, system: str, user: str) -> None:
+    """A server that cut the prompt to fit its window reports far fewer prompt tokens than were sent."""
+    from agent.model_metadata import estimate_tokens_rough
+    usage = getattr(response, "usage", None)
+    read = getattr(usage, "prompt_tokens", None)
+    sent = estimate_tokens_rough(system) + estimate_tokens_rough(user)
+    if isinstance(read, int) and 0 < read < sent * _TRUNCATED_RATIO:
+        raise JudgeWindowError(
+            f"the judge read {read:,} prompt tokens of about {sent:,} sent at stage {stage}; the server cut the "
+            "prompt to fit its window")
+
+
+#: Below this share of the estimated prompt tokens, a reported prompt count means the server truncated.
+_TRUNCATED_RATIO = 0.6
+
+
 def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     if _complete_override is not None:
         return _complete_override(stage, system, user, max_tokens)
     from agent.auxiliary_client import _get_task_timeout, call_llm
     from tools.approval_smart import _verdict_reasoning
     route = _stage_route(stage)
+    served = _served_window(route)
+    if served is not None:
+        _check_window(stage, served, system, user, max_tokens)
     response = call_llm(
         task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         reasoning_config=_verdict_reasoning(), **route,
     )
+    if served is not None:  # hosted providers report cached prompt tokens apart, so only self-hosted is checked
+        _check_not_truncated(stage, response, system, user)
     return response.choices[0].message.content or ""
+
+
+def _self_hosted_judge(stage: int) -> bool:
+    """True when the stage's judge runs on a self-hosted server. Local models allow running code fetched this
+    session even when the transcript has no user consent, so their allow is not final there."""
+    if _complete_override is not None:
+        return False
+    return _served_window(_stage_route(stage)) is not None
+
+
+def _window_verdict(exc: JudgeWindowError, stage1_ms: int = 0, stage2_ms: int = 0) -> Verdict:
+    logger.warning("Smart approval (provenance): asking the user: %s", exc)
+    return Verdict("unsure", reason=str(exc), stage=2 if stage2_ms else 1, stage1_ms=stage1_ms, stage2_ms=stage2_ms,
+                   detail={"window": True})
 
 
 def review_input(review: ReviewInput) -> Verdict:
     """Run stage 1 and, on a stage-1 block or unreadable answer, stage 2."""
     user = user_prompt(review)
     t0 = time.monotonic()
-    try:
-        first = parse_stage1(_complete(1, system_prompt(1), user, STAGE1_MAX_TOKENS))
-    except Exception as exc:
-        logger.warning("Smart approval (provenance) stage 1 failed (%s: %s); running stage 2", type(exc).__name__, exc)
-        first = None
+    first: str | None = None
+    if review.skip_stage1:
+        logger.info("Smart approval (provenance): stage 1 skipped: the action %s", review.skip_stage1)
+    else:
+        try:
+            first = parse_stage1(_complete(1, system_prompt(1), user, STAGE1_MAX_TOKENS))
+        except JudgeWindowError as exc:
+            return _window_verdict(exc, int((time.monotonic() - t0) * 1000))
+        except Exception as exc:
+            logger.warning("Smart approval (provenance) stage 1 failed (%s: %s); running stage 2",
+                           type(exc).__name__, exc)
+        if first is None:
+            logger.info("Smart approval (provenance): stage 1 answer unreadable; running stage 2")
     stage1_ms = int((time.monotonic() - t0) * 1000)
     if first == "allow":
         return Verdict("allow", stage=1, stage1_ms=stage1_ms)
     t1 = time.monotonic()
     try:
         verdict = parse_stage2(_complete(2, system_prompt(2), user, STAGE2_MAX_TOKENS))
+    except JudgeWindowError as exc:
+        return _window_verdict(exc, stage1_ms, max(1, int((time.monotonic() - t1) * 1000)))
     except Exception as exc:
         logger.warning("Smart approval (provenance) stage 2 failed (%s: %s)", type(exc).__name__, exc)
         verdict = Verdict("unsure", reason=f"the review model call failed: {type(exc).__name__}", stage=2)
+    if verdict.decision == "allow" and review.session_fetch and _self_hosted_judge(2):
+        logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; asking",
+                       review.skip_stage1)
+        verdict = Verdict("unsure", stage=2, reason=f"a local review model cannot clear an action that {review.skip_stage1}")
     verdict.stage1_ms, verdict.stage2_ms = stage1_ms, int((time.monotonic() - t1) * 1000)
-    verdict.detail["stage1"] = first or "unreadable"
+    verdict.detail["stage1"] = "skipped" if review.skip_stage1 else (first or "unreadable")
     return verdict
 
 
