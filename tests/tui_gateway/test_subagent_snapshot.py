@@ -65,12 +65,14 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
                          owner_transport=transport, owner_session_record={})
     progress = _build_child_progress_callback(0, "owned task",
         SimpleNamespace(tool_progress_callback=lambda *a, **kw: None), subagent_id="child")
-    progress("tool.started", "read_file")
+    progress("tool.started", "read_file", "src/app.py", {"path": "src/app.py"})
     progress("tool.completed", "read_file")
     try:
         snapshot = call("subagent.list")["result"]
         assert [s["subagent_id"] for s in snapshot["subagents"]] == ["child"]
         assert snapshot["subagents"][0]["last_tool"] == "read_file"
+        # A viewer that joins late shows what the tool was given, not only its name.
+        assert snapshot["subagents"][0]["last_preview"] == "src/app.py"
         assert snapshot["delegations"] == []
         assert snapshot["subagents"][0]["tool_count"] == 1
         wire = json.dumps(snapshot)
@@ -324,3 +326,25 @@ def test_list_surfaces_failed_delegations_that_outlived_the_live_roster(runtime)
     assert snapshot["subagents"] == []
     assert [(d["delegation_id"], d["goal"], d["status"]) for d in snapshot["delegations"]] == [
         ("d-mine", "d-mine goal", "error")]
+
+
+def test_snapshot_last_preview_is_cut_and_follows_the_latest_tool(runtime):
+    from tools.delegate_tool_child_run import _register_child
+    from tools.delegate_tool_registry import _unregister_subagent
+    from tools.delegate_tool_progress import _build_child_progress_callback
+
+    server, owner, transport, call = runtime
+    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, model="test")
+    _register_child(child, None, "task", owner_session_id="ui-owner",
+                    owner_transport=transport, owner_session_record=owner)
+    progress = _build_child_progress_callback(0, "task",
+        SimpleNamespace(tool_progress_callback=lambda *a, **kw: None), subagent_id="child")
+    try:
+        progress("tool.started", "terminal", "make test " + "x" * 1000, {})
+        row = call("subagent.list")["result"]["subagents"][0]
+        assert row["last_tool"] == "terminal" and row["last_preview"].startswith("make test x")
+        assert len(row["last_preview"]) <= 403
+        progress("tool.started", "todo", None, {})
+        assert call("subagent.list")["result"]["subagents"][0]["last_preview"] == ""
+    finally:
+        _unregister_subagent("child")

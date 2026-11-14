@@ -45751,6 +45751,18 @@
             "default": null,
             "title": "Last Tool"
           },
+          "last_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Preview"
+          },
           "accepting_steer": {
             "anyOf": [
               {

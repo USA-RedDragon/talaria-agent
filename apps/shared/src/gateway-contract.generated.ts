@@ -2544,6 +2544,7 @@ export interface SubagentSnapshot {
   status?: SubagentStatus | null
   tool_count?: number | null
   last_tool?: string | null
+  last_preview?: string | null
   accepting_steer?: boolean | null
   waiting_on?: string[] | null
   child_session_id?: string | null

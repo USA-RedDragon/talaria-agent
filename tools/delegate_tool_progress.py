@@ -451,6 +451,8 @@ class _ChildProgressRelay:
                 if rec is not None:
                     rec["tool_count"] = self.tool_count
                     rec["last_tool"] = tool_name or ""
+                    # What the tool was given (a terminal's command), so a viewer that joins later can show it.
+                    rec["last_preview"] = _short(preview, 400) if preview else ""
         if self.spinner:
             from agent.display import get_tool_emoji
             line = f"{get_tool_emoji(tool_name or '')} {tool_name}"
