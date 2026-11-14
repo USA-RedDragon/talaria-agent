@@ -1481,14 +1481,15 @@ For a user/plugin policy gate at the same point — keep the agent going with yo
 
 ## Standing Goals (`/goal`)
 
-When a standing goal is active, Hermes judges whether each assistant response satisfies it. If not, it feeds a continuation prompt back into the same session and keeps working until the goal is done, the turn budget is exhausted, or the user pauses/clears it. The turn budget is the real backstop — judge failures fail **open** (continue) so a flaky judge never wedges progress.
+When a standing goal is active, Hermes judges whether each assistant response satisfies it. If not, it feeds a continuation prompt back into the same session and keeps working until the goal is done, it is stuck, or the user pauses/clears it. Stuck detection is the real backstop — judge failures fail **open** (continue) so a flaky judge never wedges progress.
 
 ```yaml
 goals:
-  max_turns: 20   # Max continuation turns before Hermes auto-pauses the goal (default: 20)
+  max_turns: 0    # Turn cap before Hermes auto-pauses the goal (default: 0 = no cap)
+  stuck_turns: 3  # Pause as stuck after N turns with the same judge reason (default: 3, 0 = off)
 ```
 
-`max_turns` caps how many continuation turns a goal can drive before Hermes auto-pauses it and asks the user to `/goal resume`. It protects against judge false negatives (goal actually done but judge says continue) and unbounded model spend on fuzzy or unachievable goals. See [Goals](./features/goals.md) for the full feature.
+`max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: the judge's reason, or a no-tool reply, repeats that many turns in a row. See [Goals](./features/goals.md) for the full feature.
 
 ### API Timeouts
 

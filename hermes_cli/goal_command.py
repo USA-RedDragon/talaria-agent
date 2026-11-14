@@ -151,8 +151,11 @@ def _set(mgr, arg, *, drafting, last_user_message, render, progress):
         contract = contract if not contract.is_empty() else None
     previous = mgr.state.goal if mgr.has_goal() else ""
     state = mgr.set(headline or arg, contract=contract)
-    output = render("gateway.goal.set", "⊙ Goal set ({budget}-turn budget): {goal}",
-                    budget=state.max_turns, goal=state.goal)
+    if state.capped:
+        output = render("gateway.goal.set", "⊙ Goal set ({budget}-turn budget): {goal}",
+                        budget=state.max_turns, goal=state.goal)
+    else:
+        output = render("gateway.goal.set_uncapped", "⊙ Goal set (no turn limit): {goal}", goal=state.goal)
     if previous and previous != state.goal:
         output += f"\n(replaced the previous goal)\n  was: {previous}"
     if state.has_contract():
@@ -167,8 +170,9 @@ def _set(mgr, arg, *, drafting, last_user_message, render, progress):
     else:
         against = " against the contract above" if state.has_contract() else ""
         output += (f"\nAfter each turn, a judge model checks if the goal is done{against}. "
-                   "Hermes keeps working until it is, you pause/clear it, or the budget is "
-                   "exhausted. Use /goal status, /goal show, /goal pause, /goal resume, /goal clear.")
+                   "Hermes keeps working until it is, you pause/clear it, "
+                   + ("or the budget is exhausted" if state.capped else "or it stops making progress")
+                   + ". Use /goal status, /goal show, /goal pause, /goal resume, /goal clear.")
     return GoalCommandResult(output, goals.goal_kick_prompt(state.goal, last_user_message), kickoff=True)
 
 

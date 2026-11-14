@@ -35,7 +35,7 @@ class GatewayGoalsMixin:
 
     # ── /goal — persistent cross-turn goals (Ralph-style loop) ──────────
     def _goal_max_turns_from_config(self) -> int:
-        """Configured /goal turn budget. GatewayRunner.config is a GatewayConfig dataclass, so the
+        """Configured /goal turn cap (0 = no cap). GatewayRunner.config is a GatewayConfig dataclass, so the
         top-level ``goals`` block is only reachable via hermes_cli.config.load_config()."""
         try:
             goals_cfg = (
@@ -47,9 +47,29 @@ class GatewayGoalsMixin:
                 from hermes_cli.config import load_config
 
                 goals_cfg = (load_config() or {}).get("goals") or {}
-            return int(goals_cfg.get("max_turns", 20) or 20)
+            from hermes_cli.goals import max_turns_from_config
+
+            return max_turns_from_config(goals_cfg)
         except Exception:
-            return 20
+            return 0
+
+    def _goal_stuck_turns_from_config(self) -> int:
+        """Configured ``goals.stuck_turns`` (0 = never pause as stuck)."""
+        from hermes_cli.goals import DEFAULT_STUCK_TURNS, stuck_turns_from_config
+
+        try:
+            goals_cfg = (
+                (self.config or {}).get("goals", {})
+                if isinstance(self.config, dict)
+                else getattr(self.config, "goals", {}) or {}
+            )
+            if not goals_cfg:
+                from hermes_cli.config import load_config
+
+                goals_cfg = (load_config() or {}).get("goals") or {}
+            return stuck_turns_from_config(goals_cfg)
+        except Exception:
+            return DEFAULT_STUCK_TURNS
 
     async def _warm_goals_session_db(self, label: str) -> None:
         """Warm the goals SessionDB cache off-loop (best-effort): a cold cache runs the state.db
@@ -94,7 +114,8 @@ class GatewayGoalsMixin:
         def _load():
             from hermes_cli.goals import GoalManager
             max_turns = self._goal_max_turns_from_config()
-            return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns)
+            return lambda sid: GoalManager(
+                session_id=sid, default_max_turns=max_turns, stuck_turns=self._goal_stuck_turns_from_config())
         return await self._manager_for_event(event, "goal", _load)
 
     async def _get_heartbeat_manager_for_event(self, event: MessageEvent):
@@ -322,7 +343,8 @@ class GatewayGoalsMixin:
         def _load():
             from hermes_cli.goals import GoalManager
             max_turns = self._goal_max_turns_from_config()
-            return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns)
+            return lambda sid: GoalManager(
+                session_id=sid, default_max_turns=max_turns, stuck_turns=self._goal_stuck_turns_from_config())
 
         mgr = await self._post_turn_manager(session_entry, "goal continuation", "goals", _load)
         if mgr is None or not mgr.is_active():
@@ -616,7 +638,7 @@ class GatewayGoalsMixin:
         (goal turn count and last turn time) per process; returns True when a turn was queued."""
         from hermes_cli.goals import GoalManager
 
-        if state.status != "active" or state.turns_used >= state.max_turns:
+        if state.status != "active" or state.budget_spent():
             return False
         if now - max(state.last_turn_at or 0.0, state.created_at or 0.0) < GOAL_RESUME_GRACE_S:
             return False
@@ -648,7 +670,9 @@ class GatewayGoalsMixin:
             return False
 
         def _next_prompt():
-            mgr = GoalManager(session_id=sid, default_max_turns=self._goal_max_turns_from_config())
+            mgr = GoalManager(
+                session_id=sid, default_max_turns=self._goal_max_turns_from_config(),
+                stuck_turns=self._goal_stuck_turns_from_config())
             return None if not mgr.is_active() or mgr.is_waiting() else mgr.next_continuation_prompt()
 
         prompt = await self._run_in_executor_with_context(_next_prompt)

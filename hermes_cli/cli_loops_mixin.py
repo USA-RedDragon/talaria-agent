@@ -623,17 +623,22 @@ class CLILoopsMixin:
 
     def _get_goal_manager(self):
         """GoalManager bound to the current session_id (see ``_session_bound_manager``)."""
-        def max_turns():
+        def limits():
             from hermes_cli.config import load_config
+            from hermes_cli.goals import DEFAULT_STUCK_TURNS, max_turns_from_config, stuck_turns_from_config
             try:
                 goals_cfg = (load_config() or {}).get("goals") or {}
-                return int(goals_cfg.get("max_turns", 20) or 20)
-            except Exception:  # health: allow BLE001 -- main's fallback: an unreadable goals config is the 20-turn default
-                return 20
+                return max_turns_from_config(goals_cfg), stuck_turns_from_config(goals_cfg)
+            except Exception:  # health: allow BLE001 -- an unreadable goals config is the default: no cap, stuck after 3
+                return 0, DEFAULT_STUCK_TURNS
 
         def load():
             from hermes_cli.goals import GoalManager
-            return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns())
+
+            def build(sid):
+                max_turns, stuck_turns = limits()
+                return GoalManager(session_id=sid, default_max_turns=max_turns, stuck_turns=stuck_turns)
+            return build
 
         def remote(sid, connection):
             from hermes_cli.gateway_automation import GatewayGoalManager

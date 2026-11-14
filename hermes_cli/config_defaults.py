@@ -1417,12 +1417,15 @@ DEFAULT_CONFIG = {
     # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
     "prefill_messages_file": "",
     # Goals — persistent cross-turn /goal loop: after each turn an aux-model judge checks if the
-    # goal is satisfied, else a continuation prompt re-enters the session until done, budget
-    # exhausted, or paused. Judge failures fail OPEN; the budget is the backstop.
+    # goal is satisfied, else a continuation prompt re-enters the session until done, you pause or
+    # clear it, or it is stuck. Judge failures fail OPEN; stuck detection is the backstop.
     "goals": {
-        # Max continuation turns before auto-pause (/goal resume) — guards against judge false
-        # negatives and unbounded spend.
-        "max_turns": 20,
+        # Turn cap before auto-pause (/goal resume). 0 = no cap: the goal runs until done, stopped
+        # or stuck. A positive value caps every new goal at that many turns.
+        "max_turns": 0,
+        # Pause a goal as stuck when the judge gives substantially the same "not done" reason, or
+        # a turn with no tool call repeats the previous reply, this many turns in a row (0 = never).
+        "stuck_turns": 3,
     },
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially

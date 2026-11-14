@@ -9,6 +9,8 @@ failures are fail-OPEN (``continue``); the turn budget is the backstop.
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +31,15 @@ logger = logging.getLogger(__name__)
 
 # ── Constants & defaults ──────────────────────────────────────────────
 
+# A /goal has no turn budget by default: it runs until the judge says done, the user pauses or clears
+# it, or it is stuck (see ``goals.stuck_turns``). ``goals.max_turns`` > 0 still caps it. 0 = no cap.
+NO_TURN_CAP = 0
+DEFAULT_GOAL_MAX_TURNS = NO_TURN_CAP
+# Kanban goal-mode workers run unattended with nobody to /goal resume them, so they keep a cap.
 DEFAULT_MAX_TURNS = 20
+# Consecutive turns with the same judge reason (or the same idle reply) before the goal pauses as stuck.
+DEFAULT_STUCK_TURNS = 3
+_STUCK_SIMILARITY = 0.92
 DEFAULT_JUDGE_TIMEOUT = 30.0
 # Judge output budget. Reasoning models burn hidden-reasoning tokens before the visible one-line
 # JSON verdict; 200 (the original) reliably truncated it and tripped the auto-pause. 4096 covers
@@ -422,7 +432,7 @@ class GoalState:
     goal: str
     status: str = "active"          # active | paused | done | cleared
     turns_used: int = 0
-    max_turns: int = DEFAULT_MAX_TURNS
+    max_turns: int = DEFAULT_GOAL_MAX_TURNS   # 0 = no cap
     created_at: float = 0.0
     last_turn_at: float = 0.0
     last_verdict: Optional[str] = None        # "done" | "blocked" | "continue" | "wait" | "skipped"
@@ -432,6 +442,12 @@ class GoalState:
     # Tracked separately from parse failures: a broken API key returns 401 every call and must
     # auto-pause instead of burning the budget on an unreachable judge.
     consecutive_transport_failures: int = 0   # judge API/transport errors in a row
+    # Stuck detection: the judge's "not done" reason repeating, or a turn with no tool calls that
+    # repeats the previous reply. Reset by /goal resume.
+    same_reason_streak: int = 0
+    last_reason_norm: str = ""
+    same_reply_streak: int = 0
+    last_reply_hash: str = ""
     # User-added criteria (/subgoal). Both the judge and continuation prompts include them.
     subgoals: list[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
@@ -459,12 +475,14 @@ class GoalState:
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations", "same_reason_streak", "same_reply_streak")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         return cls(
             goal=data.get("goal", ""),
             status=data.get("status", "active"),
-            max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
+            max_turns=max(0, int(data.get("max_turns") or DEFAULT_GOAL_MAX_TURNS)),
+            last_reason_norm=str(data.get("last_reason_norm") or ""),
+            last_reply_hash=str(data.get("last_reply_hash") or ""),
             last_verdict=data.get("last_verdict"),
             last_reason=data.get("last_reason"),
             paused_reason=data.get("paused_reason"),
@@ -486,6 +504,23 @@ class GoalState:
     def render_subgoals_block(self) -> str:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.subgoals, start=1))
+
+    @property
+    def capped(self) -> bool:
+        return self.max_turns > 0
+
+    def budget_spent(self) -> bool:
+        """True only for a goal with an explicit turn cap that has used it up."""
+        return self.max_turns > 0 and self.turns_used >= self.max_turns
+
+    def turns_label(self) -> str:
+        return f"{self.turns_used}/{self.max_turns} turns" if self.capped else f"turn {self.turns_used}"
+
+    def reset_stuck(self) -> None:
+        self.same_reason_streak = 0
+        self.last_reason_norm = ""
+        self.same_reply_streak = 0
+        self.last_reply_hash = ""
 
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
@@ -1098,6 +1133,64 @@ _JUDGE_CONFIG_HINT = (
 )
 
 
+def max_turns_from_config(goals_cfg: Any) -> int:
+    """``goals.max_turns`` as a cap: a positive int caps, anything else (0, None, junk) is no cap."""
+    try:
+        value = int((goals_cfg or {}).get("max_turns") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return NO_TURN_CAP
+    return value if value > 0 else NO_TURN_CAP
+
+
+def stuck_turns_from_config(goals_cfg: Any) -> int:
+    """``goals.stuck_turns``: consecutive same-reason turns before a stuck pause (0 = never)."""
+    try:
+        raw = (goals_cfg or {}).get("stuck_turns")
+        return max(0, int(DEFAULT_STUCK_TURNS if raw is None else raw))
+    except (TypeError, ValueError, AttributeError):
+        return DEFAULT_STUCK_TURNS
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(re.sub(r"[^0-9a-z]+", " ", (text or "").lower()).split())
+
+
+def _same_reason(a: str, b: str) -> bool:
+    """Whether two normalized judge reasons say the same thing. Case, punctuation and spacing are
+    already gone; a near-identical rewording still counts, a reason that names new work does not."""
+    if not a or not b:
+        return False
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= _STUCK_SIMILARITY
+
+
+def _reply_hash(text: str) -> str:
+    norm = _normalize_text(text)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16] if norm else ""
+
+
+def _turn_used_tools(session_id: str) -> Optional[bool]:
+    """Whether the newest turn of ``session_id`` called any tool (None when it cannot be told).
+    Every file change goes through a tool call, so a turn without one changed nothing."""
+    try:
+        db = _get_session_db()
+        if db is None:
+            return None
+        rows = db.get_messages(str(session_id), limit=400, latest=True)
+    except Exception:
+        return None
+    if not rows:
+        return None
+    for msg in reversed(rows):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            return False
+        if role == "tool" or (role == "assistant" and msg.get("tool_calls")):
+            return True
+    return None
+
+
 class GoalManager:
     """Per-session goal state + continuation decisions.
 
@@ -1106,9 +1199,12 @@ class GoalManager:
     canonical user-role message to feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_GOAL_MAX_TURNS,
+                 stuck_turns: int = DEFAULT_STUCK_TURNS):
         self.session_id = session_id
-        self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        # 0 / None = no turn cap; the loop then ends on done, the user, or a stuck pause.
+        self.default_max_turns = max(0, int(default_max_turns or 0))
+        self.stuck_turns = max(0, int(DEFAULT_STUCK_TURNS if stuck_turns is None else stuck_turns))
         self._state: Optional[GoalState] = load_goal(session_id)
 
     def refresh(self) -> None:
@@ -1134,7 +1230,7 @@ class GoalManager:
         s = self._state
         if s is None or s.status == "cleared":
             return "No active goal. Set one with /goal <text>."
-        turns = f"{s.turns_used}/{s.max_turns} turns"
+        turns = s.turns_label()
         sub = f", {len(s.subgoals)} subgoal{'s' if len(s.subgoals) != 1 else ''}" if s.subgoals else ""
         con = ", contract" if self.has_contract() else ""
         gat = f", {len(s.gates)} gate{'s' if len(s.gates) != 1 else ''}" if s.gates else ""
@@ -1187,7 +1283,7 @@ class GoalManager:
             raise ValueError("goal text is empty")
         self._state = GoalState(
             goal=goal, status="active", turns_used=0, created_at=time.time(), last_turn_at=0.0,
-            max_turns=int(max_turns) if max_turns else self.default_max_turns,
+            max_turns=int(max_turns) if max_turns and int(max_turns) > 0 else self.default_max_turns,
             contract=contract if contract is not None else GoalContract(),
         )
         return self._save()
@@ -1213,6 +1309,7 @@ class GoalManager:
         self._state.status = "active"
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
+        self._state.reset_stuck()
         if reset_budget:
             self._state.turns_used = 0
         return self._save()
@@ -1363,7 +1460,7 @@ class GoalManager:
             return _decision(
                 "active", True, prompt, "gate_failed",
                 f"gate failed (exit {exit_code}): $ {gate.command}",
-                f"✗ Quality gate failed ({state.turns_used}/{state.max_turns} turns, "
+                f"✗ Quality gate failed ({state.turns_label()}, "
                 f"attempt {gate.attempts}/{gate.max_retries}): $ {gate.command}",
             )
 
@@ -1493,6 +1590,40 @@ class GoalManager:
             "Use /goal resume to keep going, or /goal clear to stop.",
         )
 
+    def _stuck_pause(self, state: GoalState, what: str, reason: str) -> dict[str, Any]:
+        n = self.stuck_turns
+        return self._pause_decision(
+            f"stuck: {what} {n} turns in a row", "continue", reason,
+            f"⏸ Goal paused — no progress: {what} {n} turns in a row"
+            + (f" ({_truncate(reason, 200)})" if reason else "")
+            + ". Use /goal resume to keep going (after changing course or fixing what blocks it), "
+            "or /goal clear to stop.",
+        )
+
+    def _track_stuck(self, state: GoalState, last_response: str, reason: str, *, judged_ok: bool) -> Optional[dict[str, Any]]:
+        """Update the no-progress streaks for this turn and return a pause decision when stuck.
+        Streak 1: the judge's reason repeating (reworded repeats count). Streak 2: a turn that called
+        no tool and repeated the previous turn's final text."""
+        if self.stuck_turns <= 0:
+            return None
+        norm = _normalize_text(reason) if judged_ok else ""
+        if norm and _same_reason(norm, state.last_reason_norm):
+            state.same_reason_streak = max(state.same_reason_streak, 1) + 1
+        else:
+            state.same_reason_streak = 1 if norm else 0
+        state.last_reason_norm = norm
+        digest = _reply_hash(last_response)
+        if digest and digest == state.last_reply_hash and _turn_used_tools(self.session_id) is False:
+            state.same_reply_streak = max(state.same_reply_streak, 1) + 1
+        else:
+            state.same_reply_streak = 1 if digest else 0
+        state.last_reply_hash = digest
+        if state.same_reason_streak >= self.stuck_turns:
+            return self._stuck_pause(state, "the judge gave the same reason", reason)
+        if state.same_reply_streak >= self.stuck_turns:
+            return self._stuck_pause(state, "the reply repeated with no tool calls", _truncate(last_response, 200))
+        return None
+
     def evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         background_processes: Optional[list[dict[str, Any]]] = None,
@@ -1516,7 +1647,11 @@ class GoalManager:
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).
         gate_decision = self._check_gates()
         if gate_decision is not None:
-            if gate_decision.get("should_continue") and state.turns_used >= state.max_turns:
+            if gate_decision.get("should_continue"):
+                stuck = self._track_stuck(state, last_response, str(gate_decision.get("reason") or ""), judged_ok=True)
+                if stuck is not None:
+                    return stuck
+            if gate_decision.get("should_continue") and state.budget_spent():
                 return self._budget_pause(state, "gate_failed", gate_decision.get("reason", ""), note=" (a quality gate is still failing)")
             return gate_decision
 
@@ -1570,13 +1705,18 @@ class GoalManager:
                 + _JUDGE_CONFIG_HINT.format(provider="openrouter", model="google/gemini-3-flash-preview"),
             )
 
-        if state.turns_used >= state.max_turns:
+        stuck = self._track_stuck(state, last_response, reason, judged_ok=not (parse_failed or transport_failed))
+        if stuck is not None:
+            return stuck
+
+        if state.budget_spent():
             return self._budget_pause(state, "continue", reason)
 
         self._save()
+        progress = f"{state.turns_used}/{state.max_turns}" if state.capped else f"turn {state.turns_used}"
         return _decision(
             "active", True, self.next_continuation_prompt(), "continue", reason,
-            f"↻ Continuing toward goal ({state.turns_used}/{state.max_turns}): {reason}",
+            f"↻ Continuing toward goal ({progress}): {reason}",
         )
 
     def next_continuation_prompt(self) -> Optional[str]:

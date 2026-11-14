@@ -49,14 +49,16 @@ def _max_turns(runner):
     configured = getattr(runner, "_goal_max_turns_from_config", None)
     if configured is not None:
         return configured()
-    from hermes_cli.goals import DEFAULT_MAX_TURNS
-    return DEFAULT_MAX_TURNS
+    from hermes_cli.goals import DEFAULT_GOAL_MAX_TURNS
+    return DEFAULT_GOAL_MAX_TURNS
 
 
 def _manager(runner, kind, target):
     if kind == "goal":
         from hermes_cli.goals import GoalManager
-        return GoalManager(session_id=target, default_max_turns=_max_turns(runner))
+        stuck = getattr(runner, "_goal_stuck_turns_from_config", None)
+        kwargs = {"stuck_turns": stuck()} if stuck is not None else {}
+        return GoalManager(session_id=target, default_max_turns=_max_turns(runner), **kwargs)
     if kind == "loop":
         from hermes_cli.loops import LoopManager
         return LoopManager(session_id=target)

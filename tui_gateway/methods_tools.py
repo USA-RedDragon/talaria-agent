@@ -780,10 +780,11 @@ def _cmd_goal(rid, params, session, name, arg):
         if err:
             return err
         try:
-            max_turns = int((_load_cfg().get("goals") or {}).get("max_turns", 20) or 20)
+            goals_cfg = _load_cfg().get("goals") or {}
+            max_turns, stuck_turns = goals.max_turns_from_config(goals_cfg), goals.stuck_turns_from_config(goals_cfg)
         except Exception:
-            max_turns = 20
-        mgr = goals.GoalManager(session_id=sid_key, default_max_turns=max_turns)
+            max_turns, stuck_turns = 0, goals.DEFAULT_STUCK_TURNS
+        mgr = goals.GoalManager(session_id=sid_key, default_max_turns=max_turns, stuck_turns=stuck_turns)
         from hermes_cli.goal_command import dispatch_goal_command
         result = dispatch_goal_command(
             mgr, arg, authorize_gate=lambda: None,

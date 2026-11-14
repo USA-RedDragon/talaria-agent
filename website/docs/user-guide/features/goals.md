@@ -6,7 +6,7 @@ description: "Set a standing goal and let Hermes keep working across turns until
 
 # Persistent Goals (`/goal`)
 
-`/goal` gives Hermes a standing objective that survives across turns. After every turn a lightweight judge model checks whether the goal is satisfied by the assistant's last response. If not, Hermes automatically feeds a continuation prompt back into the same session and keeps working — until the goal is achieved, you pause or clear it, or the turn budget runs out.
+`/goal` gives Hermes a standing objective that survives across turns. After every turn a lightweight judge model checks whether the goal is satisfied by the assistant's last response. If not, Hermes automatically feeds a continuation prompt back into the same session and keeps working — until the goal is achieved, you pause or clear it, or it is stuck.
 
 It's our take on the **Ralph loop**, directly inspired by [Codex CLI 0.128.0's `/goal`](https://github.com/openai/codex) by Eric Traut (OpenAI). The core idea — keep a goal alive across turns and don't stop until it's achieved — is theirs. The implementation here is independent and adapted to Hermes' architecture.
 
@@ -47,11 +47,11 @@ If you want work on the board, put it there yourself (`hermes kanban create …`
 
 What you'll see:
 
-1. **Goal accepted** — `⊙ Goal set (20-turn budget): <your goal>`
+1. **Goal accepted** — `⊙ Goal set (no turn limit): <your goal>`
 2. **Turn 1 runs** — Hermes starts working as if you'd sent the goal as a normal message.
 3. **Judge runs** — after the turn, the judge model decides `done`, `continue`, or `blocked`.
-4. **Loop fires if needed** — if `continue`, you'll see `↻ Continuing toward goal (1/20): <judge's reason>` and Hermes takes the next step automatically.
-5. **Terminates** — eventually you see either `✓ Goal achieved: <reason>` or `⏸ Goal paused — N/20 turns used`.
+4. **Loop fires if needed** — if `continue`, you'll see `↻ Continuing toward goal (turn 1): <judge's reason>` and Hermes takes the next step automatically.
+5. **Terminates** — eventually you see either `✓ Goal achieved: <reason>` or `⏸ Goal paused — no progress: …`.
 
 ## Commands
 
@@ -190,15 +190,17 @@ The judge is deliberately conservative: it marks a goal `done` only when the res
 
 ### Fail-open semantics
 
-If the judge errors (network blip, malformed response, unavailable aux client), Hermes treats the verdict as `continue` — a broken judge never wedges progress. The **turn budget** is the real backstop.
+If the judge errors (network blip, malformed response, unavailable aux client), Hermes treats the verdict as `continue` — a broken judge never wedges progress. **Stuck detection** is the real backstop.
 
-### Turn budget
+### No turn limit, stuck detection
 
-Default is 20 continuation turns (`goals.max_turns` in `config.yaml`). When the budget is hit, Hermes auto-pauses and tells you exactly how to proceed:
+A goal has no turn budget by default (`goals.max_turns: 0`). It runs until the judge says done, you pause or clear it, or it is stuck. It auto-pauses as stuck when the judge gives substantially the same "not done" reason, or a turn that called no tool repeats the previous reply, `goals.stuck_turns` turns in a row (default 3; 0 turns this off). `/goal resume` continues after a stuck pause:
 
 ```
-⏸ Goal paused — 20/20 turns used. Use /goal resume to keep going, or /goal clear to stop.
+⏸ Goal paused — no progress: the judge gave the same reason 3 turns in a row (...). Use /goal resume to keep going (after changing course or fixing what blocks it), or /goal clear to stop.
 ```
+
+Set `goals.max_turns` to a positive number to also cap every goal at that many turns; at the cap Hermes pauses with `⏸ Goal paused — 20/20 turns used`.
 
 `/goal resume` resets the counter to zero, so you can keep going in measured chunks.
 
@@ -228,10 +230,12 @@ Add to `~/.hermes/config.yaml`:
 
 ```yaml
 goals:
-  # Max continuation turns before Hermes auto-pauses and asks you to
-  # /goal resume. Default 20. Lower this if you want tighter loops;
-  # raise it for long-running refactors.
-  max_turns: 20
+  # Turn cap before Hermes auto-pauses and asks you to /goal resume.
+  # Default 0 = no cap (a goal ends on done, you, or stuck detection).
+  max_turns: 0
+  # Pause as stuck after this many turns in a row with the same judge
+  # reason or the same no-tool reply. 0 = never.
+  stuck_turns: 3
 ```
 
 ### Choosing the judge model
@@ -252,25 +256,25 @@ The judge call is small (~200 output tokens) and runs once per turn, so a cheap 
 ```
 You: /goal Create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number as text
 
-  ⊙ Goal set (20-turn budget): Create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number as text
+  ⊙ Goal set (no turn limit): Create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number as text
 
 Hermes: Creating ~/.hermes/cache/scratch/note_1.txt now.
   💻 echo "1" > ~/.hermes/cache/scratch/note_1.txt   (0.1s)
   I've created ~/.hermes/cache/scratch/note_1.txt with the content "1". I'll continue with the remaining files on the next turn as you specified.
 
-  ↻ Continuing toward goal (1/20): Only 1 of 4 files has been created; 3 files remain.
+  ↻ Continuing toward goal (turn 1): Only 1 of 4 files has been created; 3 files remain.
 
 Hermes: [Continuing toward your standing goal]
   💻 echo "2" > ~/.hermes/cache/scratch/note_2.txt   (0.1s)
   Created ~/.hermes/cache/scratch/note_2.txt. Two more to go.
 
-  ↻ Continuing toward goal (2/20): 2 of 4 files created; 2 remain.
+  ↻ Continuing toward goal (turn 2): 2 of 4 files created; 2 remain.
 
 Hermes: [Continuing toward your standing goal]
   💻 echo "3" > ~/.hermes/cache/scratch/note_3.txt   (0.1s)
   Created ~/.hermes/cache/scratch/note_3.txt.
 
-  ↻ Continuing toward goal (3/20): 3 of 4 files created; 1 remains.
+  ↻ Continuing toward goal (turn 3): 3 of 4 files created; 1 remains.
 
 Hermes: [Continuing toward your standing goal]
   💻 echo "4" > ~/.hermes/cache/scratch/note_4.txt   (0.1s)
@@ -287,7 +291,7 @@ Four turns, one `/goal` invocation, zero "keep going" prompts from you.
 
 No judge is perfect. Two failure modes to watch for:
 
-**False negative — judge says continue when the goal is actually done.** The turn budget catches this. You'll see `⏸ Goal paused` and can `/goal clear` or just send a new message.
+**False negative — judge says continue when the goal is actually done.** Stuck detection catches this when the judge keeps giving the same reason; otherwise `/goal clear`. You'll see `⏸ Goal paused` and can `/goal clear` or just send a new message.
 
 **False positive — judge says done when work remains.** You'll see `✓ Goal achieved` but you know better. Send a follow-up message to continue, or re-set the goal more precisely: `/goal <more specific text>`. The judge's system prompt is deliberately conservative to make false positives rarer than false negatives.
 

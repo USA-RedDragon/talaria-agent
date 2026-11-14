@@ -67,12 +67,14 @@ def _is_successful_goal_turn(result: Any, status: str, raw: Any) -> bool:
 def _active_goal_manager(session: dict):
     """The session's GoalManager when a goal is active, else None."""
     from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import DEFAULT_STUCK_TURNS, max_turns_from_config, stuck_turns_from_config
     try:
-        max_turns = int((_load_cfg().get("goals") or {}).get("max_turns", 20) or 20)
+        goals_cfg = _load_cfg().get("goals") or {}
+        max_turns, stuck_turns = max_turns_from_config(goals_cfg), stuck_turns_from_config(goals_cfg)
     except Exception:
-        max_turns = 20
+        max_turns, stuck_turns = 0, DEFAULT_STUCK_TURNS
     goal_mgr = GoalManager(
-        session_id=str(session.get("session_key") or ""), default_max_turns=max_turns)
+        session_id=str(session.get("session_key") or ""), default_max_turns=max_turns, stuck_turns=stuck_turns)
     return goal_mgr if goal_mgr.is_active() else None
 
 

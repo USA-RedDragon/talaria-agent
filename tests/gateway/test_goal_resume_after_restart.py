@@ -178,3 +178,17 @@ def test_watcher_scans_at_startup_and_queues_the_lost_continuation(goal_env, mon
 
 def test_watcher_is_registered_after_reconnect():
     assert "_goal_resume_watcher" in GatewayRunner._POST_RECONNECT_WATCHERS
+
+
+def test_uncapped_goal_past_twenty_turns_is_resumed(goal_env):
+    """A goal with no turn cap never counts as budget-spent, however many turns it used."""
+    runner, state = _runner(), _set_goal(max_turns=0, turns_used=57)
+    assert state.max_turns == 0
+    assert _fire(runner, state) is True
+    assert len(runner.adapter.fifo) == 1
+
+
+def test_capped_goal_at_its_cap_is_still_left_alone(goal_env):
+    runner, state = _runner(), _set_goal(max_turns=5, turns_used=5)
+    assert _fire(runner, state) is False
+    assert runner.adapter.fifo == []
