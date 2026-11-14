@@ -1063,6 +1063,11 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             with state.runtime_lock:
                 state.is_running = False
                 state.current_prompt_text = ""
+                # A steer the turn never applied (it failed or ended first) is handed back in the result.
+                # Like the hub and the messaging gateway, run it as the next turn rather than drop it.
+                steer = result.get("pending_steer") if isinstance(result, dict) else None
+                if isinstance(steer, str) and steer.strip():
+                    state.queued_prompts.append(steer)
             await self._drain_queued_prompts(state, session_id, conn)
 
         usage = None

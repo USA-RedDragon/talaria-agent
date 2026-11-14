@@ -16,7 +16,7 @@ from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
 from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
-    TrashedIds, TrashedSession,
+    TrashedIds, TrashedSession, RequeuedPrompt,
     ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
@@ -52,7 +52,8 @@ from ._store.sessions import (
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
     get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
     list_sessions_rich, patch_session_model_config, promote_to_session_reset, publish_session_git_metadata,
-    reopen_session, resolve_session_id, retire_undrained_queue_rows, search_sessions, session_count,
+    reopen_session, resolve_session_id, retire_undrained_queue_rows,
+    claim_requeued_prompts, drop_cancelled_queue_rows, has_requeued_prompt, search_sessions, session_count,
     session_count_by_source, session_count_ge, session_lifecycle_statuses, session_unread, set_session_archived,
     set_session_hidden, set_session_pinned, set_session_read, set_session_yolo, touch_session_activity,
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
@@ -520,6 +521,22 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return int(retire_undrained_queue_rows(holder, session_id) or 0)
+
+    def has_requeued_prompt(self, session_id: SessionId) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return has_requeued_prompt(holder, session_id)
+
+    def claim_requeued_prompts(self, session_id: SessionId) -> tuple[RequeuedPrompt, ...]:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            claimed = claim_requeued_prompts(holder, session_id)
+        return tuple(RequeuedPrompt(message_id=int(row_id), content=content) for row_id, content in claimed)
+
+    def drop_cancelled_queue_rows(self, session_id: SessionId) -> int:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return int(drop_cancelled_queue_rows(holder, session_id) or 0)
 
     def promote_to_reset(self, session_id: SessionId, reason: str = END_REASON_SESSION_RESET) -> bool:
         holder = self._store.holder()

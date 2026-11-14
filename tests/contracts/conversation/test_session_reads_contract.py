@@ -49,7 +49,7 @@ def _chain(backend, scope, root: str, tip: str, **root_fields) -> None:
 # ── queued prompt rows ────────────────────────────────────────────────────────
 
 
-def test_retire_undrained_queue_rows_deactivates_marked_user_rows_only(backend, scope_a):
+def test_retire_undrained_queue_rows_replaces_marked_user_rows_at_the_end(backend, scope_a):
     store_a = backend.open(scope_a)
     sid = SessionId("rq-1")
     store_a.sessions.create(_new("rq-1"))
@@ -62,16 +62,33 @@ def test_retire_undrained_queue_rows_deactivates_marked_user_rows_only(backend, 
     ])
     store_a.sessions.end(sid, "tui_close")
     before = store_a.sessions.get(sid)
-    # CONTRACT: the still-active user rows carrying the queued-prompt marker are deactivated and counted; the end stamp is untouched.
+    # CONTRACT: the still-active user rows carrying the queued-prompt marker are deactivated and re-placed, in order, at
+    # the transcript end as unmarked copies carrying the re-placed marker; the end stamp is untouched.
     assert store_a.sessions.retire_undrained_queue_rows(sid) == 2
-    active = [row.content for row in store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))]
-    assert active == ["asked", "answer"]
+    active = store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))
+    assert [row.content for row in active] == ["asked", "answer", "queued one", "queued two"]
+    assert [dict(row.display_metadata or {}) for row in active[2:]] == [{"_requeued_prompt": True}] * 2
     assert store_a.sessions.get(sid).end_reason == "tui_close"
-    # CONTRACT: a deactivation keeps the counters where the inserts put them; a second call finds nothing.
+    # CONTRACT: the copies count as the re-placed messages (the deactivated rows keep their counts); a second call finds nothing.
     after = store_a.sessions.get(sid)
-    assert (after.message_count, after.tool_call_count) == (before.message_count, before.tool_call_count) == (4, 0)
+    assert (after.message_count, before.message_count) == (6, 4)
     assert store_a.sessions.retire_undrained_queue_rows(sid) == 0
+    # CONTRACT: the trailing re-placed run is claimed exactly once, oldest first.
+    assert store_a.sessions.has_requeued_prompt(sid)
+    assert [c.content for c in store_a.sessions.claim_requeued_prompts(sid)] == ["queued one", "queued two"]
+    assert not store_a.sessions.has_requeued_prompt(sid) and store_a.sessions.claim_requeued_prompts(sid) == ()
     assert store_a.sessions.retire_undrained_queue_rows(SessionId("rq-missing")) == 0
+
+
+def test_drop_cancelled_queue_rows_deactivates_marked_user_rows(backend, scope_a):
+    store_a = backend.open(scope_a)
+    sid = SessionId("rq-3")
+    store_a.sessions.create(_new("rq-3"))
+    store_a.messages.append_batch(sid, [_msg("user", "asked", 0), _msg("user", "late", 1, display_metadata={"_queued_prompt": 1})])
+    # CONTRACT: a cancelled queue's accept rows go inactive and are never re-placed.
+    assert store_a.sessions.drop_cancelled_queue_rows(sid) == 1
+    assert store_a.sessions.retire_undrained_queue_rows(sid) == 0
+    assert [row.content for row in store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))] == ["asked"]
 
 
 def test_reopen_retires_undrained_queue_rows_before_clearing_the_end(backend, scope_a):
@@ -81,8 +98,8 @@ def test_reopen_retires_undrained_queue_rows_before_clearing_the_end(backend, sc
     store_a.messages.append_batch(sid, [_msg("user", "asked", 0), _msg("user", "late", 1, display_metadata={"_queued_prompt": 1})])
     store_a.sessions.end(sid, "tui_close")
     store_a.sessions.reopen(sid)
-    # CONTRACT: reopen drops the never-drained prompt and clears the end stamp.
-    assert [row.content for row in store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))] == ["asked"]
+    # CONTRACT: reopen re-places the never-drained prompt at the end and clears the end stamp.
+    assert [row.content for row in store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))] == ["asked", "late"]
     assert store_a.sessions.get(sid).ended_at is None
 
 

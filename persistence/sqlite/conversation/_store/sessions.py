@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional, Sequence
 from session_rules.activity import ActivityProvenance, bound_activity_description, normalize_activity_provenance
 from persistence.sqlite._state.errors import SessionActiveWriteGuardError
 from persistence.sqlite._state.trash import TRASH_PREFIX, not_trashed_sql, soft_delete_enabled
+from persistence.conversation.messages import REQUEUED_PROMPT_METADATA_KEY
 from persistence.sqlite._state.common import _shape_preview
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _sql_json_extract
@@ -472,6 +473,7 @@ def _retire_undrained_queue_rows_conn(holder: StoreHolder, conn, session_id: str
     for _row_id, content, api_content, display_kind, raw_metadata in marked:
         metadata = dict(_decode_display_metadata(raw_metadata) or {})
         metadata.pop(QUEUED_PROMPT_METADATA_KEY, None)
+        metadata[REQUEUED_PROMPT_METADATA_KEY] = True
         copy = {"role": "user", "content": _decode_content(content), "timestamp": time.time()}
         if api_content is not None:
             copy["api_content"] = api_content
@@ -492,6 +494,62 @@ def _retire_undrained_queue_rows_conn(holder: StoreHolder, conn, session_id: str
     finally:
         conn.execute("RELEASE requeue_undrained")
     return len(marked)
+
+
+def _requeued_tail_rows(conn, session_id: str) -> list:
+    """The trailing run of active user rows that still carry the re-placed marker (oldest first).
+    Only the transcript tail counts: once any row follows (the turn's reply, a failed-turn
+    boundary, a later message) the message has been read and must never start a turn again."""
+    from persistence.sqlite.conversation._store.messages import _decode_display_metadata
+    tail = conn.execute(
+        "SELECT id, role, content, display_metadata FROM messages "
+        "WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT 50", (session_id,)).fetchall()
+    rows = []
+    for row in tail:
+        meta = _decode_display_metadata(row[3]) or {}
+        if row[1] != "user" or not meta.get(REQUEUED_PROMPT_METADATA_KEY):
+            break
+        rows.append(row)
+    return list(reversed(rows))
+
+
+def has_requeued_prompt(holder: StoreHolder, session_id: str) -> bool:
+    with holder._read_ctx() as conn:
+        return bool(_requeued_tail_rows(conn, session_id))
+
+
+def claim_requeued_prompts(holder: StoreHolder, session_id: str) -> list:
+    """Claim, exactly once, the re-placed queued prompts at the transcript tail: clears the marker
+    in one transaction (a second caller, or a later restart, finds nothing) and returns
+    ``[(id, content)]`` oldest first. The rows stay active: if the process dies before the
+    started turn writes its own row, the message is still the open tail the next message reads."""
+    from persistence.sqlite.conversation._store.messages import (
+        _decode_content, _decode_display_metadata, _encode_display_metadata)
+
+    def _claim(conn):
+        claimed = []
+        for row_id, _role, content, raw_meta in _requeued_tail_rows(conn, session_id):
+            meta = dict(_decode_display_metadata(raw_meta) or {})
+            meta.pop(REQUEUED_PROMPT_METADATA_KEY, None)
+            conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ?",
+                         (_encode_display_metadata(meta) if meta else None, row_id))
+            claimed.append((row_id, _decode_content(content)))
+        return claimed
+    return holder._execute_write(_claim) or []
+
+
+def drop_cancelled_queue_rows(holder: StoreHolder, session_id: str) -> int:
+    """The user pressed Stop: the in-memory queue is gone, so the accept rows of the prompts it held
+    (still marked as queued) must not be re-placed and run after a restart. Deactivated (kept as
+    history, never deleted), like the drain's early row. Returns how many were dropped."""
+    def _drop(conn):
+        rows = conn.execute(
+            "SELECT id FROM messages WHERE session_id = ? AND role = 'user' AND active = 1 "
+            f"AND COALESCE({_sql_json_extract('display_metadata', '$.' + QUEUED_PROMPT_METADATA_KEY)}, 0) = 1",
+            (session_id,)).fetchall()
+        conn.executemany("UPDATE messages SET active = 0 WHERE id = ?", [(r[0],) for r in rows])
+        return len(rows)
+    return holder._execute_write(_drop) or 0
 
 
 def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:

@@ -846,9 +846,19 @@ def _interrupt_session_turn(
         run_thread_alive = (rt := session.get("_run_thread")) is not None and rt.is_alive()
     with session["history_lock"]:
         session["_turn_cancel_requested"] = True
+        had_queue = bool(session.get("queued_prompt") or session.get("queued_prompts"))
         session["queued_prompt"] = None
         session.pop("queued_prompts", None)
         session["_queued_prompt_generation"] = int(session.get("_queued_prompt_generation", 0)) + 1
+    if had_queue:
+        # The user cancelled these prompts: their accept rows (still marked as queued) must not be re-placed and
+        # started by a restart. Kept as inactive history.
+        try:
+            with _session_db(session) as db:
+                if db is not None:
+                    db.sessions.drop_cancelled_queue_rows(_submit_row_target_key(session))
+        except Exception:
+            logger.debug("dropping the cancelled queue rows failed", exc_info=True)
     if should_interrupt:
         # Sibling of gateway/run_agent_cache.py::_interrupt_and_clear_session: a user-initiated stop of a
         # live TUI/desktop turn is the same "loop is gone" event for plugins holding per-turn external

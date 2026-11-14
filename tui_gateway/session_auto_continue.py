@@ -56,8 +56,95 @@ def _auto_continue_note(prompt: str) -> str:
             f"finish the task. The interrupted request was:]\n\n{prompt}")
 
 
+def _requeued_prompt_pending(session: dict, session_key: str) -> bool:
+    try:
+        with _session_db(session) as db:
+            return bool(db is not None and db.sessions.has_requeued_prompt(session_key))
+    except Exception:
+        logger.debug("requeued-prompt probe failed for %s", session_key, exc_info=True)
+        return False
+
+
+def _maybe_start_requeued_turn(sid: str, session: dict, session_key: str) -> bool:
+    """A restart discards the busy-queue; the never-drained prompt is re-placed at the transcript end
+    (``retire_undrained_queue_rows``) as an open user turn. Left alone it waits for the user's next message,
+    though the user was told it would run. Start its turn once, when the chat is mounted idle.
+
+    Exactly once: the copy's marker is claimed in one DB transaction after the same admission checks the
+    auto-continue turn uses (no running turn, no Stop, the session lease), so a second mount, a sibling
+    backend or a later restart finds nothing to claim. A message that already ran has a reply after it and
+    never counts; a message the user cancelled (Stop) was dropped from the queue rows, so it is never
+    re-placed. Returns whether a turn was scheduled."""
+    if session.get("source") == "bot_room" or session.get("_requeued_turn_scheduled"):
+        return False
+    if not _requeued_prompt_pending(session, session_key):
+        return False
+    session["_requeued_turn_scheduled"] = True
+
+    def kickoff() -> None:
+        rid = f"__requeued_prompt__{int(time.time() * 1000)}"
+        try:
+            _start_agent_build(sid, session)
+            err = _wait_agent(session, rid, timeout=120.0)
+        except Exception:
+            logger.warning("requeued-prompt agent build failed for %s", sid, exc_info=True)
+            err = {"error": {"message": "agent build failed"}}
+        if err:  # nothing claimed: the next mount retries
+            session["_requeued_turn_scheduled"] = False
+            return
+        with session["history_lock"]:
+            if session.get("running") or session.get("_turn_cancel_requested") or session.get("_finalized"):
+                session["_requeued_turn_scheduled"] = False  # the user's own turn wins; it reads the message
+                return
+            session["running"] = True
+            session["last_active"] = time.time()
+        if _ensure_active_session_slot(sid, session) is not None:
+            logger.info("requeued prompt for %s not started: session has another live owner", session_key)
+            with session["history_lock"]:
+                session["running"] = False
+                session["_requeued_turn_scheduled"] = False
+            return
+        claimed: list = []
+        try:
+            with _session_db(session) as db:
+                claimed = list(db.sessions.claim_requeued_prompts(session_key)) if db is not None else []
+            texts = [c.content for c in claimed if isinstance(c.content, str) and c.content.strip()]
+            if not texts:
+                with session["history_lock"]:
+                    session["running"] = False
+                return
+            text = "\n\n".join(texts)
+            # The turn writes its own row at the end (staged, adopted by the turn); the claimed copies are kept
+            # as history, so the transcript holds the message once as an active row.
+            staged = _write_submit_user_row(session, text, None)
+            with _session_db(session) as db:
+                for c in claimed:
+                    db.messages.deactivate_message(_submit_row_target_key(session), c.message_id)
+            with session["history_lock"]:
+                # The hydrated history already ends in the re-placed copy; the turn appends the message itself.
+                hist = session.get("history")
+                while isinstance(hist, list) and hist and isinstance(hist[-1], dict) and hist[-1].get("role") == "user" \
+                        and str(hist[-1].get("content") or "") in texts:
+                    hist.pop()
+                session["_submit_user_row"] = staged
+                if staged is None:
+                    session.pop("_submit_user_row", None)
+            with _session_profile_runtime_scope(session):
+                _emit("message.start", sid)
+                _run_prompt_submit(rid, sid, session, text)
+        except Exception as exc:
+            _notif_log_failure("requeued prompt dispatch failed", exc)
+            _notif_release_turn(session)
+    if _start_session_work(kickoff, name=f"requeued-prompt-{sid}") is None:
+        session["_requeued_turn_scheduled"] = False
+        return False
+    logger.info("requeued prompt turn scheduled for session %s", session_key)
+    return True
+
+
 def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> dict | None:
-    """Kick off a continuation turn for a crash-interrupted session (session.resume cold paths). Returns a descriptor
+    """Kick off a continuation turn for a crash-interrupted session (session.resume cold paths); with no crash
+    marker, start the turn of a queued message a restart re-placed (_maybe_start_requeued_turn). Returns a descriptor
     for the resume payload when scheduled, else None. The turn runs on a background thread after the deferred agent
     build via _run_prompt_submit, so the client that just resumed streams it."""
     # Hosted room turns are recovered by their durable task/lease state machine; generic auto-continue would bypass
@@ -66,6 +153,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
         return None
     home = _session_home(session)
     if (marker := read_turn_marker(home, session_key)) is None:
+        _maybe_start_requeued_turn(sid, session, session_key)
         return None
     if not marker.get("auto_continue", True):
         return None  # The mailbox owns recovery and receipt identity for imported turns.

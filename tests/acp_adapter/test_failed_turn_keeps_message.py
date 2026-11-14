@@ -75,3 +75,22 @@ def test_steer_accepted_during_a_failed_turn_is_handed_back(acp):
     assert result.get("completed") is not True
     assert result.get("pending_steer") == "steer: also bump the version"
     assert not getattr(agent, "_pending_steer", None)  # handed back once, not also left buffered
+
+
+def test_acp_runs_a_handed_back_steer_as_the_next_turn(acp):
+    """The hub and the gateway run ``pending_steer`` as the next turn; ACP dropped it on the floor."""
+    provider, prompt, rows, _db, sid, _conn, server = acp
+    provider.script = [{"finish_reason": "stop", "content": "Hello there."}]
+    prompt("hello")
+    agent = server.session_manager.get_session(sid).agent
+
+    provider.script = _HookedScript(
+        [_fail(), {"finish_reason": "stop", "content": "Bumped."}],
+        hook=lambda: agent.steer("steer: also bump the version") if len(provider.script) == 2 else None)
+    prompt(_QUEUED)
+
+    tail = rows()[-4:]
+    assert ("user", "steer: also bump the version") in tail
+    assert tail[-1] == ("assistant", "Bumped.")
+    state = server.session_manager.get_session(sid)
+    assert state.queued_prompts == []

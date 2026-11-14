@@ -52,6 +52,7 @@ __all__ = [
     "DeclaredScopeIdentity",
     "DeleteManyOutcome",
     "TrashedIds",
+    "RequeuedPrompt",
     "TrashedSession",
     "LiveListingFacts",
     "LiveListingRow",
@@ -633,6 +634,14 @@ class DeclaredScopeIdentity:
     source: str
 
 
+@dataclass(frozen=True, slots=True)
+class RequeuedPrompt:
+    """A re-placed queued prompt claimed to start its turn: its row id and its text content."""
+
+    message_id: int
+    content: JsonValue
+
+
 class TrashedIds(tuple):
     """Ids a delete moved to the trash (``sessions.trash_days``): hidden and restorable, nothing removed. Truthy when it
     trashed anything, like a removed-ids tuple. ``purged`` are the ids the trash's expiry hard-deleted in the same call:
@@ -935,7 +944,19 @@ class SessionRepository(Protocol):
         ...
 
     def retire_undrained_queue_rows(self, session_id: SessionId) -> int:
-        """Deactivate the session's still-active user rows marked as never-drained queued prompts; returns how many. ``ended_at`` is untouched."""
+        """Re-place the session's still-active user rows marked as never-drained queued prompts: each is deactivated and an unmarked copy carrying ``REQUEUED_PROMPT_METADATA_KEY`` is appended at the transcript end, in order; returns how many. ``ended_at`` is untouched."""
+        ...
+
+    def has_requeued_prompt(self, session_id: SessionId) -> bool:
+        """Whether the active transcript ends in a run of user rows carrying ``REQUEUED_PROMPT_METADATA_KEY``."""
+        ...
+
+    def claim_requeued_prompts(self, session_id: SessionId) -> tuple[RequeuedPrompt, ...]:
+        """Claim that trailing run exactly once: the marker is cleared in one transaction (a second caller finds nothing) and the rows are returned oldest first; the rows stay active."""
+        ...
+
+    def drop_cancelled_queue_rows(self, session_id: SessionId) -> int:
+        """Deactivate the session's still-active user rows marked as queued prompts (the user cancelled them); returns how many."""
         ...
 
     def promote_to_reset(self, session_id: SessionId, reason: str = END_REASON_SESSION_RESET) -> bool:

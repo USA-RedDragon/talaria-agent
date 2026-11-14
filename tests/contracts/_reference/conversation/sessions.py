@@ -25,6 +25,7 @@ from persistence import (
     SessionId,
 )
 from persistence.conversation.sessions import (
+    RequeuedPrompt,
     ACTIVITY_PROVENANCE_UNKNOWN,
     END_REASON_COMPRESSION,
     END_REASON_SESSION_RESET,
@@ -73,6 +74,7 @@ _SEAM_FIELDS = ("system_prompt", "display_name", "origin", "transport_profile")
 _UNSET_CREATED = (None, "", "unknown", "local")
 # The display-metadata marker of a busy-queue accept row that never drained.
 _QUEUED_PROMPT_KEY = "_queued_prompt"
+_REQUEUED_PROMPT_KEY = "_requeued_prompt"
 
 
 def _now() -> datetime:
@@ -527,18 +529,59 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         self._unarchive_auto_archived_lineage(table, str(session_id))
 
     def retire_undrained_queue_rows(self, session_id: SessionId) -> int:
+        from dataclasses import replace as _replace
+        from .transcript_store import insert_rows
         scope = self._backend.scope
         transcript = self._transcripts(scope).get(session_id)
-        retired = 0
-        for stored in transcript.rows if transcript is not None else ():
+        copies = []
+        for stored in list(transcript.rows) if transcript is not None else ():
             metadata = stored.message.display_metadata or {}
             if stored.visibility is RowVisibility.ACTIVE and stored.message.role == "user" and metadata.get(_QUEUED_PROMPT_KEY) == 1:
                 # Deactivated like ``deactivate_message``: the counters still include the row.
                 stored.visibility = RowVisibility.REWOUND
                 transcript.counter_skew_messages += 1
                 transcript.counter_skew_tool_calls += len(stored.message.tool_calls)
-                retired += 1
-        return retired
+                meta = {k: v for k, v in metadata.items() if k != _QUEUED_PROMPT_KEY}
+                meta[_REQUEUED_PROMPT_KEY] = True
+                copies.append(_replace(stored.message, display_metadata=meta, timestamp=None, message_uid=None))
+        if copies:
+            insert_rows(_messages_namespace(self._backend, scope), transcript, copies)
+        return len(copies)
+
+    def _requeued_tail(self, session_id: SessionId) -> list:
+        transcript = self._transcripts(self._backend.scope).get(session_id)
+        rows = []
+        for stored in reversed(transcript.rows if transcript is not None else ()):
+            if stored.visibility is not RowVisibility.ACTIVE:
+                continue
+            if stored.message.role != "user" or not (stored.message.display_metadata or {}).get(_REQUEUED_PROMPT_KEY):
+                break
+            rows.append(stored)
+        return list(reversed(rows))
+
+    def has_requeued_prompt(self, session_id: SessionId) -> bool:
+        return bool(self._requeued_tail(session_id))
+
+    def claim_requeued_prompts(self, session_id: SessionId) -> tuple[RequeuedPrompt, ...]:
+        from dataclasses import replace as _replace
+        claimed = []
+        for stored in self._requeued_tail(session_id):
+            meta = {k: v for k, v in (stored.message.display_metadata or {}).items() if k != _REQUEUED_PROMPT_KEY}
+            stored.message = _replace(stored.message, display_metadata=meta or None)
+            claimed.append(RequeuedPrompt(message_id=stored.id, content=stored.message.content))
+        return tuple(claimed)
+
+    def drop_cancelled_queue_rows(self, session_id: SessionId) -> int:
+        transcript = self._transcripts(self._backend.scope).get(session_id)
+        dropped = 0
+        for stored in transcript.rows if transcript is not None else ():
+            if (stored.visibility is RowVisibility.ACTIVE and stored.message.role == "user"
+                    and (stored.message.display_metadata or {}).get(_QUEUED_PROMPT_KEY) == 1):
+                stored.visibility = RowVisibility.REWOUND
+                transcript.counter_skew_messages += 1
+                transcript.counter_skew_tool_calls += len(stored.message.tool_calls)
+                dropped += 1
+        return dropped
 
     def promote_to_reset(self, session_id: SessionId, reason: str = END_REASON_SESSION_RESET) -> bool:
         scope = self._backend.scope

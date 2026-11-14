@@ -23,6 +23,7 @@ __all__ = [
     "CONTENT_REFUSED_NOTICE",
     "DB_PERSISTED_MARKER_KEY",
     "QUEUED_PROMPT_METADATA_KEY",
+    "REQUEUED_PROMPT_METADATA_KEY",
     "AnchoredView",
     "AnchoredWindow",
     "BatchAppendProgress",
@@ -81,6 +82,9 @@ DB_PERSISTED_MARKER_KEY = "_db_persisted"
 
 #: The ``display_metadata`` key marking a user row accepted while a turn was running and not yet drained.
 QUEUED_PROMPT_METADATA_KEY = "_queued_prompt"
+
+#: On the copy a restart re-places at the transcript end: set until the resume path claims it and starts the turn that reads it (``SessionRepository.claim_requeued_prompts``), so a re-placed message starts exactly one turn.
+REQUEUED_PROMPT_METADATA_KEY = "_requeued_prompt"
 
 #: An assistant row's tool-call uid map: each provider call id to its uid, or, for an id a fold of two turns repeated, to the uid of every occurrence in call order.
 ToolCallUids = Mapping[str, str | list[str]]
