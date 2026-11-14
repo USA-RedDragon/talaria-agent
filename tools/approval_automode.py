@@ -53,6 +53,7 @@ STAGE2_MAX_TOKENS = 2048
 _HISTORY_ARG_CHARS = 600
 _ACTION_ARG_CHARS = 8000
 _USER_MESSAGE_CHARS = 4000
+_CLARIFY_QUESTION_CHARS = 600
 _INSTRUCTION_FILE_CHARS = 3000
 
 # Tools that only read. They are never reviewed and are left out of the transcript.
@@ -523,12 +524,70 @@ def _stamp(ts: Any) -> str:
         return ""
 
 
+_CLARIFY_PRUNED = "[clarify] user responded: "  # agent.context_compressor._sum_clarify
+
+
+def _clarify_call_ids(msgs: list) -> set[str]:
+    """Ids of the ``clarify`` calls the assistant made in ``msgs``. Only a tool row that answers one of these
+    can carry a clarify answer: a terminal output, file, page or subagent result that is shaped like one is the
+    result of another call and never counts."""
+    ids: set[str] = set()
+    for message in msgs:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            cid, name, _raw = _call_parts(call)
+            if cid and name == "clarify":
+                ids.add(cid)
+    return ids
+
+
+def clarify_statements(content: Any) -> list[str]:
+    """What the user said in the result of a ``clarify`` call, as the review reads it: one line per answered
+    question with the question and the option chosen (or the words typed under "Other"). Only the gateway's own
+    record counts: ``outcome`` ``submitted`` and a response with status ``answered`` (a timed-out, cancelled,
+    undelivered or skipped question says nothing)."""
+    text = content if isinstance(content, str) else ""
+    if text.startswith(_CLARIFY_PRUNED):  # the compressor's one-line form of an answered clarify result
+        answer = text[len(_CLARIFY_PRUNED):].rstrip("\u2026").strip()
+        return [f"(answering a question the assistant asked) {_cut(answer, _USER_MESSAGE_CHARS)}"] if answer else []
+    try:
+        payload = json.loads(text)
+    except Exception:
+        return []
+    if not isinstance(payload, dict) or payload.get("outcome") != "submitted":
+        return []
+    out: list[str] = []
+    for r in payload.get("responses") or []:
+        if not isinstance(r, dict) or r.get("status") != "answered":
+            continue
+        value = r.get("user_response")
+        values = [str(v) for v in value] if isinstance(value, list) else [str(value)] if value else []
+        values = [v.strip() for v in values if v and v.strip()]
+        if not values:
+            continue
+        offered = r.get("choices_offered")
+        offered = [str(o).strip() for o in offered] if isinstance(offered, list) else []
+        picked = bool(offered) and all(v in offered for v in values)
+        how = "chose" if picked else "typed"
+        question = _cut(str(r.get("question") or "").strip(), _CLARIFY_QUESTION_CHARS)
+        answer = _cut("; ".join(values), _USER_MESSAGE_CHARS)
+        out.append(f'(answering the assistant\'s question "{question}") {how}: {answer}')
+    return out
+
+
 def transcript_lines(messages: list, *, user_label: str = "User") -> list[str]:
-    """Lines for the review from a Hermes message list (OpenAI shape)."""
+    """Lines for the review from a Hermes message list (OpenAI shape).
+
+    An answer the user gave to a ``clarify`` question (the gateway's record in the tool row of a ``clarify``
+    call, delivered through the user's own surface) is the user's statement: it is a ``User`` line with the
+    question and the chosen option, in order with the user's messages, in the chat and in a subagent whose
+    question was routed to the chat."""
     from agent.conversation_compression_scaffolding import user_authored_text
 
     msgs = [m for m in (messages or []) if isinstance(m, dict)]
     ids = _short_ids(msgs)
+    clarify_ids = _clarify_call_ids(msgs)
     results = {m.get("tool_call_id"): m.get("content") for m in msgs if m.get("role") == "tool"}
     lines: list[str] = []
     last_prose: str | None = None
@@ -543,6 +602,12 @@ def transcript_lines(messages: list, *, user_label: str = "User") -> list[str]:
             last_prose = None
             stamp = _stamp(message.get("timestamp")) if user_label == "User" else ""
             lines.append(f"{stamp}{user_label}: " + _cut(text.strip(), _USER_MESSAGE_CHARS))
+        elif role == "tool" and message.get("tool_call_id") in clarify_ids:
+            for statement in clarify_statements(message.get("content")):
+                if last_prose:
+                    lines.append("Assistant: " + _cut(last_prose.strip(), 1500))
+                last_prose = None
+                lines.append(f"{_stamp(message.get('timestamp'))}User: {statement}")
         elif role == "assistant":
             prose = _text_of(message).strip()
             if prose:
