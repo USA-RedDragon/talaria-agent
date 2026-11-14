@@ -45763,6 +45763,21 @@
             "default": null,
             "title": "Accepting Steer"
           },
+          "waiting_on": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Waiting On"
+          },
           "child_session_id": {
             "anyOf": [
               {
@@ -45787,6 +45802,7 @@
         "enum": [
           "queued",
           "running",
+          "waiting",
           "completed",
           "failed",
           "error",

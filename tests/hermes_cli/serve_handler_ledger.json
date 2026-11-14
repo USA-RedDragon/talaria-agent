@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 355
+   "undecided": 356
   },
   "rpc": {
    "authority": 114,
@@ -235,6 +235,7 @@
   {"current_path": "hermes_cli.web_routers.dashboard_ui:post_agent_plugin_disable", "decision": "undecided", "handler": "POST /api/dashboard/agent-plugins/{name:path}/disable", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.dashboard_ui:post_agent_plugin_enable", "decision": "undecided", "handler": "POST /api/dashboard/agent-plugins/{name:path}/enable", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.dashboard_ui:post_agent_plugin_update", "decision": "undecided", "handler": "POST /api/dashboard/agent-plugins/{name:path}/update", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.tools:apply_to_live_chats", "decision": "undecided", "handler": "POST /api/dashboard/apply-live", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.dashboard_ui:post_plugin_visibility", "decision": "undecided", "handler": "POST /api/dashboard/plugins/{name:path}/visibility", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.desktop_plugins:reconcile_desktop_plugins; surface: desktop_plugins", "decision": "undecided", "handler": "POST /api/desktop-plugins/reconcile", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.config_env:reveal_env_var", "decision": "undecided", "handler": "POST /api/env/reveal", "kind": "http", "ref": ""},

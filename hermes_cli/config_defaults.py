@@ -1392,6 +1392,9 @@ DEFAULT_CONFIG = {
         # process_manage handoff does) instead of being killed: tracked, readable and stoppable there, and
         # out of agent-lifecycle cleanup. Only an explicit kill or deleting the parent's session stops them.
         "keep_child_processes": False,
+        # A subagent may end its turn waiting on a background process it handed off with resume_on_exit; Hermes
+        # resumes it when the process exits, or with a timeout notice after this many hours.
+        "max_wait_hours": 24,
         # A subagent that holds agent_send is told it can answer its parent mid-run with
         # agent_send(to="parent", ...), in its system prompt and in each steer sent through delegate_task.
         "parent_reply_guidance": False,

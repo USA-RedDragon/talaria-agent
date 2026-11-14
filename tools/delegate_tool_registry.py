@@ -336,6 +336,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "status": r.get("status"),
             "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),
+            **({"waiting_on": r["waiting_on"]} if r.get("waiting_on") else {}),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
         })
     from tools.delegate_tool_auto_resume import waiting_entries

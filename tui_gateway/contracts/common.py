@@ -192,6 +192,7 @@ class SubagentStatus(WireEnum):
 
     queued = "queued"
     running = "running"
+    waiting = "waiting"
     completed = "completed"
     failed = "failed"
     error = "error"

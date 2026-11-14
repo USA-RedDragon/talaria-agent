@@ -217,7 +217,10 @@ def _registry_progress(child: Any) -> dict[str, Any]:
 
 def _child_state(child: Any) -> dict[str, Any]:
     """What the child reached that only this process knows: its working directory and current session id."""
+    from tools.delegate_tool_wait import state_waits
     state: dict[str, Any] = {"session_id": getattr(child, "session_id", None), **_registry_progress(child)}
+    if waits := state_waits(child):
+        state["waits"] = waits  # the next gateway goes on waiting for these processes
     try:
         from tools.delegate_tool_routes import child_profile_scope
         from tools.terminal_tool import get_session_cwd
@@ -479,6 +482,8 @@ class _ResumedUnit:
         # No stored turn means the child never started its conversation: it starts on its goal.
         child._delegate_resume = {"cwd": spec.get("cwd"), **({"history": history, "message": RESUME_MESSAGE}
                                                               if history else {})}
+        from tools.delegate_tool_wait import restore
+        restore(child, spec.get("waits"))
         return child
 
     def _carry_progress(self, child: Any, spec: dict, history: list) -> None:

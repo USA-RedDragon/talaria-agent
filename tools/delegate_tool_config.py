@@ -191,6 +191,15 @@ def _get_keep_child_processes() -> bool:
     child's teardown kills them and the parent's result lists them as ``orphaned_processes``."""
     return is_truthy_value(_load_config().get("keep_child_processes", False))
 
+def _get_max_wait_hours() -> float:
+    """delegation.max_wait_hours (default 24): the longest a subagent that ended its turn waiting on a background
+    process (``process_manage`` handoff with ``resume_on_exit``) waits before it is resumed with a timeout notice."""
+    try:
+        hours = float(_load_config().get("max_wait_hours", 24))
+    except (TypeError, ValueError):
+        return 24.0
+    return hours if hours > 0 else 24.0
+
 def _get_parent_reply_guidance() -> bool:
     """delegation.parent_reply_guidance (bool, default False): a subagent that holds ``agent_send`` is told it can
     answer its parent mid-run with ``agent_send(to="parent", ...)``, in its system prompt and in each steer the parent

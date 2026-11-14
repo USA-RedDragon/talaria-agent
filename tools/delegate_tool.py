@@ -514,7 +514,13 @@ def _run_single_child(
             # its give-up is the one report). ``unstarted_auto`` keeps the completion silent, ledger included.
             entry = {**_fabricated_entry(task_index, "interrupted", cancelled, child), "unstarted_auto": True}
             return run.settle(run.finish_failed(entry, run.close_steering(), preview=cancelled, summary=cancelled))
-        result, failure_entry, _child_close_deferred = run.await_child()
+        restored = run.restored_wait()
+        if restored is not None:
+            result, failure_entry, _child_close_deferred = restored, None, False
+        else:
+            result, failure_entry, _child_close_deferred = run.await_child()
+        result, failure_entry, _child_close_deferred = run.continue_while_waiting(
+            result, failure_entry, _child_close_deferred)
         if failure_entry is not None:
             return run.settle(failure_entry)
         run.turn_exit_reason = result.get("turn_exit_reason") if isinstance(result, dict) else None

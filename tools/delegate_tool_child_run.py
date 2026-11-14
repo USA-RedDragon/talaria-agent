@@ -992,6 +992,36 @@ class _ChildRun:
         _append_missed_steer(entry, late_steer)
         return self.attach_worktree(entry)
 
+    def restored_wait(self) -> Optional[dict[str, Any]]:
+        """A child the previous gateway stopped while it waited on background processes: its stored conversation
+        stands in for a first round, and it goes straight back to waiting."""
+        from tools.delegate_tool_wait import waits_of
+        resume = getattr(self.child, "_delegate_resume", None)
+        if isinstance(resume, dict) and waits_of(self.child):
+            return {"final_response": "", "completed": True, "interrupted": False, "api_calls": 0,
+                    "messages": list(resume.get("history") or [])}
+        return None
+
+    def continue_while_waiting(self, result, failure_entry, close_deferred):
+        """While the child ended its turn waiting on background processes (``delegate_tool_wait``), keep its unit open
+        and resume its conversation with each process result. A stop while waiting is an interrupted child."""
+        from tools.delegate_tool_wait import await_exit, waits_of
+        child = self.child
+
+        def stopped() -> bool:
+            return (getattr(child, "_interrupt_requested", False) is True
+                    or getattr(child, "_delegate_restart_handoff", False) is True)
+
+        while failure_entry is None and waits_of(child):
+            message = await_exit(child, self.subagent_id, stopped)
+            if message is None:
+                entry = _fabricated_entry(self.task_index, "interrupted", "Stopped while waiting on a background process",
+                                          child, self.elapsed())
+                return None, self.finish_failed(entry, self.close_steering(), preview="Stopped while waiting"), close_deferred
+            result, failure_entry, close_deferred = self.await_child(
+                message=message, history=(result or {}).get("messages"))
+        return result, failure_entry, close_deferred
+
     def close_steering(self) -> Optional[str]:
         """Close steer acceptance (see ``_merge_late_steer``); returns late steer text, if any."""
         return _close_subagent_steering(self.subagent_id, self.child) if self.subagent_id else None
@@ -1034,7 +1064,8 @@ class _ChildRun:
                 warned = True
                 _warn_child_budget(self.child, child_timeout - (deadline - time.monotonic()), child_timeout)
 
-    def await_child(self) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
+    def await_child(self, message: Optional[str] = None, history: Optional[list] = None,
+                    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
         """Run the child's conversation on a daemon worker: ``(result, None, False)`` or ``(None, error_entry,
         close_deferred)`` on timeout/exception.
 
@@ -1072,6 +1103,8 @@ class _ChildRun:
         if handoff.get("history"):
             resume = {"conversation_history": handoff["history"]}
             user_message = handoff["message"]
+        if message is not None:  # woken from a wait: continue this conversation with the process result
+            user_message, resume = message, {"conversation_history": history} if history else {}
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
@@ -1090,6 +1123,7 @@ class _ChildRun:
         # one-shot) turn — and its session lease — forever, since that runtime has no gateway
         # inactivity watchdog (#109749). The configured cap bounds INACTIVITY (see wait_liveness_aware).
         settled = self.heartbeat.settled if self.heartbeat is not None else threading.Event()
+        settled.clear()  # a second round after a wait reuses the heartbeat's event
         future.add_done_callback(lambda _f: settled.set())
         # Set when the stale verdict — not the configured cap — ended the wait; the entry must name that cause.
         stale_after: Optional[float] = None

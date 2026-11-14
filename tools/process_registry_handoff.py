@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 _MAX_HANDOFFS_PER_CHILD = 3
 
@@ -18,6 +18,8 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     with _active_subagents_lock:
         record = _active_subagents.get(str(task_id or ""))
     child = record.get("agent") if record else None
+    if args.get("resume_on_exit"):
+        return _watch_process(session_id, args, str(task_id or ""), child)
     parent_ref = getattr(child, "_delegate_parent_ref", None)
     parent = parent_ref() if callable(parent_ref) else None
     if parent is None:
@@ -44,3 +46,22 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     return {"status": "handed_off", "session_id": session.id, "command": session.command,
             "note": "Your parent now owns this process and will receive its completion; you will not. Mention the handoff "
                     "in your final answer."}
+
+
+def _watch_process(session_id: str, args: dict, task_id: str, child: Any) -> dict:
+    """Subagent-only ``handoff`` with ``resume_on_exit``: keep the process and have Hermes resume the subagent with
+    its result when it exits. The same command handed off twice returns the first watch."""
+    if child is None:
+        return {"error": "resume_on_exit is only available to a running subagent; you are not one."}
+    from tools.delegate_tool_config import _get_max_wait_hours
+    from tools.delegate_tool_wait import WAIT_NOTE, watch
+    from tools.process_registry import process_registry
+    session = process_registry.get(session_id)
+    if session is None or session.exited or session.owner_task_id != task_id:
+        return {"error": f"cannot watch {session_id}: not a running process you own (already exited? read its result "
+                         "with poll/log instead)."}
+    entry = watch(child, session, str(args.get("data") or "").strip(), _get_max_wait_hours())
+    if entry.get("error"):
+        return entry
+    return {"status": "watching" if entry["created"] else "already_watched", "session_id": entry["session_id"],
+            "command": entry["command"], "max_wait_hours": _get_max_wait_hours(), "note": WAIT_NOTE}

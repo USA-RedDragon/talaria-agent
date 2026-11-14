@@ -2680,7 +2680,9 @@ PROCESS_SCHEMA = {
         "submit: submit appends Enter — use it to answer prompts; write "
         "sends raw bytes, no newline. close: EOF stdin. kill: terminate. "
         "handoff (subagents only): transfer a running process you started to your parent agent, which then "
-        "receives its completion; `data` = one sentence on its purpose. Subagent-owned processes are otherwise "
+        "receives its completion; `data` = one sentence on its purpose. With resume_on_exit=true the process stays "
+        "yours instead: end your turn and Hermes wakes you with its exit code and output tail when it exits (waiting "
+        "for hours is fine; do not poll). Subagent-owned processes are otherwise "
         "killed when the subagent finishes and their notifications never reach the parent."
     ),
     "parameters": {
@@ -2712,6 +2714,10 @@ PROCESS_SCHEMA = {
                 "type": "integer",
                 "description": "Max log lines.",
                 "minimum": 1
+            },
+            "resume_on_exit": {
+                "type": "boolean",
+                "description": "handoff (subagents only): keep the process and be resumed with its exit code and output when it exits."
             }
         },
         "required": ["action"]

@@ -249,8 +249,10 @@ def spawn_background_process(
 _SUBAGENT_NOTIFY_NOTE = (
     "You are a subagent: this process's completion notice will NOT reach your parent, and the process is killed when "
     "you finish. Before you finish, either wait for it (process_manage wait), kill it, or hand it to your parent with "
-    "process_manage(action='handoff', session_id=..., data='<purpose>') so the parent receives its completion. For CI "
-    "watchers prefer returning the fact (PR number, SHA) and letting the parent watch."
+    "process_manage(action='handoff', session_id=..., data='<purpose>') so the parent receives its completion. For a "
+    "job that takes hours, call process_manage(action='handoff', session_id=..., data='<purpose>', resume_on_exit=true) "
+    "and end your turn: you are woken with its exit code and output when it exits, and your parent sees you as waiting. "
+    "For CI watchers prefer returning the fact (PR number, SHA) and letting the parent watch."
 )
 
 _YIELDED_NOTE = (
