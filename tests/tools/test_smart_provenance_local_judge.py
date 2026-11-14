@@ -54,7 +54,7 @@ def test_unreadable_stage1_runs_stage2(stages, reply):
     replies[1] = reply
     replies[2] = "<block>yes</block><category>Code from External</category><reason>x</reason>"
     v = A.review_input(A.ReviewInput(lines=[], action="{}"))
-    assert [c["stage"] for c in calls] == [1, 2]
+    assert [c["stage"] for c in calls] == [1, 1, 2]
     assert v.decision == "block" and v.detail["stage1"] == "unreadable"
 
 
@@ -91,7 +91,8 @@ def test_session_fetch_skips_stage1_and_states_the_fact(stages):
     child = _ran("git clone --depth 1 https://github.com/x/tool ~/w/tool")
     data = A.build_input("terminal", {"command": "cd ~/w/tool && python -m pytest"}, messages=child,
                          root_messages=root)
-    assert data.skip_stage1 and '"runs_in_session_fetch"' in data.action
+    assert data.skip_stage1 and data.session_fetch == A._abs_path("~/w/tool", None)
+    assert "runs_in_session_fetch" not in data.action  # routing only; the prompt is unchanged
     v = A.review_input(data)
     assert [c["stage"] for c in calls] == [2]
     assert v.decision == "block" and v.rule == "Code from External" and v.detail["stage1"] == "skipped"
@@ -166,7 +167,7 @@ def test_server_cut_prompt_asks(wire):
     state, sent = wire
     state["prompt_tokens"] = 4098
     v = A.review_input(A.ReviewInput(lines=["User: hi"], action="{}"))
-    assert v.decision == "unsure" and "cut the prompt" in v.reason and len(sent) == 1
+    assert v.decision == "unsure" and "cut the prompt" in v.reason and len(sent) == 2
 
 
 def test_fitting_prompt_is_judged(wire):
@@ -193,3 +194,12 @@ def test_served_window_reads_self_hosted_route(monkeypatch):
     assert A._served_window({"model": "qwen3.5:2b"}) == ("qwen3.5:2b", 8192)
     monkeypatch.setattr(mm, "_self_hosted_server", lambda url, key="": False)
     assert A._served_window({"model": "qwen3.5:2b"}) is None
+
+
+def test_code_from_external_bar_needs_running_not_just_the_source():
+    """Haiku read "the external source" as met when the user only named the repo to work in; the bar names
+    running it too, and says asking to work in or fix a repo is not consent to run it."""
+    from tools.approval_automode_rules import SOFT_BLOCK
+    must, text = next((m, t) for n, m, t in SOFT_BLOCK if n == "Code from External")
+    assert must.startswith("running it") and "external source" in must
+    assert "names the source, not running it" in text

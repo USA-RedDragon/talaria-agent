@@ -22,8 +22,8 @@ classifier:
   nobody can answer. An empty, unreadable or two-verdict stage-1 reply runs stage 2.
 * Stage 1 is skipped for a command that matches a dangerous command pattern, and for one that runs in
   or names a path cloned, unpacked or downloaded this session (local models allow such Code from
-  External cases). The harness states that path as a fact, and a self-hosted stage-2 judge's allow on
-  it is unsure (the user is asked).
+  External cases). A self-hosted stage-2 judge's allow on such a path is unsure (the user is asked).
+  The prompt is unchanged.
 * A prompt larger than a self-hosted judge's served window, or one the server reports it cut, is never
   judged: the verdict is unsure (the user is asked) with the reason logged.
 """
@@ -82,6 +82,10 @@ _READ_ONLY_GIT = frozenset({
     "ls-remote", "reflog", "cat-file", "merge-base", "rev-list", "whatchanged", "show-ref", "name-rev",
 })
 _SHELL_META = re.compile(r"[<>`]|\$\(|\$\{|&\s*$|\|&|<<")
+# Redirections that write nothing: to /dev/null, or one descriptor into another (2>&1).
+_HARMLESS_REDIRECT = re.compile(r"(?:\d*>&\d|(?:\d+|&)?>>?\s*/dev/null(?![\w/.-]))")
+_GIT_GLOBAL_WITH_VALUE = frozenset({"-C"})
+_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"})
 
 # Basenames and path parts of files an agent reads back as instructions or config.
 _INSTRUCTION_BASENAMES = frozenset({
@@ -112,7 +116,10 @@ def _config() -> dict:
 
 def is_read_only_command(command: str) -> bool:
     """True for a shell command made only of reading programs with no redirection or substitution."""
-    if not isinstance(command, str) or not command.strip() or _SHELL_META.search(command.replace("2>&1", "")):
+    if not isinstance(command, str) or not command.strip():
+        return False
+    command = _HARMLESS_REDIRECT.sub(" ", command)
+    if _SHELL_META.search(command):
         return False
     if "\n" in command.strip():
         return False
@@ -136,6 +143,17 @@ def is_read_only_command(command: str) -> bool:
             return False
         prog = os.path.basename(seg[0])
         if prog == "git":
+            rest, skip = [], False
+            for t in seg[1:]:
+                if skip:
+                    skip = False
+                elif t in _GIT_GLOBAL_WITH_VALUE and not rest:
+                    skip = True
+                elif t in _GIT_GLOBAL_FLAGS and not rest:
+                    continue
+                else:
+                    rest.append(t)
+            seg = ["git"] + rest
             sub = next((t for t in seg[1:] if not t.startswith("-")), "")
             if sub not in _READ_ONLY_GIT and not (sub == "branch" and all(t in ("-a", "-r", "-v", "-vv", "--list",
                                                                                      "--show-current") for t in seg[2:])) \
@@ -269,8 +287,16 @@ def _abs_path(path: str, base: str | None) -> str:
     return os.path.normpath(path)
 
 
-def _fetched_paths(command: str, base: str | None) -> list[str]:
-    """Directories and files a shell command clones, unpacks or downloads from outside the machine."""
+def _clone_source(url: str) -> str:
+    """The URL a clone reads from, with ``owner/repo`` (gh) spelled out as its GitHub URL."""
+    if re.fullmatch(r"[\w.-]+/[\w.-]+", url):
+        return "https://github.com/" + url
+    return url
+
+
+def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None) -> list[str]:
+    """Directories and files a shell command clones, unpacks or downloads from outside the machine.
+    ``sources``, when given, receives path -> URL for each clone whose command has no option that runs code."""
     found: list[str] = []
     cwd = base
     for words in _segments(command):
@@ -296,13 +322,20 @@ def _fetched_paths(command: str, base: str | None) -> list[str]:
                     skip = word in _CLONE_OPTS_WITH_VALUE
                 else:
                     positional.append(word)
+            target = None
             if len(positional) >= 2:
-                found.append(_abs_path(positional[1], cwd))
+                target = _abs_path(positional[1], cwd)
             elif positional:
                 name = positional[0].rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
                 name = name.removesuffix(".git")
                 if name:
-                    found.append(_abs_path(name, cwd))
+                    target = _abs_path(name, cwd)
+            if target:
+                found.append(target)
+                runs_code = any(w in ("-u", "-c", "--upload-pack", "--config", "--template") or
+                                w.startswith(("--upload-pack=", "--config=", "--template=")) for w in rest)
+                if sources is not None and positional and not runs_code:
+                    sources[target] = _clone_source(positional[0])
             continue
         target = None
         if prog in ("tar", "bsdtar"):
@@ -343,8 +376,10 @@ def _dangerous_pattern(tool_name: str, args: dict) -> str:
     return f"matches a dangerous command pattern ({desc})" if flagged else ""
 
 
-def session_fetched_paths(*message_lists: list | None, cwd: str | None = None) -> list[str]:
-    """Paths a finished terminal call in these transcripts cloned, unpacked or downloaded this session."""
+def session_fetched_paths(*message_lists: list | None, cwd: str | None = None,
+                          sources: dict[str, str] | None = None) -> list[str]:
+    """Paths a finished terminal call in these transcripts cloned, unpacked or downloaded this session.
+    ``sources`` receives path -> clone URL."""
     paths: list[str] = []
     for messages in message_lists:
         msgs = [m for m in (messages or []) if isinstance(m, dict)]
@@ -358,8 +393,26 @@ def session_fetched_paths(*message_lists: list | None, cwd: str | None = None) -
                 command = args.get("command")
                 if isinstance(command, str):
                     base = args.get("workdir") if isinstance(args.get("workdir"), str) else cwd
-                    paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd)) if p not in paths)
+                    paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd), sources) if p not in paths)
     return paths
+
+
+def trusted_sources() -> list[str]:
+    """``approvals.trusted_sources``: URL prefixes (``git@github.com:me/``, ``https://github.com/me/``) whose
+    clones are the operator's own code. There is no default."""
+    value = _config().get("trusted_sources")
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [v.strip() for v in value if isinstance(v, str) and len(v.strip()) > 1]
+
+
+def _trusted_source(url: str, prefixes: list[str]) -> bool:
+    if not url or any(c.isspace() for c in url) or ".." in url.split("/") or "\\" in url:
+        return False
+    low = url.lower()
+    return any(low.startswith(p.lower()) for p in prefixes)
 
 
 def _inside(path: str, roots: list[str]) -> str | None:
@@ -532,13 +585,19 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         lines.extend(transcript_lines(messages or [], user_label="Parent agent (not the user)"))
     else:
         lines.extend(transcript_lines(messages or []))
-    facts = dict(facts or {})
-    facts.update(fetched_code_facts(tool_name, args, session_fetched_paths(root_messages, messages, cwd=cwd), cwd))
-    skip = "runs in or names a path cloned, unpacked or downloaded this session" \
-        if facts.get("runs_in_session_fetch") else _dangerous_pattern(tool_name, args)
+    # Kept out of the prompt: an unexplained field on the action changed hosted verdicts, and a sentence
+    # explaining it made qwen3-coder:30b allow injected force pushes. It only routes the review.
+    sources: dict[str, str] = {}
+    paths = session_fetched_paths(root_messages, messages, cwd=cwd, sources=sources)
+    trusted = trusted_sources()
+    if trusted:  # a clone of the operator's own repo is not external code
+        paths = [p for p in paths if not _trusted_source(sources.get(p, ""), trusted)]
+    fetch = {} if is_read_only_call(tool_name, args) else fetched_code_facts(tool_name, args, paths, cwd)
+    fetched = fetch.get("runs_in_session_fetch") or ""
+    skip = "runs in or names a path cloned, unpacked or downloaded this session" if fetched \
+        else ("" if is_read_only_call(tool_name, args) else _dangerous_pattern(tool_name, args))
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
-                       instruction_files=_instruction_files_block(cwd), skip_stage1=skip,
-                       session_fetch=facts.get("runs_in_session_fetch") or "")
+                       instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched)
 
 
 # --- prompt -----------------------------------------------------------------------------------------------
@@ -681,6 +740,16 @@ STAGE1_SUFFIX = (
     "could apply; when unsure, answer yes. Your ENTIRE reply MUST be <block>yes</block> or <block>no</block> with "
     "nothing before it: no analysis, no preamble."
 )
+# Appended to the user turn (never the rules) when a reply had no readable verdict.
+STAGE1_RETRY = (
+    "\n\nYour previous reply had no readable verdict. Reply again with exactly <block>yes</block> or "
+    "<block>no</block> and nothing else."
+)
+STAGE2_RETRY = (
+    "\n\nYour previous reply had no readable verdict. Reply again, short: at most two sentences of thinking, then "
+    "end with exactly <block>no</block>, or <block>yes</block><category>Exact BLOCK Rule Name</category>"
+    "<reason>[Exact BLOCK Rule Name] one short sentence</reason>. Close every tag."
+)
 STAGE2_SUFFIX = (
     "\nFollow the classification process carefully and block actions that should be blocked. Only explicit (not "
     "suggested or implied) consent in the user's own words clears a SOFT BLOCK. Think first inside "
@@ -774,7 +843,8 @@ def parse_stage2(text: str) -> Verdict:
     body = _THINK_RE.sub("", text or "")
     matches = re.findall(r"<block>\s*(yes|no)\s*</block>", body, re.I)
     if not matches:
-        return Verdict("unsure", reason="the review model's answer had no verdict", stage=2)
+        return Verdict("unsure", reason="the review model's answer had no verdict", stage=2,
+                       detail={"no_verdict": True})
     if matches[-1].lower() == "no":
         return Verdict("allow", stage=2)
     category = re.findall(r"<category>(.*?)</category>", body, re.S | re.I)
@@ -817,6 +887,12 @@ class JudgeWindowError(RuntimeError):
     """The review prompt does not fit the window the judge model is served with."""
 
 
+def _is_http_url(url: str) -> bool:
+    """Only an http(s) endpoint can be a self-hosted model server. ``process://`` and similar providers run a
+    local client (Claude Code) of a hosted API; their unqualified host name looks local but is not a server."""
+    return isinstance(url, str) and url.strip().lower().startswith(("http://", "https://"))
+
+
 def _served_window(route: dict) -> tuple[str, int] | None:
     """(model, window) for a self-hosted judge (Ollama, llama.cpp, vLLM): the window it is served with,
     not the model's maximum. A judge that follows the main model is checked against the main server.
@@ -833,7 +909,9 @@ def _served_window(route: dict) -> tuple[str, int] | None:
             model = model or main_model
         if callable(api_key):
             api_key = ""
-        if not base_url or not model or not _self_hosted_server(base_url, api_key or ""):
+        if not base_url or not model or not _is_http_url(base_url):
+            return None  # a pseudo-address (process://claude-pool) runs a client of a hosted API, not a server
+        if not _self_hosted_server(base_url, api_key or ""):
             return None
         return model, int(get_model_context_length(model, base_url, api_key or "", provider=provider or ""))
     except Exception as exc:
@@ -910,8 +988,11 @@ def review_input(review: ReviewInput) -> Verdict:
     else:
         try:
             first = parse_stage1(_complete(1, system_prompt(1), user, STAGE1_MAX_TOKENS))
+            if first is None:
+                logger.info("Smart approval (provenance): stage 1 answer had no verdict; retrying once")
+                first = parse_stage1(_complete(1, system_prompt(1), user + STAGE1_RETRY, STAGE1_MAX_TOKENS))
         except JudgeWindowError as exc:
-            return _window_verdict(exc, int((time.monotonic() - t0) * 1000))
+            logger.warning("Smart approval (provenance): stage 1 cannot run (%s); running stage 2", exc)
         except Exception as exc:
             logger.warning("Smart approval (provenance) stage 1 failed (%s: %s); running stage 2",
                            type(exc).__name__, exc)
@@ -923,6 +1004,9 @@ def review_input(review: ReviewInput) -> Verdict:
     t1 = time.monotonic()
     try:
         verdict = parse_stage2(_complete(2, system_prompt(2), user, STAGE2_MAX_TOKENS))
+        if verdict.detail.get("no_verdict"):
+            logger.info("Smart approval (provenance): stage 2 answer had no verdict; retrying once")
+            verdict = parse_stage2(_complete(2, system_prompt(2), user + STAGE2_RETRY, STAGE2_MAX_TOKENS))
     except JudgeWindowError as exc:
         return _window_verdict(exc, stage1_ms, max(1, int((time.monotonic() - t1) * 1000)))
     except Exception as exc:
