@@ -2078,6 +2078,10 @@ DEFAULT_CONFIG = {
         "level": "INFO",       # minimum level for agent.log: DEBUG, INFO, WARNING
         "max_size_mb": 5,      # max size per log file before rotation
         "backup_count": 3,     # rotated backups to keep
+        # Gateway: when its asyncio loop stops answering for this many seconds, write all thread stacks to
+        # logs/stalls/stall-<UTC time>.txt (one per 60 s, newest 50 kept). SIGUSR2 dumps to stalls/sigusr2.txt.
+        "stall_watchdog": True,
+        "stall_watchdog_threshold_seconds": 5,
     },
     # Remote model-catalog manifest: curated OpenRouter / Nous Portal model lists fetched from this
     # URL (falls back to the in-repo snapshot on network failure), so picker lists update without a

@@ -28,11 +28,13 @@ def _handle_admitted_request(req: dict) -> dict | None:
         params, problem = _contracts.validate_params(contract, params)
         if problem is not None:
             return _err(rid, 4000, problem)
+    from gateway import stall_watchdog
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
     token = _current_rpc_method.set(method)
     try:
-        response = fn(rid, params)
+        with stall_watchdog.track_request(method):
+            response = fn(rid, params)
     except ProfileUnavailableError as exc:
         return _err(rid, 4064, str(exc))
     except SessionNotOwned as exc:  # an off-turn transcript writer lost its idle-released chat: nothing written

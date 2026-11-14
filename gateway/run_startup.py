@@ -715,6 +715,7 @@ class GatewayStartupMixin:
             ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
             ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
             ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
+            ("_stall_watchdog", "stop", "stop gateway stall watchdog"),
         ):
             guard = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -917,6 +918,10 @@ class GatewayStartupMixin:
             self._gateway_loop = None
         if self._gateway_loop is not None:
             self._start_loop_liveness_guards(self._gateway_loop)
+            with _log_suppressed(logging.DEBUG, "Failed to start gateway stall watchdog", exc_info=True):
+                if getattr(self, "_stall_watchdog", None) is None:
+                    from gateway import stall_watchdog
+                    self._stall_watchdog = stall_watchdog.start(self._gateway_loop)
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):
