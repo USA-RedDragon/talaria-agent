@@ -62,7 +62,8 @@ def _cause(message, **extra):
 def test_turn_interrupted_by_the_owner_stop_carries_a_named_notice(cause, notice):
     frame = _publish('interrupted', _cause(cause))
     assert frame['status'] == 'interrupted' and frame['warning'] == notice
-    assert 'will not be run again' in notice
+    # The interrupted message stays in context for the next turn: the notice says so, never "send it again".
+    assert 'Your message is kept' in notice and 'again' not in notice
     EVENTS['message.complete'].payload.model_validate({k: frame[k] for k in ('text', 'status', 'warning')})
 
 

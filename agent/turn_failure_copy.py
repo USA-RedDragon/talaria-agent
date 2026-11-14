@@ -15,6 +15,7 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 from agent.error_classifier import FailoverReason
 from agent.stream_max_lifetime import StreamLifetimeExceeded
 from hermes_constants import display_hermes_home
+from session_rules.turns import PARTIAL_FAILED_TURN_NOTICE as _STORE_PARTIAL_NOTICE
 from persistence.conversation.messages import (
     CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_METADATA_KEY, CONTENT_REFUSED_NOTICE,
 )
@@ -56,13 +57,27 @@ def stamp_failure(result: dict[str, Any], reason: str, retryable: bool) -> dict[
 # (``agent/conversation_loop.py::run_conversation``) and the gateway's own writer
 # (``gateway/run_turn.py::_hmwa_close_failed_turn``) say the same thing.
 
+#
+# A failed or system-interrupted turn KEEPS the user's message: the boundary closes the turn but the
+# user row stays in the model's context (the boundary is a separate assistant row, so alternation
+# repair never folds the message into an unrelated one), and the next turn reads it. So the copy
+# never asks the user to send it again. Only a turn the user cancelled (Stop / prompt.cancel) gets
+# the "not processed, send it again" copy: there the user chose to drop it.
 FAILED_TURN_NOTICE = (
+    "This turn stopped before it finished. Your message is kept; I read it with your next message."
+)
+PARTIAL_FAILED_TURN_NOTICE = _STORE_PARTIAL_NOTICE  # one text with the store's discarded-turn closer
+CANCELLED_TURN_NOTICE = (
     "Your request was not processed. Send it again if you still want me to carry it out."
 )
-PARTIAL_FAILED_TURN_NOTICE = (
+CANCELLED_PARTIAL_TURN_NOTICE = (
     "This turn did not complete. Some actions may already have run; verify their effects "
     "before resending."
 )
+# Every boundary text a closer ever wrote, for rows stored before the closers typed them.
+_STORED_BOUNDARY_NOTICES = frozenset({
+    FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, CANCELLED_TURN_NOTICE, CANCELLED_PARTIAL_TURN_NOTICE,
+})
 # A turn no person sent (a cron run, a process completion, a webhook delivery) lost across a gateway
 # restart, or fenced inside the running owner (a lost managed worker): it settles interrupted and is
 # never re-run, so nobody is asked to resend it (#134889 GW-10). Neutral: not every path restarted.
@@ -92,21 +107,22 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
-    if role == "assistant" and isinstance(content, str) and content.strip() in (
-        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+    if role == "assistant" and isinstance(content, str) and (
+        content.strip() in _STORED_BOUNDARY_NOTICES or content.strip() == AUTOMATION_INTERRUPTED_NOTICE
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
 
 
-def failed_turn_notice(turn_messages: Any) -> str:
-    """Boundary copy for a failed turn: never claim "not processed" when a tool may have run."""
+def failed_turn_notice(turn_messages: Any, *, cancelled: bool = False) -> str:
+    """Boundary copy for a failed turn: never claim "not processed" when a tool may have run, and
+    never ask for a resend unless the user cancelled the turn (``cancelled``)."""
     for row in turn_messages or ():
         if isinstance(row, dict) and (
             row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
         ):
-            return PARTIAL_FAILED_TURN_NOTICE
-    return FAILED_TURN_NOTICE
+            return CANCELLED_PARTIAL_TURN_NOTICE if cancelled else PARTIAL_FAILED_TURN_NOTICE
+    return CANCELLED_TURN_NOTICE if cancelled else FAILED_TURN_NOTICE
 
 
 def provider_label_for(provider: Any) -> str:

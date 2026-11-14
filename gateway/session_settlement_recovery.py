@@ -108,10 +108,14 @@ def _publish_completion(authority, live, ref, row, settled, response, captured):
     live.event_stream.publish(ref.session_id, complete)
 
 
-RESTART_INTERRUPT_NOTICE = ('Gateway restarting: this turn was interrupted and will not be run again. '
-                            'Send your message again once Hermes reconnects.')
-SHUTDOWN_INTERRUPT_NOTICE = ('Gateway shutting down: this turn was interrupted and will not be run again. '
-                             'Send your message again once Hermes is back.')
+# The interrupted turn's user row stays in the transcript ahead of this boundary, so the model reads it
+# with the next message: nobody is asked to resend it (the failed-turn copy in agent/turn_failure_copy.py).
+RESTART_INTERRUPT_NOTICE = ('Gateway restarting: this turn stopped before it finished. Some actions may '
+                            'already have run; verify their effects. Your message is kept; I read it with '
+                            'your next message.')
+SHUTDOWN_INTERRUPT_NOTICE = ('Gateway shutting down: this turn stopped before it finished. Some actions may '
+                             'already have run; verify their effects. Your message is kept; I read it with '
+                             'your next message.')
 
 
 def owner_stop_notice(captured, outcome, row=None):

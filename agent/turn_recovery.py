@@ -1423,9 +1423,11 @@ def abort_turn_on_interrupt(
     agent._drop_trailing_empty_response_scaffolding(messages)
     close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
     agent._persist_session(messages, conversation_history)
-    # The turn was stopped, not rebuilt: a pending steer was aimed at this turn's next
-    # tool iteration, which will no longer happen — drop it (hard-cancel semantics).
-    agent.clear_interrupt(hard_cancel=True)
+    # The turn was stopped, not rebuilt. A user Stop drops a pending steer (hard-cancel
+    # semantics: it was aimed at this turn's next tool iteration). Any other interrupt (a new
+    # message, a restart, a watchdog) keeps it: run_conversation hands it back as
+    # ``pending_steer`` and the host runs it as the next turn instead of losing the message.
+    agent.clear_interrupt(hard_cancel=getattr(agent, "_turn_user_cancelled", False) is True)
     return {
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
         "completed": False, "interrupted": True,

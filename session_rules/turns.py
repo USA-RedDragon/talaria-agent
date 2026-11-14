@@ -95,8 +95,8 @@ STEER_DISPLAY_KIND = "steer"
 
 
 PARTIAL_FAILED_TURN_NOTICE = (
-    "This turn did not complete. Some actions may already have run; verify their effects "
-    "before resending."
+    "This turn stopped before it finished. Some actions may already have run; verify their effects. "
+    "Your message is kept; I read it with your next message."
 )
 
 

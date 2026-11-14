@@ -453,23 +453,61 @@ def _end_and_bump(holder: StoreHolder, conn, sql: str, params: tuple, session_id
     return changed
 
 
-def _retire_undrained_queue_rows_conn(conn, session_id: str) -> int:
-    """The still-marked == never-drained accept-row UPDATE (#125577), on a caller's connection."""
-    return conn.execute(
-        "UPDATE messages SET active = 0 "
+def _retire_undrained_queue_rows_conn(holder: StoreHolder, conn, session_id: str) -> int:
+    """Re-place every still-marked (never-drained) accept row at the transcript end, unmarked,
+    on a caller's connection; returns how many were re-placed (#125577)."""
+    from persistence.sqlite.conversation._store.messages import (
+        _append_messages_in_transaction, _decode_content, _decode_display_metadata)
+    marked = conn.execute(
+        "SELECT id, content, api_content, display_kind, display_metadata FROM messages "
         "WHERE session_id = ? AND role = 'user' AND active = 1 "
-        f"AND COALESCE({_sql_json_extract('display_metadata', '$.' + QUEUED_PROMPT_METADATA_KEY)}, 0) = 1",
+        f"AND COALESCE({_sql_json_extract('display_metadata', '$.' + QUEUED_PROMPT_METADATA_KEY)}, 0) = 1 "
+        "ORDER BY id",
         (session_id,),
-    ).rowcount
+    ).fetchall()
+    if not marked:
+        return 0
+    conn.executemany("UPDATE messages SET active = 0 WHERE id = ?", [(row[0],) for row in marked])
+    copies = []
+    for _row_id, content, api_content, display_kind, raw_metadata in marked:
+        metadata = dict(_decode_display_metadata(raw_metadata) or {})
+        metadata.pop(QUEUED_PROMPT_METADATA_KEY, None)
+        copy = {"role": "user", "content": _decode_content(content), "timestamp": time.time()}
+        if api_content is not None:
+            copy["api_content"] = api_content
+        if display_kind is not None:
+            copy["display_kind"] = display_kind
+        if metadata:
+            copy["display_metadata"] = metadata
+        copies.append(copy)
+    # A savepoint keeps the retire atomic with the re-append: if the append is refused (a write
+    # guard, a held compression lock) the rows stay retired as before rather than half-copied.
+    conn.execute("SAVEPOINT requeue_undrained")
+    try:
+        _append_messages_in_transaction(holder, conn, session_id, copies)
+    except Exception:
+        conn.execute("ROLLBACK TO requeue_undrained")
+        logger.warning("re-placing %d never-drained queued prompt(s) of %s failed; they stay retired",
+                       len(copies), session_id, exc_info=True)
+    finally:
+        conn.execute("RELEASE requeue_undrained")
+    return len(marked)
 
 
 def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:
-    """Deactivate busy-queue accept rows that never drained (#125577): a restart discarded the
-    in-memory queue, so nothing re-placed/deactivated the row written at accept time and
-    alternation repair would glue the never-run prompt into the previous turn's user message.
-    The drain's replacement row carries no marker, so still-marked == never drained; a
-    dispatched-then-interrupted turn's row is never marked (its discard is handled in-process,
-    #123532). Deactivated, never deleted — the row stays as history.
+    """Re-place busy-queue accept rows that never drained (#125577): a restart discarded the
+    in-memory queue, so nothing re-placed/deactivated the row written at accept time, and it
+    sits where the queue accepted it, BEFORE the in-flight turn's assistant rows: alternation
+    repair would glue the never-run prompt into the previous turn's user message, which the
+    model reads as already answered. The drain's replacement row carries no marker, so
+    still-marked == never drained; a dispatched-then-interrupted turn's row is never marked
+    (its discard is handled in-process, #123532).
+
+    The row used to be retired outright, which silently dropped a message the user was told
+    would run. Now the early row is deactivated (kept as history, never deleted) and an
+    unmarked copy is appended at the transcript END: the prompt is an open user turn the next
+    turn reads (an auto-continue retry or the user's next message folds it in), so the user
+    never has to send it again.
 
     Split out of :meth:`reopen_session` so the read-only mount paths (#85303: resume,
     lazy watch, hydration) can retire stale accept rows WITHOUT clearing ``ended_at`` —
@@ -477,7 +515,7 @@ def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:
     mount until the next send. Idempotent; returns the number of rows retired.
     """
     return holder._execute_write(
-        lambda conn: _retire_undrained_queue_rows_conn(conn, session_id))
+        lambda conn: _retire_undrained_queue_rows_conn(holder, conn, session_id))
 
 
 def reopen_session(holder: StoreHolder, session_id: str) -> None:
@@ -486,7 +524,7 @@ def reopen_session(holder: StoreHolder, session_id: str) -> None:
     The guard compares against the parent's started_at, not its current ended_at: a parent that was
     reopened and re-ended later still owns reset children from its earlier boundaries."""
     def _do(conn):
-        _retire_undrained_queue_rows_conn(conn, session_id)
+        _retire_undrained_queue_rows_conn(holder, conn, session_id)
         conn.execute(
             "UPDATE sessions AS child SET model_config = json_set("
             "COALESCE(child.model_config, '{}'), '$._reset_from', child.parent_session_id) "

@@ -1845,8 +1845,41 @@ def run_conversation(
     result = export_current_turn_boundary(agent, result, user_message)
     if isinstance(result, dict):
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
-    _close_durable_failed_turn(agent, result)
+    try:
+        _close_durable_failed_turn(agent, result)
+        _hand_back_leftover_steer(agent, result)
+    finally:
+        # Per turn: a Stop of this turn must not make the next failed turn read as cancelled.
+        try:
+            agent._turn_user_cancelled = False
+        except Exception:
+            logger.debug("could not reset the turn's cancel flag", exc_info=True)
     return result
+
+
+def _hand_back_leftover_steer(agent, result: Any) -> None:
+    """A steer accepted during a turn that ended without ``finalize_turn`` (retry exhaustion, a
+    non-retryable provider error, a plan limit) used to stay in the agent's buffer, where no host
+    looks: it was not in the transcript and the host never saw it, so the user's message was lost
+    unless another turn happened to drain it (and a restart lost it for good). Hand it back the way
+    the finalizer does (``result["pending_steer"]``) so the host runs it as the next turn. After a
+    user Stop nothing new is started on its own: the steer stays buffered as before and lands in
+    the user's next turn. Ticketed gateway transfers stay buffered for their claim's settlement,
+    as in the finalizer."""
+    if not isinstance(result, dict) or result.get("completed") is True or result.get("pending_steer"):
+        return
+    if getattr(agent, "_turn_user_cancelled", False) is True:
+        return
+    drain = getattr(agent, "_drain_leftover_steer", None)
+    if not callable(drain):
+        return
+    try:
+        leftover = drain()
+    except Exception:
+        logger.debug("leftover steer hand-back failed", exc_info=True)
+        return
+    if isinstance(leftover, str) and leftover.strip():
+        result["pending_steer"] = leftover
 
 
 _FAILED_TURN_ERROR_MAX_CHARS = 2000
@@ -1939,8 +1972,14 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
         # hedge over the whole list rather than under-report a possible side effect.
         start = result.get("current_turn_user_idx")
         turn_messages = messages[start:] if isinstance(start, int) and 0 <= start < len(messages) else messages
+        # Only a turn the USER cancelled is answered with "send it again". A failure (provider
+        # error, plan limit, retry exhaustion) or a system interrupt (restart, timeout, a new
+        # message) keeps the message: the boundary leaves the user row in the model's context and
+        # the next turn reads it, so asking for a resend would only duplicate it.
+        cancelled = result.get("interrupted") is True and getattr(agent, "_turn_user_cancelled", False) is True
         boundary = {
-            "role": "assistant", "content": failed_turn_notice(turn_messages), "display_kind": FAILED_TURN_DISPLAY_KIND,
+            "role": "assistant", "content": failed_turn_notice(turn_messages, cancelled=cancelled),
+            "display_kind": FAILED_TURN_DISPLAY_KIND,
         }
         if failure := _failed_turn_display_metadata(agent, result):
             boundary["display_metadata"] = failure

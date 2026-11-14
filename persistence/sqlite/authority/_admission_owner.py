@@ -156,10 +156,11 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
     """Close a discarded ``unknown`` turn the way a failed turn is closed, on the resolution's
     own transaction.
 
-    The lost input stays in the transcript for the user to resend, but an open ``user`` tail would be
-    merged into the follower's provider request by consecutive-user repair, re-sending the discarded
-    turn as context. A Hermes-authored boundary (``display_kind=failed_turn``, stripped of its type
-    before the wire) ends it. Its side effects are unknown, so the hedged copy. The boundary lands on
+    The lost input stays in the transcript and in the model's context (the next turn reads it, so the
+    copy never asks for a resend), but an open ``user`` tail would be merged into the follower's
+    provider request by consecutive-user repair, gluing the two messages into one. A Hermes-authored
+    boundary (``display_kind=failed_turn``, stripped of its type before the wire) ends it as its own
+    turn. Its side effects are unknown, so the hedged copy. The boundary lands on
     the CURRENT physical transcript (local reset/compression lineage tip), resolved on this
     connection. Idempotent on the durable tail, like the gateway and core failed-turn closers.
 
@@ -173,7 +174,7 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
 
     ``replace_after`` (the claim's transcript mark, an owner-stop notice): when the tail is a
     failed-turn boundary written after that mark, it is THIS turn's own (the agent's core closer
-    wrote "Send it again" for the interrupted turn), so the notice replaces its copy instead of
+    already closed the interrupted turn), so the notice replaces its copy instead of
     stacking a second boundary (#134889 GW-21). An earlier turn's boundary stays.
 
     ``display_metadata`` (``{error, error_surface}``) rides the boundary so a reopened chat redraws

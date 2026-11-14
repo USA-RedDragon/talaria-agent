@@ -5,6 +5,7 @@ busy-submit handling. Bodies are rebound onto server.py's globals at install tim
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 
 from .method_ctx import bind_module
@@ -222,6 +223,19 @@ def _ac_set_queue(session: dict, entries: list) -> None:
         session.pop("queued_prompts", None)
 
 
+def _interrupt_for_new_message(agent: Any) -> None:
+    """Stop the live turn because the user sent a new (queued) message. Labelled as such, not as a
+    bare user interrupt: the interrupted turn's message is kept for the queued turn to read, so its
+    boundary must not ask for a resend (only a Stop does). An agent without ``tool_reason`` gets the
+    bare call."""
+    from agent.interrupt_control import NEW_MESSAGE_INTERRUPT_REASON
+    try:
+        accepts_reason = "tool_reason" in inspect.signature(agent.interrupt).parameters
+    except (TypeError, ValueError):
+        accepts_reason = False
+    agent.interrupt(tool_reason=NEW_MESSAGE_INTERRUPT_REASON) if accepts_reason else agent.interrupt()
+
+
 def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
     """Interrupt a busy turn on a worker thread, never under ``history_lock`` (some providers can't apply ``interrupt()``
     until a blocking call returns; inline it stalled ``session.resume``). At most one interrupt worker per session so
@@ -237,7 +251,10 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
     def interrupt() -> None:
         try:
             with contextlib.suppress(Exception):
-                agent.interrupt() if use_agent else _get_compute_host_supervisor().interrupt(sid)
+                if use_agent:
+                    _interrupt_for_new_message(agent)
+                else:
+                    _get_compute_host_supervisor().interrupt(sid)
         finally:
             with session["history_lock"]:
                 session["_busy_interrupt_pending"] = False

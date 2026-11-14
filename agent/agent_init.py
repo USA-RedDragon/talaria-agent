@@ -429,6 +429,8 @@ _CONTROL_STATE: dict[str, Any] = {
     "_hard_interrupt_requested": threading.Event,
     "_execution_thread_id": None,  # set at run_conversation() start
     "_interrupt_thread_signal_pending": False,
+    # Set by interrupt() for a user cancel (Stop / Ctrl-C), read by the failed-turn closer.
+    "_turn_user_cancelled": False,
     "_client_lock": threading.RLock,
     "_model_request_active": threading.Event,
     "_supports_active_turn_redirect": True,

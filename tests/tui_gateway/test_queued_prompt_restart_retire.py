@@ -2,9 +2,11 @@
 active — the next cold resume's alternation repair glues the never-run prompt into the previous
 turn's user message (#125577).
 
-The fix marks the accept-time row (``display_metadata._queued_prompt``) and ``sessions.reopen``
-deactivates still-marked rows: the drain's replacement row is unmarked, so still-marked after a
-restart == never drained. Rows are deactivated, never deleted, the same marking the drain uses.
+The accept-time row is marked (``display_metadata._queued_prompt``) and ``sessions.reopen`` (and the
+read-only mount paths) re-place still-marked rows: the drain's replacement row is unmarked, so
+still-marked after a restart == never drained. The early row is deactivated (never deleted) and an
+unmarked copy lands at the transcript END, so the never-run prompt is an open user turn the next turn
+reads instead of a message the restart silently dropped.
 """
 
 import types
@@ -51,9 +53,10 @@ def _accept_busy_prompt_a_concludes(db, sid, key, queued_text="queued prompt B R
     seed_messages(db, key, {"role": "assistant", "content": "reply A"})  # turn A concludes; the drain never runs
 
 
-def test_restart_retires_the_never_drained_accept_row(monkeypatch, tmp_path):
-    """RED for the bug: with the queue gone (restart), nothing retired the accept-time row and the
-    repaired projection returned 'prompt A\n\nqueued prompt B' absorbed into turn A's user message."""
+def test_restart_requeues_the_never_drained_accept_row(monkeypatch, tmp_path):
+    """With the queue gone (restart), nothing re-placed the accept-time row and the repaired
+    projection returned 'prompt A\n\nqueued prompt B' absorbed into turn A's user message; the first
+    fix retired the row instead, which dropped the user's queued message. It is re-placed at the end."""
     db = open_persistence(profile_scope(home=tmp_path))
     sid, key = _desktop_session(monkeypatch, db)
     try:
@@ -64,17 +67,19 @@ def test_restart_retires_the_never_drained_accept_row(monkeypatch, tmp_path):
             fresh.sessions.reopen(key)
             repaired = conversation(fresh, key, ConversationRequest(repair_alternation=True, include_row_ids=True))
             assert [(r["role"], r["content"]) for r in repaired] == [
-                ("user", "prompt A"), ("assistant", "reply A")]
-        # The never-run prompt is retired (inactive), never deleted: durable history keeps it.
+                ("user", "prompt A"), ("assistant", "reply A"), ("user", "queued prompt B RESTART-MARKER")]
+            assert fresh.sessions.retire_undrained_queue_rows(key) == 0  # the copy is unmarked: idempotent
         # Raw row order/roles/active state, not just a count (#125577 review): the accept-time
-        # row sits between turn A's rows, exactly where the busy-queue accepted it, and only
-        # it went inactive — the restart retired the never-drained prompt, nothing else.
+        # row sits between turn A's rows, exactly where the busy-queue accepted it, and went
+        # inactive (kept as history); its unmarked copy is the open tail the next turn reads.
         raw = transcript_rows(db, key, TranscriptRead(view=TranscriptView.ALL))
         assert [(r["role"], r["active"], "RESTART-MARKER" in str(r["content"])) for r in raw] == [
             ("user", 1, False),          # prompt A
-            ("user", 0, True),            # queued prompt B — never drained, retired by reopen
+            ("user", 0, True),            # queued prompt B's accept row, re-placed by reopen
             ("assistant", 1, False),      # reply A
+            ("user", 1, True),            # queued prompt B, now the open tail
         ]
+        assert not (raw[-1]["display_metadata"] or {}).get("_queued_prompt")
     finally:
         server._sessions.pop(sid, None)
         db.close()
@@ -97,10 +102,10 @@ def test_resume_does_not_retire_drained_or_plain_rows(monkeypatch, tmp_path):
         db.close()
 
 
-def test_restart_between_drains_retires_only_the_later_prompt(monkeypatch, tmp_path):
+def test_restart_between_drains_requeues_only_the_later_prompt(monkeypatch, tmp_path):
     """Two prompts accepted busy; the first drains (its row re-placed unmarked), then the backend
-    dies before the second drains. The restart retires the SECOND prompt's still-marked row while
-    the drained first turn's row — same text family — stays active in its healed position."""
+    dies before the second drains. The restart re-places the SECOND prompt's still-marked row at
+    the end while the drained first turn's row stays active in its healed position."""
     db = open_persistence(profile_scope(home=tmp_path))
     sid, key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
@@ -122,7 +127,7 @@ def test_restart_between_drains_retires_only_the_later_prompt(monkeypatch, tmp_p
         monkeypatch.setattr(server, "_run_prompt_submit",
                             lambda rid, s, sess, text, **kw: _run_turn(sess, db, key, text, "reply B"))
         assert server._drain_queued_prompt("r3", sid, session) is True  # drains B only
-        # The restart: queue gone; C never drained. The cold reopen retires C's row, not B's turn.
+        # The restart: queue gone; C never drained. The cold reopen re-places C's row, not B's turn.
         session["queued_prompt"] = None
         session.pop("queued_prompts", None)
         with open_persistence(profile_scope(home=tmp_path)) as fresh:
@@ -130,11 +135,12 @@ def test_restart_between_drains_retires_only_the_later_prompt(monkeypatch, tmp_p
             repaired = conversation(fresh, key, ConversationRequest(repair_alternation=True, include_row_ids=True))
             assert [(r["role"], r["content"]) for r in repaired] == [
                 ("user", "prompt A"), ("assistant", "reply A"),
-                ("user", "prompt B DRAIN-RESTART-B"), ("assistant", "reply B")]
+                ("user", "prompt B DRAIN-RESTART-B"), ("assistant", "reply B"),
+                ("user", "prompt C DRAIN-RESTART-C")]
             every = conversation(fresh, key, ConversationRequest(view=TranscriptView.ALL, include_row_ids=True))
-            # C never ran: no ACTIVE row carries it. Its copies survive inactive (durable history
-            # never deletes — the drain's re-placement left one, the reopen retired the other).
-            assert not [r for r in _active_rows(fresh, key) if "DRAIN-RESTART-C" in str(r["content"])]
+            # C never ran: exactly one ACTIVE row carries it, at the end. Its earlier copies survive
+            # inactive (durable history never deletes).
+            assert len([r for r in _active_rows(fresh, key) if "DRAIN-RESTART-C" in str(r["content"])]) == 1
             assert any("DRAIN-RESTART-C" in str(r["content"])
                        for r in every if "DRAIN-RESTART-B" not in str(r["content"]))
     finally:
@@ -142,7 +148,7 @@ def test_restart_between_drains_retires_only_the_later_prompt(monkeypatch, tmp_p
         db.close()
 
 
-def test_readonly_resume_after_restart_retires_marked_row_without_reopen(
+def test_readonly_resume_after_restart_requeues_marked_row_without_reopen(
         monkeypatch, tmp_path):
     """RED on the #128508 head: with the reopen gone from the mount paths, a restart + bare
     resume (no submit) left the still-marked accept row ACTIVE — it stayed glued into the
@@ -188,15 +194,17 @@ def test_readonly_resume_after_restart_retires_marked_row_without_reopen(
                 row = session_row(db, key)
                 assert row["ended_at"] is not None, "resume must not reopen the finalized row (#85303)"
                 assert row["end_reason"] == "agent_close"
-                # But the never-drained accept row is retired (#125577): the repaired projection
-                # no longer absorbs the queued prompt into turn A's user message.
+                # But the never-drained accept row is re-placed (#125577): the repaired projection
+                # no longer absorbs the queued prompt into turn A's user message, and the prompt
+                # is kept as the open tail (once, across both mount paths).
                 repaired = conversation(db, key, ConversationRequest(repair_alternation=True,
                                                                      include_row_ids=True))
                 assert [(r["role"], r["content"]) for r in repaired] == [
-                    ("user", "prompt A"), ("assistant", "reply A")]
+                    ("user", "prompt A"), ("assistant", "reply A"),
+                    ("user", "queued prompt B RESTART-MARKER")]
                 raw = transcript_rows(db, key, TranscriptRead(view=TranscriptView.ALL))
                 assert [(r["role"], r["active"]) for r in raw] == [
-                    ("user", 1), ("user", 0), ("assistant", 1)]
+                    ("user", 1), ("user", 0), ("assistant", 1), ("user", 1)]
             finally:
                 server._sessions.pop(resumed_sid, None)
     finally:

@@ -22,6 +22,13 @@ _REASON_HARD_STOP = "explicit stop requested"
 _REASON_NEW_MESSAGE = "user sent a new message"
 _REASON_USER_INTERRUPT = "user interrupt"
 USER_INTERRUPT_REASONS = frozenset({_REASON_HARD_STOP, _REASON_NEW_MESSAGE, _REASON_USER_INTERRUPT})
+# The ``tool_reason`` a host passes when a NEW user message interrupts the turn without carrying its text
+# (the TUI busy-input ``interrupt`` mode queues the message, then stops the turn): a user interrupt, not
+# a cancel, so the interrupted turn's message is kept instead of answered with "send it again".
+NEW_MESSAGE_INTERRUPT_REASON = _REASON_NEW_MESSAGE
+# Reasons that mean the user cancelled the turn (Stop, Ctrl-C, prompt.cancel): only these close the
+# turn with the "not processed, send it again" copy (``agent.turn_failure_copy.failed_turn_notice``).
+USER_CANCEL_REASONS = frozenset({_REASON_HARD_STOP, _REASON_USER_INTERRUPT})
 # ``tool_reason`` the gateway's restart/shutdown stop passes (gateway.run._INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN).
 _REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
 
@@ -197,6 +204,9 @@ class InterruptControlMixin:
                     and getattr(self, "_tool_interrupt_reason", None) in USER_INTERRUPT_REASONS):
                 self._interrupt_message = message
                 self._tool_interrupt_reason = tool_interrupt_reason
+                # Outlives clear_interrupt() (the finalizer clears the reason before the failed-turn
+                # closer runs); run_conversation resets it once the turn is closed.
+                self._turn_user_cancelled = tool_interrupt_reason in USER_CANCEL_REASONS
             self._interrupt_requested = True
             self._turn_user_intervened = True
             # The turn record and the log must agree on WHO asked for the stop (#112647).
