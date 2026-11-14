@@ -53,14 +53,19 @@ async def subagent_control(connection, ref, params, *, steer):
         child = next((r['agent'] for r in records if r.get('subagent_id') == sub), None)
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
-        return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
-                'subagent_id': sub}
+        found = child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})'))
+        if found:  # a child waiting on its background job polls: make it look at the stop flag now
+            from tools.delegate_tool_wait import nudge
+            nudge(child)
+        return {'found': found, 'subagent_id': sub}
     from tools import delegate_tool_registry as registry
     with registry._active_subagents_lock:  # linearized with the child's final steer drain
         record = registry._active_subagents.get(sub)
-        queued = bool(child is not None and record and record.get('agent') is child and record.get('accepting_steer')
-                      and child.steer(params['text']))
-    return {'status': 'queued' if queued else 'rejected', 'subagent_id': sub, 'text': params['text']}
+        outcome = (child is not None and record and record.get('agent') is child and record.get('accepting_steer')
+                   and registry.steer_record_locked(record, params['text']))
+    # "delivered": the child was waiting on its background job and the text woke it at once (patch 0105).
+    status = 'delivered' if outcome == 'woke' else 'queued' if outcome else 'rejected'
+    return {'status': status, 'subagent_id': sub, 'text': params['text']}
 
 
 async def show_tools(connection, ref, params):

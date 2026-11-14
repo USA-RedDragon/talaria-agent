@@ -77,6 +77,25 @@ async def probe():
             _close_subagent_steering('owned', children['owned'])
             late = await rpc(ws, 'subagent.steer', session_id=sid, subagent_id='owned', text='too late')
             receipt['late'] = late.get('result', late.get('error'))
+            # A child waiting on its background job (patch 0092) is woken by the text, and Stop rings its wait.
+            from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+            from tools.delegate_tool_wait import WAKE_ATTR, WAKE_EVENT_ATTR, _wake_event
+            sleeper = children['waiting'] = Agent()
+            sleeper._subagent_id = 'waiting'
+            sleeper._delegate_parent_ref = weakref.ref(parent)
+            sleeper._parent_session_id = sid
+            sleeper._session_db = sleeper.persistence = authority.persistence
+            _register_child(sleeper, parent, 'waiting-goal', owner_session_id=None,
+                            owner_transport=None, owner_session_record=None)
+            with _active_subagents_lock:
+                _active_subagents['waiting']['status'] = 'waiting'
+            steer = await rpc(ws, 'subagent.steer', session_id=sid, subagent_id='waiting', text='hello?')
+            receipt['wake'] = {'steer': steer.get('result', steer.get('error')), 'messages': vars(sleeper).get(WAKE_ATTR),
+                               'rung': _wake_event(sleeper).is_set(), 'steered': sleeper.steered}
+            _wake_event(sleeper).clear()
+            stop = await rpc(ws, 'subagent.interrupt', session_id=sid, subagent_id='waiting')
+            receipt['wake']['stop'] = stop.get('result', stop.get('error'))
+            receipt['wake']['stop_rung'] = _wake_event(sleeper).is_set()
         finally:
             for name, child in children.items():
                 _unregister_subagent(name, agent=child)

@@ -418,11 +418,13 @@ class SubagentSteerParams(SessionParams):
 
 class SteerStatus(WireEnum):
     queued = "queued"
+    delivered = "delivered"
     rejected = "rejected"
 
 
 class SubagentSteerResult(Result):
-    """``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``."""
+    """``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``. ``delivered``
+    means the child was waiting on its background job (patch 0092) and the text woke it at once."""
 
     status: SteerStatus
     subagent_id: str

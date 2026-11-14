@@ -44816,6 +44816,7 @@
       "SteerStatus": {
         "enum": [
           "queued",
+          "delivered",
           "rejected"
         ],
         "title": "SteerStatus",
@@ -45862,7 +45863,7 @@
       },
       "SubagentSteerResult": {
         "additionalProperties": false,
-        "description": "``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``.",
+        "description": "``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``. ``delivered``\nmeans the child was waiting on its background job (patch 0092) and the text woke it at once.",
         "properties": {
           "status": {
             "$ref": "#/components/schemas/SteerStatus"

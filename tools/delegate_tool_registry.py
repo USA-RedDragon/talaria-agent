@@ -177,7 +177,11 @@ def interrupt_subagent(subagent_id: str) -> bool:
         return False
     agent._delegate_stop_requested = True  # read where a run that never started settles its record
     try:
-        return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
+        stopped = bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
+        if record.get("status") == "waiting":  # a waiting child polls; make it look at the flag now
+            from tools.delegate_tool_wait import nudge
+            nudge(agent)
+        return stopped
     except Exception as exc:
         logger.debug("interrupt_subagent(%s) failed: %s", subagent_id, exc)
         return False
@@ -199,24 +203,30 @@ def _subagent_transport_matches(record, transport) -> bool:
     return bound is transport or (isinstance(bound, FanoutTransport) and bound.contains(transport))
 
 
-def steer_subagent(
+def steer_subagent(subagent_id: str, text: str, **authority: Any) -> bool:
+    """``steer_outcome`` as a bool: True iff the text was queued or woke the waiting subagent."""
+    return bool(steer_outcome(subagent_id, text, **authority))
+
+
+def steer_outcome(
     subagent_id: str, text: str, *, owner_session_id: Optional[str] = None, owner_transport: Any = None,
     owner_session_record: Any = None,
-) -> bool:
-    """Queue steering text into a running subagent without stopping it.
+) -> str:
+    """Queue steering text into a running subagent without stopping it, or wake a subagent that waits on its
+    background job (patch 0092) with the text as its next input: ``"queued"``, ``"woke"``, or ``""`` when refused.
 
     AIAgent.steer() queues the text; the child receives it as a user message after its current tool calls, which are
-    never cut. True iff the text was QUEUED while the child still accepted work; False for unknown/closed id,
+    never cut. Non-empty iff the text was QUEUED (or woke the child) while it still accepted work; empty for unknown/closed id,
     ownership mismatch, no live agent, or empty text. ``owner_session_id=None`` keeps the in-process helper contract;
     gateway callers must pass exact authority. Acceptance and completion are linearized by the registry lock: if
     acceptance wins but no delivery boundary remains, the text lands in the entry as ``missed_steer``.
     """
     if not text or not text.strip():
-        return False
+        return ""
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
         if not record or not record.get("accepting_steer", False):
-            return False
+            return ""
         if owner_session_id is not None and (
             record.get("owner_session_id") != owner_session_id
             or owner_transport is None
@@ -224,19 +234,28 @@ def steer_subagent(
             or owner_session_record is None
             or record.get("owner_session_record") is not owner_session_record
         ):
-            return False
-        agent = record.get("agent")
-        if agent is None:
-            return False
-        if record.get("status") == "queued":  # not started: the text joins its goal when it starts
-            queued_steers = getattr(agent, "_queued_steers", None)
-            agent._queued_steers = [*(queued_steers if isinstance(queued_steers, list) else []), text]
-            return True
-        try:
-            return bool(agent.steer(text))
-        except Exception as exc:
-            logger.debug("steer_subagent(%s) failed: %s", subagent_id, exc)
-            return False
+            return ""
+        return steer_record_locked(record, text)
+
+
+def steer_record_locked(record: dict[str, Any], text: str) -> str:
+    """Deliver ``text`` to the live agent of ``record`` (the caller holds ``_active_subagents_lock`` and has checked
+    ownership and ``accepting_steer``): ``"queued"``, ``"woke"`` for a child waiting on its job, or ``""``."""
+    agent = record.get("agent")
+    if agent is None:
+        return ""
+    if record.get("status") == "queued":  # not started: the text joins its goal when it starts
+        queued_steers = getattr(agent, "_queued_steers", None)
+        agent._queued_steers = [*(queued_steers if isinstance(queued_steers, list) else []), text]
+        return "queued"
+    if record.get("status") == "waiting":  # no tool result is coming: wake it with the text now
+        from tools.delegate_tool_wait import wake
+        return "woke" if wake(agent, text) else ""
+    try:
+        return "queued" if agent.steer(text) else ""
+    except Exception as exc:
+        logger.debug("steer of %s failed: %s", record.get("subagent_id"), exc)
+        return ""
 
 def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[Any, Any]:
     """Exact request transport + live session generation, if any — an in-process
@@ -391,10 +410,23 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
         from tools.delegate_tool_progress import PARENT_REPLY_NOTE, has_parent_messaging
         if _get_parent_reply_guidance() and has_parent_messaging(record.get("agent")):
             text = f"{text}\n\n({PARENT_REPLY_NOTE})"
-    ok = interrupt_subagent(sid) if action == "stop" else steer_subagent(sid, text)
+    woke = False
+    if action == "stop":
+        ok = interrupt_subagent(sid)
+    else:
+        outcome_kind = steer_outcome(sid, text)
+        ok, woke = bool(outcome_kind), outcome_kind == "woke"
+    if ok and woke:
+        return json.dumps({"action": action, "subagent_id": sid, "status": "delivered", "note": _WOKE_NOTE},
+                          ensure_ascii=False)
     if ok:
         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
     return tool_error(failure.format(sid=sid))
+
+_WOKE_NOTE = (
+    "Delivered: the subagent was waiting on its background job, and this woke it at once with your text as its next "
+    "input. The job keeps running and stays watched; the subagent ends its turn waiting again when it is done with "
+    "your message.")
 
 # action -> (success status, success note, failure error template)
 _CONTROL_OUTCOMES = {

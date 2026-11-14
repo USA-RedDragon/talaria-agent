@@ -17,6 +17,9 @@ import time
 from typing import Any, Callable, Optional
 
 WAITS_ATTR = "_child_waits"
+WAKE_ATTR = "_wake_messages"
+WAKE_EVENT_ATTR = "_wake_event"
+_WAKE_LOCK = threading.Lock()
 MAX_WAITS = 8
 _POLL_SECONDS = 0.5
 _TOUCH_SECONDS = 30.0
@@ -61,6 +64,45 @@ def restore(child: Any, waits: Any) -> None:
         vars(child)[WAITS_ATTR] = [dict(w) for w in waits if isinstance(w, dict) and w.get("session_id")]
 
 
+def _wake_event(child: Any) -> threading.Event:
+    with _WAKE_LOCK:
+        return vars(child).setdefault(WAKE_EVENT_ATTR, threading.Event())
+
+
+def wake(child: Any, text: str) -> bool:
+    """Hand ``text`` to a child that is waiting: it resumes at once with the text as its next input, and its watches
+    stay armed. The caller holds the registry lock and has seen the child's status ``waiting``; ``await_exit`` takes
+    the same lock to leave the wait, so a message is either read by this wait or left for the next tool result."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    event = _wake_event(child)
+    with _WAKE_LOCK:
+        vars(child).setdefault(WAKE_ATTR, []).append(text.strip())
+    event.set()
+    return True
+
+
+def nudge(child: Any) -> None:
+    """Make a waiting child look at its stop flag now (Stop and Pause do not wait for the next poll)."""
+    event = vars(child).get(WAKE_EVENT_ATTR)
+    if event is not None:
+        event.set()
+
+
+def _elapsed(seconds: float) -> str:
+    minutes = int(max(seconds, 0) // 60)
+    return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
+
+
+def _still_running(waits: list[dict[str, Any]], now: float) -> str:
+    lines = [f"`{str(w.get('command', ''))[:200]}` ({w['session_id']}), running for "
+             f"{_elapsed(now - float(w.get('since') or now))}" for w in waits]
+    if not lines:
+        return ""
+    return ("Your background job is still running and still watched: " + "; ".join(lines)
+            + ". End your turn again to keep waiting.")
+
+
 def _set_status(subagent_id: Optional[str], status: str, commands: list[str]) -> None:
     if not subagent_id:
         return
@@ -97,13 +139,24 @@ def _describe(entry: dict[str, Any], session: Any, timed_out: bool) -> str:
 
 
 def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], bool]) -> Optional[str]:
-    """Block until a watched process exits or its wait limit passes; the message that resumes the subagent, or None
-    when the subagent was stopped first. The subagent shows as ``waiting`` meanwhile and its activity clock keeps
-    ticking so the stale monitor does not take it for wedged."""
+    """Block until a watched process exits, its wait limit passes, or a message is sent to the subagent; the message
+    that resumes the subagent, or None when the subagent was stopped first. A steer or agent message wakes it at once
+    with that text (and a note that its jobs still run); the watches stay armed. The subagent shows as ``waiting``
+    meanwhile and its activity clock keeps ticking so the stale monitor does not take it for wedged."""
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
     waits = waits_of(child)
+    event = _wake_event(child)
     _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits])
     last_touch = 0.0
-    pause = threading.Event()
+    # A steer that arrived after the last tool result and before the wait began sits in the child's buffer.
+    drain = getattr(child, "_drain_pending_steer", None)
+    if callable(drain):
+        try:
+            early = drain()
+        except Exception:
+            early = None
+        if isinstance(early, str) and early.strip():
+            wake(child, early)
     try:
         while True:
             if stopped():
@@ -116,14 +169,35 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     ready.append((entry, session, False))
                 elif now >= entry.get("deadline", now + 1):
                     ready.append((entry, session, True))
-            if ready:
+            # Leave the wait and take the messages in one step under the registry lock, which a steer holds when it
+            # decides the child is still waiting: no message is left behind between the two.
+            with _active_subagents_lock:
+                with _WAKE_LOCK:
+                    messages = list(vars(child).get(WAKE_ATTR) or [])
+                    vars(child)[WAKE_ATTR] = []
+                    event.clear()
+                if ready or messages:
+                    record = _active_subagents.get(subagent_id) if subagent_id else None
+                    if record is not None:
+                        record["status"] = "running"
+                        record["waiting_on"] = None
+            if ready or messages:
                 for entry, _s, _t in ready:
                     waits.remove(entry)
-                lines = [_describe(*item) for item in ready]
-                return ("A process you were waiting on finished. Continue your task with its result.\n\n"
-                        + "\n\n".join(lines)
-                        + (f"\n\nStill watching {len(waits)} other process(es); end your turn again to keep waiting."
-                           if waits else ""))
+                parts = []
+                if ready:
+                    parts.append("A process you were waiting on finished. Continue your task with its result.\n\n"
+                                 + "\n\n".join(_describe(*item) for item in ready))
+                if messages:
+                    body = "\n\n".join(messages)
+                    parts.append(("Messages sent to you while you were waiting:\n\n" if ready
+                                  else "A message was sent to you while you were waiting on a background job. "
+                                       "Read it and act on it.\n\n") + body)
+                if waits:
+                    parts.append(_still_running(waits, now) if messages and not ready
+                                 else f"Still watching {len(waits)} other process(es); end your turn again to keep "
+                                      "waiting.")
+                return "\n\n".join(parts)
             if now - last_touch >= _TOUCH_SECONDS:
                 last_touch = now
                 touch = getattr(child, "_touch_activity", None)
@@ -132,6 +206,6 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                         touch("waiting on a background process")
                     except Exception:
                         pass
-            pause.wait(_POLL_SECONDS)
+            event.wait(_POLL_SECONDS)
     finally:
         _set_status(subagent_id, "running", [])

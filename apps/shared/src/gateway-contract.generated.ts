@@ -339,13 +339,13 @@ export interface SubagentSteerParams {
   subagent_id: string
   text: string
 }
-/** ``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``. */
+/** ``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``. ``delivered`` means the child was waiting on its background job (patch 0092) and the text woke it at once. */
 export interface SubagentSteerResult {
   status: SteerStatus
   subagent_id: string
   text: string
 }
-export type SteerStatus = 'queued' | 'rejected'
+export type SteerStatus = 'queued' | 'delivered' | 'rejected'
 export interface HandoffRequestParams {
   session_id: string
   profile?: string | null

@@ -185,14 +185,17 @@ class GatewayProcessView:
     def subagent_control(self, action, subagent_id, message=None):
         """Steer (``subagent.steer``) or stop (``subagent.interrupt``) one child of this session, in
         the shape ``delegate_tool_registry._handle_control_action`` answers: ``note`` or ``error``."""
-        from tools.delegate_tool_registry import _CONTROL_OUTCOMES
+        from tools.delegate_tool_registry import _CONTROL_OUTCOMES, _WOKE_NOTE
 
         status, note, failure = _CONTROL_OUTCOMES[action]
         try:
             if action == "steer":
                 result = self.connection.call("subagent.steer", session_id=self.session_id,
                                               subagent_id=subagent_id, text=message, timeout=5) or {}
-                ok = result.get("status") == "queued"
+                ok = result.get("status") in ("queued", "delivered")
+                if result.get("status") == "delivered":
+                    self._subagents_polled = 0.0
+                    return {"action": action, "subagent_id": subagent_id, "status": "delivered", "note": _WOKE_NOTE}
             else:
                 result = self.connection.call("subagent.interrupt", session_id=self.session_id,
                                               subagent_id=subagent_id, timeout=5) or {}
