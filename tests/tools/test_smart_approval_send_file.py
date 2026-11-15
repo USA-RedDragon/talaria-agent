@@ -71,7 +71,7 @@ def test_other_tools_are_still_reviewed(reviewed, name, args):
 
 
 def test_read_only_tool_set_gained_only_send_file():
-    assert A.READ_ONLY_TOOLS - {"send_file"} == frozenset({
+    assert A.READ_ONLY_TOOLS - {"send_file", "page_publish"} == frozenset({
         "read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list",
         "vision_analyze", "browser_snapshot", "browser_vision", "browser_screenshot", "browser_status",
         "browser_check", "browser_get_images", "browser_console", "clarify", "todo", "todo_list", "tool_search",

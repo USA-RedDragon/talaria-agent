@@ -62,7 +62,7 @@ READ_ONLY_TOOLS = frozenset({
     "vision_analyze", "browser_snapshot", "browser_vision", "browser_screenshot", "browser_status",
     "browser_check", "browser_get_images", "browser_console", "clarify", "todo", "todo_list", "tool_search",
     "tool_describe", "agent_peers", "mcp_device_servers", "mcp_device_tools", "text_to_speech",
-    "project_memory_read", "image_generate", "send_file",
+    "project_memory_read", "image_generate", "send_file", "page_publish",
 })
 _READ_ONLY_ACTIONS = {
     "process": {"poll", "wait", "log", "list", "status"},
