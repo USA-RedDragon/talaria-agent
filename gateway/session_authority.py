@@ -1163,11 +1163,12 @@ class SessionAuthority:
         ``register_background_approval``), so it stays answerable after its parent's turn ended."""
         live = self._background_live(session_id, 'question')
         if live is None:
-            return
+            return False
         with live.event_stream.lock:
             row = authority_persistence(self).sessions.get(session_id)
             generation = row.runtime_generation if row is not None else 0
             live.controls.register_clarify(session_id, generation, entry, timeout_s=timeout_s, background=True)
+        return True
 
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
         live = self.sessions[session_id]
@@ -1193,7 +1194,12 @@ class SessionAuthority:
                 self.check_approval_generation(ref.session_id, generation)
             if not isinstance(prompt_id, str) or not prompt_id:
                 raise AuthorityRefusal("invalid_params")
-            return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind)
+            # Stale prompts are withdrawn by the session's own execution generation, never by the one the
+            # answer carries: a subagent's prompt keeps the generation it was asked in, and withdrawing by
+            # it took the running turn's open question off every viewer while its tool still waited.
+            current = self._handle(ref).execution_generation
+            return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind,
+                                         prune_generation=current)
 
     async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.

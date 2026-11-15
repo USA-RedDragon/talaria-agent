@@ -100,9 +100,12 @@ class PendingControls:
                         'execution_generation': prompt['execution_generation']}, event_type=prompt['kind'] + '.settled')
             return tuple(deepcopy(prompt) for _, prompt in self.pending.values())
 
-    def respond(self, session_id, generation, prompt_id, response, *, kind="approval"):
+    def respond(self, session_id, generation, prompt_id, response, *, kind="approval", prune_generation=None):
+        """``prune_generation``: the generation whose prompts stay listed (the session's running one);
+        ``generation`` (the answer's) when not given."""
+        prune = generation if prune_generation is None else prune_generation
         with self.events.lock:
-            self.snapshot(session_id, generation)
+            self.snapshot(session_id, prune)
             entry = self.pending.get(prompt_id)
             if entry is None:
                 return {'status': 'already_resolved', 'prompt_id': prompt_id}
@@ -129,12 +132,12 @@ class PendingControls:
                     raise AuthorityRefusal('invalid_params')
                 # An empty answer is the documented skip; the waiter reads a bare "" as a timeout.
                 resolved = resolve_gateway_clarify(prompt_id, response['answer'] if response['answer'].strip() else SKIPPED)
-                self.snapshot(session_id, generation)
+                self.snapshot(session_id, prune)
                 return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}
             if not isinstance(response, dict) or set(response) != {'choice'} or response['choice'] not in prompt['choices']:
                 raise AuthorityRefusal('invalid_params')
             # The tools lock arbitrates native taps versus attached responders;
             # an exact request ID can never consume the next FIFO approval.
             resolved = resolve_gateway_approval(route, response['choice'], request_id=prompt_id)
-            self.snapshot(session_id, generation)
+            self.snapshot(session_id, prune)
             return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}

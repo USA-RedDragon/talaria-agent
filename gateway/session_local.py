@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 class LocalSessionAdapter(BasePlatformAdapter):
     """Delivery stays in the canonical event stream; no second local transport."""
 
+    # A question here reaches a person only as the viewers' card (``clarify.request``): ``send()``
+    # publishes nothing, so a plain-text re-ask would be acknowledged and never seen.
+    clarify_text_fallback = False
+
     def __init__(self, authority):
         super().__init__(PlatformConfig(enabled=True), Platform.LOCAL)
         self.authority = authority

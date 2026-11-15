@@ -22,6 +22,10 @@ UNDELIVERED = "[clarify prompt could not be delivered]"
 UNDELIVERED_DECLINED = "[clarify prompt could not be delivered: destination refused]"
 # No status adapter (a run whose chat surface is gone).
 UNDELIVERED_NO_SURFACE = "[clarify prompt could not be delivered: no chat surface]"
+# A chat whose only surface is its viewers' card (a local session: the hub, the TUI) could not
+# register the card with them, so nobody sees the question.
+UNDELIVERED_NOT_SHOWN = "[clarify prompt could not be delivered: the question could not be shown to the user]"
+UNDELIVERED_ALL = (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, UNDELIVERED_NOT_SHOWN)
 
 # Seconds a scheduled card send may take before it is classified ``ambiguous`` (possibly posted).
 # Also the ONE budget the clarify card's explanation gets, shared by the agent thread and the card:
@@ -39,7 +43,8 @@ def text_fallback_coro(adapter, **send_kwargs):
     from gateway.platforms.base import BasePlatformAdapter
 
     if not isinstance(adapter, BasePlatformAdapter) \
-            or type(adapter).send_clarify is BasePlatformAdapter.send_clarify:
+            or type(adapter).send_clarify is BasePlatformAdapter.send_clarify \
+            or getattr(adapter, "clarify_text_fallback", True) is False:
         return None
     # A human-decision prompt: Telegram's "important" mode must push it, not deliver it silently (#132516).
     metadata = {**(send_kwargs.pop("metadata", None) or {}), "is_approval_prompt": True}

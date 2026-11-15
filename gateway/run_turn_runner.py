@@ -89,6 +89,13 @@ _FAILURE_DESCRIPTOR_KEYS = (
     "free_tier", "failure_retryable", "failure_resets_at", "usage_window_message", "primary_auth_failure")
 
 
+def _not_shown_result(why: str):
+    """The failed send of a question no viewer can see (``LocalSessionAdapter``): definitive, so the
+    clarify returns ``UNDELIVERED_NOT_SHOWN`` at once."""
+    from gateway.platforms.base import SendResult
+    return SendResult(success=False, error=f"clarify not shown: {why}")
+
+
 def _finite_viewer_turn() -> bool:
     from gateway.session_finite import finite_turn_required
     return finite_turn_required() is True
@@ -652,27 +659,45 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         await await_clarify_context(self)
         if not clarify_card_still_wanted(self, entry):
             return withdrawn_result()  # cancelled or reset while the explanation was sending
-        result = await self._ctx._status_adapter.send_clarify(**kwargs)
-        if self._approval_owner is not None and result.success:
-            authority, session_id, generation = self._approval_owner
-            from gateway import local_viewer_events
-            timeout_s = local_viewer_events.prompt_timeout_s(self, "clarify")
-            if entry.subagent:
-                # A subagent's question belongs to the chat, not to this turn's generation. The card is out
-                # already: a viewer that cannot list it does not withdraw it.
-                try:
-                    authority.register_background_clarify(session_id, entry, timeout_s=timeout_s)
-                except Exception:
-                    logger.warning("Subagent question registration failed; the card stands", exc_info=True)
-            else:
+        adapter = self._ctx._status_adapter
+        result = await adapter.send_clarify(**kwargs)
+        if not result.success:
+            return result
+        # A local chat (hub, TUI, Desktop) shows a question only as its viewers' card: its adapter's send
+        # reaches nobody. A question that card cannot carry fails here, so the wait ends at once instead of
+        # waiting the whole clarify timeout for an answer nobody can give.
+        viewers_only = getattr(adapter, "clarify_text_fallback", True) is False
+        if self._approval_owner is None:
+            return _not_shown_result("the chat's viewers are not reachable from this turn") if viewers_only else result
+        authority, session_id, generation = self._approval_owner
+        from gateway import local_viewer_events
+        timeout_s = local_viewer_events.prompt_timeout_s(self, "clarify")
+        if entry.subagent:
+            # A subagent's question belongs to the chat, not to this turn's generation. The card is out
+            # already: a viewer that cannot list it does not withdraw it.
+            try:
+                registered = authority.register_background_clarify(session_id, entry, timeout_s=timeout_s)
+            except Exception:
+                logger.warning("Subagent question registration failed; the card stands", exc_info=True)
+                registered = False
+            if registered is False and viewers_only:
+                return _not_shown_result("the subagent's question could not be registered with the chat's viewers")
+        else:
+            try:
                 authority.register_clarify(session_id, generation, entry, timeout_s=timeout_s)
+            except Exception as exc:
+                if not viewers_only:
+                    raise
+                logger.warning("Clarify question not registered with the chat's viewers (%s); it is undeliverable",
+                               exc, exc_info=True)
+                return _not_shown_result(f"the question could not be registered with the chat's viewers: {exc}")
         return result
 
     def _clarify_callback_sync(self, questions) -> dict:
         """Answer the clarify tool's questions (clarify_tool's synchronous contract): one card per
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
-        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE
+        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED_ALL
         from tools.clarify_gateway import CANCELLED, SKIPPED
         if _finite_viewer_turn():
             # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
@@ -702,7 +727,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # The surface's own no-answer text ("could not be delivered", "did not respond
                 # within Nm") rides along as ``notice``: blank answers alone read as user
                 # inactivity, which is the misreport #112684 describes for an undelivered card.
-                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                undelivered = raw in UNDELIVERED_ALL
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
@@ -713,7 +738,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         chat's own question cards, each naming the subagent that asks. Same reply as ``_clarify_callback_sync``.
         The card belongs to the chat, not to the turn that spawned the subagent: it is shown and answered after
         that turn ended, and it waits the clarify timeout."""
-        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE
+        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED_ALL
         from tools.clarify_gateway import CANCELLED, SKIPPED
         if _finite_viewer_turn():
             from gateway.session_finite import finite_clarify_reply
@@ -730,7 +755,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 reply["outcome"] = "cancelled"
                 break
             if not answered:
-                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                undelivered = raw in UNDELIVERED_ALL
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
@@ -741,7 +766,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         Returns ``(response, answered)``; the caller decides what "no answer" means. A subagent's card
         (``subagent`` = its goal) leaves this turn's stream and typing alone: the turn may be over."""
         from gateway.run_turn_runner_clarify_delivery import (
-            UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, text_fallback_coro)
+            UNDELIVERED, UNDELIVERED_NO_SURFACE, UNDELIVERED_NOT_SHOWN, _clarify_send_then_wait, text_fallback_coro)
         from tools import clarify_gateway as clarify_mod
         import uuid
         ctx = self._ctx
@@ -793,8 +818,17 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         response, answered = _clarify_send_then_wait(
             fut, clarify_id=clarify_id, session_key=session_key, clarify_mod=clarify_mod,
             fallback=_text_fallback)
+        if not answered and response == UNDELIVERED and getattr(ctx._status_adapter, "clarify_text_fallback", True) is False:
+            # The viewers' card was the only surface and it could not be shown: say so plainly.
+            response = UNDELIVERED_NOT_SHOWN
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
+            if subagent:
+                # This runner is the turn that spawned the subagent, often long over: retire the card by the
+                # session's generation now, or the snapshot takes a later turn's open question off the viewers.
+                with suppress(Exception):
+                    from gateway.session_persistence import authority_persistence
+                    generation = authority_persistence(authority).sessions.get(session_id).runtime_generation
             # A subagent's card outlives the conversation's memory (retired idle, or a restart): nothing to snapshot.
             if (live := authority.sessions.get(session_id)) is not None:
                 live.controls.snapshot(session_id, generation)

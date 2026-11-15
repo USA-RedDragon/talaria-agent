@@ -660,8 +660,8 @@ class GatewayGoalsMixin:
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is not None:
-            from hermes_state_runtime import list_session_admissions
-            pending = await asyncio.to_thread(list_session_admissions, authority.db, session_id=sid)
+            from gateway.session_persistence import authority_persistence
+            pending = await asyncio.to_thread(authority_persistence(authority).admissions.list, session_id=sid)
             if pending:
                 return False
         from agent.estop import check_paused
