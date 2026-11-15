@@ -61,6 +61,11 @@ class StoredTranscriptResult(Result):
     available: bool | None = None
     running: bool | None = None
     child_session_id: str | None = None
+    # Only with ``subagent_id``: the goal and the context the child was given, whole and as given to
+    # ``delegate_task`` (a queued or resumed child, and one read after a gateway restart, included). Absent
+    # when the child is unavailable, and null when its stored session carries no brief (a child from before it was stamped).
+    goal: str | None = None
+    context: str | None = None
 
 
 canonical_method('session.transcript', params=StoredTranscriptParams, result=StoredTranscriptResult,

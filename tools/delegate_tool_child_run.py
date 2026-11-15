@@ -511,6 +511,7 @@ def _subagent_record(
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
         "goal": goal,
+        "context": _str_or_none(getattr(child, "_delegate_context", None)),
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
         "model": _str_or_none(getattr(child, "model", None)),
         "started_at": _resumed_number(child, "_delegate_started_at", float) or time.time(), "status": status,

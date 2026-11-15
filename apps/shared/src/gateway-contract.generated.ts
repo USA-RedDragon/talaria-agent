@@ -2545,6 +2545,7 @@ export interface SubagentSnapshot {
   tool_count?: number | null
   last_tool?: string | null
   last_preview?: string | null
+  context?: string | null
   accepting_steer?: boolean | null
   waiting_on?: string[] | null
   child_session_id?: string | null
@@ -5686,6 +5687,8 @@ export interface StoredTranscriptResult {
   available?: boolean | null
   running?: boolean | null
   child_session_id?: string | null
+  goal?: string | null
+  context?: string | null
 }
 /** ``row_kind: 'message'`` is a ``session.resume`` ``display_messages`` row. ``row_kind: 'compaction'`` is a compaction handoff at its position: ``role: 'system'``, ``text`` the summary a reader sees (not the parts written for the model), ``compacted_messages``, ``timestamp`` and the stored ``row_id``. */
 export interface StoredTranscriptRow {

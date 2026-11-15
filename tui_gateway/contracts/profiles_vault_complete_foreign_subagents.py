@@ -684,6 +684,8 @@ class SubagentSnapshot(Result):
     last_tool: str | None = None
     #: What the last started tool was given (a terminal's command), as ``subagent.tool`` carries it; cut to 400 characters.
     last_preview: str | None = None
+    #: The context the child was given with its goal, whole; null when it got none.
+    context: str | None = None
     accepting_steer: bool | None = None
     #: Commands of the background processes a ``waiting`` child will be resumed by.
     waiting_on: list[str] | None = None

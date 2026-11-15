@@ -328,6 +328,26 @@ def test_list_surfaces_failed_delegations_that_outlived_the_live_roster(runtime)
         ("d-mine", "d-mine goal", "error")]
 
 
+def test_snapshot_carries_the_whole_goal_and_context(runtime):
+    from tools.delegate_tool_child_run import _register_child
+    from tools.delegate_tool_registry import _unregister_subagent
+
+    server, owner, transport, call = runtime
+    goal = "first line of the goal\n" + "a long line of the goal " * 2000
+    context = "context line one\n\ncontext line three " + "y" * 30000
+    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, model="test", _delegate_context=context)
+    bare = SimpleNamespace(_subagent_id="bare", _delegate_depth=1, model="test")
+    for c, g in ((child, goal), (bare, "no context")):
+        _register_child(c, None, g, owner_session_id="ui-owner", owner_transport=transport, owner_session_record=owner)
+    try:
+        rows = {r["subagent_id"]: r for r in call("subagent.list")["result"]["subagents"]}
+        assert rows["child"]["goal"] == goal and rows["child"]["context"] == context
+        assert rows["bare"]["goal"] == "no context" and rows["bare"]["context"] is None
+    finally:
+        _unregister_subagent("child")
+        _unregister_subagent("bare")
+
+
 def test_snapshot_last_preview_is_cut_and_follows_the_latest_tool(runtime):
     from tools.delegate_tool_child_run import _register_child
     from tools.delegate_tool_registry import _unregister_subagent

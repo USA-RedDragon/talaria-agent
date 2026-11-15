@@ -44972,6 +44972,30 @@
             ],
             "default": null,
             "title": "Child Session Id"
+          },
+          "goal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Goal"
+          },
+          "context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Context"
           }
         },
         "required": [
@@ -45763,6 +45787,18 @@
             ],
             "default": null,
             "title": "Last Preview"
+          },
+          "context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Context"
           },
           "accepting_steer": {
             "anyOf": [

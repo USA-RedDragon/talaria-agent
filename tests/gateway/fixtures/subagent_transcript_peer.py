@@ -15,6 +15,13 @@ import traceback
 import weakref
 
 
+# A brief longer than any step the hub keeps, with line breaks: it must come back whole.
+DONE_GOAL = 'done goal\n' + 'a detail line of the finished goal\n' * 400
+DONE_CONTEXT = 'done context\n' + 'a line of the finished context\n' * 400
+LIVE_GOAL = 'live goal\n' + 'a detail line of the live goal\n' * 400
+LIVE_CONTEXT = 'live context\n' + 'a line of the live context\n' * 400
+
+
 def _append(store, sid, role, content):
     """One message row, as a running child writes it; returns its row id."""
     from tests.fixtures.storage_seed import seed_messages
@@ -46,7 +53,8 @@ def seed(store, target):
     _append(store, 'done-child', 'user', 'done goal')
     store.sessions.end('done-child', 'compression')
     seed_session(store, 'done-child-2', 'subagent', parent_session_id='done-child',
-                 model_config={'_delegate_from': target, '_subagent_id': 'sa-1-done'})
+                 model_config={'_delegate_from': target, '_subagent_id': 'sa-1-done',
+                               '_delegate_goal': DONE_GOAL, '_delegate_context': DONE_CONTEXT})
     # An orchestrator child's own worker, delegated from the child's first segment.
     child('nested-child', 'done-child', 'sa-0-nested')
     # A running orchestrator child and its own running worker (the rebuilt-parent case).
@@ -129,7 +137,8 @@ async def probe():
             running._subagent_id, running.session_id = 'sa-0-live', 'live-child'
             running._delegate_parent_ref = weakref.ref(parent)
             running._parent_session_id = target
-            _register_child(running, parent, 'live goal', owner_session_id=None,
+            running._delegate_context = LIVE_CONTEXT
+            _register_child(running, parent, LIVE_GOAL, owner_session_id=None,
                             owner_transport=None, owner_session_record=None)
             # Queued in the roster, its reserved row parented on a delegator segment that has since rotated.
             queued = Agent()

@@ -421,6 +421,8 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # The brief as it was given, for the roster row and, once the live record is gone, the stored session.
+    child._delegate_goal, child._delegate_context = goal, context
     _bind_approval_review_root(child, parent_agent, goal)
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
@@ -444,6 +446,10 @@ def _build_child_agent(
         from tools.delegate_tool_sessions import SUBAGENT_ID_KEY
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
+        from tools.delegate_tool_sessions import BRIEF_CONTEXT_KEY, BRIEF_GOAL_KEY
+        child._session_init_model_config[BRIEF_GOAL_KEY] = goal
+        if context:
+            child._session_init_model_config[BRIEF_CONTEXT_KEY] = context
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),

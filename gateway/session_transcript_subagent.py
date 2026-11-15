@@ -32,8 +32,8 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
 
 
 def _child(authority, live, ref, subagent_id):
-    """``(child session id or None, running)``. In a worker thread, like ``subagent.list``: the roster is read
-    under the session's event lock, which every streamed token takes too."""
+    """``(child session id or None, running, live record or None)``. In a worker thread, like ``subagent.list``: the
+    roster is read under the session's event lock, which every streamed token takes too."""
     from gateway.session_ancillary import (
         _compression_lineage, _owner_objects, _require_current_route, locked_projection, physical_target)
     from tools.delegate_tool_sessions import stored_child_session
@@ -46,9 +46,22 @@ def _child(authority, live, ref, subagent_id):
     record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
     child = getattr(record.get('agent'), 'session_id', None) if record else None
     if isinstance(child, str) and child:
-        return child, True
+        return child, True, record
     store = authority_persistence(authority)
-    return stored_child_session(store, subagent_id, _compression_lineage(store, target)), record is not None
+    return (stored_child_session(store, subagent_id, _compression_lineage(store, target)),
+            record is not None, record)
+
+
+def _brief(store, child, record):
+    """``(goal, context)`` the child was given, whole: from its live record, else from its stored session."""
+    from tools.delegate_tool_sessions import stored_child_brief
+
+    goal, context = (record or {}).get('goal'), (record or {}).get('context')
+    if not (isinstance(goal, str) and goal) or not (isinstance(context, str) and context):
+        stored_goal, stored_context = stored_child_brief(store, child)
+        goal = goal if isinstance(goal, str) and goal else stored_goal
+        context = context if isinstance(context, str) and context else stored_context
+    return goal, context
 
 
 def _read(authority, live, ref, binding, held, limit, inline_images, tool_details=0):
@@ -57,12 +70,13 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
 
     subagent_id = binding[1]
     with owner_scope(authority):  # every store read goes through the owning authority's own store
-        child, running = _child(authority, live, ref, subagent_id)
+        child, running, record = _child(authority, live, ref, subagent_id)
         if child is None:
             return unavailable(ref.session_id, subagent_id, running)
         store = authority_persistence(authority)
         page = read_transcript(store, child, store.lineage.delegated_child_lineage_ids(child), binding, held, limit,
                                profile_home=authority.profile_id, inline_images=inline_images,
                                tool_details=tool_details)
+        goal, context = _brief(store, child, record)
     return {'session_id': ref.session_id, **page, 'subagent_id': subagent_id, 'available': True,
-            'running': running, 'child_session_id': child}
+            'running': running, 'child_session_id': child, 'goal': goal, 'context': context}

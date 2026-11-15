@@ -9,9 +9,24 @@ still finds the child's stored transcript afterwards.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 SUBAGENT_ID_KEY = "_subagent_id"
+# The goal and context the child was given, stamped beside the id so a viewer reads the whole brief after the
+# live record is gone (a finished child, a gateway restart).
+BRIEF_GOAL_KEY = "_delegate_goal"
+BRIEF_CONTEXT_KEY = "_delegate_context"
+
+
+def stored_child_brief(store: Any, session_id: str) -> tuple[Optional[str], Optional[str]]:
+    """``(goal, context)`` stamped on the child's stored session (*store* is the storage interface handle);
+    None for one that was not stamped."""
+    row = store.sessions.get(session_id) if session_id else None
+    cfg = row.model_config if row is not None else None
+    if not isinstance(cfg, Mapping):
+        return None, None
+    goal, context = cfg.get(BRIEF_GOAL_KEY), cfg.get(BRIEF_CONTEXT_KEY)
+    return (goal if isinstance(goal, str) and goal else None), (context if isinstance(context, str) and context else None)
 
 
 def stored_child_session(store: Any, subagent_id: str, conversation_ids: Iterable[str]) -> Optional[str]:

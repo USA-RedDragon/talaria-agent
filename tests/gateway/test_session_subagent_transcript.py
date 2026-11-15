@@ -49,6 +49,24 @@ def test_running_child_transcript_is_served_in_order_with_its_session(receipt):
     assert row['subagent_id'] == 'sa-0-live' and row['child_session_id'] == 'live-child', receipt['list']
 
 
+def test_a_running_child_names_its_whole_goal_and_context(receipt):
+    from tests.gateway.fixtures.subagent_transcript_peer import LIVE_CONTEXT, LIVE_GOAL
+    live = receipt['live']
+    assert live['goal'] == LIVE_GOAL and live['context'] == LIVE_CONTEXT, (len(live['goal']), len(live['context']))
+    assert len(LIVE_GOAL) > 8192 and len(LIVE_CONTEXT) > 8192
+    [row] = [r for r in receipt['list']['subagents'] if r['subagent_id'] == 'sa-0-live']
+    assert row['goal'] == LIVE_GOAL and row['context'] == LIVE_CONTEXT
+
+
+def test_a_finished_child_names_its_brief_from_its_stored_session(receipt):
+    from tests.gateway.fixtures.subagent_transcript_peer import DONE_CONTEXT, DONE_GOAL
+    done = receipt['sa-1-done']
+    assert not done['running'] and done['goal'] == DONE_GOAL and done['context'] == DONE_CONTEXT, done
+    # A stored child that was never stamped, and one that is not available, have no brief to show.
+    assert receipt['empty']['goal'] is None and receipt['empty']['context'] is None
+    assert 'goal' not in receipt['sa-9-unknown'] and 'context' not in receipt['sa-9-unknown']
+
+
 def test_cursor_returns_only_rows_written_after_it(receipt):
     after, caught_up = receipt['live_after'], receipt['live_caught_up']
     assert _texts(after) == [('assistant', 'live step two')], after

@@ -364,12 +364,26 @@ def test_child_resumes_its_stored_session_on_its_recorded_route(resume_seams):
     assert resume_seams["resume_session_id"] == "child-1" and resume_seams["subagent_id"] == "sa-1-abcd"
     assert resume_seams["model"] == "qwen" and resume_seams["override_base_url"] == "http://ollama.example.com/v1"
     assert resume_seams["parent_agent"].session_id == PARENT and resume_seams["goal"] == "task 1"
+    assert resume_seams["context"] == "ctx"
     assert db.sessions.get("child-1").ended_at is None  # reopened for the continue turn
     resume = child._delegate_resume
     assert resume["message"] == handoff.RESUME_MESSAGE and resume["cwd"] == "/work/one"
     assert [m.get("tool_call_id") for m in resume["history"] if m["role"] == "tool"] == ["call_a", "call_b"]
     assert child._delegate_route == {"backend": "model_map", "label": "quick"}
     assert child._delegation_id == "deleg_call" and child._progress_identity_ref == {"delegation_id": "deleg_call"}
+
+
+def test_resumed_child_is_built_with_the_whole_goal_and_context_it_was_given(resume_seams):
+    goal = "first line\n" + "a long line of the goal " * 2000
+    context = "context\n\n  indented " + "z" * 40000
+    db = _session_db()
+    _stored_child(db, cut=True)
+    raw = _resume_unit()
+    raw["handoff"]["children"]["1"].update(goal=goal, context=context)
+    unit = handoff._ResumedUnit(raw)
+    parent = handoff._ResumeParent(unit.spec["parent"], db)
+    unit._build(1, unit.spec["children"]["1"], parent, db)
+    assert resume_seams["goal"] == goal and resume_seams["context"] == context
 
 
 def test_child_without_a_stored_session_is_not_resumed(resume_seams):
