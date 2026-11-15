@@ -302,6 +302,22 @@ def recover_empty_response(
         final_response = ""
         return _verdict("break")
 
+    # A wake with nothing to do, or a turn that ended on its agent_send: an empty reply is the answer.
+    # No nudge, no retries and no "no reply" text (see agent/quiet_end.py).
+    if not agent._strip_think_blocks(final_response or "").strip():
+        from agent.quiet_end import QUIET_END_EXIT_REASON, quiet_end_allowed
+        if quiet_end_allowed(messages):
+            logger.info("Empty reply on a wake or after agent_send — ending the turn quietly")
+            _turn_exit_reason = QUIET_END_EXIT_REASON
+            final_response = ""
+            agent._empty_content_retries = 0
+            # Close the transcript with the model's own empty reply, so a tool row never ends it.
+            _quiet_msg = agent._build_assistant_message(assistant_message, finish_reason)
+            _quiet_msg["content"] = ""
+            _quiet_msg["_quiet_end"] = True
+            append_message(messages, _quiet_msg)
+            return _verdict("break")
+
     # Prior turn had real content + ONLY housekeeping tools: model is done, reuse it.
     # With substantive tools it was mid-task narration and the empty reply is a choke;
     # let the post-tool nudge handle it.
