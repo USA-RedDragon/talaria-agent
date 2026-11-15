@@ -1267,8 +1267,11 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     except Exception as exc:
         logger.debug("Smart approval (provenance): no held-card re-review: %s", exc)
     from tools.approval_gateway_wait import held_review
+    # A ledger write says what entry it is and where the approval it claims came from, so the user can judge it.
+    context = _automode.card_context(tool_name, args, agent)
+    card_description = f"{verdict.card_text}\n{context}" if context else verdict.card_text
     with held_review(watch):
-        result = _human_decision(spec, command=command, description=verdict.card_text, pattern_key="smart_provenance",
+        result = _human_decision(spec, command=command, description=card_description, pattern_key="smart_provenance",
                                  pattern_keys=["smart_provenance"], session_key=session_key,
                                  approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway,
                                  is_ask=is_ask, pending_body=pending_body, review_blocked=True,
