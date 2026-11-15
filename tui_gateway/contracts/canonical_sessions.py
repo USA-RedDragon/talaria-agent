@@ -107,6 +107,10 @@ class CanonicalPendingPrompt(Result):
     description: str | None = None
     # The goal of the subagent that asks: a subagent's approval belongs to the session, not to one turn.
     subagent: str | None = None
+    # The parts of a smart approval card: the rule, and the checker's reason in plain words (a ledger write adds
+    # its entry and source as further lines). ``description`` carries the same text as one string.
+    rule: str | None = None
+    reason: str | None = None
     edit: dict[str, JsonValue] | None = None
     question: str | None = None
     multi_select: bool | None = None

@@ -1261,14 +1261,21 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
             if not record_card_grant(db, sid, sources):
                 logger.warning("Smart approval: could not record the card grant for %s", ", ".join(sources))
 
+    # A ledger write says what entry it is and where the approval it claims came from, so the user can judge it.
+    context = _automode.card_context(tool_name, args, agent)
+    # The card's parts as fields (a client that knows them shows each on its own line; the description stays
+    # for older clients): the rule, and the checker's reason followed by the extra lines of a ledger write.
+    parts = dict(verdict.card_parts)
+    if context:
+        parts["reason"] = "\n".join(x for x in (parts.get("reason"), context) if x)
+    card_extra = {**card_extra, **{k: v for k, v in parts.items() if v}}
+
     watch = None
     try:
         watch = _automode.HeldReview(tool_name, args, agent=agent, cwd=cwd)
     except Exception as exc:
         logger.debug("Smart approval (provenance): no held-card re-review: %s", exc)
     from tools.approval_gateway_wait import held_review
-    # A ledger write says what entry it is and where the approval it claims came from, so the user can judge it.
-    context = _automode.card_context(tool_name, args, agent)
     card_description = f"{verdict.card_text}\n{context}" if context else verdict.card_text
     with held_review(watch):
         result = _human_decision(spec, command=command, description=card_description, pattern_key="smart_provenance",

@@ -48,6 +48,9 @@ class PendingControls:
                       'choices': choices}
             if data.get('subagent'):
                 prompt['subagent'] = str(data['subagent'])  # the goal of the subagent that asks
+            for part in ('rule', 'reason'):  # the card's parts; ``description`` stays for older clients
+                if data.get(part):
+                    prompt[part] = _redact_approval_command(str(data[part]))
             if data.get('grant_source'):
                 prompt['grant_source'] = _redact_approval_command(str(data['grant_source']))
             if 'edit' in data:

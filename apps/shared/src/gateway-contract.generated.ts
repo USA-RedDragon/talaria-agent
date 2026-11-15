@@ -5322,6 +5322,8 @@ export interface CanonicalPendingPrompt {
   command?: string | null
   description?: string | null
   subagent?: string | null
+  rule?: string | null
+  reason?: string | null
   edit?: Record<string, unknown> | null
   question?: string | null
   multi_select?: boolean | null
