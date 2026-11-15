@@ -129,3 +129,65 @@ def test_the_next_request_replays_the_quiet_row_as_a_plain_empty_reply(loop_agen
     sent = loop_agent.client.chat.completions.create.call_args.kwargs["messages"]
     assert [m["role"] for m in sent][-3:] == ["user", "assistant", "user"]
     assert all("_quiet_end" not in m for m in sent)
+
+
+DISPATCHED = '{"status": "dispatched", "mode": "background", "count": 4, "note": "Results are delivered only after you END YOUR TURN"}'
+
+
+def _delegate_round(loop_agent):
+    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+
+    loop_agent.valid_tool_names = {"delegate_task"}
+    return _mock_response(content="", finish_reason="tool_calls",
+                          tool_calls=[_mock_tool_call("delegate_task", '{"tasks": []}', "c1")])
+
+
+def test_empty_reply_after_a_background_delegate_task_ends_the_turn_quietly(loop_agent):
+    with patch.object(loop_agent, "_dispatch_delegate_task", return_value=DISPATCHED):
+        result = _run(loop_agent, [_delegate_round(loop_agent), _empty(), _empty()], "do the spikes", list(HISTORY))
+    assert _calls(loop_agent) == 2
+    assert result["turn_exit_reason"] == "quiet_end"
+
+
+def test_empty_reply_after_a_failed_delegate_task_still_gets_the_nudge(loop_agent):
+    with patch.object(loop_agent, "_dispatch_delegate_task", return_value='{"error": "no capacity"}'):
+        result = _run(loop_agent, [_delegate_round(loop_agent)] + [_empty()] * 6, "do the spikes", list(HISTORY))
+    assert result["turn_exit_reason"] != "quiet_end"
+
+
+def test_a_steer_queued_while_the_model_ends_quietly_starts_the_next_turn_without_a_tool_call(loop_agent):
+    """A steer is never read only through a tool result: one that lands after the last request comes
+    back as pending_steer, which the gateway runs as the next input."""
+    loop_agent.valid_tool_names = {"delegate_task"}
+    queued = []
+
+    def dispatch(*_a, **_k):
+        loop_agent.steer("short spikes")  # the user wrote while the launch ran
+        return DISPATCHED
+
+    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+    launch = _mock_response(content="", finish_reason="tool_calls",
+                            tool_calls=[_mock_tool_call("delegate_task", "{}", "c1")])
+    with patch.object(loop_agent, "_dispatch_delegate_task", side_effect=dispatch):
+        result = _run(loop_agent, [launch, _empty(), _empty()], "start the spikes", list(HISTORY))
+    sent = loop_agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
+    # the steer reached the very next request, after the tool result, with no extra tool call
+    assert "short spikes" in str(sent[-1]["content"]) and sent[-1]["role"] == "user"
+    assert _calls(loop_agent) == 2
+    assert result["turn_exit_reason"] == "quiet_end"
+    assert not queued
+
+
+def test_a_steer_that_lands_after_the_last_request_is_handed_back(loop_agent):
+    from tests.agent.test_run_agent import _mock_response
+
+    def reply(*_a, **_k):
+        loop_agent.steer("also this")  # arrives during the final request
+        return _empty()
+
+    loop_agent.client.chat.completions.create.side_effect = reply
+    with (patch.object(loop_agent, "_persist_session"), patch.object(loop_agent, "_save_trajectory"),
+          patch.object(loop_agent, "_cleanup_task_resources")):
+        result = loop_agent.run_conversation(WAKE, conversation_history=list(HISTORY))
+    assert result["turn_exit_reason"] == "quiet_end"
+    assert result.get("pending_steer") == "also this"
