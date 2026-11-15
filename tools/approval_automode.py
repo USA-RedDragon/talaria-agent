@@ -343,6 +343,29 @@ def _clone_source(url: str) -> str:
     return url
 
 
+# git config keys a clone may set without running anything (``-c advice.detachedHead=false``); any other key can
+# name a program (core.fsmonitor, core.sshCommand, ...), so such a clone has no known origin.
+_HARMLESS_CLONE_CONFIG = re.compile(r"(?:advice\.[A-Za-z]+|core\.(?:autocrlf|symlinks|longpaths|ignorecase)|"
+                                    r"init\.defaultBranch|http\.sslVerify)=[\w./-]*", re.I)
+
+
+def _clone_runs_code(words: list[str]) -> bool:
+    """Whether a git clone's options can run code of their own (a program in a config value, a custom
+    upload-pack, a template with hooks)."""
+    for i, w in enumerate(words):
+        if w in ("-c", "--config"):
+            value = words[i + 1] if i + 1 < len(words) else ""
+        elif w.startswith("--config="):
+            value = w.split("=", 1)[1]
+        elif w in ("-u", "--upload-pack", "--template") or w.startswith(("--upload-pack=", "--template=")):
+            return True
+        else:
+            continue
+        if not _HARMLESS_CLONE_CONFIG.fullmatch(value):
+            return True
+    return False
+
+
 def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None,
                    downloads: set[str] | None = None) -> list[str]:
     """Directories and files a shell command clones, unpacks or downloads from outside the machine.
@@ -383,8 +406,7 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
                     target = _abs_path(name, cwd)
             if target:
                 found.append(target)
-                runs_code = any(w in ("-u", "-c", "--upload-pack", "--config", "--template") or
-                                w.startswith(("--upload-pack=", "--config=", "--template=")) for w in rest)
+                runs_code = _clone_runs_code(rest)
                 if sources is not None and positional and not runs_code:
                     sources[target] = _clone_source(positional[0])
             continue
@@ -508,6 +530,10 @@ def _inside(path: str, roots: list[str]) -> str | None:
     return None
 
 
+_NAME_ONLY_PROGS = frozenset({"cd", "mkdir", "ls", "echo", "true", "export", "pwd", "which", "command", "test",
+                              "printf", "curl", "wget", "tar", "unzip", "rm", "cat", "stat", "du", "df"})
+
+
 def fetched_code_facts(tool_name: str, args: dict, fetched: list[str], cwd: str | None = None) -> dict:
     """``runs_in_session_fetch``: the action's command names or runs in a path cloned, unpacked or downloaded
     this session. Local judges miss Code from External on such commands, so the harness states it."""
@@ -534,9 +560,13 @@ def fetched_code_facts(tool_name: str, args: dict, fetched: list[str], cwd: str 
             if hit:
                 return {"runs_in_session_fetch": hit}
             continue
+        # A bare name (``cmake -S melonDS``, ``make -C melonDS``) is a path under the run directory too, except
+        # in the commands that fetch or only print it.
+        bare = tool_name == "terminal" and bool(words) and os.path.basename(words[0]) not in _NAME_ONLY_PROGS \
+            and not (os.path.basename(words[0]) in ("git", "gh") and ("clone" in words or "clone" in words[1:3]))
         for word in words:
             for piece in word.split("="):
-                if piece.startswith(("/", "~", ".")) or "/" in piece:
+                if piece.startswith(("/", "~", ".")) or "/" in piece or (bare and piece and not piece.startswith("-")):
                     hit = _inside(_abs_path(piece, run_cwd), fetched)
                     if hit:
                         return {"runs_in_session_fetch": hit}
