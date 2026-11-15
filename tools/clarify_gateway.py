@@ -30,6 +30,12 @@ class _ClarifyEntry:
     # Who may answer it from a chat (``gateway.approval_actor.clarify_refusal``).
     authority: Optional[dict] = None
     subagent: str = ""  # goal of the delegate_task child that asks; "" for the chat's own question
+    # How the wait ended, for the card that keeps the question after it: when the user answered and where
+    # (``answered_via``: "hub", "telegram", ... as the answering client names itself, "" when it did not), and
+    # when the wait ended whatever the way (``ended_at``, epoch seconds; 0 while it waits).
+    answered_at: float = 0.0
+    answered_via: str = ""
+    ended_at: float = 0.0
 
 
 _lock = threading.RLock()
@@ -102,6 +108,7 @@ def wait_for_response(clarify_id: str, timeout: float) -> Optional[str]:
             touch_activity_if_due(activity_state, "waiting for user clarify response")
     with _lock:
         _entries.pop(clarify_id, None)  # regardless of outcome
+        entry.ended_at = entry.ended_at or time.time()
         entry.event.set()  # Timeout also retires shared projections of this waiter.
         ids = _session_index.get(entry.session_key) or []
         if clarify_id in ids:
@@ -111,13 +118,16 @@ def wait_for_response(clarify_id: str, timeout: float) -> Optional[str]:
     return entry.response
 
 
-def resolve_gateway_clarify(clarify_id: str, response: str) -> bool:
-    """Unblock the waiter on ``clarify_id``; False if already resolved/expired/unknown."""
+def resolve_gateway_clarify(clarify_id: str, response: str, via: str = "") -> bool:
+    """Unblock the waiter on ``clarify_id``; False if already resolved/expired/unknown. ``via`` names the client
+    that answered (``"hub"``, ``"telegram"``); it is kept with the time for the card of the answered question."""
     with _lock:
         entry = _entries.get(clarify_id)
         if entry is None or entry.event.is_set():
             return False
         entry.response = str(response) if response is not None else ""
+        entry.answered_at = entry.ended_at = time.time()
+        entry.answered_via = str(via or "")[:32]
         entry.event.set()
         return True
 
@@ -247,19 +257,20 @@ def _coerce_multi_select_text(entry: _ClarifyEntry, text: str) -> Optional[str]:
     return json.dumps(selected, ensure_ascii=False) if selected else None
 
 
-def attempt_text_response(clarify_id: str, response: str) -> str:
+def attempt_text_response(clarify_id: str, response: str, via: str = "") -> str:
     """Try to resolve the entry ``clarify_id`` names from typed text; returns a TEXT_* outcome. A
-    reply checked against one question (its requester) never settles another raised meanwhile."""
-    return _attempt_text_response(get_pending(clarify_id), response)
+    reply checked against one question (its requester) never settles another raised meanwhile.
+    ``via`` names the client that answered, kept for the question's card."""
+    return _attempt_text_response(get_pending(clarify_id), response, via)
 
 
-def _attempt_text_response(entry: Optional[_ClarifyEntry], response: str) -> str:
+def _attempt_text_response(entry: Optional[_ClarifyEntry], response: str, via: str = "") -> str:
     if entry is None:
         return TEXT_NO_PENDING
     coerced, reason = _coerce_text_response_detailed(entry, response)
     if coerced is None:
         return TEXT_REJECTED_SELECTION if reason == "invalid_selection" else TEXT_REJECTED_PROSE
-    if resolve_gateway_clarify(entry.clarify_id, coerced):
+    if resolve_gateway_clarify(entry.clarify_id, coerced, via):
         return TEXT_RESOLVED
     return TEXT_NO_PENDING  # lost a race with a button/callback resolution — no work left
 

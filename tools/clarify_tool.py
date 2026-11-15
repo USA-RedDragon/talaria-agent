@@ -3,6 +3,7 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
+import time
 from typing import Callable, Dict, List, Optional
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
@@ -96,17 +97,34 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
     says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
-    choice (from ``shown``) maps back to the raw choice by position."""
+    choice (from ``shown``) maps back to the raw choice by position.
+
+    The result also keeps what a question card needs once the question is over, so the card can be drawn again
+    from the stored transcript: every response says whether it was ``multi_select`` and, when the surface told,
+    ``answered_at`` (epoch seconds) and ``answered_via`` (``"hub"``, ``"telegram"``); the result has ``ended_at``
+    and, for a wait that timed out, ``timeout_s``. A typed answer is the value that is not one of
+    ``choices_offered`` (the \"Other\" row)."""
     answers = reply.get("answers") or {}
+    marks = reply.get("marks") or {}
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
         status, value = _response_status(entry["qid"], answers, entry["multi_select"])
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
-                          "status": status, "user_response": value})
-    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
+        response = {"question": entry["question"], "choices_offered": entry["choices_offered"],
+                    "multi_select": bool(entry["multi_select"]), "status": status, "user_response": value}
+        mark = marks.get(entry["qid"]) if isinstance(marks, dict) else None
+        if status == "answered" and isinstance(mark, dict):
+            if mark.get("at"):
+                response["answered_at"] = round(float(mark["at"]), 3)
+            if mark.get("via"):
+                response["answered_via"] = str(mark["via"])
+        responses.append(response)
+    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"],
+                                 "ended_at": round(float(reply.get("ended_at") or time.time()), 3)}
+    if reply.get("timeout_s") and reply["outcome"] == "timed_out":
+        result["timeout_s"] = int(reply["timeout_s"])
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)

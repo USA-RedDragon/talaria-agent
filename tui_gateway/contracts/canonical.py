@@ -436,6 +436,7 @@ class ClarifyRespondParams(Params):
     execution_generation: int
     prompt_id: str
     answer: str
+    via: str | None = None  # the client that answers ("hub", "telegram"): kept with the answer for the question's card
 
 
 class PromptResponseResult(Result):

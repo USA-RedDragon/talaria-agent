@@ -5118,6 +5118,7 @@ export interface ClarifyRespondParams {
   execution_generation: number
   prompt_id: string
   answer: string
+  via?: string | null
 }
 export interface PromptResponseResult {
   status: 'resolved' | 'already_resolved'

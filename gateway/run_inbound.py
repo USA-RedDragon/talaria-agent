@@ -406,7 +406,9 @@ class GatewayInboundMixin(
             return None
         # Settle only the clarify the sender was checked against: transcription awaits, and the
         # session may hold another member's question by now. If ours is gone, this is a message.
-        _text_outcome = _clarify_mod.attempt_text_response(_pending_clarify.clarify_id, _raw_clarify_reply)
+        _text_outcome = _clarify_mod.attempt_text_response(
+            _pending_clarify.clarify_id, _raw_clarify_reply,
+            str(getattr(getattr(source, "platform", None), "value", "") or ""))
         if _text_outcome == _clarify_mod.TEXT_RESOLVED:
             logger.info(
                 "Gateway intercepted clarify text response (session=%s, id=%s)",

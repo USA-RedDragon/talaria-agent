@@ -10,6 +10,38 @@ from persistence.core.errors import AuthorityRefusal
 from tools.approval import list_gateway_approvals, resolve_gateway_approval
 
 
+def _clarify_record(entry, prompt):
+    """What a settled question keeps for its card, as ``clarify.settled`` carries it: the question as it was
+    asked (so a viewer that never saw it can draw the card), how the wait ended and the answer with its time and
+    the client that gave it. ``outcome`` is ``answered`` / ``skipped`` / ``timed_out`` / ``cancelled``; ``answer``
+    is the text the user gave, or a JSON array of the picks of a multi-select question."""
+    from tools.clarify_gateway import CANCELLED, SKIPPED
+    response = getattr(entry, 'response', None)
+    if response == CANCELLED:
+        outcome = 'cancelled'
+    elif response == SKIPPED or (response == '' and getattr(entry, 'answered_at', 0)):
+        outcome = 'skipped'  # an empty answer is a skip (clarify.respond)
+    elif response in (None, ''):
+        outcome = 'timed_out'
+    else:
+        outcome = 'answered'
+    record = {'question': prompt.get('question', ''), 'choices': list(prompt.get('choices') or []),
+              'multi_select': bool(prompt.get('multi_select')), 'outcome': outcome}
+    if prompt.get('subagent'):
+        record['subagent'] = prompt['subagent']
+    if prompt.get('timeout_s') is not None:
+        record['timeout_s'] = prompt['timeout_s']
+    if outcome == 'answered':
+        record['answer'] = response
+    if getattr(entry, 'ended_at', 0):
+        record['ended_at'] = entry.ended_at
+    if outcome == 'answered':
+        record['answered_at'] = entry.answered_at
+        if entry.answered_via:
+            record['answered_via'] = entry.answered_via
+    return record
+
+
 class PendingControls:
     def __init__(self, events):
         self.events = events
@@ -99,8 +131,10 @@ class PendingControls:
                     del self.pending[prompt_id]
                     self.background.discard(prompt_id)
                     self.remote_responders.pop(prompt_id, None)
-                    self.events.publish(session_id, {'prompt_id': prompt_id,
-                        'execution_generation': prompt['execution_generation']}, event_type=prompt['kind'] + '.settled')
+                    settled = {'prompt_id': prompt_id, 'execution_generation': prompt['execution_generation']}
+                    if prompt['kind'] == 'clarify':
+                        settled.update(_clarify_record(route, prompt))
+                    self.events.publish(session_id, settled, event_type=prompt['kind'] + '.settled')
             return tuple(deepcopy(prompt) for _, prompt in self.pending.values())
 
     def respond(self, session_id, generation, prompt_id, response, *, kind="approval", prune_generation=None):
@@ -117,7 +151,7 @@ class PendingControls:
                 raise AuthorityRefusal('invalid_params')
             if prompt_id in self.remote_responders:
                 field = 'answer' if kind == 'clarify' else 'choice'
-                if (not isinstance(response, dict) or set(response) != {field}
+                if (not isinstance(response, dict) or set(response) - {'via'} != {field}
                         or not isinstance(response[field], str) or len(response[field]) > 16384
                         or (kind == 'approval' and response[field] not in prompt['choices'])):
                     raise AuthorityRefusal('invalid_params')
@@ -130,11 +164,13 @@ class PendingControls:
                 return {'status': 'resolved', 'prompt_id': prompt_id}
             if kind == 'clarify':
                 from tools.clarify_gateway import SKIPPED, resolve_gateway_clarify
-                if (not isinstance(response, dict) or set(response) != {'answer'}
-                        or not isinstance(response['answer'], str)):
+                if (not isinstance(response, dict) or set(response) - {'via'} != {'answer'}
+                        or not isinstance(response['answer'], str)
+                        or not isinstance(response.get('via', ''), str)):
                     raise AuthorityRefusal('invalid_params')
                 # An empty answer is the documented skip; the waiter reads a bare "" as a timeout.
-                resolved = resolve_gateway_clarify(prompt_id, response['answer'] if response['answer'].strip() else SKIPPED)
+                resolved = resolve_gateway_clarify(
+                    prompt_id, response['answer'] if response['answer'].strip() else SKIPPED, response.get('via', ''))
                 self.snapshot(session_id, prune)
                 return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}
             if not isinstance(response, dict) or set(response) != {'choice'} or response['choice'] not in prompt['choices']:

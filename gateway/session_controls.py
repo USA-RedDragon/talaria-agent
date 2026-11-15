@@ -600,7 +600,7 @@ class AuthorityConnection:
                 'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1', 'session-list-audience-v1',
-                                 'tool-background-v1', 'transcript-tool-details-v1',
+                                 'tool-background-v1', 'transcript-tool-details-v1', 'clarify-card-v1',
                                  *await asyncio.to_thread(self._image_render_capabilities)],
                 'session_create': {'sources': sorted(SURFACES),
                                    'parameters': sorted(CREATE_FIELDS | {'title'})},
@@ -1046,10 +1046,13 @@ class AuthorityConnection:
                                             params["prompt_id"], {"choice": params["choice"]})
 
     async def respond_clarify(self, ref, params):
-        if set(params) != {"session_id", "execution_generation", "prompt_id", "answer"}:
+        if set(params) - {"via"} != {"session_id", "execution_generation", "prompt_id", "answer"}:
             raise AuthorityRefusal("invalid_params")
+        response = {"answer": params["answer"]}
+        if isinstance(params.get("via"), str) and params["via"]:
+            response["via"] = params["via"]  # the client that answers, kept for the question's card
         return await self.authority.respond(self.actor, ref, params["execution_generation"],
-            params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
+            params["prompt_id"], response, kind="clarify")
 
     async def close(self):
         for sibling in self._siblings.values():

@@ -12708,6 +12708,18 @@
           "answer": {
             "title": "Answer",
             "type": "string"
+          },
+          "via": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Via"
           }
         },
         "required": [

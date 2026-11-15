@@ -106,11 +106,16 @@ def test_timeout_schedules_nothing_for_adapters_without_a_card():
     assert labels == ["Clarify send failed to schedule"]
 
 
+def _core(reply):
+    """The reply without what the stored result adds for the question's card (marks, ended_at, timeout_s)."""
+    return {k: v for k, v in reply.items() if k not in ("marks", "ended_at", "timeout_s")}
+
+
 def test_real_answer_starting_with_a_bracket_is_not_mistaken_for_a_sentinel():
     """'[A] staging' is a user answer, not a timeout: no card retirement, typing re-armed."""
     adapter = _CardAdapter()
     reply, labels = _run_clarify(adapter, answers=("[A] staging",))
-    assert reply == {"answers": {"q0": "[A] staging"}, "outcome": "submitted"}
+    assert _core(reply) == {"answers": {"q0": "[A] staging"}, "outcome": "submitted"}
     assert adapter.retired == []
     assert labels == ["Clarify send failed to schedule"]
     assert adapter.resumed == 1  # a lone card re-arms typing the moment it is answered
@@ -139,7 +144,7 @@ def test_batch_routing(answers, asked, payload, resumed):
     adapter = _CardAdapter()
     reply, _labels = _run_clarify(adapter, questions=_THREE_QUESTIONS, answers=answers)
     assert _asked(adapter) == asked
-    assert reply == payload
+    assert _core(reply) == payload
     assert adapter.resumed == resumed
     if payload["outcome"] == "timed_out":
         assert len(adapter.retired) == 1  # the card that expired is retired

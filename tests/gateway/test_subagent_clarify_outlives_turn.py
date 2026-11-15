@@ -133,7 +133,7 @@ async def test_a_subagents_question_is_a_card_of_the_chat_that_outlives_the_turn
             actor, ref, generation, prompt["prompt_id"], {"answer": "b"}, kind="clarify")
         assert result["status"] == "resolved"
         thread.join(timeout=10)
-    assert holder["reply"] == {"answers": {"q0": "b"}, "outcome": "submitted"}
+    assert {k: v for k, v in holder["reply"].items() if k not in ("marks", "ended_at")} == {"answers": {"q0": "b"}, "outcome": "submitted"}
     assert live.controls.snapshot("s", generation2) == ()
 
 

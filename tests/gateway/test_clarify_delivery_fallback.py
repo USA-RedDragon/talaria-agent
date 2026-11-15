@@ -98,7 +98,8 @@ def test_rejected_card_is_reasked_as_plain_text_and_the_typed_answer_counts(loop
     adapter = _CardAdapter(rejected)
     _answer_once_text_prompt_is_seen(adapter, "2")
     reply = _runner(adapter, loop, monkeypatch)._clarify_callback_sync(PICK)
-    assert reply == {"answers": {"q0": "beta"}, "outcome": "submitted"}  # the numbered text prompt maps "2" back to the choice
+    assert {k: reply[k] for k in ("answers", "outcome")} == {"answers": {"q0": "beta"}, "outcome": "submitted"}  # the numbered text prompt maps "2" back to the choice
+    assert reply["marks"]["q0"]["at"] and reply["ended_at"]  # the card of the answered question keeps when
     assert adapter.cards == 1
     assert len(adapter.sent_text) == 1 and "1. alpha" in adapter.sent_text[0]
 

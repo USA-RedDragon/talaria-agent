@@ -718,8 +718,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         hint = "" if platform == Platform.LOCAL else f"\n{t('gateway.clarify.skip_hint')}"
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
+            marks: dict[str, Any] = {}
             raw, answered = self._ask_clarify_question(
-                question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
+                question, entry["choices"], bool(entry["multi_select"]), rearm=index == last, marks=marks)
+            if marks:
+                reply["ended_at"] = marks["ended_at"]
+                if answered:
+                    reply.setdefault("marks", {})[entry["qid"]] = marks
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -729,6 +734,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # inactivity, which is the misreport #112684 describes for an undelivered card.
                 undelivered = raw in UNDELIVERED_ALL
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
+                if not undelivered:
+                    from tools.clarify_gateway import get_clarify_timeout
+                    reply["timeout_s"] = get_clarify_timeout()
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
@@ -749,21 +757,31 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         hint = "" if platform == Platform.LOCAL else f"\n{t('gateway.clarify.skip_hint')}"
         for entry in questions:
             question = f'Subagent "{goal}" asks: {entry["question"]}{hint}'
+            marks: dict[str, Any] = {}
             raw, answered = self._ask_clarify_question(
-                question, entry["choices"], bool(entry["multi_select"]), rearm=False, subagent=goal)
+                question, entry["choices"], bool(entry["multi_select"]), rearm=False, subagent=goal, marks=marks)
+            if marks:
+                reply["ended_at"] = marks["ended_at"]
+                if answered:
+                    reply.setdefault("marks", {})[entry["qid"]] = marks
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
             if not answered:
                 undelivered = raw in UNDELIVERED_ALL
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
+                if not undelivered:
+                    from tools.clarify_gateway import get_clarify_timeout
+                    reply["timeout_s"] = get_clarify_timeout()
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True, subagent: str = "") -> tuple[str, bool]:
+    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True, subagent: str = "",
+                              marks: dict | None = None) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
-        Returns ``(response, answered)``; the caller decides what "no answer" means. A subagent's card
+        Returns ``(response, answered)``; the caller decides what "no answer" means. ``marks`` (a dict) is filled
+        with ``at`` / ``via`` of the answer and ``ended_at`` of the wait, for the result the model reads. A subagent's card
         (``subagent`` = its goal) leaves this turn's stream and typing alone: the turn may be over."""
         from gateway.run_turn_runner_clarify_delivery import (
             UNDELIVERED, UNDELIVERED_NO_SURFACE, UNDELIVERED_NOT_SHOWN, _clarify_send_then_wait, text_fallback_coro)
@@ -856,6 +874,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 ctx._status_adapter.resume_typing_for_chat(ctx._status_chat_id)
             except Exception:
                 logger.debug("resume_typing_for_chat after clarify answer failed", exc_info=True)
+        if marks is not None:
+            marks.update(at=entry.answered_at, via=entry.answered_via, ended_at=entry.ended_at or time.time())
         return response, answered
 
     def _background_approval_notify(self, approval_data: dict) -> None:
