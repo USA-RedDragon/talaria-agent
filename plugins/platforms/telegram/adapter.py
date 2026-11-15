@@ -398,6 +398,8 @@ class _PollingStallError(RuntimeError):
 class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
+    _EA_SOURCE_BUTTON = True  # the card carries "Allow code from <source> in this chat" (smart approval)
+
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
     _STATUS_MESSAGE_IDS_MAX = 2000
     _ptb_proxy_url: str | None = None  # set by _build_ptb_requests; error text then shows no detail
@@ -3850,12 +3852,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 self._approval_counter = prompt_id_counter()
             approval_id = next(self._approval_counter)
             buttons = [InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}")
-                       for label, choice, _ in prompt.actions]
+                       for label, choice, _ in prompt.actions if choice != "source"]
+            # The chat-grant button names a source: a row of its own, so the label is not cut.
+            source = [[InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}")]
+                      for label, choice, _ in prompt.actions if choice == "source"]
             def on_sent(_msg):
                 self._approval_state[approval_id] = prompt.session_key
                 if prompt.request_id:
                     self._approval_request_ids[approval_id] = prompt.request_id
-            return prompt.text, InlineKeyboardMarkup(self._rows_of_two(buttons)), on_sent
+            return prompt.text, InlineKeyboardMarkup(self._rows_of_two(buttons) + source), on_sent
         return await self._send_prompt(
             "send_exec_approval", prompt.chat_id, prompt.metadata, build, parse_mode=ParseMode.HTML,
             thread_id=self._metadata_thread_id(prompt.metadata), reply_to_mode=self._reply_to_mode)

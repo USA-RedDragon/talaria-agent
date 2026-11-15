@@ -883,6 +883,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
                         description=desc, metadata=ctx._status_thread_metadata,
                         request_id=approval_data.get("request_id"), **flags,
+                        **({"grant_source": _redact_approval_command(str(approval_data["grant_source"]))}
+                           if approval_data.get("grant_source") else {}),
                     ),
                     "send_exec_approval scheduling error",
                 )

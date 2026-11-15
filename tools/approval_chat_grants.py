@@ -26,6 +26,7 @@ import logging
 import re
 import time
 from typing import Any, Iterable
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,148 @@ def source_identity(ref: str) -> str | None:
         return None
     host = host.lower().removeprefix("www.")
     return f"{host}/{owner.lower()}/{repo.lower()}"
+
+
+# --- download sources ---------------------------------------------------------------------------------
+# A source is named the same way whether code is cloned from it or downloaded from it: GitHub (and its raw and
+# codeload hosts) and the other forges give ``host/owner/repo``, so a release asset of a repo and a clone of
+# that repo are one source; a few package hosts name the project in the first path segment; any other host is
+# its own source (``host``). The host is parsed, never searched for: ``github.com.evil.example`` and
+# ``github.com@evil.example`` are other hosts.
+
+_GITHUB_HOSTS = frozenset({"github.com", "raw.githubusercontent.com", "codeload.github.com"})
+_FORGE_HOSTS = frozenset({"gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht", "gitea.com", "sr.ht"})
+# host -> path prefix words skipped before the project name (the first segment after them names the project)
+_PROJECT_HOSTS = {
+    "pypi.org": ("project", "simple"), "registry.npmjs.org": (), "www.npmjs.com": ("package",),
+    "npmjs.com": ("package",), "crates.io": ("crates", "api", "v1"), "static.crates.io": ("crates",),
+    "sourceforge.net": ("projects",), "downloads.sourceforge.net": ("project",), "rubygems.org": ("gems",),
+    "proxy.golang.org": (), "pkg.go.dev": (),
+}
+_HOST_RE = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
+_SEG_RE = re.compile(r"[\w.@~+-]+")
+_NPM_SHORTHAND = re.compile(r"(github|gitlab|bitbucket|gist):([\w.-]+/[\w.-]+)", re.I)
+
+
+def _identity(host: str, segments: list[str], keep: int, display: bool = False) -> str:
+    return "/".join([host] + [s if display else s.lower() for s in segments[:keep]])
+
+
+def url_source(ref: str, *, clone: bool = False, display: bool = False) -> str | None:
+    """The source a URL downloads or clones from, or ``None`` when it names none.
+
+    ``https://github.com/o/r/releases/download/v1/x``, ``https://raw.githubusercontent.com/o/r/main/x``,
+    ``git+https://github.com/o/r.git@v1`` and ``git@github.com:o/r.git`` are all ``github.com/o/r``. On another
+    forge it is ``host/owner/repo`` too. A package host names the project (``pypi.org/<name>``); every other
+    host is the source by itself (``dl.example.com``). With ``clone`` (or a ``.git`` path, or an ``ssh``/``git``
+    scheme) a ``host/owner/repo`` path is the repository whatever the host. With ``display`` the owner and
+    repo keep their case (for a button); identities are compared in lowercase."""
+    if not isinstance(ref, str):
+        return None
+    ref = ref.strip().rstrip(".,;:)!?\"'")
+    if not ref or any(c.isspace() for c in ref) or "\\" in ref:
+        return None
+    m = _NPM_SHORTHAND.fullmatch(ref)
+    if m:
+        host = {"github": "github.com", "gist": "gist.github.com", "gitlab": "gitlab.com",
+                "bitbucket": "bitbucket.org"}[m.group(1).lower()]
+        return source_identity(f"https://{host}/{m.group(2)}")
+    scp = re.fullmatch(r"[\w.-]+@(?P<h>[\w.-]+\.[a-z]{2,}):/?(?P<p>[\w.-]+/[\w.-]+?)(?:\.git)?/?", ref, re.I)
+    if scp:
+        return source_identity(f"https://{scp.group('h')}/{scp.group('p')}")
+    if ref.lower().startswith("git+"):
+        ref, clone = ref[4:], True
+    try:
+        parts = urlsplit(ref)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https", "ftp", "git", "ssh") or not host:
+        return None
+    host = host.lower().rstrip(".").removeprefix("www.")
+    if not _HOST_RE.fullmatch(host) or "." not in host:
+        return None
+    if port and port != {"http": 80, "https": 443, "ftp": 21, "git": 9418, "ssh": 22}[scheme]:
+        host = f"{host}:{port}"
+    segments = [unquote(s) for s in parts.path.split("/") if s]
+    if any(s in (".", "..") or not _SEG_RE.fullmatch(s) for s in segments):
+        return None
+    if segments and (clone or scheme in ("git", "ssh") or segments[-1].lower().split("@", 1)[0].endswith(".git")):
+        clone = True
+    if segments and clone:  # the last segment may carry ``@ref`` (pip) and ``.git``
+        segments[-1] = segments[-1].split("@", 1)[0]
+        if segments[-1].lower().endswith(".git"):
+            segments[-1] = segments[-1][:-4]
+    if host == "api.github.com" and segments[:1] == ["repos"]:
+        host, segments = "github.com", segments[1:]
+    if host in _GITHUB_HOSTS or host in _FORGE_HOSTS:
+        host = "github.com" if host in _GITHUB_HOSTS else host
+        if "-" in segments:  # GitLab: ``group/subgroup/project/-/releases``
+            segments = segments[:segments.index("-")]
+            return _identity(host, segments, len(segments), display) if len(segments) >= 2 else None
+        return _identity(host, segments, 2, display) if len(segments) >= 2 and segments[1] else None
+    skip = _PROJECT_HOSTS.get(host)
+    if skip is not None:
+        rest = segments
+        while rest and rest[0] in skip:
+            rest = rest[1:]
+        if rest and rest[0].startswith("@") and len(rest) > 1:  # npm scope
+            return _identity(host, rest, 2, display)
+        return _identity(host, rest, 1, display)
+    if clone and len(segments) >= 2:
+        return _identity(host, segments, 2, display)
+    return host
+
+
+def fetch_identity(ref: str) -> str | None:
+    """The identity of a source a command or a clone names (see ``url_source``)."""
+    return url_source(ref)
+
+
+def covers(grants: Any, ref: str) -> bool:
+    """Whether a grant covers the source ``ref`` names: its identity, by either reading, is granted."""
+    ids = {i for i in (url_source(ref), source_identity(ref)) if i}
+    return bool(ids & set(grants))
+
+
+_CMD_URL = re.compile(
+    r"(?:git\+)?(?:https?|ssh|git|ftp)://[^\s'\"<>|;&`)(\\]+"
+    r"|\b[\w.-]+@[\w.-]+\.[a-z]{2,}:/?[\w.-]+/[\w.-]+"
+    r"|\b(?:github|gitlab|bitbucket|gist):[\w.-]+/[\w.-]+", re.I)
+_PKG_CMD = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|exec|dlx|x)\b|\bnpx\b|\bgo\s+(?:install|run|get)\b")
+
+
+def command_sources(command: str) -> list[tuple[str, str | None]]:
+    """``(reference, identity)`` for each remote source a shell command or script names: URLs (``https``,
+    ``git+https``, ``ssh``, ``ftp``), ``git@host:owner/repo``, ``github:owner/repo``, and for ``npm install`` and
+    ``go install`` the ``owner/repo`` and ``host/owner/repo`` shorthands. Order of appearance, no repeats. The
+    identity is ``None`` when the reference names no source (a URL built from a variable)."""
+    out: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+
+    def add(ref: str, ident: str | None) -> None:
+        if ref not in seen:
+            seen.add(ref)
+            out.append((ref, ident))
+
+    text = command or ""
+    for m in _CMD_URL.finditer(text):
+        ref = m.group(0).rstrip(".,;:!?\"'")
+        add(ref, url_source(ref))
+    for segment in re.split(r"&&|\|\||;|\||\n", text):
+        golike = re.match(r"\s*go\s+(?:install|run|get)\b", segment)
+        if not (golike or _PKG_CMD.search(segment)):
+            continue
+        for word in (w.strip("'\"") for w in segment.split()):
+            if word.startswith(("-", ".", "/", "~", "$")) or "://" in word or ":" in word:
+                continue
+            if golike:  # go install host/owner/repo/cmd@version
+                if re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[\w.-]+/[\w.-]+(?:/[\w./-]*)?(?:@[\w.-]+)?", word, re.I):
+                    add(word, url_source("https://" + word.split("@")[0], clone=True))
+            elif re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*(?:#[\w./-]+)?", word):  # npm: owner/repo is GitHub
+                add(word, source_identity("github.com/" + word.split("#")[0]))
+    return out
 
 
 def sources_in(text: str) -> list[str]:
@@ -206,13 +349,37 @@ def record_events(db, session_id: str, events: list[dict]) -> int:
     return len(new)
 
 
-def record_card_grant(db, session_id: str, clone_url: str) -> dict | None:
-    """The approval card choice "Always allow code from this source in this chat"."""
-    src = source_identity(clone_url)
-    if not src or db is None or not session_id:
+def card_identity(ref: str) -> str | None:
+    """The identity a card's source names: an identity already (``github.com/o/r``, ``dl.example.com``), or
+    a URL or ``owner/repo`` reference."""
+    if not isinstance(ref, str):
         return None
+    ref = ref.strip()
+    if not ref or any(c.isspace() for c in ref) or "," in ref:
+        return None
+    if "://" not in ref and "@" not in ref and ":" not in ref.split("/", 1)[0] and "." in ref.split("/", 1)[0]:
+        return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.I) else None
+    return url_source(ref) or source_identity(ref)
+
+
+def record_card_grant(db, session_id: str, sources: str | Iterable[str]) -> list[dict]:
+    """The approval card choice \"Allow code from <source> in this chat\": one grant per source (an identity such as
+    ``github.com/o/r``, or a URL). Returns the events recorded."""
+    if isinstance(sources, str):
+        sources = [sources]
+    if db is None or not session_id:
+        return []
     now = time.time()
-    ev = {"kind": "grant", "source": src, "at": now, "via": "card",
-          "words": f"Always allow code from {clone_url} in this chat (approval card choice)",
-          "key": _key("card", src, now)}
-    return ev if record_events(db, session_id, [ev]) else None
+    events = []
+    for ref in sources:
+        src = card_identity(ref)
+        if src:
+            events.append({"kind": "grant", "source": src, "at": now, "via": "card",
+                           "words": (f"I allow code from {src} to run in this chat and its subagents: a clone of it, a download "
+                     f"from it, a package installed from it. Nothing else is allowed by this: code from any "
+                     f"other source, a file on this machine, a package from a registry, or a command that "
+                     f"pipes a download into a shell."),
+                           "key": _key("card", src, now)})
+    if not events:
+        return []
+    return events if record_events(db, session_id, events) else []

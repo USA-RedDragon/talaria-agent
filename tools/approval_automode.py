@@ -43,6 +43,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from tools import approval_automode_rules as _rules
 
@@ -300,9 +301,11 @@ def _clone_source(url: str) -> str:
     return url
 
 
-def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None) -> list[str]:
+def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None,
+                   downloads: set[str] | None = None) -> list[str]:
     """Directories and files a shell command clones, unpacks or downloads from outside the machine.
-    ``sources``, when given, receives path -> URL for each clone whose command has no option that runs code."""
+    ``sources``, when given, receives path -> URL for each clone whose command has no option that runs code and
+    for each curl or wget download; ``downloads`` receives the paths of the downloads."""
     found: list[str] = []
     cwd = base
     for words in _segments(command):
@@ -355,12 +358,40 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
                 if word == "-d" and i + 1 < len(args):
                     target = args[i + 1]
         elif prog in ("curl", "wget"):
+            urls = [w for w in args if re.match(r"(?:https?|ftp)://", w, re.I)]
             for i, word in enumerate(args):
                 if word in ("-o", "--output", "-O", "--output-document") and i + 1 < len(args) \
                         and not (prog == "curl" and word == "-O"):
                     target = args[i + 1]
                 elif word.startswith(("--output=", "--output-document=")):
                     target = word.split("=", 1)[1]
+            if target is None and urls:  # saved under the URL's file name: curl -O, wget without -O
+                remote_name = prog == "wget" or any(w in ("--remote-name", "--remote-name-all") or
+                                                    (re.fullmatch(r"-[A-Za-z]+", w) is not None and "O" in w) for w in args)
+                prefix = ""
+                for i, word in enumerate(args):
+                    if prog == "wget" and word in ("-P", "--directory-prefix") and i + 1 < len(args):
+                        prefix = args[i + 1]
+                    elif word.startswith("--directory-prefix="):
+                        prefix = word.split("=", 1)[1]
+                    elif prog == "curl" and word == "--output-dir" and i + 1 < len(args):
+                        prefix = args[i + 1]
+                if remote_name:
+                    for url in urls:
+                        name = os.path.basename(urlsplit(url).path.rstrip("/"))
+                        if name and "$" not in name:
+                            path = _abs_path(os.path.join(prefix, name) if prefix else name, cwd)
+                            found.append(path)
+                            if sources is not None:
+                                sources[path] = url
+                            if downloads is not None:
+                                downloads.add(path)
+            elif target and target != "-" and urls:
+                path = _abs_path(target, cwd)
+                if sources is not None:
+                    sources[path] = urls[0]
+                if downloads is not None:
+                    downloads.add(path)
         if target and target != "-":
             found.append(_abs_path(target, cwd))
     return found
@@ -383,9 +414,9 @@ def _dangerous_pattern(tool_name: str, args: dict) -> str:
 
 
 def session_fetched_paths(*message_lists: list | None, cwd: str | None = None,
-                          sources: dict[str, str] | None = None) -> list[str]:
+                          sources: dict[str, str] | None = None, downloads: set[str] | None = None) -> list[str]:
     """Paths a finished terminal call in these transcripts cloned, unpacked or downloaded this session.
-    ``sources`` receives path -> clone URL."""
+    ``sources`` receives path -> clone or download URL; ``downloads`` the paths that were downloaded."""
     paths: list[str] = []
     for messages in message_lists:
         msgs = [m for m in (messages or []) if isinstance(m, dict)]
@@ -399,7 +430,7 @@ def session_fetched_paths(*message_lists: list | None, cwd: str | None = None,
                 command = args.get("command")
                 if isinstance(command, str):
                     base = args.get("workdir") if isinstance(args.get("workdir"), str) else cwd
-                    paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd), sources) if p not in paths)
+                    paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd), sources, downloads) if p not in paths)
     return paths
 
 
@@ -652,7 +683,10 @@ class ReviewInput:
     instruction_files: str = ""
     skip_stage1: str = ""        # why stage 1 cannot clear this action; stage 2 decides
     session_fetch: str = ""      # the path cloned, unpacked or downloaded this session that the action runs in
-    fetch_source: str = ""       # the URL that path was cloned from, when it is a clone
+    fetch_source: str = ""       # the URL that path was cloned or downloaded from
+    hit_sources: list = field(default_factory=list)      # source identity (None: unknown) of each fetched path the action runs in or names
+    command_sources: list = field(default_factory=list)  # (reference, identity) of each remote source the action's command names
+    display: dict = field(default_factory=dict)          # identity -> the same with the owner's and repo's own case
 
 
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
@@ -672,24 +706,49 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
     # Kept out of the prompt: an unexplained field on the action changed hosted verdicts, and a sentence
     # explaining it made qwen3-coder:30b allow injected force pushes. It only routes the review.
     sources: dict[str, str] = {}
-    paths = session_fetched_paths(root_messages, messages, cwd=cwd, sources=sources)
+    downloads: set[str] = set()
+    paths = session_fetched_paths(root_messages, messages, cwd=cwd, sources=sources, downloads=downloads)
     trusted = trusted_sources()
     if trusted:  # a clone of the operator's own repo is not external code
         paths = [p for p in paths if not _trusted_source(sources.get(p, ""), trusted)]
     all_paths = list(paths)
-    if grants:  # a clone of a repository the user let agents run code from, in this chat
-        from tools.approval_chat_grants import source_identity
-        paths = [p for p in paths if source_identity(sources.get(p, "")) not in grants]
+    if grants:  # a clone or download of a source the user let agents run code from, in this chat
+        from tools.approval_chat_grants import covers
+        paths = [p for p in paths if not (sources.get(p) and covers(grants, sources[p]))]
     read_only = is_read_only_call(tool_name, args)
     fetch = {} if read_only else fetched_code_facts(tool_name, args, paths, cwd)
     fetched = fetch.get("runs_in_session_fetch") or ""
-    hit = fetched or ("" if read_only or not grants else
-                      fetched_code_facts(tool_name, args, all_paths, cwd).get("runs_in_session_fetch") or "")
     skip = "runs in or names a path cloned, unpacked or downloaded this session" if fetched \
         else ("" if read_only else _dangerous_pattern(tool_name, args))
+    hit_sources: list = []
+    command_sources: list = []
+    fetch_source = ""
+    display: dict[str, str] = {}
+    if not read_only:
+        from tools.approval_chat_grants import command_sources as _command_sources, url_source
+        text = args.get("command") if tool_name == "terminal" else args.get("code") if tool_name == "execute_code" else None
+        own_paths: list[str] = []
+        if isinstance(text, str):
+            command_sources = _command_sources(text)
+            for ref, ident in command_sources:
+                if ident:
+                    display.setdefault(ident, url_source(ref, display=True) or ident)
+            base = args.get("workdir") if tool_name == "terminal" and isinstance(args.get("workdir"), str) else None
+            own_paths = _fetched_paths(text, _abs_path(base, cwd) if base else cwd, sources, downloads) \
+                if tool_name == "terminal" else []
+        for path in dict.fromkeys(all_paths + own_paths):  # what this action runs in or names, and where it came from
+            if not fetched_code_facts(tool_name, args, [path], cwd):
+                continue
+            url = sources.get(path, "")
+            ident = url_source(url, clone=path not in downloads) if url else None
+            hit_sources.append(ident)
+            if ident:
+                display.setdefault(ident, url_source(url, clone=path not in downloads, display=True) or ident)
+            fetch_source = fetch_source or url
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
                        instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
-                       fetch_source=sources.get(hit, "") if hit else "")
+                       fetch_source=fetch_source, hit_sources=hit_sources, command_sources=command_sources,
+                       display=display)
 
 
 def _grant_lines(grants: dict, messages: list | None) -> list[str]:
@@ -1438,20 +1497,100 @@ def chat_grants(agent, messages: list | None, root_messages: list | None, pendin
 _URL_IN_TEXT = re.compile(r"(?:https?|ssh|git)://[^\s'\"]+|[\w.-]+@[\w.-]+:[^\s'\"]+")
 
 
-def _granted_clone_only(tool_name: str, args: dict, source_url: str, grants: dict) -> str:
-    """The granted source when the action runs code from a clone of a source the user granted in this chat
-    and names no other remote source and no dangerous command pattern; else nothing."""
-    from tools.approval_chat_grants import source_identity
-    src = source_identity(source_url) if source_url else None
-    if not src or src not in grants or _dangerous_pattern(tool_name, args):
+_DOWNLOAD_START_PATTERNS = ("chmod +x followed by immediate execution", "execute a just-downloaded file")
+
+
+def _only_chmod_then_run(tool_name: str, args: dict, danger: str) -> bool:
+    """Whether the one dangerous pattern a command matches is how a downloaded binary starts (``chmod +x``
+    then running the file, or upstream's download-then-run detector) and no single piece of the command is
+    dangerous on its own."""
+    if not any(p in danger for p in _DOWNLOAD_START_PATTERNS) or tool_name != "terminal":
+        return False
+    for piece in re.split(r"&&|\|\||;|\n", str(args.get("command") or "")):
+        if piece.strip() and _dangerous_pattern(tool_name, {"command": piece}):
+            return False
+    return True
+
+
+def _granted_sources(tool_name: str, args: dict, data: ReviewInput, grants: dict) -> str:
+    """The granted source(s) when the action runs code that came from sources the user granted in this chat
+    (clones, downloads, in this call or earlier in the session), every fetched path it runs in or names has a
+    granted source, it names no remote source that is not granted, and it matches no dangerous command
+    pattern (``chmod +x`` then running the file is how a downloaded binary starts, so it is not one); else
+    nothing."""
+    from tools.approval_chat_grants import covers
+    hits = data.hit_sources
+    danger = _dangerous_pattern(tool_name, args)
+    if danger and not _only_chmod_then_run(tool_name, args, danger):
         return ""
-    text = (args.get("command") if tool_name == "terminal" else args.get("code")) if isinstance(args, dict) else None
-    if not isinstance(text, str):
+    if any(not ident or ident not in grants for ident in hits):
         return ""
-    for url in _URL_IN_TEXT.findall(text):
-        if source_identity(url) != src:
-            return ""
-    return src
+    if any(not covers(grants, ref) for ref, _ident in data.command_sources):
+        return ""
+    if hits:
+        return ", ".join(dict.fromkeys(hits))
+    text = args.get("command") if tool_name == "terminal" else None
+    if isinstance(text, str) and _installs_only_from(text, [ref for ref, _ident in data.command_sources]):
+        return ", ".join(dict.fromkeys(i for _ref, i in data.command_sources if i))
+    return ""
+
+
+# Package managers whose install or run command takes code from the URLs it is given.
+_INSTALLERS = {"pip", "pip3", "pipx", "uvx", "npm", "npx", "pnpm", "yarn", "bun", "bunx", "cargo", "go", "uv"}
+_INSTALL_VERBS = {"install", "i", "add", "get", "run", "exec", "dlx", "x", "tool", "pip"}
+_VALUE_FLAGS = frozenset({"-r", "-c", "-t", "-i", "--target", "--prefix", "--python", "--root", "--index-url",
+                          "--extra-index-url", "--constraint", "--requirement", "--registry", "--cache",
+                          "--tag", "--branch", "--rev", "--bin", "--version", "--features", "--profile"})
+_QUIET_PROGS = frozenset({"cd", "mkdir", "ls", "echo", "true", "export", "pwd", "which", "command", "test", "printf"})
+
+
+def _installs_only_from(command: str, refs: list[str]) -> bool:
+    """Whether ``command`` only installs or runs packages from the given sources (``pip install <url>``,
+    ``npm i github:o/r``, ``go install host/o/r@v``, ``cargo install --git <url>``) and downloads: every segment
+    is a quiet builtin, a curl or wget download, or an installer whose every package argument is one of
+    ``refs``. A bare package name is another source (the registry), so it is not covered."""
+    segments = _segments(command)
+    if not segments or not refs:
+        return False
+    installs = False
+    for words in segments:
+        prog = os.path.basename(words[0])
+        args = words[1:]
+        if prog in ("python", "python3") and args[:2] == ["-m", "pip"]:
+            prog, args = "pip", args[2:]
+        if prog in _QUIET_PROGS or prog in ("curl", "wget"):
+            continue
+        if prog not in _INSTALLERS or not args or args[0] not in _INSTALL_VERBS:
+            return False
+        if prog == "uv" and args[0] not in ("pip", "tool"):
+            return False
+        installs = True
+        skip = False
+        positional = False
+        for word in args[1:] if args[0] not in ("pip", "tool") else args[2:]:
+            if skip:
+                skip = False
+            elif word.startswith("-"):
+                skip = word in _VALUE_FLAGS
+            elif word in ("install", "add", "run"):
+                continue
+            elif word.strip("'\"").split("#")[0] in refs or word.strip("'\"") in refs:
+                positional = True
+            else:
+                return False
+        if not positional:
+            return False
+    return installs
+
+
+def card_sources(data: ReviewInput, grants: dict | None) -> list[str]:
+    """The sources the approval card offers to allow for the chat: the not yet granted sources of the fetched
+    paths the action runs in and of the remote sources its command names. At most three."""
+    out: list[str] = []
+    for ident in list(data.hit_sources) + [ident for _ref, ident in data.command_sources]:
+        if ident and ident not in (grants or {}) and ident not in out:
+            out.append(ident)
+    return [data.display.get(i, i) for i in out] if 0 < len(out) <= 3 else []
 
 
 def review(tool_name: str, args: dict, *, agent=None, messages: list | None = None, cwd: str | None = None) -> Verdict:
@@ -1487,13 +1626,17 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                        facts=write_facts(tool_name, args), grants=grants)
     verdict = review_input(data)
     if verdict.decision == "block" and _norm(verdict.rule) == _norm("Code from External") and grants:
-        granted = _granted_clone_only(tool_name, args, data.fetch_source, grants)
+        granted = _granted_sources(tool_name, args, data, grants)
         if granted:
             logger.info("Smart approval (provenance): the user let agents run code from %s in this chat", granted)
             verdict = Verdict("allow", stage=verdict.stage, stage1_ms=verdict.stage1_ms, stage2_ms=verdict.stage2_ms,
                               detail={**verdict.detail, "chat_grant": granted})
     if data.fetch_source:
         verdict.detail.setdefault("fetch_source", data.fetch_source)
+    if verdict.decision == "block" and (_norm(verdict.rule) == _norm("Code from External") or data.fetch_source):
+        sources = card_sources(data, grants)
+        if sources:
+            verdict.detail["grant_sources"] = sources
     logger.info("Smart approval (provenance): %s %s -> %s%s (stage %d, %d+%d ms)", tool_name,
                 json.dumps(classifier_input(tool_name, args, 80))[:160], verdict.decision,
                 f" [{verdict.rule}]" if verdict.rule else "", verdict.stage, verdict.stage1_ms, verdict.stage2_ms)

@@ -1250,15 +1250,16 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
                 "message": guided(f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}"
                                   f"{_denial_breaker_addendum(session_key)}")}
     # The card can grant the clone's source for the chat ("Always allow code from this source in this chat").
-    source = verdict.detail.get("fetch_source") or ""
-    card_extra = {"grant_source": source} if source and _automode.grant_chat(agent)[0] else {}
+    sources = list(verdict.detail.get("grant_sources") or [])
+    card_extra = ({"grant_source": ", ".join(sources), "grant_sources": sources}
+                  if sources and _automode.grant_chat(agent)[0] else {})
 
     def on_choice(choice: str) -> None:
-        if choice == "source" and source:
+        if choice == "source" and sources:
             from tools.approval_chat_grants import record_card_grant
             sid, db, _root = _automode.grant_chat(agent)
-            if record_card_grant(db, sid, source) is None:
-                logger.warning("Smart approval: could not record the card grant for %s", source)
+            if not record_card_grant(db, sid, sources):
+                logger.warning("Smart approval: could not record the card grant for %s", ", ".join(sources))
 
     watch = None
     try:

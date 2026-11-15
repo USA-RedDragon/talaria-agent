@@ -1548,7 +1548,7 @@ def coerce_plaintext_gateway_command(event: MessageEvent) -> None:
 class ExecApprovalPrompt:
     """One exec-approval prompt, ready for a platform to render natively (see
     ``BasePlatformAdapter.send_exec_approval``). ``actions`` rows are ``(label, choice, style)``
-    with ``choice`` in ``once`` / ``session`` / ``always`` / ``deny`` — the vocabulary
+    with ``choice`` in ``once`` / ``session`` / ``always`` / ``source`` / ``deny`` — the vocabulary
     ``tools.approval.resolve_gateway_approval`` accepts — and ``style`` in ``primary`` /
     ``danger`` / ``""``."""
     chat_id: str
@@ -2722,8 +2722,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def _EA_ACTION_LABELS(self) -> dict[str, str]:
         return ea_action_labels()
 
+    # True on an adapter whose cards and callbacks carry the ``source`` choice ("Allow code from <source> in this
+    # chat", a chat grant that smart approval records); the others never get that button.
+    _EA_SOURCE_BUTTON = False
+
     def _exec_approval_actions(
-            self, *, allow_permanent: bool, allow_session: bool, smart_denied: bool) -> list[tuple[str, str, str]]:
+            self, *, allow_permanent: bool, allow_session: bool, smart_denied: bool,
+            grant_source: Optional[str] = None) -> list[tuple[str, str, str]]:
         """``(label, choice, style)`` rows for the approval buttons. A smart deny is an owner
         override for one operation only, so it offers neither the session nor the permanent tier;
         the permanent tier is never offered without the session tier."""
@@ -2732,8 +2737,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             choices.append("session")
             if allow_permanent:
                 choices.append("always")
-        choices.append("deny")
-        return [(self._EA_ACTION_LABELS[c], c, self._EA_ACTION_STYLES.get(c, "")) for c in choices]
+        rows = [(self._EA_ACTION_LABELS[c], c, self._EA_ACTION_STYLES.get(c, "")) for c in choices]
+        if grant_source and self._EA_SOURCE_BUTTON:
+            rows.append((f"Allow code from {grant_source} in this chat", "source", ""))
+        rows.append((self._EA_ACTION_LABELS["deny"], "deny", self._EA_ACTION_STYLES.get("deny", "")))
+        return rows
 
     @classmethod
     def supports_exec_approval_buttons(cls) -> bool:
@@ -2744,7 +2752,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
-        smart_denied: bool = False, request_id: Optional[str] = None,
+        smart_denied: bool = False, request_id: Optional[str] = None, grant_source: Optional[str] = None,
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``tools.approval.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
@@ -2753,7 +2761,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         description = ea_default_reason_text() if description is None else description
         command = str(command or "")
         actions = self._exec_approval_actions(
-            allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied)
+            allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied,
+            grant_source=grant_source)
         text, truncated = render_exec_approval(self, command, description, smart_denied, True)
         # The request was created Deny-only; Approve goes live once the card or the full command shows it whole.
         if not await card_shows_whole_command(self, chat_id, session_key, request_id, command, metadata, truncated):

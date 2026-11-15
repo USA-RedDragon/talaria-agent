@@ -181,7 +181,7 @@ def test_gateway_card_clears_on_grant_without_a_click(db, strict_judge, gateway,
     worker = threading.Thread(target=lambda: _decide(child, monkeypatch, result))
     worker.start()
     card = _wait_card(cards)
-    assert card["grant_source"] == "https://github.com/NousResearch/hermes-agent"
+    assert card["grant_source"] == "github.com/NousResearch/hermes-agent"
     append_message(db, "root", "user", GRANT)
     worker.join(30)
     assert not worker.is_alive()
