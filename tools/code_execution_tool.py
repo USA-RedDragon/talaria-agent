@@ -893,12 +893,20 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     # `kernel` field tells the truth per call.
     # Session kernels are always on (kernel_mode retired in #96787): persistence is part of the tool's one
     # description, not a bolt-on paragraph behind a dead conditional.
+    # A model about to fan out calls to tools the code cannot reach (delegate_task, plugin and MCP
+    # tools) read "3+ tool calls" as its cue, opened an execute_code call, and closed it on a stub
+    # (``import json``, ``print("ok")``) that still ran before the real calls. Name the reach and the
+    # alternative, and say a started call always runs.
     description = (
-        "Run Python that calls Hermes tools programmatically. Use when you "
-        "need 3+ tool calls with logic between them: filtering/reducing "
+        "Run Python that calls the Hermes tools listed below programmatically. Use when you "
+        "need 3+ calls to those tools with logic between them: filtering/reducing "
         "large outputs before they enter context, branching, or loops "
         "(N pages/files, retry on failure). Use normal tool calls for "
         "single calls, results you must reason over in full, or anything needing user interaction.\n\n"
+        "No other tool can be called from the code (not delegate_task, clarify, or any plugin or MCP "
+        "tool): for several independent calls to those, put them all in one message as normal tool "
+        "calls. Every execute_code call runs as written, even a stub, so never start one you do not "
+        "mean to finish.\n\n"
         "Calls run in a persistent session kernel: variables, imports, and "
         "loaded data survive across execute_code calls, so build on earlier "
         "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"

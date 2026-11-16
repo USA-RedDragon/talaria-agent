@@ -586,6 +586,26 @@ class TestBuildExecuteCodeSchema(unittest.TestCase):
         schema_all = build_execute_code_schema(SANDBOX_ALLOWED_TOOLS)
         self.assertEqual(schema_none["description"], schema_all["description"])
 
+    def test_fan_out_cue_names_only_the_listed_tools(self):
+        # "Use when you need 3+ tool calls" sent a model about to fan out delegate_task or a plugin's
+        # tool into execute_code, where it closed the call on a stub (`import json`) that still ran.
+        desc = build_execute_code_schema()["description"]
+        self.assertNotIn("need 3+ tool calls", desc)
+        self.assertIn("3+ calls to those tools", desc)
+        self.assertIn("calls the Hermes tools listed below", desc)
+
+    def test_other_tools_go_in_one_message_as_normal_calls(self):
+        for enabled in (None, {"terminal"}):
+            desc = build_execute_code_schema(enabled)["description"]
+            self.assertIn("No other tool can be called from the code", desc)
+            self.assertIn("delegate_task", desc)
+            self.assertIn("plugin or MCP tool", desc)
+            self.assertIn("put them all in one message as normal tool calls", desc)
+
+    def test_says_a_started_call_runs(self):
+        desc = build_execute_code_schema()["description"]
+        self.assertIn("Every execute_code call runs as written, even a stub", desc)
+
 
 # ---------------------------------------------------------------------------
 # Environment variable filtering (security critical)
