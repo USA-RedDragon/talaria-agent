@@ -65,3 +65,27 @@ def _watch_process(session_id: str, args: dict, task_id: str, child: Any) -> dic
         return entry
     return {"status": "watching" if entry["created"] else "already_watched", "session_id": entry["session_id"],
             "command": entry["command"], "max_wait_hours": _get_max_wait_hours(), "note": WAIT_NOTE}
+
+
+def watch_released_wait(session_id: str, result: dict, task_id: Optional[str]) -> dict:
+    """A released ``wait`` promises "you will be notified on exit", which holds only for a process of a top-level
+    chat. A subagent's job is watched only through ``handoff`` with ``resume_on_exit``, so a subagent whose wait was
+    released gets that watch here: the job it was waiting on is then watched when its turn ends, and the subagent is
+    woken with the exit."""
+    if not (isinstance(result, dict) and result.get("status") == "interrupted" and result.get("process_running")):
+        return result
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    with _active_subagents_lock:
+        record = _active_subagents.get(str(task_id or ""))
+    child = record.get("agent") if record else None
+    if child is None:
+        return result
+    watched = _watch_process(session_id, {"data": "released wait"}, str(task_id), child)
+    if watched.get("error"):
+        result["note"] = ("User sent a new message -- wait released; the process is still running. Respond to the "
+                          "user now, and check the process again with process_manage before you finish.")
+        return result
+    result["note"] = ("User sent a new message -- wait released; the process is still running and Hermes watches it "
+                      "for you. Respond to the user now; when you end your turn you are woken with its exit code "
+                      "and output.")
+    return result

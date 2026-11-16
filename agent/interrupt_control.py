@@ -164,6 +164,26 @@ def _ic_signal_tool_workers(agent, active: bool, **kw) -> None:
             pass
 
 
+def _ic_child_tids(agent) -> set:
+    """Thread ids that run this agent's live subagents: their execution threads and tool workers."""
+    lock = getattr(agent, "_active_children_lock", None)
+    children = getattr(agent, "_active_children", None)
+    if lock is None or not isinstance(children, (list, tuple, set)):
+        return set()
+    with lock:
+        snapshot = list(children)
+    tids: set = set()
+    for child in snapshot:
+        tid = getattr(child, "_execution_thread_id", None)
+        if isinstance(tid, int):
+            tids.add(tid)
+        tracker, tracker_lock = getattr(child, "_tool_worker_threads", None), getattr(child, "_tool_worker_threads_lock", None)
+        if isinstance(tracker, set) and tracker_lock is not None:
+            with tracker_lock:
+                tids.update(tracker)
+    return tids
+
+
 class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
@@ -196,6 +216,8 @@ class InterruptControlMixin:
             else (tool_reason or (_REASON_NEW_MESSAGE if message else _REASON_USER_INTERRUPT))
         )
 
+        spares_children = not hard_cancel and tool_reason == NEW_MESSAGE_INTERRUPT_REASON
+
         def _publish_interrupt_state() -> None:
             # A shutdown stop never relabels a user Stop already pending (the user's Stop wins): the turn
             # records the first cause, so it is not announced as interrupted by the restart. A pending
@@ -208,6 +230,7 @@ class InterruptControlMixin:
                 # closer runs); run_conversation resets it once the turn is closed.
                 self._turn_user_cancelled = tool_interrupt_reason in USER_CANCEL_REASONS
             self._interrupt_requested = True
+            self._interrupt_spares_children = spares_children
             self._turn_user_intervened = True
             # The turn record and the log must agree on WHO asked for the stop (#112647).
             logger.info("Interrupt requested (%s): %s", "hard" if hard_cancel else "soft", tool_interrupt_reason)
@@ -264,9 +287,16 @@ class InterruptControlMixin:
             # signal instead of targeting the caller thread.
             self._interrupt_thread_signal_pending = True
         _ic_signal_tool_workers(self, True, reason=tool_interrupt_reason)
-        # Propagate interrupt to any running child agents (subagent delegation)
-        with self._active_children_lock:
-            children_copy = list(self._active_children)
+        # A host that interrupts for a user's new message names it (``NEW_MESSAGE_INTERRUPT_REASON``). That
+        # message is for this chat's own turn: its subagents are separate agents that the user steers
+        # explicitly. Stopping them here released their process waits and cut their model calls, so a child
+        # whose job was still running ended its turn with nobody watching the job.
+        if spares_children:
+            children_copy = []
+        else:
+            # Propagate interrupt to any running child agents (subagent delegation)
+            with self._active_children_lock:
+                children_copy = list(self._active_children)
         for child in children_copy:
             try:
                 if hard_cancel:
@@ -298,6 +328,7 @@ class InterruptControlMixin:
             if preserve_redirect and not _ic_slot(self, "_pending_redirect_lock", "_pending_redirect"):
                 return False
             self._interrupt_requested = False
+            self._interrupt_spares_children = False
             self._interrupt_message = self._tool_interrupt_reason = None
             getattr(self, "_hard_interrupt_requested", threading.Event()).clear()
             if not preserve_redirect:
@@ -348,6 +379,10 @@ class InterruptControlMixin:
                 call_ids = getattr(self, "_tool_worker_call_ids", None)
                 call_ids = call_ids if isinstance(call_ids, dict) else {}
                 worker_tids = [tid for tid in tracker if call_ids.get(tid) == tool_call_id]
+        # A yield is aimed at this agent's own tools. A subagent that runs on one of these threads (it
+        # shares the thread, so its process wait would take the request) is not released by its parent's
+        # message; it is steered explicitly instead.
+        worker_tids = [tid for tid in worker_tids if tid not in _ic_child_tids(self)]
         for tid in worker_tids:
             _request_yield(tid)
         return len(worker_tids)

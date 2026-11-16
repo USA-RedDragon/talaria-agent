@@ -2805,7 +2805,11 @@ def _handle_process(args, **kw):
             return json.dumps(_not_found(session_id), ensure_ascii=False)
         handler, redact = _SESSION_ACTIONS[action]
         from tools.process_registry_wait_policy import apply_wait_poll_policy
-        result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
+        result = handler(session_id, args)
+        if action == "wait":
+            from tools.process_registry_handoff import watch_released_wait
+            result = watch_released_wait(session_id, result, kw.get("task_id"))
+        result = apply_wait_poll_policy(action, session_id, result)
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
     return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
 

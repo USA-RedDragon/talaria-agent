@@ -187,6 +187,8 @@ def _attach_child(parent_agent: Any, child: Any) -> None:
     if hard is None or hard.is_set():
         _signal_child_stop(child, message or "parent agent interrupted",
                            tool_reason=getattr(parent_agent, "_tool_interrupt_reason", None) or "parent agent interrupted")
+    elif getattr(parent_agent, "_interrupt_spares_children", False) is True:
+        return  # a user's new message stops the parent's own turn, never its subagents
     else:
         with _quiet("Failed to propagate interrupt to late child: %s"):
             child.interrupt(message)
@@ -1033,6 +1035,8 @@ class _ChildRun:
             return (getattr(child, "_interrupt_requested", False) is True
                     or getattr(child, "_delegate_restart_handoff", False) is True)
 
+        if failure_entry is None and not stopped() and isinstance(result, dict) and result.get("interrupted"):
+            self.watch_running_jobs()
         while failure_entry is None and waits_of(child):
             message = await_exit(child, self.subagent_id, stopped)
             if message is None:
@@ -1042,6 +1046,22 @@ class _ChildRun:
             result, failure_entry, close_deferred = self.await_child(
                 message=message, history=(result or {}).get("messages"))
         return result, failure_entry, close_deferred
+
+    def watch_running_jobs(self) -> None:
+        """A child whose turn was cut short (an interrupted model call) while a background job of its own still runs
+        would end with nobody watching the job, and its result would be lost. Watch each such job as a
+        ``resume_on_exit`` handoff does, so the child is woken with the exit. A job it chose to keep past its
+        own lifecycle (``persist_on_release``) is left alone."""
+        from tools.delegate_tool_config import _get_max_wait_hours
+        from tools.delegate_tool_wait import watch
+        from tools.process_registry import process_registry
+        if not self.subagent_id:
+            return
+        for session in process_registry.running_owned_by(self.subagent_id):
+            if session.persist_on_release or session.handed_off:
+                continue
+            with _quiet("Failed to watch a running job of a child: %s"):
+                watch(self.child, session, "turn ended while the job was running", _get_max_wait_hours())
 
     def close_steering(self) -> Optional[str]:
         """Close steer acceptance (see ``_merge_late_steer``); returns late steer text, if any."""
