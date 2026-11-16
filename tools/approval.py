@@ -1068,7 +1068,14 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
 
     smart_denied = review_blocked  # a provenance review block: the owner may override this one operation
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
-    if smart and not manual_only and not review_blocked:
+    from tools.prompt_handoff import has_approvals, peek_approval
+    handed = (peek_approval(session_key, redact_approval_display(command), pattern_keys)
+              if smart and has_approvals(session_key) else None)
+    if handed is not None and not review_blocked:
+        # gateway.restart_turn_handoff_boundary: the previous gateway's smart review raised this card and handed
+        # it over; the user's answer to that card decides, without a second review.
+        smart_denied = bool(handed.data.get("smart_denied"))
+    elif smart and not manual_only and not review_blocked:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
@@ -1224,6 +1231,15 @@ def _provenance_on() -> bool:
 _REVIEW_ADVICE = " If other work does not depend on this action, continue with it."
 
 
+def _handed_over_verdict(data: dict):
+    """The verdict a handed-over provenance card was raised with, as the card carries it."""
+    from types import SimpleNamespace
+    parts = {k: data[k] for k in ("rule", "reason") if data.get(k)}
+    return SimpleNamespace(decision="ask", rule=data.get("rule"), reason=data.get("reason"), tier=None,
+                           card_text=str(data.get("description") or ""), card_parts=parts,
+                           detail={"grant_sources": list(data.get("grant_sources") or [])})
+
+
 def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command: str, approval_callback,
                          is_cli: bool, is_gateway: bool, is_ask: bool, pending_body=None) -> dict:
     """Provenance review (``approvals.smart_provenance``) of one action: allow runs it; a HARD rule
@@ -1231,7 +1247,14 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     one-operation card naming the rule (blocked when no human can answer). Never allows on a failed review."""
     session_key = get_current_session_key()
     agent, cwd = _automode._current_agent(), _automode._cwd()
-    verdict = _automode.review(tool_name, args, agent=agent, cwd=cwd)
+    from agent.redact import redact_approval_display
+    from tools.prompt_handoff import has_approvals, peek_approval
+    handed = (peek_approval(session_key, redact_approval_display(command), ["smart_provenance"])
+              if has_approvals(session_key) else None)
+    # gateway.restart_turn_handoff_boundary: the previous gateway's review raised this card and handed it over;
+    # its verdict stands and the user's answer to that card decides, without a second review.
+    verdict = (_handed_over_verdict(handed.data) if handed is not None
+               else _automode.review(tool_name, args, agent=agent, cwd=cwd))
     if verdict.decision == "allow":
         _reset_denials(session_key)
         return {"approved": True, "message": None, "smart_approved": True,

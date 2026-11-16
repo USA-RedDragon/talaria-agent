@@ -82,6 +82,9 @@ def running_turns(runner) -> list[dict]:
             execution = dict(getattr(stream, "execution", None) or {})
             if execution.get("execution_generation") is None or not execution.get("admission_id"):
                 continue
+            from gateway.turn_boundary import handed_off_here
+            if handed_off_here(execution["admission_id"]):
+                continue  # gateway.restart_turn_handoff_boundary: resumed from its boundary, not continued
             turns.append({
                 "profile_id": getattr(authority, "profile_id", None), "session_id": session_id,
                 "route": getattr(live, "route", None), "admission_id": execution["admission_id"],

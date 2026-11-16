@@ -5,6 +5,8 @@ Each verb is one ``AuthorityState.transaction``: the authority state and the sib
 
 from __future__ import annotations
 
+import copy
+
 from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import ANY_HEAD, AdmissionRecord, CapturedResult, AdmissionGate, ClaimedAdmission, TurnBoundary, raise_gate, steer_replayed
@@ -17,6 +19,8 @@ from .admissions_results import close_discarded_turn, compact_result, encode_res
 
 #: Failpoint between claim's generation bump and the admission start.
 CLAIM_FAILPOINT = "admissions.between-generation-and-start"
+_RESUME_PREFIX = "gateway.turn_resume.v1."
+
 #: Failpoint between worker retirement and the terminal writes in settle and resolve_unknown.
 SETTLE_FAILPOINT = "admissions.between-retire-and-terminal"
 
@@ -50,7 +54,51 @@ class AdmissionWritesMixin:
             entry["generation"] += 1
             state.failpoints.hit(CLAIM_FAILPOINT)
             first.update(status="started", owner_epoch=epoch, generation=entry["generation"])
-            return rows.claimed(first, rows.max_message_id(staged.scope), queued_owner_epoch)
+            resume = authority["meta"].pop(_RESUME_PREFIX + first["admission_id"], None)
+            return rows.claimed(first, rows.max_message_id(staged.scope), queued_owner_epoch,
+                                None if resume is None else copy.deepcopy(resume))
+
+    def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],
+                 transfers: Mapping[str, bool] | None = None) -> AdmissionRecord:
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            state.require_epoch(authority, epoch)
+            row = rows.admission(authority, admission_id)
+            target = row["target_session_id"]
+            if (row["status"] != "started" or row["owner_epoch"] != epoch or type(generation) is not int
+                    or row["generation"] != generation or session_runtime(authority, target)["generation"] != generation):
+                raise rows.stale("admission", admission_id)
+            authority["meta"][_RESUME_PREFIX + row["admission_id"]] = copy.deepcopy(dict(record))
+            row.update(status="queued", outcome=None, generation=None)
+            rows.settle_transfers(authority, epoch=epoch, generation=generation, transfers=transfers, outcome="completed")
+            rows.bump_revision(authority, target)
+            return rows.record(row)
+
+    def update_resume_record(self, *, admission_id: str, record: Mapping[str, Any]) -> bool:
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            row = authority["admissions"].get(admission_id)
+            key = _RESUME_PREFIX + admission_id
+            if row is None or row["status"] != "queued" or key not in authority["meta"]:
+                return False
+            authority["meta"][key] = copy.deepcopy(dict(record))
+            return True
+
+    def resume_records(self) -> Mapping[str, Mapping[str, Any]]:
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            return {key[len(_RESUME_PREFIX):]: copy.deepcopy(value) for key, value in authority["meta"].items()
+                    if key.startswith(_RESUME_PREFIX)
+                    and (authority["admissions"].get(key[len(_RESUME_PREFIX):]) or {}).get("status") == "queued"}
+
+    def resume_record(self, *, admission_id: str) -> Mapping[str, Any] | None:
+        state = self._state()
+        with state.transaction() as staged:
+            value = staged.authority["meta"].get(_RESUME_PREFIX + admission_id)
+            return None if value is None else copy.deepcopy(value)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None) -> AdmissionRecord:
         state = self._state()

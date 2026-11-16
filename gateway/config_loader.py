@@ -118,6 +118,7 @@ _TOPLEVEL_BRIDGE: tuple = (
     ("restart_wait_ws_reads", "restart_wait_ws_reads", "nested", None, None),
     ("restart_turn_handoff", "restart_turn_handoff", "nested", None, None),
     ("restart_turn_handoff_wait_seconds", "restart_turn_handoff_wait_seconds", "nested", None, None),
+    ("restart_turn_handoff_boundary", "restart_turn_handoff_boundary", "nested", None, None),
     ("streaming", "streaming", "dict", None, None),
     *_presence(
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",

@@ -389,6 +389,14 @@ def begin_iteration(
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()
 
+    # gateway.restart_turn_handoff_boundary: the last step is durable and the next model call has not
+    # started, so the turn ends here for the next gateway (before the interrupt check: a withdrawn prompt's
+    # interrupt is part of the handoff, not a stop).
+    from agent.turn_boundary_handoff import stop_here
+    if stop_here(agent):
+        _turn_exit_reason = "handed_off"
+        return _verdict("break")
+
     if agent._interrupt_requested:
         interrupted = True
         _issuer = interrupt_issuer(agent)

@@ -231,14 +231,22 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     from tools.approval_notify_lease import current
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
-    entry = _ApprovalEntry(approval_data)
-    if identity is not None:
-        # Two commands that render alike after redaction must not share one session/always answer.
-        entry.identity = _identity_digest(identity)
-    entry.owner = owner
-    # Captured before the entry is published: a coalesced follower can find it while the pre-request
-    # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
-    timeout_s = entry.data["timeout_s"] = _ctx._get_approval_timeout()
+    # gateway.restart_turn_handoff_boundary: the previous gateway raised this same approval and handed it over;
+    # its card (same request id) is queued and shown already, and an answer may be in. Adopt it.
+    from tools.prompt_handoff import take_approval
+    adopted = take_approval(session_key, approval_data)
+    if adopted is not None:
+        entry = adopted
+        timeout_s = entry.data.get("timeout_s") or _ctx._get_approval_timeout()
+    else:
+        entry = _ApprovalEntry(approval_data)
+        if identity is not None:
+            # Two commands that render alike after redaction must not share one session/always answer.
+            entry.identity = _identity_digest(identity)
+        entry.owner = owner
+        # Captured before the entry is published: a coalesced follower can find it while the pre-request
+        # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
+        timeout_s = entry.data["timeout_s"] = _ctx._get_approval_timeout()
 
     def _enqueue() -> None:
         register_prepared_approval(session_key, entry)
@@ -248,7 +256,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     # miss each other, both enqueue and the user gets duplicate prompts. A ``once`` releases the
     # followers to prompt for themselves; they re-coalesce behind whichever re-prompts first, so the
     # user still sees one prompt at a time (the answered leader is already off the queue).
-    while True:
+    while adopted is None:
         with _approval._lock:
             leader = None
             if not preparing_terminal_approval():
@@ -308,7 +316,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         _ctx._fire_approval_hook("pre_approval_request", **payload)
         # Bridges sync agent thread → async gateway.
         try:
-            notify_cb(dict(entry.data))
+            if adopted is None:
+                notify_cb(dict(entry.data))
             approval_published()
             # Bounded delivery trace (#138133): the notifier completed without raising, which is
             # the last record the wait side has of the prompt until it settles. Correlation only —

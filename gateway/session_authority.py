@@ -1320,8 +1320,14 @@ class SessionAuthority:
                     'admission_id': row['admission_id']}
                 self.executing[ref.session_id] = row['generation']
                 from gateway.session_automation import admission_display
-                live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
-                                          event_type='message.start')
+                start = admission_display(row.get('payload') or {})
+                if row.get('resume') is not None:
+                    # gateway.restart_turn_handoff_boundary: the turn the previous gateway handed off goes on.
+                    # Its input was shown when it first started: the frame names the same admission and no text.
+                    from gateway import turn_boundary
+                    turn_boundary.claimed(self, ref.session_id, row)
+                    start = {'resumed': True}
+                live.event_stream.publish(ref.session_id, start, event_type='message.start')
                 self._publish_pending(ref)
         return row
 
@@ -1512,6 +1518,12 @@ class SessionAuthority:
                 if isinstance(exc, ManagedExecutionUnknown):
                     return
                 raise
+            from gateway import turn_boundary
+            if turn_boundary.handed_off_result(self, admission_id):
+                # gateway.restart_turn_handoff_boundary: the turn stopped at a step boundary for a restart. Its
+                # admission goes back to its FIFO place for the next gateway; nothing settles or is delivered.
+                await turn_boundary.finish_handed_off(self, ref, live, row)
+                return
             from gateway.session_runtime_workers import track_mutation
             from gateway.session_settlement_recovery import settle_and_deliver
             delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))

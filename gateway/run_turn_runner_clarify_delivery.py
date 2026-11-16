@@ -133,6 +133,18 @@ def _clarify_send_then_wait(fut, *, clarify_id: str, session_key: str, clarify_m
     return response, True
 
 
+def wait_handed_over(clarify_id: str, clarify_mod) -> tuple[str, bool]:
+    """The wait of a question the previous gateway asked and handed over (``tools.prompt_handoff``): its card is
+    out already, so only the wait runs. Same ``(response, answered)`` contract as ``_clarify_send_then_wait``."""
+    timeout = clarify_mod.get_clarify_timeout()
+    response = clarify_mod.wait_for_response(clarify_id, timeout=float(timeout))
+    if response == clarify_mod.CANCELLED:
+        return response, False
+    if response is None or response == "":
+        return f"[user did not respond within {int(timeout / 60)}m]", False
+    return response, True
+
+
 class _LateFailureWatch:
     """Watch a possibly-delivered card send: when it resolves as a definitive failure after the
     ack window, try the text fallback once, then release the waiter with the delivery notice.

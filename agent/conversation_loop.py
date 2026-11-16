@@ -1718,7 +1718,12 @@ def _run_conversation_turn(
     if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
         return early_result
 
-    _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
+    # gateway.restart_turn_handoff_boundary: a turn the previous gateway handed off at a step boundary
+    # goes on from that step (no-op for every other turn).
+    from agent import turn_boundary_handoff as _handoff
+    _prelude_action, _prelude_result = _handoff.play_resume(agent, s)
+    if _prelude_action == "run":
+        _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
     if _prelude_action == "return":
         return _prelude_result
     while _prelude_action != "break" and (
@@ -1771,6 +1776,9 @@ def _run_conversation_turn(
             if _run_phase(handle_outer_loop_error, agent, s, e=e).action == "break":
                 break
 
+    if _handoff.handed_off(agent):
+        # Not a finished turn: no final text, notice or failure; the next gateway continues it.
+        return _handoff.finish(agent, s)
     result = _finalize_from_state(agent, s)
     if s._compression_timeout_exhausted:
         # Reuse the gateway's context-recovery contract: transcript stays intact while
@@ -1834,6 +1842,7 @@ def run_conversation(
             )
         finally:
             end_voice_turn_route(agent)
+            agent._resume_turn_rows = None  # a resume is this turn's only (a cached agent runs the next one)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)
@@ -1868,6 +1877,8 @@ def _hand_back_leftover_steer(agent, result: Any) -> None:
     as in the finalizer."""
     if not isinstance(result, dict) or result.get("completed") is True or result.get("pending_steer"):
         return
+    if result.get("handed_off"):
+        return  # the turn goes on in the next gateway, with its steers
     if getattr(agent, "_turn_user_cancelled", False) is True:
         return
     drain = getattr(agent, "_drain_leftover_steer", None)
@@ -1953,6 +1964,8 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
     try:
         if not isinstance(result, dict) or result.get("completed") is True:
             return
+        if result.get("handed_off"):
+            return  # gateway.restart_turn_handoff_boundary: the turn goes on in the next gateway
         if (
             result.get("compression_exhausted") or result.get("compression_deferred")
             or result.get("failure_reason") in ("context_overflow", "content_policy_blocked")

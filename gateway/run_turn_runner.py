@@ -793,8 +793,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # user inactivity (#112684).
             return UNDELIVERED_NO_SURFACE, False
         session_key = ctx.session_key or ""
-        clarify_id = uuid.uuid4().hex[:10]
         choices = list(choices) if choices else None
+        if not subagent:
+            from tools.prompt_handoff import take_clarify
+            handed = take_clarify(session_key, question, choices)
+            if handed is not None:
+                # gateway.restart_turn_handoff_boundary: the previous gateway asked this and handed the card over
+                # (same id, shown already); its answer, if one came, is read at once.
+                from gateway.run_turn_runner_clarify_delivery import wait_handed_over
+                response, answered = wait_handed_over(handed.clarify_id, clarify_mod)
+                if self._approval_owner is not None:
+                    authority, session_id, generation = self._approval_owner
+                    if (live := authority.sessions.get(session_id)) is not None:
+                        live.controls.snapshot(session_id, generation)
+                if marks is not None:
+                    marks.update(at=handed.answered_at, via=handed.answered_via, ended_at=handed.ended_at or time.time())
+                return response, answered
+        clarify_id = uuid.uuid4().hex[:10]
         send_kwargs = dict(
             chat_id=ctx._status_chat_id, question=question, choices=choices, clarify_id=clarify_id,
             session_key=session_key, metadata=ctx._status_thread_metadata,
@@ -1046,7 +1061,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             from gateway.run import _collect_history_media_paths
             history = api['history']
             tail = history[-1] if history else None
-            if api.get('resume_unanswered') and isinstance(tail, dict) and tail.get('role') == 'user':
+            from gateway.turn_boundary import resume_turn
+            if resume_turn.get() is not None:
+                # gateway.restart_turn_handoff_boundary: this turn's own rows (as below for a native turn).
+                from agent.turn_boundary_handoff import adopt_turn
+                history = list(history)
+                adopt_turn(history, agent)
+            elif api.get('resume_unanswered') and isinstance(tail, dict) and tail.get('role') == 'user':
                 # The door's re-run continues the row its failed attempt persisted (#115325). Only a
                 # bare user tail: a tool suffix is completed work the re-run must still see.
                 from agent.session_persistence import adopt_unanswered_turn
@@ -1060,6 +1081,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent_history, observed_group_context = _build_gateway_agent_history(
             ctx.history, channel_prompt=ctx.channel_prompt, inject_timestamps=_message_timestamps_enabled(ctx.user_config),
         )
+        from gateway.turn_boundary import resume_turn
+        if resume_turn.get() is not None:
+            # gateway.restart_turn_handoff_boundary: the previous gateway handed this turn off at a step boundary.
+            # Its input row and the rows after it are this turn's own (agent.turn_boundary_handoff.adopt_turn).
+            from agent.turn_boundary_handoff import adopt_turn
+            agent_history = list(agent_history)
+            adopt_turn(agent_history, agent)
+            return agent_history, observed_group_context, _collect_history_media_paths(agent_history)
         # FTS write-corruption guard: if persistence failed silently the reloaded transcript is stale
         # while the SAME cached agent still holds the live conversation (same-session amnesia). Only
         # for a reused agent bound to this exact session_id.
@@ -1627,6 +1656,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 publish_usage(self, agent, record=True)  # turn end: the final API call's counters
                 from gateway.session_local_inventory import publish_settled_info
                 publish_settled_info(self, agent)
+        if result.get("handed_off"):
+            # gateway.restart_turn_handoff_boundary: stopped at a step boundary for the next gateway. Not an
+            # answer: no reply, no empty-response notice, no transcript write.
+            self._finish_stream_consumer(result, agent_history, stream_consumer)
+            return {"final_response": "", "handed_off": True, "messages": result.get("messages", []),
+                    "api_calls": result.get("api_calls", 0), "failed": False, "completed": False,
+                    "interrupted": False, "tools": ctx.tools_holder[0] or [], "agent_persisted": True}
         persisted_turn = _persisted_turn(agent, agent_history, result, compressions)
         self._finish_stream_consumer(result, agent_history, stream_consumer)
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:

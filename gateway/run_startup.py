@@ -1583,7 +1583,16 @@ class GatewayStartupMixin:
         self._schedule_resume_pending_sessions()
         await self._finish_startup_restore()
         from gateway.run_runtime import recover_gateway_native_sessions
+        from gateway import turn_boundary
+        if turn_boundary.configured(self):
+            # gateway.restart_turn_handoff_boundary: the prompts of the turns handed off at a step boundary wait
+            # under their old ids before recovery schedules any claim, and are listed once the sessions are live.
+            with _log_suppressed(logging.WARNING, "Handed-off prompt restore failed: %s"):
+                turn_boundary.restore_prompts(self)
         await recover_gateway_native_sessions(self)
+        if turn_boundary.configured(self):
+            with _log_suppressed(logging.WARNING, "Handed-off prompt listing failed: %s"):
+                turn_boundary.show_prompts(self)
         # gateway.restart_turn_handoff: after recovery (a handed-off turn its owner could not settle is fenced
         # unknown by now), queue a continuation for each turn the previous gateway stopped for this takeover.
         if getattr(getattr(self, "config", None), "restart_turn_handoff", False):

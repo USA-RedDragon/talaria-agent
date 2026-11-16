@@ -171,7 +171,19 @@ def run_tool_round(
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
+    # gateway.restart_turn_handoff_boundary: the tool-call row is durable and no tool has started; the next
+    # gateway runs them (agent.turn_boundary_handoff.play_resume).
+    from agent.turn_boundary_handoff import stop_here, withdrawn
+    if stop_here(agent):
+        _turn_exit_reason = "handed_off"
+        return _verdict("break")
+
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    if withdrawn(agent):
+        # A prompt of this round was withdrawn for the handoff: its result was not made durable.
+        stop_here(agent)
+        _turn_exit_reason = "handed_off"
+        return _verdict("break")
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)

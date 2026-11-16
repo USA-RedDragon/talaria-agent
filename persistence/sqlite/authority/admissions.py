@@ -47,7 +47,7 @@ def _record(row: Mapping[str, Any] | None) -> AdmissionRecord | None:
 
 def _claimed(row: Mapping[str, Any]) -> ClaimedAdmission:
     return ClaimedAdmission(**{name: row[name] for name in _RECORD_FIELDS}, transcript_mark=row["transcript_mark"],
-                            queued_owner_epoch=row["queued_owner_epoch"])
+                            queued_owner_epoch=row["queued_owner_epoch"], resume=row.get("resume"))
 
 
 class SQLiteAdmissionRepository:
@@ -76,6 +76,24 @@ class SQLiteAdmissionRepository:
             row = store.claim_session_input(self._store.holder(), epoch=epoch, session_id=session_id, gate=gate,
                                             head=store._ANY_HEAD if head is ANY_HEAD else head)
         return row if row is None or row is False else _claimed(row)
+
+    def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],
+                 transfers: Mapping[str, bool] | None = None) -> AdmissionRecord:
+        with refused():
+            return _record(store.hand_off_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id,
+                                                        generation=generation, record=dict(record), transfers=transfers))
+
+    def update_resume_record(self, *, admission_id: str, record: Mapping[str, Any]) -> bool:
+        with refused():
+            return bool(store.update_resume_record(self._store.holder(), admission_id=admission_id, record=dict(record)))
+
+    def resume_records(self) -> Mapping[str, Mapping[str, Any]]:
+        with refused():
+            return store.resume_records(self._store.holder())
+
+    def resume_record(self, *, admission_id: str) -> Mapping[str, Any] | None:
+        with refused():
+            return store.resume_record(self._store.holder(), admission_id=admission_id)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int,
                      queued_owner_epoch: int | None) -> AdmissionRecord:

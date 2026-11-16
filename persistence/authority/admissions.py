@@ -113,10 +113,11 @@ class AdmissionRecord:
 
 @dataclass(frozen=True, slots=True)
 class ClaimedAdmission(AdmissionRecord):
-    """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores."""
+    """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores. ``resume`` is the record a ``hand_off`` stored for this admission (taken by this claim, so exactly one claim resumes it), else None."""
 
     transcript_mark: int
     queued_owner_epoch: int | None
+    resume: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +263,23 @@ class AdmissionRepository(Protocol):
 
         Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
         """
+        ...
+
+    def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],
+                 transfers: Mapping[str, bool] | None = None) -> AdmissionRecord:
+        """Requeue this owner's started claim at its FIFO place for the next owner (a restart stopped it at a step boundary), storing ``record`` for the claim that resumes it; its steering transfers settle as completed. ``stale_generation`` unless the row is this epoch's started claim at ``generation`` and the session is at it."""
+        ...
+
+    def update_resume_record(self, *, admission_id: str, record: Mapping[str, Any]) -> bool:
+        """Rewrite a handed-off admission's resume record while it is still queued; False when gone or no longer queued."""
+        ...
+
+    def resume_records(self) -> Mapping[str, Mapping[str, Any]]:
+        """``{admission_id: record}`` of every handed-off admission still queued."""
+        ...
+
+    def resume_record(self, *, admission_id: str) -> Mapping[str, Any] | None:
+        """The stored resume record of *admission_id*, or None."""
         ...
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None) -> AdmissionRecord:

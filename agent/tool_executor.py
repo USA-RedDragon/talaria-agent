@@ -212,6 +212,13 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) 
     effects can kill/restart the process before turn-end persistence runs."""
     from agent.conversation_loop import _maybe_inject_run_budget_wrapup
     from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
+    from agent.turn_boundary_handoff import withdrawn
+
+    if withdrawn(agent):
+        # gateway.restart_turn_handoff_boundary withdrew this turn's parked prompt: the next gateway runs the
+        # call again under the same prompt, so this result (and the rest of the batch) stays unwritten and
+        # unshown. Not a persistence failure.
+        return False
 
     # Persist exactly the checkpoint text the next model call will see, before stamping
     # this tool result as durable. Already-written rows must never be rewritten later.

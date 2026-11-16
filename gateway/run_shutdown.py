@@ -1654,6 +1654,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway import turn_handoff
         handoff = turn_handoff.enabled(self)
         if handoff:
+            from gateway import turn_boundary
+            if turn_boundary.enabled(self):
+                # gateway.restart_turn_handoff_boundary: each running turn goes to the next gateway at its next step
+                # boundary (up to restart_turn_handoff_wait_seconds); one past the cap is stopped as below.
+                self._scale_to_zero_status("draining", "restart wait: status mark failed")
+                await turn_boundary.hand_off_at_boundaries(self, turn_handoff.wait_seconds(self))
+                return False
             # gateway.restart_turn_handoff: running turns go to the next gateway, which continues them, instead
             # of holding this one (and every new turn of the profile) for up to restart_after_turn_timeout.
             timeout = turn_handoff.wait_seconds(self)

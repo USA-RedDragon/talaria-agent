@@ -185,8 +185,81 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # tell this turn's own failed-turn boundary from an earlier turn's (#134889 GW-21).
         claimed['transcript_mark'] = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
         claimed['queued_owner_epoch'] = row['owner_epoch']
+        # gateway.restart_turn_handoff_boundary: a turn the previous owner handed off at a step boundary is
+        # resumed by this claim; its record is taken in the same write, so exactly one claim resumes it.
+        resume = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESUME_PREFIX + row['admission_id'],)).fetchone()
+        if resume is not None:
+            conn.execute('DELETE FROM state_meta WHERE key=?', (RESUME_PREFIX + row['admission_id'],))
+            try:
+                claimed['resume'] = json.loads(resume[0])
+            except (TypeError, ValueError):
+                claimed['resume'] = {}
         return claimed
     return holder._execute_write(write)
+
+
+RESUME_PREFIX = 'gateway.turn_resume.v1.'
+
+
+def hand_off_session_input(holder, *, epoch: int, admission_id: str, generation: int, record: dict,
+                           transfers=None) -> dict:
+    """``gateway.restart_turn_handoff_boundary``: the running claim stopped at a step boundary for a restart,
+    so it goes back to its FIFO place (``seq``) for the next owner, with ``record`` (what the resume needs:
+    its parked prompts) under ``RESUME_PREFIX + admission_id``. Unlike recovery this requeues started work:
+    its owner stopped it at a point where every finished step is durable and nothing is half done. Steers
+    it carried settle as in a completed claim (a delivered text is in the transcript the resume reads)."""
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        session = _session(conn, row['target_session_id'])
+        if (row['status'] != 'started' or row['owner_epoch'] != epoch or type(generation) is not int
+                or row['generation'] != generation or session['runtime_generation'] != generation):
+            raise AuthorityRefusal('stale_generation')
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                     (RESUME_PREFIX + admission_id, _json(record)))
+        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+                     "WHERE admission_id=?", (admission_id,))
+        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=transfers, outcome='completed')
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+        return _row(_admission(conn, admission_id))
+    return holder._execute_write(write)
+
+
+def update_resume_record(holder, *, admission_id: str, record: dict) -> bool:
+    """Rewrite the resume record of a handed-off admission that is still queued (an answer to its parked
+    prompt arrived after the handoff); False when it is gone or no longer queued."""
+    def write(conn):
+        row = conn.execute('SELECT status FROM session_admissions WHERE admission_id=?', (admission_id,)).fetchone()
+        if row is None or row[0] != 'queued':
+            return False
+        return conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                            (_json(record), RESUME_PREFIX + admission_id)).rowcount == 1
+    return holder._execute_write(write)
+
+
+def resume_records(holder) -> dict:
+    """``{admission_id: record}`` of every handed-off admission still queued for its resume."""
+    with holder._read_ctx() as conn:
+        rows = conn.execute("SELECT m.key, m.value FROM state_meta m JOIN session_admissions a "
+                            "ON a.admission_id = substr(m.key, ?) WHERE m.key >= ? AND m.key < ? AND a.status='queued'",
+                            (len(RESUME_PREFIX) + 1, RESUME_PREFIX, RESUME_PREFIX + '\uffff')).fetchall()
+    out = {}
+    for key, value in rows:
+        try:
+            out[key[len(RESUME_PREFIX):]] = json.loads(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def resume_record(holder, *, admission_id: str) -> dict | None:
+    with holder._read_ctx() as conn:
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESUME_PREFIX + admission_id,)).fetchone()
+    try:
+        return None if row is None else json.loads(row[0])
+    except (TypeError, ValueError):
+        return {}
 
 
 def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch) -> dict:

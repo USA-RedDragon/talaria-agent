@@ -34,15 +34,41 @@ def begin_runtime_epoch(store, *, instance_id):
 
 
 def admit_session_input(store, **fields):
+    from gateway.session_authority import admission_row
     record, _created = store.admissions.admit(**fields)
-    return record
+    return admission_row(record)
 
 
 def claim_session_input(store, *, epoch, session_id):
     """The claimed admission as the old row dict (``admission_id``, ``generation``...)."""
     from gateway.session_authority import admission_row
-    return admission_row(store.admissions.claim(epoch=epoch, session_id=session_id))
+    row = admission_row(store.admissions.claim(epoch=epoch, session_id=session_id))
+    if row is not None and row.get('resume') is None:
+        row.pop('resume', None)
+    return row
 
 
 def settle_session_input(store, **fields):
     return store.admissions.settle(**fields)
+
+
+def get_session_admission(store, *, admission_id):
+    from gateway.session_authority import admission_row
+    return admission_row(store.admissions.get(admission_id=admission_id))
+
+
+def hand_off_session_input(store, **fields):
+    from gateway.session_authority import admission_row
+    return admission_row(store.admissions.hand_off(**fields))
+
+
+def recover_session_inputs(store, *, epoch):
+    return store.admissions.recover(epoch=epoch)
+
+
+def resume_record(store, *, admission_id):
+    return store.admissions.resume_record(admission_id=admission_id)
+
+
+def resume_records(store):
+    return dict(store.admissions.resume_records())

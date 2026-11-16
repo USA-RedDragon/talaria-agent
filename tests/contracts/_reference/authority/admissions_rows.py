@@ -105,9 +105,10 @@ def record(row: Mapping[str, Any]) -> AdmissionRecord:
     )
 
 
-def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any) -> ClaimedAdmission:
+def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any, resume: Any = None) -> ClaimedAdmission:
     base = record(row)
-    return ClaimedAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, transcript_mark=mark, queued_owner_epoch=queued_owner_epoch)
+    return ClaimedAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, transcript_mark=mark,
+                            queued_owner_epoch=queued_owner_epoch, resume=resume)
 
 
 def admission(authority: Mapping[str, Any], admission_id: Any) -> dict[str, Any]:

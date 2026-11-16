@@ -739,9 +739,11 @@ def _stage_turn_user_message(
     expected_persist_content = (
         persist_user_message if persist_user_message is not None else user_message
     )
-    if (
-        isinstance(pending_cli_message, dict)
-        and pending_cli_message.get("content") == expected_persist_content
+    if isinstance(pending_cli_message, dict) and (
+        pending_cli_message.get("content") == expected_persist_content
+        # gateway.restart_turn_handoff_boundary: a resumed turn's input row is already durable; whatever text
+        # the gateway built for it this time, it is that row (agent.turn_boundary_handoff.adopt_turn).
+        or getattr(agent, "_resume_turn_rows", None) is not None
     ):
         user_msg = pending_cli_message
         # CLI-staged value is the clean text; restore the API-facing variant (e.g. voice

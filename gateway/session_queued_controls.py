@@ -67,7 +67,11 @@ def pending_rows(authority, ref):
     claim: listed ``started`` and ``steering``, because it may still go back to its queue place, and a
     client must not retire an admission it no longer sees. The caller holds the stream lock."""
     from gateway.session_authority import admission_row
-    rows = {row['admission_id']: row for row in authority._pending_rows(ref)}
+    from gateway.turn_boundary import is_resuming
+    # A turn handed off at a step boundary waits queued for its resume: it is the running turn's input, not
+    # a new one (gateway.restart_turn_handoff_boundary).
+    rows = {row['admission_id']: row for row in authority._pending_rows(ref)
+            if not (row['status'] == 'queued' and is_resuming(row['admission_id']))}
     entry = authority.steer_transfers.get(ref.session_id)
     for admission_id in entry[1] if entry is not None else ():
         row = authority_persistence(authority).admissions.get(admission_id=admission_id)
