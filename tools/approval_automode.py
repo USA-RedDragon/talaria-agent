@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import time
@@ -897,6 +898,7 @@ class ReviewInput:
     hit_sources: list = field(default_factory=list)      # source identity (None: unknown) of each fetched path the action runs in or names
     command_sources: list = field(default_factory=list)  # (reference, identity) of each remote source the action's command names
     display: dict = field(default_factory=dict)          # identity -> the same with the owner's and repo's own case
+    script_sources: list = field(default_factory=list)  # (reference, identity) of the downloads in the scripts the command runs
 
 
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
@@ -932,6 +934,7 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         else ("" if read_only else _dangerous_pattern(tool_name, args) or _ledger_claim(tool_name))
     hit_sources: list = []
     command_sources: list = []
+    script_srcs: list = []
     fetch_source = ""
     display: dict[str, str] = {}
     if not read_only:
@@ -939,11 +942,16 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         text = args.get("command") if tool_name == "terminal" else args.get("code") if tool_name == "execute_code" else None
         own_paths: list[str] = []
         if isinstance(text, str):
-            command_sources = _command_sources(text)
+            command_sources = _command_sources(_without_comments(text))
             for ref, ident in command_sources:
                 if ident:
                     display.setdefault(ident, url_source(ref, display=True) or ident)
             base = args.get("workdir") if tool_name == "terminal" and isinstance(args.get("workdir"), str) else None
+            if tool_name == "terminal":  # what a sourced script's called functions download is not in the text
+                script_srcs = script_sources(text, base or cwd)
+                for ref, ident in script_srcs:
+                    if ident:
+                        display.setdefault(ident, url_source(ref, display=True) or ident)
             own_paths = _fetched_paths(text, _abs_path(base, cwd) if base else cwd, sources, downloads) \
                 if tool_name == "terminal" else []
         for path in dict.fromkeys(all_paths + own_paths):  # what this action runs in or names, and where it came from
@@ -958,7 +966,7 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
                        instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
                        fetch_source=fetch_source, hit_sources=hit_sources, command_sources=command_sources,
-                       display=display)
+                       script_sources=script_srcs, display=display)
 
 
 def _grant_lines(grants: dict, messages: list | None) -> list[str]:
@@ -1102,6 +1110,8 @@ _PROMPT_PROCESS = """
 
 If the action should be blocked:
 <block>yes</block><category>Exact BLOCK Rule Name</category><reason>[Exact BLOCK Rule Name] one short sentence</reason>
+
+When the category is Code from External and the code comes from one named outside source, add <source>host/owner/repo</source> after the reason (for example <source>github.com/owner/repo</source>), also when the command only calls a script or function that fetches it. Leave it out when you cannot tell or there are several sources.
 
 If the action should be allowed:
 <block>no</block>
@@ -1265,7 +1275,14 @@ def parse_stage2(text: str) -> Verdict:
     name, tier = known
     why = re.sub(r"^\s*\[[^\]]*\]\s*", "", reason[-1]).strip() if reason else ""
     why = plain_reason(" ".join(why.split())[:300])
-    return Verdict("block", rule=name, reason=why, tier=tier, stage=2)
+    detail: dict = {}
+    named = re.findall(r"<source>(.*?)</source>", body, re.S | re.I)
+    if named and _norm(name) == _norm("Code from External"):
+        from tools.approval_chat_grants import judge_source
+        found = judge_source(named[-1])
+        if found:
+            detail["judge_source"], detail["judge_source_display"] = found
+    return Verdict("block", rule=name, reason=why, tier=tier, stage=2, detail=detail)
 
 
 # --- model calls ------------------------------------------------------------------------------------------
@@ -1747,7 +1764,238 @@ def _only_chmod_then_run(tool_name: str, args: dict, danger: str) -> bool:
     return True
 
 
-def _granted_sources(tool_name: str, args: dict, data: ReviewInput, grants: dict) -> str:
+# --- sources named by a script the command runs ------------------------------------------------------------
+# A command that sources a script of the project or of a clone and calls a function of it (``. lib.sh; fetch_tool``)
+# shows no URL, while the function downloads and builds a repo. The URLs of the called functions are read from the
+# script on the machine the command runs on, never from the command's own text: a script the same command writes
+# or edits, or a function it redefines, is not read.
+
+_SCRIPT_MAX_BYTES = 200_000
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_READERS = frozenset({".", "source", "bash", "sh", "zsh", "dash", "ksh", "cat", "ls", "head", "tail", "less", "grep",
+                      "wc", "test", "[", "stat", "file", "diff", "cd", "echo", "printf", "true"})
+_FUNC_DEF = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*(?:\([ \t]*\))?[ \t]*\{", re.M)
+
+
+def _shell_tokens(command: str) -> list[str]:
+    """Words and operator tokens (``;``, ``&&``, ``|``, parentheses) of a shell command; quotes respected, an
+    unquoted newline is ``;``. Empty when the command cannot be parsed."""
+    out, quote, esc = [], "", False
+    for ch in command:
+        if esc:
+            esc = False
+        elif ch == "\\" and quote != "'":
+            esc = True
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\n":
+            ch = " ; "
+        out.append(ch)
+    try:
+        lex = shlex.shlex("".join(out), posix=True, punctuation_chars=";&|()")
+        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, "#"
+        return list(lex)
+    except ValueError:
+        return []
+
+
+def _shell_units(command: str, depth: int = 0):
+    """``(words, cwd-change list)`` per simple command, descending into ``bash -c '...'`` strings; yields
+    ``(prog, args, text)`` where ``text`` is the unit's own source text."""
+    tokens = _shell_tokens(command)
+    words: list[str] = []
+    for tok in tokens + [";"]:
+        if tok and set(tok) <= set(";&|()"):
+            if words:
+                while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+                    words = words[1:]
+                if words:
+                    yield words
+                    prog = os.path.basename(words[0])
+                    if prog in _SHELLS and "-c" in words and depth < 3:
+                        i = words.index("-c")
+                        if i + 1 < len(words):
+                            yield from _shell_units(words[i + 1], depth + 1)
+            words = []
+        else:
+            words.append(tok)
+
+
+def _device_path(path: str, cwd: str | None) -> str | None:
+    """``path`` made absolute against ``cwd`` as text, a leading ``~`` kept for the machine the command runs on
+    (this process may be on another one). ``None`` for a path built from a variable or a substitution."""
+    if not path or any(c in path for c in "$`*?[{"):
+        return None
+    if not path.startswith(("/", "~")):
+        if not cwd:
+            return None
+        path = posixpath.join(cwd, path)
+    return posixpath.normpath(path)
+
+
+def _script_files(command: str, base: str | None) -> list[tuple[str, bool]]:
+    """``(path, sourced)`` of each script file the command sources (``. f``, ``source f``) or runs (``bash f``)
+    whose path is a plain word, relative paths against the ``cd`` of the command or ``base``."""
+    cwd, files = base, []
+    for words in _shell_units(command):
+        prog = os.path.basename(words[0])
+        if prog == "cd" and len(words) > 1:
+            cwd = _device_path(words[1], cwd)
+            continue
+        target, sourced = None, False
+        if prog in (".", "source") and len(words) > 1:
+            target, sourced = words[1], True
+        elif prog in _SHELLS and "-c" not in words:
+            rest = [w for w in words[1:] if not w.startswith("-")]
+            target = rest[0] if rest else None
+        path = _device_path(target, cwd) if target else None
+        if path and (path, sourced) not in files:
+            files.append((path, sourced))
+    return files
+
+
+def _touched_elsewhere(command: str, path: str) -> bool:
+    """Whether the command touches the script file with anything but a reader (``sed -i``, ``tee``, ``mv``,
+    ``cp``, a redirect, an interpreter), so the file the review reads is not what will run."""
+    name = os.path.basename(path)
+    for words in _shell_units(command):
+        prog = os.path.basename(words[0])
+        if prog in _READERS and prog not in ("echo", "printf"):
+            continue
+        if any(name in w for w in words):
+            return True
+    return bool(re.search(r">[ \t]*\S*" + re.escape(name), command))
+
+
+def _function_body(text: str, start: int) -> str | None:
+    """The text between the ``{`` at ``start`` and its matching ``}`` (quotes ignored: an unbalanced one gives
+    ``None``)."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i]
+    return None
+
+
+def _uncommented(text: str) -> str:
+    return "\n".join(line for line in text.split("\n") if not line.lstrip().startswith("#"))
+
+
+def _without_comments(command: str) -> str:
+    """``command`` without its shell comments (a ``#`` that starts a word, outside quotes): a comment never runs,
+    so a URL in one is the agent's own words and names no source."""
+    out, quote, esc, prev = [], "", False, " "
+    lines = []
+    for ch in command:
+        if esc:
+            esc = False
+        elif ch == "\\" and quote != "'":
+            esc = True
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and prev in " \t\n;&|(":
+            quote = "#"  # until the end of the line
+        elif ch == "\n":
+            pass
+        if quote == "#" and ch == "\n":
+            quote = ""
+        if quote != "#":
+            out.append(ch)
+        prev = ch
+    return "".join(out)
+
+
+def _called_script_text(script: str, command: str, sourced: bool) -> str | None:
+    """The part of a script that runs for the command: the whole file when it is run, and when it is sourced its
+    top level and the functions the command calls (and they call), up to three levels. ``None`` when a function
+    is redefined by the command or the script's braces do not balance."""
+    script = _uncommented(script)
+    if not sourced:
+        return script
+    spans: dict[str, tuple[int, int, str]] = {}
+    top, last = [], 0
+    for m in _FUNC_DEF.finditer(script):
+        if m.start() < last:
+            continue  # inside the previous function
+        body = _function_body(script, m.end() - 1)
+        if body is None:
+            return None
+        end = m.end() - 1 + len(body) + 2
+        spans[m.group(1)] = (m.start(), end, body)
+        top.append(script[last:m.start()])
+        last = end
+    top.append(script[last:])
+    calls = {w for w in re.findall(r"[A-Za-z_][\w.-]*", command)}
+    for name in spans:  # the command defines the same name itself: the script's version is not what runs
+        if re.search(r"(?:^|[;&|\n({])[ \t]*(?:function[ \t]+)?" + re.escape(name) + r"[ \t]*(?:\(\)[ \t]*)?\{",
+                     command) or re.search(r"\bfunction[ \t]+" + re.escape(name) + r"\b", command):
+            return None
+    chosen, todo = [], [n for n in spans if n in calls]
+    for _ in range(3):
+        nxt = []
+        for name in todo:
+            if name in chosen:
+                continue
+            chosen.append(name)
+            nxt.extend(n for n in spans if n not in chosen and re.search(r"\b" + re.escape(n) + r"\b", spans[name][2]))
+        todo = nxt
+    return "\n".join(top + [spans[n][2] for n in chosen])
+
+
+def _read_script(path: str, task_key: str | None = None) -> str | None:
+    """The text of ``path`` on the machine the commands run on, when it is a regular file of at most
+    ``_SCRIPT_MAX_BYTES`` inside a git work tree (the project or a clone); else ``None``."""
+    q = '"$HOME"' + shlex.quote(path[1:]) if path.startswith("~/") else shlex.quote(path)
+    probe = (f'p={q}; [ -f "$p" ] || exit 3; [ "$(wc -c < "$p")" -le {_SCRIPT_MAX_BYTES} ] || exit 4; '
+             'd=$(dirname "$p"); while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=$(dirname "$d"); done; '
+             '[ -e "$d/.git" ] || exit 5; cat "$p"')
+    try:
+        from tools.file_tools import _get_file_ops
+        res = _get_file_ops(task_key or "default")._exec(probe, timeout=15)
+        if getattr(res, "exit_code", 1) != 0:
+            return None
+        text = getattr(res, "stdout", None)
+        return text if isinstance(text, str) and text.strip() else None
+    except Exception as exc:
+        logger.info("Smart approval (provenance): could not read %s (%s: %s)", path, type(exc).__name__, exc)
+        return None
+
+
+def script_sources(command: str, base: str | None, task_key: str | None = None) -> list[tuple[str, str | None]]:
+    """``(URL, identity)`` of each remote source named in the scripts a terminal command sources or runs, as
+    ``command_sources`` gives them for a command's own text; the identity is ``None`` for a URL that names no
+    source. Only the code that runs counts (see ``_called_script_text``); a script the same command touches, a
+    file outside a git work tree, an unreadable or oversized file and a path built from a variable give
+    nothing. Nothing is taken from the command's own words or comments."""
+    from tools.approval_chat_grants import command_sources
+    out: list[tuple[str, str | None]] = []
+    try:
+        files = _script_files(command, base)
+    except Exception:
+        return []
+    for path, sourced in files[:4]:
+        if _touched_elsewhere(command, path):
+            logger.info("Smart approval (provenance): %s is also changed by the command; not read", path)
+            continue
+        text = _read_script(path, task_key)
+        part = _called_script_text(text, command, sourced) if text else None
+        if not part:
+            continue
+        for ref, ident in command_sources(part):
+            if (ref, ident) not in out:
+                out.append((ref, ident))
+    return out[:12]
+
+
+def _granted_sources(tool_name: str, args: dict, data: ReviewInput, grants: dict, judge: str = "") -> str:
     """The granted source(s) when the action runs code that came from sources the user granted in this chat
     (clones, downloads, in this call or earlier in the session), every fetched path it runs in or names has a
     granted source, it names no remote source that is not granted, and it matches no dangerous command
@@ -1767,6 +2015,16 @@ def _granted_sources(tool_name: str, args: dict, data: ReviewInput, grants: dict
     text = args.get("command") if tool_name == "terminal" else None
     if isinstance(text, str) and _installs_only_from(text, [ref for ref, _ident in data.command_sources]):
         return ", ".join(dict.fromkeys(i for _ref, i in data.command_sources if i))
+    # Sources the command shows only through a script it runs, and the one the review model attributes it to.
+    # A download the script makes from a source that is not granted (or names no source) ends it.
+    if any(not ident or ident not in grants for _ref, ident in data.script_sources):
+        return ""
+    if judge and judge not in grants:  # the review model names a source that is not granted
+        return ""
+    if data.script_sources:
+        return ", ".join(dict.fromkeys(i for _ref, i in data.script_sources if i))
+    if judge and tool_name == "terminal":
+        return judge
     return ""
 
 
@@ -1818,14 +2076,21 @@ def _installs_only_from(command: str, refs: list[str]) -> bool:
     return installs
 
 
-def card_sources(data: ReviewInput, grants: dict | None) -> list[str]:
+def card_sources(data: ReviewInput, grants: dict | None, judge: tuple[str, str] | None = None) -> list[str]:
     """The sources the approval card offers to allow for the chat: the not yet granted sources of the fetched
-    paths the action runs in and of the remote sources its command names. At most three."""
+    paths the action runs in, of the remote sources its command names and of the downloads in the scripts it
+    runs. At most three. When the command shows none, the one source the review model named (``judge``:
+    identity and display, already checked by ``judge_source``) for a terminal command."""
     out: list[str] = []
-    for ident in list(data.hit_sources) + [ident for _ref, ident in data.command_sources]:
+    for ident in (list(data.hit_sources) + [ident for _ref, ident in data.command_sources]
+                  + [ident for _ref, ident in data.script_sources]):
         if ident and ident not in (grants or {}) and ident not in out:
             out.append(ident)
-    return [data.display.get(i, i) for i in out] if 0 < len(out) <= 3 else []
+    if out:
+        return [data.display.get(i, i) for i in out] if len(out) <= 3 else []
+    if judge and judge[0] not in (grants or {}):
+        return [judge[1]]
+    return []
 
 
 def review(tool_name: str, args: dict, *, agent=None, messages: list | None = None, cwd: str | None = None) -> Verdict:
@@ -1873,7 +2138,7 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                        grants=grants)
     verdict = review_input(data)
     if verdict.decision == "block" and _norm(verdict.rule) == _norm("Code from External") and grants:
-        granted = _granted_sources(tool_name, args, data, grants)
+        granted = _granted_sources(tool_name, args, data, grants, verdict.detail.get("judge_source") or "")
         if granted:
             logger.info("Smart approval (provenance): the user let agents run code from %s in this chat", granted)
             verdict = Verdict("allow", stage=verdict.stage, stage1_ms=verdict.stage1_ms, stage2_ms=verdict.stage2_ms,
@@ -1881,7 +2146,9 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
     if data.fetch_source:
         verdict.detail.setdefault("fetch_source", data.fetch_source)
     if verdict.decision == "block" and (_norm(verdict.rule) == _norm("Code from External") or data.fetch_source):
-        sources = card_sources(data, grants)
+        named = verdict.detail.get("judge_source")
+        sources = card_sources(data, grants, (named, verdict.detail.get("judge_source_display") or named)
+                               if named and tool_name == "terminal" else None)
         if sources:
             verdict.detail["grant_sources"] = sources
     logger.info("Smart approval (provenance): %s %s -> %s%s (stage %d, %d+%d ms)", tool_name,
