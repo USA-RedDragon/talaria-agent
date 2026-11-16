@@ -294,7 +294,8 @@ def _(rid, params: dict, session) -> dict:
     proc = registry.get(proc_id)
     if proc is None or str(getattr(proc, "session_key", "") or "") != str(session.get("session_key") or ""):
         return _err(rid, 4044, f"no such process: {proc_id}")
-    return _ok(rid, registry.kill_process(proc_id))
+    # The hub's Stop: the owning agent is told (tools/process_hub_stop.py), unlike an agent's own kill.
+    return _ok(rid, _tools_mod("tools.process_hub_stop").stop_from_hub(registry, proc_id))
 
 
 def _mcp_reload_confirm_required() -> bool:

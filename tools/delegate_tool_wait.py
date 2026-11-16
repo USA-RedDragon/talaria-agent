@@ -123,6 +123,11 @@ def _exited(session: Any) -> bool:
     return session is None or bool(getattr(session, "exited", False))
 
 
+def _stop_fields(session: Any) -> dict[str, Any]:
+    return {"session_id": getattr(session, "id", None), "completion_reason": getattr(session, "completion_reason", None),
+            "termination_source": getattr(session, "termination_source", None)}
+
+
 def _describe(entry: dict[str, Any], session: Any, timed_out: bool) -> str:
     from tools.process_registry import _output_tail, process_registry
     command = str(entry.get("command", ""))[:200]
@@ -134,6 +139,10 @@ def _describe(entry: dict[str, Any], session: Any, timed_out: bool) -> str:
                 "result is unknown; re-run it or report that.")
     process_registry.poll(session.id)  # marks the result read, so it is not reported again as unread
     tail = _output_tail(session, _TAIL_CHARS).strip()
+    from tools.process_registry_notifications import is_hub_stop, stopped_text
+    if is_hub_stop(_stop_fields(session)):
+        ran = (float(getattr(session, "exited_at", 0) or 0) or time.time()) - float(getattr(session, "started_at", 0) or 0)
+        return stopped_text(command, entry["session_id"], ran, tail)
     return (f"`{command}` ({entry['session_id']}) exited with code {session.exit_code} "
             f"({getattr(session, 'completion_reason', 'exited')}).\nOutput tail:\n{tail or '(no output)'}")
 
@@ -191,8 +200,12 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                 if finished:
                     parts.append(subunits.completion_text(finished))
                 if ready:
-                    parts.append("A process you were waiting on finished. Continue your task with its result.\n\n"
-                                 + "\n\n".join(_describe(*item) for item in ready))
+                    from tools.process_registry_notifications import is_hub_stop
+                    all_stopped = all(item[1] is not None and is_hub_stop(_stop_fields(item[1])) for item in ready)
+                    head = ("A process you were waiting on was stopped by the user. Continue your task without its "
+                            "result, or report that it was stopped." if all_stopped
+                            else "A process you were waiting on finished. Continue your task with its result.")
+                    parts.append(head + "\n\n" + "\n\n".join(_describe(*item) for item in ready))
                 if messages:
                     body = "\n\n".join(messages)
                     parts.append(("Messages sent to you while you were waiting:\n\n" if ready or finished
