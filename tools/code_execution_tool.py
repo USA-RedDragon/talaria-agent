@@ -896,7 +896,8 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     # A model about to fan out calls to tools the code cannot reach (delegate_task, plugin and MCP
     # tools) read "3+ tool calls" as its cue, opened an execute_code call, and closed it on a stub
     # (``import json``, ``print("ok")``) that still ran before the real calls. Name the reach and the
-    # alternative, and say a started call always runs.
+    # alternative, and say a started call always runs. Agents also built a message as a printed string
+    # before the real agent_send, or ran ``print("x")`` as a no-op: say what the tool is for.
     description = (
         "Run Python that calls the Hermes tools listed below programmatically. Use when you "
         "need 3+ calls to those tools with logic between them: filtering/reducing "
@@ -906,7 +907,9 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         "No other tool can be called from the code (not delegate_task, clarify, or any plugin or MCP "
         "tool): for several independent calls to those, put them all in one message as normal tool "
         "calls. Every execute_code call runs as written, even a stub, so never start one you do not "
-        "mean to finish.\n\n"
+        "mean to finish. It runs code; it is not a scratchpad: to send or save text, write the text "
+        "straight into the call that uses it (agent_send's text, write_file's content), and never make "
+        "a no-op or test call.\n\n"
         "Calls run in a persistent session kernel: variables, imports, and "
         "loaded data survive across execute_code calls, so build on earlier "
         "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"

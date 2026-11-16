@@ -602,6 +602,15 @@ class TestBuildExecuteCodeSchema(unittest.TestCase):
             self.assertIn("plugin or MCP tool", desc)
             self.assertIn("put them all in one message as normal tool calls", desc)
 
+    def test_not_a_scratchpad_for_text_or_a_no_op(self):
+        # Agents built a message for agent_send as a printed string, or ran print("x") as a no-op,
+        # before the real call. Say what the tool is for instead of banning print.
+        for enabled in (None, {"terminal"}):
+            desc = build_execute_code_schema(enabled)["description"]
+            self.assertIn("It runs code; it is not a scratchpad", desc)
+            self.assertIn("write the text straight into the call that uses it", desc)
+            self.assertIn("never make a no-op or test call", desc)
+
     def test_says_a_started_call_runs(self):
         desc = build_execute_code_schema()["description"]
         self.assertIn("Every execute_code call runs as written, even a stub", desc)
