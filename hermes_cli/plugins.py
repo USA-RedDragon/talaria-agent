@@ -1201,6 +1201,9 @@ class _PreToolCallDirective:
     message: Optional[str] = None
     rule_key: Optional[str] = None
     modified_args: Optional[dict[str, Any]] = None
+    # An approve directive may carry a ``login_grant`` dict (a device plugin asking to use a saved login on a
+    # host). It makes the approval a human-only card with the choices once/device/deny.
+    login_grant: Optional[dict[str, Any]] = None
 
 
 def set_thread_tool_whitelist(
@@ -1237,7 +1240,7 @@ def _get_pre_tool_call_directive_details(
         api_request_id=api_request_id, middleware_trace=list(middleware_trace or []), conversation_id=conversation_id,
     )
     modified_args: Optional[dict[str, Any]] = None
-    first_approve: Optional[tuple[Optional[str], Optional[str]]] = None  # (message, rule_key)
+    first_approve: Optional[tuple[Optional[str], Optional[str], Optional[dict[str, Any]]]] = None  # (message, rule_key, login_grant)
     for result in hook_results:
         if not isinstance(result, dict):
             continue
@@ -1263,10 +1266,12 @@ def _get_pre_tool_call_directive_details(
         # approve is held back until the whole list has been scanned for a veto.
         if first_approve is None:
             rule_key = result.get("rule_key")
-            first_approve = (message, (rule_key.strip() or None) if isinstance(rule_key, str) else None)
+            login_grant = result.get("login_grant")
+            first_approve = (message, (rule_key.strip() or None) if isinstance(rule_key, str) else None,
+                             dict(login_grant) if isinstance(login_grant, dict) else None)
     if first_approve is not None:
         return _PreToolCallDirective(action="approve", message=first_approve[0], rule_key=first_approve[1],
-                                     modified_args=modified_args)
+                                     modified_args=modified_args, login_grant=first_approve[2])
     return _PreToolCallDirective(modified_args=modified_args)
 
 
@@ -1313,7 +1318,9 @@ def _resolve_block_from_details(
             approval_tokens = set_current_observability_context(
                 turn_id=turn_id, tool_call_id=tool_call_id, session_id=session_id)
         try:
-            result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name)
+            extra = {"login_grant": details.login_grant} if details.login_grant is not None else {}
+            result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name,
+                                           **extra)
         finally:
             if approval_tokens is not None:
                 with suppress(Exception):

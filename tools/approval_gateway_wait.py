@@ -174,7 +174,7 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
     else:
         choice = leader.result
         resolved = choice is not None
-    if choice == "once":
+    if choice in ("once", "device"):  # ``device`` (a sign-in grant card) approves one call, like ``once``
         # The post hook fires for the fresh prompt's own lifecycle, not here.
         return None
     extra = {"cancelled": cancelled} if cancelled else {}

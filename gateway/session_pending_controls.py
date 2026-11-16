@@ -85,6 +85,12 @@ class PendingControls:
                     prompt[part] = _redact_approval_command(str(data[part]))
             if data.get('grant_source'):
                 prompt['grant_source'] = _redact_approval_command(str(data['grant_source']))
+            if data.get('login_grant') is not None:
+                # A device plugin asks to use a saved login: a human-only card. ``device`` approves this one call
+                # (nothing is stored here); the hub signs and delivers the grant before it answers.
+                from tools.approval import sanitize_login_grant
+                prompt['login_grant'] = sanitize_login_grant(data['login_grant'])
+                prompt['choices'] = ['once', 'device', 'deny']
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
                 prompt['choices'] = ['once', 'deny']

@@ -192,6 +192,15 @@ def resolve_gateway_approval(session_key: str, choice: str,
         queue = _gateway_queues.get(session_key)
         if not queue:
             return 0
+        if choice == "device":
+            # ``device`` answers only a sign-in grant card (one call, nothing stored). Whatever this call would
+            # resolve must all be such cards; otherwise it resolves nothing and the prompts stay pending.
+            if request_id:
+                wanted = [entry for entry in queue if entry.data.get("request_id") == request_id]
+            else:
+                wanted = list(queue) if resolve_all else queue[:1]
+            if any(entry.data.get("login_grant") is None for entry in wanted):
+                return 0
         if request_id:
             entry = _entry_for_request(session_key, request_id)
             if entry is None:
@@ -1053,11 +1062,14 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
                     is_ask: bool, smart: bool = False, pending_body=None,
-                    review_blocked: bool = False, card_extra: dict | None = None, on_choice=None) -> dict:
+                    review_blocked: bool = False, card_extra: dict | None = None, on_choice=None,
+                    login_grant: dict | None = None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
-    owner override reduces every surface to once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
+    owner override reduces every surface to once/deny and persists nothing. ``login_grant`` (a sanitized
+    sign-in grant request) makes the prompt once/device/deny: ``device`` approves this one call like ``once``,
+    and nothing is ever persisted. ``pending_body`` is a thunk, built only once a human is
     actually asked, so a smart APPROVE never pays for redacting a large script.
 
     A key in ``SMART_MANUAL_ONLY_DESCRIPTIONS`` (osascript that can discard the operator's unsaved
@@ -1084,7 +1096,9 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
-    one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
+    # A sign-in grant answer (once or device) is one operation too: nothing persists, no session/always scope.
+    one_shot = (smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
+                or login_grant is not None)
     allow_permanent = not one_shot
 
     def deny(template: str, outcome: str, **fmt) -> dict:
@@ -1101,9 +1115,17 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         # Consent is an allow-list, not a deny-list: normalize the answer, then refuse anything
         # that is not one of CONSENT_ANSWERS rather than executing it. See the constant for why.
         choice = canonical_approval_choice(choice)
+        if login_grant is None and choice == "device":
+            # ``device`` answers a sign-in grant card only; a client sending it elsewhere approves nothing.
+            return _denied("BLOCKED: unsupported answer for this approval. The user has NOT consented.",
+                           pattern_key=pattern_key, description=description, outcome="denied", noun=spec.noun)
+        if login_grant is not None and choice not in ("once", "device"):
+            return _denied("BLOCKED: unsupported answer for this sign-in approval. The user has NOT consented.",
+                           pattern_key=pattern_key, description=description, outcome="denied", noun=spec.noun)
         # "source" (grant the clone's source for this chat) is consent only on a card that offered it.
         source_grant = choice == "source" and on_choice is not None
-        if choice not in CONSENT_ANSWERS and not source_grant:
+        device_grant = choice == "device" and login_grant is not None
+        if choice not in CONSENT_ANSWERS and not source_grant and not device_grant:
             logger.warning(
                 "approval: refusing unrecognized approval answer %r (pattern_key=%s, session=%s); "
                 "only %s count as consent",
@@ -1112,8 +1134,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                            description=description, outcome="unrecognized_answer", noun=spec.noun)
         if on_choice is not None:
             on_choice(choice)
-        # A smart-DENY owner override or a manual-only class is always one operation, even if an older
-        # client returns "session" or "always".
+        # A smart-DENY owner override, a manual-only class or a sign-in grant is always one operation, even if
+        # an older client returns "session" or "always".
         if not one_shot and not source_grant:
             _persist_choice(session_key, choice, pattern_keys)
         if spec.user_approved:
@@ -1154,6 +1176,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             }
             if smart_denied:
                 data["smart_denied"] = True
+            if login_grant is not None:
+                data["login_grant"] = login_grant
             data.update(card_extra or {})
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
             if decision.get("notify_failed"):
@@ -1201,6 +1225,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     hook_kwargs = dict(command=prompt_command, description=prompt_description, pattern_key=pattern_key,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
+    # A sign-in grant card cannot show ``device`` here: the CLI offers once/deny only.
     choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
                                        allow_session=not one_shot, smart_denied=smart_denied,
                                        approval_callback=approval_callback)
@@ -1574,7 +1599,58 @@ def check_dangerous_command(command: str, env_type: str,
     )
 
 
-def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None) -> dict:
+_LOGIN_GRANT_STR_KEYS = ("device_id", "device_name", "host", "method", "existing", "job_id")
+_LOGIN_GRANT_STR_MAX = 256
+_LOGIN_GRANT_METHODS_MAX = 12
+_LOGIN_GRANT_METHOD_MAX = 80
+
+
+def sanitize_login_grant(raw) -> dict:
+    """The sign-in grant request of a plugin approval, cut down to what a card may show: only the keys
+    ``device_id``, ``device_name``, ``host``, ``method``, ``existing``, ``job_id`` (strings, at most 256
+    characters), ``saved_logins`` (an int, -1 when unknown) and ``methods`` (at most 12 strings of at most
+    80 characters). Anything else, or a value of another type, is dropped. Always a dict."""
+    raw = raw if isinstance(raw, dict) else {}
+    out: dict = {}
+    for key in _LOGIN_GRANT_STR_KEYS:
+        value = raw.get(key)
+        if isinstance(value, str):
+            out[key] = value[:_LOGIN_GRANT_STR_MAX]
+    saved = raw.get("saved_logins")
+    if isinstance(saved, int) and not isinstance(saved, bool):
+        out["saved_logins"] = saved
+    methods = raw.get("methods")
+    if isinstance(methods, (list, tuple)):
+        out["methods"] = [m[:_LOGIN_GRANT_METHOD_MAX] for m in methods
+                          if isinstance(m, str)][:_LOGIN_GRANT_METHODS_MAX]
+    return out
+
+
+def _login_grant_approval(tool_name: str, reason: str, login_grant: dict, approval_callback=None) -> dict:
+    """The human-only card of a plugin's sign-in grant request. Only a human answer approves it: yolo,
+    ``approvals.mode`` off, the smart judge, cron/unattended auto-approve and the session and permanent
+    allowlists are not consulted, and nothing is written to them. No human present: blocked."""
+    description = reason or f"Plugin asks to use a saved login for {tool_name}"
+    host = login_grant.get("host") or "?"
+    pattern_key = f"plugin_login_grant:{login_grant.get('device_id') or '?'}:{host}"
+    subject = f"Tool '{tool_name}' asks to sign in on {host} ({description})"
+    approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    if not (is_cli or is_gateway or is_ask):
+        logger.warning("plugin sign-in grant request for '%s' on %s: no interactive user or gateway; BLOCKED.",
+                       tool_name, host)
+        return _blocked(f"BLOCKED: {subject} but no interactive user or gateway is present to approve it. "
+                        "Signing in on a site needs the user's own answer.",
+                        pattern_key=pattern_key, description=description)
+    return _human_decision(
+        _ACTION_GATE, command=f"<{tool_name}> sign in on {host}", description=description,
+        pattern_key=pattern_key, pattern_keys=[pattern_key], session_key=get_current_session_key(),
+        approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        login_grant=login_grant,
+    )
+
+
+def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None,
+                          login_grant: dict | None = None) -> dict:
     """Escalate an arbitrary tool call to the human-approval gate.
 
     Entry point for a plugin ``pre_tool_call`` hook returning ``{"action": "approve", ...}``:
@@ -1584,7 +1660,13 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     context without an approval bridge fails CLOSED. ``rule_key`` controls the ``[a]lways``
     allowlist grain; when empty it is ``tool_name`` + a hash of ``reason`` so DISTINCT reasons
     on the same tool persist independently. Returns the ``check_dangerous_command`` result shape.
+
+    ``login_grant`` (a dict) turns it into a sign-in grant request: always a human card (once/device/deny),
+    never skipped or stored by yolo, mode off, smart approval, cron/unattended mode or the allowlists;
+    blocked when no human is present. See :func:`_login_grant_approval`.
     """
+    if login_grant is not None:
+        return _login_grant_approval(tool_name, reason, sanitize_login_grant(login_grant), approval_callback)
     description = reason or f"Plugin requires approval for {tool_name}"
     if not rule_key:
         rule_key = f"{tool_name}:{hashlib.sha256(description.encode('utf-8')).hexdigest()[:12]}"
