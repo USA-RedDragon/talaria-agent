@@ -32,6 +32,12 @@ from persistence.sqlite._state.common import _PREVIEW_MAX_CHARS
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs, kanban workers are not the user's history.
 _HIDDEN_SESSION_SOURCES = ("kanban", "subagent", "tool")
+# A delegate_task child's own session row. Other chats' subagent runs stay hidden; the current chat's
+# finished ones are discoverable (its transcript never reached the parent, only the summary did).
+_SUBAGENT_SOURCE = "subagent"
+# A child row with no end stamp and no write for this long is a run that died (gateway restart, crash),
+# not a running one, so its transcript is history.
+_RUNNING_CHILD_STALE_SECONDS = 1800
 # Searchable but DEMOTED below interactive sessions: cron vocabulary dominates bare
 # BM25 and starves out the user's own sessions ("recall blindness").
 # Automation sources that are kept searchable but DEMOTED below interactive sessions in discover ranking.
@@ -224,14 +230,42 @@ def _same_lineage(persistence, a: str, b: str) -> bool:
     return bool(a_root and a_root == _resolve_lineage(persistence, b))
 
 
+def _last_write(persistence, session_id: str) -> Optional[int]:
+    """When the session's newest row was written (an unended child's only sign of life)."""
+    rows = persistence.messages.read_transcript(session_id)
+    stamps = [_coerce_started_ts(getattr(row, "timestamp", None)) for row in rows]
+    stamps = [s for s in stamps if s is not None]
+    return max(stamps) if stamps else None
+
+
+def _delegation_child_finished(persistence, meta: SessionRecord) -> bool:
+    """True for a ``delegate_task`` child whose run is over, so its transcript is not in any live
+    context (the parent only received its summary). Finished = the row has an end stamp (any
+    reason, e.g. ``agent_close`` or a restart's), or has none but nothing was written for
+    ``_RUNNING_CHILD_STALE_SECONDS`` (the run died with its gateway). A running child stays live."""
+    if meta.source != _SUBAGENT_SOURCE:
+        return False
+    if meta.ended_at or meta.end_reason:
+        return True
+    last = _quiet(lambda: _last_write(persistence, meta.session_id), None, "last-write lookup failed for %s",
+                  meta.session_id)
+    last = last if last is not None else _coerce_started_ts(meta.started_at)
+    return last is not None and time.time() - last > _RUNNING_CHILD_STALE_SECONDS
+
+
 def _session_left_live_context(persistence, session_id: str) -> bool:
     """True when the transcript left everyone's live context: ``compression``
-    (summarised into the child) or a fresh reset (child starts empty). Live delegation
-    children (``end_reason is None``) and ``branched`` parents (copied verbatim into
-    the branch) ARE the current context, so they stay excluded from recall."""
+    (summarised into the child), a fresh reset (child starts empty), or a finished
+    delegation child (the parent kept only its summary). Running delegation children
+    and ``branched`` parents (copied verbatim into the branch) ARE the current
+    context, so they stay excluded from recall."""
     meta = session_id and _get_session_meta(persistence, session_id)
-    end_reason = (meta and meta.end_reason) or None
-    return end_reason == "compression" or end_reason in _FRESH_RESET_END_REASONS
+    if not meta:
+        return False
+    end_reason = meta.end_reason or None
+    if end_reason == "compression" or end_reason in _FRESH_RESET_END_REASONS:
+        return True
+    return _delegation_child_finished(persistence, meta)
 
 
 def _get_message_storage_state(persistence, message_id) -> Optional[MessageStorageState]:
@@ -565,23 +599,25 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         title_started = _coerce_started_ts(title_meta.started_at if title_meta else None)
         if {title_sid, title_root} & excluded_roots or not _in_time_window(title_started, after_ts, before_ts):
             title_result = None
-    raw_results, err = _loud(lambda: _search_rows(
-        persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES)), "FTS5 search failed: %s", "Search failed")
+    # The current chat's own finished subagents are history (see _SUBAGENT_SOURCE); with no current
+    # session there is no chat to scope them to, so they stay hidden.
+    hidden_sources = [src for src in _HIDDEN_SESSION_SOURCES if src != _SUBAGENT_SOURCE or not current_lineage_root]
+
+    def _scan(match_query: str):
+        rows, err = _loud(lambda: _search_rows(
+            persistence, match_query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
+            exclude_sources=hidden_sources, or_relax=False), "FTS5 search failed: %s", "Search failed")
+        # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
+        # can't starve the user's own sessions out of the top `limit`; stable sort keeps BM25
+        # order within each class. See #19434.
+        return (sorted(rows, key=lambda r: (r.source or "") in _DEMOTED_SESSION_SOURCES) if rows else []), err
+
+    raw_results, err = _scan(query)
     if err:
         return err
-    # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
-    # can't starve the user's own sessions out of the top `limit`; stable sort keeps BM25
-    # order within each class.
-    raw_results = sorted(raw_results, key=lambda r: (r.source or "") in _DEMOTED_SESSION_SOURCES)
-    # See #19434.
-    if not raw_results and not title_result:
-        return _discover_payload(persistence, query, detail, [], message=(
-            "No matching sessions found. FTS5 ANDs all terms by default — "
-            "broaden with OR (`alpha OR beta`), exact-match with quoted "
-            "phrases, exclude with NOT, or prefix-match with `deploy*`."),
-            **({"relaxed_from": relaxed_from} if relaxed_from is not None else {}))
     seen_sessions: dict[str, Optional[SearchHit]] = {}
+    matched: dict[str, str] = {}  # seen key -> "all_terms" | "any_terms"
+    subagent_keys: set[str] = set()
     results = [title_result] if title_result else []
     if title_result and (title_lineage := title_result.pop("_lineage_root", None)):
         seen_sessions[title_lineage] = None  # the title match holds this lineage
@@ -589,83 +625,139 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     # FTS row and deduped per session so the payload can disclose the hiding instead of
     # returning 0 results with no signal.
     hidden_rows, hidden_sessions = 0, {}
-    # Dedupe by lineage (lineage_root -> first surviving FTS row) up to `limit`. The raw
-    # owning session_id stays on the row — only it pairs validly with the FTS match id.
-    # Current-lineage hits are skipped UNLESS the transcript left live context
-    # (compression-ended, /new-reset predecessor, or an in-place compacted row on the
-    # SAME session); a live delegation child (end_reason=None) stays excluded.
-    for r in raw_results:
-        if len(seen_sessions) >= limit:
-            break
-        raw_sid, resolved_sid = r.session_id, _resolve_lineage(persistence, r.session_id)
-        if raw_sid in excluded_roots or resolved_sid in excluded_roots:
-            continue
-        # Skip the current session lineage — UNLESS the hit's transcript has left live context. Three
-        # sub-cases: Legacy compression rotation: the FTS hit lives in a session that itself ended with
-        # end_reason='compression'. That session's content has been replaced by a summary in the
-        # continuation child, so it must stay discoverable. /new-reset (and idle/daily/CLI new_session): the
-        # predecessor was ended without carrying any transcript into the child. Same lineage root, but the
-        # prior conversation is NOT in the active context — hiding it made gateway recall go blind after
-        # every /new (#85756). A live delegation child has end_reason=None, so it stays excluded. In-place
-        # compaction: the FTS hit lives on the SAME session_id as the current session, but the matched
-        # message row is an archived (active=0, compacted=1) row. The live-context load filters active=1, so
-        # that content is no longer in context — let it through.
-        is_compacted_hit = _is_compacted_message(persistence, r.message_id)
-        if current_lineage_root and resolved_sid == current_lineage_root and not (
-                _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
-            # An unended same-lineage row (e.g. a gateway predecessor whose end-write was
-            # lost across a restart) is dropped here with no signal, so the agent
-            # concludes the conversation never existed (#103184). Disclose it; the
-            # current session's own live rows are not counted — they are already in
-            # context (the same-session skip below) and hiding them is expected.
-            # A predecessor row that only *searched* holds no evidence (same rule as below).
-            if raw_sid != current_session_id and not _is_search_echo(persistence, r):
-                hidden_rows += 1
-                if raw_sid not in hidden_sessions:
-                    meta = _get_session_meta(persistence, raw_sid)
-                    hidden_sessions[raw_sid] = {"session_id": raw_sid,
-                                                "end_reason": meta.end_reason if meta else None,
-                                                "last_activity": _format_timestamp(meta.last_activity_at if meta else None)}
-            continue
-        if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
-            continue
-        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
-            continue
-        seen_sessions.setdefault(resolved_sid, r)
-    # The asking session's own rows (its prompt, the query it just wrote) and earlier recall
-    # calls often hold the only all-terms match. They are skipped above, but their presence kept
-    # the store's any-term fallback (which runs only on zero rows) from firing, so a fresh
-    # question found nothing. Retry once with an explicit OR query: the retry's query contains
-    # OR, so the store's any_term_query returns None for it and it cannot recurse again. A hidden-lineage
-    # disclosure is kept as the answer instead: those rows ARE the match.
-    if not seen_sessions and not title_result and not hidden_rows and relaxed_from is None and (
-            any_term := _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")):
-        return _discover(persistence, any_term, role_filter, limit, sort, detail, current_session_id,
-                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query)
+    live_skipped_ids: set[Any] = set()
+
+    def _collect(rows, match: str) -> None:
+        """Dedupe by lineage (lineage_root -> first surviving FTS row) up to `limit`; a finished subagent of this
+        chat is its own result. The raw owning session_id stays on the row — only it pairs validly with the FTS
+        match id. Current-lineage hits are skipped UNLESS the transcript left live context (compression-ended,
+        /new-reset predecessor, a finished delegation child, or an in-place compacted row on the SAME session);
+        a running delegation child stays excluded."""
+        nonlocal hidden_rows
+        for r in rows:
+            if len(seen_sessions) >= limit:
+                break
+            raw_sid, resolved_sid = r.session_id, _resolve_lineage(persistence, r.session_id)
+            if raw_sid in excluded_roots or resolved_sid in excluded_roots:
+                continue
+            # Skip the current session lineage — UNLESS the hit's transcript has left live context. Sub-cases:
+            # Legacy compression rotation: the FTS hit lives in a session that itself ended with
+            # end_reason='compression'. That session's content has been replaced by a summary in the
+            # continuation child, so it must stay discoverable. /new-reset (and idle/daily/CLI new_session): the
+            # predecessor was ended without carrying any transcript into the child. Same lineage root, but the
+            # prior conversation is NOT in the active context — hiding it made gateway recall go blind after
+            # every /new (#85756). Finished delegation child: the parent got only its summary, never the
+            # transcript, so it is history for the parent and its siblings; a running child (no end stamp,
+            # recent writes) is still being produced and stays excluded. In-place compaction: the FTS hit lives
+            # on the SAME session_id as the current session, but the matched message row is an archived
+            # (active=0, compacted=1) row. The live-context load filters active=1, so that content is no longer
+            # in context — let it through.
+            is_subagent = (r.source or "") == _SUBAGENT_SOURCE
+            if is_subagent and (not current_lineage_root or resolved_sid != current_lineage_root):
+                continue  # another chat's subagent stays hidden
+            is_compacted_hit = _is_compacted_message(persistence, r.message_id)
+            if current_lineage_root and resolved_sid == current_lineage_root and not (
+                    _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
+                live_skipped_ids.add(r.message_id)
+                # An unended same-lineage row (e.g. a gateway predecessor whose end-write was
+                # lost across a restart) is dropped here with no signal, so the agent
+                # concludes the conversation never existed (#103184). Disclose it; the
+                # current session's own live rows are not counted — they are already in
+                # context (the same-session skip below) and hiding them is expected.
+                # A predecessor row that only *searched* holds no evidence (same rule as below).
+                if raw_sid != current_session_id and not is_subagent and not _is_search_echo(persistence, r):
+                    hidden_rows += 1
+                    if raw_sid not in hidden_sessions:
+                        meta = _get_session_meta(persistence, raw_sid)
+                        hidden_sessions[raw_sid] = {"session_id": raw_sid,
+                                                    "end_reason": meta.end_reason if meta else None,
+                                                    "last_activity": _format_timestamp(meta.last_activity_at if meta else None)}
+                continue
+            if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
+                live_skipped_ids.add(r.message_id)
+                continue
+            key = raw_sid if is_subagent else resolved_sid
+            if key in seen_sessions or _is_search_echo(persistence, r):
+                continue
+            seen_sessions[key] = r
+            matched[key] = match
+            if is_subagent:
+                subagent_keys.add(key)
+
+    _collect(raw_results, "all_terms")
+    # FTS5 ANDs every word, so a long query fails when its words are spread over several messages, and the
+    # asking session's own rows (its prompt, the query it just wrote) often hold the only all-terms match.
+    # Fill the remaining slots with sessions matching ANY word, best BM25 first; sessions that matched every
+    # word keep their place at the front.
+    any_term = None
+    if len(seen_sessions) < limit and relaxed_from is None:
+        # An explicit AND / OR / NOT is the user's own logic: never relaxed.
+        any_term = None if re.search(r"\b(?:AND|OR|NOT)\b", query) else _quiet(
+            lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")
+    if any_term:
+        or_rows, or_err = _scan(any_term)
+        if not or_err:
+            _collect(or_rows, "any_terms")
+    live_skipped = len(live_skipped_ids)
+    if not raw_results and not seen_sessions and not title_result and not hidden_rows:
+        return _discover_payload(persistence, query, detail, [], **_skipped_note(live_skipped), message=(
+            "No matching sessions found. FTS5 ANDs all terms by default — "
+            "broaden with OR (`alpha OR beta`), exact-match with quoted "
+            "phrases, exclude with NOT, or prefix-match with `deploy*`."
+            + (f" {_live_skipped_text(live_skipped)}" if live_skipped else "")))
     for lineage_root, hit in seen_sessions.items():
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        entry = _hydrate_hit(persistence, lineage_root if lineage_root not in subagent_keys else hit.session_id,
+                             hit, "full" if detail == "full" or not results else "compact")
         if entry is not None:
+            entry["match"] = matched.get(lineage_root, "all_terms")
+            if lineage_root in subagent_keys:
+                entry["subagent"] = True
+                meta = _get_session_meta(persistence, hit.session_id)
+                entry["parent_session_id"] = meta.parent_session_id if meta else None
             results.append(entry)
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], link_profile)
-    return _discover_payload(persistence, query, detail, results, sessions_searched=len(seen_sessions),
-        **({"relaxed_from": relaxed_from, "message": (
-            "No other session matched every term; showing sessions that match any term.")}
-           if relaxed_from is not None else {}),
-        **({"hidden_same_lineage": {"count": hidden_rows, "sessions": list(hidden_sessions.values()),
+    extra: dict[str, Any] = _skipped_note(live_skipped)
+    modes = {e["match"] for e in results if e.get("match")}
+    if "any_terms" in modes:
+        extra["match_mode"] = "any_terms" if modes == {"any_terms"} else "all_terms_then_any_terms"
+        extra["match_note"] = (
+            "Fewer than the requested sessions contained every word of the query, so sessions matching "
+            "ANY of its words were added after the all-words matches (best match first). Results with "
+            "match=any_terms do not contain every word; shorten the query to a few distinctive words "
+            "for exact matches.")
+    else:
+        extra["match_mode"] = "all_terms"
+    if modes == {"any_terms"}:
+        extra.update(relaxed_from=query, message="No other session matched every term; showing sessions that match any term.")
+    if hidden_rows:
+        extra["hidden_same_lineage"] = {
+            "count": hidden_rows, "sessions": list(hidden_sessions.values()),
             "note": f"{hidden_rows} matching message(s) in {len(hidden_sessions)} same-lineage session(s) "
             "were hidden because they are still treated as live context (unended). This can be a gateway "
             "session whose end-write was lost. To read one anyway, pass only its session_id: "
-            "session_search(session_id=...)."}} if hidden_rows else {}),
+            "session_search(session_id=...)."}
+    if not results and live_skipped:
+        extra["message"] = _live_skipped_text(live_skipped)
+    return _discover_payload(persistence, query, detail, results, sessions_searched=len(seen_sessions), **extra,
         link_hint=(
         "When referring the user to a session, write its `link` value "
         "verbatim inline mid-sentence (it renders as a titled link) — never "
         "as markdown, in backticks, on its own line, or next to the "
         "title/id/date. To read more around a compact result, scroll: "
         "session_search(session_id=..., around_message_id=match_message_id). " + _RESUME_HINT))
+
+
+def _live_skipped_text(count: int) -> str:
+    return (f"{count} matching message{'s were' if count != 1 else ' was'} in this chat's live context "
+            "(the current conversation or a still-running subagent) and not shown.")
+
+
+def _skipped_note(count: int) -> dict[str, Any]:
+    return {"skipped_live_context": count} if count else {}
 
 
 def _search_session(persistence, session_id: str, query: str, role_filter: Optional[list[str]], limit: int,

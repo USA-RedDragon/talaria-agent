@@ -679,7 +679,7 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, or_relax: bool = True,
 ) -> list[dict[str, Any]]:
     """:meth:`_search_messages_impl` plus one log line per slow search with the routing
     path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
@@ -690,7 +690,7 @@ def search_messages(
             query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
             limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
             after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-            compacted_in_session=compacted_in_session)
+            compacted_in_session=compacted_in_session, or_relax=or_relax)
         return rows
     finally:
         elapsed_ms = (time.time() - started) * 1000.0
@@ -701,12 +701,12 @@ def search_messages(
 
 
 def _search_messages_stale(holder: StoreHolder, query: str, limit: int, offset: int, sort: Optional[str],
-                           filters: dict[str, Any], result_fields) -> list[dict[str, Any]]:
+                           filters: dict[str, Any], result_fields, or_relax: bool = True) -> list[dict[str, Any]]:
     """Search canonical rows while FTS is detached. Latin retries use this path on the
     triggering and later requests: exact terms, then any term on a miss. A triggering
     CJK trigram failure uses the separate any-term fallback in _search_cjk."""
     matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
-    relaxed = None if matches or _contains_cjk(query) else _or_relaxed_query(query)
+    relaxed = None if matches or _contains_cjk(query) or not or_relax else _or_relaxed_query(query)
     if relaxed is not None:
         matches = _search_messages_like_fallback(holder, relaxed, limit=limit, offset=offset, sort=sort, **filters)
     return _finalize_search_matches(holder, matches, result_fields=result_fields)
@@ -717,7 +717,7 @@ def _search_messages_impl(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, or_relax: bool = True,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -744,7 +744,7 @@ def _search_messages_impl(
         return _finalize_search_matches(holder, matches, result_fields=result_fields)
     _refresh_fts_stale_state(holder)
     if holder._fts_stale:
-        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
+        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields, or_relax)
     if not holder._fts_enabled:
         return []
 
@@ -771,7 +771,7 @@ def _search_messages_impl(
             # stale-open/repair paths retain rebuild ownership.
             if not _detach_fts_for_search(holder, exc):
                 raise
-            return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
+            return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields, or_relax)
 
     # Deferred-rebuild supplement: while the backfill is pending the FTS indexes miss
     # the (progress, high_water] gap; top up with a bounded LIKE scan so old messages
@@ -801,7 +801,7 @@ def _search_messages_impl(
     # puts rows covering more terms first, newest/oldest keep their timestamp order. Gated on a
     # zero-result miss so hits keep exact-match semantics; explicit OR/NOT, single-term and
     # CJK-routed queries are left alone.
-    if not matches and not is_cjk and not holder._fts_stale:
+    if or_relax and not matches and not is_cjk and not holder._fts_stale:
         relaxed = _or_relaxed_query(query)
         if relaxed is not None:
             matches = _match_rows(holder, "messages_fts", relaxed, fail_open="OR-relaxed",
@@ -809,7 +809,7 @@ def _search_messages_impl(
                                        **route) or matches
     if not matches and holder._fts_stale:
         # A retry detached the indexes: answer as every later request on this store will.
-        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
+        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields, or_relax)
     return _finalize_search_matches(holder, matches, result_fields=result_fields)
 
 
