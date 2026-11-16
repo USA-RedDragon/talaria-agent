@@ -88,6 +88,45 @@ class TestSearXNGSearchProviderSearch:
         assert result["data"]["web"][1]["title"] == "Mid"
         assert result["data"]["web"][2]["title"] == "Low"
 
+    def _search(self, monkeypatch, payload, limit=5):
+        monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
+        from plugins.web.searxng.provider import SearXNGWebSearchProvider
+        with patch("httpx.get", return_value=self._make_mock_response(payload)):
+            return SearXNGWebSearchProvider().search("query", limit=limit)
+
+    def test_no_results_with_failed_engines_is_a_failure(self, monkeypatch):
+        result = self._search(monkeypatch, {
+            "results": [],
+            "unresponsive_engines": [["brave", "too many requests"], ["duckduckgo", "CAPTCHA"]],
+        })
+        assert result["success"] is False
+        assert "brave (too many requests)" in result["error"]
+        assert "duckduckgo (CAPTCHA)" in result["error"]
+        assert "not proof that nothing exists" in result["error"]
+
+    def test_no_results_without_failed_engines_stays_empty_success(self, monkeypatch):
+        result = self._search(monkeypatch, {"results": [], "unresponsive_engines": []})
+        assert result == {"success": True, "data": {"web": []}}
+
+    def test_few_results_with_failed_engines_carry_a_note(self, monkeypatch):
+        result = self._search(monkeypatch, {
+            "results": [{"title": "A", "url": "https://a.example.com", "content": "x", "score": 1}],
+            "unresponsive_engines": [["google cse", "Suspended: too many requests"]],
+        })
+        assert result["success"] is True
+        assert len(result["data"]["web"]) == 1
+        assert "google cse (Suspended: too many requests)" in result["note"]
+
+    def test_full_results_with_failed_engines_have_no_note(self, monkeypatch):
+        rows = [{"title": f"R{i}", "url": f"https://{i}.example.com", "content": "", "score": 1} for i in range(5)]
+        result = self._search(monkeypatch, {"results": rows, "unresponsive_engines": [["brave", "CAPTCHA"]]})
+        assert result["success"] is True
+        assert "note" not in result
+
+    def test_malformed_unresponsive_engines_are_ignored(self, monkeypatch):
+        result = self._search(monkeypatch, {"results": [], "unresponsive_engines": "broken"})
+        assert result == {"success": True, "data": {"web": []}}
+
 
     def test_trailing_slash_stripped_from_url(self, monkeypatch):
         """Base URL trailing slash should not produce double-slash in endpoint."""
