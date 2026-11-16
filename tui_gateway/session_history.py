@@ -335,11 +335,16 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     from agent.history_commentary import project_history_commentary
     from session_rules.turns import withheld_prompt_text
 
+    from agent.server_tool_events import display_rows as server_tool_rows
+
     messages = []
     tool_call_args = {}
-    for m in history:
+    server_rows = server_tool_rows(history)
+    for index, m in enumerate(history):
         if not isinstance(m, dict):
             continue
+        # Calls the provider ran on its own side (web search): a card each, before the reply that made them.
+        messages.extend(server_rows.get(index, ()))
         m = project_compaction_message_for_display(m)
         if m is None:
             continue
