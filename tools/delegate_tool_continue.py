@@ -8,7 +8,11 @@ appends, like ``--resume``), and runs as a new one-task call through the normal 
 the stale monitor and restart recovery are the spawn path's. After a restart or crash the registry is empty and the
 durable record (``delegate_tool_resumable``) is the source: the route is re-resolved from the task's own routing
 request and must land on the same endpoint. Either way the child resumes in the cwd and worktree it stopped in.
-A continue is a normal dispatch: closed-chat refusal, capacity, depth and the spawn pause all apply."""
+A continue is a normal dispatch: closed-chat refusal, capacity, depth and the spawn pause all apply.
+
+A finished child of this conversation with neither record (spawned before records existed, or one that could not be
+written) is rebuilt from its stored session (``_stored_spec``): only a session that is gone or holds no conversation
+cannot be continued."""
 
 from __future__ import annotations
 
@@ -145,7 +149,77 @@ def _claim(sid: str, parent_agent: Any, auto: bool = False,
             from tools.delegate_tool_resumable import release
             release(parent_agent, sid, record)
             return None, None, err
+    if spec is None and record is None and not auto and err == _NOT_FOUND.format(sid=sid):
+        spec, stored_err = _stored_spec(sid, parent_agent)
+        err = stored_err or err
     return (spec, record, None) if spec else (None, None, err)
+
+
+def _conversation_ids(store: Any, parent_agent: Any) -> list[str]:
+    """The caller's conversation: every segment of its compression lineage (a child stored under an older segment
+    is still this conversation's)."""
+    sid = getattr(parent_agent, "session_id", None)
+    if not isinstance(sid, str) or not sid:
+        return []
+    try:
+        return [*store.lineage.lineage(store.lineage.tip(sid) or sid), sid]
+    except Exception:
+        return [sid]
+
+
+def _worktree_workspace(sid: str, parent_agent: Any) -> Optional[dict[str, Any]]:
+    """The worktree a child ran in under ``delegation.worktree_isolation`` (``.worktrees/subagent-<sid>`` of the
+    parent's repo), checked out again from its kept branch when its end removed it; None for a child that had none."""
+    import os
+    import subprocess
+    from tools import subagent_worktree
+    from tools.terminal_tool import get_session_cwd
+    base = get_session_cwd(getattr(parent_agent, "_current_task_id", None)) or os.getcwd()
+    if not subagent_worktree.local_backend_active():
+        return None
+    try:
+        root = subagent_worktree.resolve_repo_root(base)
+        if not root:
+            return None
+        name = f"subagent-{sid.replace('/', '-')}"
+        path = os.path.join(root, ".worktrees", name)
+        if not os.path.isdir(path):
+            branch = f"hermes-subagent/{name}"
+            if subagent_worktree._run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root).returncode:
+                return None
+            if subagent_worktree._run_git(["worktree", "add", path, branch], cwd=root).returncode:
+                return None
+        return {"cwd": path, "worktree": None}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _stored_spec(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """A continue spec rebuilt from the child's stored session, for a finished child with no in-process and no durable
+    record (spawned before records existed, or its record could not be written): its brief (or first user message),
+    its model, and the parent's current route. ``(None, None)`` when no child of this conversation has that id."""
+    from tools.delegate_tool_routes import resolve_task_routes
+    from tools.delegate_tool_sessions import stored_child_brief, stored_child_session
+    with _transcript_store(parent_agent) as store:
+        if store is None:
+            return None, None
+        session_id = stored_child_session(store, sid, _conversation_ids(store, parent_agent))
+        if not session_id:
+            return None, None
+        if not _conversation(store, session_id):
+            return None, (f"Subagent '{sid}' cannot be continued: its stored session holds no conversation. "
+                          "Spawn a new task instead.")
+        row = store.sessions.get(session_id)
+        goal, context = stored_child_brief(store, session_id)
+        if not goal:  # spawned before the brief was stamped: the first thing it was asked
+            first = next((m.get("content") for m in _conversation(store, session_id) if m.get("role") == "user"), None)
+            goal = first if isinstance(first, str) and first.strip() else "(goal not recorded)"
+    routes, err = resolve_task_routes([{"goal": goal}], delegate_tool_config._load_config(), parent_agent)
+    if err or not routes or routes[0].error:
+        return None, err or (routes[0].error if routes else "no route")
+    return {"goal": goal, "context": context, "toolsets": None, "session_id": session_id, "route": routes[0],
+            "model": getattr(row, "model", None) or None, "endpoint": None,
+            "workspace": _worktree_workspace(sid, parent_agent)}, None
 
 
 def _segment_tip(db: Any, sid: str, session_id: str) -> str:
@@ -202,7 +276,7 @@ def _start(
         children[0][2]._delegate_continue_history = history
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
         from tools.delegate_tool_resumable import hold_claim, last_workspace
-        children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
+        children[0][2]._delegate_continue_workspace = spec.get("workspace") or last_workspace(parent_agent, sid)
         if record is not None:  # a run that fails before it records itself hands the claim back
             hold_claim(children[0][2], parent_agent, sid, record)
         if run_origin == "auto":  # the last word is the parent's: a stop, /stop, /new or replacement since the claim
