@@ -30,7 +30,7 @@ from tools.environments.base_session_env import _split_cwd_marker
 from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional
 
 from hermes_cli.config import get_hermes_home
 
@@ -2115,14 +2115,19 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._completion_consumed.add(session.id)
         return result
 
-    def wait(self, session_id: str, timeout: int | None = None) -> dict:
+    def wait(self, session_id: str, timeout: int | None = None, *, release: Optional[Callable[[], Optional[str]]] = None,
+             max_seconds: Optional[int] = None) -> dict:
         """Block until the process exits, the timeout elapses, the user interrupts, or a
         mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
         ``timeout`` defaults to (and is clamped by) TERMINAL_TIMEOUT. Returns a dict
-        with status exited|timeout|interrupted|not_found|error and an output snapshot."""
+        with status exited|timeout|interrupted|not_found|error and an output snapshot.
+        ``release`` (a subagent's wait): a non-empty answer releases the wait as interrupted with that text as its
+        ``released_by``; ``max_seconds`` clamps the wait further."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
         max_timeout = max_wait_timeout()
+        if max_seconds is not None and max_seconds > 0:
+            max_timeout = min(max_timeout, int(max_seconds))
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
         # falsy and would silently fall through to the default wait.
         if timeout is not None and timeout <= 0:
@@ -2149,6 +2154,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
                     "note": "User sent a new message -- wait interrupted"}
+            elif release is not None and (why := release()):
+                result = {
+                    "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
+                    "process_running": True, "released_by": why, "note": why}
             elif _consume_yield(threading.current_thread().ident):
                 # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
                 # the user's message is delivered instead of parked behind this wait. The
@@ -2777,12 +2786,50 @@ def _list_processes(task_id) -> dict:
 _SESSION_ACTIONS = {
     "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
     "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
-    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),
+    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),  # a subagent's: _subagent_wait
     "kill": (lambda sid, a: process_registry.kill_process(sid), True),
     "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
     "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),
     "close": (lambda sid, a: process_registry.close_stdin(sid), False),
 }
+
+
+# A subagent's process_manage wait returns within this many seconds: a message to it, or a result of its own
+# subagents, is read at its next tool result, so a long wait would keep it unanswered. A job that takes longer is
+# watched with handoff resume_on_exit (or the released wait's watch) while the subagent ends its turn.
+SUBAGENT_MAX_WAIT_SECONDS = 120
+
+
+def _subagent_wait(session_id: str, args: dict, task_id: Optional[str]) -> Optional[dict]:
+    """``wait`` for a running subagent, or None for anyone else: released at once when a message is sent to the
+    subagent (a steer or agent_send) or one of its own subagents finishes, and never longer than
+    ``SUBAGENT_MAX_WAIT_SECONDS``."""
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    with _active_subagents_lock:
+        record = _active_subagents.get(str(task_id or ""))
+    child = record.get("agent") if record else None
+    if child is None:
+        return None
+
+    def release() -> Optional[str]:
+        steer = vars(child).get("_pending_steer")
+        if isinstance(steer, str) and steer.strip():
+            return ("A message was sent to you -- wait released so you read it now (it follows this result); the "
+                    "process is still running.")
+        from tools.delegate_tool_subunits import units_of
+        if any(u.done.is_set() and not u.delivered and not u.handed_off for u in units_of(child)):
+            return ("One of your subagents finished -- wait released; its result is delivered when you end your "
+                    "turn, and the process is still running.")
+        return None
+
+    result = process_registry.wait(session_id, timeout=args.get("timeout"), release=release,
+                                   max_seconds=SUBAGENT_MAX_WAIT_SECONDS)
+    if isinstance(result, dict) and result.get("status") == "timeout":
+        result["subagent_note"] = (
+            f"A subagent's wait returns within {SUBAGENT_MAX_WAIT_SECONDS}s so messages to you are read promptly. For "
+            "a job that runs longer, call process_manage(action='handoff', session_id=..., data='<what it is for>', "
+            "resume_on_exit=true) and end your turn: you are woken with its exit.")
+    return result
 
 
 def _handle_process(args, **kw):
@@ -2805,7 +2852,8 @@ def _handle_process(args, **kw):
             return json.dumps(_not_found(session_id), ensure_ascii=False)
         handler, redact = _SESSION_ACTIONS[action]
         from tools.process_registry_wait_policy import apply_wait_poll_policy
-        result = handler(session_id, args)
+        subagent_wait = _subagent_wait(session_id, args, kw.get("task_id")) if action == "wait" else None
+        result = subagent_wait if subagent_wait is not None else handler(session_id, args)
         if action == "wait":
             from tools.process_registry_handoff import watch_released_wait
             result = watch_released_wait(session_id, result, kw.get("task_id"))

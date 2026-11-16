@@ -758,6 +758,10 @@ def delegate_task(
         )
     max_children = _get_max_concurrent_children()
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    if not err and background and depth > 0:
+        from tools.delegate_tool_subunits import background_for, capacity_error
+        if background_for(parent_agent):
+            err = capacity_error(parent_agent, len(task_list), max_children)
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
@@ -1087,10 +1091,10 @@ from tools.registry import registry, tool_error
 def _model_background_value(args: dict, parent_agent=None) -> bool:
     """Background flag for the MODEL-facing dispatch path (registry fallback). Top-level delegations always run in the
     background — the model does not choose — for single tasks and fan-out batches alike (one async unit, one
-    consolidated result); an orchestrator subagent (depth > 0) is the exception since it needs its workers' results
-    within its own turn. The live path is ``run_agent._dispatch_delegate_task``; this mirrors it for the rare case
-    the intercept is bypassed. Direct Python callers keep the synchronous default."""
-    return not getattr(parent_agent, "_delegate_depth", 0) > 0
+    consolidated result), and an orchestrator subagent's run under it (``tools.delegate_tool_subunits``). The live
+    path is ``run_agent._dispatch_delegate_task``; this mirrors it for the rare case the intercept is bypassed.
+    Direct Python callers keep the synchronous default."""
+    return True
 
 _MODEL_HIDDEN_TASK_FIELDS = {"acp_command", "acp_args"}
 

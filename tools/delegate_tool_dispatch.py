@@ -618,5 +618,11 @@ def _run_batch(batch: _Batch, background: bool) -> str:
         batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
     )
     if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
+        from tools import delegate_tool_subunits
+        if not batch.detached_only and getattr(batch.parent_agent, "_delegate_depth", 0) > 0:
+            # A subagent's children run in the background under the subagent, which waits for them between turns.
+            if delegate_tool_subunits.background_for(batch.parent_agent):
+                return delegate_tool_subunits.dispatch(batch)
+            return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)
         return _dispatch_background(batch)
     return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)

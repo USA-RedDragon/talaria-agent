@@ -1018,16 +1018,21 @@ class _ChildRun:
     def restored_wait(self) -> Optional[dict[str, Any]]:
         """A child the previous gateway stopped while it waited on background processes: its stored conversation
         stands in for a first round, and it goes straight back to waiting."""
+        from tools.delegate_tool_subunits import pending, start_restored
         from tools.delegate_tool_wait import waits_of
+        start_restored(self.child)  # its own children handed over by the restart run on under it
         resume = getattr(self.child, "_delegate_resume", None)
-        if isinstance(resume, dict) and waits_of(self.child):
+        waiting_on_children = pending(self.child) and getattr(self.child, "_restored_waiting", False) is True
+        if isinstance(resume, dict) and (waits_of(self.child) or waiting_on_children):
             return {"final_response": "", "completed": True, "interrupted": False, "api_calls": 0,
                     "messages": list(resume.get("history") or [])}
         return None
 
     def continue_while_waiting(self, result, failure_entry, close_deferred):
-        """While the child ended its turn waiting on background processes (``delegate_tool_wait``), keep its unit open
-        and resume its conversation with each process result. A stop while waiting is an interrupted child."""
+        """While the child ended its turn waiting on background processes (``delegate_tool_wait``) or on subagents of
+        its own (``delegate_tool_subunits``), keep its unit open and resume its conversation with each result. A stop
+        while waiting is an interrupted child; a child that ends without waiting stops its own running children."""
+        from tools.delegate_tool_subunits import pending, stop_all
         from tools.delegate_tool_wait import await_exit, waits_of
         child = self.child
 
@@ -1037,14 +1042,18 @@ class _ChildRun:
 
         if failure_entry is None and not stopped() and isinstance(result, dict) and result.get("interrupted"):
             self.watch_running_jobs()
-        while failure_entry is None and waits_of(child):
+        while failure_entry is None and (waits_of(child) or pending(child)):
             message = await_exit(child, self.subagent_id, stopped)
             if message is None:
-                entry = _fabricated_entry(self.task_index, "interrupted", "Stopped while waiting on a background process",
+                entry = _fabricated_entry(self.task_index, "interrupted", "Stopped while waiting on a background process"
+                                          if waits_of(child) else "Stopped while waiting on its subagents",
                                           child, self.elapsed())
+                stop_all(child, entry)
                 return None, self.finish_failed(entry, self.close_steering(), preview="Stopped while waiting"), close_deferred
             result, failure_entry, close_deferred = self.await_child(
                 message=message, history=(result or {}).get("messages"))
+        if failure_entry is not None:
+            stop_all(child, failure_entry)
         return result, failure_entry, close_deferred
 
     def watch_running_jobs(self) -> None:

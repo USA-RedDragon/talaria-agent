@@ -74,6 +74,7 @@ def watch_released_wait(session_id: str, result: dict, task_id: Optional[str]) -
     woken with the exit."""
     if not (isinstance(result, dict) and result.get("status") == "interrupted" and result.get("process_running")):
         return result
+    released_by = result.pop("released_by", None)
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
     with _active_subagents_lock:
         record = _active_subagents.get(str(task_id or ""))
@@ -81,6 +82,12 @@ def watch_released_wait(session_id: str, result: dict, task_id: Optional[str]) -
     if child is None:
         return result
     watched = _watch_process(session_id, {"data": "released wait"}, str(task_id), child)
+    if released_by:
+        result["note"] = released_by + (" Check the process again with process_manage before you finish."
+                                        if watched.get("error") else
+                                        " Hermes watches the process for you: when you end your turn you are woken "
+                                        "with its exit code and output.")
+        return result
     if watched.get("error"):
         result["note"] = ("User sent a new message -- wait released; the process is still running. Respond to the "
                           "user now, and check the process again with process_manage before you finish.")

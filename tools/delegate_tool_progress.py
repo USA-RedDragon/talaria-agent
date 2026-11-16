@@ -164,6 +164,11 @@ _ORCHESTRATOR_BLOCK = (
     "- Re-delegating your entire assigned goal to one worker (that's just pass-through with no value added).\n\n"
     "Coordinate your workers' results and synthesize them before reporting back to your parent. You are responsible "
     "for the final summary, not your workers.\n\n"
+    "Your workers run in the background: delegate_task returns at once with their ids. Work on what does not depend "
+    "on them, then END YOUR TURN with a one-line status to wait. Each worker's result wakes you as a new message, and "
+    "a message sent to you (a steer or agent_send) wakes you at once. You finish only when you end a turn with no "
+    "worker running; to finish without one, stop it with delegate_task(action='stop'). Never sit in a tool call to "
+    "wait for a worker.\n\n"
 )
 _LEAF_CHILDREN_NOTE = (
     "Your own children MUST be leaves (cannot delegate further) because they will reach the maximum nesting depth. "

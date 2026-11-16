@@ -268,6 +268,9 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[[float, dict], None]:
             for index, child in list(pending.items()):
                 if last or not _in_tool(child):
                     state[str(index)] = _child_state(child)
+                    from tools.delegate_tool_subunits import hand_off as _hand_off_children, is_waiting
+                    if units := _hand_off_children(child):  # its own children go to the next gateway with it
+                        state[str(index)].update(units=units, waiting=is_waiting(child))
                     child._delegate_restart_handoff = True
                     _signal_child_stop(child, tool_reason=RESTART_TOOL_REASON)
                     del pending[index]
@@ -484,6 +487,8 @@ class _ResumedUnit:
                                                               if history else {})}
         from tools.delegate_tool_wait import restore
         restore(child, spec.get("waits"))
+        from tools.delegate_tool_subunits import restore as restore_children
+        restore_children(child, spec.get("units"), waiting=spec.get("waiting") is True)
         return child
 
     def _carry_progress(self, child: Any, spec: dict, history: list) -> None:

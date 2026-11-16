@@ -144,9 +144,11 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
     with that text (and a note that its jobs still run); the watches stay armed. The subagent shows as ``waiting``
     meanwhile and its activity clock keeps ticking so the stale monitor does not take it for wedged."""
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from tools import delegate_tool_subunits as subunits
     waits = waits_of(child)
     event = _wake_event(child)
-    _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits])
+    _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits] + subunits.waiting_on(child))
+    shown_units = len(subunits.running(child))
     last_touch = 0.0
     # A steer that arrived after the last tool result and before the wait began sits in the child's buffer.
     drain = getattr(child, "_drain_pending_steer", None)
@@ -176,28 +178,37 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     messages = list(vars(child).get(WAKE_ATTR) or [])
                     vars(child)[WAKE_ATTR] = []
                     event.clear()
-                if ready or messages:
+                finished = subunits.take_ready(child)
+                if ready or messages or finished:
                     record = _active_subagents.get(subagent_id) if subagent_id else None
                     if record is not None:
                         record["status"] = "running"
                         record["waiting_on"] = None
-            if ready or messages:
+            if ready or messages or finished:
                 for entry, _s, _t in ready:
                     waits.remove(entry)
                 parts = []
+                if finished:
+                    parts.append(subunits.completion_text(finished))
                 if ready:
                     parts.append("A process you were waiting on finished. Continue your task with its result.\n\n"
                                  + "\n\n".join(_describe(*item) for item in ready))
                 if messages:
                     body = "\n\n".join(messages)
-                    parts.append(("Messages sent to you while you were waiting:\n\n" if ready
-                                  else "A message was sent to you while you were waiting on a background job. "
-                                       "Read it and act on it.\n\n") + body)
+                    parts.append(("Messages sent to you while you were waiting:\n\n" if ready or finished
+                                  else "A message was sent to you while you were waiting"
+                                       + (" on a background job" if waits else " on your subagents")
+                                       + ". Read it and act on it.\n\n") + body)
                 if waits:
                     parts.append(_still_running(waits, now) if messages and not ready
                                  else f"Still watching {len(waits)} other process(es); end your turn again to keep "
                                       "waiting.")
+                if children := subunits.still_running_text(child):
+                    parts.append(children)
                 return "\n\n".join(parts)
+            if len(subunits.running(child)) != shown_units:  # a child finished and was read elsewhere, or not
+                shown_units = len(subunits.running(child))
+                _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits] + subunits.waiting_on(child))
             if now - last_touch >= _TOUCH_SECONDS:
                 last_touch = now
                 touch = getattr(child, "_touch_activity", None)
