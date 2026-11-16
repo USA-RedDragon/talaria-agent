@@ -10,6 +10,7 @@ import os
 import threading
 import time
 from tools.delegation_redaction import redact_child_result, redact_child_text
+from tools.process_kinds import describe_process, is_wait_loop
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any, Dict, List, Optional
 from agent.compression_marker import elide
@@ -1273,7 +1274,9 @@ class _ChildRun:
     def keep_background_processes(self) -> list[dict[str, Any]]:
         """``delegation.keep_child_processes``: move the background processes the child leaves running to the parent
         (``ProcessRegistry.keep_for_parent``) so its teardown does not kill them. Not for a child stopped for a restart
-        handoff, whose processes go to the next gateway with it. Returns the moved ones as handoff records."""
+        handoff, whose processes go to the next gateway with it. A pure wait loop (``while pgrep -f ...; do sleep N;
+        done``) only waited on the child's own work, so it stays with the child and stops with it; one the child handed
+        off itself was already moved. Returns the moved ones as handoff records that say what each one is."""
         from tools.delegate_tool_config import _get_keep_child_processes
         child = self.child
         if not _get_keep_child_processes() or getattr(child, "_delegate_restart_handoff", False) is True:
@@ -1285,18 +1288,27 @@ class _ChildRun:
         from tools.process_registry import process_registry
         from tools.terminal_tool import _resolve_container_task_id
         owners = {self.child_task_id, *(getattr(child, "_process_owner_task_ids", None) or ())} - {"", None}
-        note = (f"left running by subagent {self.subagent_id or self.child_task_id} when it ended; kept for you "
-                "(delegation.keep_child_processes)")
+        base = (f"left running by subagent {getattr(self, 'subagent_id', None) or self.child_task_id} when it ended; "
+                "kept for you (delegation.keep_child_processes)")
         kept = []
+        waits = []
         for owner in sorted(owners):
             for session in process_registry.running_owned_by(owner):
+                if is_wait_loop(session.command):
+                    waits.append({"session_id": session.id,
+                                  "command": redact_child_text(session.command, force=False)[:200],
+                                  "note": "a wait loop on the subagent's own work; stopped with the subagent, not kept"})
+                    continue
+                what = describe_process(session.command)
+                note = f"{base}; it is {what}"
                 moved = process_registry.keep_for_parent(
                     session.id, from_owner=owner, to_owner=parent_owner,
                     to_task_id=_resolve_container_task_id(parent_owner),
                     to_session_key=str(getattr(parent, "session_id", "") or ""), note=note)
                 if moved is not None:
                     kept.append({"session_id": moved.id, "command": redact_child_text(moved.command, force=False)[:200],
-                                 "note": note})
+                                 "what": what, "note": note})
+        self._stopped_wait_loops = waits
         return kept
 
     def account_background_processes(self, entry: dict[str, Any]) -> None:
@@ -1309,6 +1321,11 @@ class _ChildRun:
         with _quiet(None):
             from tools.process_registry import process_registry, _output_tail
             leftover = process_registry.running_owned_by(self.child_task_id)
+            waits = list(getattr(self, "_stopped_wait_loops", None) or ())
+            if waits:
+                entry["stopped_wait_loops"] = waits
+                ids = {w["session_id"] for w in waits}
+                leftover = [s for s in leftover if s.id not in ids]
             if leftover:
                 entry["orphaned_processes"] = [
                     {"session_id": s.id, "command": redact_child_text(s.command, force=False)[:200], "runtime_seconds": round(time.time() - s.started_at)}
