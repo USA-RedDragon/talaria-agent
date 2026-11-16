@@ -23,9 +23,10 @@ _PROCESS_TAIL_CHARS = 32768  # main's dock tail view (cli_process_dock.process_t
 
 
 def handlers(connection):
+    watch_todos(connection.authority)
     return {**{name: partial(read, connection, kind=kind) for name, kind in {
         'session.control.read': 'control', 'process.list': 'processes',
-        'subagent.list': 'subagents', 'subagent.tail': 'tail',
+        'subagent.list': 'subagents', 'subagent.tail': 'tail', 'session.todos': 'todos',
     }.items()}, 'approval.pending': partial(approvals, connection),
         'approval.received': partial(approvals, connection, ack=True),
         'process.stop': partial(stop_processes, connection),
@@ -232,10 +233,12 @@ async def approvals(connection, ref, params, *, ack=False):
 
 
 async def read(connection, ref, params, *, kind):
-    fields = {'session_id', 'profile'} | ({'subagent_id'} if kind == 'tail' else set())
+    fields = {'session_id', 'profile'} | ({'subagent_id'} if kind in ('tail', 'todos') else set())
     if (set(params) - fields or not isinstance(ref.session_id, str) or not ref.session_id
             or (kind == 'tail' and (not isinstance(params.get('subagent_id'), str)
-                                   or not params['subagent_id']))):
+                                   or not params['subagent_id']))
+            or (kind == 'todos' and 'subagent_id' in params and (not isinstance(params['subagent_id'], str)
+                                                                 or not params['subagent_id']))):
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
     # Cold adoption belongs to session.resume, never an ancillary poll.
@@ -270,12 +273,16 @@ def _project(authority, ref, params, kind):
         # Persisted per session id, never the route's live objects: readable after a messaging
         # route moved on to another conversation.
         return {'control': control_snapshot(authority, ref)}
+    if kind == 'todos' and not params.get('subagent_id'):
+        return todos_snapshot(authority, ref)
     _require_current_route(authority, ref)
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind in ('subagents', 'tail'))
     if kind == 'subagents':
         return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
+    if kind == 'todos':
+        return subagent_todos(authority, ref, records, params['subagent_id'])
     return {'processes': process_snapshot(authority, ref, agent, records)}
 
 
@@ -619,10 +626,89 @@ def _compression_lineage(db, session_id):
 
 def subagent_row(record):
     """One ``subagent.list`` row; ``child_session_id`` is the child's own stored session, the one
-    ``session.transcript`` reads for its ``subagent_id``."""
+    ``session.transcript`` reads for its ``subagent_id``. ``todo``: the child's current todo item(s)
+    and counts, None while it keeps no list (``session.todos`` with ``subagent_id`` reads it all)."""
+    from tools.todo_durable import brief
     child = getattr(record.get('agent'), 'session_id', None)
     return {**{key: record.get(key) for key in _SUBAGENT_FIELDS},
-            'child_session_id': child if isinstance(child, str) and child else None}
+            'child_session_id': child if isinstance(child, str) and child else None,
+            'todo': brief(record.get('agent'))}
+
+
+def _todo_state(row):
+    """The ``todo_state`` wire shape (``{todos, revision}``) of a stored list, None when none is stored."""
+    if not row:
+        return None
+    return {'todos': list(row.get('todos') or []), 'revision': int(row.get('revision') or 0)}
+
+
+def todos_snapshot(authority, ref):
+    """``session.todos``: the session's stored todo list (tools/todo_durable.py), read from state.db, so
+    it answers with no live agent and after any number of compactions."""
+    from gateway.session_persistence import authority_persistence
+    target = physical_target(authority, ref)
+    target = authority_persistence(authority).lineage.tip(target) or target
+    return {'session_id': ref.session_id, 'todo_state': _todo_state(authority_persistence(authority).sessions.get_todos(target))}
+
+
+def subagent_todos(authority, ref, records, subagent_id):
+    """``session.todos`` with ``subagent_id``: the list of one child of this session, running or
+    finished (a finished child's stored list stays readable)."""
+    from gateway.session_persistence import authority_persistence
+    record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
+    child = getattr((record or {}).get('agent'), 'session_id', None)
+    if not (isinstance(child, str) and child):
+        from tools.delegate_tool_sessions import stored_child_session
+        from tools.delegate_tool_transcript import _compression_lineage
+        target = physical_target(authority, ref)
+        store = authority_persistence(authority)
+        child = stored_child_session(store, subagent_id, _compression_lineage(store, store.lineage.tip(target) or target))
+    if not child:
+        raise AuthorityRefusal('not_found')
+    state = _todo_state(authority_persistence(authority).sessions.get_todos(child))
+    store = getattr((record or {}).get('agent'), '_todo_store', None)
+    if store is not None:
+        live = store.snapshot()
+        if (live['todos'] or live['revision']) and (state is None or live['revision'] > state['revision']):
+            state = {'todos': live['todos'], 'revision': live['revision']}
+    return {'session_id': ref.session_id, 'subagent_id': subagent_id, 'running': record is not None,
+            'todo_state': state}
+
+
+def watch_todos(authority):
+    """Publish ``todo.updated`` to a live session's viewers when its stored todo list changes outside
+    the session's own local turn: a subagent updating the items assigned to it, or a messaging
+    route's turn (a local turn already publishes it with its ``tool.complete``)."""
+    if getattr(authority, '_todo_listener', None) is not None:
+        return
+    import weakref
+    from types import SimpleNamespace
+    from tools import todo_durable
+    owner = weakref.ref(authority)
+
+    def listener(session_id, snapshot, origin):
+        current = owner()
+        if current is None:
+            todo_durable.remove_listener(listener)
+            return
+        from gateway.config import Platform
+        for sid, live in list(current.sessions.items()):
+            source = getattr(live, 'source', None)
+            if origin == 'own' and source is not None and source.platform == Platform.LOCAL:
+                continue
+            try:
+                target = physical_target(current, SimpleNamespace(session_id=sid))
+                from gateway.session_persistence import authority_persistence
+                if (authority_persistence(current).lineage.tip(target) or target) != session_id:
+                    continue
+                live.event_stream.publish(sid, {'todos': list(snapshot.get('todos') or []),
+                                                'revision': int(snapshot.get('revision') or 0)},
+                                          event_type='todo.updated')
+            except Exception:
+                continue
+
+    authority._todo_listener = listener
+    todo_durable.add_listener(listener)
 
 
 def subagent_tail(records, subagent_id):

@@ -2549,9 +2549,20 @@ export interface SubagentSnapshot {
   accepting_steer?: boolean | null
   waiting_on?: string[] | null
   child_session_id?: string | null
+  todo?: SubagentTodoBrief | null
 }
 /** Lifecycle of one delegated child (``tools/delegate_tool_child_run.py``); ``failed`` / ``error`` / ``timeout`` / ``interrupted`` / ``completed`` are terminal. */
 export type SubagentStatus = 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'error' | 'timeout' | 'interrupted'
+/** A child's todo list at a glance (``tools/todo_tool.py`` ``TodoStore.brief``). */
+export interface SubagentTodoBrief {
+  current?: SubagentTodoItem[]
+  counts?: Record<string, number>
+  revision?: number
+}
+export interface SubagentTodoItem {
+  id: string
+  content: string
+}
 /** ``async_delegation.failed_delegations_for_session`` row: one failed task of an async delegation. */
 export interface FailedDelegation {
   delegation_id: string
@@ -5581,6 +5592,19 @@ export interface CanonicalConfigGetResult {
   scope?: string | null
   options?: ('normal' | 'fast' | 'auto' | 'cold' | 'ultrafast')[] | null
 }
+/** ``subagent_id``: read that child's list (running or finished) instead of the session's. */
+export interface CanonicalSessionTodosParams {
+  session_id: string
+  profile?: string | null
+  subagent_id?: string | null
+}
+/** ``gateway/session_ancillary.py`` ``session.todos``: the stored todo list (``tools/todo_durable.py``), read from state.db, so it answers after any number of compactions and with no live agent. Changes arrive as ``todo.updated``. ``todo_state`` is null when no list was ever stored. */
+export interface CanonicalSessionTodosResult {
+  session_id: string
+  subagent_id?: string | null
+  running?: boolean | null
+  todo_state?: TodoState | null
+}
 /** Session controls (``busy`` / ``verbose`` / ``yolo`` / ``show_reasoning`` / ``service_tier``, which need ``session_id``) and the TUI's profile preferences (``gateway/session_tui_config.py``; ``session_id`` optional). ``model`` is recognised only to be refused with ``use_session_mutation_model``: a model pick is the revision-fenced ``session.mutate`` operation, never a config write. */
 export interface CanonicalConfigSetParams {
   profile?: string | null
@@ -7335,6 +7359,7 @@ export interface CanonicalRpcMethods {
   /** The session.usage dict on demand: what main's classic CLI read off its agent. */
   'session.stats': { params: SessionStatsParams; result: SessionStats }
   'session.steer': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
+  'session.todos': { params: CanonicalSessionTodosParams; result: CanonicalSessionTodosResult }
   /** One page of a stored conversation's display rows across its compression lineage (live rows and rows a compaction archived, each logical message once, and each compaction handoff as a `row_kind: 'compaction'` row at its position), from the oldest or the newest. Never attaches the caller. A page holds at most `limit` (1-500) rows, compaction rows included, plus up to 64 tool results of the call at its edge, and at most 2 MiB of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, ids and the head of its text, and carries `truncated`). Oldest order: read on until a page is empty, then poll with the same `next_cursor` for the rows written since; `reset: true` means the rows the cursor covered changed shape, so the reply starts again from the first page. Latest order: read on until `next_cursor` is null; its cursor stays valid across later compactions and turns. A rotated lineage past `sessions.max_resume_messages` pages only its current segment (a cursor from before it crossed, or a latest-order cursor from before a compaction rotated that segment, answers `reset: true`). With `subagent_id`: a delegated child of the session (running: through the parent's roster; finished: through its stored row, when its ancestry reaches this conversation); a foreign or unknown child is `available: false`. Refusals: invalid_params (a cursor issued for another session, child or order, or not by this read), not_found, permission_denied, profile_mismatch. */
   'session.transcript': { params: StoredTranscriptParams; result: StoredTranscriptResult }
   /** Ink ``!cmd`` / ``{!cmd}`` on the shared owner: one safe command for a local session, in its frozen launch cwd (``gateway/session_shell.py``). */
@@ -7398,6 +7423,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.resume',
   'session.stats',
   'session.steer',
+  'session.todos',
   'session.transcript',
   'shell.exec',
   'worker.adopt',

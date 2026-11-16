@@ -11371,6 +11371,95 @@
         "title": "CanonicalSessionRef",
         "type": "object"
       },
+      "CanonicalSessionTodosParams": {
+        "additionalProperties": false,
+        "description": "``subagent_id``: read that child's list (running or finished) instead of the session's.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "subagent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subagent Id"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "CanonicalSessionTodosParams",
+        "type": "object"
+      },
+      "CanonicalSessionTodosResult": {
+        "additionalProperties": false,
+        "description": "``gateway/session_ancillary.py`` ``session.todos``: the stored todo list (``tools/todo_durable.py``),\nread from state.db, so it answers after any number of compactions and with no live agent. Changes\narrive as ``todo.updated``. ``todo_state`` is null when no list was ever stored.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "subagent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subagent Id"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
+          },
+          "todo_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TodoState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "CanonicalSessionTodosResult",
+        "type": "object"
+      },
       "CanonicalShellExecParams": {
         "additionalProperties": false,
         "properties": {
@@ -45874,6 +45963,17 @@
             ],
             "default": null,
             "title": "Child Session Id"
+          },
+          "todo": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubagentTodoBrief"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -45985,6 +46085,52 @@
           "subagent_id"
         ],
         "title": "SubagentTailResult",
+        "type": "object"
+      },
+      "SubagentTodoBrief": {
+        "additionalProperties": false,
+        "description": "A child's todo list at a glance (``tools/todo_tool.py`` ``TodoStore.brief``).",
+        "properties": {
+          "current": {
+            "items": {
+              "$ref": "#/components/schemas/SubagentTodoItem"
+            },
+            "title": "Current",
+            "type": "array"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Counts",
+            "type": "object"
+          },
+          "revision": {
+            "default": 0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "title": "SubagentTodoBrief",
+        "type": "object"
+      },
+      "SubagentTodoItem": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "content"
+        ],
+        "title": "SubagentTodoItem",
         "type": "object"
       },
       "SubscriptionChangeEffect": {
@@ -51960,6 +52106,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/CanonicalCorrectionResult"
+        }
+      }
+    },
+    {
+      "name": "session.todos",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalSessionTodosParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalSessionTodosResult"
         }
       }
     },

@@ -299,9 +299,11 @@ def _setup_mcp_shim(agent, args: dict, ctx: InlineToolContext) -> Any:
 
 # Order is the historical if/elif order of ``execute_tool_calls_sequential``.
 _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
+    # agent: the list is stored in the agent's session database (tools/todo_durable.py).
     "todo_list": _tool(
-        "tools.todo_tool", "todo_tool", ("todos", "todos"), ("merge", "merge", False),
-        store=lambda agent, ctx: agent._todo_store,
+        "tools.todo_tool", "todo_tool", ("todos", "todos"), ("merge", "merge", False), ("list_name", "list"),
+        ("subagent_id", "subagent_id"),
+        store=lambda agent, ctx: agent._todo_store, agent=lambda agent, ctx: agent,
     ),
     # Bot Mode teammate DM is injected, not registered: only a canonical Bot
     # Chat session carries the schema, and the tool re-gates on the title.

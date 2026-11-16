@@ -339,6 +339,10 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     tips = {parent_sid, _resolve_session_lineage(parent_sid, parent_agent)}
     return any(_resolve_session_lineage(owner_sid, parent_agent) in tips for owner_sid in owners)
 
+def _todo_brief(agent: Any) -> Optional[dict[str, Any]]:
+    from tools.todo_durable import brief
+    return brief(agent)
+
 def _list_payload(parent_agent: Any) -> dict[str, Any]:
     with _active_subagents_lock:
         records = list(_active_subagents.values())
@@ -357,6 +361,8 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "accepting_steer": bool(r.get("accepting_steer", False)),
             **({"waiting_on": r["waiting_on"]} if r.get("waiting_on") else {}),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
+            # The child's todo list: its current item and counts (todo_list subagent_id= reads it all).
+            **({"todo": todo} if (todo := _todo_brief(r.get("agent"))) else {}),
         })
     from tools.delegate_tool_auto_resume import waiting_entries
     live = {e["subagent_id"] for e in entries}

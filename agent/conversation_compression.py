@@ -2943,6 +2943,11 @@ def _run_summary_dispatch(
 
 def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     """Strip stale todo snapshots from ``compressed`` and fold the live one in (in place)."""
+    # A fresh agent (one per gateway message, or after a restart) may not have loaded the stored
+    # list yet: load it, so the compaction carries the whole plan.
+    from tools.todo_durable import sync as _sync_todos
+    with contextlib.suppress(Exception):
+        _sync_todos(agent)
     todo_snapshot = agent._todo_store.format_for_injection()
     # Non-empty store (even all done) is authoritative: drop the old snapshot. A
     # truly empty store may be un-rehydrated post-compaction: keep the snapshot.

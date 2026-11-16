@@ -78,8 +78,9 @@ def test_single_local_unwrap_keeps_session_db_todo_store_and_setup_callback(tmp_
     results = []
     try:
         for entry in calls:
-            if entry["name"] == "manage_connections":
-                # Not deferrable, so it reaches invoke_tool directly and must find the agent callback.
+            if entry["name"] in ("manage_connections", "todo_list"):
+                # Not deferrable (todo_list is always loaded: talaria-hermes durable todos), so it
+                # reaches invoke_tool directly and must find the agent callback or store.
                 name, args, error = entry["name"], entry["arguments"], None
             else:
                 name, args, error = _unwrap_tool_search_call(

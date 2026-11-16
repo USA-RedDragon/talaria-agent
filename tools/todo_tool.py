@@ -1,17 +1,25 @@
-"""Todo tool: in-memory, revisioned task list for multi-step work. State lives on the
-AIAgent (one per session), is re-injected after context compression, and every write bumps
-a monotonic revision so UI clients can reject stale updates. One ``todo_list`` tool: pass
-``todos`` to write, omit to read; every call returns the full list. No system-prompt mutation."""
+"""Todo tool: revisioned task list for multi-step work. State lives on the AIAgent (one per
+session), is stored in state.db on every write (tools/todo_durable.py), is re-injected after
+context compression, and every write bumps a monotonic revision so UI clients can reject stale
+updates. One ``todo_list`` tool: pass ``todos`` to write, omit to read; every call returns the
+full list. Items nest to any depth (``parent``), carry ``notes`` and an optional ``owner`` (a
+subagent id). No system-prompt mutation."""
 
 import json
 from typing import Any, Dict, List, Optional
 
-VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
+VALID_STATUSES = {"pending", "in_progress", "blocked", "completed", "cancelled"}
+# Status order of the summary counts.
+STATUS_ORDER = ("pending", "in_progress", "blocked", "completed", "cancelled")
 # The list is re-read after every compression (format_for_injection), so unbounded
 # content/count would defeat the compression it rides through. Caps apply equally to
 # model-authored items and caller-replayed API history.
 MAX_TODO_CONTENT_CHARS = 4000
-MAX_TODO_ITEMS = 256
+MAX_TODO_NOTES_CHARS = 4000
+MAX_TODO_OWNER_CHARS = 128
+MAX_TODO_ITEMS = 1000
+# Notes shown per item in the post-compaction snapshot (the full notes stay in the list).
+_INJECTED_NOTES_CHARS = 400
 # Max single todo tool-result payload accepted during history hydration, so a forged
 # oversized result is dropped before parsing (AIAgent._hydrate_todo_store).
 MAX_TODO_RESULT_CHARS = 512_000
@@ -19,13 +27,15 @@ _TRUNCATION_MARKER = "… [truncated]"
 # Persisted as ordinary message content; ContextCompressor keys on this stable header to
 # tell the synthetic post-compaction row from a real user message.
 TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]"
-_STATUS_MARKERS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]", "cancelled": "[~]"}
-_ACTIVE_STATUSES = {"pending", "in_progress"}
+_STATUS_MARKERS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]", "cancelled": "[~]",
+                   "blocked": "[!]"}
+_ACTIVE_STATUSES = {"pending", "in_progress", "blocked"}
 
 
 class TodoStore:
     """In-memory todo list, one per AIAgent. List position is priority; items are
-    ``{id, content, status, parent?}`` — ``parent`` nests a subtask."""
+    ``{id, content, status, parent?, notes?, owner?}``: ``parent`` nests a subtask (any depth),
+    ``owner`` names the subagent working the item."""
 
     def __init__(self):
         self._items: list[dict[str, str]] = []
@@ -44,6 +54,7 @@ class TodoStore:
                 self._merge(todos)
             else:
                 self._items = self._fresh_items(todos)
+            self._check_one_in_progress_per_owner(self._items)
         except ValueError:
             self._items = before  # rejected write must not leave a partial list behind
             raise
@@ -81,6 +92,13 @@ class TodoStore:
                     cur["parent"] = parent
                 else:
                     cur.pop("parent", None)
+            for key, cap in (("notes", self._cap_notes), ("owner", self._cap_owner)):
+                if key in t:
+                    value = cap(str(t[key] or "").strip())
+                    if value:
+                        cur[key] = value
+                    else:
+                        cur.pop(key, None)
         # Rebuild preserving original order for existing items (first occurrence wins).
         rebuilt = {item["id"]: existing.get(item["id"], item) for item in self._items}
         self._items = self._normalize_order(list(rebuilt.values()))
@@ -90,6 +108,21 @@ class TodoStore:
 
     def has_items(self) -> bool:
         return bool(self._items)
+
+    def counts(self) -> dict[str, int]:
+        """``{total, <status>: n}`` for every status."""
+        counts = {"total": len(self._items)}
+        for status in STATUS_ORDER:
+            counts[status] = sum(1 for i in self._items if i["status"] == status)
+        return counts
+
+    def brief(self) -> Optional[dict[str, Any]]:
+        """The current item(s) and the counts, for a parent's view of a child (None when empty)."""
+        if not self._items:
+            return None
+        current = [{"id": i["id"], "content": i["content"][:200]} for i in self._items
+                   if i["status"] == "in_progress"]
+        return {"current": current, "counts": self.counts(), "revision": self._revision}
 
     def snapshot(self) -> dict[str, Any]:
         """Full state clients can reconcile atomically."""
@@ -125,8 +158,14 @@ class TodoStore:
             keep = item["status"] in _ACTIVE_STATUSES or has_active_kid
             if keep:
                 marker = _STATUS_MARKERS.get(item["status"], "[?]")
+                owner = f" [owner {item['owner']}]" if item.get("owner") else ""
                 out.append(f"{'  ' * depth}- {marker} {item['id']}. "
-                           f"{item['content']} ({item['status']})")
+                           f"{item['content']} ({item['status']}){owner}")
+                if item.get("notes"):
+                    notes = item["notes"].replace("\n", " ")
+                    if len(notes) > _INJECTED_NOTES_CHARS:
+                        notes = notes[:_INJECTED_NOTES_CHARS] + "…"
+                    out.append(f"{'  ' * depth}  notes: {notes}")
                 out.extend(kid_lines)
             return keep
 
@@ -134,7 +173,14 @@ class TodoStore:
         for item in self._items:
             if not item.get("parent"):
                 render(item, 0, lines)
-        return "\n".join(lines) if len(lines) > 1 else None
+        if len(lines) == 1:
+            return None
+        counts = self.counts()
+        done = [f"{counts[s]} {s}" for s in ("completed", "cancelled") if counts[s]]
+        if done:
+            lines.append(f"Not shown: {' and '.join(done)} item(s). The whole list, with full notes, is stored; "
+                         "call todo_list with no arguments to read it.")
+        return "\n".join(lines)
 
     @staticmethod
     def _cap_content(content: str) -> str:
@@ -142,6 +188,33 @@ class TodoStore:
         if len(content) > MAX_TODO_CONTENT_CHARS:
             return content[:MAX_TODO_CONTENT_CHARS - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
         return content
+
+    @staticmethod
+    def _cap_notes(notes: str) -> str:
+        if len(notes) > MAX_TODO_NOTES_CHARS:
+            return notes[:MAX_TODO_NOTES_CHARS - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+        return notes
+
+    @staticmethod
+    def _cap_owner(owner: str) -> str:
+        return owner[:MAX_TODO_OWNER_CHARS]
+
+    @staticmethod
+    def _check_one_in_progress_per_owner(items: list[dict[str, str]]) -> None:
+        """One in_progress item per agent: unowned items are the list owner's own; items owned by
+        different subagents may run in parallel."""
+        seen: dict[str, str] = {}
+        for item in items:
+            if item["status"] != "in_progress":
+                continue
+            owner = item.get("owner", "")
+            if owner in seen:
+                who = f"owner {owner}" if owner else "you (no owner)"
+                raise ValueError(
+                    f"Items '{seen[owner]}' and '{item['id']}' are both in_progress for {who}. Keep one "
+                    "in_progress item per agent: mark the other completed, pending or blocked, or give "
+                    "each the subagent id that works it as owner.")
+            seen[owner] = item["id"]
 
     @staticmethod
     def _validate(item: dict[str, Any]) -> dict[str, str]:
@@ -162,6 +235,12 @@ class TodoStore:
         parent = str(item.get("parent") or "").strip()
         if parent and parent != item_id:
             result["parent"] = parent
+        notes = TodoStore._cap_notes(str(item.get("notes") or "").strip())
+        if notes:
+            result["notes"] = notes
+        owner = TodoStore._cap_owner(str(item.get("owner") or "").strip())
+        if owner:
+            result["owner"] = owner
         return result
 
     @staticmethod
@@ -208,24 +287,44 @@ class TodoStore:
 
 
 def todo_tool(todos: Optional[list[dict[str, Any]]] = None, merge: bool = False,
-              store: Optional[TodoStore] = None) -> str:
-    """Write ``todos`` (replace, or ``merge`` by id) or read when None -> list + summary JSON."""
+              store: Optional[TodoStore] = None, *, agent: Any = None, list_name: Optional[str] = None,
+              subagent_id: Optional[str] = None) -> str:
+    """Write ``todos`` (replace, or ``merge`` by id) or read when None -> list + summary JSON.
+
+    With *agent* the list is durable (tools/todo_durable.py): read from and written to state.db.
+    ``list_name='parent'`` reads the parent agent's list, or updates the items it assigned to this
+    subagent; *subagent_id* reads a child's list."""
+    from tools import todo_durable
+
+    if subagent_id:
+        if todos is not None:
+            return tool_error("subagent_id reads a subagent's list; it cannot write it.")
+        return todo_durable.read_subagent_list(agent, str(subagent_id).strip())
+    if list_name not in (None, "", "own", "parent"):
+        return tool_error(f"list must be 'own' or 'parent', got {list_name!r}")
+    if todos is not None and not isinstance(todos, list):
+        return tool_error(f"todos must be a list, got {type(todos).__name__}")
+    if list_name == "parent":
+        return todo_durable.parent_list(agent, todos)
     if store is None:
         return tool_error("TodoStore not initialized")
+    durable = todo_durable.sync(agent, store) if agent is not None else False
     if todos is None:
         items = store.read()
     else:
-        if not isinstance(todos, list):
-            return tool_error(f"todos must be a list, got {type(todos).__name__}")
         try:
-            items = store.write(todos, merge)
+            items, durable = todo_durable.write(agent, store, todos, merge)
         except ValueError as e:
             return tool_error(str(e))
+    return result_json(items, store.snapshot()["revision"], durable=durable)
+
+
+def result_json(items: list[dict[str, str]], revision: int, **extra: Any) -> str:
+    """The todo tool result: ``{todos, revision, summary, ...}``."""
     summary = {"total": len(items)}
-    for status in ("pending", "in_progress", "completed", "cancelled"):
+    for status in STATUS_ORDER:
         summary[status] = sum(1 for i in items if i["status"] == status)
-    return json.dumps({"todos": items, "revision": store.snapshot()["revision"],
-                       "summary": summary}, ensure_ascii=False)
+    return json.dumps({"todos": items, "revision": revision, "summary": summary, **extra}, ensure_ascii=False)
 
 
 def check_todo_requirements() -> bool:
@@ -239,16 +338,22 @@ TODO_SCHEMA = {
     "name": "todo_list",
     "description": (
         # See #95681.
-        "Track a task list for multi-step work (3+ steps). Use for complex tasks "
-        "with 3+ steps or when the user provides multiple tasks. "
-        "For 'all N items' tasks, enumerate every instance as its own checklist "
-        "item so none are silently dropped. "
-        "Call with no parameters to read the current list.\n"
-        "List order is priority. Only ONE item in_progress at a time. "
-        "Break large phases into subtasks via parent. "
-        "Mark an item completed only after the work is verified done, never "
-        "based on intent. If something fails, cancel it and add a revised "
-        "item. Always returns the full current list."
+        "Your plan for any task with more than a few steps. Keep the plan here, not only in your "
+        "replies: use it for every multi-step task, every delegation plan (one item per subagent lane, "
+        "owner = its subagent id) and every 'all N items' job (one item per instance, so none is "
+        "silently dropped). Hermes stores the list in the session database on every call, re-attaches "
+        "the open items after each context compaction and reloads it after a restart or resume, so this "
+        "is the one place a plan survives long work; read it (call with no todos) after a compaction or "
+        "when you pick work back up.\n"
+        "Items nest to any depth with parent; give each a stable id. Put findings, blockers, paths and "
+        "commit ids in notes. List order is priority. One in_progress item per agent; items owned by "
+        "different subagents may be in_progress together. Use blocked for an item that waits on "
+        "something, and say on what in notes. Mark an item completed only after the work is verified "
+        "done; if something fails, cancel it and add a revised item. merge=true updates items by id "
+        "(only the fields you pass) and adds new ones; without it the whole list is replaced. "
+        "list='parent' (in a subagent) reads your parent's list and, with todos, updates the items "
+        "it assigned to you. subagent_id reads one of your subagents' lists, running or finished. "
+        "Always returns the full list."
     ),
     "parameters": {
         "type": "object",
@@ -268,11 +373,19 @@ TODO_SCHEMA = {
                         },
                         "status": {
                             "type": "string",
-                            "enum": ["pending", "in_progress", "completed", "cancelled"]
+                            "enum": ["pending", "in_progress", "blocked", "completed", "cancelled"]
                         },
                         "parent": {
                             "type": "string",
-                            "description": "Optional id of another item, making this a nested subtask. Omit for top-level."
+                            "description": "Optional id of another item, making this a nested subtask (any depth). Omit for top-level."
+                        },
+                        "notes": {
+                            "type": "string",
+                            "description": "Free text kept with the item: findings, blockers, paths, commit ids. Empty clears."
+                        },
+                        "owner": {
+                            "type": "string",
+                            "description": "Optional subagent id (sa-...) working this item. Empty clears."
                         }
                     },
                     "required": ["id", "content", "status"]
@@ -285,6 +398,19 @@ TODO_SCHEMA = {
                     "false (default): replace the entire list with a fresh plan."
                 ),
                 "default": False
+            },
+            "list": {
+                "type": "string",
+                "enum": ["own", "parent"],
+                "description": (
+                    "own (default): your list. parent: in a subagent, your parent's list; with todos "
+                    "(merge only) update status and notes of items whose owner is your subagent id, or "
+                    "add subtasks under them."
+                )
+            },
+            "subagent_id": {
+                "type": "string",
+                "description": "Read the list of one of your subagents (running or finished). Read only."
             }
         },
         "required": []
@@ -305,8 +431,8 @@ def is_todo_tool_name(name: Any) -> bool:
 def is_todo_tool_call(tool_call: Any) -> bool:
     """True when a transcript tool_call entry (dict or object) invoked the Todo tool.
 
-    Covers the current name, legacy aliases, and the ``tool_call`` bridge (``todo_list`` is deferred by
-    default, and the transcript keeps the bridge name). The bridge is peeled from the recorded arguments
+    Covers the current name, legacy aliases, and the ``tool_call`` bridge (``todo_list`` was deferred by
+    default before it became always loaded, and old transcripts keep the bridge name). The bridge is peeled from the recorded arguments
     only, never live tool-search config, and must wrap exactly one call. Keep this module free of model_tools / agent.tool_executor
     imports: TUI resume and run_agent call this without loading either.
     """
@@ -341,5 +467,6 @@ from tools.registry import registry, tool_error
 registry.register(
     name="todo_list", toolset="todo", schema=TODO_SCHEMA, check_fn=check_todo_requirements,
     handler=lambda args, **kw: todo_tool(
-        todos=args.get("todos"), merge=args.get("merge", False), store=kw.get("store")),
+        todos=args.get("todos"), merge=args.get("merge", False), store=kw.get("store"),
+        agent=kw.get("agent"), list_name=args.get("list"), subagent_id=args.get("subagent_id")),
     emoji="📋")

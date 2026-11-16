@@ -669,6 +669,22 @@ method("session.foreign.import", params=SessionForeignIdParams, result=SessionFo
 # ── subagents (methods_subagents) ─────────────────────────────────────────────────────────────
 
 
+class SubagentTodoItem(Result):
+    id: str
+    #: The item's text, cut to 200 characters.
+    content: str
+
+
+class SubagentTodoBrief(Result):
+    """A child's todo list at a glance (``tools/todo_tool.py`` ``TodoStore.brief``)."""
+
+    #: The child's in_progress item(s).
+    current: list[SubagentTodoItem] = Field(default_factory=list)
+    #: ``total`` and one count per status (pending, in_progress, blocked, completed, cancelled).
+    counts: dict[str, int] = Field(default_factory=dict)
+    revision: int = 0
+
+
 class SubagentSnapshot(Result):
     """``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record."""
 
@@ -691,6 +707,8 @@ class SubagentSnapshot(Result):
     waiting_on: list[str] | None = None
     #: The child's own stored session (``session.transcript`` reads it by ``subagent_id``); None until it has one.
     child_session_id: str | None = None
+    #: The child's current todo item(s) and counts; None while it keeps no list (``session.todos`` reads it all).
+    todo: SubagentTodoBrief | None = None
 
 
 class FailedDelegation(Result):

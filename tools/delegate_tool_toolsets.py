@@ -103,6 +103,10 @@ def _resolve_child_toolsets(
     if toolsets:
         expanded_parent = _expand_parent_toolsets(parent_toolsets)
         child_toolsets = [t for t in toolsets if t in expanded_parent]
+        # The todo list is how a child keeps its plan and reports on assigned items: a narrowed
+        # child keeps it whenever the parent has it.
+        if "todo" in expanded_parent and "todo" not in child_toolsets:
+            child_toolsets.append("todo")
         if _get_inherit_mcp_toolsets():
             # Append any parent MCP toolsets missing from the narrowed child.
             child_toolsets += [

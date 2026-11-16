@@ -2,7 +2,7 @@
 from typing import Literal
 
 from .base import JsonValue, Params, Result
-from .common import ProfileParams
+from .common import ProfileParams, SessionParams
 from .canonical_sessions import CanonicalSessionParams
 from .config_free_tier_control import ConfigGetParams, ConfigGetResult, ConfigSetResult
 from .groups_bot_relay import (
@@ -11,6 +11,7 @@ from .groups_bot_relay import (
 from .prompt_voice import AttachedImageResult, ImageAttachBytesParams
 from .profiles_vault_complete_foreign_subagents import ProfileCanonicalSession, ProfileRow, ProfilesListResult
 from .registry import canonical_method
+from .sessions import TodoState
 
 
 class CanonicalConfigGetResult(ConfigGetResult):
@@ -91,8 +92,27 @@ class CanonicalBotCancelResult(Result):
     receipt_status: str
 
 
+class CanonicalSessionTodosParams(SessionParams):
+    """``subagent_id``: read that child's list (running or finished) instead of the session's."""
+
+    subagent_id: str | None = None
+
+
+class CanonicalSessionTodosResult(Result):
+    """``gateway/session_ancillary.py`` ``session.todos``: the stored todo list (``tools/todo_durable.py``),
+    read from state.db, so it answers after any number of compactions and with no live agent. Changes
+    arrive as ``todo.updated``. ``todo_state`` is null when no list was ever stored."""
+
+    session_id: str
+    subagent_id: str | None = None
+    #: With ``subagent_id``: whether that child is still running.
+    running: bool | None = None
+    todo_state: TodoState | None = None
+
+
 for _name, _params, _result in (
     ('config.get', ConfigGetParams, CanonicalConfigGetResult),
+    ('session.todos', CanonicalSessionTodosParams, CanonicalSessionTodosResult),
     ('config.set', CanonicalConfigSetParams, ConfigSetResult),
     ('profiles.list', CanonicalProfilesParams, CanonicalProfilesResult),
     ('image.attach_bytes', ImageAttachBytesParams, CanonicalAttachedImageResult),

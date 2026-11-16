@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from persistence import (
@@ -289,6 +291,43 @@ class SessionDeleteMixin:
 
     def list_trash(self) -> tuple[TrashedSession, ...]:
         return ()
+
+    # ── durable todo list ─────────────────────────────────────────────────
+
+    def _todo_table(self) -> dict:
+        return self._backend.scope_store(self._backend.scope).setdefault("session_todos", {})
+
+    def _todo_back(self, session_id):
+        ids, seen = [session_id], {session_id}
+        row = self.get(session_id)
+        lineage = self._backend.open(self._backend.scope).lineage
+        while row is not None and lineage.is_compression_child(row):
+            parent = row.parent_session_id
+            if not parent or parent in seen:
+                break
+            seen.add(parent)
+            ids.append(parent)
+            row = self.get(parent)
+        return ids
+
+    def get_todos(self, session_id):
+        table = self._todo_table()
+        for sid in self._todo_back(session_id) if session_id else ():
+            if sid in table:
+                return copy.deepcopy(table[sid])
+        return None
+
+    def update_todos(self, session_id, fn):
+        import copy as _copy
+        if not session_id:
+            raise ValueError("session_id is required")
+        table = self._todo_table()
+        row = next((_copy.deepcopy(table[sid]) for sid in self._todo_back(session_id) if sid in table), None)
+        result, snapshot = fn(row)
+        if snapshot is not None:
+            table[session_id] = {"todos": _copy.deepcopy(list(snapshot["todos"])), "revision": int(snapshot["revision"]),
+                                 "session_id": session_id, "updated_at": time.time()}
+        return result
 
     def resolve_trashed_id(self, id_or_prefix: str) -> Optional[SessionId]:
         return None

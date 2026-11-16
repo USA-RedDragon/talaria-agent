@@ -434,6 +434,18 @@ class SQLiteSessionRepository:
         with refusals(holder):
             return _removed(delete_empty_sessions(holder, media_root=media_root))
 
+    def get_todos(self, session_id: SessionId):
+        from persistence.sqlite.conversation._store.todos import get_session_todos
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return get_session_todos(holder, session_id)
+
+    def update_todos(self, session_id: SessionId, fn):
+        from persistence.sqlite.conversation._store.todos import update_session_todos
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return update_session_todos(holder, session_id, fn)
+
     def list_trash(self) -> tuple[TrashedSession, ...]:
         from persistence.sqlite.conversation._store.trash import list_trash
         holder = self._store.holder()

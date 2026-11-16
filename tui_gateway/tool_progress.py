@@ -162,12 +162,29 @@ def _attach_todo_state(payload: dict, session: dict) -> dict:
     return payload
 
 
+def _stored_todo_state(persistence, session_id: str) -> dict | None:
+    """The durable todo list (tools/todo_durable.py) of a session's lineage, None when none is stored."""
+    getter = getattr(getattr(persistence, "sessions", None), "get_todos", None)
+    if not callable(getter) or not session_id:
+        return None
+    try:
+        row = getter(session_id)
+    except Exception:
+        logger.debug("failed to read the stored todo list", exc_info=True)
+        return None
+    return _normalize_todo_state(row) if row else None
+
+
 def _todo_state_from_db(db, session_id: str) -> dict | None:
-    """Cold-resume Todo snapshot without the REST page or model-history limits."""
+    """Cold-resume Todo snapshot without the REST page or model-history limits: the stored list,
+    else the newest Todo result of the transcript (a chat from before lists were stored)."""
     from tools.todo_tool import MAX_TODO_RESULT_CHARS
     with _persistence_for(db) as persistence:
         if persistence is None:
             return None
+        stored = _stored_todo_state(persistence, session_id)
+        if stored is not None:
+            return stored
         try:
             content = persistence.messages.latest_todo_result(session_id, max_chars=MAX_TODO_RESULT_CHARS)
             if not isinstance(content, str) or len(content) > MAX_TODO_RESULT_CHARS:

@@ -772,6 +772,10 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
     """Hydrate process-local state from persisted history on the first resumed turn."""
     if not conversation_history:
         return
+    # The stored list (state.db) first: it holds every write, also those a compaction cut from the
+    # transcript; transcript hydration covers chats from before the list was stored.
+    from tools.todo_durable import sync as _sync_todos
+    _sync_todos(agent)
     if not agent._todo_store.has_items():
         agent._hydrate_todo_store(conversation_history)
     # A live native checkpoint arms this latch while its response is captured.  A

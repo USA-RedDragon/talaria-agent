@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
 
 from ..authority.vocabulary import OwnerRule
 from ..core.errors import Conflict, TransientStoreError
@@ -1115,6 +1115,14 @@ class SessionRepository(Protocol):
 
     def list_trash(self) -> tuple[TrashedSession, ...]:
         """The chats in the trash, newest deletion first."""
+        ...
+
+    def get_todos(self, session_id: SessionId) -> Optional[Mapping[str, JsonValue]]:
+        """``{todos, revision, session_id, updated_at}`` of the newest todo list stored in *session_id*'s compression lineage (walked back from it), or None."""
+        ...
+
+    def update_todos(self, session_id: SessionId, fn: Callable[[Optional[Mapping[str, JsonValue]]], tuple[Any, Optional[Mapping[str, JsonValue]]]]) -> Any:
+        """Read-modify-write the todo list of *session_id* in one write transaction: ``fn(row)`` gets ``get_todos``'s row (or None) and returns ``(result, snapshot)``; a ``{todos, revision}`` snapshot is stored under *session_id*, None stores nothing; an exception from ``fn`` stores nothing. Returns ``result``."""
         ...
 
     def resolve_trashed_id(self, id_or_prefix: str) -> Optional[SessionId]:

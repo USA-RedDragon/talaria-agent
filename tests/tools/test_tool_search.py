@@ -470,9 +470,10 @@ class TestBridgeDispatch:
         must execute with {} instead of looping on a JSON parse error (#83937); malformed
         non-blank arguments still fail closed."""
         from tools.tool_search import resolve_underlying_call
-        name, args, err = resolve_underlying_call({"calls": [{"name": "todo_list", "arguments": raw_args}]})
-        assert (name, args, err) == ("todo_list", {}, None)
-        _, _, err = resolve_underlying_call({"calls": [{"name": "todo_list", "arguments": '{"todos": ['}]})
+        # todo_list is always loaded now (talaria-hermes durable todos): session_search is still deferred.
+        name, args, err = resolve_underlying_call({"calls": [{"name": "session_search", "arguments": raw_args}]})
+        assert (name, args, err) == ("session_search", {}, None)
+        _, _, err = resolve_underlying_call({"calls": [{"name": "session_search", "arguments": '{"query": ['}]})
         assert err
 
 

@@ -145,11 +145,16 @@ async def _resume_transcript(authority, ref, snapshot, history, omit):
     stored count and the todo plan of the physical target the attach resolved, as the stdio resume answers
     it; the display-row lineage read is skipped (the todo lookup still walks the lineage's todo rows)."""
     # Its home module, not tui_gateway.server: importing the stdio sidecar points sys.stdout at stderr.
-    from tui_gateway.tool_progress import _todo_state_from_history
+    from tui_gateway.tool_progress import _stored_todo_state, _todo_state_from_history
     if not omit:
-        # The newest todo result in the transcript, the snapshot the session's agent hydrates
-        # from and its ``todo.updated`` frames carried: a viewer attaching shows the plan now.
-        return {'messages': history, 'message_count': len(history), 'todo_state': _todo_state_from_history(history)}
+        # The stored list (tools/todo_durable.py), which a compaction never cuts; else the newest todo
+        # result in the transcript, the snapshot the session's agent hydrates from and its
+        # ``todo.updated`` frames carried: a viewer attaching shows the plan now.
+        todo_state = _todo_state_from_history(history)
+        stored = await asyncio.to_thread(_stored_todo_state, authority_persistence(authority), snapshot.transcript_target)
+        if stored is not None and (todo_state is None or stored['revision'] >= todo_state['revision']):
+            todo_state = stored
+        return {'messages': history, 'message_count': len(history), 'todo_state': todo_state}
     from gateway.session_local_recovery import omitted_history_state
     # A delete committed since the attach is ``not_found``, as one during the attach is.
     todo_state, count = await asyncio.to_thread(authority.unless_deleted, ref, partial(
