@@ -564,6 +564,17 @@ def ran_for(seconds: float) -> str:
     return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
 
 
+def run_time(seconds: float) -> str:
+    """'2m 14s', '41s', '3h 5m': how long a job ran, to the second below an hour."""
+    seconds = int(max(seconds or 0, 0))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, rest = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {rest}s" if rest else f"{minutes}m"
+    return f"{minutes // 60}h {minutes % 60}m"
+
+
 def stopped_text(command: str, session_id: str, ran_seconds: float, output_tail: str = "") -> str:
     """What an agent reads when the user stopped its background job from the hub."""
     text = (f"Stopped by the user from the hub: {str(command)[:200]} ({session_id}) (ran {ran_for(ran_seconds)}). "
@@ -657,6 +668,8 @@ def format_process_notification(evt: dict) -> str | None:
                 f"session_id=\"{_sid}\") has the full output)\n{_out}")
     if is_hub_stop(evt):
         attribution += stopped_text(_cmd, _sid, _hub_stop_ran(evt)).split("\nOutput tail:")[0] + "\n"
+    elif evt.get("started_at") and evt.get("exited_at"):
+        attribution += f"Ran for {run_time(float(evt['exited_at']) - float(evt['started_at']))}.\n"
     return (
         f"[IMPORTANT: Background process {_sid} {_completion_status(evt)} (exit code {_exit}{_signal}).\n"
         f"{attribution}Command: {_cmd}\nOutput:\n{_out}]")

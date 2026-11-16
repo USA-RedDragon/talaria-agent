@@ -188,6 +188,13 @@ def spawn_background_process(
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
+        # A spawn handle need not carry the start time (backends and fakes
+        # return only id and pid): read it without failing the launch.
+        started_at = getattr(proc_session, "started_at", None)
+        if started_at:
+            result_data["started_at"] = started_at  # Unix seconds
+        if effective_cwd:
+            result_data["cwd"] = str(effective_cwd)
         if persist_on_release:
             result_data["persist_on_release"] = True
         if effective_cwd:

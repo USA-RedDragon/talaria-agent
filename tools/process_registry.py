@@ -1666,11 +1666,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
-        return {
+        fields = {
             "exit_code": session.exit_code,
             "completion_reason": session.completion_reason,
             "termination_source": session.termination_source,
         }
+        if session.exited_at:
+            fields["exited_at"] = session.exited_at  # Unix seconds; with ``started_at`` it gives the run time
+        return fields
 
     def _release_finished_handles(self, session: ProcessSession):
         """Close a finished session's OS handles (Popen pipes / PTY master).
@@ -2056,7 +2059,16 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     @staticmethod
     def _status_head(session: ProcessSession) -> dict:
-        return {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
+        head = {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
+        if session.started_at:
+            head["started_at"] = session.started_at  # Unix seconds
+        return head
+
+    @staticmethod
+    def _uptime_seconds(session: ProcessSession) -> int:
+        """How long the process ran: to its exit when it has exited, else to now."""
+        end = (session.exited and session.exited_at) or time.time()
+        return int(max(end - session.started_at, 0))
 
     def poll(self, session_id: str, acknowledge: bool = False) -> dict:
         """Check status and get new output for a background process."""
@@ -2071,7 +2083,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             exited, finalizing = session.exited, self._reader_finalizing(session)
         result = {
             **self._status_head(session), "pid": session.pid,
-            "uptime_seconds": int(time.time() - session.started_at), "output_preview": output_preview}
+            "uptime_seconds": self._uptime_seconds(session), "output_preview": output_preview}
         if exited:
             result.update(self._exit_fields(session))
             # Read-only unless acknowledged: _poll_observed is CLI inline dedup only; a plain status check must
@@ -2178,6 +2190,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session._completion_event.wait(timeout=min(1.0, remaining))
         result = {
             "status": "timeout", "command": session.command, "output": _output_tail(session, 1000),
+            **({"started_at": session.started_at} if session.started_at else {}),
             # Not a failure — models re-issued identical waits after misreading this as an error.
             "process_running": True}
         base_note = (
@@ -2197,6 +2210,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Result dict for an exited session: exit metadata + the completion-sized output tail."""
         return {
             "status": status, "command": session.command,
+            **({"started_at": session.started_at} if session.started_at else {}),
             **ProcessRegistry._exit_fields(session), **_completion_output(session)}
 
     def kill_process(
@@ -2473,7 +2487,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 "pid": s.pid,
                 "owner_task_id": s.owner_task_id,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(s.started_at)),
-                "uptime_seconds": int(time.time() - s.started_at),
+                "started_at_unix": s.started_at,
+                "uptime_seconds": self._uptime_seconds(s),
                 "status": "exited" if s.exited else "running",
                 "output_preview": s.output_buffer[-200:] if s.output_buffer else "",
             }
