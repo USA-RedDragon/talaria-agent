@@ -1235,7 +1235,7 @@ def _has_replayable_sidecar(role: Any, content: Any, msg: dict[str, Any]) -> boo
 
 def _build_gateway_agent_history(
     history: list[dict[str, Any]], *, channel_prompt: Optional[str] = None,
-    inject_timestamps: bool = False) -> tuple[list[dict[str, Any]], Optional[str]]:
+    inject_timestamps: bool = False, keep_turn_tail: bool = False) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Convert stored gateway transcript rows into agent replay messages.
 
     Observed context stays out of ``conversation_history`` so consecutive-user repair can't merge it in."""
@@ -1303,7 +1303,15 @@ def _build_gateway_agent_history(
     # Keep gateway resume byte-identical to the TUI resume and send paths. The
     # canonicalizer owns interrupted-block, dangling-tail, and stale-confirmation
     # cleanup together so a middle-of-history rewrite cannot break the prefix cache.
-    agent_history = canonicalize_replay_history(agent_history)
+    tail: list[dict[str, Any]] = []
+    if keep_turn_tail:
+        # gateway.restart_turn_handoff_boundary: the rows after the last user row are a handed-off turn's own
+        # steps. Its last tool calls have no result because they run on resume, not because a crash cut them.
+        anchor = next((i for i in range(len(agent_history) - 1, -1, -1)
+                       if agent_history[i].get("role") == "user"), None)
+        if anchor is not None:
+            agent_history, tail = agent_history[:anchor + 1], agent_history[anchor + 1:]
+    agent_history = canonicalize_replay_history(agent_history) + tail
 
     observed_context = "\n".join(observed_group_context).strip() or None
     return agent_history, observed_context

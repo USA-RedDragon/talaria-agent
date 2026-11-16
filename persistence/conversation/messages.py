@@ -527,12 +527,13 @@ class CooldownSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ConversationRequest:
-    """How ``read_conversation`` shapes the replay projection: the ``view``, whether to read the compression lineage root to tip (``include_lineage``), whether to run the role-alternation repair (which also keeps the ``_compressed_summary`` marker), and whether to stamp ``_row_id``."""
+    """How ``read_conversation`` shapes the replay projection: the ``view``, whether to read the compression lineage root to tip (``include_lineage``), whether to run the role-alternation repair (which also keeps the ``_compressed_summary`` marker), and whether to stamp ``_row_id``. ``keep_turn_tail`` (a handed-off turn's resume) repairs only through the last user row: the rows after it are that turn's own steps, whose last tool calls have no result yet and run on resume."""
 
     view: TranscriptView = TranscriptView.ACTIVE
     include_lineage: bool = False
     repair_alternation: bool = False
     include_row_ids: bool = False
+    keep_turn_tail: bool = False
 
 
 # Replay dict keys after role, content and the born-durable marker, in emission order, with the record field each maps to.

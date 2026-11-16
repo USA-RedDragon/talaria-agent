@@ -23,8 +23,11 @@ _POLL_SECONDS = 0.1
 
 
 def runner_is_draining(runner: Any) -> bool:
-    """Whether ``runner`` refuses new work (an in-process drain, or one an external supervisor started)."""
-    return bool(getattr(runner, "_draining", False) or getattr(runner, "_external_drain_active", False))
+    """Whether ``runner`` refuses new work (an in-process drain, or one an external supervisor started).
+    A requested restart refuses it too: with ``gateway.restart_turn_handoff_boundary`` canonical turns keep
+    starting during the boundary wait, but an API run is not handed off and would hold the stop."""
+    return bool(getattr(runner, "_draining", False) or getattr(runner, "_external_drain_active", False)
+                or getattr(runner, "_restart_requested", False) is True)
 
 
 async def refuse_until_started(runner: Any, job_id: str, *, received_at: float) -> Optional[web.Response]:

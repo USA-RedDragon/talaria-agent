@@ -489,7 +489,7 @@ def _replay_dict(row: _StoredRow, *, include_row_ids: bool, include_summary_mark
 
 
 def conversation_dicts(rows: Sequence[_StoredRow], *, include_lineage: bool, repair_alternation: bool, include_row_ids: bool,
-                       include_summary_markers: bool) -> list[dict[str, Any]]:
+                       include_summary_markers: bool, keep_turn_tail: bool = False) -> list[dict[str, Any]]:
     """Rows (id order, already filtered) as the replay projection, after the shared projection policy: a result row without a stored tool-call uid takes the one its assistant row named, a lineage read drops replayed user copies, the review harness and stale markers go, and live replay repairs role alternation."""
     stamp_snapshot = repair_alternation and not include_row_ids
     messages: list[dict[str, Any]] = []
@@ -520,7 +520,14 @@ def conversation_dicts(rows: Sequence[_StoredRow], *, include_lineage: bool, rep
         messages.append(msg)
     messages = policy.strip_stale_tool_call_markers(policy.strip_background_review_harness(messages))
     if repair_alternation and messages:
+        tail: list = []
+        if keep_turn_tail:
+            anchor = next((i for i in range(len(messages) - 1, -1, -1)
+                           if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+            if anchor is not None:
+                messages, tail = messages[:anchor + 1], messages[anchor + 1:]
         policy.repair_message_sequence(messages)
+        messages = messages + tail if tail else messages
     return messages
 
 

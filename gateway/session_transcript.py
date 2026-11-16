@@ -648,9 +648,13 @@ class SessionTranscriptMixin:
         try:
             from persistence.conversation.messages import ConversationRequest
             # repair_alternation: this feeds LIVE REPLAY; heal a durable user;user wedge once here.
+            # gateway.restart_turn_handoff_boundary: the resume of a handed-off turn keeps the turn's own rows
+            # as stored; the tool calls its last step left without a result run on resume.
+            from gateway.turn_boundary import resume_turn
             store = self._persistence_for_session_id(session_id)
             return [m.as_openai_message() for m in store.messages.read_conversation(
-                session_id, ConversationRequest(repair_alternation=True))]
+                session_id, ConversationRequest(repair_alternation=True,
+                                                keep_turn_tail=resume_turn.get() is not None))]
         except Exception as e:
             # Empty history is valid data; a failed canonical read is not — live-replay callers
             # must fail closed, not start from [].

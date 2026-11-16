@@ -537,7 +537,8 @@ class SQLiteMessageRepository:
             messages = get_messages_as_conversation(holder,
                 session_id, include_ancestors=request.include_lineage,
                 include_inactive=request.view is TranscriptView.ALL, repair_alternation=request.repair_alternation,
-                include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY)
+                include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY,
+                keep_turn_tail=request.keep_turn_tail)
         return _conversation(messages)
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:

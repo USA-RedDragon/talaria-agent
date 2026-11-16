@@ -1658,8 +1658,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             if turn_boundary.enabled(self):
                 # gateway.restart_turn_handoff_boundary: each running turn goes to the next gateway at its next step
                 # boundary (up to restart_turn_handoff_wait_seconds); one past the cap is stopped as below.
-                self._scale_to_zero_status("draining", "restart wait: status mark failed")
                 await turn_boundary.hand_off_at_boundaries(self, turn_handoff.wait_seconds(self))
+                self._scale_to_zero_status("draining", "restart wait: status mark failed")
                 return False
             # gateway.restart_turn_handoff: running turns go to the next gateway, which continues them, instead
             # of holding this one (and every new turn of the profile) for up to restart_after_turn_timeout.
@@ -1735,15 +1735,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway import stop_trace
         stop_trace.arm(self, "restart requested")
         # Refuse new turns; keep ``_running`` True so the active turn can still deliver its final response.
-        self._draining = True
-        from gateway.drain_control import open_restart_wait
-        open_restart_wait(self)  # clients may still answer a turn parked on approval/clarify (#139041)
-        # The restart's after-turn wait is a drain window too: pollers of GET /v1/runs/{id} must see
-        # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
-        self._mark_api_runs_shutdown_requested()
+        # gateway.restart_turn_handoff_boundary: new turns keep starting here while the running ones reach
+        # their step boundaries; the boundary wait refuses them once those did (turn_boundary).
+        from gateway import turn_boundary
+        from gateway.drain_control import begin_restart_drain
+        if not turn_boundary.enabled(self):
+            begin_restart_drain(self)
 
         async def _run_restart() -> None:
-            await self._await_active_work_before_drain_restart()
+            try:
+                await self._await_active_work_before_drain_restart()
+            finally:
+                begin_restart_drain(self)
             # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
             if detached:
                 with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):

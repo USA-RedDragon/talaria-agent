@@ -727,6 +727,8 @@ class GatewayConfig:
     # to reach a step boundary (a model call or tool round done and durable, or a parked clarify/approval) instead
     # of stopping it; the next gateway resumes the same admission from that step, with no notice and nothing
     # repeated. A turn still between boundaries when the wait ends is stopped as restart_turn_handoff does.
+    # New turns keep starting on this gateway while the turns running at the restart reach their boundaries; then
+    # it refuses new ones and hands the turns started meanwhile over at their next boundary.
     # False = restart_turn_handoff's stop-and-continue.
     restart_turn_handoff_boundary: bool = False
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks

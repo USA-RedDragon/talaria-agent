@@ -121,14 +121,46 @@ def _prompt_record(turn: _Turn, prompt_id, route, prompt) -> dict | None:
             "card_deny_only": bool(getattr(entry, "card_deny_only", False))}
 
 
+async def _while_admission_open(runner, deadline: float, asked: dict) -> None:
+    """While admission is still open (the restart did not refuse new turns yet): ask only the turns that
+    were running when the wait began to stop at their next boundary, and wait for them. New input keeps
+    starting turns here meanwhile, with no wait; they are asked once admission closes."""
+    from agent import turn_boundary_handoff as boundary
+    loop = asyncio.get_running_loop()
+    first = {t.admission_id for t in _turns(runner)}
+    last_log = 0.0
+    while True:
+        turns = [t for t in _turns(runner) if t.admission_id in first]
+        for turn in turns:
+            boundary.request(turn.agent)
+            asked[turn.admission_id] = turn
+        running = [t for t in turns if not _parked_prompts(t)]
+        now = loop.time()
+        if not running or now >= deadline:
+            return
+        if now - last_log >= 30.0:
+            logger.info("Restart: new turns still start here while %d running turn(s) reach a step boundary "
+                        "(%.0fs left, gateway.restart_turn_handoff_boundary)", len(running), deadline - now)
+            last_log = now
+        await asyncio.sleep(0.05)
+
+
 async def hand_off_at_boundaries(runner, cap: float) -> int:
     """Ask every running turn to stop at its next step boundary and wait up to *cap* seconds; then hand
     the parked ones off and let the rest fall back to ``restart_turn_handoff``. Returns how many turns
-    were handed off at a boundary."""
+    were handed off at a boundary.
+
+    When the restart left admission open (``runner._draining`` unset), new turns start here until the
+    turns running at the start reached their boundaries; then admission closes
+    (``drain_control.begin_restart_drain``) and the turns that started meanwhile are asked too."""
     from agent import turn_boundary_handoff as boundary
+    from gateway.drain_control import begin_restart_drain
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, cap)
     asked = {}
+    if not getattr(runner, "_draining", False):
+        await _while_admission_open(runner, deadline, asked)
+        begin_restart_drain(runner)
     last_log = 0.0
     while True:
         turns = _turns(runner)
@@ -143,7 +175,7 @@ async def hand_off_at_boundaries(runner, cap: float) -> int:
             logger.info("Restart: waiting up to %.0fs for %d running turn(s) to reach a step boundary "
                         "(gateway.restart_turn_handoff_boundary)", deadline - now, len(running))
             last_log = now
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.05)
     for turn in _turns(runner):
         if _parked_prompts(turn):
             try:

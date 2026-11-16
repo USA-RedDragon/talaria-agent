@@ -715,7 +715,9 @@ def _reserve_waiting_out_browse_reconcile(ownership, homes, *, wait_s: float | N
     return reserve_waiting_out_transient_holders(ownership, homes, wait_s=wait_s)
 
 
-RUNTIME_LOCK_POLL_S = 0.2
+# How often a standby tries the profile lock: the takeover follows the release within one poll, and a
+# non-blocking flock attempt costs microseconds (gateway.restart_turn_handoff_boundary's takeover gap).
+RUNTIME_LOCK_POLL_S = 0.02
 # Present while a warmed-up standby waits for the profile lock, so a supervisor can stop the owner
 # only once its successor is ready to take over (for example a Kubernetes preStop hook).
 STANDBY_MARKER = "gateway.standby"

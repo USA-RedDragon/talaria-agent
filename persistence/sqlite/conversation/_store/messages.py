@@ -1507,7 +1507,7 @@ def _display_set(holder: StoreHolder, sql: str, session_ids: list[str]) -> list[
 def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_ancestors: bool = False,
                                  include_inactive: bool = False, repair_alternation: bool = False,
                                  include_row_ids: bool = False,
-                                 include_compacted: bool = False) -> list[dict[str, Any]]:
+                                 include_compacted: bool = False, keep_turn_tail: bool = False) -> list[dict[str, Any]]:
     """Load messages in OpenAI format. ``include_compacted`` (deduped display history) is for DISPLAY reads
     only: the model-fed restore must not regrow what compaction summarized away. ``repair_alternation``
     repairs the loaded list for LIVE REPLAY callers (a durable ``user;user`` pair would re-trigger the
@@ -1521,7 +1521,7 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
-        include_summary_markers=repair_alternation)
+        include_summary_markers=repair_alternation, keep_turn_tail=keep_turn_tail)
 
 
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
@@ -1563,7 +1563,7 @@ def _dedupe_replayed_user(holder: StoreHolder, messages, msg, exact_user_clones)
 
 def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include_ancestors: bool, repair_alternation: bool,  # health: allow CC -- one pass decodes, dedupes and repairs
                           include_row_ids: bool = False,
-                          include_summary_markers: bool = False) -> list[dict[str, Any]]:
+                          include_summary_markers: bool = False, keep_turn_tail: bool = False) -> list[dict[str, Any]]:
     """Decode fetched rows (ordered by id, pre-filtered) into OpenAI format, stable key order. Every dict is
     stamped ``_DB_PERSISTED_MARKER_KEY`` (born durable) so an identity-losing handoff never re-appends the
     transcript on flush. Unaddressed live-replay projections also carry the stored-row CAS digest: if a later rewrite
@@ -1650,11 +1650,18 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
     messages = _strip_stale_tool_call_markers(_strip_background_review_harness(messages))
     if repair_alternation and messages:
         from session_rules.turns import repair_message_sequence
+        tail: list[dict[str, Any]] = []
+        if keep_turn_tail:
+            anchor = next((i for i in range(len(messages) - 1, -1, -1)
+                           if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+            if anchor is not None:
+                messages, tail = messages[:anchor + 1], messages[anchor + 1:]
         repaired = repair_message_sequence(None, messages)
         if repaired:
             logger.info("Repaired %d message-alternation violation(s) while "
                 "restoring session %s — durable transcript kept them, "
                 "see repair_message_sequence", repaired, session_id)
+        messages = messages + tail if tail else messages
     return messages
 
 

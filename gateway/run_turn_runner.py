@@ -1078,10 +1078,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # (tool_calls/tool_call_id/reasoning) pass through intact so the API sees valid assistant→tool
         # sequences. Telegram observed=True rows are withheld from replayable history and attached to
         # the current addressed message as API-only context.
+        from gateway.turn_boundary import resume_turn
         agent_history, observed_group_context = _build_gateway_agent_history(
             ctx.history, channel_prompt=ctx.channel_prompt, inject_timestamps=_message_timestamps_enabled(ctx.user_config),
+            keep_turn_tail=resume_turn.get() is not None,
         )
-        from gateway.turn_boundary import resume_turn
         if resume_turn.get() is not None:
             # gateway.restart_turn_handoff_boundary: the previous gateway handed this turn off at a step boundary.
             # Its input row and the rows after it are this turn's own (agent.turn_boundary_handoff.adopt_turn).

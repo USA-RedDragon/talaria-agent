@@ -1280,6 +1280,11 @@ class SessionAuthority:
                 # a claim now would hand this row to its busy path and settle it unrun. The head
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
+            from gateway import turn_boundary
+            if first is not None and turn_boundary.handed_off_here(first['admission_id']):
+                # gateway.restart_turn_handoff_boundary keeps admission open while running turns reach their
+                # boundaries: a turn handed off here waits queued for the next owner, with the rows behind it.
+                raise AuthorityRefusal('runtime_draining')
             self._require_admission_open()
             from gateway.session_runtime_workers import tracked_write
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
