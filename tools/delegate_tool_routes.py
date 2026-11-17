@@ -22,6 +22,8 @@ from agent.delegation_provider import (
 )
 from tools.delegate_tool_config import _resolve_delegation_credentials
 
+from tools.delegate_tool_claude import follow_parent_claude
+
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
 _PARAM_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -334,6 +336,7 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
     for i, task in enumerate(task_list):
         try:
             route = _route_one(provider, declared, i, task, config)
+            route = follow_parent_claude(route, provider.name, config, parent_agent)
             _check_backend_effort(i, route, config)
             request = {name: task[name] for name in declared if task.get(name) is not None}
             routes.append(replace(_route_to_task_route(route, parent_agent, cache, config, provider.name),

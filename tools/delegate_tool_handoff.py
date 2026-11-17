@@ -158,6 +158,8 @@ def _parent_snapshot(parent: Any) -> dict[str, Any]:
         snap["base_url"] = live_url  # the endpoint the parent's client calls, as an inheriting child takes it
     chain, dropped = _strip_secrets(_jsonable(getattr(parent, "_fallback_chain", None)))
     snap["fallback_chain"] = None if dropped else chain
+    from tools.delegate_tool_claude import parent_claude_account
+    snap["claude_account"] = parent_claude_account(parent) or ""
     if snap["enabled_toolsets"] is None and getattr(parent, "valid_tool_names", None):
         snap["valid_tool_names"] = sorted(parent.valid_tool_names)
     try:
@@ -318,6 +320,7 @@ class _ResumeParent:
         self.terminal_cwd, self.cwd = snap.get("workspace"), None
         self.request_overrides = dict(snap.get("request_overrides") or {})
         self._fallback_chain = snap.get("fallback_chain")
+        self._delegate_claude_account = snap.get("claude_account") if isinstance(snap.get("claude_account"), str) else None
         self.api_key, self._client_kwargs, self.client, self._credential_pool = None, {}, None, None
         self.prefill_messages, self._print_fn, self.tool_progress_callback = None, None, None
         self._session_db, self._memory_manager = session_db, None

@@ -421,6 +421,8 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    from tools.delegate_tool_claude import parent_claude_account
+    child._delegate_claude_account = parent_claude_account(parent_agent) or ""
     # The brief as it was given, for the roster row and, once the live record is gone, the stored session.
     child._delegate_goal, child._delegate_context = goal, context
     _bind_approval_review_root(child, parent_agent, goal)
