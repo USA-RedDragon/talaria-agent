@@ -2333,6 +2333,7 @@ class _CronRunScope:
         self._cron_session_token = None
         self._non_dispatcher_token = None
         self._spend_token = None
+        self._approval_key_token = None
 
     def enter(self) -> None:
         # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
@@ -2346,6 +2347,11 @@ class _CronRunScope:
         # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
         from tools.mcp_tool_costs import bind_run
         self._spend_token = bind_run(self.task_id)
+        # The run's own approval session key. A run that cronjob(action="run") started carries a copy of the
+        # chat's context, approval key included: it then counted the chat's session approvals, and a tool
+        # that records state by that key (a plugin's working directory) wrote over the chat's own.
+        from tools.approval_context import set_current_session_key
+        self._approval_key_token = set_current_session_key(self.task_id)
 
     def exit(self) -> None:
         from gateway.session_context import clear_session_vars
@@ -2360,6 +2366,9 @@ class _CronRunScope:
         if self._spend_token is not None:
             from tools.mcp_tool_costs import unbind_run
             unbind_run(self._spend_token)
+        if self._approval_key_token is not None:
+            from tools.approval_context import reset_current_session_key
+            reset_current_session_key(self._approval_key_token)
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
 
