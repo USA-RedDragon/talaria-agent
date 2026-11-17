@@ -47,6 +47,7 @@ import contextlib
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -207,6 +208,8 @@ class _Carry:
         self.relayed: set[str] = set()
         self.relay_announced = False
         self.relay_checked = 0.0
+        # The background subagents carried to their own step boundaries (``_carry_subagents``), while they run.
+        self.subagents = None
 
 
 def _platform(turn) -> str:
@@ -333,9 +336,16 @@ def _in_tool_round(carry) -> bool:
     """Whether a carried turn still runs a tool call here, or a cron run runs here: its tool calls are not visible
     and it never stops at a boundary, so it holds the device connections (and the process handoff that closes them)
     until it ends. The device plugin serves the next gateway over them meanwhile."""
-    if _cron_runs(carry.runner):
+    if _cron_runs(carry.runner) or subagents_carried(carry):
         return True
     return any(aid not in carry.done and getattr(t.agent, "_executing_tools", False) for aid, t in carry.turns.items())
+
+
+def subagents_carried(carry) -> bool:
+    """Whether background subagents still run here on to their step boundaries (``_carry_subagents``). Until they
+    stopped, nothing tells the next gateway to adopt them (``PROCESSES_HANDED``): it would run them a second time."""
+    task = getattr(carry, "subagents", None)
+    return task is not None and not task.done()
 
 
 # How often a busy carrier looks for background processes to relay (new ones, or one a tool call stopped waiting on).
@@ -368,6 +378,8 @@ async def _relay_processes(carry) -> None:
 
 
 def _announce_relay(carry) -> None:
+    if subagents_carried(carry):
+        return  # the frame also has the next gateway adopt the subagents; announced once they stopped here
     if carry.relayed and not carry.relay_announced and carry.events is not None:
         carry.relay_announced = True
         # The next gateway reattaches them (the relay kind) and adopts the subagents that wait on them.
@@ -414,7 +426,62 @@ async def _disconnect_messaging(runner) -> None:
         runner.adapters.pop(platform, None)
 
 
+# How long, at most, the carried subagents leave of the carry ceiling for the stop that follows a child that never
+# reached its boundary: the yield and its settle (``delegate_tool_handoff.YIELD_SETTLE_SECONDS``) and the record.
+SUBAGENT_STOP_RESERVE_S = 60.0
+
+
+async def _carry_subagents(carry) -> bool:
+    """Carry the background subagents like the turns (``delegation.restart_handoff``): each runs on to its next step
+    boundary here, its model call and tool round included, then stops and goes to the next gateway, which resumes it
+    from its stored transcript. Stopping them at the release cut their model calls, so the next gateway made those
+    calls again. Runs alongside the carry; returns once every unit is recorded as handed off. False when there is
+    nothing to carry this way."""
+    from tools.delegate_tool_config import _get_restart_handoff
+    if not getattr(carry.runner, "_restart_requested", False) or not _get_restart_handoff():
+        return False
+    from tools.async_delegation import hand_off_for_restart
+    from tools.delegate_tool_handoff import YIELD_SETTLE_SECONDS
+    from gateway.run_shutdown import GatewayShutdownMixin
+    boundary_s = max(0.0, ceiling_seconds(carry.runner) - SUBAGENT_STOP_RESERVE_S)
+    settle = YIELD_SETTLE_SECONDS + GatewayShutdownMixin._DELEGATION_HANDOFF_SETTLE_S
+    marked = threading.Event()
+
+    def run() -> int:
+        try:
+            return hand_off_for_restart(0.0, settle, boundary_seconds=boundary_s, marked=marked)
+        finally:
+            marked.set()
+
+    carry.subagents = asyncio.ensure_future(asyncio.to_thread(run))
+    # The units are handed off in the ledger before the profile is released, as at a stop.
+    await asyncio.to_thread(marked.wait, 30.0)
+    return True
+
+
+async def _end_subagent_carry(carry) -> None:
+    task = getattr(carry, "subagents", None)
+    if task is None:
+        return
+    try:
+        handed = await task
+    except Exception:
+        logger.warning("Carrying the background subagents failed; the next gateway resumes them from their "
+                       "stored transcripts", exc_info=True)
+        return
+    if handed:
+        logger.info("Restart: %d background delegation(s) carried to their step boundaries and handed to the next "
+                    "gateway after %.1fs", handed, time.monotonic() - carry.started)
+
+
 async def _hand_off_background(runner) -> None:
+    carry = getattr(runner, "_turn_carry", None)
+    if carry is not None:
+        try:
+            if await _carry_subagents(carry):
+                return
+        except Exception:
+            logger.warning("Carrying the background subagents failed; stopping them now", exc_info=True)
     from gateway.run_shutdown import GatewayShutdownMixin
     ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
     ctx.started_at = time.monotonic()
@@ -804,8 +871,9 @@ async def _carry_turns(carry) -> None:
         left = set(carry.turns) - carry.done
         api = _api_live(runner)
         cron = _cron_runs(runner)
+        subagents = subagents_carried(carry)
         now = time.monotonic()
-        if not left and not api and not cron:
+        if not left and not api and not cron and not subagents:
             break
         if now >= deadline:
             # A cron run still running goes to the stop's cron drain, which interrupts it as before the carry.
@@ -821,6 +889,8 @@ async def _carry_turns(carry) -> None:
             last_log = now
         await asyncio.sleep(POLL_S)
     carry.done.update(carry.turns)
+    if not subagents_carried(carry):
+        await _end_subagent_carry(carry)
     await _hand_off_processes_when_idle(carry)
     _end_kept_sockets(runner, now=True)
     # The listeners relay to the next gateway for their window (gateway.restart_listener_relay_seconds), so a

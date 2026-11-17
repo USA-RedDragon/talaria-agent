@@ -29,8 +29,12 @@ HANDED_OFF_EXIT_REASON = "handed_off"
 WITHDRAW_TOOL_REASON = "turn handoff"
 
 
-def request(agent: Any) -> None:
-    """Ask *agent*'s running turn to stop at its next step boundary (thread-safe: a flag)."""
+def request(agent: Any, *, tool_round: bool = True) -> None:
+    """Ask *agent*'s running turn to stop at its next step boundary (thread-safe: a flag). ``tool_round=False``
+    stops it only at the top of a loop iteration, after its tool round ran: a background subagent carried by a
+    restart (``gateway.restart_turn_handoff_per_turn``) is resumed from its stored transcript, where a tool call
+    with no result reads as cut, so it stops where every call it made has its result."""
+    agent._handoff_boundary_top_only = not tool_round
     agent._handoff_boundary = True
 
 
@@ -46,6 +50,7 @@ def withdrawn(agent: Any) -> bool:
 def cancel(agent: Any) -> None:
     """Take back a request the turn did not reach in time (the restart stops it the other way)."""
     agent._handoff_boundary = False
+    agent._handoff_boundary_top_only = False
 
 
 def mark_withdrawn(agent: Any) -> None:
@@ -63,9 +68,12 @@ def withdraw(agent: Any) -> None:
         interrupt(tool_reason=WITHDRAW_TOOL_REASON)
 
 
-def stop_here(agent: Any) -> bool:
-    """At a step boundary: True when the turn must end here for the handoff (and marks it handed off)."""
+def stop_here(agent: Any, *, tool_round: bool = False) -> bool:
+    """At a step boundary: True when the turn must end here for the handoff (and marks it handed off).
+    ``tool_round``: the boundary before a tool round, which a top-only request (``request``) passes."""
     if not (requested(agent) or withdrawn(agent)):
+        return False
+    if tool_round and not withdrawn(agent) and getattr(agent, "_handoff_boundary_top_only", False) is True:
         return False
     agent._handed_off_at_boundary = True
     return True
@@ -95,7 +103,7 @@ def finish(agent: Any, s: Any) -> dict[str, Any]:
             logger.warning("Flush of a handed-off turn failed (session=%s)", getattr(agent, "session_id", None),
                            exc_info=True)
     agent._session_messages = s.messages
-    for name in ("_handoff_boundary", "_handoff_withdrawn", "_handed_off_at_boundary"):
+    for name in ("_handoff_boundary", "_handoff_withdrawn", "_handed_off_at_boundary", "_handoff_boundary_top_only"):
         if hasattr(agent, name):
             setattr(agent, name, False)
     clear = getattr(agent, "clear_interrupt", None)

@@ -251,14 +251,65 @@ def _request_tool_yield(child: Any) -> None:
         request_yield(tid)
 
 
-def _handoff_fn(children: dict[int, Any]) -> Callable[[float, dict], None]:
+def _in_turn(child: Any) -> bool:
+    """Whether the child is inside a turn now (a model call or a tool round): ``run_conversation`` binds its execution
+    thread while it runs (``agent.turn_context.interrupt_scope_of_turn``). A child waiting on its processes or its own
+    subagents, or one not started yet, is not."""
+    return getattr(child, "_execution_thread_id", None) is not None
+
+
+def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
     """Stop each child as soon as it is not inside a tool call. At ``deadline`` a child still in one is asked to
     yield it, so a running terminal command keeps running as a background process the next gateway reattaches;
     ``YIELD_SETTLE_SECONDS`` later every child is stopped, and a call cut then is cancelled with the reason
     ``gateway restart``, which the child's transcript shows. A stopped child keeps its tool state
-    (``_release_handed_off_child``)."""
-    def hand_off(deadline: float, state: dict) -> None:
+    (``_release_handed_off_child``).
+
+    ``boundary_until`` (the per-turn carry, ``gateway.restart_turn_handoff_per_turn``): first carry each child in a
+    turn to its next step boundary, as the carry does for chat turns: its model call and its tool round finish here
+    and it stops at the top of its next iteration (``agent.turn_boundary_handoff.request(tool_round=False)``), so
+    the next gateway repeats no model call and finds no cut tool call. A child not in a turn is stopped at once, as
+    before. Children that have not reached a boundary by then go on to the steps above."""
+    def hand_off(deadline: float, state: dict, boundary_until: Optional[float] = None) -> None:
         pending = dict(children)
+        captured: set = set()
+        lock = threading.Lock()
+
+        def stop(index: int, child: Any) -> None:
+            with lock:
+                if index in captured:
+                    return
+                captured.add(index)
+            state[str(index)] = _child_state(child)
+            from tools.delegate_tool_subunits import hand_off as _hand_off_children, is_waiting
+            if units := _hand_off_children(child):  # its own children go to the next gateway with it
+                state[str(index)].update(units=units, waiting=is_waiting(child))
+            child._delegate_restart_handoff = True
+            _signal_child_stop(child, tool_reason=RESTART_TOOL_REASON)
+
+        if boundary_until is not None:
+            from agent import turn_boundary_handoff as boundary
+            reached: dict[int, threading.Event] = {}
+            for index, child in list(pending.items()):
+                if not _in_turn(child):
+                    continue
+                event = threading.Event()
+                child._delegate_restart_handoff = True  # a wait it starts now ends at once; its helpers are kept
+
+                def at_boundary(i=index, c=child, e=event) -> None:
+                    stop(i, c)
+                    e.set()
+                child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
+                boundary.request(child, tool_round=False)
+                reached[index] = event
+            for index, child in list(pending.items()):
+                if index not in reached:
+                    stop(index, child)
+                    del pending[index]
+            for index, event in reached.items():
+                if event.wait(max(0.0, boundary_until - time.monotonic())):
+                    del pending[index]
+            deadline = max(deadline, boundary_until)
         yielded = False
         while pending:
             now = time.monotonic()
@@ -269,12 +320,7 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[[float, dict], None]:
             last = now >= deadline + YIELD_SETTLE_SECONDS
             for index, child in list(pending.items()):
                 if last or not _in_tool(child):
-                    state[str(index)] = _child_state(child)
-                    from tools.delegate_tool_subunits import hand_off as _hand_off_children, is_waiting
-                    if units := _hand_off_children(child):  # its own children go to the next gateway with it
-                        state[str(index)].update(units=units, waiting=is_waiting(child))
-                    child._delegate_restart_handoff = True
-                    _signal_child_stop(child, tool_reason=RESTART_TOOL_REASON)
+                    stop(index, child)
                     del pending[index]
             if pending:
                 time.sleep(0.25)
@@ -368,9 +414,9 @@ class _ResumedUnit:
         from tools.delegate_tool_dispatch import _batch_progress_token
         return _batch_progress_token(list(self.children.values()))
 
-    def hand_off(self, deadline: float, state: dict) -> None:
+    def hand_off(self, deadline: float, state: dict, boundary_until: Optional[float] = None) -> None:
         self._stopped = self._handing_off = True  # a child not built yet stays unfinished for the next gateway
-        _handoff_fn(dict(self.children))(deadline, state)
+        _handoff_fn(dict(self.children))(deadline, state, boundary_until=boundary_until)
 
     def run(self) -> dict[str, Any]:
         from persistence_assembly import open_persistence, profile_scope

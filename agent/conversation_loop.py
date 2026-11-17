@@ -1811,7 +1811,7 @@ def run_conversation(
     ``{turn_id, current_turn_user_idx}`` pair is stamped beside the exact ``messages`` it
     addresses, after every history rewrite including post-turn micro-compaction.
     """
-    from agent.turn_context import export_current_turn_boundary
+    from agent.turn_context import export_current_turn_boundary, interrupt_scope_of_turn
     from agent.turn_finalizer import fence_result_reply, settle_held_final
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent.voice_turn_route import end_voice_turn_route
@@ -1821,7 +1821,7 @@ def run_conversation(
     agent._turn_user_intervened = False
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
+    with interrupt_scope_of_turn(agent), native_turn_images(user_message):
         try:
             result = _run_conversation_turn(
                 agent,

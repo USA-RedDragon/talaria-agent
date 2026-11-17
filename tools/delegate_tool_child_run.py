@@ -724,7 +724,11 @@ def _build_result_entry(
     # responses (usually a transport bug) — a failure, not a success.
     usable_summary = bool(summary) and summary.strip() != "(empty)"
     interrupt_note = ""
-    if result.get("interrupted", False):
+    if result.get("handed_off") is True and getattr(child, "_delegate_restart_handoff", False) is True:
+        # Stopped at a step boundary for a restart (``delegate_tool_handoff``): unfinished, the next gateway resumes
+        # it from its stored transcript.
+        status, exit_reason = "interrupted", "handed_off"
+    elif result.get("interrupted", False):
         status, exit_reason = "interrupted", "interrupted"
         # The loop's final_response is a placeholder here ("Operation interrupted…", also appended as the closing
         # assistant row); the completion must carry what the child actually had so far — its last real assistant
@@ -1409,6 +1413,10 @@ class _ChildRun:
         no turn is active."""
         child = self.child
         heartbeat.stop()
+        capture = getattr(child, "_handoff_capture", None)
+        if callable(capture):  # carried to its step boundary by a restart: its state, before its registry row goes
+            with _quiet("Failed to record a handed-off subagent's state: %s"):
+                capture()
 
         # Safe even if the child was never registered (ID missing on test doubles).
         retained = _unregister_subagent(self.subagent_id, agent=child, stopping=True) if self.subagent_id else None

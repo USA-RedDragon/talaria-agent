@@ -1314,18 +1314,27 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
 _RESUMABLE_STATUSES = frozenset({"interrupted", "stalled"})
 
 
-def hand_off_for_restart(grace_seconds: float, timeout_seconds: float) -> int:
+def hand_off_for_restart(grace_seconds: float, timeout_seconds: float, *, boundary_seconds: Optional[float] = None,
+                         marked: Optional[threading.Event] = None) -> int:
     """Restart only: hand every running unit dispatched with a ``handoff`` to the next gateway; returns how many.
 
     Each unit's row turns ``handed_off`` first, so a process killed from here on is still resumed. Its
     ``handoff_fn(deadline, state)`` then stops each child at a clean point: out of its tool call, or at
     ``grace_seconds`` at the latest. When the unit finalizes, children that finished keep their entries and the
-    others are left for the next gateway (``adopt_handed_off_delegations``). Waits up to ``timeout_seconds``."""
+    others are left for the next gateway (``adopt_handed_off_delegations``). Waits up to ``timeout_seconds``.
+
+    ``boundary_seconds`` (the per-turn carry): each child in a turn first runs on to its next step boundary, for up
+    to that long (``delegate_tool_handoff._handoff_fn``), and the unit is handed off even when every child finished
+    meanwhile, so the next gateway, which owns the chats by then, delivers it. ``marked`` is set once every unit is
+    recorded as handed off, before any child stops."""
     require_ledger_owner()
+    boundary = boundary_seconds is not None
     with _records_lock:
-        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES and callable(r.get("handoff_fn"))]
+        # A unit already being handed off (the per-turn carry's, at the stop that follows it) is not stopped twice.
+        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES and callable(r.get("handoff_fn"))
+                   and not r.get("_handoff")]
         for record in targets:
-            record.update(_handoff=True, _handoff_state={},
+            record.update(_handoff=True, _handoff_state={}, _handoff_boundary=boundary,
                           _handoff_finished=frozenset(record.get("_finished_children") or ()))
         # Queued units never started: handed off whole, and the next gateway queues them again.
         queued = [r for r in _records.values() if r.get("status") == "queued" and callable(r.get("handoff_fn"))
@@ -1334,18 +1343,23 @@ def hand_off_for_restart(grace_seconds: float, timeout_seconds: float) -> int:
             record["status"] = "handed_off"
             record.pop("_queued_run", None)
             record.pop("_launcher", None)
-    queued_handed = _hand_off_queued(queued)
-    if not targets:
-        return queued_handed
-    ids = [r["delegation_id"] for r in targets]
-    now = time.time()
-    with _DB_LOCK, _ledger() as store:
-        store.coordination.mark_delegations_handed_off(delegation_ids=ids, now=now)
+    try:
+        queued_handed = _hand_off_queued(queued)
+        if not targets:
+            return queued_handed
+        ids = [r["delegation_id"] for r in targets]
+        now = time.time()
+        with _DB_LOCK, _ledger() as store:
+            store.coordination.mark_delegations_handed_off(delegation_ids=ids, now=now)
+    finally:
+        if marked is not None:
+            marked.set()
     deadline = time.monotonic() + max(0.0, grace_seconds)
+    boundary_until = time.monotonic() + max(0.0, boundary_seconds) if boundary else None
     for record in targets:
-        threading.Thread(target=_call_handoff, args=(record, deadline), daemon=True,
+        threading.Thread(target=_call_handoff, args=(record, deadline, boundary_until), daemon=True,
                          name=f"async-delegate-handoff-{record['delegation_id']}").start()
-    end = time.monotonic() + max(grace_seconds, timeout_seconds)
+    end = time.monotonic() + max(grace_seconds, timeout_seconds) + max(0.0, boundary_seconds or 0.0)
     while time.monotonic() < end:
         with _records_lock:
             if not any((_records.get(i) or {}).get("status") in _LIVE_STATES for i in ids):
@@ -1387,12 +1401,15 @@ def _hand_off_queued(records: list[dict[str, Any]]) -> int:
     return handed
 
 
-def _call_handoff(record: dict[str, Any], deadline: float) -> None:
+def _call_handoff(record: dict[str, Any], deadline: float, boundary_until: Optional[float] = None) -> None:
     fn, state = record.get("handoff_fn"), record.get("_handoff_state")
     if not callable(fn):
         return
     try:
-        fn(deadline, state)
+        if boundary_until is None:
+            fn(deadline, state)
+        else:
+            fn(deadline, state, boundary_until=boundary_until)
     except Exception:
         logger.warning("Async delegation %s: restart handoff failed to stop its children", record.get("delegation_id"),
                        exc_info=True)
@@ -1407,7 +1424,7 @@ def _hand_off_unit(record: dict[str, Any], result: dict[str, Any]) -> bool:
     finished = record.get("_handoff_finished") or frozenset()
     resume = [i for i in indexes
               if i not in finished and (entries.get(i) or {}).get("status", "interrupted") in _RESUMABLE_STATUSES]
-    if not resume:
+    if not resume and not record.get("_handoff_boundary"):
         return False
     kept = [redact_child_result(entries[i]) for i in indexes if i in entries and i not in resume]
     try:

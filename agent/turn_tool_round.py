@@ -174,7 +174,7 @@ def run_tool_round(
     # gateway.restart_turn_handoff_boundary: the tool-call row is durable and no tool has started; the next
     # gateway runs them (agent.turn_boundary_handoff.play_resume).
     from agent.turn_boundary_handoff import stop_here, withdrawn
-    if stop_here(agent):
+    if stop_here(agent, tool_round=True):
         _turn_exit_reason = "handed_off"
         return _verdict("break")
 
