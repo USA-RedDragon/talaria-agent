@@ -473,6 +473,7 @@ async def _release(carry) -> None:
     from gateway.run_bootstrap import _export_tickets_for_successor, _listener_relay_target
     from gateway.status import remove_pid_file
     relay_to = _listener_relay_target_for(runner, _listener_relay_target)
+    successor = _successor_listener(runner)
     _export_tickets_for_successor(runner)
     await _stop_api_listening(runner, carry)
     remove_pid_file()
@@ -487,6 +488,7 @@ async def _release(carry) -> None:
         logger.debug("Host gateway role release failed", exc_info=True)
     logger.info("Restart: profile released to the next gateway; carrying %d running turn(s) to their step "
                 "boundaries (gateway.restart_turn_handoff_per_turn)", len(carry.turns))
+    _announce_successor(successor)
     from gateway.run_shutdown import GatewayShutdownMixin
     GatewayShutdownMixin._begin_listener_handover(runner)
     if getattr(runner, "_listener_handover", None):
@@ -496,6 +498,50 @@ async def _release(carry) -> None:
             _ready_probe(runner)
         await GatewayShutdownMixin._stop_end_listener_reads(runner, ctx)
         runner._carry_listener_task = asyncio.ensure_future(runner.stop_handover_listener(relay_to))
+
+
+def _successor_listener(runner) -> tuple[str, int] | None:
+    """Where the next gateway's listener accepts: the waiting standby's address when it runs in another network
+    namespace (the new pod of a rolling update), else this listener's own address, which the next gateway binds once
+    this one stops accepting. Read before the release: the standby removes its marker once it took over."""
+    try:
+        from gateway.listener_relay import successor_target
+        from gateway.run import get_hermes_home
+        from gateway.run_bootstrap import STANDBY_MARKER, standby_marker_is_fresh
+        marker = get_hermes_home() / STANDBY_MARKER
+        if standby_marker_is_fresh(marker):
+            target = successor_target(marker)
+            if target is not None:
+                return target
+    except Exception:
+        logger.debug("No standby listener address", exc_info=True)
+    try:
+        from gateway.webapp_listener import dial_host
+        host, port = runner.session_api.socket.getsockname()[:2]
+        return dial_host(host), int(port)
+    except Exception:
+        return None
+
+
+def _announce_successor(target) -> None:
+    """Tell each reattach provider (the device plugin) where the next gateway listens, so that it can serve the next
+    gateway's calls over the connections this carrier keeps (``keeps_socket``) until the processes are handed over:
+    a device has one connection, and a turn on the next gateway must not wait for the carried turns to end."""
+    if target is None:
+        return
+    try:
+        from tools.process_registry import process_registry
+        providers = dict(getattr(process_registry, "_reattach_providers", None) or {})
+    except Exception:
+        return
+    for name, provider in providers.items():
+        hook = getattr(provider, "carry_released", None)
+        if not callable(hook):
+            continue
+        try:
+            hook(target)
+        except Exception:
+            logger.warning("Reattach provider %s could not reach the next gateway", name, exc_info=True)
 
 
 def carrying(runner) -> bool:
