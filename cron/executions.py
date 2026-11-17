@@ -166,7 +166,20 @@ def _process_start_time(pid: int) -> Optional[int]:
         return None
 
 
+def _carrier_owns(pid: int) -> bool:
+    """Whether *pid* is the process a live per-turn restart carrier recorded (gateway.turn_carry): the old gateway
+    runs its cron runs to their ends after the next gateway took over, maybe in another pod whose pids this process
+    cannot see, so the pid proves nothing here while that carrier holds its lock."""
+    try:
+        from gateway.turn_carry import live_carrier_pid
+        return pid != os.getpid() and live_carrier_pid(get_hermes_home()) == pid
+    except Exception:
+        return False
+
+
 def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
+    if _carrier_owns(pid):
+        return True
     try:
         from gateway.status import _pid_exists
         if not _pid_exists(pid):

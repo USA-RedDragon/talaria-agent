@@ -254,12 +254,9 @@ def _ineligible(runner, turns) -> str | None:
         return "a turn runs in a managed worker"
     if starting:
         return STARTING
-    try:
-        cron = int(runner._active_cron_job_count()) - int(runner._restart_safe_cron_count())
-    except Exception:
-        cron = 0
-    if cron > 0:
-        return "a cron job runs in this process"
+    # A cron run in this process is carried too (``_cron_runs``): it runs to its end here, as before the release,
+    # while the next gateway serves everything else. Falling back to the single handover for it held every new turn
+    # of the profile until the stop's cron drain had waited for the run and then interrupted it.
     for turn in turns:
         if _platform(turn) not in _CARRIED_PLATFORMS:
             return f"a turn runs on {_platform(turn) or 'an unknown platform'}"
@@ -324,8 +321,20 @@ async def carry_restart(runner) -> bool:
     return True
 
 
+def _cron_runs(runner) -> int:
+    """The cron runs in this process (a restart-safe external worker outlives it and is not counted)."""
+    try:
+        return max(0, int(runner._active_cron_job_count()) - int(runner._restart_safe_cron_count()))
+    except Exception:
+        return 0
+
+
 def _in_tool_round(carry) -> bool:
-    """Whether a carried turn still runs a tool call here."""
+    """Whether a carried turn still runs a tool call here, or a cron run runs here: its tool calls are not visible
+    and it never stops at a boundary, so it holds the device connections (and the process handoff that closes them)
+    until it ends. The device plugin serves the next gateway over them meanwhile."""
+    if _cron_runs(carry.runner):
+        return True
     return any(aid not in carry.done and getattr(t.agent, "_executing_tools", False) for aid, t in carry.turns.items())
 
 
@@ -794,18 +803,21 @@ async def _carry_turns(carry) -> None:
                     _end_kept_sockets(runner)  # its viewers get the resumed turn's frames from the next gateway
         left = set(carry.turns) - carry.done
         api = _api_live(runner)
+        cron = _cron_runs(runner)
         now = time.monotonic()
-        if not left and not api:
+        if not left and not api and not cron:
             break
         if now >= deadline:
-            logger.warning("Restart: %d carried turn(s) and %d API run(s) still running at the ceiling of %.0fs; "
-                           "stopping them (gateway.restart_turn_carry_ceiling_seconds)", len(left), api,
-                           ceiling_seconds(runner))
+            # A cron run still running goes to the stop's cron drain, which interrupts it as before the carry.
+            logger.warning("Restart: %d carried turn(s), %d API run(s) and %d cron run(s) still running at the ceiling "
+                           "of %.0fs; stopping them (gateway.restart_turn_carry_ceiling_seconds)", len(left), api,
+                           cron, ceiling_seconds(runner))
             for aid in left:
                 boundary.cancel(carry.turns[aid].agent)
             break
         if now - last_log >= 30.0:
-            logger.info("Restart: carrying %d turn(s) and %d API run(s) to their ends", len(left), api)
+            logger.info("Restart: carrying %d turn(s), %d API run(s) and %d cron run(s) to their ends", len(left),
+                        api, cron)
             last_log = now
         await asyncio.sleep(POLL_S)
     carry.done.update(carry.turns)
