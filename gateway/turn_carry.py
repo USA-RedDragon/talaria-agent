@@ -129,6 +129,26 @@ def carrier_alive(home) -> bool:
         os.close(fd)
 
 
+def defers_delegations(runner, home) -> bool:
+    """At startup: whether the handed-off background subagents wait for the carrier's process handoff instead of
+    being adopted now. The carrier hands its subagents over at the restart but its background processes only once
+    no carried turn is in a tool round (a carried foreground command keeps the device's connection); a subagent
+    adopted before that finds no record of the process it waits on and ends as if it were lost. The watch adopts
+    them right after it reattached the processes (``PROCESSES_HANDED``), or once the carrier exited."""
+    return configured(runner) and carrier_alive(home)
+
+
+def _adopt_delegations() -> None:
+    try:
+        from tools.delegate_tool_handoff import resume_handed_off_delegations
+        resumed = resume_handed_off_delegations()
+    except Exception:
+        logger.warning("Could not resume the background delegations the carrier handed off", exc_info=True)
+        return
+    if resumed:
+        logger.info("Resumed %d background delegation(s) handed off by the carrying gateway", resumed)
+
+
 def live_carry_epoch(store) -> int | None:
     """At startup: the runtime epoch of a carrier that still runs its claims, or None (*store* is the storage
     interface handle)."""
@@ -164,14 +184,45 @@ def _platform(turn) -> str:
     return str(getattr(platform, "value", platform) or "")
 
 
+# Why a restart waits before it decides whether it can carry its turns: a turn claimed a moment ago still builds its
+# agent (an API request, a message), so it is not among the turns yet. It is carried with them once it has its
+# agent; it used to read as a managed worker's turn, and the whole restart fell back to the single handover.
+STARTING = "a turn is still starting"
+# How long a restart waits for such turns.
+STARTING_TURN_WAIT_S = 5.0
+
+
+def _other_turns(runner, turns) -> tuple[list, list]:
+    """``(starting, workers)``: the claimed turns not among *turns*: those whose agent is still being built here,
+    and those a managed worker runs."""
+    from gateway import turn_handoff
+    from gateway.session_authorities import all_authorities
+    from gateway.turn_boundary import _in_process
+    carried = {t.admission_id for t in turns}
+    authorities = {getattr(a, "profile_id", None): a for a in all_authorities(runner)}
+    starting, workers = [], []
+    for item in turn_handoff.running_turns(runner):
+        if item["admission_id"] in carried:
+            continue
+        authority = authorities.get(item["profile_id"])
+        generation, agent = (getattr(authority, "adopted", None) or {}).get(item["session_id"], (None, None))
+        if generation == item["generation"] and agent is not None and not _in_process(agent):
+            workers.append(item)
+        else:
+            starting.append(item)
+    return starting, workers
+
+
 def _ineligible(runner, turns) -> str | None:
     """Why this restart cannot carry its turns (it then hands them over the 0131 way), or None."""
-    from gateway import turn_handoff
     from gateway.session_authorities import all_authorities
     if len(all_authorities(runner)) != 1:
         return "the gateway serves several profiles"
-    if len(turn_handoff.running_turns(runner)) != len(turns):
+    starting, workers = _other_turns(runner, turns)
+    if workers:
         return "a turn runs in a managed worker"
+    if starting:
+        return STARTING
     try:
         cron = int(runner._active_cron_job_count()) - int(runner._restart_safe_cron_count())
     except Exception:
@@ -196,8 +247,13 @@ async def carry_restart(runner) -> bool:
     from gateway import turn_boundary
     from gateway.session_authorities import all_authorities
     from agent import turn_boundary_handoff as boundary
-    turns = turn_boundary._turns(runner)
-    reason = _ineligible(runner, turns)
+    deadline = time.monotonic() + STARTING_TURN_WAIT_S
+    while True:
+        turns = turn_boundary._turns(runner)
+        reason = _ineligible(runner, turns)
+        if reason != STARTING or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(POLL_S)  # it has its agent within moments; nothing else waits on this
     if reason is not None:
         logger.info("Restart: turns not carried (%s); handing them over at their boundaries first "
                     "(gateway.restart_turn_handoff_per_turn)", reason)
@@ -311,6 +367,10 @@ async def _record(carry) -> None:
     for path in (events_path(carry.home, carry.epoch), control_path(carry.home, carry.epoch)):
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
     carry.events = open(events_path(carry.home, carry.epoch), "a", encoding="utf-8")  # noqa: SIM115
+    if carry.processes_handed.is_set():
+        # Handed before the release: the next gateway adopts the handed-off subagents once it reads this frame
+        # (``defers_delegations``), after the processes they wait on were reattached.
+        _write_frame(carry, {"type": PROCESSES_HANDED, "session_id": ""})
     record = {"pid": os.getpid(), "since": time.time(),
               "turns": {aid: {"session_id": t.session_id, "generation": t.generation}
                         for aid, t in carry.turns.items()}}
@@ -772,6 +832,8 @@ def start_watch(runner) -> bool:
         logger.info("Carrying gateway (epoch %d) still runs %d turn(s); relaying them here "
                     "(gateway.restart_turn_handoff_per_turn)", remote.epoch, len(remote.open))
         return True
+    if getattr(runner, "_deferred_delegations", False):
+        _adopt_delegations()  # the startup left them for a watch that has nothing to watch
     return False
 
 
@@ -784,6 +846,7 @@ async def _watch(remote: _Remote) -> None:
             if remote.reattach:
                 remote.reattach = False
                 await _reattach_processes(runner_of(remote))
+                _adopt_delegations()  # the processes they wait on are here now
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 _relay_frames(remote)
@@ -974,6 +1037,7 @@ async def _finish(remote: _Remote) -> None:
         except Exception:
             logger.debug("Schedule after the carrier left failed", exc_info=True)
     await _reattach_processes(runner)
+    _adopt_delegations()
     await asyncio.to_thread(authority_persistence(authority).runtime.end_turn_carry, epoch=remote.epoch)
     for path in (events_path(remote.home, remote.epoch), control_path(remote.home, remote.epoch)):
         path.unlink(missing_ok=True)

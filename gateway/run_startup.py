@@ -1197,11 +1197,18 @@ class GatewayStartupMixin:
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
         # Background subagents the previous gateway handed off on a graceful restart resume here, after
-        # their background processes were reattached above (delegation.restart_handoff).
-        with _log_suppressed(logging.WARNING, "Could not resume handed-off background delegations: %s"):
-            from tools.delegate_tool_handoff import resume_handed_off_delegations
-            if resumed := resume_handed_off_delegations():
-                logger.info("Resumed %d background delegation(s) handed off by the previous gateway", resumed)
+        # their background processes were reattached above (delegation.restart_handoff). A carrier
+        # (gateway.restart_turn_handoff_per_turn) may hand its processes over later: they wait for those.
+        from gateway import turn_carry
+        if turn_carry.defers_delegations(self, _hermes_home):
+            self._deferred_delegations = True  # turn_carry.start_watch adopts them if it finds no carrier
+            logger.info("Handed-off background delegations resume once the carrying gateway handed over its "
+                        "processes (gateway.restart_turn_handoff_per_turn)")
+        else:
+            with _log_suppressed(logging.WARNING, "Could not resume handed-off background delegations: %s"):
+                from tools.delegate_tool_handoff import resume_handed_off_delegations
+                if resumed := resume_handed_off_delegations():
+                    logger.info("Resumed %d background delegation(s) handed off by the previous gateway", resumed)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):

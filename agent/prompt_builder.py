@@ -11,6 +11,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -889,31 +890,130 @@ def _format_backend_probe(output: str) -> str:
 def _probe_remote_backend(env_type: str) -> str | None:
     """Describe the active non-local backend via a live probe; None if it failed (cached, failures included).
     None in a hosted scope: the probe builds and tears down a throwaway environment, and a hosted agent's
-    only environment is its own sandbox."""
+    only environment is its own sandbox.
+
+    A prompt build never waits on the backend longer than ``_BACKEND_PROBE_WAIT_S``: a device backend's probe waits
+    for its device to (re)connect (the device plugin's reconnect_wait_seconds, 60 s), and while a restarting gateway
+    still carries its turns (gateway.restart_turn_handoff_per_turn) the device stays connected to that gateway, so
+    every new session on the next gateway (an API request included) stalled for a minute. The last good probe is
+    kept in ``<home>/cache/backend_probe.json``: a new process uses it at once (the same backend of the same home)
+    and refreshes it in the background."""
     from hermes_constants import hermes_home_key
     from tools.hosted_tool_policy import host_feature_enabled
     if not host_feature_enabled("backend_probe"):
         return None
-    cache_key = (hermes_home_key(), env_type, _tenv_read("TERMINAL_CWD", ""))
+    cwd = _tenv_read("TERMINAL_CWD", "")
+    cache_key = (hermes_home_key(), env_type, cwd)
     formatted = _BACKEND_PROBE_CACHE.get(cache_key)
     if formatted is None:
-        formatted = ""
-        try:
-            from tools import terminal_tool  # heavy; only needed for non-local backends
-        except Exception as e:
-            logger.debug("Backend probe unavailable (import failed): %s", e)
-        else:
-            try:
-                formatted = _format_backend_probe(_run_backend_probe(env_type, terminal_tool))
-            except Exception as e:
-                logger.debug("Backend probe failed: %s", e)
-        _BACKEND_PROBE_CACHE[cache_key] = formatted
+        path = _backend_probe_store_path()
+        stored = _stored_backend_probe(path, env_type, cwd)
+        if stored:
+            _BACKEND_PROBE_CACHE[cache_key] = stored
+            _start_backend_probe(cache_key, env_type, cwd, path)  # refreshes it for the sessions after this one
+            return stored
+        done, started = _start_backend_probe(cache_key, env_type, cwd, path)
+        done.wait(max(0.0, started + _BACKEND_PROBE_WAIT_S - time.monotonic()))
+        formatted = _BACKEND_PROBE_CACHE.get(cache_key)
+        if formatted is None:
+            logger.info("Backend probe of %s did not answer within %.0fs; this prompt goes without it",
+                        env_type, _BACKEND_PROBE_WAIT_S)
+            return None
     return formatted or None
 
 
+# The longest a prompt build waits for the backend probe; callers share one probe and one window.
+_BACKEND_PROBE_WAIT_S = 5.0
+_BACKEND_PROBE_RUNNING: dict[tuple[str, str, str], tuple[threading.Event, float]] = {}
+_BACKEND_PROBE_LOCK = threading.Lock()
+_BACKEND_PROBE_STORE = "backend_probe.json"
+
+
+def _backend_probe_store_path() -> Path | None:
+    try:
+        return get_hermes_home() / "cache" / _BACKEND_PROBE_STORE
+    except Exception:
+        return None
+
+
+def _stored_backend_probe(path: Path | None, env_type: str, cwd: str) -> str:
+    if path is None:
+        return ""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")).get(f"{env_type}\n{cwd}")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _store_backend_probe(path: Path | None, env_type: str, cwd: str, formatted: str) -> None:
+    if path is None or not formatted:
+        return
+    try:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if data.get(f"{env_type}\n{cwd}") == formatted:
+            return
+        data[f"{env_type}\n{cwd}"] = formatted
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(path, data)
+    except Exception:
+        logger.debug("Could not keep the backend probe", exc_info=True)
+
+
+def _start_backend_probe(cache_key, env_type: str, cwd: str, path: Path | None) -> tuple[threading.Event, float]:
+    """One probe per key at a time, in its own thread (with the caller's context: the session's backend binding);
+    returns its done event and start time."""
+    with _BACKEND_PROBE_LOCK:
+        running = _BACKEND_PROBE_RUNNING.get(cache_key)
+        if running is not None:
+            return running
+        running = (threading.Event(), time.monotonic())
+        _BACKEND_PROBE_RUNNING[cache_key] = running
+    context = contextvars.copy_context()
+
+    def probe() -> None:
+        formatted = ""
+        try:
+            try:
+                from tools import terminal_tool  # heavy; only needed for non-local backends
+            except Exception as e:
+                logger.debug("Backend probe unavailable (import failed): %s", e)
+            else:
+                try:
+                    formatted = _format_backend_probe(_run_backend_probe(env_type, terminal_tool))
+                except Exception as e:
+                    logger.debug("Backend probe failed: %s", e)
+            if formatted or not _BACKEND_PROBE_CACHE.get(cache_key):
+                _BACKEND_PROBE_CACHE[cache_key] = formatted  # a failed refresh keeps the stored line
+            _store_backend_probe(path, env_type, cwd, formatted)
+        finally:
+            with _BACKEND_PROBE_LOCK:
+                _BACKEND_PROBE_RUNNING.pop(cache_key, None)
+            running[0].set()
+
+    try:
+        threading.Thread(target=context.run, args=(probe,), daemon=True, name="backend-probe").start()
+    except RuntimeError:  # interpreter shutting down
+        with _BACKEND_PROBE_LOCK:
+            _BACKEND_PROBE_RUNNING.pop(cache_key, None)
+        running[0].set()
+    return running
+
+
 def _clear_backend_probe_cache() -> None:
-    """Test helper — drop the backend probe cache so monkeypatched backends take effect."""
+    """Test helper — drop the backend probe cache (and the kept probe) so monkeypatched backends take effect."""
     _BACKEND_PROBE_CACHE.clear()
+    path = _backend_probe_store_path()
+    if path is not None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def _local_host_hints() -> list[str]:
