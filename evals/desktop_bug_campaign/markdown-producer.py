@@ -28,8 +28,9 @@ with tempfile.TemporaryDirectory(prefix="markdown-producer-") as temporary:
 
     report = "# Generated inspection\n\n**Conclusion:** attention needed.\n\n| Strategy | Status |\n|---|---|\n| Canary | running |\n\nFirst line  \nSecond line\n\n```python\nvalue = 1  \nvalue = 2 \n```"
     job = create_job(prompt="Offline fixture; never run", schedule="0 0 * * *", name="Markdown probe", deliver="local")
+    started_at = time.time()  # the notice shows only output this run saved
     save_job_output(job["id"], report)
-    result = _manual_run_completion({"success": True}, job["id"], job["name"], "local", time.time())
+    result = _manual_run_completion({"success": True}, job["id"], job["name"], "local", started_at)
     event = dict(result, type="async_delegation", delegation_id="markdown-probe", goal="Inspect a generated report")
     envelope = format_process_notification(event)
     assert envelope is not None

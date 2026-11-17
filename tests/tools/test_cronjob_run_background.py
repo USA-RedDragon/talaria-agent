@@ -100,7 +100,7 @@ class TestBackgroundDispatch:
                  patch("tools.cronjob_tools.get_job",
                        return_value={"last_status": "ok", "last_error": None,
                                      "next_run_at": "2026-08-07T09:00:00"}), \
-                 patch("tools.cronjob_tools._latest_job_output_excerpt",
+                 patch("tools.cronjob_tools._run_output_excerpt",
                        return_value="LOCAL JOB PAYLOAD"):
                 res = _try_dispatch_background_run(_job('job-bg-02'))
                 assert res["dispatched"] is True
@@ -137,7 +137,7 @@ class TestBackgroundDispatch:
         refreshed = {"last_status": "ok", "last_delivery_error": delivery_error,
                      "last_delivery_reached_none": reached_none}
         with patch("tools.cronjob_tools.get_job", return_value=refreshed), \
-             patch("tools.cronjob_tools._latest_job_output_excerpt", return_value="THE REPORT"):
+             patch("tools.cronjob_tools._run_output_excerpt", return_value="THE REPORT"):
             out = _manual_run_completion(
                 {"success": True}, "j1", "nightly", "telegram:-100999", time.time())
         assert ("THE REPORT" in out["summary"]) is echoed
@@ -164,7 +164,7 @@ class TestBackgroundDispatch:
                 "tools.cronjob_tools.get_job",
                 return_value={"last_status": "ok", "last_error": None},
             ), patch(
-                "tools.cronjob_tools._latest_job_output_excerpt",
+                "tools.cronjob_tools._run_output_excerpt",
                 return_value="PAYLOAD FOR THREAD 539316",
             ):
                 res = _try_dispatch_background_run(job)
