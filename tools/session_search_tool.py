@@ -865,6 +865,21 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
     return reader
 
 
+def _scroll_position(persistence, session_id: str, messages: list) -> dict[str, Any]:
+    """Where a scroll window sits in its chat: 1-based first and last message and the total.
+    ``messages_before``/``_after`` stop at the window size, so they cannot say this."""
+    ids = [m.id for m in messages if getattr(m, "id", None) is not None]
+    if not ids:
+        return {}
+
+    def _count():
+        stored = [row.id for row in persistence.messages.read_transcript(
+            session_id, TranscriptRead(view=TranscriptView.ALL))]
+        before = sum(1 for row_id in stored if row_id < min(ids))
+        return {"window_start": before + 1, "window_end": before + len(ids), "total_messages": len(stored)}
+    return _quiet(_count, {}, "scroll position failed for %s: %s", session_id, with_exc=True)
+
+
 def _read_session(persistence, session_id: str, head: int = 20, tail: int = 10, link_profile: str | None = None) -> str:
     """Read shape: whole session, or ``head`` + ``tail`` messages with a scroll pointer."""
     meta = _get_session_meta(persistence, session_id)
@@ -879,6 +894,7 @@ def _read_session(persistence, session_id: str, head: int = 20, tail: int = 10, 
     return _ok(mode="read", session_id=session_id, link=_session_link(session_id, link_profile),
                session_meta=_session_meta_block(meta), message_count=total, truncated=truncated,
                messages=shaped[:head] + shaped[-tail:] if truncated else shaped,
+               **({"head_count": head, "tail_count": tail} if truncated else {}),
                **({"message": (f"Session has {total} messages; showing first {head} + last {tail}. "
                                "Pass around_message_id (any id above) to scroll the middle.")} if truncated else {}))
 
@@ -1030,6 +1046,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
                                  max_content_len=None if m.id == around_message_id
                                  else _SCROLL_TOOL_ROW_MAX if m.role == "tool" else _SCROLL_TEXT_MAX)
                   for m in messages],
+        **_scroll_position(persistence, session_id, messages),
         messages_before=view.before, messages_after=view.after,
         hint=("Scroll forward: re-call with around_message_id = the LAST message's "
               "id; backward: the FIRST message's id (the boundary message repeats "
