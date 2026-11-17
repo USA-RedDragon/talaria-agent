@@ -188,6 +188,7 @@ async def test_wait_keeps_the_startup_watchdog_from_firing(home, monkeypatch):
 def _prewarmed_modules(monkeypatch):
     import importlib
     imported = []
+    monkeypatch.setattr("gateway.standby_warm.warm_standby", lambda home, config=None: {})  # test_standby_warm.py
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
     monkeypatch.setattr(importlib, "import_module", lambda name, package=None: imported.append(name))
     return imported
@@ -217,6 +218,7 @@ def test_prewarm_survives_a_dashboard_that_exits_at_import(tmp_path, monkeypatch
     monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
     (tmp_path / "config.yaml").write_text("webapp:\n  enabled: true\n", encoding="utf-8")
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+    monkeypatch.setattr("gateway.standby_warm.warm_standby", lambda home, config=None: {})  # test_standby_warm.py
 
     def import_module(name, package=None):
         if name == "hermes_cli.web_server":
@@ -250,6 +252,7 @@ def test_prewarm_covers_what_the_boot_after_the_lock_repeats(tmp_path, monkeypat
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run.get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+    monkeypatch.setattr("gateway.standby_warm.warm_standby", lambda home, config=None: {})  # test_standby_warm.py
     calls = []
     monkeypatch.setattr("agent.i18n.t", lambda key, **kw: calls.append("i18n") or key)
     monkeypatch.setattr("gateway.run._own_policy_open_startup_violation", lambda config: calls.append("policy"))

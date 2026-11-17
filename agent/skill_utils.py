@@ -71,6 +71,26 @@ def yaml_load(content: str):
     return _yaml_load_fn(content)
 
 
+# Parsed frontmatter by its exact text: a skill scan (every session open lists the skills) parses the
+# same few hundred headers again and again, and the YAML parse is most of its cost. Keyed on the text
+# itself, so an edited file is parsed anew; callers get their own copy.
+_FRONTMATTER_MEMO: dict[str, Any] = {}
+_FRONTMATTER_MEMO_MAX = 4096
+_FRONTMATTER_MEMO_LOCK = threading.Lock()
+
+
+def _parse_frontmatter_yaml(yaml_content: str):
+    with _FRONTMATTER_MEMO_LOCK:
+        hit = _FRONTMATTER_MEMO.get(yaml_content, _FRONTMATTER_MEMO)
+    if hit is _FRONTMATTER_MEMO:
+        hit = yaml_load(yaml_content)  # raises on malformed YAML: never memoized
+        with _FRONTMATTER_MEMO_LOCK:
+            if len(_FRONTMATTER_MEMO) >= _FRONTMATTER_MEMO_MAX:
+                _FRONTMATTER_MEMO.pop(next(iter(_FRONTMATTER_MEMO)))
+            _FRONTMATTER_MEMO[yaml_content] = hit
+    return copy.deepcopy(hit)
+
+
 def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter from markdown; returns (frontmatter_dict, body).
     Malformed YAML falls back to key:value line splitting. A leading UTF-8 BOM
@@ -83,7 +103,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     body = content[end_match.end() + 3 :]
     frontmatter: dict[str, Any] = {}
     try:
-        parsed = yaml_load(yaml_content)
+        parsed = _parse_frontmatter_yaml(yaml_content)
         if isinstance(parsed, dict):
             frontmatter = parsed
     except Exception:

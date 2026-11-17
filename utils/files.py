@@ -683,8 +683,9 @@ def _load_yaml_file_cached(path: str | Path, encoding: str) -> Any:
         cached = _YAML_FILE_CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1]
+    import utils  # resolved per call: ``utils.fast_safe_load`` is the parse seam callers patch
     with open(path, encoding=encoding) as f:
-        data = fast_safe_load(f)
+        data = utils.fast_safe_load(f)
     with _YAML_FILE_CACHE_LOCK:
         _YAML_FILE_CACHE[key] = (sig, data)
     return data

@@ -821,6 +821,14 @@ def _prewarm_before_runtime_lock(config=None) -> None:
             importlib.import_module("hermes_cli.web_server")
     except (Exception, SystemExit):  # the dashboard exits at import when it cannot load; the boot reports it
         logger.debug("Prewarm dashboard import failed", exc_info=True)
+    try:
+        # What the last owner imported (its turns, API server and plugins too) and the state its first
+        # turns built: the takeover then pays for none of it (gateway.standby_warm).
+        from gateway import standby_warm
+        from gateway.run import get_hermes_home
+        logger.debug("Standby warmed %s", standby_warm.warm_standby(get_hermes_home(), config))
+    except (Exception, SystemExit):
+        logger.debug("Standby warm failed", exc_info=True)
 
 
 def _prebind_api_listener(config) -> None:
@@ -1411,6 +1419,12 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
             runner._start_systemd_watchdog()
+            if lock_wait_s > 0:
+                # A standby replaces this gateway one day: record what it should import before it does.
+                from gateway.standby_warm import start_warm_module_recorder
+                from gateway.run import _best_effort, get_hermes_home
+                _best_effort(lambda: start_warm_module_recorder(get_hermes_home()),
+                             "Warm module recorder did not start: %s")
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
                 arm_unmanaged_idle_exit(runner)
