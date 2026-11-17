@@ -1891,8 +1891,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         while True:
             await asyncio.sleep(retry_interval)
             session = process_registry.get(session_id)
-            if session is None:
-                break
+            if session is None or getattr(session, "_carry_relay", ""):
+                break  # gone, or relayed to the next gateway, which reports it (gateway.restart_turn_handoff_per_turn)
             surface = should_surface_notification({
                 "owner_task_id": getattr(session, "owner_task_id", ""),
                 "task_id": getattr(session, "task_id", ""),

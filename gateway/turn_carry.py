@@ -11,7 +11,9 @@ The old gateway (the *carrier*), at the restart:
 * asks every running turn to stop at its next step boundary, hands a turn parked on its own clarify or
   approval over at once (0131's withdraw), closes admission and asks the tool workers of the running turns to
   yield (a foreground terminal command moves to the background, so the process handoff takes it along);
-* hands background subagents and processes over as a restart stop does, stops cron, and records itself as
+* hands background subagents and processes over as a restart stop does (while a carried turn runs a tool call,
+  each process goes to the next gateway at once and this gateway only relays its output, exit and kill until the
+  real handoff, ``tools/process_registry_relay.py``), stops cron, and records itself as
   the carrier of its claims in state.db (``runtime.begin_turn_carry``, its runtime epoch and turns) and
   holds ``$HERMES_HOME/.turn-carry.lock`` (flock) for the rest of its life;
 * then releases the profile (PID file, lock, host role, socket tickets) and relays its listeners to the next
@@ -41,6 +43,7 @@ The next gateway:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -199,6 +202,11 @@ class _Carry:
         # the carried turns' foreground commands use stay open here.
         self.processes_handed = asyncio.Event()
         self.processes_deferred = False
+        # Processes relayed to the next gateway before the real handoff (tools/process_registry_relay.py), and
+        # whether the next gateway was told to reattach them.
+        self.relayed: set[str] = set()
+        self.relay_announced = False
+        self.relay_checked = 0.0
 
 
 def _platform(turn) -> str:
@@ -321,17 +329,55 @@ def _in_tool_round(carry) -> bool:
     return any(aid not in carry.done and getattr(t.agent, "_executing_tools", False) for aid, t in carry.turns.items())
 
 
+# How often a busy carrier looks for background processes to relay (new ones, or one a tool call stopped waiting on).
+RELAY_CHECK_S = 0.5
+
+
+def relay_dir(home, epoch) -> Path:
+    return Path(home) / RELAY_DIR / f"{int(epoch)}.proc"
+
+
+async def _relay_processes(carry) -> None:
+    """While the real handoff waits: every background process no tool call here waits on becomes the next gateway's
+    at once, and this gateway only relays its output, exit and kill (``ProcessRelayMixin``)."""
+    if time.monotonic() - carry.relay_checked < RELAY_CHECK_S:
+        return
+    carry.relay_checked = time.monotonic()
+    from tools.process_registry_restart_handoff import configured_handoff_backends
+    try:
+        from tools.process_registry import process_registry
+        backends = configured_handoff_backends()
+        relayed = await asyncio.to_thread(process_registry.relay_to_successor, relay_dir(carry.home, carry.epoch),
+                                          str(lock_path(carry.home)), backends) if backends else []
+    except Exception:
+        logger.warning("Relay of the background processes to the next gateway failed", exc_info=True)
+        return
+    if relayed:
+        carry.relayed.update(relayed)
+        carry.relay_announced = False
+    _announce_relay(carry)
+
+
+def _announce_relay(carry) -> None:
+    if carry.relayed and not carry.relay_announced and carry.events is not None:
+        carry.relay_announced = True
+        # The next gateway reattaches them (the relay kind) and adopts the subagents that wait on them.
+        _write_frame(carry, {"type": PROCESSES_HANDED, "session_id": ""})
+
+
 async def _hand_off_processes_when_idle(carry) -> bool:
     """Hand the background processes (``terminal.process_handoff_backends``) to the next gateway, unless a carried
     turn is in a tool round: its foreground command may run on a device whose one connection the handoff closes.
-    The carry loop retries at each poll. True once handed off (or nothing was to hand off)."""
+    Until then each process is relayed to the next gateway (``_relay_processes``). The carry loop retries at each
+    poll. True once handed off (or nothing was to hand off)."""
     if carry.processes_handed.is_set():
         return True
     if _in_tool_round(carry) and time.monotonic() < carry.started + ceiling_seconds(carry.runner):
         if not carry.processes_deferred:
             carry.processes_deferred = True
-            logger.info("Restart: background processes go to the next gateway once the carried turns' tool calls "
-                        "end (gateway.restart_turn_handoff_per_turn)")
+            logger.info("Restart: background processes are relayed to the next gateway and handed over once the "
+                        "carried turns' tool calls end (gateway.restart_turn_handoff_per_turn)")
+        await _relay_processes(carry)
         return False
     from gateway.run_shutdown import GatewayShutdownMixin
     try:
@@ -394,6 +440,8 @@ async def _record(carry) -> None:
         # Handed before the release: the next gateway adopts the handed-off subagents once it reads this frame
         # (``defers_delegations``), after the processes they wait on were reattached.
         _write_frame(carry, {"type": PROCESSES_HANDED, "session_id": ""})
+        carry.relay_announced = True
+    _announce_relay(carry)
     record = {"pid": os.getpid(), "since": time.time(),
               "turns": {aid: {"session_id": t.session_id, "generation": t.generation}
                         for aid, t in carry.turns.items()}}
@@ -1061,6 +1109,8 @@ async def _finish(remote: _Remote) -> None:
             logger.debug("Schedule after the carrier left failed", exc_info=True)
     await _reattach_processes(runner)
     _adopt_delegations()
+    with contextlib.suppress(OSError):
+        relay_dir(remote.home, remote.epoch).rmdir()  # once its relayed processes were read (they remove their files)
     await asyncio.to_thread(authority_persistence(authority).runtime.end_turn_carry, epoch=remote.epoch)
     for path in (events_path(remote.home, remote.epoch), control_path(remote.home, remote.epoch)):
         path.unlink(missing_ok=True)

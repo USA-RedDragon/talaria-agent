@@ -39,6 +39,7 @@ from tools.process_registry_notifications import (
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
 from tools.process_registry_restart_handoff import ProcessHandoffMixin
+from tools.process_registry_relay import ProcessRelayMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
@@ -602,6 +603,11 @@ class ProcessSession:
     env_offset: int = 0
     reattach: dict = field(default_factory=dict)
     handed_off: bool = False                    # handed to the next gateway: never finished here
+    # gateway.restart_turn_handoff_per_turn (tools/process_registry_relay.py): the relay directory of a process the
+    # carrier only relays (it is the next gateway's), and of one the next gateway reads from the carrier's relay.
+    _carry_relay: str = field(default="", repr=False)
+    _relay_in: str = field(default="", repr=False)
+    _relay_lock: str = field(default="", repr=False)
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
     _heartbeat_seq: int = field(default=0, repr=False)
@@ -719,7 +725,7 @@ def _last_line_int(output: str) -> Optional[int]:
 
 
 class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin,
-                      ProcessEnvScopeMixin, ProcessHandoffMixin):
+                      ProcessEnvScopeMixin, ProcessHandoffMixin, ProcessRelayMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -768,6 +774,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._relay_init()
 
     # ── heartbeat ───────────────────────────────────────────────────────────
     def arm_heartbeat(self, session: ProcessSession, seconds: int) -> int:
@@ -797,7 +804,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             now = time.time()
             with self._lock:
                 due = [s for s in self._running.values()
-                       if s.heartbeat_seconds > 0 and not s.exited and not s.handed_off
+                       if s.heartbeat_seconds > 0 and not s.exited and not s.handed_off and not s._carry_relay
                        and now - s._heartbeat_last >= s.heartbeat_seconds]
             for session in due:
                 self._emit_heartbeat(session, now)
@@ -850,8 +857,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         window, a match inside the window is one strike, WATCH_STRIKE_LIMIT consecutive
         strikes or WATCH_LIFETIME_MAX_HITS total deliveries disable watching and
         promote the session to notify_on_complete."""
-        if not session.watch_patterns or session._watch_disabled:
-            return
+        if not session.watch_patterns or session._watch_disabled or session._carry_relay:
+            return  # a relayed process's matches are the next gateway's to report
         # Late chunks after the reader declared exit are post-exit noise; dropping them
         # avoids stale notifications minutes after the process ended.
         if session.exited:
@@ -1644,7 +1651,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
         self._release_finished_handles(session)
         self._write_checkpoint()
-        if was_running and session.notify_on_complete:
+        if was_running and session.notify_on_complete and not session._carry_relay:
             notification = {
                 "type": "completion",
                 "session_id": session.id,
@@ -2152,6 +2159,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        # Held by the tool call that waits on it (a per-turn restart relays it once the wait returns).
+        self.note_sync_wait(session_id, 1)
+        try:
+            return self._wait_loop(session_id, session, effective_timeout, timeout_note, release)
+        finally:
+            self.note_sync_wait(session_id, -1)
+
+    def _wait_loop(self, session_id, session, effective_timeout, timeout_note, release) -> dict:
+        from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
         deadline = time.monotonic() + effective_timeout
         while time.monotonic() < deadline:
             session = self._refresh_detached_session(session)
@@ -2227,6 +2243,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session.handed_off:
             return {"status": "handed_off", "session_id": session.id,
                     "error": "The process was handed to the next gateway; stop it there."}
+        if session._relay_in and not session.exited:
+            if consume_output:
+                self._completion_consumed.add(session_id)
+            refused = self._relay_kill(session)
+            if refused is not None:
+                return refused
+            with session._lock:
+                status = "killed" if session.completion_reason == "killed" else "already_exited"
+                return {**self._exit_snapshot(session, status), "session_id": session.id}
         if session.exited:
             # A double-forked descendant may still be alive in the systemd scope even
             # though the main process exited — stop the scope to reap survivors.
@@ -2647,6 +2672,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 s for s in (*self._running.values(), *self._finished.values())
                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
                 and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending) and not s.handed_off
+                and not s._carry_relay  # the next gateway's process now; it stops it through the relay
                 and not (lifecycle and s.persist_on_release)
             ]
         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]

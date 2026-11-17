@@ -34,10 +34,13 @@ class ProcessCheckpointMixin:
         try:
             with self._lock:
                 entries = []
-                for s in self._running.values():
+                # A relayed process that ended here stays listed while this carrier lives: the next gateway that
+                # has not reattached it yet reads its exit from the relay (tools/process_registry_relay.py).
+                relayed_done = [s for s in self._finished.values() if s._carry_relay and not s.handed_off]
+                for s in (*self._running.values(), *relayed_done):
                     # A hosted agent's process is not this host's to persist: its record (command,
                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
-                    if s.exited or s.sandbox_key:
+                    if (s.exited and not s._carry_relay) or s.sandbox_key:
                         continue
                     # Backfill the start time so recovery can detect PID recycling
                     # even for sessions spawned before this field existed.
@@ -78,7 +81,9 @@ class ProcessCheckpointMixin:
             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return []
+        from tools.process_registry_relay import stale_relay
         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
+                and not stale_relay(entry)
                 and (entry.get("reattach")
                      or ((log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
                          and (_exit_path(log).exists() or self._detached_host_fate(
@@ -114,6 +119,9 @@ class ProcessCheckpointMixin:
             if already_tracked:
                 continue
             if entry.get("reattach"):
+                from tools.process_registry_relay import stale_relay
+                if stale_relay(entry):
+                    continue  # a relay a gateway already settled
                 # Handed off by the last gateway's graceful restart (terminal.process_handoff_backends).
                 if self.reattach_from_checkpoint(entry):
                     recovered += 1

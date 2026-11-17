@@ -24,6 +24,7 @@ HANDOFF_OUTPUT_TAIL_CHARS = 20_000
 # How long a handoff waits for an env poller that is inside a probe to notice it must stop.
 HANDOFF_POLLER_JOIN_SECONDS = 20.0
 ENV_KIND = "env"
+RELAY_KIND = "carry"  # tools/process_registry_relay.py
 
 
 def configured_handoff_backends() -> list[str]:
@@ -81,6 +82,8 @@ class ProcessHandoffMixin:
                 state["total_output_chars"] = session.total_output_chars
                 session.reattach = state
                 session.handed_off = True
+            # A process the next gateway reads through the relay goes on from this state there.
+            self._relay_switch(session, state)
             handed += 1
         for name, provider in providers.items():
             self._call_provider(name, provider, "commit")
@@ -159,6 +162,8 @@ class ProcessHandoffMixin:
         try:
             if kind == ENV_KIND:
                 started = self._reattach_env_session(session, state)
+            elif kind == RELAY_KIND:
+                started = self._reattach_relay_session(session, state)
             else:
                 started = self._reattach_provider_session(session, kind, state)
         except Exception:
