@@ -129,6 +129,27 @@ def _warm_skill_index() -> None:
     _cli_skills()
 
 
+def _warm_contracts() -> None:
+    """Build the validators of the session socket's contract models (``defer_build``): the first resume or
+    create after the takeover checks its params and result against them, and building one on first use runs
+    pydantic's schema generation on the event loop while the takeover's API requests wait for it."""
+    from pydantic import BaseModel
+    from tui_gateway.contracts.registry import CANONICAL_METHODS, EVENTS, METHODS
+    models = []
+    for contract in [*CANONICAL_METHODS.values(), *METHODS.values(), *EVENTS.values()]:
+        for field in ("params", "result", "payload"):
+            model = getattr(contract, field, None)
+            if isinstance(model, type) and issubclass(model, BaseModel) and model not in models:
+                models.append(model)
+    for model in models:
+        if not getattr(model, "__pydantic_complete__", False) or type(
+                getattr(model, "__pydantic_validator__", None)).__name__ == "MockValSer":
+            try:
+                model.model_rebuild()
+            except Exception:
+                logger.debug("Standby warm build of %s failed", model.__name__, exc_info=True)
+
+
 def warm_standby(home, config=None) -> dict:
     """Everything a standby warms beyond the boot imports. Never raises. Under multiplex the turn
     machinery is left to the boot, which warms it in the launch profile's scope."""
@@ -141,7 +162,7 @@ def warm_standby(home, config=None) -> dict:
         result.update(imported=imported, failed=failed)
     except Exception:
         logger.debug("Standby warm imports failed", exc_info=True)
-    steps = [_warm_config, _warm_openai_client, _warm_skill_index]
+    steps = [_warm_config, _warm_openai_client, _warm_skill_index, _warm_contracts]
     if not getattr(config, "multiplex_profiles", False):
         steps.append(_warm_turn_machinery)
     for step in steps:

@@ -1233,6 +1233,20 @@ def runtime_status_pid_is_live(record: Optional[dict[str, Any]]) -> bool:
     return _live_pid_from_record(record) is not None
 
 
+def active_agents_published(raw: Any) -> bool:
+    """True when this process's status snapshot (for the current profile's file) already holds *raw* as its
+    ``active_agents``: a turn-boundary publish of the same count would only deep-copy the snapshot, rebuild its
+    PID record and queue an identical file write, on the event loop, once per tracked mutation."""
+    try:
+        path = _get_runtime_status_path()
+    except Exception:
+        return False
+    with _runtime_status_state_lock:
+        state = _runtime_status_state
+        return (state is not None and _runtime_status_state_path == path
+                and state.get("active_agents") == parse_active_agents(raw))
+
+
 def parse_active_agents(raw: Any) -> int:
     """Coerce ``active_agents`` to a non-negative int; shared by writer and both HTTP readers."""
     try:

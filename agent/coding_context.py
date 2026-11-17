@@ -381,7 +381,7 @@ def resolve_runtime_mode(
     the trailing block so a user can pin workflow rules without editing the shipped brief."""
     resolved_cwd = _resolve_cwd(cwd)
     mode = _coding_mode(config)
-    raw = _agent_config_value(config, "coding_instructions", "", readonly=False)
+    raw = _agent_config_value(config, "coding_instructions", "", readonly=True)  # read only: no deep copy
     items = raw if isinstance(raw, (list, tuple)) else [raw or ""]
     instructions = "\n".join(str(item).strip() for item in items if str(item).strip())
     return RuntimeMode(

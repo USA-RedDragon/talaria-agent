@@ -555,6 +555,14 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         elif (st.st_dev, st.st_ino) != (self._stat_dev, self._stat_ino):
             self._reopen_stream(st)
 
+    def format(self, record: logging.LogRecord) -> str:
+        emitting = getattr(self, "_emitting", None)
+        if emitting is None or emitting[0] is not record:
+            return super().format(record)
+        if emitting[1] is None:
+            self._emitting = (record, super().format(record))
+        return self._emitting[1]
+
     def emit(self, record: logging.LogRecord) -> None:
         self.skipped_missing_dir = False
         # Under this handler's own lock (Handler.handle), which close() also takes: a record that
@@ -574,7 +582,13 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
                 and not os.path.isdir(os.path.dirname(self.baseFilename))):
             self.skipped_missing_dir = True
             return
-        super().emit(record)
+        # BaseRotatingHandler.emit formats the record twice (shouldRollover measures it, then the write);
+        # with the redacting formatter that is twice the regex work per line. One emit formats it once.
+        self._emitting = (record, None)
+        try:
+            super().emit(record)
+        finally:
+            self._emitting = None
         # A record actually reached the file: only now has the destination recovered. Resetting
         # in _open() is wrong — open() succeeds on a device whose write/flush still raise EIO,
         # which re-armed the report and printed the path once per record.

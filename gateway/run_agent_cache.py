@@ -301,7 +301,10 @@ class GatewayAgentCacheMixin:
         would clobber it). Best-effort: a failed write must never disrupt a turn. The running-turn
         set also feeds the day's peak of chats running at once (in memory, see shared_metrics_busy)."""
         from gateway.run import _write_runtime_status_quiet
-        _write_runtime_status_quiet(active_agents=self._active_work_count())
+        from gateway.status import active_agents_published
+        count = self._active_work_count()
+        if not active_agents_published(count):  # most calls (each tracked mutation's end) change nothing
+            _write_runtime_status_quiet(active_agents=count)
         observe_running_chats(key for key, _ in self._running_agent_items())
 
     def _release_running_agent_state(

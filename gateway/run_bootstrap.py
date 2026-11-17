@@ -604,6 +604,15 @@ async def _start_gateway_shutdown_tail(
     except Exception:
         logger.warning("MCP shutdown failed; connections may be left open", exc_info=True)
 
+    # gateway.restart_turn_handoff_per_turn: a carrier's API port relays to the next gateway up to here, so that
+    # clients still routed to it are served and the requests on it finish before the process ends.
+    _mark("tail: API relay")
+    from gateway import turn_carry
+    try:
+        await turn_carry.finish_api_relay(runner)
+    except Exception:
+        logger.warning("The carrier's API relay did not end cleanly", exc_info=True)
+
     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
     return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
@@ -1469,6 +1478,12 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                     if isinstance(exiting, SystemExit):
                         raise exiting from exc
                     raise SystemExit(1) from exc
+                finally:
+                    from gateway import turn_carry
+                    try:
+                        await turn_carry.finish_api_relay(runner)  # when the shutdown tail did not run (it raised)
+                    except Exception:
+                        logger.debug("The carrier's API relay did not end cleanly", exc_info=True)
         finally:
             if _planned_stop_watcher_stop is not None:
                 _planned_stop_watcher_stop.set()

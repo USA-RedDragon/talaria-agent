@@ -199,6 +199,8 @@ class _Carry:
         self.control_offset = 0
         self.lock_fd = None
         self.api_relay = None
+        self.api_stop = asyncio.Event()  # set when the API port may close (finish_api_relay)
+        self.unready_at = None  # monotonic: the listener relay ended, so this pod's readiness fails from here
         # Set once the background processes went to the next gateway; until then the device connections they and
         # the carried turns' foreground commands use stay open here.
         self.processes_handed = asyncio.Event()
@@ -574,6 +576,11 @@ async def _release(carry) -> None:
             _ready_probe(runner)
         await GatewayShutdownMixin._stop_end_listener_reads(runner, ctx)
         runner._carry_listener_task = asyncio.ensure_future(runner.stop_handover_listener(relay_to))
+        # The listener stops accepting (its health probe too) when its relay window ends, at once without one;
+        # the pod is unready from then, while the connections it kept may still run.
+        window = float(getattr(getattr(runner, "config", None), "restart_listener_relay_seconds", 0) or 0)
+        _mark_unready(carry, time.monotonic() + (window if relay_to is not None else 0.0))
+        runner._carry_listener_task.add_done_callback(lambda _t, _c=carry: _mark_unready(_c))
 
 
 def _successor_listener(runner) -> tuple[str, int] | None:
@@ -743,10 +750,10 @@ async def _stop_api_listening(runner, carry) -> None:
     except Exception:
         logger.warning("API server did not stop accepting before the carry", exc_info=True)
     if sock is not None:
-        from gateway.listener_relay import relay_listener
+        from gateway.listener_relay import relay_api_listener
         sock.setblocking(False)
-        carry.api_relay = asyncio.ensure_future(relay_listener(sock, _api_target, ceiling_seconds(runner),
-                                                               connect_timeout=API_FORWARD_CONNECT_S))
+        carry.api_relay = asyncio.ensure_future(relay_api_listener(
+            sock, _api_target, carry.api_stop, connect_timeout=API_FORWARD_CONNECT_S, drain_seconds=API_DRAIN_S))
         logger.info("API port relays new connections to the next gateway at %s:%d", *_api_target)
 
 
@@ -757,6 +764,11 @@ _carrying = False
 API_RELEASE_WAIT_S = 30.0
 # How long a forwarded API request waits for the next gateway's API server to listen.
 API_FORWARD_CONNECT_S = 30.0
+# The API port closes this long after the listener relay ended (the pod's readiness fails from there): two failed
+# probes a second apart and the endpoint update, with room to spare (finish_api_relay).
+API_ENDPOINTS_MARGIN_S = 10.0
+# Then each relayed request in flight gets up to this long to finish (the relay timeouts are 30 s).
+API_DRAIN_S = 30.0
 _HOP_HEADERS = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                           "transfer-encoding", "upgrade", "host", "content-length"})
 
@@ -901,9 +913,46 @@ async def _carry_turns(carry) -> None:
             await listener
         except Exception:
             logger.debug("Listener relay ended with an error", exc_info=True)
-    if carry.api_relay is not None:
-        carry.api_relay.cancel()
-        await asyncio.gather(carry.api_relay, return_exceptions=True)
+    # The API port relays on through the stop, up to the end of the process (finish_api_relay).
+    _mark_unready(carry)
+
+
+def _mark_unready(carry, at: float | None = None) -> None:
+    """From *at* (monotonic, default now) on, this pod's readiness probe fails: the earliest time given wins."""
+    at = time.monotonic() if at is None else at
+    if carry.unready_at is None or at < carry.unready_at:
+        carry.unready_at = at
+
+
+async def finish_api_relay(runner) -> None:
+    """The last step of a carrier's process (``gateway.restart_turn_handoff_per_turn``): close the API port that
+    relays to the next gateway and let the requests in flight on it finish (``listener_relay.relay_api_listener``).
+
+    Not before :data:`API_ENDPOINTS_MARGIN_S` past the moment the listener stopped accepting (the end of its relay
+    window): the pod's readiness probe on the listener fails from then, and a load balancer (the Service) stops
+    sending it new connections only a probe period or two and an endpoint update later. Clients in this process's
+    container (a tool's ``curl``, a ``kubectl exec``) reach the port up to here and end with it; where the gateway
+    is the pod's sidecar, the other containers stopped before it exits, so no client in the pod outlives the port."""
+    carry = getattr(runner, "_turn_carry", None)
+    relay = getattr(carry, "api_relay", None)
+    if not isinstance(relay, asyncio.Future):
+        return
+    carry.api_relay = None
+    if not relay.done():
+        since = carry.unready_at if carry.unready_at is not None else time.monotonic()
+        wait = since + API_ENDPOINTS_MARGIN_S - time.monotonic()
+        if wait > 0:
+            logger.info("API port relays %.0fs more before it closes (the Service may still route here)", wait)
+            await asyncio.sleep(wait)
+        carry.api_stop.set()
+    try:
+        relayed, unrelayed = await asyncio.wait_for(asyncio.shield(relay), API_DRAIN_S + 5.0)
+        logger.info("API port closed: it relayed %d connection(s) to the next gateway (%d not reached)",
+                    relayed, unrelayed)
+    except Exception:
+        relay.cancel()
+        await asyncio.gather(relay, return_exceptions=True)
+        logger.debug("API relay ended with an error", exc_info=True)
 
 
 def _end_kept_sockets(runner, now: bool = False) -> None:
