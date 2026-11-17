@@ -1603,13 +1603,16 @@ _LOGIN_GRANT_STR_KEYS = ("device_id", "device_name", "host", "method", "existing
 _LOGIN_GRANT_STR_MAX = 256
 _LOGIN_GRANT_METHODS_MAX = 12
 _LOGIN_GRANT_METHOD_MAX = 80
+_LOGIN_GRANT_POST_HOSTS_MAX = 4
+_LOGIN_GRANT_POST_HOST_MAX = 253
 
 
 def sanitize_login_grant(raw) -> dict:
     """The sign-in grant request of a plugin approval, cut down to what a card may show: only the keys
     ``device_id``, ``device_name``, ``host``, ``method``, ``existing``, ``job_id`` (strings, at most 256
     characters), ``saved_logins`` (an int, -1 when unknown) and ``methods`` (at most 12 strings of at most
-    80 characters). Anything else, or a value of another type, is dropped. Always a dict."""
+    80 characters) and ``post_hosts`` (at most 4 strings of at most 253 characters: the extra hosts a sign-in
+    posts credentials to). Anything else, or a value of another type, is dropped. Always a dict."""
     raw = raw if isinstance(raw, dict) else {}
     out: dict = {}
     for key in _LOGIN_GRANT_STR_KEYS:
@@ -1623,6 +1626,10 @@ def sanitize_login_grant(raw) -> dict:
     if isinstance(methods, (list, tuple)):
         out["methods"] = [m[:_LOGIN_GRANT_METHOD_MAX] for m in methods
                           if isinstance(m, str)][:_LOGIN_GRANT_METHODS_MAX]
+    post_hosts = raw.get("post_hosts")
+    if isinstance(post_hosts, (list, tuple)):
+        out["post_hosts"] = [h[:_LOGIN_GRANT_POST_HOST_MAX] for h in post_hosts
+                             if isinstance(h, str)][:_LOGIN_GRANT_POST_HOSTS_MAX]
     return out
 
 
