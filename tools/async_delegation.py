@@ -271,6 +271,16 @@ def _owner_liveness() -> Optional[Callable[[Any, Any], bool]]:
     return alive
 
 
+def _live_carrier_pid() -> Optional[int]:
+    """``gateway.restart_turn_handoff_per_turn``: the pid of the previous gateway while it still carries its turns.
+    It may run in another pod whose pids this process cannot see, so its units are not read as abandoned."""
+    try:
+        from gateway.turn_carry import live_carrier_pid
+        return live_carrier_pid(get_hermes_home())
+    except Exception:
+        return None
+
+
 def recover_abandoned_delegations() -> int:
     """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
     recorded (``record_unit_child``) are replayed with their real results."""
@@ -278,6 +288,12 @@ def recover_abandoned_delegations() -> int:
     alive = _owner_liveness()
     if alive is None:
         return 0
+    # gateway.restart_turn_handoff_per_turn: a carrier that released the profile but still runs its turns keeps
+    # its units (a subagent waiting on its process included): they are not abandoned.
+    carrier = _live_carrier_pid()
+    if carrier is not None:
+        owner_alive = alive
+        alive = lambda pid, started: owner_alive(pid, started) or pid == carrier
     if not _ledger_exists():
         return 0  # nothing to recover; a recovery must not create the ledger
     from tools.delegate_tool_resumable import _limits, recovered_records, recovery_plan, subagent_recoveries

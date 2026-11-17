@@ -1614,6 +1614,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Offer completions whose owner process died while this gateway runs (#97202): the launch
         ledger in the launch scope, each served secondary under its own. Startup replay only covers
         owners that were already gone when the gateway started."""
+        from gateway import turn_carry
+        if turn_carry.released():
+            # gateway.restart_turn_handoff_per_turn: the ledger is the next gateway's. From here (perhaps another
+            # pod) its pid reads as dead, so a sweep would settle the subagents it adopted as "owner exited".
+            return
         from tools.async_delegation import sweep_orphaned_completions
         from tools.process_registry import process_registry as _pr
         sweep = lambda: sweep_orphaned_completions(_pr.completion_queue)
