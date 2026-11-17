@@ -33,6 +33,15 @@ DRAIN_S = 5.0
 CLOSE_BOUNDARY_S = 2.0
 # A server's close frame with code 1012 (service restart): the client reconnects, now to the successor.
 SERVICE_RESTART_CLOSE = b"\x88\x02\x03\xf4"
+# A server's close frame with code 1001 (going away), for a relayed WebSocket other than the gateway's own session
+# socket: a device's exec leg (``/api/plugins/device/ws``) parks its commands on 1001 and resumes them on the next
+# gateway, while 1012 makes the device kill them.
+GOING_AWAY_CLOSE = b"\x88\x02\x03\xe9"
+# The session socket path, whose clients (the hub, the TUI) reconnect at once on 1012.
+SESSION_SOCKET_PATH = b"/api/ws"
+# With *idle_until* (gateway.restart_turn_handoff_per_turn): a relayed session socket still open when the window ends
+# closes once the successor sent it no data frame for this long.
+IDLE_CLOSE_S = 2.0
 # The close frame goes out this long after the other relayed connections were cut, so a client that
 # reconnects at once does not reuse a pooled HTTP connection of the relay that is being cut.
 CLOSE_DELAY_S = 0.5
@@ -68,8 +77,17 @@ def standby_listener_record(home) -> dict | None:
 def successor_target(marker: Path) -> tuple[str, int] | None:
     """The address to relay to, from the standby marker at *marker*: None without a standby, for one
     in this network namespace, or for a loopback address (this namespace's own)."""
+    return _marker_target(marker, "listener")
+
+
+def successor_api_target(marker: Path) -> tuple[str, int] | None:
+    """:func:`successor_target` for the API port the standby opened (``gateway.restart_turn_handoff_per_turn``)."""
+    return _marker_target(marker, "api")
+
+
+def _marker_target(marker: Path, key: str) -> tuple[str, int] | None:
     try:
-        record = json.loads(Path(marker).read_text(encoding="utf-8")).get("listener")
+        record = json.loads(Path(marker).read_text(encoding="utf-8")).get(key)
         host, port, netns = str(record["host"]), int(record["port"]), record["netns"]
         loopback = ipaddress.ip_address(host).is_loopback
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -101,6 +119,7 @@ class _ServerFrames:
         self.websocket: bool | None = None  # None while the head is still arriving
         self._partial = bytearray()  # the start of a frame whose header is incomplete
         self._skip = 0  # bytes of the current frame still to come
+        self.data_frames = 0  # text, binary and continuation frames seen (pings and pongs are not activity)
 
     @property
     def between_frames(self) -> bool:
@@ -133,6 +152,8 @@ class _ServerFrames:
                 total = _frame_length(self._partial)
                 if total is None:
                     break
+                if self._partial[0] & 0x0F < 0x8:
+                    self.data_frames += 1
                 if len(self._partial) >= total:
                     del self._partial[:total]
                     continue
@@ -159,24 +180,58 @@ def _frame_length(buf) -> int | None:
     return header + size
 
 
+async def _pipe_from_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, request: dict) -> None:
+    """:func:`_pipe` that notes the path of the client's request line in ``request["path"]``."""
+    head = bytearray()
+    try:
+        while data := await reader.read(65536):
+            if "path" not in request:
+                head += data
+                if b"\r\n" in head or len(head) > _HEAD_LIMIT:
+                    parts = bytes(head[:head.find(b"\r\n")]).split()
+                    request["path"] = parts[1].split(b"?", 1)[0] if len(parts) > 1 else b""
+                    head.clear()
+            writer.write(data)
+            await writer.drain()
+        if writer.can_write_eof():
+            writer.write_eof()
+    except (OSError, RuntimeError):
+        pass
+
+
+def _close_frame(request: dict) -> bytes:
+    return SERVICE_RESTART_CLOSE if request.get("path") == SESSION_SOCKET_PATH else GOING_AWAY_CLOSE
+
+
 async def _pipe_to_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                          closing: asyncio.Event) -> None:
+                          closing: asyncio.Event, request: dict | None = None,
+                          idle_until: float | None = None) -> None:
     """The successor-to-client half of a relay that ends a WebSocket cleanly: once *closing* is set other
-    connections are cut, and a WebSocket gets a close frame (1012) :data:`CLOSE_DELAY_S` later, between
-    two frames."""
+    connections are cut, and a WebSocket gets a close frame :data:`CLOSE_DELAY_S` later, between two frames:
+    1012 (service restart) on the session socket, 1001 (going away) on any other. With *idle_until* (loop time)
+    a session socket closes only once the successor sent it no data frame for :data:`IDLE_CLOSE_S`, up to then."""
     frames = _ServerFrames()
     loop = asyncio.get_running_loop()
     boundary_deadline = None
     close_at = None
+    request = {} if request is None else request
+    last_frames, last_active = 0, loop.time()
     try:
         while True:
+            if frames.data_frames != last_frames:
+                last_frames, last_active = frames.data_frames, loop.time()
             if closing.is_set():
                 if frames.websocket is not True:
                     return
                 close_at = close_at or loop.time() + CLOSE_DELAY_S
+                session = request.get("path") == SESSION_SOCKET_PATH
+                if (idle_until is not None and session and loop.time() < idle_until
+                        and loop.time() - last_active < IDLE_CLOSE_S):
+                    # Busy: keep relaying; look again once it may have gone idle.
+                    close_at = max(close_at, min(idle_until, last_active + IDLE_CLOSE_S))
                 if loop.time() >= close_at:  # until then it keeps relaying
                     if frames.between_frames:
-                        writer.write(SERVICE_RESTART_CLOSE)
+                        writer.write(_close_frame(request))
                         await writer.drain()
                         return
                     boundary_deadline = boundary_deadline or loop.time() + CLOSE_BOUNDARY_S
@@ -214,7 +269,7 @@ async def _pipe_to_client(reader: asyncio.StreamReader, writer: asyncio.StreamWr
 
 
 async def _relay_connection(reader, writer, target, connect_deadline: float,
-                            closing: asyncio.Event | None = None) -> bool:
+                            closing: asyncio.Event | None = None, idle_until: float | None = None) -> bool:
     """Relay one accepted connection to *target*; False when the successor never listened in time.
     With *closing*, a relayed WebSocket ends with a close frame once it is set (see :func:`relay_listener`)."""
     loop = asyncio.get_running_loop()
@@ -232,8 +287,10 @@ async def _relay_connection(reader, writer, target, connect_deadline: float,
             if closing is None:
                 await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
             else:
-                to_upstream = asyncio.ensure_future(_pipe(reader, upstream_writer))
-                to_client = asyncio.ensure_future(_pipe_to_client(upstream_reader, writer, closing))
+                request: dict = {}
+                to_upstream = asyncio.ensure_future(_pipe_from_client(reader, upstream_writer, request))
+                to_client = asyncio.ensure_future(_pipe_to_client(upstream_reader, writer, closing, request,
+                                                                  idle_until))
                 try:
                     await to_client  # the client's half ends with it: the close was sent, or a side ended
                 finally:
@@ -247,7 +304,8 @@ async def _relay_connection(reader, writer, target, connect_deadline: float,
 
 
 async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: float, *,
-                         close_sockets: bool = False) -> tuple[int, int]:
+                         close_sockets: bool = False, idle_until: float | None = None,
+                         connect_timeout: float | None = None) -> tuple[int, int]:
     """Accept on the listening *sock* for *seconds* and relay each connection to *target*; then close
     it, give the open relays :data:`DRAIN_S` and cut the rest. Returns ``(relayed, unrelayed)``:
     connections that reached the successor and those that did not.
@@ -255,7 +313,12 @@ async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: 
     With *close_sockets* (``gateway.restart_listener_relay_close_sockets``) a relayed WebSocket still
     open when the window ends gets a close frame with code 1012 (service restart) between two of the
     successor's frames instead of a cut connection, so its client reconnects at once, now straight to
-    the successor."""
+    the successor. A WebSocket other than the session socket gets 1001 (going away) instead.
+
+    With *idle_until* (loop time, ``gateway.restart_turn_handoff_per_turn``) a relayed session socket open when the
+    window ends is closed only once idle (:data:`IDLE_CLOSE_S` without a data frame from the successor), up to then:
+    its client's reconnect then shows no pause. With *connect_timeout* each connection waits at most that long for
+    the successor to accept it, instead of up to the end of the window."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
     tasks: set[asyncio.Task] = set()
@@ -265,8 +328,12 @@ async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: 
     async def handle(reader, writer):
         task = asyncio.current_task()
         tasks.add(task)
+        connect_deadline = deadline + DRAIN_S
+        if connect_timeout is not None:
+            connect_deadline = min(connect_deadline, loop.time() + connect_timeout)
         try:
-            counts[0 if await _relay_connection(reader, writer, target, deadline + DRAIN_S, closing) else 1] += 1
+            relayed = await _relay_connection(reader, writer, target, connect_deadline, closing, idle_until)
+            counts[0 if relayed else 1] += 1
         except Exception:
             counts[1] += 1
             logger.debug("Listener relay connection failed", exc_info=True)
@@ -283,6 +350,8 @@ async def relay_listener(sock: socket.socket, target: tuple[str, int], seconds: 
         if tasks:
             # A WebSocket finishing its frame before the close may take up to CLOSE_BOUNDARY_S.
             drain = DRAIN_S if closing is None else max(DRAIN_S, CLOSE_DELAY_S + CLOSE_BOUNDARY_S + 0.5)
+            if closing is not None and idle_until is not None:
+                drain = max(drain, idle_until - loop.time() + CLOSE_BOUNDARY_S + 0.5)
             _done, pending = await asyncio.wait(set(tasks), timeout=drain)
             for task in pending:
                 task.cancel()

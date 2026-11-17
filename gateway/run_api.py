@@ -432,16 +432,21 @@ async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
 
 
 async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], seconds: float, *,
-                            keep_connections: bool = False, close_sockets: bool = False) -> tuple[int, int]:
+                            keep_connections: bool = False, close_sockets: bool = False,
+                            keep_until=None, idle_until: float | None = None) -> tuple[int, int]:
     """``gateway.restart_listener_relay_seconds``: stop serving on the listener but keep its socket
     open, so connections that arrive meanwhile wait in its backlog, then relay what it accepts to the
     successor at *target* for *seconds* (``gateway.listener_relay.relay_listener``).
 
     With *keep_connections* (``gateway.restart_listener_hold_seconds``) the listener only stops
     accepting: the connections it has keep running, forwarding their held and later requests to the
-    successor, and the server stops once the relay window is over."""
+    successor, and the server stops once the relay window is over and *keep_until* (an awaitable, see
+    :func:`stop_accepting_until`) completed. *idle_until* (loop time): relayed WebSockets still open when the
+    window ends are closed once idle, up to then (``listener_relay.relay_listener``)."""
     from gateway.listener_relay import relay_listener
     closing = {"close_sockets": True} if close_sockets else {}  # gateway.restart_listener_relay_close_sockets
+    if idle_until is not None:
+        closing["idle_until"] = idle_until
     sock = handle.socket.dup()
     if keep_connections:
         try:
@@ -453,6 +458,8 @@ async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], s
         try:
             return await relay_listener(sock, target, seconds, **closing)
         finally:
+            if keep_until is not None:
+                await keep_until
             await stop_gateway_api(handle)
     try:
         await stop_gateway_api(handle)
@@ -460,6 +467,17 @@ async def relay_gateway_api(handle: GatewayAPIHandle, target: tuple[str, int], s
         sock.close()
         raise
     return await relay_listener(sock, target, seconds, **closing)
+
+
+async def stop_accepting_until(handle: GatewayAPIHandle, keep_until) -> None:
+    """Stop accepting on the listener, let its connections run until *keep_until* completed, then stop it
+    (``gateway.restart_turn_handoff_per_turn``: a carrier's device connections outlive the release)."""
+    for server in list(getattr(handle.server, "servers", None) or ()):
+        server.close()
+    try:
+        await keep_until
+    finally:
+        await stop_gateway_api(handle)
 
 
 def seal_gateway_api(handle: GatewayAPIHandle) -> None:
@@ -473,9 +491,18 @@ def seal_gateway_api(handle: GatewayAPIHandle) -> None:
     from gateway.drain_control import restart_hold_configured
     hold = restart_hold_configured(getattr(handle.api, "runner", None))
     state = getattr(handle.server, "server_state", None)
+    from gateway import turn_carry
+    carrying = turn_carry.carrying(getattr(handle.api, "runner", None))
     for connection in list(getattr(state, "connections", ())):
         scope = getattr(connection, "scope", None) or {}
+        if carrying and turn_carry.keeps_socket(handle.api.runner, scope):
+            continue  # a device connection a carried turn's command or a background process still uses
         parked = scope.get(PARKED_SCOPE_KEY)
+        if parked is not None and carrying and scope.get(KEPT_SCOPE_KEY) is not None:
+            # The carried turns' frames keep reaching this client without a pause (gateway.restart_turn_handoff_per_turn).
+            scope[KEPT_SCOPE_KEY].set()
+            handle.api.keep_until_idle(scope)
+            continue
         if parked is not None:
             # gateway.restart_socket_close_delay_seconds: the socket's session ends now, as it would
             # here, but its connection stays open until the successor is ready.
@@ -508,6 +535,16 @@ async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float
     runner._listener_handover = HANDOVER_HEALTH
     # Held requests do not use the stores; they wait for the successor.
     tasks = set(getattr(handle.api, "inflight", ()) or ()) - set(getattr(handle.api, "held", ()) or ())
+    from gateway import turn_carry
+    if turn_carry.carrying(runner):
+        # A carrier's device sockets and kept Webapp sockets run on (gateway.restart_turn_handoff_per_turn).
+        scopes = getattr(handle.api, "scopes", None) or {}
+
+        def kept(task) -> bool:
+            scope = scopes.get(task) or {}
+            kept_socket = scope.get(KEPT_SCOPE_KEY)
+            return turn_carry.keeps_socket(runner, scope) or (kept_socket is not None and kept_socket.is_set())
+        tasks = {task for task in tasks if not kept(task)}
     if tasks:
         _done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
         for task in pending:
@@ -547,6 +584,15 @@ HELD_SCOPE_KEY = 'hermes.listener_held'
 #: ``gateway.restart_socket_close_delay_seconds``: the scope of a Webapp socket kept through the restart
 #: wait carries the event that ends its session where the stop would close its connection.
 PARKED_SCOPE_KEY = 'hermes.socket_parked'
+#: ``gateway.restart_turn_handoff_per_turn``: set when a carrier keeps a parked socket's session past the seal.
+KEPT_SCOPE_KEY = 'hermes.socket_kept'
+#: ``[loop time]`` of the last frame a kept socket sent its client.
+KEPT_SENT_KEY = 'hermes.socket_kept_sent'
+#: Set when the client of a kept socket sent a request (it is answered on its next connection).
+KEPT_ASKED_KEY = 'hermes.socket_kept_asked'
+#: A kept socket ends once it sent nothing for this long (after the next gateway is ready): its client reconnects
+#: between two of its frames, so the carried turns it shows do not pause.
+KEPT_IDLE_S = 1.5
 #: Close codes of a socket that ends because its gateway goes away; a parked socket sends 1012 for them.
 _RESTART_CLOSE_CODES = frozenset({1000, 1001, 1012, 1013})
 _READY_POLL_S = 0.05
@@ -570,7 +616,10 @@ async def await_successor_ready(target, deadline: float) -> bool:
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port),
                                                     max(0.01, min(1.0, deadline - loop.time())))
-            writer.write(b'GET /api/health HTTP/1.1\r\nHost: successor\r\nConnection: close\r\n\r\n')
+            # The address dialed as the Host: a loopback listener refuses any other name (400), and the
+            # carrier's same-namespace probe (gateway.restart_turn_handoff_per_turn) dials one.
+            authority = f'[{host}]:{port}' if ':' in str(host) else f'{host}:{port}'
+            writer.write(f'GET /api/health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n'.encode())
             await writer.drain()
             status = await asyncio.wait_for(reader.readline(), max(0.01, deadline - loop.time()))
             if status.split(b' ')[1:2] == [b'200']:
@@ -626,6 +675,15 @@ class GatewayRuntimeAPI:
         self.app, self.runner, self.web_app = app, runner, web_app
         #: Tasks of the requests in progress (``end_gateway_api_reads`` waits for them).
         self.inflight: set = set()
+        #: The scope of each request in progress (``gateway.restart_turn_handoff_per_turn``: a carrier keeps its
+        #: device plugin sockets through the seal until its processes were handed over).
+        self.scopes: dict = {}
+        #: ``gateway.restart_turn_handoff_per_turn``: where to ask whether the next gateway is ready when no
+        #: relay target is known (it binds this listener's own address in this network namespace).
+        self.ready_probe = None
+        self.kept_endings: set = set()
+        self._kept_tasks: set = set()
+        self.kept_release = asyncio.Event()
         #: Set by :func:`seal_gateway_api`: only a restart stop's handover reads are served.
         self.sealed = False
         #: ``gateway.restart_listener_hold_seconds``: tasks of the requests held for the successor,
@@ -642,10 +700,12 @@ class GatewayRuntimeAPI:
     async def __call__(self, scope, receive, send):
         task = asyncio.current_task()
         self.inflight.add(task)
+        self.scopes[task] = scope
         try:
             return await self._call(scope, receive, send)
         finally:
             self.inflight.discard(task)
+            self.scopes.pop(task, None)
 
     def forward_to(self, target, seconds: float = 0.0) -> None:
         """The profile is released: held requests, and every later one, go to the successor at
@@ -656,7 +716,60 @@ class GatewayRuntimeAPI:
             self._released.set()
         delay = socket_close_delay(self.runner)
         if delay > 0 and self._settle_task is None:
-            self._settle_task = asyncio.create_task(self._settle_successor(self.successor or None, delay))
+            self._settle_task = asyncio.create_task(
+                self._settle_successor(self.successor or self.ready_probe or None, delay))
+
+    def keep_until_idle(self, scope) -> None:
+        """``gateway.restart_turn_handoff_per_turn``: a kept socket's session ends once the next gateway is ready
+        (the close gate) and then the first of: the socket sent nothing for :data:`KEPT_IDLE_S`; its client sent a
+        request; a carried turn moved to the next gateway (:meth:`end_kept`, whose frames its client gets only
+        there); the relay window (``gateway.restart_listener_relay_seconds``) passed; the hold's bound passed. Its
+        close frame follows as for any parked socket."""
+        ending = scope[PARKED_SCOPE_KEY]
+        self.kept_endings.add(ending)
+        loop = asyncio.get_running_loop()
+        config = getattr(self.runner, 'config', None)
+        bound = float(getattr(config, 'restart_listener_hold_seconds', 0) or 0)
+        window = float(getattr(config, 'restart_listener_relay_seconds', 0) or 0)
+        started = loop.time()
+
+        asked = scope[KEPT_ASKED_KEY]
+
+        async def end():
+            try:
+                await asyncio.wait_for(self._close_gate().wait(), max(0.0, bound))
+                last = loop.time()
+                stop_at = min(started + bound, last + max(window, KEPT_IDLE_S))
+                while not ending.is_set() and not self.kept_release.is_set() and not asked.is_set():
+                    now = loop.time()
+                    quiet = now - scope[KEPT_SENT_KEY][0]
+                    if quiet >= KEPT_IDLE_S or now >= stop_at:
+                        break
+                    wakes = {asyncio.ensure_future(self.kept_release.wait()), asyncio.ensure_future(asked.wait())}
+                    try:
+                        await asyncio.wait(wakes, timeout=min(KEPT_IDLE_S - quiet, stop_at - now) + 0.01,
+                                           return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for wake in wakes:
+                            wake.cancel()
+            except (TimeoutError, asyncio.CancelledError):
+                pass
+            finally:
+                ending.set()
+                self.kept_endings.discard(ending)
+        task = asyncio.ensure_future(end())
+        self._kept_tasks.add(task)
+        task.add_done_callback(self._kept_tasks.discard)
+
+    def end_kept(self) -> None:
+        """Every kept socket ends once the close gate opened (a carried turn moved to the next gateway)."""
+        self.kept_release.set()
+
+    def end_kept_now(self) -> None:
+        """The carry is over: every kept socket's session ends now (before the stores close)."""
+        self.kept_release.set()
+        for ending in list(self.kept_endings):
+            ending.set()
 
     def _close_gate(self) -> asyncio.Event:
         if self._sockets_may_close is None:
@@ -681,6 +794,14 @@ class GatewayRuntimeAPI:
         goes out as 1012. Frames the client sends meanwhile are never read."""
         ending = asyncio.Event()
         scope[PARKED_SCOPE_KEY] = ending
+        # gateway.restart_turn_handoff_per_turn: set instead of *ending* at the seal of a carrier. The socket keeps
+        # its session, so the frames of the turns the carrier still runs reach the client without a pause, until
+        # :meth:`keep_until_idle` ends it. A frame the client sends meanwhile is not served: the session ends as soon
+        # as the next gateway is ready (the client sends the request again on its next connection, there).
+        kept = asyncio.Event()
+        scope[KEPT_SCOPE_KEY] = kept
+        scope[KEPT_SENT_KEY] = [asyncio.get_running_loop().time()]
+        scope[KEPT_ASKED_KEY] = asyncio.Event()
         client_left = False
         runner = self.runner
 
@@ -700,7 +821,13 @@ class GatewayRuntimeAPI:
                     message = step.result()
                     if message.get('type') == 'websocket.disconnect' and not stopping():
                         client_left = True
-                    return message
+                    if not kept.is_set() or message.get('type') == 'websocket.disconnect':
+                        return message
+                    # A request on a kept socket goes to the next gateway: the session ends once it is ready (the
+                    # carried turns' frames reach the client until then).
+                    scope[KEPT_ASKED_KEY].set()
+                    await ending.wait()
+                    return {'type': 'websocket.disconnect', 'code': 1012}
                 step.cancel()
                 await asyncio.wait({step})
             return {'type': 'websocket.disconnect', 'code': 1012}
@@ -710,6 +837,8 @@ class GatewayRuntimeAPI:
                 code = message.get('code') or 1000
                 await self._await_close_gate(scope)
                 message = {**message, 'code': 1012 if code in _RESTART_CLOSE_CODES else code}
+            elif kept.is_set() and message.get('type') == 'websocket.send':
+                scope[KEPT_SENT_KEY][0] = asyncio.get_running_loop().time()
             await send(message)
 
         return receive_parked, send_parked
@@ -858,6 +987,9 @@ class GatewayRuntimeAPI:
             # held one (a kanban worker polling its card) would otherwise pin the drain to its cap.
             # With gateway.restart_listener_hold_seconds a Webapp socket opened before the wait is kept
             # too: it already passed the same gate a dial-back in the wait would.
+            kept_socket = scope.get(KEPT_SCOPE_KEY)
+            if kept_socket is not None and kept_socket.is_set():
+                return message  # a carrier's kept socket (the parked receive holds it; never served)
             if ((descriptor['state'] != 'ready' or self.runner._draining) and not allow_draining
                     and not ((admitted_in_wait or kept_in_wait) and restart_wait_open(self.runner))):
                 return {'type': 'websocket.disconnect', 'code': 1013}

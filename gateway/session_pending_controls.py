@@ -42,6 +42,10 @@ def _clarify_record(entry, prompt):
     return record
 
 
+# Fields of an announced prompt that may change while it stays the same question.
+_ANNOUNCE_VOLATILE = frozenset({'execution_generation', 'timeout_s'})
+
+
 class PendingControls:
     def __init__(self, events):
         self.events = events
@@ -50,6 +54,10 @@ class PendingControls:
         # Prompts of subagents: bound to the session, not to the turn that was running when they were raised, so
         # a background subagent's approval or question outlives its parent's turn.
         self.background = set()
+        # What each open prompt was last announced to viewers as (``*.request``), until it settles: a prompt listed
+        # again under the same id (a handed-over turn's prompt restored, relayed from the carrier, then asked again
+        # by the resumed turn) is announced once.
+        self.announced = {}
 
     def is_background(self, prompt_id):
         with self.events.lock:
@@ -99,7 +107,7 @@ class PendingControls:
             self.pending[prompt_id] = (route, prompt)
             if background:
                 self.background.add(prompt_id)
-            self.events.publish(session_id, prompt, event_type='approval.request')
+            self.announce(session_id, prompt, event_type='approval.request')
 
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None, background=False):
         from gateway.run import _redact_approval_command
@@ -116,7 +124,18 @@ class PendingControls:
             self.pending[entry.clarify_id] = (entry, prompt)
             if background:
                 self.background.add(entry.clarify_id)
-            self.events.publish(session_id, prompt, event_type="clarify.request")
+            self.announce(session_id, prompt, event_type="clarify.request")
+
+    def announce(self, session_id, prompt, event_type):
+        """Publish *prompt* as *event_type*, unless the same prompt was announced under its id and has not settled
+        since (its generation and remaining time may differ: a viewer's card answers it either way)."""
+        with self.events.lock:
+            key = {k: v for k, v in prompt.items() if k not in _ANNOUNCE_VOLATILE}
+            if self.announced.get(prompt['prompt_id']) == key:
+                return False
+            self.announced[prompt['prompt_id']] = key
+            self.events.publish(session_id, prompt, event_type=event_type)
+            return True
 
     def waiting_kinds(self):
         """Kinds of the prompts still parked on the user, without pruning or publishing (the
@@ -137,6 +156,7 @@ class PendingControls:
                     del self.pending[prompt_id]
                     self.background.discard(prompt_id)
                     self.remote_responders.pop(prompt_id, None)
+                    self.announced.pop(prompt_id, None)
                     settled = {'prompt_id': prompt_id, 'execution_generation': prompt['execution_generation']}
                     if prompt['kind'] == 'clarify':
                         settled.update(_clarify_record(route, prompt))

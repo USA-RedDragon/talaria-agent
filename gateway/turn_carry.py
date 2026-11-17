@@ -55,10 +55,9 @@ RELAY_DIR = ".turn-carry"
 POLL_S = 0.05
 # How long the frames of a turn that ended on the carrier are still relayed after its settlement.
 ENDING_RELAY_S = 5.0
-# How long the carrier waits, before it releases the profile, for the tool rounds of its turns to end (a foreground
-# terminal command was asked to move to the background first). A tool call on a device connection must not be in
-# flight when that connection moves to the next gateway; any other tool call still running after this goes on here.
-YIELD_SETTLE_S = 5.0
+# The frame the carrier writes once it handed its background processes over during the carry: the next gateway
+# reattaches them at once (``_reattach_processes``).
+PROCESSES_HANDED = "turn_carry.processes_handed"
 # Platforms whose running turns can be carried: their viewers reach the next gateway (LOCAL) or their run
 # finishes on its own HTTP connection here (API_SERVER). A turn of any other platform makes the restart fall back
 # to restart_turn_handoff_boundary's single handover.
@@ -153,6 +152,10 @@ class _Carry:
         self.control_offset = 0
         self.lock_fd = None
         self.api_relay = None
+        # Set once the background processes went to the next gateway; until then the device connections they and
+        # the carried turns' foreground commands use stay open here.
+        self.processes_handed = asyncio.Event()
+        self.processes_deferred = False
 
 
 def _platform(turn) -> str:
@@ -203,6 +206,8 @@ async def carry_restart(runner) -> bool:
     from gateway.run import get_hermes_home
     carry = _Carry(runner, authority, turns, get_hermes_home())
     runner._turn_carry = carry
+    global _carrying
+    _carrying = True  # API requests wait for the release, then go to the next gateway (api_forward_middleware)
     for turn in turns:
         if _platform(turn) != "api_server":  # an API turn finishes here, on its own HTTP connection
             boundary.request(turn.agent)
@@ -214,36 +219,51 @@ async def carry_restart(runner) -> bool:
                 logger.warning("Could not hand off the parked turn of %s", turn.session_id, exc_info=True)
     from gateway.drain_control import begin_restart_drain
     begin_restart_drain(runner)
-    await _yield_tools(carry)
-    await _hand_off_background(runner)
-    await _stop_cron(runner)
-    await _disconnect_messaging(runner)
-    await _record(carry)
-    _mirror(carry)
-    await _release(carry)
-    await _carry_turns(carry)
+    # A foreground tool call of a carried turn runs on to its end here (terminal.auto_background_seconds still
+    # applies), so its result is the real one. Background processes go to the next gateway once no carried turn is
+    # in a tool round (``_hand_off_processes_when_idle``): a device command and the next gateway cannot share one
+    # device connection, and the process handoff ends it.
+    try:
+        await _hand_off_background(runner)
+        await _hand_off_processes_when_idle(carry)
+        await _stop_cron(runner)
+        await _disconnect_messaging(runner)
+        await _record(carry)
+        _mirror(carry)
+        await _release(carry)
+        await _carry_turns(carry)
+    finally:
+        _carrying = False  # released (requests go on to the next gateway) or the carry failed (the stop goes on)
     return True
 
 
-async def _yield_tools(carry) -> None:
-    """A foreground terminal command of a carried turn moves to the background now: its device or remote shell
-    reconnects to the next gateway, which reattaches the process (``terminal.process_handoff_backends``)."""
-    asked = []
-    for turn in carry.turns.values():
-        request = getattr(turn.agent, "request_tool_yield", None)
-        if callable(request):
-            try:
-                if request():
-                    asked.append(turn.agent)
-            except Exception:
-                logger.debug("Tool yield request failed", exc_info=True)
-    deadline = time.monotonic() + YIELD_SETTLE_S
-    while time.monotonic() < deadline:
-        if not any(getattr(t.agent, "_executing_tools", False) for t in carry.turns.values()):
-            break
-        await asyncio.sleep(POLL_S)
-    if asked:
-        logger.info("Restart: asked the tool calls of %d carried turn(s) to move to the background", len(asked))
+def _in_tool_round(carry) -> bool:
+    """Whether a carried turn still runs a tool call here."""
+    return any(aid not in carry.done and getattr(t.agent, "_executing_tools", False) for aid, t in carry.turns.items())
+
+
+async def _hand_off_processes_when_idle(carry) -> bool:
+    """Hand the background processes (``terminal.process_handoff_backends``) to the next gateway, unless a carried
+    turn is in a tool round: its foreground command may run on a device whose one connection the handoff closes.
+    The carry loop retries at each poll. True once handed off (or nothing was to hand off)."""
+    if carry.processes_handed.is_set():
+        return True
+    if _in_tool_round(carry) and time.monotonic() < carry.started + ceiling_seconds(carry.runner):
+        if not carry.processes_deferred:
+            carry.processes_deferred = True
+            logger.info("Restart: background processes go to the next gateway once the carried turns' tool calls "
+                        "end (gateway.restart_turn_handoff_per_turn)")
+        return False
+    from gateway.run_shutdown import GatewayShutdownMixin
+    try:
+        await GatewayShutdownMixin._stop_hand_off_processes(carry.runner)
+    except Exception:
+        logger.warning("Background process handoff during the carry failed", exc_info=True)
+    carry.processes_handed.set()
+    if carry.events is not None:
+        # The next gateway reattaches what was handed over now instead of once this process exited.
+        _write_frame(carry, {"type": PROCESSES_HANDED, "session_id": ""})
+    return True
 
 
 async def _disconnect_messaging(runner) -> None:
@@ -264,12 +284,10 @@ async def _hand_off_background(runner) -> None:
     from gateway.run_shutdown import GatewayShutdownMixin
     ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
     ctx.started_at = time.monotonic()
-    for step in (lambda: GatewayShutdownMixin._stop_hand_off_delegations(runner, ctx),
-                 lambda: GatewayShutdownMixin._stop_hand_off_processes(runner)):
-        try:
-            await step()
-        except Exception:
-            logger.warning("Background handoff before the carry failed", exc_info=True)
+    try:
+        await GatewayShutdownMixin._stop_hand_off_delegations(runner, ctx)
+    except Exception:
+        logger.warning("Subagent handoff before the carry failed", exc_info=True)
 
 
 async def _stop_cron(runner) -> None:
@@ -343,8 +361,76 @@ async def _release(carry) -> None:
     if getattr(runner, "_listener_handover", None):
         ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
         ctx.started_at = time.monotonic()
+        if relay_to is None:
+            _ready_probe(runner)
         await GatewayShutdownMixin._stop_end_listener_reads(runner, ctx)
         runner._carry_listener_task = asyncio.ensure_future(runner.stop_handover_listener(relay_to))
+
+
+def carrying(runner) -> bool:
+    """This gateway carries its turns for the next gateway (from the restart until it exits)."""
+    return getattr(runner, "_turn_carry", None) is not None
+
+
+def keeps_socket(runner, scope) -> bool:
+    """A WebSocket of a plugin in ``gateway.restart_wait_plugin_sockets`` (the device plugin's exec legs) stays open
+    on the carrier until its background processes were handed over: a carried turn's foreground command, or a
+    process not handed over yet, still runs on it."""
+    carry = getattr(runner, "_turn_carry", None)
+    if carry is None or carry.processes_handed.is_set() or (scope or {}).get("type") != "websocket":
+        return False
+    names = getattr(getattr(runner, "config", None), "restart_wait_plugin_sockets", None) or ()
+    path = str(scope.get("path") or "")
+    return any(path.startswith(f"/api/plugins/{name}/") for name in names)
+
+
+# How long past the relay window a WebSocket the carrier's listener relays may stay open waiting to be idle before it
+# is closed anyway (between two frames).
+IDLE_CLOSE_MAX_S = 120.0
+
+
+def listener_keep(runner):
+    """``(keep_until, idle_until)`` for the carrier's listener stop: an awaitable that completes once the background
+    processes were handed over (None when they were), and the loop time up to which a relayed WebSocket waits to be
+    idle before its close. ``(None, None)`` outside a carry."""
+    carry = getattr(runner, "_turn_carry", None)
+    if carry is None or not _released:
+        return None, None
+    left = max(0.0, carry.started + ceiling_seconds(runner) - time.monotonic())
+    api = getattr(getattr(runner, "session_api", None), "api", None)
+
+    def kept_open() -> bool:
+        from gateway.run_api import KEPT_SCOPE_KEY
+        return any((scope.get(KEPT_SCOPE_KEY) is not None and scope[KEPT_SCOPE_KEY].is_set())
+                   for scope in list((getattr(api, "scopes", None) or {}).values()))
+
+    async def kept():
+        deadline = time.monotonic() + left
+        try:
+            await asyncio.wait_for(carry.processes_handed.wait(), left)
+        except TimeoutError:
+            pass
+        # The kept sockets end once the next gateway is ready and they are idle; the listener serves them until then.
+        while kept_open() and time.monotonic() < deadline:
+            await asyncio.sleep(POLL_S)
+    keep = asyncio.ensure_future(kept())
+    window = float(getattr(getattr(runner, "config", None), "restart_listener_relay_seconds", 0) or 0)
+    return keep, asyncio.get_running_loop().time() + min(left, window + IDLE_CLOSE_MAX_S)
+
+
+def _ready_probe(runner) -> None:
+    """Same network namespace (no relay): the next gateway binds this listener's own address; the close gate of the
+    kept sockets waits for it to answer ready there."""
+    handle = getattr(runner, "session_api", None)
+    api = getattr(handle, "api", None)
+    if api is None or getattr(api, "ready_probe", None) is not None:
+        return
+    try:
+        host, port = handle.socket.getsockname()[:2]
+        from gateway.webapp_listener import dial_host
+        api.ready_probe = (dial_host(host), int(port))
+    except Exception:
+        logger.debug("No address to probe the next gateway at", exc_info=True)
 
 
 def _listener_relay_target_for(runner, read):
@@ -374,15 +460,20 @@ async def _stop_api_listening(runner, carry) -> None:
     port = int(getattr(adapter, "_port", 0) or 0)
     successor = None
     try:
-        from gateway.listener_relay import successor_target
+        from gateway.listener_relay import successor_api_target, successor_target
         from gateway.run import get_hermes_home
         from gateway.run_bootstrap import STANDBY_MARKER
-        successor = successor_target(get_hermes_home() / STANDBY_MARKER)
+        marker = get_hermes_home() / STANDBY_MARKER
+        # The API port the standby opened (its pod's address), else its listener's address with this API port.
+        successor = successor_api_target(marker)
+        if successor is None:
+            listener = successor_target(marker)
+            successor = (listener[0], port) if listener is not None else None
     except Exception:
         logger.debug("No API relay target", exc_info=True)
     if port:
         host = getattr(adapter, "_host", None) or "127.0.0.1"
-        _api_target = (successor[0], port) if successor is not None else (
+        _api_target = successor if successor is not None else (
             "127.0.0.1" if host in ("0.0.0.0", "", "::") else host, port)
     sock = None
     if successor is not None and port:
@@ -401,11 +492,16 @@ async def _stop_api_listening(runner, carry) -> None:
     if sock is not None:
         from gateway.listener_relay import relay_listener
         sock.setblocking(False)
-        carry.api_relay = asyncio.ensure_future(relay_listener(sock, _api_target, ceiling_seconds(runner)))
+        carry.api_relay = asyncio.ensure_future(relay_listener(sock, _api_target, ceiling_seconds(runner),
+                                                               connect_timeout=API_FORWARD_CONNECT_S))
         logger.info("API port relays new connections to the next gateway at %s:%d", *_api_target)
 
 
 _api_target: tuple[str, int] | None = None
+# Set when the carry begins: from then on new API requests are the next gateway's, so one that arrives before the
+# release waits for it (at most API_RELEASE_WAIT_S) instead of the 503 draining answer.
+_carrying = False
+API_RELEASE_WAIT_S = 30.0
 # How long a forwarded API request waits for the next gateway's API server to listen.
 API_FORWARD_CONNECT_S = 30.0
 _HOP_HEADERS = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
@@ -466,6 +562,11 @@ def api_forward_middleware():
 
     @web.middleware
     async def forward(request, handler):
+        if _carrying and not _released and not _local_run(request):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + API_RELEASE_WAIT_S
+            while _carrying and not _released and loop.time() < deadline:
+                await asyncio.sleep(POLL_S)
         target = _api_target
         if not _released or target is None or _local_run(request):
             return await handler(request)
@@ -495,6 +596,7 @@ async def _carry_turns(carry) -> None:
     last_log = 0.0
     while True:
         await _apply_controls(carry)
+        await _hand_off_processes_when_idle(carry)
         for turn in turn_boundary._turns(runner):
             if turn.admission_id in carry.turns and turn_boundary._parked_prompts(turn):
                 try:
@@ -506,9 +608,13 @@ async def _carry_turns(carry) -> None:
                 authority_persistence(carry.authority).admissions.get, admission_id=aid))
             if row is None or row["status"] != "started" or row["owner_epoch"] != carry.epoch:
                 carry.done.add(aid)
+                # Queued for the next gateway, or already claimed there (it picks a handoff up within a poll).
+                handed = row is not None and (row["status"] == "queued" or (
+                    row["status"] == "started" and row["owner_epoch"] != carry.epoch))
                 logger.info("Carried turn of %s %s after %.1fs", carry.turns[aid].session_id,
-                            "handed over" if (row or {}).get("status") == "queued" else "ended",
-                            time.monotonic() - carry.started)
+                            "handed over" if handed else "ended", time.monotonic() - carry.started)
+                if handed:
+                    _end_kept_sockets(runner)  # its viewers get the resumed turn's frames from the next gateway
         left = set(carry.turns) - carry.done
         api = _api_live(runner)
         now = time.monotonic()
@@ -525,6 +631,9 @@ async def _carry_turns(carry) -> None:
             logger.info("Restart: carrying %d turn(s) and %d API run(s) to their ends", len(left), api)
             last_log = now
         await asyncio.sleep(POLL_S)
+    carry.done.update(carry.turns)
+    await _hand_off_processes_when_idle(carry)
+    _end_kept_sockets(runner, now=True)
     # The listeners relay to the next gateway for their window (gateway.restart_listener_relay_seconds), so a
     # client routed here before the new pod is ready still reaches it; the API port relays as long.
     listener = getattr(runner, "_carry_listener_task", None)
@@ -536,6 +645,19 @@ async def _carry_turns(carry) -> None:
     if carry.api_relay is not None:
         carry.api_relay.cancel()
         await asyncio.gather(carry.api_relay, return_exceptions=True)
+
+
+def _end_kept_sockets(runner, now: bool = False) -> None:
+    """End the Webapp sockets kept past the seal (``run_api.GatewayAPI.keep_until_idle``): once the next gateway is
+    ready, or *now* (the carry is over; their close frames still wait for the next gateway to be ready)."""
+    api = getattr(getattr(runner, "session_api", None), "api", None)
+    try:
+        if now and hasattr(api, "end_kept_now"):
+            api.end_kept_now()
+        elif hasattr(api, "end_kept"):
+            api.end_kept()
+    except Exception:
+        logger.debug("Could not end the kept sockets", exc_info=True)
 
 
 async def _apply_controls(carry) -> None:
@@ -604,6 +726,7 @@ class _Remote:
         # after the settlement commits) are still relayed for a moment.
         self.ending: dict[str, float] = {}
         self.prompts: dict[str, set] = {}
+        self.reattach = False
 
     def session_turn(self, session_id, *, ending=False):
         for aid in (*self.open, *(self.ending if ending else ())):
@@ -618,6 +741,10 @@ class _Remote:
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
+
+
+def runner_of(remote: _Remote):
+    return remote.runner
 
 
 def _remote(authority) -> _Remote | None:
@@ -654,6 +781,9 @@ async def _watch(remote: _Remote) -> None:
             _live(remote.authority, remote.turns[aid]["session_id"])
         while True:
             _relay_frames(remote)
+            if remote.reattach:
+                remote.reattach = False
+                await _reattach_processes(runner_of(remote))
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 _relay_frames(remote)
@@ -698,6 +828,9 @@ def _relay_frames(remote: _Remote) -> None:
             params = json.loads(line)
         except ValueError:
             continue
+        if params.get("type") == PROCESSES_HANDED:
+            remote.reattach = True  # _watch reattaches them now
+            continue
         try:
             _relay_one(remote, params)
         except Exception:
@@ -731,7 +864,10 @@ def _relay_one(remote: _Remote, params: dict) -> None:
             controls.background.add(pid)  # answerable whatever generation this gateway reads as running
             controls.remote_responders[pid] = _forward_answer(remote, session_id, generation)
             remote.prompts.setdefault(session_id, set()).add(pid)
-            stream.publish(session_id, payload, event_type=event_type)
+            if hasattr(controls, "announce"):
+                controls.announce(session_id, dict(payload), event_type)
+            else:
+                stream.publish(session_id, payload, event_type=event_type)
             return
         if event_type in ("approval.settled", "clarify.settled"):
             pid = payload.get("prompt_id")
@@ -740,6 +876,7 @@ def _relay_one(remote: _Remote, params: dict) -> None:
                 controls.background.discard(pid)
                 controls.remote_responders.pop(pid, None)
             remote.prompts.get(session_id, set()).discard(pid)
+            getattr(controls, "announced", {}).pop(pid, None)
             stream.publish(session_id, payload, event_type=event_type)
             return
         execution = {k: params[k] for k in ("authority_epoch", "execution_generation", "admission_id") if k in params}

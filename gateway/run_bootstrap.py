@@ -823,6 +823,37 @@ def _prewarm_before_runtime_lock(config=None) -> None:
         logger.debug("Prewarm dashboard import failed", exc_info=True)
 
 
+def _prebind_api_listener(config) -> None:
+    """``gateway.restart_turn_handoff_per_turn``: a standby in its own network namespace (the next pod) opens the API
+    server's port now, so the gateway it replaces can relay API connections to it from the takeover on, and they
+    wait in the backlog until the API server serves them instead of being refused or dropped meanwhile. In the
+    same namespace the port is taken and nothing is opened."""
+    if config is None or not getattr(config, "restart_turn_handoff_per_turn", False):
+        return
+    try:
+        from gateway.config import Platform
+        platform_config = (getattr(config, "platforms", None) or {}).get(Platform.API_SERVER)
+        if platform_config is None or not getattr(platform_config, "enabled", False):
+            return
+        from gateway.platforms.api_server import listen_address
+        from gateway.platforms.tcp_site import prebind
+        host, port = listen_address(getattr(platform_config, "extra", None) or {})
+        if prebind(host, port):
+            logger.info("Standby opened the API port %s:%d; it serves once it took over", host, port)
+    except Exception:
+        logger.debug("Could not open the API port early", exc_info=True)
+
+
+def _standby_api_record(listener) -> Optional[dict]:
+    """The API port the standby opened (``_prebind_api_listener``), at the address of its listener record."""
+    if not listener:
+        return None
+    from gateway.platforms import tcp_site
+    for (_host, port) in list(tcp_site._prebound):
+        return {"host": listener["host"], "port": port, "netns": listener["netns"]}
+    return None
+
+
 def _host_lock_held_by_predecessor(home) -> bool:
     """True while another process holds the host gateway lock for this same home: the gateway this
     standby replaces, between releasing ``gateway.lock`` and exiting."""
@@ -890,6 +921,9 @@ def _write_standby_marker(path) -> None:
         listener = standby_listener_record(path.parent)
         if listener is not None:
             record["listener"] = listener
+            api = _standby_api_record(listener)
+            if api is not None:
+                record["api"] = api  # gateway.restart_turn_handoff_per_turn: where the API port relays to
     except Exception:
         logger.debug("Standby listener address unknown", exc_info=True)
     try:
@@ -924,6 +958,7 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, con
     started = time.monotonic()
     deadline = started + wait_s
     _prewarm_before_runtime_lock(config)
+    _prebind_api_listener(config)
     marker = launch_home / STANDBY_MARKER
     waited = False
     touched = 0.0
