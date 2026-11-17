@@ -73,6 +73,30 @@ class RuntimeMetaMixin:
         rows.text(instance_id)
         return int(self._state().begin_epoch(instance_id))
 
+    def begin_turn_carry(self, *, epoch: int, record):
+        from .._authority import CARRY_KEY
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+            value = {**dict(record), "epoch": epoch}
+            staged.authority["meta"][CARRY_KEY] = value
+            return dict(value)
+
+    def turn_carry_record(self):
+        from .._authority import CARRY_KEY
+        value = self._state().snapshot["meta"].get(CARRY_KEY)
+        return dict(value) if isinstance(value, dict) else None
+
+    def end_turn_carry(self, *, epoch: int) -> bool:
+        from .._authority import CARRY_KEY
+        state = self._state()
+        with state.transaction() as staged:
+            meta = staged.authority["meta"]
+            if (meta.get(CARRY_KEY) or {}).get("epoch") != epoch:
+                return False
+            del meta[CARRY_KEY]
+            return True
+
     def current_epoch(self) -> int | None:
         epoch = self._state().snapshot["epoch"]
         return epoch or None

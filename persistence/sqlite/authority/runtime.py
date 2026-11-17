@@ -80,6 +80,21 @@ class SQLiteSessionRuntimeRepository:
 
     # Writes
 
+    def begin_turn_carry(self, *, epoch: int, record):
+        from ._runtime import begin_turn_carry
+        with refused():
+            return begin_turn_carry(self._store.holder(), epoch=epoch, record=dict(record))
+
+    def turn_carry_record(self):
+        from ._runtime import turn_carry_record
+        with refused():
+            return turn_carry_record(self._store.holder())
+
+    def end_turn_carry(self, *, epoch: int) -> bool:
+        from ._runtime import end_turn_carry
+        with refused():
+            return bool(end_turn_carry(self._store.holder(), epoch=epoch))
+
     def begin_epoch(self, *, instance_id: str) -> int:
         with refused():
             return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id)

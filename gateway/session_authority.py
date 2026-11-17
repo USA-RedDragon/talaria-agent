@@ -996,6 +996,10 @@ class SessionAuthority:
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
+        from gateway import turn_carry
+        if turn_carry.forward_interrupt(self, ref, generation):
+            # gateway.restart_turn_handoff_per_turn: the previous gateway still runs this turn; the Stop goes there.
+            return handle
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
@@ -1060,6 +1064,10 @@ class SessionAuthority:
         wake_background_wait(self, ref, person_input=True)  # a steer/redirect ends a plugin turn's grace
         adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
         if adopted_generation != generation:
+            from gateway import turn_carry
+            carried = turn_carry.remote_agent(self, ref, generation)
+            if carried is not None:  # gateway.restart_turn_handoff_per_turn: the previous gateway runs this turn
+                return carried, False
             agent = self.agent(ref) if self._runs_own_agent(ref) else None
         from gateway.session_busy_controls import adopts_owner_agent
         if agent is not None or text is None or not adopts_owner_agent(self, ref):
@@ -1631,9 +1639,13 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         from persistence import StoreUnavailable
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
+    # gateway.restart_turn_handoff_per_turn: a previous gateway that released the profile but still runs its claimed
+    # turns keeps them; they are not lost work (gateway.turn_carry).
+    from gateway import turn_carry
+    carrying = (await asyncio.to_thread(turn_carry.live_carry_epoch, persistence)) if turn_carry.configured(runner) else None
     epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=instance_id)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
-    await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
+    await asyncio.to_thread(persistence.admissions.recover, epoch=epoch, keep_epoch=carrying)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)

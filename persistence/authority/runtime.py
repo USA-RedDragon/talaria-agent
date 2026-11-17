@@ -530,6 +530,18 @@ class SessionRuntimeRepository(Protocol):
 
     # Writes
 
+    def begin_turn_carry(self, *, epoch: int, record: Mapping[str, Any]) -> dict[str, Any]:
+        """``gateway.restart_turn_handoff_per_turn``: the current owner (``epoch``, else ``stale_epoch``) names itself the carrier of its claimed turns before it releases the profile; stores ``{**record, epoch}`` and returns it. While stored, that epoch passes the owner check of ``settle``, ``hand_off``, ``revert_steer``, ``mark_unknown`` and ``settled_result`` for its own claims."""
+        ...
+
+    def turn_carry_record(self) -> dict[str, Any] | None:
+        """The stored carry record, or None."""
+        ...
+
+    def end_turn_carry(self, *, epoch: int) -> bool:
+        """Drop the carry record of *epoch*; False when the stored one is not that epoch's."""
+        ...
+
     def begin_epoch(self, *, instance_id: str) -> int:
         """Advance the store's authority epoch (1 on first acquisition), record ``instance_id`` as holder, return it. The bump is a takeover and an owner captures the epoch once at boot, so the caller must own the profile: while another process holds the profile's gateway ownership the bump raises ``AuthorityRefusal('ownership_conflict', field='runtime_epoch')`` and the epoch is unchanged; a reservation this process holds is granted. A store with no profile directory (the reference backend) has no owner to fence out and never refuses."""
         ...

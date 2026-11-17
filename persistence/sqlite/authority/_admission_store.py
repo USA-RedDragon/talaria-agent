@@ -209,7 +209,7 @@ def hand_off_session_input(holder, *, epoch: int, admission_id: str, generation:
     its owner stopped it at a point where every finished step is durable and nothing is half done. Steers
     it carried settle as in a completed claim (a delivered text is in the transcript the resume reads)."""
     def write(conn):
-        _epoch(conn, epoch)
+        _epoch(conn, epoch, carried=True)
         row = _admission(conn, admission_id)
         session = _session(conn, row['target_session_id'])
         if (row['status'] != 'started' or row['owner_epoch'] != epoch or type(generation) is not int
@@ -299,7 +299,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
         raise AuthorityRefusal('invalid_params')
     def write(conn):
-        _epoch(conn, epoch)
+        _epoch(conn, epoch, carried=True)
         row = _admission(conn, admission_id)
         session = _session(conn, row['target_session_id'])
         if (row['status'] != 'started' or row['owner_epoch'] != epoch
@@ -370,7 +370,7 @@ def revert_steer_input(holder, *, epoch: int, admission_id: str, generation: int
     """A transfer whose text never reached the claim's agent: the admission is queued again, in its
     original FIFO place (its ``seq``). False when the claim's settlement already decided it."""
     def write(conn):
-        _epoch(conn, epoch)
+        _epoch(conn, epoch, carried=True)
         return _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
     return holder._execute_write(write)
 
@@ -444,17 +444,23 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
     return holder._execute_write(write)
 
 
-def recover_session_inputs(holder, *, epoch: int) -> int:
-    """Never replay started work. Live worker adoption is a separate explicit operation."""
+def recover_session_inputs(holder, *, epoch: int, keep_epoch: int | None = None) -> int:
+    """Never replay started work. Live worker adoption is a separate explicit operation.
+    ``keep_epoch``: the previous owner still runs its claims (``gateway.restart_turn_handoff_per_turn``), so
+    its started work is not lost and stays as it is."""
     def write(conn):
         _epoch(conn, epoch)
-        from ..workers._runtime_workers import retire_stale_children
-        retire_stale_children(conn, epoch)
-        conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
+        if keep_epoch is None:
+            from ..workers._runtime_workers import retire_stale_children
+            retire_stale_children(conn, epoch)
+        kept = -1 if keep_epoch is None else keep_epoch
+        conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') "
+                     "AND owner_epoch!=? AND owner_epoch!=?", (epoch, kept))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
         conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
-                     "AND owner_epoch!=?", (STEERING, epoch))
-        return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
+                     "AND owner_epoch!=? AND owner_epoch!=?", (STEERING, epoch, kept))
+        return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=? "
+                            "AND owner_epoch!=?", (epoch, kept)).rowcount
     return holder._execute_write(write)
 
 

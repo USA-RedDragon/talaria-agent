@@ -1655,6 +1655,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         handoff = turn_handoff.enabled(self)
         if handoff:
             from gateway import turn_boundary
+            from gateway import turn_carry
+            if turn_carry.enabled(self) and await turn_carry.carry_restart(self):
+                # gateway.restart_turn_handoff_per_turn: the profile went to the next gateway at once and each running
+                # turn moved over at its own boundary (or ended here); only the ceiling stops one the 0048 way.
+                return False
             if turn_boundary.enabled(self):
                 # gateway.restart_turn_handoff_boundary: each running turn goes to the next gateway at its next step
                 # boundary (up to restart_turn_handoff_wait_seconds); one past the cap is stopped as below.
@@ -2408,6 +2413,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return _shutdown_gateway_health_export(self)
         # Clean-shutdown marker skips crash-turn recovery next boot; a timed-out drain left
         # half-finished sessions, so no marker — the next startup recovers their turn markers.
+        from gateway import turn_carry
+        if turn_carry.released():
+            # gateway.restart_turn_handoff_per_turn: the next gateway owns the profile and its markers already.
+            logger.info("Gateway stopped after carrying its turns (total teardown %.2fs)", ctx.elapsed())
+            self._draining = False
+            return _shutdown_gateway_health_export(self)
         if not ctx.timed_out:
             with suppress(Exception):
                 (_hermes_home / ".clean_shutdown").touch()

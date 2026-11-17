@@ -143,9 +143,9 @@ class SQLiteAdmissionRepository:
                                                    principal_id=principal_id, old_targets=list(old_targets),
                                                    new_target=new_target)
 
-    def recover(self, *, epoch: int) -> int:
+    def recover(self, *, epoch: int, keep_epoch: int | None = None) -> int:
         with refused():
-            return store.recover_session_inputs(self._store.holder(), epoch=epoch)
+            return store.recover_session_inputs(self._store.holder(), epoch=epoch, keep_epoch=keep_epoch)
 
     def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None,
                         captured: CapturedResult | None = None) -> AdmissionRecord:

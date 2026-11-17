@@ -178,10 +178,15 @@ class AuthorityState:
             staged.authority["instance_id"] = instance_id
         return AuthorityEpoch(self._committed["epoch"])
 
-    def require_epoch(self, state: dict[str, Any], epoch: object) -> None:
-        """Refuse any epoch but the current one: a non-int (bool and float included), a never-issued zero, and any mismatch are all the epoch-kind stale fence. Takes ``object`` because the fence itself owns the type check."""
+    def require_epoch(self, state: dict[str, Any], epoch: object, *, carried: bool = False) -> None:
+        """Refuse any epoch but the current one: a non-int (bool and float included), a never-issued zero, and any mismatch are all the epoch-kind stale fence. Takes ``object`` because the fence itself owns the type check. ``carried``: the epoch of a stored turn carry passes too."""
+        if carried and type(epoch) is int and (state["meta"].get(CARRY_KEY) or {}).get("epoch") == epoch:
+            return
         if type(epoch) is not int or state["epoch"] == 0 or epoch != state["epoch"]:
             raise FenceStale(StaleFenceKind.STALE_EPOCH, "runtime_epoch", "singleton") from AuthorityRefusal("stale_epoch")
+
+
+CARRY_KEY = "gateway.turn_carry.v1"
 
 
 def authority_state(backend: InMemoryBackend, scope: ProfileScope) -> AuthorityState:

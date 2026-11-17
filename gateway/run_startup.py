@@ -1600,6 +1600,11 @@ class GatewayStartupMixin:
             from gateway.run import get_hermes_home
             self._retain_background_task(asyncio.create_task(
                 turn_handoff.continue_handed_off_turns(self, get_hermes_home())))
+        # gateway.restart_turn_handoff_per_turn: the previous gateway may still run turns it claimed; relay them here
+        # and resume each the moment it is handed over.
+        from gateway import turn_carry
+        with _log_suppressed(logging.WARNING, "Relay of the carrying gateway's turns failed to start: %s"):
+            turn_carry.start_watch(self)
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
         await self._send_session_db_warning_notifications()

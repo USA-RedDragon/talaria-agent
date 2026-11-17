@@ -91,10 +91,61 @@ def _text(value):
 _json = canonical_json
 
 
-def _epoch(conn, epoch):
+def _epoch(conn, epoch, *, carried=False):
+    """The writer must be the current owner. With *carried*, the owner that released the profile while it
+    still runs its in-flight turns (``gateway.restart_turn_handoff_per_turn``, ``CARRY_KEY``) passes too: it
+    may only settle or hand off the claims it made, which the callers check by ``owner_epoch``."""
     row = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()
-    if type(epoch) is not int or row is None or row[0] != epoch:
-        raise AuthorityRefusal('stale_epoch')
+    if type(epoch) is int and row is not None and row[0] == epoch:
+        return
+    if carried and type(epoch) is int and _carry_epoch(conn) == epoch:
+        return
+    raise AuthorityRefusal('stale_epoch')
+
+
+# gateway.restart_turn_handoff_per_turn: the record of an owner that released the profile to the next gateway
+# and still runs the turns it had claimed (gateway/turn_carry.py). ``epoch`` is that owner's runtime epoch.
+CARRY_KEY = 'gateway.turn_carry.v1'
+
+
+def _carry_epoch(conn):
+    meta = conn.execute('SELECT value FROM state_meta WHERE key=?', (CARRY_KEY,)).fetchone()
+    try:
+        epoch = json.loads(meta[0]).get('epoch') if meta is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return epoch if type(epoch) is int else None
+
+
+def begin_turn_carry(holder, *, epoch: int, record: dict) -> dict:
+    """The current owner names itself as the carrier of its claimed turns before it releases the profile."""
+    def write(conn):
+        _epoch(conn, epoch)
+        value = {**record, 'epoch': epoch}
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                     (CARRY_KEY, _json(value)))
+        return value
+    return holder._execute_write(write)
+
+
+def turn_carry_record(holder) -> dict | None:
+    with holder._read_ctx() as conn:
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (CARRY_KEY,)).fetchone()
+    try:
+        value = json.loads(row[0]) if row is not None else None
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def end_turn_carry(holder, *, epoch: int) -> bool:
+    """Drop the carry record of *epoch* (its carrier exited or finished); False when it is not that one."""
+    def write(conn):
+        if _carry_epoch(conn) != epoch:
+            return False
+        conn.execute('DELETE FROM state_meta WHERE key=?', (CARRY_KEY,))
+        return True
+    return holder._execute_write(write)
 
 
 def _session(conn, session_id):

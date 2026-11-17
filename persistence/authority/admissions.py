@@ -320,8 +320,8 @@ class AdmissionRepository(Protocol):
         """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests; nothing moves behind an ``unknown`` row; the revision bumps when any moved."""
         ...
 
-    def recover(self, *, epoch: int) -> int:
-        """Boot recovery: stale child workers retire, foreign-epoch live workers go ``unknown``, foreign-epoch in-flight steers settle ``interrupted``, and foreign-epoch started admissions go ``unknown``; returns how many admissions it marked."""
+    def recover(self, *, epoch: int, keep_epoch: int | None = None) -> int:
+        """Boot recovery: stale child workers retire, foreign-epoch live workers go ``unknown``, foreign-epoch in-flight steers settle ``interrupted``, and foreign-epoch started admissions go ``unknown``; returns how many admissions it marked. ``keep_epoch`` (a previous owner that still carries its claimed turns, ``gateway.restart_turn_handoff_per_turn``) is left alone, and stale children are not retired. ``settle``, ``hand_off``, ``revert_steer``, ``mark_unknown`` and ``settled_result`` accept that carrier's epoch for its own claims."""
         ...
 
     def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:

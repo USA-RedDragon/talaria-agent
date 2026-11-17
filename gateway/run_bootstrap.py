@@ -251,6 +251,16 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             logger.info("Received SIGTERM with gateway.sigterm_restart_wait: restarting gracefully "
                         "(active turns finish first; a second SIGTERM stops now)")
             return
+        from gateway import turn_carry
+        if (received_signal == signal.SIGTERM and turn_carry.released()
+                and getattr(runner, "_stop_task", None) is None):
+            # gateway.restart_turn_handoff_per_turn: the next gateway owns the profile and this process only carries
+            # its running turns to their boundaries, bounded by restart_turn_carry_ceiling_seconds. A supervisor's
+            # SIGTERM to the old pod's containers (a sidecar is signalled once the main containers exit) must not
+            # cut those turns; SIGKILL at the end of the grace period still ends it.
+            logger.info("Received SIGTERM while carrying turns for the next gateway; they go on "
+                        "(gateway.restart_turn_carry_ceiling_seconds)")
+            return
         _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
         sig_name = _shutdown_ctx["signal"] if _shutdown_ctx else None
 
@@ -1159,10 +1169,10 @@ def _import_handed_over_tickets(config) -> None:
 def _export_tickets_for_successor(runner) -> None:
     """``gateway.restart_ticket_handover``: just before a restart releases the profile, hand the unused
     socket tickets to the gateway that takes it over."""
-    from gateway import ticket_handover
+    from gateway import ticket_handover, turn_carry
     if (runner is None or not getattr(runner, "_restart_requested", False)
-            or not ticket_handover.enabled(getattr(runner, "config", None))):
-        return
+            or not ticket_handover.enabled(getattr(runner, "config", None)) or turn_carry.released()):
+        return  # a carrier exported them when it released the profile (gateway.restart_turn_handoff_per_turn)
     from gateway.run import get_hermes_home
     try:
         ticket_handover.export_tickets(get_hermes_home())
@@ -1356,6 +1366,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(runner))
+        # gateway.restart_turn_handoff_per_turn: a restart that releases the profile early stops both first.
+        runner._cron_stop_event, runner._cron_provider = cron_stop, cron_provider
         # From here every exit (a READY publication that raises included) runs the shutdown tail,
         # which stops the cron ticker and housekeeping before the adapters they deliver through close.
         from gateway.run_runtime import publish_gateway_runtime_ready, wait_gateway_runtime

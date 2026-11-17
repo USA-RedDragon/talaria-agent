@@ -206,7 +206,7 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
 # A failed settlement: this owner's started claim becomes ``unknown``; a terminal or unknown row keeps its status.
 def _mark_unknown(holder, *, epoch, admission_id, generation, transfers=None):
     def write(conn):
-        _epoch(conn, epoch)
+        _epoch(conn, epoch, carried=True)
         current = _admission(conn, admission_id)
         if current['owner_epoch'] != epoch or current['generation'] != generation:
             raise AuthorityRefusal('stale_generation')
@@ -226,7 +226,7 @@ def _mark_unknown(holder, *, epoch, admission_id, generation, transfers=None):
 def finish_result_precheck(holder, *, epoch, admission_id, generation):
     """``(row, stored result)`` of this owner's claim: the result ``None`` while the row is not terminal."""
     with holder._read_ctx() as conn:
-        _epoch(conn, epoch)
+        _epoch(conn, epoch, carried=True)
         current = _admission(conn, admission_id)
         if current['owner_epoch'] != epoch or current['generation'] != generation:
             raise AuthorityRefusal('stale_generation')

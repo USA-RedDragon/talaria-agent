@@ -731,6 +731,17 @@ class GatewayConfig:
     # it refuses new ones and hands the turns started meanwhile over at their next boundary.
     # False = restart_turn_handoff's stop-and-continue.
     restart_turn_handoff_boundary: bool = False
+    # With restart_turn_handoff_boundary: the restart hands the profile to the next gateway at once and each running
+    # turn moves over at its own next step boundary instead of all of them at the slowest one's. This gateway
+    # releases the profile within seconds of the restart (admission, listeners, cron and new turns go to the next
+    # one) and keeps running only the turns that were in flight: a model call finishes and is stored, a tool round
+    # finishes (a foreground terminal command moves to the background first), and the turn is then handed over and
+    # resumed by the next gateway within about a second; a turn that ends is settled here. The next gateway relays
+    # their events to its viewers and routes Stop, steer and prompt answers to them. API runs in flight finish here;
+    # new ones are relayed to the next gateway. Only restart_turn_carry_ceiling_seconds (from the restart) stops a
+    # turn the restart_turn_handoff way. False = restart_turn_handoff_boundary's single handover.
+    restart_turn_handoff_per_turn: bool = False
+    restart_turn_carry_ceiling_seconds: float = 1080.0
     # In-process loop liveness watchdog: after consecutive missed probes it dumps all-thread stacks
     # and hard-exits with the service-restart code. The knobs tolerate transient self-recovering
     # stalls (adapter reconnect doing sync socket I/O) so a short block does not cause restart churn.
@@ -776,7 +787,8 @@ class GatewayConfig:
         "restart_ticket_handover", "restart_listener_relay_close_sockets", "restart_reads_grace_seconds",
         "restart_socket_close_delay_seconds", "restart_memory_shutdown_after_release_seconds",
         "restart_wait_ws_reads", "restart_turn_handoff", "restart_turn_handoff_wait_seconds",
-        "restart_turn_handoff_boundary", "loop_watchdog",
+        "restart_turn_handoff_boundary", "restart_turn_handoff_per_turn", "restart_turn_carry_ceiling_seconds",
+        "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
@@ -928,6 +940,8 @@ class GatewayConfig:
             restart_turn_handoff=_coerce_bool(pick("restart_turn_handoff"), False),
             restart_turn_handoff_wait_seconds=bounded_float("restart_turn_handoff_wait_seconds", 0.0, 0.0, 3600.0),
             restart_turn_handoff_boundary=_coerce_bool(pick("restart_turn_handoff_boundary"), False),
+            restart_turn_handoff_per_turn=_coerce_bool(pick("restart_turn_handoff_per_turn"), False),
+            restart_turn_carry_ceiling_seconds=bounded_float("restart_turn_carry_ceiling_seconds", 1080.0, 0.0, 86400.0),
             restart_wait_plugin_sockets=[
                 str(name).strip("/ ") for name in (pick("restart_wait_plugin_sockets") or [])
                 if isinstance(pick("restart_wait_plugin_sockets"), list) and str(name).strip("/ ")],

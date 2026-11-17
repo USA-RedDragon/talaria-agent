@@ -40,6 +40,10 @@ class SessionEvents:
         # viewer that joins mid-turn shows the whole turn (its tool calls and the reply so far) however
         # far the turn ran past what the bounded replay ring holds.
         self._turn = None
+        # gateway.restart_turn_handoff_per_turn: on a gateway that released the profile but still runs this
+        # session's turn, every published frame is also handed to this callable (``gateway.turn_carry``), which
+        # writes it for the next gateway to relay to its viewers.
+        self.mirror = None
 
     # The most a running turn's frames keep; past it the oldest tool results are shortened.
     TURN_BYTES = 4 << 20
@@ -184,6 +188,11 @@ class SessionEvents:
                     'type': 'session.replay_gap', 'session_id': session_id,
                     'payload': {'replay_epoch': self.epoch, 'latest_seq': self.sequence}}}
             delivered = self.fanout.write(frame, overflow=overflow)
+            if self.mirror is not None:
+                try:
+                    self.mirror(frame['params'])
+                except Exception:
+                    logging.getLogger(__name__).warning('Session event mirror failed for %s', session_id, exc_info=True)
             for observer in tuple(self.observers):
                 try:
                     observer(frame)

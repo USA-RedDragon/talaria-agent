@@ -49,7 +49,8 @@ def claim_session_input(store, *, epoch, session_id):
 
 
 def settle_session_input(store, **fields):
-    return store.admissions.settle(**fields)
+    from gateway.session_authority import admission_row
+    return admission_row(store.admissions.settle(**fields))
 
 
 def get_session_admission(store, *, admission_id):
@@ -62,13 +63,21 @@ def hand_off_session_input(store, **fields):
     return admission_row(store.admissions.hand_off(**fields))
 
 
-def recover_session_inputs(store, *, epoch):
-    return store.admissions.recover(epoch=epoch)
-
-
 def resume_record(store, *, admission_id):
     return store.admissions.resume_record(admission_id=admission_id)
 
 
 def resume_records(store):
     return dict(store.admissions.resume_records())
+
+
+def recover_session_inputs(store, *, epoch, keep_epoch=None):
+    return store.admissions.recover(epoch=epoch, keep_epoch=keep_epoch)
+
+
+def begin_turn_carry(store, *, epoch, record):
+    return store.runtime.begin_turn_carry(epoch=epoch, record=record)
+
+
+def turn_carry_record(store):
+    return store.runtime.turn_carry_record()

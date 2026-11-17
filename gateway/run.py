@@ -3637,6 +3637,9 @@ class GatewayRunner(
     def _update_runtime_status(self, gateway_state: Optional[str] = None, exit_reason: Optional[str] = None) -> None:
         if getattr(self, "_startup_cleanup_only", False):
             return  # cleanup of a start that never ran keeps its startup verdict (startup_failed)
+        from gateway import turn_carry
+        if turn_carry.released():
+            return  # gateway.restart_turn_handoff_per_turn: the next gateway's status, not this carrier's
         # ``active_work`` names each unit only while draining — that is when an observer (``hermes
         # update``) needs to know WHAT holds the gateway open; a per-turn write would be wasted I/O.
         active_work = self._describe_active_work() if gateway_state == "draining" else None

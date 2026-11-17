@@ -63,7 +63,7 @@ class AdmissionWritesMixin:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
-            state.require_epoch(authority, epoch)
+            state.require_epoch(authority, epoch, carried=True)
             row = rows.admission(authority, admission_id)
             target = row["target_session_id"]
             if (row["status"] != "started" or row["owner_epoch"] != epoch or type(generation) is not int
@@ -127,7 +127,7 @@ class AdmissionWritesMixin:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
-            state.require_epoch(authority, epoch)
+            state.require_epoch(authority, epoch, carried=True)
             row = rows.admission(authority, admission_id)
             target = row["target_session_id"]
             rows.require_session(staged.scope, target)
@@ -192,7 +192,7 @@ class AdmissionWritesMixin:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
-            state.require_epoch(authority, epoch)
+            state.require_epoch(authority, epoch, carried=True)
             row = rows.admission(authority, admission_id)
             if row["owner_epoch"] != epoch or row["generation"] != generation:
                 raise rows.stale("admission", admission_id)
@@ -211,7 +211,7 @@ class AdmissionWritesMixin:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
-            state.require_epoch(authority, epoch)
+            state.require_epoch(authority, epoch, carried=True)
             rows.require_session(staged.scope, new_session_id)
             old_rows = rows.session_rows(authority, old_session_id)
             if any(row["status"] == "unknown" for row in old_rows):
@@ -252,27 +252,28 @@ class AdmissionWritesMixin:
                 rows.bump_revision(authority, session_id)
             return moved
 
-    def recover(self, *, epoch: int) -> int:
+    def recover(self, *, epoch: int, keep_epoch: int | None = None) -> int:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
             state.require_epoch(authority, epoch)
             sessions = staged.scope.get("sessions", {})
+            kept = {epoch, keep_epoch}
             for worker in authority["workers"].values():
-                # A child worker of another epoch dies with its owner.
-                if worker.get("kind") == "child" and worker["status"] != "terminal" and worker["owner_epoch"] != epoch:
+                # A child worker of another epoch dies with its owner (unless that owner still carries its turns).
+                if keep_epoch is None and worker.get("kind") == "child" and worker["status"] != "terminal" and worker["owner_epoch"] != epoch:
                     worker["status"] = "terminal"
                     child = sessions.get(worker["session_id"])
                     if child is not None and child.get("ended_at") is None:
                         child.update(ended_at=rows.now(), end_reason="agent_close")
             for worker in authority["workers"].values():
-                if worker["status"] in ("registered", "running") and worker["owner_epoch"] != epoch:
+                if worker["status"] in ("registered", "running") and worker["owner_epoch"] not in kept:
                     worker["status"] = "unknown"
             marked = 0
             for row in authority["admissions"].values():
-                if row["status"] == "terminal" and row["outcome"] == STEERING and row["owner_epoch"] != epoch:
+                if row["status"] == "terminal" and row["outcome"] == STEERING and row["owner_epoch"] not in kept:
                     row["outcome"] = "interrupted"
-                elif row["status"] == "started" and row["owner_epoch"] != epoch:
+                elif row["status"] == "started" and row["owner_epoch"] not in kept:
                     row["status"] = "unknown"
                     marked += 1
             return marked

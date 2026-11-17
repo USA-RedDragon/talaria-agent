@@ -84,7 +84,7 @@ class AdmissionReadsMixin:
             raise ValueError("settled_result takes epoch and generation together or not at all")
         authority = self._committed()
         if epoch is not None:
-            self._state().require_epoch(authority, epoch)
+            self._state().require_epoch(authority, epoch, carried=True)
         row = rows.admission(authority, admission_id)
         saved = authority["meta"].get(rows._result_key(row["admission_id"]))
         if epoch is None:
