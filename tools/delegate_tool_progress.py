@@ -152,6 +152,10 @@ _COMPLETION_INSTRUCTIONS = (
     "whole process. Your response is returned to the parent agent as a summary, and overlong summaries crowd out the "
     "parent's context window."
 )
+CONTEXT_NOTE = (
+    "The conversation compacts on its own when it nears the window, so never stop or hand off because the context "
+    "seems long. Stop only when the task is done, blocked, or the iteration budget is used up."
+)
 _ORCHESTRATOR_BLOCK = (
     "\n## Subagent Spawning (Orchestrator Role)\n"
     "You have access to the `delegate_task` tool and CAN spawn your own subagents to parallelize independent work.\n\n"
@@ -210,6 +214,7 @@ def _build_child_system_prompt(
     parts.append(_COMPLETION_INSTRUCTIONS)
     from tools.delegate_tool_wait import WAIT_NOTE
     parts.append("\n" + WAIT_NOTE)
+    parts.append("\n" + CONTEXT_NOTE)
     if role == "orchestrator":
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE
         parts.append(
