@@ -95,11 +95,16 @@ def seams(monkeypatch):
 
     class _Built(run_agent.AIAgent):  # the class's static helpers stay; construction hands back the stand-in
         def __new__(cls, *a, **kw):
-            return built["child"]
+            queue = built["children"]
+            agent = queue.pop(0) if len(queue) > 1 else queue[0]
+            use.built.append(kw)
+            return agent
     monkeypatch.setattr("run_agent.AIAgent", _Built)
 
-    def use(child):
-        built["child"] = child
+    def use(*children):
+        """The agents the next builds return, in order (the last one repeats). ``use.built`` lists every build."""
+        built["children"] = list(children)
+    use.built = []
     yield use
     import gateway.session_context as sc
     for var in sc._VAR_MAP.values():

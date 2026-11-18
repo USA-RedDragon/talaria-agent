@@ -102,7 +102,7 @@ def take_ready(agent: Any) -> list:
     """The finished, unread units, marked read."""
     with _LOCK:
         ready = [u for u in vars(agent).get(UNITS_ATTR) or [] if u.done.is_set() and not u.delivered
-                 and not u.handed_off]
+                 and not u.handed_off and not u.carried]  # a carried unit's result rides the restart handoff
         for u in ready:
             u.delivered = True
     return ready
@@ -138,8 +138,11 @@ def _wake(agent: Any) -> None:
 def _finish(agent_ref: Any, unit: Unit, result: dict) -> None:
     unit.result = result
     unit.done.set()
-    if _carried_off(unit):
-        return  # stopped at its boundary for a restart: nothing to deliver, the next gateway resumes it
+    if unit.carried:
+        # Carried for a restart: stopped at its boundary (the next gateway resumes it), or its run ended during the
+        # carry (its result rides the handoff and wakes the resumed subagent). Waking the subagent here would start
+        # a model call that the subagent's stop then cuts.
+        return
     agent = agent_ref()
     if agent is not None:
         _wake(agent)
@@ -276,7 +279,9 @@ def carry_to_boundaries(agent: Any) -> list:
     does (``delegate_tool_handoff._handoff_fn``), so the next gateway repeats no model call of it and runs no tool
     call of it again. Stopping the children with the subagent cut them. Returns one event per child asked, set once
     it stopped; its state is kept on the unit (``Unit.carried``) for ``hand_off``. A child with no resume record,
-    or not in a turn (it waits on its own processes), stops with the subagent as before."""
+    or not in a turn (it waits on its own processes), stops with the subagent as before. A child whose run ends
+    during the carry (a final answer) is waited for until its unit holds its result, so ``hand_off`` keeps that result
+    instead of handing the child over to be run again."""
     from agent import turn_boundary_handoff as boundary
     from tools.delegate_tool_handoff import _child_state, _in_turn
     events = []
@@ -297,8 +302,30 @@ def carry_to_boundaries(agent: Any) -> list:
             child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
             unit.carried.setdefault(index, None)
             boundary.request(child, tool_round=False)
-            events.append(event)
+            events.append(_Reached(event, unit))
     return events
+
+
+# How long a carried child's unit may take, after the child's run ended, to hold its result (``_Reached``).
+_RESULT_SETTLE_SECONDS = 5.0
+
+
+class _Reached:
+    """Set once a carried child stopped (its cleanup recorded its state) and its unit holds the result: the cleanup
+    runs before the unit's runner returns, so a child that finished in that gap would read as still running."""
+
+    def __init__(self, stopped: threading.Event, unit: Unit):
+        self.stopped, self.unit = stopped, unit
+
+    def is_set(self) -> bool:
+        return self.stopped.is_set() and self.unit.done.is_set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        started = time.monotonic()
+        if not self.stopped.wait(timeout):
+            return False
+        left = _RESULT_SETTLE_SECONDS if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+        return self.unit.done.wait(min(left, _RESULT_SETTLE_SECONDS)) or True
 
 
 def hand_off(agent: Any) -> list:

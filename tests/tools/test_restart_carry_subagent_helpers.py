@@ -101,7 +101,8 @@ def test_a_helper_not_in_a_turn_stops_with_the_subagent_as_before(quiet_state):
     assert state["0"]["units"][0]["done"] is False
 
 
-def test_a_helper_that_finished_normally_is_still_delivered():
+def test_a_helper_that_finished_normally_during_the_carry_rides_the_handoff_without_a_wake():
+    # Waking the subagent here would start a model call its stop then cuts (0154): the result goes with it instead.
     subagent = _Agent("sub")
     unit = _helper_unit(subagent, _Agent("helper"))
     unit.carried[0] = None
@@ -112,5 +113,7 @@ def test_a_helper_that_finished_normally_is_still_delivered():
                                                                      "exit_reason": "completed"}]})
     finally:
         subunits._wake = original
-    assert woken == [subagent]
-    assert subunits.hand_off(subagent)[0]["done"] is True
+    assert woken == []
+    assert subunits.take_ready(subagent) == []
+    record = subunits.hand_off(subagent)[0]
+    assert record["done"] is True and record["kept"]["0"]["status"] == "completed"
