@@ -628,7 +628,7 @@ class AuthorityConnection:
         if set(params) != {'session_id'}:
             raise AuthorityRefusal('invalid_params')
         await self.authority.resolve(self.actor, ref)
-        return await snapshot_info(self.authority, ref)
+        return await snapshot_info(self.authority, ref, reuse=False)  # asked for: the inventory of now
 
     async def list_sessions(self, ref, params):
         if 'session:read' not in self.actor.capabilities:
