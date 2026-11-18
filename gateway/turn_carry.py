@@ -433,6 +433,22 @@ async def _disconnect_messaging(runner) -> None:
 SUBAGENT_STOP_RESERVE_S = 60.0
 
 
+def carries_subagents(runner) -> bool:
+    """Whether a restart with no turn running still carries (``carry_restart``): the key is on and background
+    subagents run that ``delegation.restart_handoff`` hands to the next gateway. A carry with no turn releases the
+    profile at once and only runs the subagents on to their step boundaries here (``_carry_subagents``)."""
+    if not enabled(runner):
+        return False
+    from tools.delegate_tool_config import _get_restart_handoff
+    if not _get_restart_handoff():
+        return False
+    try:
+        from tools.async_delegation import active_count
+        return active_count() > 0
+    except Exception:
+        return False
+
+
 async def _carry_subagents(carry) -> bool:
     """Carry the background subagents like the turns (``delegation.restart_handoff``): each runs on to its next step
     boundary here, its model call and tool round included, then stops and goes to the next gateway, which resumes it

@@ -1641,6 +1641,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """
         active = self._active_work_count() + GatewayShutdownMixin._restart_wait_delegation_count(self)
         if active <= 0:
+            # gateway.restart_turn_handoff_per_turn: with no turn to carry, the background subagents are still carried
+            # to their step boundaries (``turn_carry.carries_subagents``). Returning here left them to the stop's
+            # handoff, which moved a running foreground command to the background and cut the next model call.
+            from gateway import turn_carry
+            if turn_carry.carries_subagents(self) and await turn_carry.carry_restart(self):
+                return False
             return True
         if self._awaitable_work_count() <= 0:
             logger.warning(

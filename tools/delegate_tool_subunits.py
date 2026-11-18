@@ -63,6 +63,9 @@ class Unit:
         self.delivered = False
         self.handed_off = False
         self.stop_fn: Any = None
+        # Carried to their step boundaries by a restart (``carry_to_boundaries``): task index -> the state each
+        # child had there. Such a child's run ends handed off; the unit is resumed, not finished.
+        self.carried: dict = {}
 
     def describe(self) -> str:
         goal = next((self.goals[i] for i in self.indexes if i < len(self.goals) and self.goals[i]), "")
@@ -135,9 +138,20 @@ def _wake(agent: Any) -> None:
 def _finish(agent_ref: Any, unit: Unit, result: dict) -> None:
     unit.result = result
     unit.done.set()
+    if _carried_off(unit):
+        return  # stopped at its boundary for a restart: nothing to deliver, the next gateway resumes it
     agent = agent_ref()
     if agent is not None:
         _wake(agent)
+
+
+def _carried_off(unit: Unit) -> bool:
+    """Whether every child of a finished unit stopped at its step boundary for a restart (``carry_to_boundaries``)."""
+    if not unit.carried:
+        return False
+    results = [r for r in (unit.result or {}).get("results") or [] if isinstance(r, dict)]
+    return bool(results) and all(r.get("exit_reason") == "handed_off" and r.get("task_index") in unit.carried
+                                 for r in results)
 
 
 def _crash_result(unit: Unit, error: str) -> dict:
@@ -256,6 +270,37 @@ def stop_all(agent: Any, entry: Optional[dict] = None) -> None:
 
 
 # ── Restart handoff ─────────────────────────────────────────────────────────
+def carry_to_boundaries(agent: Any) -> list:
+    """The per-turn restart carry (``gateway.restart_turn_handoff_per_turn``): each running child of the subagent that
+    is in a turn runs its model call and tool round on to its next step boundary and stops there, as the subagent
+    does (``delegate_tool_handoff._handoff_fn``), so the next gateway repeats no model call of it and runs no tool
+    call of it again. Stopping the children with the subagent cut them. Returns one event per child asked, set once
+    it stopped; its state is kept on the unit (``Unit.carried``) for ``hand_off``. A child with no resume record,
+    or not in a turn (it waits on its own processes), stops with the subagent as before."""
+    from agent import turn_boundary_handoff as boundary
+    from tools.delegate_tool_handoff import _child_state, _in_turn
+    events = []
+    for unit in running(agent):
+        if unit.spec is None:
+            continue
+        for child, index in zip(list(unit.children), unit.indexes):
+            if index in unit.carried or not _in_turn(child):
+                continue
+            event = threading.Event()
+
+            def at_boundary(u=unit, c=child, i=index, e=event) -> None:
+                try:
+                    u.carried[i] = _child_state(c)
+                finally:
+                    e.set()
+            child._delegate_restart_handoff = True  # a wait it starts now ends at once
+            child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
+            unit.carried.setdefault(index, None)
+            boundary.request(child, tool_round=False)
+            events.append(event)
+    return events
+
+
 def hand_off(agent: Any) -> list:
     """The subagent stops for a restart handoff: mark its running children as handed off (their tool state is kept for
     the next gateway) and return each unit's resume record. Finished but unread results ride along as kept entries."""
@@ -264,7 +309,8 @@ def hand_off(agent: Any) -> list:
     for unit in units_of(agent):
         if unit.delivered or unit.handed_off:
             continue
-        done = unit.done.is_set()
+        carried = unit.done.is_set() and _carried_off(unit)
+        done = unit.done.is_set() and not carried
         kept = {}
         if done:
             for r in (unit.result or {}).get("results") or []:
@@ -277,7 +323,8 @@ def hand_off(agent: Any) -> list:
             for child, i in zip(unit.children, unit.indexes):
                 child._delegate_restart_handoff = True
                 try:
-                    state = _child_state(child)
+                    # A child carried to its boundary already ended: its state is the one it had there.
+                    state = unit.carried.get(i) if carried and unit.carried.get(i) else _child_state(child)
                 except Exception:
                     state = {}
                 (spec.get("children") or {}).setdefault(str(i), {}).update(

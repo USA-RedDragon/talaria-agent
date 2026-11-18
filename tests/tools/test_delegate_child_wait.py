@@ -91,7 +91,12 @@ def seams(monkeypatch):
     set_session_vars(platform="telegram", chat_id="alice", session_key=ROUTE_KEY, session_id=PARENT,
                      async_delivery=True)
 
-    monkeypatch.setattr("run_agent.AIAgent", lambda *a, **kw: built["child"])
+    import run_agent
+
+    class _Built(run_agent.AIAgent):  # the class's static helpers stay; construction hands back the stand-in
+        def __new__(cls, *a, **kw):
+            return built["child"]
+    monkeypatch.setattr("run_agent.AIAgent", _Built)
 
     def use(child):
         built["child"] = child

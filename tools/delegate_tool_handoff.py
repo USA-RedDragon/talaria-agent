@@ -274,12 +274,15 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
         pending = dict(children)
         captured: set = set()
         lock = threading.Lock()
+        helpers: dict[int, list] = {}
 
         def stop(index: int, child: Any) -> None:
             with lock:
                 if index in captured:
                     return
                 captured.add(index)
+            for event in helpers.get(index, ()):  # its own subagents first reach their boundaries too
+                event.wait(max(0.0, boundary_until - time.monotonic()) if boundary_until is not None else 0.0)
             state[str(index)] = _child_state(child)
             from tools.delegate_tool_subunits import hand_off as _hand_off_children, is_waiting
             if units := _hand_off_children(child):  # its own children go to the next gateway with it
@@ -289,6 +292,12 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
 
         if boundary_until is not None:
             from agent import turn_boundary_handoff as boundary
+            from tools.delegate_tool_subunits import carry_to_boundaries
+            for index, child in list(pending.items()):
+                try:
+                    helpers[index] = carry_to_boundaries(child)
+                except Exception:
+                    logger.debug("Could not carry a subagent's own subagents to their boundaries", exc_info=True)
             reached: dict[int, threading.Event] = {}
             for index, child in list(pending.items()):
                 if not _in_turn(child):
