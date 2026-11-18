@@ -306,6 +306,7 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
                 child._delegate_restart_handoff = True  # a wait it starts now ends at once; its helpers are kept
 
                 def at_boundary(i=index, c=child, e=event) -> None:
+                    c._handoff_capturing = True  # its stop may wait for its own subagents' boundaries
                     stop(i, c)
                     e.set()
                 child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
@@ -315,8 +316,11 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
                 if index not in reached:
                     stop(index, child)
                     del pending[index]
+            from tools.delegate_tool_subunits import wait_while_carried
             for index, event in reached.items():
-                if event.wait(max(0.0, boundary_until - time.monotonic())):
+                # Only while the child is still in its turn: one that left it without reaching its boundary is
+                # stopped below at once instead of holding the whole carry for the boundary window.
+                if wait_while_carried(event, pending[index], max(0.0, boundary_until - time.monotonic())):
                     del pending[index]
             deadline = max(deadline, boundary_until)
         yielded = False

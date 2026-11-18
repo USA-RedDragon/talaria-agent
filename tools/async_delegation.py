@@ -1356,24 +1356,74 @@ def hand_off_for_restart(grace_seconds: float, timeout_seconds: float, *, bounda
             marked.set()
     deadline = time.monotonic() + max(0.0, grace_seconds)
     boundary_until = time.monotonic() + max(0.0, boundary_seconds) if boundary else None
+    threads = {}
     for record in targets:
-        threading.Thread(target=_call_handoff, args=(record, deadline, boundary_until), daemon=True,
-                         name=f"async-delegate-handoff-{record['delegation_id']}").start()
+        threads[record["delegation_id"]] = thread = threading.Thread(
+            target=_call_handoff, args=(record, deadline, boundary_until), daemon=True,
+            name=f"async-delegate-handoff-{record['delegation_id']}")
+        thread.start()
     end = time.monotonic() + max(grace_seconds, timeout_seconds) + max(0.0, boundary_seconds or 0.0)
+    stopped_at: dict[str, float] = {}
     while time.monotonic() < end:
         with _records_lock:
-            if not any((_records.get(i) or {}).get("status") in _LIVE_STATES for i in ids):
+            live = [i for i in ids if (_records.get(i) or {}).get("status") in _LIVE_STATES]
+        if not live:
+            break
+        if boundary:
+            # The per-turn carry: a unit whose children all stopped settles at once. One that does not (its runner
+            # is stuck after its children stopped) is handed over on its own after UNIT_SETTLE_SECONDS: it held
+            # every other unit and the process handoff (``gateway.turn_carry.subagents_carried``) until the end.
+            now = time.monotonic()
+            for i in live:
+                if not threads[i].is_alive():
+                    stopped_at.setdefault(i, now)
+            if all(now - stopped_at.get(i, now) >= UNIT_SETTLE_SECONDS and i in stopped_at for i in live):
+                _hand_off_unsettled(live)
                 break
         time.sleep(0.2)
     with _records_lock:
-        handed = sum(1 for i in ids if (_records.get(i) or {}).get("status") == "handed_off")
-        unsettled = sum(1 for i in ids if (_records.get(i) or {}).get("status") in _LIVE_STATES)
+        handed = sum(1 for i in ids if (_records.get(i) or {}).get("status") == "handed_off"
+                     or (_records.get(i) or {}).get("_handed_unsettled"))
+        unsettled = sum(1 for i in ids if (_records.get(i) or {}).get("status") in _LIVE_STATES
+                        and not (_records.get(i) or {}).get("_handed_unsettled"))
     if unsettled:
         logger.warning("Restart handoff: %d background delegation(s) did not stop in time; the next gateway "
                        "resumes them from their stored transcripts", unsettled)
     if handed:
         logger.info("Handed %d background delegation(s) to the next gateway", handed)
     return handed + queued_handed
+
+
+# The per-turn carry (``hand_off_for_restart`` with ``boundary_seconds``): how long a unit may take to settle after
+# its handoff stopped all its children, before the restart goes on without it and it is handed over on its own.
+UNIT_SETTLE_SECONDS = 10.0
+
+
+def _hand_off_unsettled(ids: list[str]) -> None:
+    """Record each unit whose children all stopped for the carry but whose runner has not settled since as handed
+    off now, with the state its handoff kept (``_handoff_state``) and the children that had finished, so the next
+    gateway resumes it with the others. Its own finalize later updates the record while this process still owns
+    it, and is a no-op once the next gateway adopted it (``_persist_handoff``)."""
+    for delegation_id in ids:
+        with _records_lock:
+            record = _records.get(delegation_id)
+            if record is None or record.get("status") not in _LIVE_STATES:
+                continue
+            snapshot = dict(record)
+        indexes = list(snapshot.get("task_indexes") or range(len(snapshot.get("goals") or [])))
+        finished = dict(snapshot.get("_finished_children") or {})
+        resume = [i for i in indexes if i not in finished]
+        kept = [redact_child_result(finished[i]) for i in indexes if i in finished]
+        try:
+            if _persist_handoff(delegation_id, kept, resume, snapshot.get("_handoff_state") or {}):
+                with _records_lock:
+                    if delegation_id in _records:
+                        _records[delegation_id]["_handed_unsettled"] = True
+                logger.warning("Async delegation %s did not settle within %.0fs after its subagents stopped for the "
+                               "restart; handed to the next gateway on its own", delegation_id, UNIT_SETTLE_SECONDS)
+        except Exception:
+            logger.error("Async delegation %s: could not hand the unsettled unit to the next gateway", delegation_id,
+                         exc_info=True)
 
 
 def _hand_off_queued(records: list[dict[str, Any]]) -> int:
