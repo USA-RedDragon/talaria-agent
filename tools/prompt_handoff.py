@@ -7,6 +7,10 @@ given to the old gateway after the handoff is applied here once. When the resume
 question or the same approval, it adopts that entry (``take_clarify`` / ``take_approval``) instead of
 asking again: same prompt id, no second card, no second smart review, and an answer that came first is
 read at once.
+
+An adopted prompt is the resumed turn's own again (``adopted``, and the turn's ``on_adopt`` listener binds its
+listed card to the running execution), so a restart that follows finds the turn parked on it and hands it over
+at once, under the same id, however many restarts it waits through.
 """
 from __future__ import annotations
 
@@ -19,6 +23,8 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _clarify: dict[str, list[str]] = {}  # session key -> clarify ids waiting for their call
 _approvals: dict[str, list[Any]] = {}  # session key -> approval entries waiting for their call
+_adopted: dict[str, str] = {}  # prompt id -> session key: a handed-over prompt its resumed call waits on here
+_listeners: dict[str, Any] = {}  # session key -> callback(kind, prompt_id) of the turn that runs there
 
 
 def _norm_choices(choices) -> Optional[list[str]]:
@@ -62,6 +68,7 @@ def take_clarify(session_key: str, question: str, choices=None) -> Any:
                     waiting.remove(cid)
                 if not waiting:
                     _clarify.pop(session_key, None)
+            _note_adopted(session_key, "clarify", cid)
             return entry
     return None
 
@@ -119,7 +126,48 @@ def take_approval(session_key: str, approval_data: dict) -> Any:
             waiting.remove(entry)
             if not waiting:
                 _approvals.pop(session_key, None)
+    if entry is not None:
+        _note_adopted(session_key, "approval", entry.data.get("request_id"))
     return entry
+
+
+def on_adopt(session_key: str, callback) -> None:
+    """The turn running on *session_key* hears ``callback(kind, prompt_id)`` when its call adopts a
+    handed-over prompt."""
+    with _lock:
+        _listeners[session_key] = callback
+
+
+def off_adopt(session_key: str, callback) -> None:
+    """The turn that registered *callback* ended (a later turn's listener stays)."""
+    with _lock:
+        if _listeners.get(session_key) == callback:
+            _listeners.pop(session_key, None)
+
+
+def _note_adopted(session_key: str, kind: str, prompt_id) -> None:
+    if not prompt_id:
+        return
+    with _lock:
+        _adopted[str(prompt_id)] = session_key
+        listener = _listeners.get(session_key)
+    if listener is not None:
+        try:
+            listener(kind, str(prompt_id))
+        except Exception:
+            logger.warning("Could not bind adopted prompt %s to its turn", prompt_id, exc_info=True)
+
+
+def adopted(prompt_id) -> bool:
+    """Whether a resumed call here waits on this handed-over prompt (it is that turn's own, not a subagent's)."""
+    with _lock:
+        return str(prompt_id) in _adopted
+
+
+def release(prompt_id) -> None:
+    """The adopted prompt's wait ended."""
+    with _lock:
+        _adopted.pop(str(prompt_id), None)
 
 
 def forget_session(session_key: str) -> None:
@@ -127,9 +175,13 @@ def forget_session(session_key: str) -> None:
     with _lock:
         _clarify.pop(session_key, None)
         _approvals.pop(session_key, None)
+        for pid in [p for p, key in _adopted.items() if key == session_key]:
+            _adopted.pop(pid, None)
 
 
 def clear() -> None:
     with _lock:
         _clarify.clear()
         _approvals.clear()
+        _adopted.clear()
+        _listeners.clear()

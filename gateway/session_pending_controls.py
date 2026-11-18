@@ -69,6 +69,17 @@ class PendingControls:
             self.snapshot(session_id, generation)
             return bool(self.background & self.pending.keys())
 
+    def bind(self, prompt_id, generation):
+        """A handed-over prompt (listed by the restart as the session's, ``turn_boundary.show_record``) that the
+        resumed turn's call now waits on: it is that execution's own prompt again. True when it is listed."""
+        with self.events.lock:
+            entry = self.pending.get(prompt_id)
+            if entry is None or entry[1].get('subagent'):
+                return False
+            entry[1]['execution_generation'] = generation
+            self.background.discard(prompt_id)
+            return True
+
     def register(self, session_id, route, generation, data, *, timeout_s=None, background=False):
         from gateway.run import _redact_approval_command
         with self.events.lock:

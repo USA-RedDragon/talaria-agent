@@ -97,12 +97,17 @@ def _in_process(agent) -> bool:
 
 
 def _parked_prompts(turn: _Turn) -> list[tuple[str, Any, dict]]:
-    """``(prompt_id, route_or_entry, prompt)`` of the turn's own pending prompts (not a subagent's)."""
+    """``(prompt_id, route_or_entry, prompt)`` of the turn's own pending prompts (not a subagent's). A prompt an
+    earlier restart handed over, which this turn's resumed call waits on (``prompt_handoff.adopted``), is the
+    turn's own too, whatever generation and flag it was listed with before the call took it."""
+    from tools import prompt_handoff
     controls = turn.live.controls
     with turn.live.event_stream.lock:
         controls.snapshot(turn.session_id, turn.generation)
         return [(pid, route, dict(prompt)) for pid, (route, prompt) in controls.pending.items()
-                if prompt.get("execution_generation") == turn.generation and pid not in controls.background]
+                if (prompt.get("execution_generation") == turn.generation and pid not in controls.background)
+                or (pid not in controls.remote_responders and not prompt.get("subagent")
+                    and prompt_handoff.adopted(pid))]
 
 
 def _prompt_record(turn: _Turn, prompt_id, route, prompt) -> dict | None:

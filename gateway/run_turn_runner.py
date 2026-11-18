@@ -801,7 +801,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # gateway.restart_turn_handoff_boundary: the previous gateway asked this and handed the card over
                 # (same id, shown already); its answer, if one came, is read at once.
                 from gateway.run_turn_runner_clarify_delivery import wait_handed_over
-                response, answered = wait_handed_over(handed.clarify_id, clarify_mod)
+                try:
+                    response, answered = wait_handed_over(handed.clarify_id, clarify_mod)
+                finally:
+                    from tools.prompt_handoff import release
+                    release(handed.clarify_id)
                 if self._approval_owner is not None:
                     authority, session_id, generation = self._approval_owner
                     if (live := authority.sessions.get(session_id)) is not None:
@@ -1236,6 +1240,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if session_key:
             from tools.clarify_gateway import register_subagent_asker
             register_subagent_asker(session_key, self._background_clarify_ask)
+            from tools.prompt_handoff import on_adopt
+            on_adopt(session_key, self._bind_handed_prompt)
         try:
             run_message = self._native_image_run_message()
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
@@ -1318,7 +1324,19 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 if not keep_clarify:
                     unregister_subagent_asker(session_key)
                 clear_session(session_key, keep_subagent=keep_clarify)
+            if session_key:
+                from tools.prompt_handoff import off_adopt
+                off_adopt(session_key, self._bind_handed_prompt)
             reset_current_session_key(token)
+
+    def _bind_handed_prompt(self, kind, prompt_id) -> None:
+        """A call of this turn adopted a prompt an earlier restart handed over (``tools.prompt_handoff``): the
+        card listed for the session is this execution's own again, so the next restart hands it over at once."""
+        if self._approval_owner is None:
+            return
+        authority, session_id, generation = self._approval_owner
+        if (live := authority.sessions.get(session_id)) is not None:
+            live.controls.bind(prompt_id, generation)
 
     def _finish_stream_consumer(self, result, agent_history, stream_consumer):
         ctx = self._ctx

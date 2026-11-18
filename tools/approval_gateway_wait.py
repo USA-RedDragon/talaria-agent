@@ -348,6 +348,9 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             entry.cancelled = cancelled
             entry.event.set()
         choice = _drop_entry(state)
+        if adopted is not None:
+            from tools.prompt_handoff import release
+            release(entry.data.get("request_id"))
         if state == "interrupted":
             # Our own decision stays a fail-closed deny.
             choice = "deny"
