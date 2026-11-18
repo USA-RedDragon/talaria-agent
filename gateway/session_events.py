@@ -44,6 +44,11 @@ class SessionEvents:
         # session's turn, every published frame is also handed to this callable (``gateway.turn_carry``), which
         # writes it for the next gateway to relay to its viewers.
         self.mirror = None
+        # gateway.restart_turn_handoff_per_turn: set by the next gateway (``turn_carry._relay_one``, under ``lock``) while
+        # it publishes a frame the carrier published first: ``{'replay_epoch', 'seq'}`` of the carrier's frame, which goes
+        # out as the frame's ``carried_from``. A client that moved its socket from the carrier drops the frames it got
+        # there already.
+        self.origin = None
 
     # The most a running turn's frames keep; past it the oldest tool results are shortened.
     TURN_BYTES = 4 << 20
@@ -168,6 +173,8 @@ class SessionEvents:
             frame = {'jsonrpc': '2.0', 'method': 'event', 'params': {
                 **(self.execution if execution is None else execution), 'type': event_type, 'session_id': self._key,
                 'payload': deepcopy(payload), 'replay_epoch': self.epoch}}
+            if self.origin is not None:
+                frame['params']['carried_from'] = dict(self.origin)
             event_replay._stamp_event(frame)
             if frame['params']['seq'] <= self.sequence:
                 # Another publisher may evict us after watermark's lookup.

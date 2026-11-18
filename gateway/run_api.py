@@ -16,6 +16,7 @@ process that already imported it mount it before the listener starts, exactly as
 import asyncio
 from dataclasses import dataclass
 import errno
+import json
 import logging
 import os
 import socket
@@ -593,6 +594,13 @@ KEPT_ASKED_KEY = 'hermes.socket_kept_asked'
 #: A kept socket ends once it sent nothing for this long (after the next gateway is ready): its client reconnects
 #: between two of its frames, so the carried turns it shows do not pause.
 KEPT_IDLE_S = 1.5
+#: The send of a kept socket whose client asked for the successor hint (``?successor_hint=1`` on its dial): once the
+#: next gateway is ready it gets a ``gateway.successor_ready`` event instead of a close, opens its next socket while
+#: this one still streams the carried turns, and closes this one itself (make before break).
+KEPT_HINT_KEY = 'hermes.socket_kept_hint'
+#: Set when the client of a kept socket closed it.
+KEPT_LEFT_KEY = 'hermes.socket_kept_left'
+SUCCESSOR_READY_EVENT = 'gateway.successor_ready'
 #: Close codes of a socket that ends because its gateway goes away; a parked socket sends 1012 for them.
 _RESTART_CLOSE_CODES = frozenset({1000, 1001, 1012, 1013})
 _READY_POLL_S = 0.05
@@ -696,6 +704,8 @@ class GatewayRuntimeAPI:
         #: ``gateway.restart_socket_close_delay_seconds``: set once parked sockets may close.
         self._sockets_may_close: asyncio.Event | None = None
         self._settle_task: asyncio.Task | None = None
+        #: True once the successor answered ready (the close gate also opens when it never did).
+        self.successor_ready = False
 
     async def __call__(self, scope, receive, send):
         task = asyncio.current_task()
@@ -740,6 +750,19 @@ class GatewayRuntimeAPI:
                 await asyncio.wait_for(self._close_gate().wait(), max(0.0, bound))
                 last = loop.time()
                 stop_at = min(started + bound, last + max(window, KEPT_IDLE_S))
+                if await self._hint_successor(scope):
+                    # The client moves to the next gateway itself and closes this socket; until then it streams on.
+                    # A request it still sends here ends it as before, and so does the end of the relay window.
+                    left = scope[KEPT_LEFT_KEY]
+                    wakes = {asyncio.ensure_future(asked.wait()), asyncio.ensure_future(left.wait()),
+                             asyncio.ensure_future(ending.wait())}
+                    try:
+                        await asyncio.wait(wakes, timeout=max(0.0, stop_at - loop.time()),
+                                           return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for wake in wakes:
+                            wake.cancel()
+                    return
                 while not ending.is_set() and not self.kept_release.is_set() and not asked.is_set():
                     now = loop.time()
                     quiet = now - scope[KEPT_SENT_KEY][0]
@@ -761,6 +784,26 @@ class GatewayRuntimeAPI:
         self._kept_tasks.add(task)
         task.add_done_callback(self._kept_tasks.discard)
 
+    async def _hint_successor(self, scope) -> bool:
+        """Send a kept socket whose client asked for it the ``gateway.successor_ready`` event, with the next gateway's
+        listener address when it runs in another network namespace. False when the client did not ask, the next
+        gateway never answered ready, or the send failed."""
+        hint = scope.get(KEPT_HINT_KEY)
+        if hint is None or not self.successor_ready or scope[KEPT_LEFT_KEY].is_set():
+            return False
+        payload = {}
+        if self.successor:
+            host, port = self.successor[0], self.successor[1]
+            payload = {'host': str(host), 'port': int(port)}
+        frame = {'jsonrpc': '2.0', 'method': 'event',
+                 'params': {'type': SUCCESSOR_READY_EVENT, 'session_id': '', 'payload': payload}}
+        try:
+            await hint({'type': 'websocket.send', 'text': json.dumps(frame)})
+        except Exception:
+            logger.debug('Could not send the successor hint', exc_info=True)
+            return False
+        return True
+
     def end_kept(self) -> None:
         """Every kept socket ends once the close gate opened (a carried turn moved to the next gateway)."""
         self.kept_release.set()
@@ -781,6 +824,7 @@ class GatewayRuntimeAPI:
         of their clients reach the successor's own listener, not this one's relay."""
         try:
             if target is not None and await await_successor_ready(target, self.forward_deadline):
+                self.successor_ready = True
                 await asyncio.sleep(delay)
         except Exception:
             logger.debug('Waiting for the next gateway to be ready failed', exc_info=True)
@@ -802,6 +846,9 @@ class GatewayRuntimeAPI:
         scope[KEPT_SCOPE_KEY] = kept
         scope[KEPT_SENT_KEY] = [asyncio.get_running_loop().time()]
         scope[KEPT_ASKED_KEY] = asyncio.Event()
+        scope[KEPT_LEFT_KEY] = asyncio.Event()
+        if b'successor_hint=1' in (scope.get('query_string') or b'').split(b'&'):
+            scope[KEPT_HINT_KEY] = send
         client_left = False
         runner = self.runner
 
@@ -819,6 +866,8 @@ class GatewayRuntimeAPI:
                     end.cancel()
                 if step.done():
                     message = step.result()
+                    if message.get('type') == 'websocket.disconnect':
+                        scope[KEPT_LEFT_KEY].set()
                     if message.get('type') == 'websocket.disconnect' and not stopping():
                         client_left = True
                     if not kept.is_set() or message.get('type') == 'websocket.disconnect':

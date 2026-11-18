@@ -1179,45 +1179,54 @@ def _relay_one(remote: _Remote, params: dict) -> None:
     generation = turn["generation"]
     stream, controls = live.event_stream, live.controls
     from gateway.session_contract import SessionRef
+    # A frame the carrier published first names it (``carried_from``): a client that moved its socket from the carrier
+    # drops the ones it got there. A session.info is this gateway's own pending list, not the carrier's frame.
+    origin = None
+    if event_type != "session.info" and isinstance(params.get("replay_epoch"), str) and type(params.get("seq")) is int:
+        origin = {"replay_epoch": params["replay_epoch"], "seq": params["seq"]}
     with stream.lock:
-        if event_type == "session.info":
-            authority._publish_pending(SessionRef(authority.profile_id, session_id))
-            return
-        if event_type in ("approval.request", "clarify.request"):
-            pid = payload.get("prompt_id")
-            if not pid:
+        stream.origin = origin
+        try:
+            if event_type == "session.info":
+                authority._publish_pending(SessionRef(authority.profile_id, session_id))
                 return
-            controls.pending[pid] = (None, dict(payload))
-            controls.background.add(pid)  # answerable whatever generation this gateway reads as running
-            controls.remote_responders[pid] = _forward_answer(remote, session_id, generation)
-            remote.prompts.setdefault(session_id, set()).add(pid)
-            if hasattr(controls, "announce"):
-                controls.announce(session_id, dict(payload), event_type)
-            else:
+            if event_type in ("approval.request", "clarify.request"):
+                pid = payload.get("prompt_id")
+                if not pid:
+                    return
+                controls.pending[pid] = (None, dict(payload))
+                controls.background.add(pid)  # answerable whatever generation this gateway reads as running
+                controls.remote_responders[pid] = _forward_answer(remote, session_id, generation)
+                remote.prompts.setdefault(session_id, set()).add(pid)
+                if hasattr(controls, "announce"):
+                    controls.announce(session_id, dict(payload), event_type)
+                else:
+                    stream.publish(session_id, payload, event_type=event_type)
+                return
+            if event_type in ("approval.settled", "clarify.settled"):
+                pid = payload.get("prompt_id")
+                if pid in controls.pending and pid in controls.remote_responders:
+                    controls.pending.pop(pid, None)
+                    controls.background.discard(pid)
+                    controls.remote_responders.pop(pid, None)
+                remote.prompts.get(session_id, set()).discard(pid)
+                getattr(controls, "announced", {}).pop(pid, None)
                 stream.publish(session_id, payload, event_type=event_type)
-            return
-        if event_type in ("approval.settled", "clarify.settled"):
-            pid = payload.get("prompt_id")
-            if pid in controls.pending and pid in controls.remote_responders:
-                controls.pending.pop(pid, None)
-                controls.background.discard(pid)
-                controls.remote_responders.pop(pid, None)
-            remote.prompts.get(session_id, set()).discard(pid)
-            getattr(controls, "announced", {}).pop(pid, None)
-            stream.publish(session_id, payload, event_type=event_type)
-            return
-        execution = {k: params[k] for k in ("authority_epoch", "execution_generation", "admission_id") if k in params}
-        if execution:
-            # Served by this gateway now: its viewers check frames against the epoch they attached under.
-            execution["authority_epoch"] = authority.epoch
-        if running and execution.get("execution_generation") == generation and execution.get("admission_id") == aid:
-            stream.execution = execution
-            stream.note_progress(generation, event_type, payload)
-            stream.publish(session_id, payload, event_type=event_type, execution=execution)
-            stream.note_reply(generation, event_type, payload)
-            stream.note_turn(generation, event_type, payload)
-        else:
-            stream.publish(session_id, payload, event_type=event_type, execution=execution or None)
+                return
+            execution = {k: params[k] for k in ("authority_epoch", "execution_generation", "admission_id") if k in params}
+            if execution:
+                # Served by this gateway now: its viewers check frames against the epoch they attached under.
+                execution["authority_epoch"] = authority.epoch
+            if running and execution.get("execution_generation") == generation and execution.get("admission_id") == aid:
+                stream.execution = execution
+                stream.note_progress(generation, event_type, payload)
+                stream.publish(session_id, payload, event_type=event_type, execution=execution)
+                stream.note_reply(generation, event_type, payload)
+                stream.note_turn(generation, event_type, payload)
+            else:
+                stream.publish(session_id, payload, event_type=event_type, execution=execution or None)
+        finally:
+            stream.origin = None
 
 
 def _forward_answer(remote, session_id, generation):
