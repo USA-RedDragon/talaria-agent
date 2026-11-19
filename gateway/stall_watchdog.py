@@ -2,7 +2,7 @@
 
 A daemon thread asks the loop every second to set an event (``call_soon_threadsafe``). When the loop has
 not run the callback within ``logging.stall_watchdog_threshold_seconds`` (default 5), the thread writes one
-report to ``$HERMES_HOME/logs/stalls/stall-<UTC time>.txt``: a timestamp, the loop thread's stack and
+report to ``$HERMES_HOME/logs/stalls/stall-<UTC time to the millisecond>.txt``: a timestamp, the loop thread's stack and
 every other thread's stack (innermost frame first, file:line and function only), the coroutine chain of the
 task the loop is running, the number of live child processes (by command name) and the number of requests
 in flight per method. No local variables, arguments, message text or environment are read. When the loop
@@ -36,7 +36,7 @@ MIN_REPORT_GAP_S = 60.0
 KEEP_REPORTS = 50
 MAX_FRAMES = 60
 _POLL_S = 0.05
-_REPORT_RE = re.compile(r"^stall-\d{8}T\d{6}Z\.txt$")
+_REPORT_RE = re.compile(r"^stall-\d{8}T\d{6}(?:\d{3})?Z\.txt$")
 _NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 _inflight_lock = threading.Lock()
@@ -232,7 +232,9 @@ class StallWatchdog:
         self._last_report = now
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            # To the millisecond: two reports less than a second apart (a short min_gap_s) must not share a file.
+            when = datetime.now(timezone.utc)
+            stamp = when.strftime("%Y%m%dT%H%M%S") + f"{when.microsecond // 1000:03d}Z"
             path = self.directory / f"stall-{stamp}.txt"
             path.write_text(build_report(self.loop, self.loop_thread, stalled_s), encoding="utf-8")
             self.reports += 1

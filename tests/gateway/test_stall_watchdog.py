@@ -134,6 +134,32 @@ def test_a_second_report_is_written_once_the_gap_has_passed(tmp_path):
     assert len(_reports(directory)) == 2
 
 
+def test_two_reports_in_one_wall_clock_second_are_two_files(tmp_path, monkeypatch):
+    """The flaky CI failure: min_gap_s=0 and two stalls about a second apart wrote stall-<second>.txt twice."""
+    import datetime as real
+
+    class FrozenSecond(real.datetime):
+        ticks = iter([real.datetime(2026, 11, 19, 12, 0, 7, 120000, tzinfo=real.timezone.utc),
+                      real.datetime(2026, 11, 19, 12, 0, 7, 940000, tzinfo=real.timezone.utc)])
+
+        @classmethod
+        def now(cls, tz=None):
+            return next(cls.ticks)
+
+    monkeypatch.setattr(stall_watchdog, "datetime", FrozenSecond)
+    directory = tmp_path / "stalls"
+
+    async def main():
+        dog = StallWatchdog(asyncio.get_running_loop(), directory, min_gap_s=0.0)
+        assert dog._write(5.0) is not None
+        assert dog._write(5.0) is not None
+        assert dog.reports == 2
+
+    monkeypatch.setattr(stall_watchdog, "build_report", lambda *a, **k: "report\n")
+    _run(main)
+    assert [p.name for p in _reports(directory)] == ["stall-20261119T120007120Z.txt", "stall-20261119T120007940Z.txt"]
+
+
 def test_only_the_newest_fifty_reports_are_kept(tmp_path):
     directory = tmp_path / "stalls"
     directory.mkdir()
