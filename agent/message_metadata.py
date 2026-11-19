@@ -61,6 +61,9 @@ DATA_USE = "data_use"
 # How long a tool call ran and whether it failed (``{"duration_ms", "is_error"}``), inside a tool message's
 # ``display_metadata`` while sessions.tool_outcome_metadata is on; never sent to a model.
 TOOL_OUTCOME = "tool_outcome"
+# The kept copies of the images a tool result gave the model (``[{"id", "mime", "bytes", "w", "h", "thumb"}]``,
+# tools/seen_images.py), inside a tool message's ``display_metadata``; never sent to a model.
+SEEN_IMAGES = "seen_images"
 
 
 def _set_display_metadata_key(message: MutableMapping[str, Any], key: str, value: Any) -> None:

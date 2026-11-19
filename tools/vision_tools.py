@@ -872,6 +872,13 @@ async def _call_vision_llm(call_kwargs: dict, empty_log: str, response=None):
     return analysis
 
 
+def _seen_image_records(image_data_url: str) -> list:
+    """The kept copy of an image an auxiliary vision model is given (tools/seen_images.py)."""
+    from tools.seen_images import collect
+
+    return collect([{"type": "image_url", "image_url": {"url": image_data_url}}])
+
+
 async def _run_analysis(
     kind: str, source: str, user_prompt: str, model: Optional[str],
     stage: Callable[[str, dict, list], Awaitable[tuple]]) -> str:
@@ -888,6 +895,9 @@ async def _run_analysis(
     temp_paths: list = []
 
     def finish(result: dict) -> str:
+        seen = debug_call_data.pop("_seen_images", None)
+        if seen:
+            result["seen_images"] = seen
         _debug.log_call(tool_name, debug_call_data)
         _debug.save()
         return json.dumps(result, indent=2, ensure_ascii=False)
@@ -947,6 +957,8 @@ async def vision_analyze_tool(
             if len(image_data_url) > _MAX_BASE64_BYTES:
                 raise ValueError(_too_large_message(image_data_url))
         debug_call_data["image_size_bytes"] = prepared.size_bytes
+        # The auxiliary model sees this image, so the card of the call keeps a copy of it too.
+        debug_call_data["_seen_images"] = _seen_image_records(image_data_url)
         messages = _media_messages(prompt, "image_url", image_data_url)
         logger.info("Processing image with vision model...")
         call_kwargs = _aux_call_kwargs(messages, model, 120.0)
@@ -961,6 +973,7 @@ async def vision_analyze_tool(
                 len(image_data_url) / (1024 * 1024), _RESIZE_TARGET_BYTES / (1024 * 1024))
             image_data_url = await _resize_prepared(prepared, _scale_info)
             messages[0]["content"][1]["image_url"]["url"] = image_data_url
+            debug_call_data["_seen_images"] = _seen_image_records(image_data_url)
             response = await async_call_llm(**call_kwargs)
         analysis = await _call_vision_llm(
             call_kwargs, "Vision LLM returned empty content, retrying once", response)

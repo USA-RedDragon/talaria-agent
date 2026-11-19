@@ -47,7 +47,7 @@ from agent.inline_tool_executors import (
     is_memory_provider_tool,
     tool_hook_ids,
 )
-from agent.message_metadata import TOOL_OUTCOME, _set_display_metadata_key, stamp_data_use
+from agent.message_metadata import SEEN_IMAGES, TOOL_OUTCOME, _set_display_metadata_key, stamp_data_use
 from agent.session_persistence import sync_rewritten_tool_rows
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _is_destructive_command, _append_subdir_hint_to_multimodal,
@@ -1231,6 +1231,13 @@ def _commit_tool_result(
         except Exception as callback_error:
             logging.debug("Tool result metadata callback error: %s", callback_error)
     stamp_data_use(tool_message, sorted(data_use))
+    if not blocked:
+        # Every image the model got keeps a copy of exactly those bytes, so a card can always show it.
+        from tools.seen_images import collect as _collect_seen_images
+
+        seen_images = _collect_seen_images(function_result)
+        if seen_images:
+            _set_display_metadata_key(tool_message, SEEN_IMAGES, seen_images)
     if not blocked and _tool_outcome_metadata_enabled():
         _set_display_metadata_key(tool_message, TOOL_OUTCOME,
                                   {"duration_ms": max(0, int(tool_duration * 1000)), "is_error": bool(is_error)})

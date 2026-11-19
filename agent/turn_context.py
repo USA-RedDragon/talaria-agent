@@ -763,6 +763,13 @@ def _stage_turn_user_message(
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
         user_msg["display_metadata"] = persist_user_display_metadata
+    # Images the user sent natively: a copy of the bytes the model gets, for a client that cannot reach the file.
+    if isinstance(user_message, list):
+        from agent.message_metadata import SEEN_IMAGES, _set_display_metadata_key
+        from tools.seen_images import collect as _collect_seen_images
+
+        if seen_images := _collect_seen_images(user_message):
+            _set_display_metadata_key(user_msg, SEEN_IMAGES, seen_images)
     # The platform message id survives the turn-start flush; restart drain-window
     # recovery dedups via ``has_platform_message_id`` against this row.
     if persist_user_platform_id is not None:

@@ -360,6 +360,11 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
         metadata = _prepare_tool_result_metadata(sid, tool_call_id, name, args, result).get("tool_result_metadata", {})
         prepared.pop(tool_call_id, None)
     payload.update(metadata)
+    # The kept copies of the images the call gave the model, for a card that draws as the call ends.
+    from tools.seen_images import collect as _collect_seen_images
+
+    if seen_images := _collect_seen_images(result):
+        payload["seen_images"] = seen_images
     started_at = session.setdefault("tool_started_at", {}).pop(tool_call_id, None) if session is not None else None
     duration_s = time.time() - started_at if started_at else None
     if duration_s is not None:
