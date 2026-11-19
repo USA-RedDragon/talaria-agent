@@ -770,6 +770,14 @@ def _stage_turn_user_message(
 
         if seen_images := _collect_seen_images(user_message):
             _set_display_metadata_key(user_msg, SEEN_IMAGES, seen_images)
+    elif isinstance(user_message, str) and "image_url:" in user_message:
+        # Text mode: the auxiliary vision model looked at the files the message names; keep what it saw.
+        from agent.image_routing import split_image_notes
+        from agent.message_metadata import SEEN_IMAGES, _set_display_metadata_key
+        from tools.seen_images import collect_files
+
+        if seen_images := collect_files(split_image_notes(user_message)[1]):
+            _set_display_metadata_key(user_msg, SEEN_IMAGES, seen_images)
     # The platform message id survives the turn-start flush; restart drain-window
     # recovery dedups via ``has_platform_message_id`` against this row.
     if persist_user_platform_id is not None:

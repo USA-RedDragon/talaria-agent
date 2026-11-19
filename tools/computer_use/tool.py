@@ -910,8 +910,10 @@ def _route_capture_through_aux_vision(cap: CaptureResult, summary: str, *, visib
                 os.unlink(str(temp_image_path))
     # The ``analysis`` field of vision_analyze_tool's JSON result; raw text when it isn't JSON; empty -> no merge.
     analysis_text = result_json.strip() if isinstance(result_json, str) else ""
+    seen_records: list = []
     with contextlib.suppress(TypeError, json.JSONDecodeError):
         parsed = json.loads(analysis_text)
+        seen_records = parsed.get("seen_images") or [] if isinstance(parsed, dict) else []
         analysis_text = str(parsed.get("analysis") or "").strip() if isinstance(parsed, dict) else ""
     if not analysis_text:
         return None
@@ -921,7 +923,8 @@ def _route_capture_through_aux_vision(cap: CaptureResult, summary: str, *, visib
                            total=len(cap.elements), width=cap.width, height=cap.height, truncated=truncated_elements,
                            elements_file=elements_file, screenshot_path=screenshot_path, bounds_scale=None)
     return _text_capture_payload(view, summary, {"vision_analysis": analysis_text,
-                                                 "vision_analysis_routed_via": "auxiliary.vision"})
+                                                 "vision_analysis_routed_via": "auxiliary.vision",
+                                                 **({"seen_images": seen_records} if seen_records else {})})
 
 # ── Availability check (used by the tool registry check_fn) ─────────────────
 def check_computer_use_requirements() -> bool:
