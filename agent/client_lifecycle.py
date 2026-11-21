@@ -75,14 +75,15 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
     key_provider = vars(fb_client).get("_api_key_provider")
     credential = key_provider if callable(key_provider) else fb_client.api_key
     if fb_api_mode == "anthropic_messages":
-        from agent.anthropic_adapter import build_anthropic_client
+        from agent.anthropic_adapter import build_anthropic_client, pooled_key_for_session
         from agent.anthropic_credentials import native_anthropic_fallback_token, anthropic_route_is_oauth
         is_anthropic = fb_provider == "anthropic"
         effective_key = credential or (native_anthropic_fallback_token(fb_base_url, model=getattr(agent, "model", None))
                                        if is_anthropic else None) or ""
         agent.api_key = agent._anthropic_api_key = effective_key
         agent._anthropic_base_url = fb_base_url
-        agent._anthropic_client = build_anthropic_client(effective_key, fb_base_url, timeout=timeout)
+        agent._anthropic_client = build_anthropic_client(
+            pooled_key_for_session(effective_key, getattr(agent, "session_id", None)), fb_base_url, timeout=timeout)
         agent._is_anthropic_oauth = anthropic_route_is_oauth(fb_base_url, effective_key, provider=fb_provider)
         agent.client, agent._client_kwargs = None, {}
         return
@@ -509,10 +510,11 @@ class ClientLifecycleMixin:
         return anthropic_route_is_oauth(getattr(self, "_anthropic_base_url", None), token, provider=self.provider)
 
     def _build_anthropic_client_for_key(self, key: tuple) -> Any:
-        from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client
+        from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client, pooled_key_for_session
         if key[0] == "bedrock":
             return build_anthropic_bedrock_client(key[1], timeout=key[2])
-        return build_anthropic_client(key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4])
+        return build_anthropic_client(pooled_key_for_session(key[1], getattr(self, "session_id", None)), key[2], timeout=key[3],
+                                      drop_context_1m_beta=key[4])
 
     def _create_request_anthropic_client(self, *, reason: str) -> Any:
         """Build (or reuse) a request-local Anthropic client for one in-flight call.

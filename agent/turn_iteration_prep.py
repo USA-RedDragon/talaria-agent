@@ -466,6 +466,9 @@ def begin_iteration(
             )
         return _verdict("break")
 
+    from agent.profile_fallback import restore_when_ready
+    restore_when_ready(agent)  # a provider that fell back to its own route is used again as soon as it can serve
+
     api_call_count += 1
     agent._api_call_count = api_call_count
     agent._touch_activity(f"starting API call #{api_call_count}")

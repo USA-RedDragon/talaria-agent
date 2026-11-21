@@ -488,6 +488,41 @@ def _auth_style(api_key, base_url, normalized_base_url) -> str:
     return "api_key"
 
 
+POOLED_KEY_PREFIX = "hermes-pooled-key/"
+
+
+def pooled_key_for_session(api_key: Any, session_id: Any) -> Any:
+    """``api_key`` with the chat's session id on it when it is a pooled provider's key, so that provider's
+    transport can keep its books per chat. Any other key, and a pooled key that already names a session, stay."""
+    if isinstance(api_key, str) and api_key.startswith(POOLED_KEY_PREFIX) and "#" not in api_key \
+            and isinstance(session_id, str) and session_id:
+        return f"{api_key}#{session_id}"
+    return api_key
+
+
+def _build_pooled_anthropic_client(api_key: str, base_url: str | None, timeout: float | None, *,
+                                   drop_context_1m_beta: bool = False):
+    """Client of a pooled-credential provider. ``api_key`` is ``POOLED_KEY_PREFIX`` + the provider's name, and
+    ``#<session id>`` after it when the client belongs to a chat. The provider's profile supplies the httpx
+    transport (``ProviderProfile.anthropic_transport``) that picks the real key for each request, so the key
+    never sits in the SDK client and every path that builds a client from the provider's key (the agent, a
+    fallback, auxiliary calls) is pooled the same way. The SDK's own key is the placeholder."""
+    sdk = _require_sdk("a pooled Anthropic API provider")
+    name, _, session_id = api_key[len(POOLED_KEY_PREFIX):].partition("#")
+    from providers import get_provider_profile
+    profile = get_provider_profile(name)
+    transport = profile.anthropic_transport(session_id=session_id or None, timeout=timeout) if profile else None
+    if transport is None:
+        raise ValueError(f"provider {name!r} has no pooled credential transport")
+    import httpx
+    normalize_proxy_env_vars()
+    normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
+    kwargs["api_key"] = POOLED_KEY_PREFIX + name
+    kwargs["http_client"] = httpx.Client(transport=transport, timeout=kwargs["timeout"])
+    headers = _beta_header(_common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta))
+    return _new_sdk_client(sdk, kwargs, headers, route=base_url)
+
+
 def build_anthropic_client(api_key, base_url: str | None = None, timeout: float | None = None, *, drop_context_1m_beta: bool = False):
     """Create an Anthropic client, auto-detecting setup-tokens vs API keys. ``api_key`` is a static
     ``str`` or a ``Callable[[], str]`` Entra ID bearer provider (routed through
@@ -496,6 +531,8 @@ def build_anthropic_client(api_key, base_url: str | None = None, timeout: float 
     client-level beta header — the reactive OAuth retry in run_agent uses it after a subscription
     rejects it; fresh clients keep the default so 1M-capable subscriptions keep the capability."""
     sdk = _require_sdk("the Anthropic provider")
+    if isinstance(api_key, str) and api_key.startswith(POOLED_KEY_PREFIX):
+        return _build_pooled_anthropic_client(api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta)
     if callable(api_key) and not isinstance(api_key, str):
         return _build_anthropic_client_with_bearer_hook(
             api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta

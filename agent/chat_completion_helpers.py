@@ -1999,6 +1999,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
+    from agent.profile_fallback import sync_profile_fallback
+    sync_profile_fallback(agent)  # the running provider's own route (the pool's API credits) goes first
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):

@@ -531,6 +531,28 @@ class ProviderProfile:
         """
         return None
 
+    def anthropic_transport(self, *, session_id: str | None = None, timeout: float | None = None) -> Any | None:
+        """An ``httpx.BaseTransport`` for a provider whose API key is chosen per request.
+
+        A pooled-credential provider (several keys behind one provider name) returns the transport its
+        Anthropic client sends through: it picks the key for each request, moves to another key when one
+        fails, and keeps its own books. ``session_id`` is the chat the client belongs to, or None (auxiliary
+        calls). The client is built when the provider's key is ``agent.anthropic_adapter.POOLED_KEY_PREFIX``
+        plus this provider's name. None (the default) means the provider has no such transport.
+        """
+        return None
+
+    def fallback_route(self, *, model: str) -> dict[str, Any] | None:
+        """Where a call of this provider goes when it has nothing left to try: ``{"provider": ..., "model": ...}``
+        for a fallback-chain-shaped entry (same model on another provider), or None for no route of its own.
+        Asked before the configured fallback chain, only while the agent runs on this provider."""
+        return None
+
+    def primary_ready(self, *, model: str) -> bool:
+        """Whether this provider can serve ``model`` again now. Asked before each model call while the agent
+        runs on the route ``fallback_route`` gave, so the agent goes back at once instead of at the next turn."""
+        return False
+
     def setup_status(self, **kwargs: Any) -> dict[str, Any] | None:
         """External-process providers: ``{available, logged_in, plan, detail, login_command}`` from the
         CLI itself so setup can gate on login. ``None`` = nothing to report beyond executable presence."""

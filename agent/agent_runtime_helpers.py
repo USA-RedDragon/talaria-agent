@@ -693,11 +693,11 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
 
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     """Rebuild the native Anthropic client from a ``_primary_runtime`` snapshot."""
-    from agent.anthropic_adapter import build_anthropic_client
+    from agent.anthropic_adapter import build_anthropic_client, pooled_key_for_session
     agent._anthropic_api_key = rt["anthropic_api_key"]
     agent._anthropic_base_url = rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
-        rt["anthropic_api_key"], rt["anthropic_base_url"],
+        pooled_key_for_session(rt["anthropic_api_key"], getattr(agent, "session_id", None)), rt["anthropic_base_url"],
         timeout=get_provider_request_timeout(agent.provider, agent.model),
     )
     agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
@@ -998,6 +998,9 @@ def restore_primary_runtime(agent) -> bool:
         loaded = load_runtime_pool(primary_provider, primary_runtime_base_url, (rt or {}).get("requested_provider"), rt or {})
         return loaded if loaded is not None and _matches_primary(loaded) else None
     if _primary_quota_reopened_early(agent, primary_provider, primary_model, _matches_primary, _load_primary_pool):
+        agent._rate_limited_until = 0
+    from agent.profile_fallback import primary_ready
+    if primary_ready(agent):  # the provider itself says it can serve again: no cooldown holds it back
         agent._rate_limited_until = 0
     if getattr(agent, "_rate_limited_until", 0) > time.monotonic():
         return False  # primary still in rate-limit cooldown, stay on fallback
@@ -1739,8 +1742,9 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
                 )
         agent.api_key = agent._anthropic_api_key = effective_key
         agent._anthropic_base_url = base_url or getattr(agent, "_anthropic_base_url", None)
+        from agent.anthropic_adapter import pooled_key_for_session
         agent._anthropic_client = build_anthropic_client(
-            effective_key, agent._anthropic_base_url,
+            pooled_key_for_session(effective_key, getattr(agent, "session_id", None)), agent._anthropic_base_url,
             timeout=get_provider_request_timeout(agent.provider, agent.model),
         )
         agent._is_anthropic_oauth = anthropic_route_is_oauth(agent._anthropic_base_url, effective_key, provider=new_provider)

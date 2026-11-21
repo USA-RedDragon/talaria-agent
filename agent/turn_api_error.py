@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
-from agent.provider_user_message import plain_provider_failure_result, provider_user_message
+from agent.provider_user_message import plain_provider_failure_result, provider_resets_at, provider_user_message
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_recovery import (
@@ -152,6 +152,15 @@ def handle_api_error(
     # limit) says so in one line meant for the user. Retrying, falling back or wrapping it in the
     # generic "rate-limited after N attempts ... Provider said:" copy would only bury that line.
     if (_plain := provider_user_message(api_error)) is not None:
+        # A provider with a route of its own for this case (the account pool, whose route is the pooled API
+        # credits) sends the call there first; the line is the whole reply only when that route is not there or fails.
+        from agent.conversation_loop import _arm_fallback_restart
+        from agent.profile_fallback import sync_profile_fallback
+        if sync_profile_fallback(agent) and agent._try_activate_fallback(
+                reason=classified.reason, reset_at=provider_resets_at(api_error)):
+            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+            retry_count = compression_attempts = 0
+            return _verdict("break")
         return _verdict("return", plain_provider_failure_result(
             agent, api_error, classified, _plain, messages=messages,
             conversation_history=conversation_history, api_call_count=api_call_count,
