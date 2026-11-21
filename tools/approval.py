@@ -1282,8 +1282,10 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
                else _automode.review(tool_name, args, agent=agent, cwd=cwd))
     if verdict.decision == "allow":
         _reset_denials(session_key)
+        via = verdict.detail.get("judge_account")
         return {"approved": True, "message": None, "smart_approved": True,
-                "description": "smart approval (provenance review)"}
+                "description": "smart approval (provenance review"
+                               + (f" on {_automode.approval_judge_route.account_label(via)})" if via else ")")}
     rule_fields = {"smart_denied": True, "smart_rule": verdict.rule, "smart_reason": verdict.reason,
                    "smart_tier": verdict.tier or None}
     if verdict.decision == "block":

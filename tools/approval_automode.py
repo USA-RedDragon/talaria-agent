@@ -47,6 +47,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 from tools import approval_automode_rules as _rules
+from tools import approval_judge_route
 
 logger = logging.getLogger("tools.approval")
 
@@ -1299,9 +1300,17 @@ class Verdict:
             return (f"Smart approval could not review this: the review model was unavailable ({self.reason}). "
                     "Approve or deny it yourself.")
         if self.decision == "unsure":
-            return f"Smart approval could not decide ({self.reason or 'no valid answer from the review model'})"
+            return (f"Smart approval could not decide ({self.reason or 'no valid answer from the review model'})"
+                    + self.reviewed_on)
         reason = plain_reason(self.reason)
-        return f"Smart approval rule \"{self.rule}\": {reason}" if reason else f"Smart approval rule \"{self.rule}\""
+        text = f"Smart approval rule \"{self.rule}\": {reason}" if reason else f"Smart approval rule \"{self.rule}\""
+        return text + self.reviewed_on
+
+    @property
+    def reviewed_on(self) -> str:
+        """The note that an Anthropic API account (not the pool) did the review; empty otherwise."""
+        account = self.detail.get("judge_account")
+        return f" Reviewed on {approval_judge_route.account_label(account)}." if account else ""
 
     @property
     def card_parts(self) -> dict:
@@ -1312,6 +1321,8 @@ class Verdict:
             why = why[len("Smart approval "):] if why.startswith("Smart approval ") else why
             return {"reason": why[:1].upper() + why[1:]}
         reason = plain_reason(self.reason)
+        if self.reviewed_on:
+            reason = f"{reason}{self.reviewed_on}" if reason else self.reviewed_on.strip()
         return {"rule": self.rule, **({"reason": reason} if reason else {})}
 
 
@@ -1392,7 +1403,7 @@ def set_complete_override(fn: Optional[Complete]) -> None:
     _complete_override = fn
 
 
-def _stage_route(stage: int) -> dict:
+def _configured_route(stage: int) -> dict:
     key = "smart_fast_model" if stage == 1 else "smart_model"
     value = _config().get(key)
     if isinstance(value, str) and value.strip():
@@ -1400,6 +1411,12 @@ def _stage_route(stage: int) -> dict:
     if isinstance(value, dict):
         return {k: value[k] for k in ("provider", "model", "base_url", "api_key") if value.get(k)}
     return {}
+
+
+def _stage_route(stage: int) -> dict:
+    """The stage's configured route, on the chat's Anthropic API-key provider when the route names the account pool
+    and the reviewed chat runs on one (or the review moved there after the pool ran out); see approval_judge_route."""
+    return approval_judge_route.route_for(_configured_route(stage))
 
 
 class JudgeWindowError(RuntimeError):
@@ -1482,6 +1499,7 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     )
     if served is not None:  # hosted providers report cached prompt tokens apart, so only self-hosted is checked
         _check_not_truncated(stage, response, system, user)
+    approval_judge_route.note_used(route)
     return response.choices[0].message.content or ""
 
 
@@ -1571,6 +1589,23 @@ def _routes_differ() -> bool:
     return _stage_route(1) != _stage_route(2)
 
 
+def _routes_on_pool() -> bool:
+    """True when the judge is configured on the account pool, so an API account in its place is what failed."""
+    return any(approval_judge_route.is_pool(_configured_route(stage).get("provider")) for stage in (1, 2))
+
+
+def _complete_or_move(stage: int, system: str, user: str, max_tokens: int) -> str:
+    """``_complete``, and when every pool account is at its limit or on hold for a chat that runs on the pool, the
+    same call once more on the API account with the most credit left (both stages stay there for this review).
+    A chat on an API account never reaches the pool, so only a pool chat gets here."""
+    try:
+        return _complete(stage, system, user, max_tokens)
+    except Exception as exc:
+        if _unavailable_kind(exc) != "pool" or approval_judge_route.fall_back_from_pool() is None:
+            raise
+    return _complete(stage, system, user, max_tokens)
+
+
 def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
            fixed: int | None = None) -> tuple[str, int]:
     """(reply, route) of one judge call that the provider failing does not end at once: the same route once more
@@ -1583,7 +1618,7 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
 
     def attempt(route: int) -> str | None:
         try:
-            return _complete(route, system, user, max_tokens)
+            return _complete_or_move(route, system, user, max_tokens)
         except Exception as exc:
             kind = _unavailable_kind(exc)
             if not kind:
@@ -1605,7 +1640,13 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
     if reply is not None:
         return reply, own
     kind, exc = min(failures, key=lambda f: _UNAVAILABLE_RANK.index(f[0]))
-    raise JudgeUnavailable(kind, _unavailable_words(kind, exc))
+    words = _unavailable_words(kind, exc)
+    chat = approval_judge_route.current()
+    if chat is not None and chat.provider and _routes_on_pool():  # the card names the API account that failed
+        label = approval_judge_route.account_label(chat.provider)
+        words = (f"all Claude accounts are at their limit; {label}: {words}" if chat.fallback
+                 else f"{label}: {words}")
+    raise JudgeUnavailable(kind, words)
 
 
 def _window_verdict(exc: JudgeWindowError, stage1_ms: int = 0, stage2_ms: int = 0) -> Verdict:
@@ -2231,7 +2272,11 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                        root_messages=root_messages, delegated_goal=goal, cwd=cwd if cwd is not None else _cwd(),
                        facts={**write_facts(tool_name, args), **({"job": job.fact} if job is not None else {})},
                        grants=grants)
-    verdict = review_input(data)
+    with approval_judge_route.review_chat(approval_judge_route.chat_of(agent, root)):
+        verdict = review_input(data)
+        account = approval_judge_route.used_api_account()
+    if account:  # the card and the log name the API account that did the review
+        verdict.detail["judge_account"] = account
     bare = verdict.detail.pop("judge_source_bare", "") if verdict.detail else ""
     if bare and not verdict.detail.get("judge_source") and tool_name == "terminal":
         from tools.approval_chat_grants import bare_repo_source
