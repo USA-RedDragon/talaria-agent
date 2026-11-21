@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 API_PREFIX = "claude-api-"
 # The module the claude-accounts plugin loads its shared state as (talaria-claude-pool core.py).
 ACCOUNTS_CORE = "hermes_claude_accounts_core"
+# The pooled API credit provider (claude-credits) and the module of the plugin that chooses its key per call.
+CREDITS_PROVIDER = "claude-credits"
+ACCOUNTS_CREDITS = "hermes_claude_accounts_credits"
 _DROP = ("base_url", "api_key", "api_mode")
 
 
@@ -100,6 +103,24 @@ def note_used(route: dict) -> None:
         chat.used.append(provider)
 
 
+def _pooled_credit_choice() -> Optional[tuple[str, float]]:
+    """``("claude-credits", USD left in total)`` when the plugin has the pooled API credit provider and one of its
+    keys can serve now, else None. The provider picks the key for each call by the most credit left, the same
+    selection the chats on it use, so the judge needs no choice of its own. A plugin without the pooled provider
+    leaves the per-account estimate below in charge."""
+    credits = sys.modules.get(ACCOUNTS_CREDITS)
+    if credits is None:
+        return None
+    try:
+        rows = credits.keys()
+        if credits.pick(rows, None) is None:
+            return None
+        return CREDITS_PROVIDER, float(sum(r.left for r in rows if r.available and r.left is not None))
+    except Exception as exc:
+        logger.warning("Smart approval (provenance): pooled API credits unreadable (%s)", type(exc).__name__)
+        return None
+
+
 def claude_api_credit_choice() -> Optional[tuple[str, float]]:
     """``(provider, USD left)`` of the Anthropic API-key account with the most credit left, or None.
 
@@ -107,6 +128,9 @@ def claude_api_credit_choice() -> Optional[tuple[str, float]]:
     key since the cycle started), from the claude-accounts plugin loaded in this process. An account without a
     key, without a readable estimate, or with no credit left is not a choice; the first account in the plugin's
     order wins a tie. None when the plugin is not loaded or no account qualifies, so the user is asked."""
+    pooled = _pooled_credit_choice()
+    if pooled is not None:
+        return pooled
     core = sys.modules.get(ACCOUNTS_CORE)
     if core is None:
         logger.info("Smart approval (provenance): the claude-accounts plugin is not loaded; no API credit estimate")
@@ -150,11 +174,13 @@ def fall_back_from_pool() -> Optional[str]:
 
 
 def account_label(provider: str) -> str:
-    """\"API account caam\" for ``claude-api-caam``, as the hub names it."""
+    """\"API account caam\" for ``claude-api-caam``, as the hub names it; \"API credits\" for the pooled provider."""
+    if provider == CREDITS_PROVIDER:
+        return "API credits"
     return "API account " + (provider[len(API_PREFIX):] if provider.startswith(API_PREFIX) else provider)
 
 
 def used_api_account() -> Optional[str]:
     """The API-key provider a judge call of this review was answered on, or None."""
     chat = _current.get()
-    return next((p for p in (chat.used if chat else []) if p.startswith(API_PREFIX)), None)
+    return next((p for p in (chat.used if chat else []) if p.startswith(API_PREFIX) or p == CREDITS_PROVIDER), None)
