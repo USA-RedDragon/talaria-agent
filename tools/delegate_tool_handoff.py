@@ -588,6 +588,12 @@ class _ResumedUnit:
         route = dict(saved.get("route") or {})
         if saved.get("reask"):
             route = _ask_again(index, spec, route, backend, cfg)
+        else:
+            from tools.delegate_tool_claude import follow_chat_on_resume, resumed_claude_account
+            account = resumed_claude_account(parent)
+            followed = follow_chat_on_resume(route, account)
+            if followed != route:
+                route, parent._delegate_claude_account = followed, account  # its own helpers follow the chat too
         if not route.get("profile"):
             parent.inherit_endpoint(required=not route.get("provider") and not route.get("base_url"))
         if label:
