@@ -585,9 +585,10 @@ def salvage_grown_transcript(
             and len(content) > _SALVAGE_SUMMARY_MAX_CHARS
             and _looks_like_compaction_summary(msg, content)
         ):
+            from agent.compaction_restore import strip_restored
             from agent.compaction_skill_pin import active_skills_as_markers
             msg["content"] = elide_keeping_skill_safety_rule(
-                active_skills_as_markers(content), _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+                strip_restored(active_skills_as_markers(content)), _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -2721,6 +2722,9 @@ class ContextCompressor(
         self.collapse_agent_messages = False
         # compression.decision_ledger_chars (set by agent init): the decision ledger rides the handoff. 0 = off.
         self.decision_ledger_chars = 0
+        # compression.restore_budget_chars (set by agent init): recent files and every loaded skill ride the
+        # handoff up to this many chars each. 0 = off (only the newest skill, per keep_last_skill_chars).
+        self.restore_budget_chars = 0
         # compression.summary_style (set by agent init): "legacy" (upstream) or "structured" (Claude Code's layout).
         self.summary_style = "legacy"
         self._last_structured_summary_path = ""
@@ -4849,11 +4853,12 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
+            from agent.compaction_restore import strip_restored
             from agent.compaction_skill_pin import active_skills_as_markers
             from agent.decision_ledger import strip_block
-            # The ledger rides outside the summary: the summarizer never rewrites it.
+            # The ledger and restored files ride outside the summary: the summarizer never rewrites them.
             self._previous_summary = "\n\n".join(
-                strip_block(active_skills_as_markers(body)) for _, body in summary_hits if body
+                strip_block(strip_restored(active_skills_as_markers(body))) for _, body in summary_hits if body
             ) or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
@@ -5260,6 +5265,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         summary, messages = self._keep_last_skill(
             summary, canonical_messages, messages, compress_start, max(compress_end, scan.tail_start),
         )
+        summary = self._restore_files(summary, canonical_messages, compress_start, max(compress_end, scan.tail_start))
         summary = self._attach_decision_ledger(
             summary, canonical_messages, compress_start, max(compress_end, scan.tail_start),
         )
@@ -5274,11 +5280,29 @@ Write only the summary body. Do not include any preamble or prefix."""
         from agent.compaction_skill_pin import keep_last_skill
 
         summary, messages, pinned = keep_last_skill(
-            summary, canonical, messages, head_end, tail_start, self.keep_last_skill_chars,
+            summary, canonical, messages, head_end, tail_start, self.keep_last_skill_chars, self._restore_budget(),
         )
         if pinned and not self.quiet_mode:
             logger.info("Compaction kept the body of skill %r on the handoff", pinned)
         return summary, messages
+
+    def _restore_budget(self) -> int:
+        """``compression.restore_budget_chars`` scaled to this model's window (0 = off)."""
+        from agent.compaction_restore import budget
+
+        return budget(getattr(self, "restore_budget_chars", 0), getattr(self, "context_length", 0) or 0)
+
+    def _restore_files(
+        self, summary: str, canonical: list[dict[str, Any]], head_end: int, tail_start: int,
+    ) -> str:
+        """``compression.restore_budget_chars``: the files read or written last ride the handoff."""
+        from agent.compaction_restore import restore_files
+
+        try:
+            return restore_files(summary, canonical, head_end, tail_start, self._restore_budget())
+        except Exception as exc:  # restoring files must never cost a compaction
+            logger.warning("Restoring files on the handoff failed; the handoff lists their paths only: %s", exc)
+            return summary
 
     def _attach_decision_ledger(
         self, summary: str, canonical: list[dict[str, Any]], start: int, end: int,

@@ -1139,6 +1139,7 @@ compression:
   keep_last_skill_chars: 0                          # Opt-in: the handoff keeps the newest skill body up to this many chars instead of a reload marker (0 = off)
   summary_style: legacy                             # legacy | structured (Claude Code's nine sections) | compact (three sections, for small models); both validated with fallbacks
   decision_ledger_chars: 0                          # Opt-in: a decision ledger rides every handoff verbatim, bounded to this many chars, plus the ledger tool (0 = off)
+  restore_budget_chars: 0                           # Opt-in: after a compaction the 5 files read or written last and every loaded skill ride the handoff, up to N chars each (at most a tenth of the window; 0 = off)
 
 # The summarization model/provider is configured under auxiliary:
 auxiliary:

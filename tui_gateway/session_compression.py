@@ -82,6 +82,7 @@ _COMPRESSION_INT_KEYS = (
     ("min_tail_user_messages", 1, 1),
     ("keep_last_skill_chars", 0, 0),
     ("decision_ledger_chars", 0, 0),
+    ("restore_budget_chars", 0, 0),
 )
 
 

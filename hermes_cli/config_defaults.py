@@ -606,6 +606,11 @@ DEFAULT_CONFIG = {
         # each compaction and re-attached verbatim on the handoff, bounded to this many chars; older settled
         # entries move to $HERMES_HOME/decision-ledger/. Also offers the ledger tool. 0 = off.
         "decision_ledger_chars": 0,
+        # restore_budget_chars: opt-in — after a compaction up to five files the session read or wrote last
+        # (at most 20,000 chars each) and every skill it loaded (each up to keep_last_skill_chars) ride the
+        # handoff, up to this many chars for files and as many for skills, at most a tenth of the window.
+        # 0 = off (paths only, and only the newest skill).
+        "restore_budget_chars": 0,
         # summary_style: "legacy" = upstream's 13-section summary; "structured" = Claude Code's nine
         # sections in at most about 2,000 words; "compact" = three short model sections (request, key
         # facts one per line, current work) for small models. Both new styles copy the user's messages,
