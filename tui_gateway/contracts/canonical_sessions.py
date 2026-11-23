@@ -367,6 +367,11 @@ class CanonicalEventsParams(CanonicalSessionParams):
     replay_epoch: str | None = None
 
 
+class CanonicalCarriedFrom(Result):
+    replay_epoch: str
+    seq: int
+
+
 class CanonicalReplayEvent(Result):
     type: str
     session_id: str
@@ -376,6 +381,9 @@ class CanonicalReplayEvent(Result):
     authority_epoch: int | None = None
     execution_generation: int | None = None
     admission_id: str | None = None
+    # Set on a frame a restarted gateway published for a turn it carried over: the carrier's own
+    # ``replay_epoch`` and ``seq`` for that frame, so a client that moved sockets drops the duplicate.
+    carried_from: CanonicalCarriedFrom | None = None
 
 
 class CanonicalEventsResult(Result):

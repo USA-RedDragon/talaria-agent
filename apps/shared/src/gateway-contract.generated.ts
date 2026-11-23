@@ -5500,6 +5500,11 @@ export interface CanonicalReplayEvent {
   authority_epoch?: number | null
   execution_generation?: number | null
   admission_id?: string | null
+  carried_from?: CanonicalCarriedFrom | null
+}
+export interface CanonicalCarriedFrom {
+  replay_epoch: string
+  seq: number
 }
 export interface CanonicalSubmitParams {
   profile?: string | null
