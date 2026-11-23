@@ -22,7 +22,8 @@ LEDGER_SCHEMA = {
         "re-attaches it verbatim after every compaction. It records the user's approvals and answers (with the question each answered), dispatched "
         "work with ids, tags and releases, and questions waiting on the user. Actions: list (current entries), "
         "add (record something no rule captures: a decision settled in prose, a question you are waiting on, "
-        "work you started; kind and text), close (an entry that is done or answered; id and optional note), "
+        "work you started; kind and text), close (an entry that is done or answered, or a rule or fact of the "
+        "user's that the user withdrew; id and optional note), "
         "search (entries moved to the archive file; query). Entries you add are marked as yours, not the "
         "user's: never record an approval the user did not give in their own words."
     ),
@@ -66,7 +67,7 @@ def _search(ledger: dl.Ledger, query: str) -> list[str]:
 def ledger_tool(
     action: str, kind: Optional[str] = None, text: Optional[str] = None, id: Optional[str] = None,  # noqa: A002
     note: Optional[str] = None, query: Optional[str] = None, messages: Optional[list] = None,
-    tool_call_id: Optional[str] = None,
+    tool_call_id: Optional[str] = None, agent: Any = None,
 ) -> str:
     ledger = dl.current(list(messages or []))
     if action == "list":
@@ -90,7 +91,16 @@ def ledger_tool(
         error = dl.apply_op(ledger, op)
         if error:
             return json.dumps({"ok": False, "error": error})
-        return json.dumps({"ok": True, "ledger": op}, ensure_ascii=False)
+        result: dict[str, Any] = {"ok": True, "ledger": op}
+        if agent is not None:
+            from agent import pinned_rules
+
+            try:
+                if pinned_rules.refresh(agent, list(messages or []), op):
+                    result["note"] = "it left the user's standing rules in the system prompt"
+            except Exception:
+                pass
+        return json.dumps(result, ensure_ascii=False)
     return json.dumps({"ok": False, "error": f"unknown action {action!r}"})
 
 

@@ -320,6 +320,7 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
         "tools.ledger_tool", "ledger_tool", ("action", "action", "list"), ("kind", "kind"), ("text", "text"),
         ("id", "id"), ("note", "note"), ("query", "query"),
         messages=lambda agent, ctx: ctx.messages, tool_call_id=lambda agent, ctx: ctx.tool_call_id,
+        agent=lambda agent, ctx: agent,
     ),
     "clarify": _tool(
         "tools.clarify_tool", "clarify_tool", ("questions", "questions"),

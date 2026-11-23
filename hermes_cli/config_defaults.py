@@ -611,6 +611,11 @@ DEFAULT_CONFIG = {
         # handoff, up to this many chars for files and as many for skills, at most a tenth of the window.
         # 0 = off (paths only, and only the newest skill).
         "restore_budget_chars": 0,
+        # pin_user_rules_chars: opt-in — the user's standing rules, facts, corrections and approvals from the
+        # decision ledger ride a "Standing rules from the user" block of the system prompt, verbatim with the
+        # day and message id of each, rebuilt at each compaction and when one is withdrawn. Needs
+        # decision_ledger_chars. 0 = off.
+        "pin_user_rules_chars": 0,
         # summary_style: "legacy" = upstream's 13-section summary; "structured" = Claude Code's nine
         # sections in at most about 2,000 words; "compact" = three short model sections (request, key
         # facts one per line, current work) for small models. Both new styles copy the user's messages,

@@ -2725,6 +2725,9 @@ class ContextCompressor(
         # compression.restore_budget_chars (set by agent init): recent files and every loaded skill ride the
         # handoff up to this many chars each. 0 = off (only the newest skill, per keep_last_skill_chars).
         self.restore_budget_chars = 0
+        # compression.pin_user_rules_chars (set by agent init): the user's standing rules ride the system prompt
+        # (agent/pinned_rules.py), up to this many chars. 0 = off.
+        self.pin_user_rules_chars = 0
         # compression.summary_style (set by agent init): "legacy" (upstream) or "structured" (Claude Code's layout).
         self.summary_style = "legacy"
         self._last_structured_summary_path = ""

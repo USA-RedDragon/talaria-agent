@@ -3020,8 +3020,15 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             compressed.append({"role": "user", "content": todo_snapshot, "_todo_snapshot_synthetic": True})
 
 
-def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
+def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str, compressed: Optional[list] = None) -> str:
     """Refresh tool schemas and rebuild the system prompt at the commit boundary."""
+    from agent import pinned_rules
+
+    if compressed is not None and pinned_rules.cap(agent):
+        try:
+            agent._pinned_user_rules = pinned_rules.block_for(compressed, pinned_rules.cap(agent))
+        except Exception:
+            logger.warning("Rebuilding the user's standing rules failed; the previous block is kept", exc_info=True)
     if getattr(agent, "_retain_seeded_system_prompt", False) is True:
         # Gateway hygiene / gateway /compress run a detached agent with a reduced toolset and no live
         # surface: its builder output drops the skills index, external provider blocks and tool guidance,
@@ -3030,6 +3037,8 @@ def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
         # Returning here also deliberately skips _refresh_agent_tool_definitions: its MCP refresh persists
         # the agent's tool names, which would overwrite the session's saved tools[] with the memory-only set.
         if agent._cached_system_prompt:
+            if pinned_rules.cap(agent) and isinstance(getattr(agent, "_pinned_user_rules", None), str):
+                agent._cached_system_prompt = pinned_rules.apply(agent._cached_system_prompt, agent._pinned_user_rules)
             from agent.system_prompt import reconstruct_static_prefix
             reconstruct_static_prefix(agent, system_message=system_message, log_label="compression seeded-prompt")
         return agent._cached_system_prompt
@@ -4152,7 +4161,7 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
-        new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message)
+        new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message, compressed)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,
             system_message=system_message, compressed_user_turn_outcome=compressed_user_turn_outcome,

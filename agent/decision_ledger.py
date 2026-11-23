@@ -51,7 +51,7 @@ _SECTIONS = (
 )
 _ARCHIVE_RE = re.compile(r"^Older entries: (?P<n>\d+) moved to (?P<path>\S+)")
 _LINE_RE = re.compile(r"^- \[(?P<id>L[0-9a-f]{6})\] (?P<kind>[A-Z]+)(?: \((?P<status>[a-z]+)\))?: ")
-_FIELDS = ("answering", "page", "ids", "result", "note", "keep", "pending")
+_FIELDS = ("answering", "page", "ids", "result", "note", "keep", "pending", "at", "msg")
 # The block ends at the next top-level heading or the end of the summary text.
 _BLOCK_RE = re.compile(r"\n*" + re.escape(LEDGER_HEADING) + r"\n(?P<body>.*?)(?=\n## (?!#)|\Z)", re.DOTALL)
 
@@ -83,7 +83,8 @@ _KEEP_RES = (
         r"|every time|each time|whenever|by default|make sure(?: to| that| you)?|remember (?:that|to)|keep in mind"
         r"|(?:is|are) (?:not )?allowed|no more \w+|only ever|stop \w+ing|do not \w+|don'?t \w+|the rule is"
         r"|there (?:needs|has) to be|needs? (?:\w+ )?to back|every (?:\d+|few|other) ?-? ?(?:min\w*|hours?|days?|turns?)"
-        r"|(?:runs|builds|tests|jobs|commits) (?:are|must be|should be|stay)\b)", re.IGNORECASE)),
+        r"|(?:runs|builds|tests|jobs|commits) (?:are|must be|should be|stay)\b"
+        r"|so (?:that )?i can (?:watch|see|follow|check|review)\b|\bruns? (?:headed|headless)\b)", re.IGNORECASE)),
     ("fact", re.compile(
         r"\b(?:the (?:way|trick|key|fix|answer|button|command|shortcut) (?:to|for) [^.!?\n]{2,80}\b(?:is|was)\b"
         r"|(?:hold|press|tap|click|use|run|hit|type) [^.!?\n]{1,40}\bto (?:skip|open|close|exit|quit|start|stop|get|"
@@ -388,9 +389,33 @@ def capture(
                               {"answering": q} if q else {})
                 if reason:
                     entry.fields["keep"] = reason
+                    entry.fields.update(_provenance(m, raw))
             ledger.add(entry)
         last_question, after_handoff = "", False
     return ledger
+
+
+def _provenance(message: dict[str, Any], raw: str) -> dict[str, str]:
+    """``at`` (the day the user wrote it) and ``msg`` (its message id) when the row carries them."""
+    import datetime as _dt
+
+    out: dict[str, str] = {}
+    when = message.get("timestamp")
+    if not isinstance(when, (int, float)):
+        try:
+            from gateway.message_timestamps import strip_leading_message_timestamps
+
+            when = strip_leading_message_timestamps(raw)[1]
+        except Exception:
+            when = None
+    if isinstance(when, (int, float)) and when > 0:
+        out["at"] = _dt.datetime.fromtimestamp(when, _dt.timezone.utc).strftime("%Y-%m-%d")
+    elif isinstance(when, str) and re.match(r"\d{4}-\d{2}-\d{2}", when):
+        out["at"] = when[:10]
+    row = message.get("_row_id") or message.get("message_id")
+    if isinstance(row, (int, str)) and str(row).strip():
+        out["msg"] = str(row).strip()
+    return out
 
 
 def _next_user_after(messages: list[dict[str, Any]], i: int) -> Optional[int]:

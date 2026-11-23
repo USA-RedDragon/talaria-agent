@@ -832,6 +832,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # prefix then stays byte-identical across every profile (and home) on the host.
     volatile_parts.append(_active_profile_line(agent))
     volatile_parts.append(_timestamp_line(agent))
+    # compression.pin_user_rules_chars: the user's standing rules (agent/pinned_rules.py), set at the
+    # compaction boundary and on a fresh agent from its transcript.
+    if isinstance(getattr(agent, "_pinned_user_rules", None), str) and agent._pinned_user_rules:
+        volatile_parts.append(agent._pinned_user_rules)
     # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
     # host examples cannot shadow it during persisted-prompt validation.
     if environment_hints:

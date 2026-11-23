@@ -828,6 +828,8 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     stored_prompt = None
     stored_state = "missing"
     session_row = None
+    from agent.pinned_rules import prime
+    prime(agent, list(conversation_history or []))
     if conversation_history and agent._session_db:
         try:
             from agent.agent_init_session import agent_interface

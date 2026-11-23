@@ -83,6 +83,7 @@ _COMPRESSION_INT_KEYS = (
     ("keep_last_skill_chars", 0, 0),
     ("decision_ledger_chars", 0, 0),
     ("restore_budget_chars", 0, 0),
+    ("pin_user_rules_chars", 0, 0),
 )
 
 
