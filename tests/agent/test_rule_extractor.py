@@ -223,3 +223,29 @@ def test_a_recurring_rule_gets_a_short_tail_note_while_it_holds():
     ledger.entries[0].status = "closed"
     agent._cached_system_prompt = "sys\n\n" + pr.render(ledger)
     assert pr.recurring_note(agent) == ""
+
+
+OUTBURSTS = [
+    "UNACCEPTABLE. that's a hack and not a fix",
+    "Why do my lanes keep saying this to me!!! It's so unnatural",
+    "STOP DOING THIS!!!",
+    "ugh, never mind this is stupid",
+    "THIS IS RIDICULOUS",
+]
+
+
+@pytest.mark.parametrize("said", OUTBURSTS)
+def test_an_outburst_is_never_a_rule_or_a_ledger_rule(said):
+    ask = MagicMock(return_value=_reply(("rule", said, "project"), ("fact", said, "project")))
+    assert rx.extract("s1", _msgs([said], peer=False), ask=ask, cfg=CFG) == []
+    assert dl.keep_reason(said) != "rule"
+
+
+def test_an_actionable_rule_with_a_complaint_still_counts():
+    said = "Never use /tmp for scratch files, it is ridiculous how often it fills up"
+    assert dl.keep_reason(said) == "rule"
+    assert rx.check(_reply(("rule", said, "project")), [said], set())
+
+
+def test_the_prompt_asks_for_actionable_rules():
+    assert "NOT a rule" in rx.PROMPT and "on its own" in rx.PROMPT

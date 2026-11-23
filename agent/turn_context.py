@@ -1009,7 +1009,7 @@ def _merge_gateway_notes(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
                           consume_skills_index_note(agent), recurring_note(agent),
-                          pop_notices(getattr(agent, "session_id", "") or "")) if part
+                          "" if getattr(agent, "_delegate_depth", 0) else pop_notices(getattr(agent, "session_id", "") or "")) if part
     )
     if not _turn_notes:
         return plugin_user_context

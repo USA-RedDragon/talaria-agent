@@ -46,9 +46,13 @@ PROMPT = """You read messages a user wrote to an AI agent and list what the agen
 of the work. Return only JSON: {{"items": [{{"kind": ..., "quote": ..., "scope": ..., "target": ...}}]}}.
 
 kind is one of:
-- "rule": a standing instruction for how to work from now on (how to run, test, report, what never to do).
+- "rule": a standing instruction for how to work from now on (how to run, test, report, what never to do). \
+It must say what to do or not do, concretely enough that someone reading it months later with no \
+conversation would know how to act. A reaction to something the agent just did or proposed is NOT a rule, \
+however forceful, capitalised or imperative (\"UNACCEPTABLE\", \"that's a hack\", \"stop doing this\", \
+\"this is ridiculous\").
 - "fact": something true about the work that the agent must not get wrong (a control, a path, what already \
-happened).
+happened). It must make sense on its own, without the conversation around it.
 - "approval": the user approving a plan, design or mockup.
 - "decision": the user choosing between options.
 - "revocation": the user withdrawing one of the CURRENT ITEMS below; target is its id.
@@ -57,7 +61,7 @@ quote is the user's exact words, copied character for character from one message
 one). Never paraphrase, never join words from two places. scope is "project" when it is about the codebase or \
 project in general (it holds in other chats too), else "chat".
 
-Leave out complaints and venting, questions, one-off requests ("run it again"), and anything said by someone \
+Leave out complaints, insults, venting and reactions, questions, one-off requests ("run it again"), and anything said by someone \
 other than the user. Return {{"items": []}} when there is nothing.
 
 CURRENT ITEMS:
@@ -174,7 +178,7 @@ def quote_ok(quote: str, sources: list[str]) -> bool:
 
 
 def _complaint(quote: str) -> bool:
-    return bool(_COMPLAINT_RE.search(quote)) and not dl.keep_reason(quote)
+    return (bool(_COMPLAINT_RE.search(quote)) and not dl.keep_reason(quote)) or dl.is_outburst(quote)
 
 
 def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, Any]]:

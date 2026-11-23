@@ -101,6 +101,25 @@ _KEEP_RES = (
         r"(?:one|design|layout|version|mock(?:up)?)|keep (?:that|this|it) (?:design|layout|look|way))\b", re.IGNORECASE)),
 )
 _SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*")
+_OUTBURST_RE = re.compile(
+    r"\b(?:unacceptable|unnatural|ridiculous|useless|terrible|awful|garbage|stupid|insane|absurd|gross|wtf|"
+    r"pathetic|not a fix|hate this|sick of|tired of)\b", re.IGNORECASE)
+_NOT_A_RULE_RE = re.compile(
+    r"\bnever mind\b|\bstop (?:doing|saying|telling me|sending|showing|making) (?:this|that|it|these|those)\b",
+    re.IGNORECASE)
+_CONCRETE_RE = re.compile(r"`|[/~]\w|--\w|\w\.\w{1,5}\b|\d")
+
+
+def is_outburst(text: str) -> bool:
+    """A reaction, insult or complaint with nothing to act on once the conversation is gone."""
+    body = (text or "").strip()
+    if _CONCRETE_RE.search(body):
+        return False
+    if _OUTBURST_RE.search(body):
+        return True
+    letters = [c for c in body if c.isalpha()]
+    return len(letters) >= 8 and sum(c.isupper() for c in letters) / len(letters) > 0.7 and not re.search(
+        r"\b(?:always|never|must|from now on|going forward)\b", body, re.IGNORECASE)
 
 
 def keep_reason(text: str) -> str:
@@ -109,7 +128,9 @@ def keep_reason(text: str) -> str:
     if not body or body.endswith("?") and len(body) < 120:
         return ""
     for label, rx in _KEEP_RES:
-        if rx.search(body):
+        if rx.search(_NOT_A_RULE_RE.sub(" ", body) if label == "rule" else body):
+            if label == "rule" and is_outburst(body):
+                continue
             return label
     return ""
 

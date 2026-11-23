@@ -34,7 +34,7 @@ def test_only_project_items_go_to_the_plugins_and_their_note_reaches_the_next_tu
 
     def invoke(name, **kw):
         calls.append((name, kw))
-        return ["Saved to project memory: x. Say undo to remove it.", None, 3]
+        return ["A plugin note: x.", None, 3]
 
     agent = SimpleNamespace(session_id="s1")
     with patch("hermes_cli.plugins.has_hook", return_value=True), \
@@ -42,7 +42,7 @@ def test_only_project_items_go_to_the_plugins_and_their_note_reaches_the_next_tu
         rx._after(agent, [], FOUND)
     assert calls == [("on_user_rule_extracted", {"session_id": "s1", "items": [
         {"kind": "fact", "quote": "hold Plus to skip a cutscene", "at": "2026-11-21", "msg": "700", "id": "L00aa01"}]})]
-    assert rx.pop_notices("s1") == "Saved to project memory: x. Say undo to remove it."
+    assert rx.pop_notices("s1") == "A plugin note: x."
     assert rx.pop_notices("s1") == "" and rx.pop_notices("s2") == ""
 
 
@@ -57,12 +57,25 @@ def test_no_plugin_no_call_no_note():
 def test_the_note_rides_the_next_turns_user_message(monkeypatch):
     from agent import turn_context
 
-    rx._append("s1", [{"notice": "Saved: hold Plus. Say undo to remove it.", "nid": "n1"}])
+    rx._append("s1", [{"notice": "A plugin note: hold Plus.", "nid": "n1"}])
     agent = SimpleNamespace(session_id="s1")
     for name in ("consume_gateway_turn_context_notes", "pop_plugin_notices", "consume_surface_switch_note",
                  "consume_skills_index_note", "forward_lsp_verdicts"):
         monkeypatch.setattr(turn_context, name, lambda *a, **k: "")
     msgs = [{"role": "user", "content": "next"}]
-    assert "Saved: hold Plus." in turn_context._merge_gateway_notes(agent, msgs, 0, "")
+    assert "A plugin note: hold Plus." in turn_context._merge_gateway_notes(agent, msgs, 0, "")
     assert turn_context._merge_gateway_notes(agent, msgs, 0, "") == ""
     assert json.loads(rx.store_path("s1").read_text().splitlines()[-1]) == {"delivered": "n1"}
+
+
+def test_a_subagent_never_gets_the_note(monkeypatch):
+    from agent import turn_context
+
+    rx._append("s1", [{"notice": "A plugin note.", "nid": "n1"}])
+    for name in ("consume_gateway_turn_context_notes", "pop_plugin_notices", "consume_surface_switch_note",
+                 "consume_skills_index_note", "forward_lsp_verdicts"):
+        monkeypatch.setattr(turn_context, name, lambda *a, **k: "")
+    msgs = [{"role": "user", "content": "next"}]
+    child = SimpleNamespace(session_id="s1", _delegate_depth=1)
+    assert turn_context._merge_gateway_notes(child, msgs, 0, "") == ""
+    assert "A plugin note." in turn_context._merge_gateway_notes(SimpleNamespace(session_id="s1"), msgs, 0, "")
