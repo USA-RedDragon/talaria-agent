@@ -9,7 +9,8 @@ so it reads the same on any summarizer model, also a small local one.
 What is captured, by rule:
 
 * the user's own words (``user_authored_text`` of the 0068 classifier): typed messages with the assistant
-  question each answered, hub page answers with the page title, mid-turn steers, and ``clarify`` answers with
+  question each answered, messages that answer no question but state a fact, a standing rule, a correction or
+  an approval in prose (``keep_reason``; whole when short, else the matching sentences, verbatim, deduped), hub page answers with the page title, mid-turn steers, and ``clarify`` answers with
   their question. Only these are labeled ``USER``; a peer agent, a subagent result or a tool output that
   claims an approval never creates a ``USER`` entry;
 * questions the assistant left for the user that no user message answered;
@@ -50,7 +51,7 @@ _SECTIONS = (
 )
 _ARCHIVE_RE = re.compile(r"^Older entries: (?P<n>\d+) moved to (?P<path>\S+)")
 _LINE_RE = re.compile(r"^- \[(?P<id>L[0-9a-f]{6})\] (?P<kind>[A-Z]+)(?: \((?P<status>[a-z]+)\))?: ")
-_FIELDS = ("answering", "page", "ids", "result", "note")
+_FIELDS = ("answering", "page", "ids", "result", "note", "keep", "pending")
 # The block ends at the next top-level heading or the end of the summary text.
 _BLOCK_RE = re.compile(r"\n*" + re.escape(LEDGER_HEADING) + r"\n(?P<body>.*?)(?=\n## (?!#)|\Z)", re.DOTALL)
 
@@ -65,6 +66,68 @@ _IDS_RE = re.compile(r"\b(?:deleg_[0-9a-zA-Z]+|sa-[0-9a-zA-Z][\w-]*[0-9a-zA-Z])\
 _ASYNC_DONE_RE = re.compile(r"^\[ASYNC DELEGATION (?:BATCH COMPLETE|COMPLETE|TASK FAILED)[^\]]*\]")
 _CLARIFY_SUMMARY = "[clarify] user responded: "  # context_compressor._sum_clarify
 AGENT_KINDS = ("decision", "settled", "question", "dispatch", "release", "note")
+USER_KINDS = ("USER", "PAGE", "STEER", "CLARIFY")
+
+# What makes a user message worth keeping when it answers no question: a standing rule, a stated fact, a
+# correction or an approval given in prose. Matched per sentence; the label goes into the entry's ``keep``.
+_KEEP_RES = (
+    ("correction", re.compile(
+        r"\b(?:i(?:'ve| have)? (?:already |just |literally )?(?:told|said|asked|explained|mentioned)(?: (?:you|this|that|it))?"
+        r"|i'?ve told you|told you (?:before|already|so many|many|several|multiple|a dozen|twice)|as i (?:said|told you|mentioned)"
+        r"|like i (?:said|told you)|we(?:'ve)? already|you(?:'ve)? (?:forgot|forgotten|keep|dropped|lost)"
+        r"|already (?:something|a thing) you|you (?:already )?knew|i keep (?:telling|saying)|once again|how many times"
+        r"|i mean|not the \w+ way|\d+(?:st|nd|rd|th) time you)\b",
+        re.IGNORECASE)),
+    ("rule", re.compile(
+        r"\b(?:always|never|don'?t ever|do not ever|must(?:n'?t| not)?|from now on|going forward|in the future"
+        r"|every time|each time|whenever|by default|make sure(?: to| that| you)?|remember (?:that|to)|keep in mind"
+        r"|(?:is|are) (?:not )?allowed|no more \w+|only ever|stop \w+ing|do not \w+|don'?t \w+|the rule is"
+        r"|there (?:needs|has) to be|needs? (?:\w+ )?to back|every (?:\d+|few|other) ?-? ?(?:min\w*|hours?|days?|turns?)"
+        r"|(?:runs|builds|tests|jobs|commits) (?:are|must be|should be|stay)\b)", re.IGNORECASE)),
+    ("fact", re.compile(
+        r"\b(?:the (?:way|trick|key|fix|answer|button|command|shortcut) (?:to|for) [^.!?\n]{2,80}\b(?:is|was)\b"
+        r"|(?:hold|press|tap|click|use|run|hit|type) [^.!?\n]{1,40}\bto (?:skip|open|close|exit|quit|start|stop|get|"
+        r"go|reach|enable|disable|switch|toggle|save|load|reset|jump|pause|continue|advance)\b"
+        r"|(?:lives|is located|is stored|is kept|is installed|runs) (?:in|at|on|under) \S"
+        r"|it'?s called|is called|we use|i use|i prefer|i'?d rather|i want (?:it|them|you|the|all|every)"
+        r"|is on port|my (?:\w+ ){0,2}(?:is|are)\b|the (?:password|path|port|url|host|repo|branch|account|key) (?:is|for)"
+        r"|(?:landed|merged|shipped) (?:yesterday|today|already|last \w+|on \w+)|(?:is|was) (?:already )?(?:done|merged|landed|fixed)\b"
+        r"|(?:is|are) (?:def|definitely|actually|really|clearly) (?:a|an|the|not)\b)",
+        re.IGNORECASE)),
+    ("approval", re.compile(
+        r"(?:^|\b)(?:looks (?:good|great|perfect|right)|(?:mock(?:up)?|design|layout) (?:is|looks) (?:good|great|fine|perfect|right)|build it|lgtm|approved?|ship it|go with|let'?s (?:go with|do|use)"
+        r"|i (?:like|love) (?:the|this|that|it)|that'?s (?:it|perfect|right|the one)|use (?:that|this|the) "
+        r"(?:one|design|layout|version|mock(?:up)?)|keep (?:that|this|it) (?:design|layout|look|way))\b", re.IGNORECASE)),
+)
+_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*")
+
+
+def keep_reason(text: str) -> str:
+    """Why a user message is kept as a fact or rule: ``correction``, ``rule``, ``fact``, ``approval`` or ``""``."""
+    body = (text or "").strip()
+    if not body or body.endswith("?") and len(body) < 120:
+        return ""
+    for label, rx in _KEEP_RES:
+        if rx.search(body):
+            return label
+    return ""
+
+
+def _keep_text(words: str) -> str:
+    """The user's words for a kept entry: the whole message when it fits, else its matching sentences verbatim."""
+    if len(words.strip()) <= USER_TEXT_MAX:
+        return words.strip()
+    hits = [s.strip() for s in _SENTENCE_RE.findall(words) if any(rx.search(s) for _, rx in _KEEP_RES)]
+    return _clip(" … ".join(hits) if hits else words, USER_TEXT_MAX)
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[\w+#-]+", (text or "").casefold()))
+
+
+def _same_words(ledger: Ledger, text: str) -> bool:
+    key = _norm(text)
+    return bool(key) and any(e.section == "user" and _norm(e.text) == key for e in ledger.entries)
 
 
 @dataclass
@@ -288,8 +351,9 @@ def capture(
         raw = _text(m.get("content")).strip()
         words = user_authored_text(m)
         if words is None:
-            if inside and _ASYNC_DONE_RE.match(raw):
-                _settle_dispatch(ledger, raw)
+            notice = _notice_text(raw)
+            if inside and _ASYNC_DONE_RE.match(notice):
+                _settle_dispatch(ledger, notice)
             continue
         if inside:
             # Only an assistant question gives context ("Which one?", a page); a statement does not.
@@ -310,8 +374,20 @@ def capture(
                     entry.fields["answering"] = q
             else:
                 kind = "STEER" if raw.lstrip().startswith("[OUT-OF-BAND USER MESSAGE") else "USER"
-                entry = Entry(entry_id("user", raw, q), kind, _clip(words, USER_TEXT_MAX), "",
+                reason = keep_reason(words)
+                if not q and not reason and kind == "USER":
+                    # A statement that answers no question and states no fact, rule or decision (a request
+                    # or a quick "ok") rides section "All User Messages" and session_search, not the ledger.
+                    last_question, after_handoff = "", False
+                    continue
+                if reason and not q and _same_words(ledger, words):
+                    last_question, after_handoff = "", False
+                    continue
+                entry = Entry(entry_id("user", raw, q), kind,
+                              _keep_text(words) if reason else _clip(words, USER_TEXT_MAX), "",
                               {"answering": q} if q else {})
+                if reason:
+                    entry.fields["keep"] = reason
             ledger.add(entry)
         last_question, after_handoff = "", False
     return ledger
@@ -359,11 +435,25 @@ def _capture_tool_result(ledger: Ledger, message: dict[str, Any], calls: dict[st
                                  {"answering": _one_line(str(r.get("question") or ""), QUESTION_MAX)}))
     elif name == "delegate_task":
         a = _json(args) or {}
+        if a.get("action") not in (None, "", "spawn"):
+            return
         goals = [str(a.get("goal") or "")] + [str(t.get("goal") or "") for t in a.get("tasks") or [] if isinstance(t, dict)]
         goal = "; ".join(g for g in goals if g) or "subagent task"
         ids = sorted(set(_IDS_RE.findall(content + " " + args)), key=(content + " " + args).find)
-        ledger.add(Entry(entry_id("dispatch", cid or goal), "DISPATCH", _one_line(goal, 300), "open",
-                         {"ids": " ".join(ids[:8])} if ids else {}))
+        entry = Entry(entry_id("dispatch", cid or goal), "DISPATCH", _one_line(goal, 300), "open",
+                      {"ids": " ".join(ids[:8])} if ids else {})
+        payload = _json(content)
+        if isinstance(payload, dict) and (isinstance(payload.get("results"), list)
+                                          or payload.get("error") and not payload.get("delegation_id")):
+            # A foreground call (or a refused one) is over when its result is in the transcript.
+            entry.status = "done"
+            entry.fields["result"] = _foreground_result(payload, content)
+        elif isinstance(payload, dict):
+            units = [str(u.get("delegation_id")) for u in payload.get("units") or []
+                     if isinstance(u, dict) and u.get("delegation_id")]
+            if pending := " ".join(units or [str(payload.get("delegation_id") or "")]).strip():
+                entry.fields["pending"] = pending
+        ledger.add(entry)
     elif name == "terminal":
         command = str((_json(args) or {}).get("command") or "")
         if TAG_COMMAND_RE.search(command):
@@ -381,17 +471,58 @@ def _capture_tool_result(ledger: Ledger, message: dict[str, Any], calls: dict[st
             apply_op(ledger, op)
 
 
+def _notice_text(raw: str) -> str:
+    """*raw* without the gateway timestamp and recalled memory a runtime notice can carry in front."""
+    from agent.conversation_compression_scaffolding import _strip_timestamp, strip_memory_context
+
+    return strip_memory_context(_strip_timestamp(raw or "").strip()).strip()
+
+
+def _foreground_result(payload: Any, content: str) -> str:
+    if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        statuses = [str(r.get("status") or "?") for r in payload["results"] if isinstance(r, dict)]
+        counts = {s: statuses.count(s) for s in dict.fromkeys(statuses)}
+        return _one_line(", ".join(f"{n} {s}" for s, n in counts.items()) or "no results", RESULT_MAX)
+    if isinstance(payload, dict) and payload.get("error"):
+        return _one_line("FAILED: " + str(payload["error"]), RESULT_MAX)
+    return _one_line(next((ln for ln in content.splitlines() if ln.strip()), "finished"), RESULT_MAX)
+
+
+_HEAD_ID_RE = re.compile(r"\bdeleg_[0-9a-zA-Z]+")
+
+
 def _settle_dispatch(ledger: Ledger, raw: str) -> None:
+    """Settle the dispatch an ``[ASYNC DELEGATION ...]`` notice reports on. A fan-out with several units is
+    done when every unit has reported; an early per-task failure only notes it, its batch still runs."""
     head, _, body = raw.partition("\n")
     ids = set(_IDS_RE.findall(raw))
-    failed = "FAILED" in head
-    lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith(("A background", "---"))]
+    found = _HEAD_ID_RE.search(head)
+    unit = found.group(0) if found else ""
+    early = "TASK FAILED" in head
+    failed = "FAILED" in head or "did not complete successfully" in body
+    lines = [ln.strip() for ln in body.splitlines()
+             if ln.strip() and not ln.startswith(("A background", "One subagent", "---"))]
     result = _one_line(" ".join(lines)[:RESULT_MAX * 2], RESULT_MAX)
     for e in reversed(ledger.entries):
-        if e.kind == "DISPATCH" and e.status == "open" and ids & set(e.fields.get("ids", "").split()):
-            e.status = "done"
-            e.fields["result"] = ("FAILED: " if failed else "") + result
+        if e.kind != "DISPATCH" or e.status != "open":
+            continue
+        pending = e.fields.get("pending", "").split()
+        if not (ids & set(e.fields.get("ids", "").split()) or unit in pending):
+            continue
+        if early:
+            e.fields["note"] = _one_line("a task failed: " + result, 200)
             return
+        rest = [u for u in pending if u != unit]
+        if rest:
+            e.fields["pending"] = " ".join(rest)
+            e.fields["result"] = _one_line((e.fields.get("result", "") + f" {unit}: " + result).strip(), RESULT_MAX)
+            return
+        e.fields.pop("pending", None)
+        e.status = "done"
+        e.fields["result"] = ("FAILED: " if failed else "") + result
+        return
+    if early:
+        return
     ledger.add(Entry(entry_id("done", head), "DISPATCH", _one_line(head.strip("[]"), 200), "done",
                      {"ids": " ".join(sorted(ids)), "result": result}))
 
@@ -423,17 +554,27 @@ def archive_dir() -> Path:
 
 def bound(ledger: Ledger, max_chars: int, session_id: str = "") -> Ledger:
     """Move the oldest entries out until the block fits *max_chars*: settled entries first (answered
-    questions, finished dispatches, releases, closed notes), then the oldest user entries. Moved lines are
-    appended to the archive file."""
+    questions, finished dispatches, releases, closed notes), then agent notes and the user's other words, then
+    the user's answers, then open questions and open dispatches, then the facts, corrections and approvals the
+    user stated (``keep``), and the user's standing rules last. Moved lines are appended to the archive file,
+    which the ``ledger`` tool and the clarify pre-check search."""
     if max_chars <= 0 or len(render(ledger)) <= max_chars:
         return ledger
     if not ledger.archive_path:
         safe = re.sub(r"[^\w.-]", "_", session_id or "session")[:80]
         ledger.archive_path = str(archive_dir() / f"{safe}.md")
     moved: list[Entry] = []
-    order = [e for e in ledger.entries if e.settled] + [
-        e for e in ledger.entries if not e.settled and e.section in ("user", "agent")
-    ] + [e for e in ledger.entries if not e.settled and e.section not in ("user", "agent")]
+    def tier(e: Entry) -> int:
+        if e.settled:
+            return 0
+        if e.section == "agent" or (e.section == "user" and not e.fields.get("keep")
+                                    and not e.fields.get("answering") and e.kind != "CLARIFY"):
+            return 1
+        if e.section == "user":
+            reason = e.fields.get("keep") or keep_reason(e.text)
+            return {"": 2, "rule": 5}.get(reason, 4)
+        return 3
+    order = sorted(ledger.entries, key=tier)
     for victim in order:
         if len(render(ledger)) <= max_chars:
             break
@@ -468,6 +609,49 @@ def current(messages: list[dict[str, Any]]) -> Ledger:
     start = next((i + 1 for i in range(len(messages) - 1, -1, -1)
                   if isinstance(messages[i], dict) and _is_summary(messages[i])), 0)
     return capture(ledger, messages, start, len(messages))
+
+
+_STOP = frozenset(
+    "a an and are as at be but by can could did do does for from had has have how i if in into is it its me my "
+    "no not of on or our shall should so than that the their them then there these they this to was we were "
+    "what when where which who whom why will with would you your yours want like use used using one which "
+    "now next also just ok okay please here".split()
+)
+
+
+def _terms(text: str) -> set[str]:
+    out = set()
+    for w in re.findall(r"[\w+#-]+", (text or "").casefold()):
+        if len(w) < 3 and not re.search(r"[+#]", w) or w in _STOP:
+            continue
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(w) > len(suffix) + 3 and w.endswith(suffix):
+                w = w[: -len(suffix)]
+                break
+        out.add(w)
+    return out
+
+
+def prior_user_words(messages: list[dict[str, Any]], texts: Iterable[str], limit: int = 5) -> list[str]:
+    """Ledger lines (the live ledger and its archive file) holding the user's own words that share enough
+    terms with *texts* (a clarify question and its choices) to likely answer it already, best first."""
+    query = set().union(*(_terms(t) for t in texts)) if texts else set()
+    if not query:
+        return []
+    ledger = current(list(messages or []))
+    lines = [e.render() for e in ledger.entries if e.section == "user"]
+    if ledger.archive_path:
+        try:
+            lines += [ln for ln in Path(ledger.archive_path).read_text(encoding="utf-8").splitlines()
+                      if (m := _LINE_RE.match(ln)) is not None and m.group("kind") in USER_KINDS]
+        except OSError:
+            pass
+    scored = []
+    for n, line in enumerate(dict.fromkeys(lines)):
+        shared = len(query & _terms(line.split(": ", 1)[-1]))
+        if shared >= 2 or (shared == 1 and len(query) <= 2):
+            scored.append((-shared, n, line))
+    return [line for _, _, line in sorted(scored)[:limit]]
 
 
 def attach(

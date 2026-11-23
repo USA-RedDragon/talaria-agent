@@ -106,7 +106,7 @@ def test_resume_runs_the_stored_call_not_a_new_model_call(tmp_path, name, args):
         ran.append((function_name, function_args, k.get("tool_call_id")))
         return "green" if function_name == "clarify" else "ok"
 
-    def clarify(questions, callback=None):  # the agent runs clarify inline, with its own callback
+    def clarify(questions, callback=None, messages=None):  # the agent runs clarify inline, with its own callback
         ran.append(("clarify", {"questions": questions}, None))
         return "green"
 

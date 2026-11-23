@@ -121,10 +121,10 @@ def test_users_messages_carry_unchanged_across_compactions():
 
 
 def test_user_section_is_bounded():
-    turns = [{"role": "user", "content": f"message {i} " + "y" * 900} for i in range(30)]
+    turns = [{"role": "user", "content": f"message {i} " + "y" * 900} for i in range(60)]
     section = cs.user_messages_section("", turns, max_chars=4000)
     assert len(section) <= 4000 and "older user messages were left out" in section
-    assert "message 29" in section
+    assert "message 59" in section
 
 
 COMPACT = (

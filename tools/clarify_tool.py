@@ -130,14 +130,80 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     return json.dumps(result, ensure_ascii=False)
 
 
-def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
+PRECHECK_OUTCOME = "prior_answer_found"
+
+
+def _precheck_enabled() -> bool:
+    """``clarify.ledger_precheck`` (default on), active while the decision ledger is."""
+    try:
+        from hermes_cli.config import load_config
+        from tools.ledger_tool import check_ledger_requirements
+
+        if (load_config().get("clarify") or {}).get("ledger_precheck", True) is False:
+            return False
+        return check_ledger_requirements()
+    except Exception:
+        return False
+
+
+def _question_texts(normalized: list[dict]) -> list[str]:
+    return [q["question"] for q in normalized]
+
+
+def _prechecked_before(messages: list, questions: list[str]) -> bool:
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or PRECHECK_OUTCOME not in content:
+            continue
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("outcome") == PRECHECK_OUTCOME \
+                and payload.get("questions") == questions:
+            return True
+    return False
+
+
+def _precheck(normalized: list[dict], messages: Optional[list]) -> tuple[list[str], bool]:
+    """Ledger lines of the user's own words that likely answer these questions already, and whether this
+    is the first ask (the call then returns them instead of asking)."""
+    if messages is None or not _precheck_enabled():
+        return [], False
+    from agent.decision_ledger import prior_user_words
+
+    texts = []
+    for q in normalized:
+        texts.append(" ".join([q["question"], *(q["choices_offered"] or [])]))
+    try:
+        found = prior_user_words(messages, texts)
+    except Exception:
+        return [], False
+    return found, bool(found) and not _prechecked_before(messages, _question_texts(normalized))
+
+
+def clarify_tool(questions, callback: Optional[Callable] = None, messages: Optional[list] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
-    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
+    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
+
+    With the transcript in *messages*, the decision ledger (and its archive) is searched first: a first ask
+    whose question the user's own recorded words likely answer returns those words instead of asking
+    (outcome ``prior_answer_found``); the same questions asked again go to the user, with the words attached."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
     if callback is None:
         return tool_error(_UNAVAILABLE)
+    prior, hold = _precheck(normalized, messages)
+    if hold:
+        return json.dumps({
+            "outcome": PRECHECK_OUTCOME, "questions": _question_texts(normalized), "prior_user_words": prior,
+            "notice": ("Not asked: the decision ledger holds the user's own words that likely answer this "
+                       "already. If they do, act on them and do not ask. If they do not, or they are stale, "
+                       "call clarify again with the same questions and it goes to the user."),
+        }, ensure_ascii=False)
     from agent.redact import redact_approval_display
     from tools.human_input_hooks import human_input_request
 
@@ -163,7 +229,12 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
         try:
             reply = callback(shown)
             human.outcome = str(reply.get("outcome") or "")
-            return _result(normalized, reply, shown)
+            result = _result(normalized, reply, shown)
+            if prior:
+                payload = json.loads(result)
+                payload["prior_user_words"] = prior
+                result = json.dumps(payload, ensure_ascii=False)
+            return result
         except Exception as exc:
             human.outcome = "error"
             return tool_error(f"Failed to get user input: {exc}")
@@ -236,7 +307,8 @@ registry.register(
     name="clarify",
     toolset="clarify",
     schema=CLARIFY_SCHEMA,
-    handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback")),
+    handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback"),
+                                            messages=kw.get("messages")),
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),

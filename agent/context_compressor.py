@@ -3761,7 +3761,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             body = cs.skeleton(self._previous_summary or "", self._fallback_anchors(turns_to_summarize),
                                len(turns_to_summarize), style=style)
         self._last_structured_summary_path = path
-        users = cs.user_messages_section(self._previous_summary or "", turns_to_summarize, style=style)
+        users = cs.user_messages_section(self._previous_summary or "", turns_to_summarize,
+                                         max_chars=cs.user_section_cap(getattr(self, "context_length", 0)),
+                                         style=style)
         marker = "\n\n" + cs.heading(7)
         if style == "structured" and marker in body:
             body = body.replace(marker, "\n\n" + users + marker, 1)
