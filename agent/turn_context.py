@@ -1003,11 +1003,13 @@ def _merge_gateway_notes(
     string sidecar — append a durable text part instead."""
     forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
     from agent.pinned_rules import recurring_note
+    from agent.rule_extractor import pop_notices
 
     _turn_notes = "\n\n".join(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent), recurring_note(agent)) if part
+                          consume_skills_index_note(agent), recurring_note(agent),
+                          pop_notices(getattr(agent, "session_id", "") or "")) if part
     )
     if not _turn_notes:
         return plugin_user_context

@@ -226,6 +226,10 @@ VALID_HOOKS: set[str] = {
     # post_curator_run: after a curator pass wrote logs/curator/<run>/ (run.json + REPORT.md). Kwargs:
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.
     "post_curator_run",
+    # on_user_rule_extracted: compression.rule_extractor_routes kept project-scope items (agent/rule_extractor.py).
+    # Kwargs: session_id, items (kind, quote, at, msg, id). A str return is a one-shot note for the session's
+    # next turn.
+    "on_user_rule_extracted",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as

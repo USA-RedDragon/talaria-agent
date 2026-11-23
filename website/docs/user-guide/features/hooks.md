@@ -481,6 +481,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `on_session_delete` | Observer | After a session delete or deliberate archive commits (CLI, TUI, Desktop/dashboard, gateway API, sweeps, prune); return ignored. | `session_id`, `reason`, `profile`, optional `deleted_ids` (full set when more than one row went), `sessions_dir` | Session identifiers only; no message content. |
 | `post_compaction` | Observer | Once per committed compaction, on every path: automatic and manual compaction in the agent loop (CLI, TUI, Desktop, gateway hygiene, overflow recovery), the gateway's `/compress` (`session.mutate compress`), Codex app-server compactions, micro-compaction and proactive tool-result pruning. Not fired for attempts that changed nothing (aborted, blocked, refused). Timeout-bounded; return ignored. | `session_id`, `old_session_id`, `kind`, `reason`, `before_tokens`, `after_tokens`, `messages_removed` | Identifiers and counts only. |
 | `post_curator_run` | Observer | After a curator pass wrote its per-run report (`logs/curator/<run>/run.json` + `REPORT.md`), in the process that ran the pass. Return ignored. | `run_dir`, `run_json_path`, `report_md_path`, `dry_run` | Local filesystem paths; the report names skills. |
+| `on_user_rule_extracted` | Observer | After the background rule extractor (`compression.rule_extractor_routes`) kept items the user said hold for the project, in the process that ran it, off the user's turn. A `str` return is a one-shot note added to the session's next turn. | `session_id`, `items` | The user's own words (verbatim quotes). |
 | `agent_loop_stopped` | Observer | Immediately after a real running agent is interrupted — gateway `_interrupt_and_clear_session` or TUI/desktop `session.interrupt`; return ignored. | `session_key`, `platform`, `reason`, `invalidation_reason` | Session/routing identifiers and interruption reasons; no message body. |
 | `on_skill_lifecycle` | Observer | After an authoritative skill-usage state change; return ignored. | `action`, `skill_name`, `provenance`, `task_id`, `session_id`, `use_count`, `reused`, `reuse_after_patch` | Exposes the local skill name and provenance. |
 | `subagent_start` | Observer | Child constructed and about to run; return ignored. | `parent_session_id`, `parent_turn_id`, `parent_subagent_id`, `child_session_id`, `child_subagent_id`, `child_role`, `child_goal` | Child goal may contain user/project content. |
@@ -1244,6 +1245,25 @@ def my_callback(session_id: str, kind: str, reason: str, **kwargs):
 **Return value:** Ignored. A callback that raises is logged and skipped; the compaction is already committed and is unaffected. Callbacks are bounded by `plugins.hook_callback_timeout`.
 
 **Use cases:** Re-inject session context after compaction, refresh an external index, count compactions.
+
+### `on_user_rule_extracted`
+
+Fires after the background rule extractor (`compression.rule_extractor_routes`) kept one or more items whose scope is the project rather than the chat: a rule, fact or decision the user stated that holds in other chats too. Every item's quote was checked to be an exact substring of a message the user wrote. It runs in the extractor's thread, after the turn was delivered, never ahead of a user turn.
+
+**Callback signature:**
+
+```python
+def my_callback(session_id: str, items: list[dict], **kwargs) -> str | None:
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `session_id` | `str` | The session whose user said it. |
+| `items` | `list[dict]` | Each with `kind` (`rule`, `fact` or `decision`), `quote` (the user's exact words), `id` (its decision-ledger id), and `at` (the day) and `msg` (the message id) when known. |
+
+**Return value:** a `str` is a one-shot note for the session's next turn (added to the user's message, like a gateway note), for example to say what was saved and how to undo it. Other returns are ignored. Callbacks are not timeout-bounded.
+
+**Use cases:** Save project facts to a project memory automatically, mirror rules to an external store.
 
 ### `post_curator_run`
 
