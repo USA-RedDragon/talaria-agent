@@ -35,7 +35,8 @@ from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional
 from hermes_cli.config import get_hermes_home
 
 from tools.process_registry_notifications import (
-    format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
+    format_process_notification, heartbeat_output_tail, is_child_process_notification, run_time,
+    should_surface_notification)
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
 from tools.process_registry_restart_handoff import ProcessHandoffMixin
@@ -2227,6 +2228,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return {
             "status": status, "command": session.command,
             **({"started_at": session.started_at} if session.started_at else {}),
+            **({"ran_for": run_time(session.exited_at - session.started_at)}
+               if session.started_at and session.exited_at else {}),
             **ProcessRegistry._exit_fields(session), **_completion_output(session)}
 
     def kill_process(

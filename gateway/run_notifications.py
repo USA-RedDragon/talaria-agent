@@ -1797,6 +1797,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "task_id": getattr(session, "task_id", "") or "",
             "message_id": str(watcher.get("message_id") or "").strip() or None,
             "started_at": getattr(session, "started_at", None),
+            **({"exited_at": session.exited_at} if getattr(session, "exited_at", 0) else {}),
             "command": _redact_gateway_user_facing_secrets(_command),
             "exit_code": session.exit_code,
             "completion_reason": getattr(session, "completion_reason", "exited"),

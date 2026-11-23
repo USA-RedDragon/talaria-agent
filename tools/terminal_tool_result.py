@@ -219,8 +219,10 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
+    ran_seconds: Optional[float] = None,
 ) -> str:
-    """Turn a raw ``env.execute`` result into the tool's JSON result string."""
+    """Turn a raw ``env.execute`` result into the tool's JSON result string. ``ran_seconds`` is
+    the command's wall time; the result carries it as ``ran_for``."""
     from tools.terminal_tool import record_session_cwd
 
     # Record the cwd this command finished in as THIS session's durable cwd —
@@ -268,6 +270,9 @@ def finalize_foreground_result(
         approval_note = approval_note.rstrip(".") + ", then interrupted."
 
     result_dict = {"output": output, "exit_code": returncode, "error": None}
+    if ran_seconds is not None:
+        from tools.process_registry_notifications import run_time
+        result_dict["ran_for"] = run_time(ran_seconds)
     # Optional fields in observable JSON key order; None means "omit". Spill
     # metadata is present only when output overflowed the capture window.
     optional_fields: list[tuple[str, Any]] = [
