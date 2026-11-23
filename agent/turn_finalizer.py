@@ -625,6 +625,13 @@ def _mirror_turn_to_memory(
     ``pre_llm_call`` hook vetoed never leaves the host, so neither runs for that turn."""
     if vetoed:
         return
+    # compression.rule_extractor_routes: the user's rules in this turn's prose, found after delivery and
+    # cancelled when the next turn starts.
+    if final_response and not interrupted:
+        with suppress(Exception):
+            from agent.rule_extractor import schedule
+
+            schedule(agent, list(messages))
     agent._sync_external_memory_for_turn(
         original_user_message=original_user_message, final_response=final_response,
         interrupted=interrupted, messages=messages,

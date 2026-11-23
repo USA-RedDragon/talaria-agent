@@ -3026,7 +3026,8 @@ def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str, compress
 
     if compressed is not None and pinned_rules.cap(agent):
         try:
-            agent._pinned_user_rules = pinned_rules.block_for(compressed, pinned_rules.cap(agent))
+            agent._pinned_user_rules = pinned_rules.block_for(
+                compressed, pinned_rules.cap(agent), session_id=getattr(agent, "session_id", "") or "")
         except Exception:
             logger.warning("Rebuilding the user's standing rules failed; the previous block is kept", exc_info=True)
     if getattr(agent, "_retain_seeded_system_prompt", False) is True:

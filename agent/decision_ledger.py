@@ -51,7 +51,7 @@ _SECTIONS = (
 )
 _ARCHIVE_RE = re.compile(r"^Older entries: (?P<n>\d+) moved to (?P<path>\S+)")
 _LINE_RE = re.compile(r"^- \[(?P<id>L[0-9a-f]{6})\] (?P<kind>[A-Z]+)(?: \((?P<status>[a-z]+)\))?: ")
-_FIELDS = ("answering", "page", "ids", "result", "note", "keep", "pending", "at", "msg")
+_FIELDS = ("answering", "page", "ids", "result", "note", "keep", "pending", "at", "msg", "via")
 # The block ends at the next top-level heading or the end of the summary text.
 _BLOCK_RE = re.compile(r"\n*" + re.escape(LEDGER_HEADING) + r"\n(?P<body>.*?)(?=\n## (?!#)|\Z)", re.DOTALL)
 
@@ -687,6 +687,10 @@ def attach(
         return summary
     ledger = from_messages(messages[:end])
     capture(ledger, messages, start, end)
+    if session_id:
+        from agent.rule_extractor import merge
+
+        merge(ledger, session_id)
     block = render(bound(ledger, max_chars, session_id))
     summary = strip_block(summary).rstrip()
     return f"{summary}\n\n{block}" if block else summary

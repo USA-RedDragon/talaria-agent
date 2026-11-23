@@ -68,11 +68,16 @@ def render(ledger: dl.Ledger, max_chars: int = MAX_CHARS) -> str:
 
 
 def block_for(messages: list[dict[str, Any]], max_chars: int = MAX_CHARS,
-              op: Optional[dict[str, Any]] = None) -> str:
-    """The block for the ledger *messages* carry (and *op*, a ledger tool operation not yet in them)."""
+              op: Optional[dict[str, Any]] = None, session_id: str = "") -> str:
+    """The block for the ledger *messages* carry (and *op*, a ledger tool operation not yet in them, and the
+    items the background extractor kept for *session_id*)."""
     if max_chars <= 0:
         return ""
     ledger = dl.current(list(messages or []))
+    if session_id:
+        from agent.rule_extractor import merge
+
+        merge(ledger, session_id)
     if op:
         dl.apply_op(ledger, op)
     return render(ledger, max_chars)
@@ -107,12 +112,43 @@ def apply(prompt: str, block: str) -> str:
     return f"{base}\n\n{block}" if base else block
 
 
+_RECURRING_RE = re.compile(
+    r"\bevery (?:\d+|few|other|couple of)?\s*-?\s*(?:min\w*|hours?|hrs?|days?|turns?|steps?)\b|\beach time\b"
+    r"|\bevery time\b|\bwhenever\b|\bafter (?:each|every)\b|\bper (?:turn|step|hour)\b|\bhourly\b|\bdaily\b",
+    re.IGNORECASE)
+_RULE_LINE_RE = re.compile(r'^- \[(?P<id>L[0-9a-f]{6})\] rule, [^:]*: (?P<text>".*")$', re.MULTILINE)
+TAIL_MAX_CHARS = 1100  # under 300 tokens
+
+
+def recurring_note(agent: Any) -> str:
+    """A short note for the latest turn naming the pinned rules that recur (on a schedule, each time
+    something happens), which a long chat forgets first; ``""`` when none is in force."""
+    if not cap(agent):
+        return ""
+    prompt, pinned = getattr(agent, "_cached_system_prompt", ""), getattr(agent, "_pinned_user_rules", "")
+    block = extract(prompt if isinstance(prompt, str) else "") or (pinned if isinstance(pinned, str) else "")
+    lines = []
+    for m in _RULE_LINE_RE.finditer(block):
+        try:
+            text = json.loads(m.group("text"))
+        except ValueError:
+            continue
+        if _RECURRING_RE.search(text):
+            lines.append(f"- [{m.group('id')}] {json.dumps(text, ensure_ascii=False)}")
+    if not lines:
+        return ""
+    head = "[Standing rules that recur, still in force (the user's own words; the system prompt has all of them):"
+    out = head
+    for line in lines:
+        if len(out) + len(line) + 2 > TAIL_MAX_CHARS:
+            break
+        out += "\n" + line
+    return out + "]" if out != head else ""
+
+
 def cap(agent: Any) -> int:
-    compressor = getattr(agent, "context_compressor", None)
-    try:
-        return max(0, int(getattr(compressor, "pin_user_rules_chars", 0) or 0))
-    except (TypeError, ValueError):
-        return 0
+    value = getattr(getattr(agent, "context_compressor", None), "pin_user_rules_chars", 0)
+    return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def prime(agent: Any, messages: list[dict[str, Any]]) -> None:
@@ -120,18 +156,21 @@ def prime(agent: Any, messages: list[dict[str, Any]]) -> None:
     if getattr(agent, "_pinned_user_rules", None) is not None:
         return
     try:
-        agent._pinned_user_rules = block_for(messages, cap(agent)) if cap(agent) else ""
+        agent._pinned_user_rules = (block_for(messages, cap(agent), session_id=getattr(agent, "session_id", "") or "")
+                                    if cap(agent) else "")
     except Exception:
         agent._pinned_user_rules = ""
 
 
-def refresh(agent: Any, messages: list[dict[str, Any]], op: Optional[dict[str, Any]] = None) -> bool:
+def refresh(agent: Any, messages: list[dict[str, Any]], op: Optional[dict[str, Any]] = None,
+            session_id: Optional[str] = None) -> bool:
     """Rebuild the block from *messages* (and *op*) and, when it changed, put it in the live system prompt
     and persist that. Returns whether the prompt changed."""
     limit = cap(agent)
     if not limit:
         return False
-    block = block_for(messages, limit, op)
+    sid = (getattr(agent, "session_id", "") or "") if session_id is None else session_id
+    block = block_for(messages, limit, op, sid)
     agent._pinned_user_rules = block
     prompt = getattr(agent, "_cached_system_prompt", None)
     if not isinstance(prompt, str) or extract(prompt) == block:

@@ -616,6 +616,11 @@ DEFAULT_CONFIG = {
         # day and message id of each, rebuilt at each compaction and when one is withdrawn. Needs
         # decision_ledger_chars. 0 = off.
         "pin_user_rules_chars": 0,
+        # rule_extractor_routes: opt-in — names of delegation.backends.model_map.options (subagent routes),
+        # tried in order: after each turn a small model on the first that answers finds the user's rules,
+        # facts, approvals, decisions and withdrawals in prose; an item is kept only when its quote is an exact
+        # substring of a message the user wrote. Cancelled when the next turn starts. [] = off.
+        "rule_extractor_routes": [],
         # summary_style: "legacy" = upstream's 13-section summary; "structured" = Claude Code's nine
         # sections in at most about 2,000 words; "compact" = three short model sections (request, key
         # facts one per line, current work) for small models. Both new styles copy the user's messages,

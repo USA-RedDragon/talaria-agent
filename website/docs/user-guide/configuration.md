@@ -1141,6 +1141,7 @@ compression:
   decision_ledger_chars: 0                          # Opt-in: a decision ledger rides every handoff verbatim, bounded to this many chars, plus the ledger tool (0 = off)
   restore_budget_chars: 0                           # Opt-in: after a compaction the 5 files read or written last and every loaded skill ride the handoff, up to N chars each (at most a tenth of the window; 0 = off)
   pin_user_rules_chars: 0                           # Opt-in: the user's rules, facts and approvals from the decision ledger ride a "Standing rules from the user" block of the system prompt, up to N chars (0 = off)
+  rule_extractor_routes: []                         # Opt-in: subagent route names (delegation.backends.model_map.options), tried in order, for a background model that finds the user's rules in prose after each turn; quotes are checked against the user's own messages ([] = off)
 
 # The summarization model/provider is configured under auxiliary:
 auxiliary:
