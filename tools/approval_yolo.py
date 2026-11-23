@@ -90,6 +90,26 @@ def restore_gateway_yolo(session_key: str, persisted: Optional[bool], *, launch:
         (approval._session_yolo.add if persisted else approval._session_yolo.discard)(session_key)
 
 
+def restore_route_yolo(session_key: str) -> None:
+    """Re-arm a gateway route's bypass from the running gateway's routing entry, for work that runs under
+    the route before its next turn restored it (a subagent the next gateway resumed after a restart)."""
+    import sys
+    runner_ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+    store = getattr(runner_ref() if runner_ref else None, "session_store", None)
+    if not session_key or store is None:
+        return
+    entry = store.lookup_by_session_key(session_key)
+    launch = False
+    if entry is not None and entry.yolo is None:
+        try:
+            from gateway.session_policy import policy_for_source
+            policy = policy_for_source(runner_ref(), entry.origin)
+            launch = bool(policy is not None and policy.yolo)
+        except Exception:
+            logger.debug("no launch policy for %s", session_key, exc_info=True)
+    restore_gateway_yolo(session_key, getattr(entry, "yolo", None), launch=launch)
+
+
 def transfer_session_yolo(old_key: str, new_key: str) -> None:
     """Move the live bypass when the conversation continues under a new id (compression rotation, /branch).
     The new row records it at creation (``with_session_yolo``), so nothing is written here. Every
