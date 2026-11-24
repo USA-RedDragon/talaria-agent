@@ -406,10 +406,11 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         # Durable row identity (_rows_to_conversation); reactions etc. address persisted messages by it.
         if m.get("_row_id") is not None:
             msg["row_id"] = m["_row_id"]
-        # A user turn shows its skill invocation, never the expanded body (rewind re-sends by ordinal).
+        # A user turn shows its skill invocation, never the expanded body (rewind re-sends by ordinal);
+        # the body rides apart in ``skill_text`` for a client that shows it as its own card.
         invocation = _skill_scaffold_projection(content_text) if role == "user" else ""
         if invocation:
-            msg.update(text=invocation, display_kind="skill_invocation")
+            msg.update(text=invocation, display_kind="skill_invocation", skill_text=content_text)
         if role == "assistant":
             msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
         # Display-only timeline metadata (model switches, delegation events).

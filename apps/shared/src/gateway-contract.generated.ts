@@ -3304,7 +3304,7 @@ export interface SessionCreateResult {
   messages: TranscriptMessage[]
   info: SessionLiveInfo
 }
-/** One transcript row as the gateway PROJECTS it for renderers (``session_history._project_history``): ``text``, display-only ``timestamp`` / ``display_kind`` / ``display_metadata``, the durable ``row_id`` rewind targets, and for tool rows raw ``content``, ``tool_call_id``, ``name``, ``context`` and ``args``. Assistant detail sidecars (``reasoning``, …) ride as extra keys. */
+/** One transcript row as the gateway PROJECTS it for renderers (``session_history._project_history``): ``text``, display-only ``timestamp`` / ``display_kind`` / ``display_metadata``, the durable ``row_id`` rewind targets, and for tool rows raw ``content``, ``tool_call_id``, ``name``, ``context`` and ``args``. A ``display_kind: "skill_invocation"`` row's ``text`` is the command the user typed and ``skill_text`` the expanded skill message the model got, so a client can show it apart from the user's words. Assistant detail sidecars (``reasoning``, …) ride as extra keys. */
 export interface TranscriptMessage {
   role: string
   text?: string | null
@@ -3314,6 +3314,7 @@ export interface TranscriptMessage {
   row_id?: number | null
   display_kind?: string | null
   display_metadata?: unknown | null
+  skill_text?: string | null
   name?: string | null
   context?: string | null
   args?: Record<string, unknown> | null
@@ -5732,6 +5733,7 @@ export interface StoredTranscriptRow {
   row_id?: number | null
   display_kind?: string | null
   display_metadata?: unknown | null
+  skill_text?: string | null
   name?: string | null
   context?: string | null
   args?: Record<string, unknown> | null

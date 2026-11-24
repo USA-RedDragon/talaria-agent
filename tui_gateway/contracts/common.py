@@ -169,6 +169,8 @@ class TranscriptMessage(OpenModel):
     """One transcript row as the gateway PROJECTS it for renderers (``session_history._project_history``):
     ``text``, display-only ``timestamp`` / ``display_kind`` / ``display_metadata``, the durable ``row_id``
     rewind targets, and for tool rows raw ``content``, ``tool_call_id``, ``name``, ``context`` and ``args``.
+    A ``display_kind: "skill_invocation"`` row's ``text`` is the command the user typed and ``skill_text`` the
+    expanded skill message the model got, so a client can show it apart from the user's words.
     Assistant detail sidecars (``reasoning``, …) ride as extra keys."""
 
     role: str
@@ -179,6 +181,7 @@ class TranscriptMessage(OpenModel):
     row_id: int | None = None
     display_kind: str | None = None
     display_metadata: JsonValue | None = None
+    skill_text: str | None = None
     name: str | None = None
     context: str | None = None
     args: dict[str, JsonValue] | None = None

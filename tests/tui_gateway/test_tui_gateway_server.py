@@ -3108,6 +3108,7 @@ def test_history_to_messages_projects_a_skill_turn_to_its_invocation():
             "role": "user",
             "text": "/work fix the title leak",
             "display_kind": "skill_invocation",
+            "skill_text": scaffolded,
         },
         {"role": "assistant", "text": "on it"},
     ]
@@ -3121,8 +3122,28 @@ def test_history_to_messages_projects_a_bare_skill_turn_to_the_command():
     )
 
     assert server._history_to_messages([{"role": "user", "content": scaffolded}]) == [
-        {"role": "user", "text": "/work", "display_kind": "skill_invocation"}
+        {"role": "user", "text": "/work", "display_kind": "skill_invocation", "skill_text": scaffolded}
     ]
+
+
+def test_history_to_messages_keeps_a_stacked_skill_turn_body_in_skill_text():
+    stacked = (
+        '[IMPORTANT: The user has invoked the "/a /b" stacked skill bundle, loading 2 skills together. '
+        "Treat every skill below as active guidance for this turn.]\n\n"
+        "Skills loaded: a, b\n\nUser instruction: compare them\n\n"
+        '[Loaded as part of the stacked skill invocation "a".]\n\n# A\n\n'
+        '[Loaded as part of the stacked skill invocation "b".]\n\n# B'
+    )
+
+    assert server._history_to_messages([{"role": "user", "content": stacked}]) == [
+        {"role": "user", "text": "/a /b compare them", "display_kind": "skill_invocation", "skill_text": stacked}
+    ]
+
+
+def test_history_to_messages_gives_ordinary_user_rows_no_skill_text():
+    rows = server._history_to_messages([{"role": "user", "content": "/work fix it"}])
+
+    assert rows == [{"role": "user", "text": "/work fix it"}]
 
 
 def test_expand_skill_invocation_for_replay_round_trips_the_projection(
@@ -10586,7 +10607,7 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
 
     agent = Agent()
     db = _Store()
-    agent._session_db = db
+    agent._session_db = agent.persistence = db
     persistence = types.SimpleNamespace(sessions=Sessions(), messages=Messages())
     monkeypatch.setattr(
         server, "_persistence_for", lambda store: contextlib.nullcontext(persistence if store is db else None))
