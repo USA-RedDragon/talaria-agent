@@ -776,37 +776,59 @@ class TestSmartDeniedPrompt:
         result = prompt_dangerous_approval(
             "rm -rf /tmp/example",
             "recursive delete",
-            allow_permanent=False,
+            allow_permanent=True,
             smart_denied=True,
             approval_callback=callback,
         )
 
         assert result == "deny"
-        assert captured == {"allow_permanent": False, "smart_denied": True}
+        assert captured == {"allow_permanent": True, "smart_denied": True}
 
-    def test_short_prompt_smart_deny_rejects_session_input(self):
-        with mock_patch("builtins.input", return_value="session"):
+    @pytest.mark.parametrize("answer, expected", [("session", "session"), ("always", "always"), ("once", "once")])
+    def test_smart_deny_accepts_session_and_always_input(self, answer, expected):
+        with mock_patch("builtins.input", return_value=answer):
             result = prompt_dangerous_approval(
                 "rm -rf /tmp/example",
                 "recursive delete",
-                allow_permanent=False,
+                allow_permanent=True,
                 smart_denied=True,
             )
 
-        assert result == "deny"
+        assert result == expected
 
-    def test_smart_deny_offers_only_once_and_deny(self, capsys):
+    def test_smart_deny_offers_every_choice(self, capsys):
+        with mock_patch("builtins.input", return_value="deny"):
+            prompt_dangerous_approval(
+                "rm -rf /tmp/example",
+                "recursive delete",
+                allow_permanent=True,
+                smart_denied=True,
+            )
+
+        rendered = capsys.readouterr().out
+        for choice in ("[o]nce", "[s]ession", "[a]lways", "[d]eny"):
+            assert choice in rendered
+
+    def test_always_exempt_prompt_offers_once_session_and_deny(self, capsys):
         with mock_patch("builtins.input", return_value="deny"):
             prompt_dangerous_approval(
                 "rm -rf /tmp/example",
                 "recursive delete",
                 allow_permanent=False,
-                smart_denied=True,
+                always_exempt="a permanent grant of this means nothing",
             )
 
         rendered = capsys.readouterr().out
-        assert "[o]nce" in rendered and "[d]eny" in rendered
-        assert "[s]ession" not in rendered and "[a]lways" not in rendered
+        assert "[o]nce" in rendered and "[s]ession" in rendered and "[d]eny" in rendered
+        assert "[a]lways" not in rendered
+
+    def test_unscoped_prompts_are_refused(self):
+        from tools.approval_scope import UnscopedApproval
+
+        with pytest.raises(UnscopedApproval):
+            prompt_dangerous_approval("rm -rf /tmp/example", "recursive delete", allow_session=False)
+        with pytest.raises(UnscopedApproval):
+            prompt_dangerous_approval("rm -rf /tmp/example", "recursive delete", allow_permanent=False)
 
 
 
@@ -2101,7 +2123,7 @@ class TestCliApprovalTimeoutClassifiedSeparately:
         with self._interactive_env():
             with _patch("hermes_cli.config.load_config_readonly", return_value=cfg):
                 result = mod.request_tool_approval(
-                    "write_file", "plugin flagged this write",
+                    "write_file", "plugin flagged this write", rule_key="write_file:plugin-flagged",
                     approval_callback=lambda *a, **kw: "timeout",
                 )
 

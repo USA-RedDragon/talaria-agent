@@ -256,7 +256,7 @@ class HostedRoomAuthorityRPC:
             if prompt:
                 result.update(status='waiting_for_approval', pending_approval={
                     **prompt, 'request_id': prompt['prompt_id'],
-                    'choices': [c for c in prompt['choices'] if c in {'once', 'deny'}]})
+                    'choices': [c for c in prompt['choices'] if c in {'once', 'session', 'always', 'deny'}]})
         return result
 
     async def _interrupt(self, params):
@@ -299,7 +299,7 @@ class HostedRoomAuthorityRPC:
         return {**self._terminal(row, task, generation, notify=False), 'discarded': True}
 
     async def _approve(self, params):
-        if params['choice'] not in {'once', 'deny'}:
+        if params['choice'] not in {'once', 'session', 'always', 'deny'}:
             raise AuthorityRefusal('invalid_params')
         snapshot = await self.authority.attach(self.principal, self.ref, history=False)  # prompts only
         prompt = next((p for p in snapshot.prompts if p.get('prompt_id') == params['request_id']

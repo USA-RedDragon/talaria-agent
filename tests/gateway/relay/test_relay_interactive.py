@@ -115,7 +115,7 @@ async def test_exec_approval_smart_denied_and_flag_gating():
         "c1", "cmd", "s", smart_denied=True, allow_permanent=True, allow_session=True
     )
     ids = [o["id"] for o in stub.sent[-1]["options"]]
-    assert ids == ["once", "deny"]  # smart-deny: no session/always
+    assert ids == ["once", "session", "always", "deny"]  # smart-deny offers every choice
     await adapter.send_exec_approval(
         "c1", "cmd", "s", allow_session=True, allow_permanent=False
     )

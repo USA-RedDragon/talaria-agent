@@ -149,8 +149,8 @@ class TestTelegramExecApproval:
 
 
     @pytest.mark.asyncio
-    async def test_smart_deny_two_buttons_share_one_row(self, monkeypatch):
-        """smart_deny yields 2 buttons — they pair into a single readable row."""
+    async def test_smart_deny_offers_every_choice(self, monkeypatch):
+        """smart_deny offers once/session/always/deny, laid out like any other card."""
         adapter = _make_adapter()
         adapter._bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=42))
         captured_rows = []
@@ -165,11 +165,12 @@ class TestTelegramExecApproval:
 
         await adapter.send_exec_approval(
             chat_id="12345", command="curl example.test", session_key="s",
-            allow_permanent=False, smart_denied=True,
+            allow_permanent=True, smart_denied=True,
         )
 
-        assert captured_rows == [
-            [t("platform.telegram.approval.action_once"), t("platform.telegram.approval.action_deny")],
+        assert [text for row in captured_rows for text in row] == [
+            t("platform.telegram.approval.action_once"), t("platform.telegram.approval.action_session"),
+            t("platform.telegram.approval.action_always"), t("platform.telegram.approval.action_deny"),
         ]
 
 

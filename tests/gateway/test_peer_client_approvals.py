@@ -50,7 +50,8 @@ async def lender(api, owner, tmp_path, monkeypatch):
         api._run_owners['run_approval'] = api._run_idempotency_scope(scope)
         live = owner.sessions[ref.session_id]
         owner.register_approval(ref.session_id, row['generation'], live.route, {
-            'request_id': 'prompt', 'command': 'echo approved', 'description': 'Test command'})
+            'request_id': 'prompt', 'command': 'echo approved', 'description': 'Test command',
+            'pattern_key': 'terminal:echo-approved'})
         answers = []
         live.controls.remote_responders['prompt'] = lambda *answer: answers.append(answer)
         client._runs[('task', 7)] = {
@@ -74,7 +75,7 @@ async def test_approval_posts_observed_identity_without_polling(lender, poll):
         assert observed['run_execution_generation'] == lender.row['generation']
         assert observed['approval'] == {
             'request_id': 'prompt', 'command': 'echo approved', 'description': 'Test command',
-            'choices': ['once', 'deny', 'session', 'always']}
+            'choices': ['once', 'session', 'always', 'deny']}
         lender.wire.now = 61
         if poll == 'failed':
             lender.wire.fail_get = True
@@ -119,7 +120,8 @@ async def test_groups_approve_refusal_matches_local_nonpending_approval(lender, 
     elif reason == 'approval_not_pending':
         live.controls.respond(lender.ref.session_id, row['generation'], 'prompt', {'choice': 'deny'})
         owner.register_approval(lender.ref.session_id, row['generation'], live.route, {
-            'request_id': 'replacement', 'command': 'echo replacement'})
+            'request_id': 'replacement', 'command': 'echo replacement',
+            'pattern_key': 'terminal:echo-replacement'})
         live.controls.remote_responders['replacement'] = lambda *answer: lender.answers.append(answer)
     else:
         # The older handler has no active approval session after its run ends.

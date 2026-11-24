@@ -61,20 +61,47 @@ class TestTuiApprovalEmitRedaction:
         assert {field: sent["params"][field] for field in plain} == plain
 
     @pytest.mark.parametrize(
-        ("allow_session", "allow_permanent", "expected"),
+        ("allow_permanent", "always_exempt", "expected"),
         [
-            (True, True, ["once", "session", "always", "deny"]),
-            (True, False, ["once", "session", "deny"]),
-            (False, False, ["once", "deny"]),
+            (True, "", ["once", "session", "always", "deny"]),
+            (False, "no permanent grant of this thing means anything", ["once", "session", "deny"]),
         ],
     )
     def test_emit_approval_request_honors_allowed_scopes(
-        self, monkeypatch, allow_session, allow_permanent, expected
+        self, monkeypatch, allow_permanent, always_exempt, expected
     ):
         tui_server, sent = self._sent(monkeypatch)
         tui_server._emit_approval_request(
             "sess-1",
-            {"allow_permanent": allow_permanent, "allow_session": allow_session, "command": "<write to AGENTS.md>"},
+            {"allow_permanent": allow_permanent, "allow_session": True, "always_exempt": always_exempt,
+             "command": "<write to AGENTS.md>"},
         )
 
         assert sent["params"]["choices"] == expected
+
+    @pytest.mark.parametrize(
+        ("allow_permanent", "always_exempt"), [(True, ""), (False, ""), (False, "reason")],
+    )
+    def test_emit_approval_request_refuses_a_card_without_allow_in_this_chat(
+        self, monkeypatch, allow_permanent, always_exempt
+    ):
+        from tools.approval_scope import UnscopedApproval
+
+        tui_server, sent = self._sent(monkeypatch)
+        with pytest.raises(UnscopedApproval):
+            tui_server._emit_approval_request(
+                "sess-1",
+                {"allow_permanent": allow_permanent, "allow_session": False, "always_exempt": always_exempt,
+                 "command": "<write to AGENTS.md>"},
+            )
+        assert not sent
+
+    def test_emit_approval_request_refuses_always_left_out_without_a_reason(self, monkeypatch):
+        from tools.approval_scope import UnscopedApproval
+
+        tui_server, sent = self._sent(monkeypatch)
+        with pytest.raises(UnscopedApproval):
+            tui_server._emit_approval_request(
+                "sess-1", {"allow_permanent": False, "allow_session": True, "command": "<write to AGENTS.md>"},
+            )
+        assert not sent

@@ -44,10 +44,8 @@ from tests.waiting import async_wait_until
     [
         (False, True, True, ["once", "session", "always", "deny"]),
         (False, True, False, ["once", "session", "deny"]),
-        (False, False, True, ["once", "deny"]),
-        (False, False, False, ["once", "deny"]),
-        (True, True, True, ["once", "deny"]),
-        (True, False, False, ["once", "deny"]),
+        (True, True, True, ["once", "session", "always", "deny"]),
+        (True, True, False, ["once", "session", "deny"]),
     ],
 )
 def test_approval_event_choices_follow_backend_capabilities(
@@ -61,6 +59,15 @@ def test_approval_event_choices_follow_backend_capabilities(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("smart_denied", [False, True])
+@pytest.mark.parametrize("allow_permanent", [False, True])
+def test_approval_event_choices_refuse_a_card_without_allow_in_this_chat(smart_denied, allow_permanent):
+    with pytest.raises(ValueError):
+        _approval_event_choices(
+            smart_denied=smart_denied, allow_session=False, allow_permanent=allow_permanent
+        )
 
 
 def _make_adapter(api_key: str = "") -> APIServerAdapter:

@@ -68,7 +68,7 @@ def _make_background_cli_stub():
 
 
 class TestCliApprovalUi:
-    def test_smart_denied_callback_offers_only_once_and_deny(self):
+    def test_smart_denied_callback_offers_every_choice(self):
         cli = _make_cli_stub()
         result = {}
 
@@ -76,7 +76,7 @@ class TestCliApprovalUi:
             result["value"] = cli._approval_callback(
                 "rm -rf /tmp/example",
                 "recursive delete",
-                allow_permanent=False,
+                allow_permanent=True,
                 smart_denied=True,
             )
 
@@ -88,19 +88,14 @@ class TestCliApprovalUi:
             time.sleep(0.01)
 
         assert cli._approval_state is not None
-        assert cli._approval_state["choices"] == ["once", "deny"]
+        assert cli._approval_state["choices"] == ["once", "session", "always", "deny"]
 
         cli._approval_state["response_queue"].put("deny")
         thread.join(timeout=2)
         assert result["value"] == "deny"
 
-    def test_session_less_gate_offers_only_once_and_deny(self):
-        """A gate that re-asks every time must not advertise a session scope.
-
-        The protected agent-instruction gate (tools/file_tools.py) grants one
-        operation and persists nothing, so offering "session" here makes every
-        later write re-prompt and reads as a broken gate (#81887).
-        """
+    def test_gate_without_a_session_flag_still_offers_the_session_choice(self):
+        """No gate narrows the menu to a bare once/deny: the session choice is always offered."""
         cli = _make_cli_stub()
         result = {}
 
@@ -120,7 +115,7 @@ class TestCliApprovalUi:
             time.sleep(0.01)
 
         assert cli._approval_state is not None
-        assert cli._approval_state["choices"] == ["once", "deny"]
+        assert cli._approval_state["choices"] == ["once", "session", "deny"]
 
         cli._approval_state["response_queue"].put("once")
         thread.join(timeout=2)

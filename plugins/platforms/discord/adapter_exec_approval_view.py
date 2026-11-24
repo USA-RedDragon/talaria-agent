@@ -38,13 +38,11 @@ def build_exec_approval_view(discord, base, *, unauthorized):
             self._localize_buttons(
                 allow_once="gateway.exec_approval.action_once", allow_session="gateway.exec_approval.action_session",
                 allow_always="gateway.exec_approval.action_always", deny="gateway.exec_approval.action_deny")
-            if smart_denied or not allow_session:
-                self.remove_item(self.allow_session)
-                self.remove_item(self.allow_always)
-            elif not allow_permanent:
+            if not allow_permanent:
                 self.remove_item(self.allow_always)
             if not allow_once:  # Deny-only card: the command could not be shown in full
                 self.remove_item(self.allow_once)
+                self.remove_item(self.allow_session)
 
         def _check_auth(self, interaction: discord.Interaction) -> bool:
             """Base admission always required; with ``require_admin`` the clicker must

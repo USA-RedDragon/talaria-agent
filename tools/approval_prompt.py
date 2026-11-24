@@ -20,14 +20,12 @@ logger = logging.getLogger("tools.approval")
 def prompt_dangerous_approval(command: str, description: str, timeout_seconds: int | None = None,
                               allow_permanent: bool = True, approval_callback=None,
                               *, allow_session: bool = True, smart_denied: bool = False,
-                              title: str | None = None) -> str:
+                              title: str | None = None, always_exempt: str = "") -> str:
     """Prompt the user to approve a dangerous command (CLI only).
 
-    allow_permanent=False hides [a]lways. allow_session=False hides
-    [s]ession too — the caller grants one operation and re-asks next time (the
-    protected agent-instruction gate in ``tools/file_tools.py``); offering a scope
-    the caller discards makes every later write re-prompt and reads as broken.
-    smart_denied: owner override of a Smart DENY, offer only once/deny.
+    Every prompt offers [o]nce, [s]ession and [a]lways (``tools.approval_scope``): allow_session=False
+    raises, and allow_permanent=False hides [a]lways only with an ``always_exempt`` reason.
+    smart_denied: owner override of a Smart DENY; it changes the heading, not the choices.
     title: header for the plain-input prompt when the question is not a dangerous command
     ("Save to memory?", "<server> is asking"); the default header stays the dangerous-command one.
     approval_callback: CLI prompt_toolkit callback ``(command, description, *,
@@ -42,6 +40,9 @@ def prompt_dangerous_approval(command: str, description: str, timeout_seconds: i
 
     See #81887.
     """
+    from tools.approval_scope import require
+    require({"pattern_key": "cli", "allow_session": allow_session, "allow_permanent": allow_permanent,
+             "always_exempt": always_exempt})
     if timeout_seconds is None:
         timeout_seconds = _ctx._get_approval_timeout()
     from tools.human_input_hooks import human_input_request
@@ -114,8 +115,6 @@ def _ask_human(command: str, description: str, timeout_seconds: int, allow_perma
     from agent.redact import redact_approval_display
     display_command = redact_approval_display(command)
     display_description = redact_approval_display(description)
-    # Smart DENY and a session-less gate both reduce the menu to once/deny.
-    once_only = smart_denied or not allow_session
 
     if approval_callback is not None:
         try:
@@ -153,7 +152,7 @@ def _ask_human(command: str, description: str, timeout_seconds: int, allow_perma
     try:
         from agent.i18n import t
         # (prompt key, menu key) by menu shape: once/deny, full, or no [a]lways.
-        shape = "smart_deny" if once_only else "long" if allow_permanent else "short"
+        shape = "long" if allow_permanent else "short"
         prompt_key, menu_key = f"approval.prompt_{shape}", f"approval.choose_{shape}"
         header = title or t('approval.dangerous_header', description=display_description)
         print(f"\n  {header}"
@@ -163,14 +162,9 @@ def _ask_human(command: str, description: str, timeout_seconds: int, allow_perma
         if choice is None:
             print("\n" + t("approval.timeout", **_ctx.approval_timeout_notice_kwargs()))
             return "timeout"  # distinct from deny: the user never answered
-        if once_only:
-            decision = {**dict.fromkeys(t("approval.smart_deny_once_inputs").split(","), "once"),
-                        **dict.fromkeys(t("approval.smart_deny_deny_inputs").split(","), "deny"),
-                        }.get(choice, "deny")
-        else:
-            decision = _CLI_CHOICE_ALIASES.get(choice, "deny")
-            if decision == "always" and not allow_permanent:
-                decision = "session"
+        decision = _CLI_CHOICE_ALIASES.get(choice, "deny")
+        if decision == "always" and not allow_permanent:
+            decision = "session"
         print(t(_CLI_CHOICE_I18N[decision]))
         return decision
     except (EOFError, KeyboardInterrupt):
@@ -284,19 +278,21 @@ def _consent(choice, unresolved: str) -> str:
     return unresolved if choice in ("timeout", "cancelled") else "decline"
 
 
-def _remembered_consent(session_key: str, choice, remember_key: str | None, unresolved: str) -> str:
-    """:func:`_consent`, recording a ``session``/``always`` answer under *remember_key*. Without a key
-    those scopes were never offered, so a stale or typed broader answer covers this call only."""
-    if remember_key is not None:
-        from tools import approval as _a
-        _a._persist_choice(session_key, choice, [remember_key])
+def _remembered_consent(session_key: str, choice, remember_key: str, unresolved: str,
+                        always_exempt: str = "") -> str:
+    """:func:`_consent`, recording a ``session``/``always`` answer under *remember_key* (``always`` as
+    ``session`` when the card is ``always_exempt``)."""
+    from tools import approval as _a
+    if choice == "always" and always_exempt:
+        choice = "session"
+    _a._persist_choice(session_key, choice, [remember_key])
     return _consent(choice, unresolved)
 
 
 def request_elicitation_consent(message: str, description: str, *,
                                 timeout_seconds: int | None = None,
                                 surface: str = "mcp-elicitation", title: str = "Confirm this action?",
-                                remember_key: str | None = None) -> str:
+                                remember_key: str, always_exempt: str = "", scope: str = "") -> str:
     """Route an MCP elicitation request to the surface owning the active session:
     gateway sessions through ``_await_gateway_decision``, CLI/TUI through
     ``prompt_dangerous_approval``. Always fails closed: a missing notify_cb in a
@@ -304,20 +300,25 @@ def request_elicitation_consent(message: str, description: str, *,
     treats them as "user did not approve" rather than retrying or hanging.
     Returns ``"accept" | "decline" | "cancel"``.
 
-    Without *remember_key* the consent covers one call, so every surface offers only
-    once/deny. With it, the session and always choices are offered and recorded under
-    that approval key; the caller checks ``tools.approval.is_approved`` before asking."""
+    *remember_key* (required) names the specific thing: every surface offers once, session and always
+    (unless *always_exempt* says why a permanent grant means nothing) and records the answer under it; a key
+    already allowed for this chat or always accepts without asking. *scope* says in words what it covers."""
     from tools import approval as _a
+    from tools.approval_scope import UnscopedApproval, require
+    if not (isinstance(remember_key, str) and remember_key.strip()):
+        raise UnscopedApproval("request_elicitation_consent needs remember_key naming the specific thing")
+    require({"pattern_key": remember_key, "allow_permanent": not always_exempt, "always_exempt": always_exempt})
     try:
         session_key = _ctx.get_current_session_key()
     except Exception as exc:  # pragma: no cover -- defensive
         logger.warning("Elicitation consent: session lookup failed: %s", exc)
         return "decline"
+    if _a.is_approved(session_key, remember_key):
+        return "accept"
     # A finite gateway turn (``chat -q`` / ``-z`` over the daemon) has no one to answer: parking the prompt
     # would detach the viewer mid-turn instead of failing closed like the in-process ``-q`` input() path.
     if _ctx._is_single_query_approval_context():
         return "decline"
-    scoped = remember_key is not None
 
     # api_server is an unattended *platform* for the dangerous-command gate, but a live ``/v1/runs`` run
     # registers an approval notify callback and answers via ``POST /v1/runs/{id}/approval``
@@ -337,9 +338,10 @@ def request_elicitation_consent(message: str, description: str, *,
         try:
             decision = _gw._await_gateway_decision(
                 session_key, notify_cb, {"command": message, "description": description,
-                                         "pattern_key": "mcp_elicitation",
-                                         "pattern_keys": ["mcp_elicitation"],
-                                         "allow_session": scoped, "allow_permanent": scoped}, surface=surface)
+                                         "pattern_key": remember_key, "pattern_keys": [remember_key],
+                                         "allow_session": True, "allow_permanent": not always_exempt,
+                                         **({"always_exempt": always_exempt} if always_exempt else {}),
+                                         **({"scope": scope} if scope else {})}, surface=surface)
         except Exception as exc:
             logger.error("Elicitation gateway dispatch failed: %s", exc, exc_info=True)
             return "decline"
@@ -347,7 +349,7 @@ def request_elicitation_consent(message: str, description: str, *,
             return "decline"
         if not decision.get("resolved") or decision.get("cancelled"):
             return "cancel"  # nobody answered (timeout / prompt withdrawn) — not a user refusal
-        return _remembered_consent(session_key, decision.get("choice"), remember_key, "decline")
+        return _remembered_consent(session_key, decision.get("choice"), remember_key, "decline", always_exempt)
 
     # Nobody can answer a -q, cron or unattended-platform worker. A `hermes chat -q` turn still has the CLI's
     # panel callback registered, which would wait the full approval timeout before failing closed.
@@ -357,20 +359,20 @@ def request_elicitation_consent(message: str, description: str, *,
 
     # Same observer payload as the gateway branch (#131876); post fires in a finally so the
     # wait settles for observers on the early fail-closed return too.
-    hook_kwargs = dict(command=message, description=description, pattern_key="mcp_elicitation",
-                       pattern_keys=["mcp_elicitation"], session_key=session_key, surface=surface)
+    hook_kwargs = dict(command=message, description=description, pattern_key=remember_key,
+                       pattern_keys=[remember_key], session_key=session_key, surface=surface)
     _ctx._fire_approval_hook("pre_approval_request", **hook_kwargs)
     hook_choice = "cancelled"
     try:
         from tools.terminal_tool import _get_approval_callback
         # Pass the agent thread's panel callback: without it prompt_toolkit fails the prompt closed unseen.
         choice = prompt_dangerous_approval(message, description, timeout_seconds=timeout_seconds,
-                                           allow_permanent=scoped, allow_session=scoped, title=title,
-                                           approval_callback=_get_approval_callback())
+                                           allow_permanent=not always_exempt, title=title,
+                                           always_exempt=always_exempt, approval_callback=_get_approval_callback())
         hook_choice = choice
     except Exception as exc:
         logger.error("Elicitation CLI prompt failed: %s", exc, exc_info=True)
         return "decline"
     finally:
         _ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=hook_choice)
-    return _remembered_consent(session_key, choice, remember_key, "cancel")  # timeout mirrors the gateway
+    return _remembered_consent(session_key, choice, remember_key, "cancel", always_exempt)  # timeout mirrors the gateway

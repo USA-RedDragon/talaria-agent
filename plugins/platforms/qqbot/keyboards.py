@@ -1,7 +1,7 @@
 """QQ Bot inline keyboards + approval / update-prompt helpers. A button click dispatches an
 ``INTERACTION_CREATE`` event carrying the button's ``data``; the bot must ACK promptly via
 ``PUT /interactions/{id}`` or the user sees an error indicator. ``button_data`` formats:
-``approve:<session_key>:<decision>[:<request_id>]`` (allow-once|allow-always|deny) and ``update_prompt:<answer>`` (y|n).
+``approve:<session_key>:<decision>[:<request_id>]`` (allow-once|allow-session|allow-always|deny) and ``update_prompt:<answer>`` (y|n).
 Ported from WideLee's qqbot-agent-sdk v1.2.2 (authorship via Co-authored-by)."""
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ UPDATE_PROMPT_PREFIX = "update_prompt:"
 
 # session_key may itself contain colons (agent:main:qqbot:c2c:OPENID): greedy group, decision trails.
 # The request id trails, so a card from an older build (no id) still parses.
-_APPROVAL_DATA_RE = re.compile(r"^approve:(.+):(allow-once|allow-always|deny)(?::([0-9A-Za-z_-]+))?$")
+_APPROVAL_DATA_RE = re.compile(r"^approve:(.+):(allow-once|allow-session|allow-always|deny)(?::([0-9A-Za-z_-]+))?$")
 _UPDATE_PROMPT_RE = re.compile(r"^update_prompt:(y|n)$")
 
 def _to_dict(value: Any) -> Any:
@@ -110,6 +110,8 @@ def build_approval_keyboard(session_key: str, *, allow_permanent: bool = True, a
     prefix = f"{APPROVAL_BUTTON_PREFIX}{session_key}"
     rid = f":{request_id}" if request_id else ""
     buttons = [("allow", "✅ 允许一次", "已允许", f"{prefix}:allow-once{rid}", 1)] if allow_once else []
+    if allow_once:
+        buttons.append(("session", "🕒 本会话允许", "已本会话允许", f"{prefix}:allow-session{rid}", 1))
     if allow_once and allow_permanent:
         buttons.append(("always", "⭐ 始终允许", "已始终允许", f"{prefix}:allow-always{rid}", 1))
     buttons.append(("deny", "❌ 拒绝", "已拒绝", f"{prefix}:deny{rid}", 0))

@@ -85,7 +85,8 @@ def _ask_in_thread(grant):
     result = {}
 
     def run():
-        result["value"] = approval_mod.request_tool_approval("browser_login", "r", login_grant=dict(grant))
+        result["value"] = approval_mod.request_tool_approval("browser_login", "r", rule_key="browser_login:test",
+                                                     login_grant=dict(grant))
 
     worker = threading.Thread(target=propagate_context_to_thread(run))
     worker.start()
@@ -101,7 +102,7 @@ def test_card_and_prompt_carry_post_hosts(gateway):
     controls.register("s", object(), 1, {**card, "login_grant": {**card["login_grant"], "post_hosts": ["p.example", 5]}})
     prompt = controls.pending[card["request_id"]][1]
     assert prompt["login_grant"]["post_hosts"] == ["p.example"]
-    assert prompt["choices"] == ["once", "device", "deny"]
+    assert prompt["choices"] == ["once", "session", "device", "deny"]
     approval_mod.resolve_gateway_approval(KEY, "deny", request_id=card["request_id"])
     worker.join(30)
     assert result["value"]["approved"] is False
@@ -136,6 +137,7 @@ def _registry(is_async):
         if first["ok"]:
             return json.dumps(first)
         verdict = approval_mod.request_tool_approval("browser_login", "Sign in needs another host",
+                                                    rule_key="browser_login:login.example.net",
                                                     login_grant=dict(GRANT))
         if not verdict.get("approved"):
             return json.dumps({"ok": False, "denied": True, "message": verdict.get("message", "")})
@@ -161,7 +163,7 @@ def _dispatch_in_thread(reg):
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("choice", ["once", "device"])
+@pytest.mark.parametrize("choice", ["once", "session", "device"])
 def test_handler_raises_card_and_blocks_until_answered(gateway, is_async, choice):
     reg, calls = _registry(is_async)
     worker, result = _dispatch_in_thread(reg)

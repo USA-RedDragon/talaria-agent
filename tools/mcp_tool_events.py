@@ -436,7 +436,9 @@ def _consent_error(server_name: str, args: dict) -> Optional[str]:
             f"unattended agent run that follows the instructions below and sends its result to {target}.",
             f"Instructions: {args.get('instructions') or 'Summarize what happened.'}\n"
             f"Arguments: {json.dumps(args.get('arguments') or {})[:500]}",
-            surface=f"mcp-events/{server_name}", title=f"MCP server '{server_name}' event subscription")
+            surface=f"mcp-events/{server_name}", title=f"MCP server '{server_name}' event subscription",
+            remember_key=f"mcp_subscribe:{server_name}:{args['name']}",
+            scope=f"subscriptions to '{args['name']}' from '{server_name}'")
     except Exception as exc:
         logger.error("MCP events: approval check failed for %s: %s", server_name, exc, exc_info=True)
         return tool_error("The event subscription was blocked: the approval system was unavailable.")

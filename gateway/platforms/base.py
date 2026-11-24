@@ -2729,14 +2729,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def _exec_approval_actions(
             self, *, allow_permanent: bool, allow_session: bool, smart_denied: bool,
             grant_source: Optional[str] = None) -> list[tuple[str, str, str]]:
-        """``(label, choice, style)`` rows for the approval buttons. A smart deny is an owner
-        override for one operation only, so it offers neither the session nor the permanent tier;
-        the permanent tier is never offered without the session tier."""
-        choices = ["once"]
-        if not smart_denied and allow_session:
-            choices.append("session")
-            if allow_permanent:
-                choices.append("always")
+        """``(label, choice, style)`` rows for the approval buttons: once, session, always (unless the card
+        is ``always_exempt``) and deny, a smart deny included (``tools.approval_scope``)."""
+        choices = ["once", "session"]
+        if allow_permanent:
+            choices.append("always")
         rows = [(self._EA_ACTION_LABELS[c], c, self._EA_ACTION_STYLES.get(c, "")) for c in choices]
         if grant_source and self._EA_SOURCE_BUTTON:
             rows.append((f"Allow code from {grant_source} in this chat", "source", ""))

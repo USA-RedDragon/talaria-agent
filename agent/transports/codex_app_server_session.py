@@ -739,6 +739,7 @@ class CodexAppServerSession:
             return "decline"
         command, description = prompt()
         try:
+            # Always is omitted: codex keeps no permanent grant; acceptForSession is the widest it has.
             choice = self._approval_callback(command, description, allow_permanent=False)
             return _approval_choice_to_codex_decision(choice)
         except Exception:

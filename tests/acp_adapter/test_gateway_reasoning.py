@@ -24,7 +24,7 @@ REASONING = "REASONING-BEFORE-THE-ANSWER"
 ANSWER = "THE-ANSWER"
 # A card the owner still lists for the session: an attach that resumes the session offers it to the editor again.
 CARD = {"kind": "approval", "prompt_id": "p-1", "execution_generation": 3, "command": "rm -r build",
-        "description": "remove the build directory", "choices": ["once", "deny"]}
+        "description": "remove the build directory", "choices": ["once", "session", "always", "deny"]}
 
 
 @pytest.fixture

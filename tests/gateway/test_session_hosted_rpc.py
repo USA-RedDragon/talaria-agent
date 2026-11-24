@@ -157,13 +157,14 @@ def test_controls_are_exact_current_admission_and_loop_safe(hosted_owner):
     assert rpc.info(**coords, session_id=sid)['task_id'] == 'task'
     live = authority.sessions[sid]
     answers = []
-    authority.register_approval(sid, row.generation, live.route, {'request_id': 'approve-me', 'command': 'owned fixture'})
+    authority.register_approval(sid, row.generation, live.route, {'request_id': 'approve-me', 'command': 'owned fixture',
+                                                                                'pattern_key': 'terminal:owned-fixture'})
     live.controls.remote_responders['approve-me'] = lambda *answer: answers.append(answer)
     pending = rpc.info(**coords, session_id=sid)['pending_approval']
     assert pending['request_id'] == 'approve-me'
-    assert pending['choices'] == ['once', 'deny']
+    assert pending['choices'] == ['once', 'session', 'always', 'deny']
     with pytest.raises(AuthorityRefusal, match='invalid_params'):
-        rpc.approve(session_id=sid, request_id='approve-me', choice='always')
+        rpc.approve(session_id=sid, request_id='approve-me', choice='everything')
     assert not answers
     assert rpc.approve(session_id=sid, request_id='approve-me', choice='once')['status'] == 'resolved'
     assert answers == [('approval', 'approve-me', 'once')]

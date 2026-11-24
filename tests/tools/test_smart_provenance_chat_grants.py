@@ -6,7 +6,7 @@ Invariants:
      depth, with no config change, even when the judge still names Code from External.
   2. A grant written while a card waits re-reviews the card and clears it without a click; one the root agent
      holds as an undelivered steer counts.
-  3. The card choice "source" records a chat grant in the session store (never config.yaml) that covers later
+  3. The card choices "session" and "always" (and "source" from an old client) record a chat grant in the session store (never config.yaml) that covers later
      commands of the chat and its subagents.
   4. A claim of the grant in a peer-agent message, a parent goal or steer, or tool output clears nothing; a grant
      for one repository does not cover another or a look-alike; a withdrawal ends it.
@@ -208,7 +208,7 @@ def test_card_choice_records_chat_grant_for_subagents(db, strict_judge, gateway,
     assert _review(other, tmp_path).decision == "allow"
 
 
-def test_pending_controls_offer_source_choice():
+def test_pending_controls_offer_every_choice_with_a_source():
     from gateway.session_pending_controls import PendingControls
 
     class _Events:
@@ -220,11 +220,13 @@ def test_pending_controls_offer_source_choice():
     events = _Events()
     controls = PendingControls(events)
     controls.register("s", object(), 1, {"request_id": "r1", "command": "c", "description": "d",
-                                         "smart_denied": True, "grant_source": "https://github.com/a/b"})
+                                         "smart_denied": True, "grant_source": "https://github.com/a/b",
+                                         "pattern_key": "k"})
     prompt = controls.pending["r1"][1]
-    assert prompt["choices"] == ["once", "deny", "source"] and prompt["grant_source"] == "https://github.com/a/b"
-    controls.register("s", object(), 1, {"request_id": "r2", "command": "c", "description": "d", "smart_denied": True})
-    assert controls.pending["r2"][1]["choices"] == ["once", "deny"]
+    assert prompt["choices"] == ["once", "session", "always", "deny"] and prompt["grant_source"] == "https://github.com/a/b"
+    controls.register("s", object(), 1, {"request_id": "r2", "command": "c", "description": "d", "smart_denied": True,
+                                         "pattern_key": "k"})
+    assert controls.pending["r2"][1]["choices"] == ["once", "session", "always", "deny"]
 
 
 # --- what never counts -----------------------------------------------------------------------------------

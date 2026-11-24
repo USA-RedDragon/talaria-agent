@@ -2,7 +2,8 @@
 
 Smart approval offers it on a Code from External card. An adapter whose cards and callbacks carry it
 (``_EA_SOURCE_BUTTON``, Telegram) renders it as its own button row; every other adapter keeps once / session /
-always / deny. A press resolves the card with the ``source`` choice.
+always / deny, and so does every card without a source: a smart deny is not narrowed to once / deny. A press
+resolves the card with the ``source`` choice.
 """
 
 from types import SimpleNamespace
@@ -49,12 +50,12 @@ class _WithSource(_Buttons):
 async def test_adapter_without_support_never_gets_the_source_choice():
     adapter = _Buttons()
     await adapter.send_exec_approval("chat", "curl x", "sess", smart_denied=True, grant_source=SOURCE)
-    assert adapter.prompts[0].choices == ["once", "deny"]
+    assert adapter.prompts[0].choices == ["once", "session", "always", "deny"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("smart_denied, expected", [
-    (True, ["once", "source", "deny"]),
+    (True, ["once", "session", "always", "source", "deny"]),
     (False, ["once", "session", "always", "source", "deny"]),
 ])
 async def test_adapter_with_support_offers_the_source_choice(smart_denied, expected):
@@ -69,7 +70,7 @@ async def test_adapter_with_support_offers_the_source_choice(smart_denied, expec
 async def test_no_source_means_no_choice():
     adapter = _WithSource()
     await adapter.send_exec_approval("chat", "curl x", "sess", smart_denied=True)
-    assert adapter.prompts[0].choices == ["once", "deny"]
+    assert adapter.prompts[0].choices == ["once", "session", "always", "deny"]
 
 
 class _Button:
@@ -106,7 +107,7 @@ async def test_telegram_card_has_the_source_button_in_its_own_row():
     markup = adapter._bot.send_message.call_args.kwargs["reply_markup"]
     rows = [[(b.text, b.callback_data) for b in row] for row in markup.inline_keyboard]
     assert rows[-1] == [(LABEL, rows[-1][0][1])] and rows[-1][0][1].startswith("ea:source:")
-    assert [b[1].split(":")[1] for row in rows[:-1] for b in row] == ["once", "deny"]
+    assert [b[1].split(":")[1] for row in rows[:-1] for b in row] == ["once", "session", "always", "deny"]
 
 
 @pytest.mark.asyncio
@@ -114,7 +115,8 @@ async def test_telegram_card_without_a_source_is_unchanged():
     adapter = _telegram()
     await adapter.send_exec_approval(chat_id="12345", command="rm x", session_key="s", smart_denied=True)
     markup = adapter._bot.send_message.call_args.kwargs["reply_markup"]
-    assert [b.callback_data.split(":")[1] for row in markup.inline_keyboard for b in row] == ["once", "deny"]
+    assert [b.callback_data.split(":")[1] for row in markup.inline_keyboard for b in row] == [
+        "once", "session", "always", "deny"]
 
 
 def test_turn_runner_hands_the_card_its_source():
@@ -146,4 +148,5 @@ def test_turn_runner_hands_the_card_its_source():
         loop.close()
         with approval._lock:
             approval._gateway_queues.clear()
-    assert adapter.prompts and adapter.prompts[0].choices == ["once", "source", "deny"]
+    assert adapter.prompts and adapter.prompts[0].choices == [
+        "once", "session", "always", "source", "deny"]

@@ -347,7 +347,8 @@ def _capture_hooks(run):
 
 _PROTECTED_WRITE = (lambda: _request_protected_instruction_approval(["AGENTS.md"]), None, "cli")
 _ELICITATION = (lambda: request_elicitation_consent("Allow server access?", "an MCP server asks",
-                                                    surface="mcp-trust/test-server"),
+                                                    surface="mcp-trust/test-server",
+                                                    remember_key="mcp_elicitation:test-server"),
                 "accept", "mcp-trust/test-server")
 
 

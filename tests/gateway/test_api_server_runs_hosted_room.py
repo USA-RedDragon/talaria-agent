@@ -86,7 +86,7 @@ class TestHostedRoomRuns:
         assert "approval" not in auth_adapter._run_statuses[run_id]
 
     @pytest.mark.asyncio
-    async def test_room_grant_cannot_create_session_or_permanent_approval_policy(
+    async def test_room_grant_answers_one_request_with_any_scope_but_never_all(
         self, auth_adapter
     ):
         app = _create_runs_app(auth_adapter)
@@ -105,7 +105,7 @@ class TestHostedRoomRuns:
             async with TestClient(TestServer(app)) as cli:
                 permanent = await cli.post(
                     "/v1/runs/run-room/approval",
-                    json={"choice": "always"},
+                    json={"choice": "everything"},
                 )
                 resolve_all = await cli.post(
                     "/v1/runs/run-room/approval",

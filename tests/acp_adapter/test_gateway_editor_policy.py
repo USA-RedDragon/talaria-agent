@@ -59,7 +59,7 @@ async def test_editor_guard_uses_shared_waiter_without_leaking_to_cli(tmp_path):
     try:
         await asyncio.wait_for(notified.wait(), 5)
         pending = controls.snapshot('editor', 1)[0]
-        assert pending['choices'] == ['once', 'deny']
+        assert pending['choices'] == ['once', 'session', 'always', 'deny']
         assert pending['edit']['old_text'] == 'original'
         assert pending['edit']['new_text'] == 'approved'
         assert path.read_text() == 'original' and not task.done()

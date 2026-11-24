@@ -48,7 +48,8 @@ def _end_the_turn(owner, admission_id, generation):
 
 def _wait_for_a_subagent():
     entry = _ApprovalEntry({'command': 'true # approval-test', 'request_id': 'sub-1',
-                            'description': 'Subagent "check it" asks: a test', 'subagent': 'check it'})
+                            'description': 'Subagent "check it" asks: a test', 'subagent': 'check it',
+                            'pattern_key': 'terminal:approval-test'})
     approval._gateway_queues.setdefault(ROUTE, []).append(entry)
     return entry
 
@@ -86,7 +87,7 @@ async def test_a_subagent_prompt_stays_listed_and_answerable_after_the_turn_ende
 async def test_a_turn_prompt_is_still_fenced_to_its_turn(owner):
     authority = owner.authority
     admission, generation = _run_a_turn(owner, 'first')
-    entry = _ApprovalEntry({'command': 'rm -rf build', 'request_id': 'turn-1'})
+    entry = _ApprovalEntry({'command': 'rm -rf build', 'request_id': 'turn-1', 'pattern_key': 'rm-rf'})
     approval._gateway_queues.setdefault(ROUTE, []).append(entry)
     authority.register_approval('s', generation, ROUTE, entry.data)
     ref, actor = SessionRef('owned', 's'), _actor()
@@ -122,7 +123,7 @@ def test_the_prompt_is_a_normal_approval_card_naming_the_subagent(owner):
     (event_type, prompt), = events
     assert event_type == 'approval.request'
     assert prompt['kind'] == 'approval' and prompt['prompt_id'] == 'sub-1'
-    assert prompt['choices'] == ['once', 'deny', 'session', 'always']
+    assert prompt['choices'] == ['once', 'session', 'always', 'deny']
     assert prompt['description'] == 'Subagent "check it" asks: a test'
     assert prompt['timeout_s'] == 1800
     assert prompt['subagent'] == 'check it'

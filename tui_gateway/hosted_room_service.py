@@ -1148,8 +1148,8 @@ class HostedRoomService:
                 if (member_id, task_id, execution_generation) not in live:
                     self._pending_actions.pop(key, None)
                     raise RuntimeError("room approval is no longer pending")
-            if choice not in {"once", "deny"}:
-                raise RuntimeError("room approval choice must be once or deny")
+            if choice not in {"once", "session", "always", "deny"}:
+                raise RuntimeError("room approval choice must be once, session, always or deny")
             result = self._dispatch_approval(
                 route, client, action, task_id=task_id, execution_generation=execution_generation,
                 request_id=requested_approval_id, choice=choice)

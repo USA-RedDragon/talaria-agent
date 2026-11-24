@@ -81,8 +81,8 @@ _CAPABILITY_ENDPOINTS = (
 
 
 def _approval_event_choices(*, smart_denied: bool, allow_session: bool, allow_permanent: bool) -> list[str]:
-    if smart_denied or not allow_session:
-        return ["once", "deny"]
+    if not allow_session:
+        raise ValueError("an approval card must offer Allow in this chat")
     return ["once", "session", "always", "deny"] if allow_permanent else ["once", "session", "deny"]
 
 

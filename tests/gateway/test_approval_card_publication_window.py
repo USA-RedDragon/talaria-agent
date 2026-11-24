@@ -34,7 +34,7 @@ def _publish_and_hold():
         assert release.wait(10)
 
     def wait():
-        out["decision"] = _await_gateway_decision(SK, notify, {"command": "rm -rf /tmp/x"})
+        out["decision"] = _await_gateway_decision(SK, notify, {"command": "rm -rf /tmp/x", "pattern_key": "rm-rf"})
 
     thread = threading.Thread(target=wait)
     thread.start()

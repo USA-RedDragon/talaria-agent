@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Iterable
@@ -189,6 +190,9 @@ def judge_source(text: str) -> tuple[str, str] | None:
     ref = text.strip()
     if not ref or len(ref) > 200 or _JUDGE_BAD.search(ref.rstrip(".")):
         return None
+    image = image_source(ref)
+    if image is not None:
+        return image
     if "://" not in ref and not re.match(r"[\w.-]+@", ref) and not _NPM_SHORTHAND.fullmatch(ref):
         ref = "https://" + ref
     ident = url_source(ref, clone=True)
@@ -199,6 +203,74 @@ def judge_source(text: str) -> tuple[str, str] | None:
     if parts[0] not in _JUDGE_HOSTS or len(parts) < 2 or (parts[0] in _GITHUB_HOSTS | _FORGE_HOSTS and len(parts) < 3):
         return None
     return ident, shown
+
+
+_REGISTRIES = {"docker.io": "docker.io", "index.docker.io": "docker.io", "registry-1.docker.io": "docker.io",
+               "registry.hub.docker.com": "docker.io", "hub.docker.com": "docker.io", "ghcr.io": "ghcr.io",
+               "quay.io": "quay.io", "gcr.io": "gcr.io", "registry.k8s.io": "registry.k8s.io",
+               "k8s.gcr.io": "k8s.gcr.io", "mcr.microsoft.com": "mcr.microsoft.com", "public.ecr.aws": "public.ecr.aws",
+               "registry.gitlab.com": "registry.gitlab.com", "nvcr.io": "nvcr.io", "cgr.dev": "cgr.dev",
+               "lscr.io": "lscr.io", "docker.elastic.co": "docker.elastic.co"}
+_IMAGE_PATH = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+")
+_IMAGE_TOOLS = frozenset({"docker", "podman", "nerdctl", "crane", "skopeo", "ctr", "buildah", "regctl", "oras"})
+
+
+def image_source(ref: str) -> tuple[str, str] | None:
+    """``(identity, display)`` of a container image on a known registry (``docker.io/hashicorp/tfe-agent``,
+    ``docker://ghcr.io/o/i:tag``, ``https://hub.docker.com/r/o/i``), the tag and digest dropped; ``None`` for
+    anything else (a registry that is not known, a bare ``owner/name``, a wildcard)."""
+    if not isinstance(ref, str):
+        return None
+    ref = ref.strip().rstrip(".,;:)!?\"'")
+    if not ref or len(ref) > 300 or _JUDGE_BAD.search(ref):
+        return None
+    for scheme in ("docker://", "oci://", "https://", "http://"):
+        if ref.lower().startswith(scheme):
+            ref = ref[len(scheme):]
+    ref = ref.split("@", 1)[0]
+    host, _, path = ref.partition("/")
+    registry = _REGISTRIES.get(host.lower())
+    if registry is None or not path:
+        return None
+    if host.lower() == "hub.docker.com":
+        segs = [s for s in path.split("/") if s]
+        path = "/".join(segs[1:3]) if segs[:1] in (["r"], ["repository"]) else ("library/" + segs[1] if segs[:1] == ["_"] else "")
+    last = path.rsplit("/", 1)
+    if ":" in last[-1]:
+        path = path[: len(path) - len(last[-1])] + last[-1].split(":", 1)[0]
+    path = path.strip("/")
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not _IMAGE_PATH.fullmatch(path.lower()) or ".." in path:
+        return None
+    return f"{registry}/{path.lower()}", f"{registry}/{path}"
+
+
+def bare_image_source(text: str, commands: Iterable[str]) -> tuple[str, str] | None:
+    """``(identity, display)`` for an image the review model named as ``owner/name`` (or ``name``) without a
+    registry, when a container tool command of the session (``docker pull``, ``docker save``, ``crane export``,
+    ``skopeo copy``) names exactly one image with that path; never a guess."""
+    want = (text or "").strip().lower().split("@", 1)[0]
+    if ":" in want.rsplit("/", 1)[-1]:
+        want = want.rsplit(":", 1)[0]
+    if not want or not re.fullmatch(r"[a-z0-9][\w.-]*(?:/[\w.-]+)*", want) or ".." in want:
+        return None
+    found: dict[str, str] = {}
+    for command in commands:
+        words = re.split(r"[\s;&|()]+", command or "")
+        for i, word in enumerate(words):
+            if os.path.basename(word) not in _IMAGE_TOOLS:
+                continue
+            for arg in words[i + 1:i + 12]:
+                if not arg or arg.startswith("-"):
+                    continue
+                cand = arg.strip("'\"")
+                if "/" not in cand.split(":", 1)[0] or "." not in cand.split("/", 1)[0]:
+                    cand = "docker.io/" + cand
+                hit = image_source(cand)
+                if hit and (hit[0].split("/", 1)[1] == want or hit[0].split("/", 1)[1] == "library/" + want):
+                    found[hit[0]] = hit[1]
+    return next(iter(found.items())) if len(found) == 1 else None
 
 
 def forge_repo(url: str) -> str | None:
@@ -242,7 +314,8 @@ def fetch_identity(ref: str) -> str | None:
 
 def covers(grants: Any, ref: str) -> bool:
     """Whether a grant covers the source ``ref`` names: its identity, by either reading, is granted."""
-    ids = {i for i in (url_source(ref), source_identity(ref)) if i}
+    image = image_source(ref) if isinstance(ref, str) and ref.startswith("docker://") else None
+    ids = {image[0]} if image else {i for i in (url_source(ref), source_identity(ref)) if i}
     return bool(ids & set(grants))
 
 
@@ -414,16 +487,35 @@ def record_events(db, session_id: str, events: list[dict]) -> int:
 
 
 def card_identity(ref: str) -> str | None:
-    """The identity a card's source names: an identity already (``github.com/o/r``, ``dl.example.com``), or
-    a URL or ``owner/repo`` reference."""
+    """The identity a card's source names: an identity already (``github.com/o/r``, ``dl.example.com``,
+    ``docker.io/o/i``), or a URL or ``owner/repo`` reference."""
     if not isinstance(ref, str):
         return None
     ref = ref.strip()
+    image = image_source(ref)
+    if image is not None:
+        return image[0]
     if not ref or any(c.isspace() for c in ref) or "," in ref:
         return None
     if "://" not in ref and "@" not in ref and ":" not in ref.split("/", 1)[0] and "." in ref.split("/", 1)[0]:
         return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.I) else None
     return url_source(ref) or source_identity(ref)
+
+
+def _card_words(src: str, where: str) -> str:
+    return (f"I allow code from {src} to run {where}: a clone of it, a download from it, a package installed "
+            f"from it, an image pulled from it and files unpacked from it. Nothing else is allowed by this: code "
+            f"from any other source, a file on this machine, a package from a registry, or a command that pipes a "
+            f"download into a shell.")
+
+
+def scope_grant_event(src: str, scope: str) -> dict:
+    """The grant event of a card answer the approval state holds: ``always`` (``code_source:<src>`` in
+    command_allowlist) or ``session`` (this chat's session approvals)."""
+    where = "in every chat and its subagents" if scope == "always" else "in this chat and its subagents"
+    return {"kind": "grant", "source": src, "at": 0.0, "via": "card", "scope": scope,
+            "words": _card_words(src, where) + (" (Always allow on an approval card)" if scope == "always" else ""),
+            "key": _key("scope", scope, src)}
 
 
 def record_card_grant(db, session_id: str, sources: str | Iterable[str]) -> list[dict]:
@@ -439,10 +531,7 @@ def record_card_grant(db, session_id: str, sources: str | Iterable[str]) -> list
         src = card_identity(ref)
         if src:
             events.append({"kind": "grant", "source": src, "at": now, "via": "card",
-                           "words": (f"I allow code from {src} to run in this chat and its subagents: a clone of it, a download "
-                     f"from it, a package installed from it. Nothing else is allowed by this: code from any "
-                     f"other source, a file on this machine, a package from a registry, or a command that "
-                     f"pipes a download into a shell."),
+                           "words": _card_words(src, "in this chat and its subagents"),
                            "key": _key("card", src, now)})
     if not events:
         return []

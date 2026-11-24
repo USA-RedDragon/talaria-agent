@@ -25,7 +25,8 @@ async def test_older_lender_approval_runs_once_and_finishes(tmp_path):
     def run(*args, **kwargs):
         route = get_current_session_key()
         decision = _await_gateway_decision(route, _gateway_notify_cb(route), {
-            'command': command, 'description': 'Write the test receipt', 'timeout_s': 20})
+            'command': command, 'description': 'Write the test receipt', 'timeout_s': 20,
+            'pattern_key': 'terminal:test-receipt'})
         if decision['choice'] == 'once':
             subprocess.run(command, shell=True, check=True)
         return {'final_response': 'PEER_REPLY'}
@@ -39,7 +40,7 @@ async def test_older_lender_approval_runs_once_and_finishes(tmp_path):
                                             timeout=10, what='older lender approval card')
             action, = actions
             assert action['approval']['command'] == command
-            assert action['approval']['choices'] == ['once', 'deny']
+            assert action['approval']['choices'] == ['once', 'session', 'always', 'deny']
             assert not effects.exists()
             params = {key: action[key] for key in ('member_id', 'task_id', 'execution_generation', 'request_id')}
             answered = await asyncio.to_thread(_execution_control, home, 'groups.approve', {

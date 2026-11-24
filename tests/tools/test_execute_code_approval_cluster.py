@@ -308,8 +308,8 @@ def test_guard_smart_mode(gw_session, monkeypatch):
     assert res["approved"] is True
 
 
-def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeypatch):
-    """A human may override DENY, but a broad UI choice must not be persisted."""
+def test_terminal_smart_deny_owner_override_persists_only_the_exact_action(gw_session, monkeypatch):
+    """A human may override DENY with every choice; session/always persist the exact action, never the pattern."""
     with A._lock:
         A._permanent_approved.discard("owner-override-test-danger")
         A._session_approved.get(gw_session, set()).discard("owner-override-test-danger")
@@ -332,7 +332,11 @@ def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeyp
     assert result["approved"] is True
     assert result["user_approved"] is True
     assert shown["approval_data"]["smart_denied"] is True
-    assert shown["approval_data"]["allow_permanent"] is False
+    assert shown["approval_data"]["allow_session"] is True
+    assert shown["approval_data"]["allow_permanent"] is True
+    (exact,) = shown["approval_data"]["scope_keys"]
+    assert exact.startswith("smart_override:")
+    assert A.is_approved(gw_session, exact) is True
     assert A.is_approved(gw_session, "owner-override-test-danger") is False
 
     _register_resolver(gw_session, "deny")
@@ -341,7 +345,7 @@ def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeyp
     assert changed["outcome"] == "denied"
 
 
-def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, monkeypatch):
+def test_execute_code_smart_deny_owner_override_persists_only_the_exact_action(gw_session, monkeypatch):
     """Never persist the coarse execute_code key after overriding smart DENY."""
     with A._lock:
         A._permanent_approved.discard("execute_code")
@@ -355,7 +359,11 @@ def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, mon
     assert result["approved"] is True
     assert result["user_approved"] is True
     assert shown["approval_data"]["smart_denied"] is True
-    assert shown["approval_data"]["allow_permanent"] is False
+    assert shown["approval_data"]["allow_session"] is True
+    assert shown["approval_data"]["allow_permanent"] is True
+    (exact,) = shown["approval_data"]["scope_keys"]
+    assert exact.startswith("smart_override:")
+    assert A.is_approved(gw_session, exact) is True
     assert A.is_approved(gw_session, "execute_code") is False
 
     _register_resolver(gw_session, "deny")
@@ -389,7 +397,7 @@ def test_smart_escalate_still_persists_session_choice(gw_session, monkeypatch):
     assert A.is_approved(gw_session, key) is True
 
 
-def test_terminal_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
+def test_terminal_smart_deny_pending_payload_offers_every_choice(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
     monkeypatch.setattr(
@@ -405,10 +413,10 @@ def test_terminal_smart_deny_pending_payload_is_one_operation(gw_session, monkey
 
     assert result["status"] == "pending_approval"
     assert result["smart_denied"] is True
-    assert result["allow_permanent"] is False
+    assert result.get("allow_permanent") is not False and result.get("allow_session") is not False
 
 
-def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
+def test_execute_code_smart_deny_pending_payload_offers_every_choice(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
 
@@ -416,7 +424,7 @@ def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, mo
 
     assert result["status"] == "pending_approval"
     assert result["smart_denied"] is True
-    assert result["allow_permanent"] is False
+    assert result.get("allow_permanent") is not False and result.get("allow_session") is not False
 
 
 def test_terminal_serializes_smart_deny_pending_capabilities(monkeypatch):

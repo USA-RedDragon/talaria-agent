@@ -99,7 +99,7 @@ class TestApprovalCommandWiring:
 
 
 class TestApprovalTextFallbackContract:
-    def test_smart_deny_only_advertises_one_operation(self):
+    def test_smart_deny_advertises_every_choice(self):
         from gateway.run import _format_exec_approval_fallback
 
         text = _format_exec_approval_fallback(
@@ -107,8 +107,8 @@ class TestApprovalTextFallbackContract:
             allow_permanent=False, smart_denied=True,
         )
         assert "`/approve`" in text
-        assert "approve session" not in text
-        assert "approve always" not in text
+        assert "`/approve session`" in text
+        assert "`/deny`" in text
 
     def test_text_fallback_says_silence_means_no(self, monkeypatch):
         """Surfaces without buttons get the same deadline line as the button card."""

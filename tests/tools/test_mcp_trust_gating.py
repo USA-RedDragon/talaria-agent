@@ -251,6 +251,7 @@ class TestTrustGateApprovalRouting:
             assert approval_prompt.request_elicitation_consent(
                 "MCP tool 'write' on UNTRUSTED server 'srv' wants to run.",
                 "Approve once or deny.", surface="mcp-trust/srv",
+                remember_key="mcp_elicitation:srv",
             ) == "accept"
         finally:
             approval.unregister_gateway_notify(session_key)
@@ -258,7 +259,7 @@ class TestTrustGateApprovalRouting:
             clear_session_vars(session_tokens)
 
         assert len(seen) == 1
-        assert seen[0]["pattern_key"] == "mcp_elicitation"
+        assert seen[0]["pattern_key"] == "mcp_elicitation:srv"
         assert seen[0]["request_id"]
 
     @pytest.mark.parametrize("platform,cron,single_query", [
@@ -295,7 +296,7 @@ class TestTrustGateApprovalRouting:
         if single_query:
             monkeypatch.setattr(approval_prompt._ctx, "_is_single_query_approval_context", lambda: True)
         try:
-            assert approval_prompt.request_elicitation_consent("write", "Approve once or deny.") == "decline"
+            assert approval_prompt.request_elicitation_consent("write", "Approve once or deny.", remember_key="mcp_elicitation:test") == "decline"
         finally:
             approval.unregister_gateway_notify(session_key)
             reset_current_session_key(key_token)
@@ -324,7 +325,7 @@ class TestTrustGateApprovalRouting:
         asked = []
         set_approval_callback(lambda *args, **kwargs: asked.append(args) or "once")
         try:
-            assert approval_prompt.request_elicitation_consent("write", "Approve once or deny.") == "decline"
+            assert approval_prompt.request_elicitation_consent("write", "Approve once or deny.", remember_key="mcp_elicitation:test") == "decline"
         finally:
             set_approval_callback(None)
             clear_session_vars(tokens)

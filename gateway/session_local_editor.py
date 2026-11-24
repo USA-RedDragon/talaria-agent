@@ -1,7 +1,6 @@
 """Editor policy lives with execution; an ACP connection is only a viewer."""
 from contextlib import contextmanager
 from dataclasses import asdict
-import uuid
 
 from persistence.core.errors import AuthorityRefusal
 
@@ -42,13 +41,17 @@ def request_editor_edit(proposal):
     notify = approval._gateway_notify_cb(route)
     if notify is None:
         return False
-    # Each diff is a one-use consent, never a command-pattern or session grant.
+    key = f'editor_edit:{proposal.path}'
+    if approval.is_approved(route, key):
+        return True
     data = {'command': f'Edit {proposal.path}', 'description': 'Approve proposed file change',
-            'pattern_key': 'editor-' + uuid.uuid4().hex,
-            'allow_session': False, 'allow_permanent': False, 'edit': asdict(proposal)}
-    data['pattern_keys'] = [data['pattern_key']]
+            'pattern_key': key, 'pattern_keys': [key], 'scope': f'edits to {proposal.path}',
+            'edit': asdict(proposal)}
     decision = _await_gateway_decision(route, notify, data, surface='acp')
-    return decision.get('resolved') and decision.get('choice') == 'once'
+    choice = decision.get('choice') if decision.get('resolved') else None
+    if choice in ('session', 'always'):
+        approval._persist_choice(route, choice, [key])
+    return choice in ('once', 'session', 'always')
 
 
 def _policy_requester(policy):

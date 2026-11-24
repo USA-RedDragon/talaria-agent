@@ -586,11 +586,10 @@ def _format_exec_approval_fallback(
     heading = (t("gateway.exec_approval.smart_deny_heading") if smart_denied
                else f"⚠️ **{ea_header_text()}**")
 
-    choices = [t("gateway.exec_approval.text_choice_once", prefix=command_prefix)]
-    if not smart_denied and allow_session:
-        choices.append(t("gateway.exec_approval.text_choice_session", prefix=command_prefix))
-        if allow_permanent:
-            choices.append(t("gateway.exec_approval.text_choice_always", prefix=command_prefix))
+    choices = [t("gateway.exec_approval.text_choice_once", prefix=command_prefix),
+               t("gateway.exec_approval.text_choice_session", prefix=command_prefix)]
+    if allow_permanent:
+        choices.append(t("gateway.exec_approval.text_choice_always", prefix=command_prefix))
     choices.append(t("gateway.exec_approval.text_choice_deny", prefix=command_prefix))
     return (
         t("gateway.exec_approval.text_body", heading=heading, command=command,  # whole: send() splits it

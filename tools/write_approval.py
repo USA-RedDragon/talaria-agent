@@ -219,6 +219,9 @@ def evaluate_gate(subsystem: str, *, inline_summary: str = "", inline_detail: st
     return GateDecision(blocked=True, message="Memory write denied by user. The change was not saved.")
 
 
+MEMORY_WRITE_KEY = "memory_write"
+
+
 def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     """Prompt inline for a memory write: True approved, False denied, None → stage. Uses the per-thread
     CLI approval callback (``tools.terminal_tool.set_approval_callback``) directly, not
@@ -239,16 +242,23 @@ def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     callback = _get_approval_callback()
     if callback is None:
         return None
+    from tools import approval as _approval
+    from tools.approval_context import get_current_session_key
+    session_key = get_current_session_key(default="")
+    if _approval.is_approved(session_key, MEMORY_WRITE_KEY):
+        return True
     header = summary.strip() or "Save to memory?"
     try:
         from tools.approval_prompt import callback_accepts
         extra = {"title": "Save to memory?"} if callback_accepts(callback, "title") else {}
-        choice = callback(detail.strip() or header, f"Save to memory: {header}", allow_permanent=False, **extra)
+        choice = callback(detail.strip() or header, f"Save to memory: {header}", allow_permanent=True, **extra)
     except Exception as e:
         logger.error("Inline memory approval prompt failed: %s", e)
         return None
+    if choice in ("session", "always"):
+        _approval._persist_choice(session_key, choice, [MEMORY_WRITE_KEY])
     # unknown outcome → stage rather than drop
-    return {"once": True, "session": True, "deny": False}.get(choice)
+    return {"once": True, "session": True, "always": True, "deny": False}.get(choice)
 
 
 # --- Skill-specific helpers (gist + diff for the review affordances) ---

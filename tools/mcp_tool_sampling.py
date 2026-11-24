@@ -361,7 +361,9 @@ class ElicitationHandler:
             return ask_form(asker, self.server_name, message, schema, ended)
         answer = request_elicitation_consent(message, _format_elicitation_schema_summary(schema, self.server_name),
                                              timeout_seconds=int(self.timeout),
-                                             surface=f"mcp-elicitation/{self.server_name}")
+                                             surface=f"mcp-elicitation/{self.server_name}",
+                                             remember_key=f"mcp_elicitation:{self.server_name}",
+                                             scope=f"requests from MCP server '{self.server_name}'")
         if answer != "accept":
             return FormOutcome("cancel" if answer == "cancel" else "decline")
         content = _accepted_consent_content(schema)

@@ -167,9 +167,11 @@ def test_the_pending_prompt_a_client_reads_keeps_the_fields():
     controls = PendingControls(_Events())
     controls.register("s", object(), 1, {"request_id": "r1", "command": "c", "description": "old text",
                                          "rule": "Code from External", "reason": "Line one\nLine two",
-                                         "subagent": "the goal", "smart_denied": True})
+                                         "subagent": "the goal", "smart_denied": True,
+                                         "pattern_key": "k"})
     prompt = controls.pending["r1"][1]
     assert prompt["rule"] == "Code from External" and prompt["reason"] == "Line one\nLine two"
     assert prompt["subagent"] == "the goal" and prompt["description"] == "old text"
-    controls.register("s", object(), 1, {"request_id": "r2", "command": "c", "description": "old text"})
+    controls.register("s", object(), 1, {"request_id": "r2", "command": "c", "description": "old text",
+                                         "pattern_key": "k"})
     assert "rule" not in controls.pending["r2"][1] and "reason" not in controls.pending["r2"][1]

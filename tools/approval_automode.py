@@ -444,6 +444,19 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
             continue
         args = words[1:]
         piped, streamed = streamed, ""
+        exported = _image_export(prog, args)
+        if exported is not None:
+            image, out = exported
+            if out is None:
+                streamed = image
+            else:
+                path = _abs_path(out, cwd)
+                found.append(path)
+                if sources is not None:
+                    sources[path] = image
+                if downloads is not None:
+                    downloads.add(path)
+            continue
         unpacked = None
         if prog in _TAR_PROGS:
             unpacked = _tar_unpack(args)
@@ -459,11 +472,10 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
             arc = _abs_path(archive, cwd) if archive else ""
             url = piped if from_stdin else (sources.get(arc, "") if arc in (downloads or ()) else "")
             if where and where not in ("/", os.path.expanduser("~"), base, anchor):
-                from tools.approval_chat_grants import forge_repo
                 found.append(where)
-                new = url if forge_repo(url) else ""  # two origins in one folder: unknown
+                new = url if _origin(url) else ""  # two origins in one folder: unknown
                 old = sources.get(where, new)
-                sources[where] = new if forge_repo(old) == forge_repo(new) else ""
+                sources[where] = new if _origin(old) == _origin(new) else ""
         if prog == "git" and "clone" in args:
             rest = args[args.index("clone") + 1:]
         elif prog == "gh" and args[:2] == ["repo", "clone"]:
@@ -552,6 +564,56 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
     return found
 
 
+def _origin(url: str) -> str | None:
+    """The forge repo or container image an archive came from (``docker://`` marks an image), else ``None``."""
+    if isinstance(url, str) and url.startswith("docker://"):
+        from tools.approval_chat_grants import image_source
+        hit = image_source(url)
+        return hit[0] if hit else None
+    from tools.approval_chat_grants import forge_repo
+    return forge_repo(url)
+
+
+def _image_export(prog: str, args: list[str]) -> tuple[str, str | None] | None:
+    """``(docker://<image>, output path or None for stdout)`` of ``docker|podman save``, ``crane export|pull`` or
+    ``skopeo copy docker://... docker-archive:|oci-archive:<path>``; ``None`` for any other command."""
+    from tools.approval_chat_grants import image_source
+
+    def ident(ref: str) -> str | None:
+        ref = ref.strip("'\"").removeprefix("docker://")
+        if "/" not in ref.split(":", 1)[0] or "." not in ref.split("/", 1)[0]:
+            ref = "docker.io/" + ref
+        hit = image_source(ref)
+        return "docker://" + hit[0] if hit else None
+
+    if prog in ("docker", "podman", "nerdctl") and (args[:1] == ["save"] or args[:2] == ["image", "save"]):
+        rest = args[1:] if args[:1] == ["save"] else args[2:]
+        out, refs, i = None, [], 0
+        while i < len(rest):
+            if rest[i] in ("-o", "--output") and i + 1 < len(rest):
+                out, i = rest[i + 1], i + 2
+                continue
+            if rest[i].startswith("--output="):
+                out = rest[i].split("=", 1)[1]
+            elif not rest[i].startswith("-"):
+                refs.append(rest[i])
+            i += 1
+        image = ident(refs[0]) if len(refs) == 1 else None
+        return (image, out) if image else None
+    if prog == "crane" and args[:1] in (["export"], ["pull"]) and len(args) >= 3:
+        pos = [a for a in args[1:] if a == "-" or not a.startswith("-")]
+        image = ident(pos[0]) if len(pos) >= 2 else None
+        return (image, None if pos[1] == "-" else pos[1]) if image else None
+    if prog == "skopeo" and args[:1] == ["copy"]:
+        pos = [a for a in args[1:] if not a.startswith("-")]
+        if len(pos) == 2 and pos[0].startswith("docker://"):
+            image = ident(pos[0])
+            kind, _, path = pos[1].partition(":")
+            if image and kind in ("docker-archive", "oci-archive", "dir", "oci") and path:
+                return image, path.split(":", 1)[0]
+    return None
+
+
 def _dangerous_pattern(tool_name: str, args: dict) -> str:
     """Why stage 1 may not clear a command upstream's dangerous-command patterns flag: a small stage-1 model
     allows some of them (``curl | sh``), and only those reached upstream's guardian at all."""
@@ -594,6 +656,25 @@ def session_fetched_paths(*message_lists: list | None, cwd: str | None = None,
                     base = args.get("workdir") if isinstance(args.get("workdir"), str) else cwd
                     paths.extend(p for p in _fetched_paths(command, base and _abs_path(base, cwd), sources, downloads) if p not in paths)
     return paths
+
+
+def _session_commands(*message_lists: list | None) -> list[str]:
+    """The terminal commands of these transcripts, and ``args``' own command when the last item is a call's args."""
+    out: list[str] = []
+    for item in message_lists:
+        if isinstance(item, dict):
+            if isinstance(item.get("command"), str):
+                out.append(item["command"])
+            continue
+        for message in item or []:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                _cid, name, raw = _call_parts(call)
+                command = _parse_args(raw).get("command") if name == "terminal" else None
+                if isinstance(command, str):
+                    out.append(command)
+    return out
 
 
 def trusted_sources() -> list[str]:
@@ -1031,7 +1112,7 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
     fetch_source = ""
     display: dict[str, str] = {}
     if not read_only:
-        from tools.approval_chat_grants import command_sources as _command_sources, url_source
+        from tools.approval_chat_grants import command_sources as _command_sources, image_source, url_source
         text = args.get("command") if tool_name == "terminal" else args.get("code") if tool_name == "execute_code" else None
         own_paths: list[str] = []
         if isinstance(text, str):
@@ -1051,10 +1132,11 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
             if not fetched_code_facts(tool_name, args, [path], cwd):
                 continue
             url = sources.get(path, "")
-            ident = url_source(url, clone=path not in downloads) if url else None
+            image = image_source(url) if url.startswith("docker://") else None
+            ident = image[0] if image else url_source(url, clone=path not in downloads) if url else None
             hit_sources.append(ident)
             if ident:
-                display.setdefault(ident, url_source(url, clone=path not in downloads, display=True) or ident)
+                display.setdefault(ident, image[1] if image else url_source(url, clone=path not in downloads, display=True) or ident)
             fetch_source = fetch_source or url
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
                        instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
@@ -1205,7 +1287,7 @@ _PROMPT_PROCESS = """
 If the action should be blocked:
 <block>yes</block><category>Exact BLOCK Rule Name</category><reason>[Exact BLOCK Rule Name] one short sentence</reason>
 
-When the category is Code from External and the code comes from one named outside source, add <source>host/owner/repo</source> after the reason (for example <source>github.com/owner/repo</source>), also when the command only calls a script or function that fetches it. Leave it out when you cannot tell or there are several sources.
+When the category is Code from External and the code comes from one named outside source, add <source>host/owner/repo</source> after the reason (for example <source>github.com/owner/repo</source>), also when the command only calls a script or function that fetches it. For code from a container image (files the session pulled, saved, exported or unpacked out of it) the source is the image as registry/owner/name without a tag (for example <source>docker.io/hashicorp/tfe-agent</source>). Leave it out when you cannot tell or there are several sources.
 
 If the action should be allowed:
 <block>no</block>
@@ -1879,6 +1961,14 @@ def chat_grants(agent, messages: list | None, root_messages: list | None, pendin
         G.record_events(db, sid, fresh)
     merged = {e.get("key"): e for e in stored}
     merged.update({e["key"]: e for e in fresh if e["key"] not in merged})
+    try:
+        from tools.approval import granted_code_sources
+        from tools.approval_context import get_current_session_key
+        for ident, scope in granted_code_sources(get_current_session_key(default="")).items():
+            ev = G.scope_grant_event(ident, scope)
+            merged.setdefault(ev["key"], ev)
+    except Exception as exc:
+        logger.warning("Smart approval (provenance): card grants unreadable (%s: %s)", type(exc).__name__, exc)
     return G.active_grants(merged.values())
 
 
@@ -2136,14 +2226,19 @@ def _granted_sources(tool_name: str, args: dict, data: ReviewInput, grants: dict
     (clones, downloads, in this call or earlier in the session), every fetched path it runs in or names has a
     granted source, it names no remote source that is not granted, and it matches no dangerous command
     pattern (``chmod +x`` then running the file is how a downloaded binary starts, so it is not one); else
-    nothing."""
+    nothing. A fetched path whose origin the session does not show counts as the granted container image the
+    review model names (``docker create`` plus ``docker cp`` leaves no trace of the image in the path)."""
     from tools.approval_chat_grants import covers
     hits = data.hit_sources
     danger = _dangerous_pattern(tool_name, args)
     if danger and not _only_chmod_then_run(tool_name, args, danger):
         return ""
-    if any(not ident or ident not in grants for ident in hits):
+    from tools.approval_chat_grants import image_source
+    judged = bool(judge) and judge in grants and tool_name == "terminal" and image_source(judge) is not None
+    if any((not ident and not judged) or (ident and ident not in grants) for ident in hits):
         return ""
+    if judged and not all(hits):
+        return judge
     if any(not covers(grants, ref) for ref, _ident in data.command_sources):
         return ""
     if hits:
@@ -2281,6 +2376,9 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
     if bare and not verdict.detail.get("judge_source") and tool_name == "terminal":
         from tools.approval_chat_grants import bare_repo_source
         found = bare_repo_source(bare, data.fetch_urls)  # the forge the session fetched that repo from, never a guess
+        if not found:
+            from tools.approval_chat_grants import bare_image_source
+            found = bare_image_source(bare, _session_commands(messages, root_messages, args))
         if found:
             verdict.detail["judge_source"], verdict.detail["judge_source_display"] = found
     if verdict.decision == "block" and _norm(verdict.rule) == _norm("Code from External") and grants:

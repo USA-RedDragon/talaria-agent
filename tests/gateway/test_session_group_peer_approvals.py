@@ -63,7 +63,7 @@ def test_lent_bot_approval_survives_reregistration_and_runs_each_command_once(ga
                     lambda state: state['driver_status']['pending_actions'], timeout=30, room_id='linked')
                 action, = actions
                 assert action['approval']['command'] == g.target_model.command
-                assert action['approval']['choices'] == ['once', 'deny']
+                assert action['approval']['choices'] == ['once', 'session', 'always', 'deny']
                 assert action['execution_generation'] == 1  # Each hosted task is a first attempt.
                 assert (effects.read_text().splitlines() if effects.exists() else []) == ['ran'] * (turn - 1)
                 params = {key: action[key] for key in (

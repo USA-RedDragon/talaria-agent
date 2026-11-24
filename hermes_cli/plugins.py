@@ -1323,8 +1323,10 @@ def _resolve_block_from_details(
                 turn_id=turn_id, tool_call_id=tool_call_id, session_id=session_id)
         try:
             extra = {"login_grant": details.login_grant} if details.login_grant is not None else {}
-            result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name,
-                                           **extra)
+            import hashlib
+            rule_key = details.rule_key or (
+                f"{tool_name}:{hashlib.sha256((details.message or '').encode('utf-8')).hexdigest()[:12]}")
+            result = request_tool_approval(tool_name, details.message or "", rule_key=rule_key, **extra)
         finally:
             if approval_tokens is not None:
                 with suppress(Exception):

@@ -59,7 +59,7 @@ class TestRequestToolApproval:
         monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: False)
         monkeypatch.setattr(approval, "prompt_dangerous_approval", lambda *a, **k: "once")
         monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", lambda *a, **k: "once")
-        res = request_tool_approval("write_file", "writing ~/.ssh/authorized_keys")
+        res = request_tool_approval("write_file", "writing ~/.ssh/authorized_keys", rule_key="ssh-authorized-keys")
         assert res["approved"] is True
 
     def test_cli_deny_blocks(self, monkeypatch):
@@ -81,7 +81,7 @@ class TestRequestToolApproval:
             tool_call_id="call-1",
         )
         try:
-            res = request_tool_approval("terminal", "curl PUT to external API")
+            res = request_tool_approval("terminal", "curl PUT to external API", rule_key="curl-put")
         finally:
             approval_context.reset_current_observability_context(tokens)
         assert res["approved"] is False
@@ -120,7 +120,7 @@ class TestRequestToolApproval:
         monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: True)
         monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: True)
         monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "deny")
-        res = request_tool_approval("terminal", "smtp send")
+        res = request_tool_approval("terminal", "smtp send", rule_key="smtp-send")
         assert res["approved"] is False
         assert "cron" in res["message"].lower()
 
@@ -131,21 +131,49 @@ class TestRequestToolApproval:
         monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: True)
         monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: True)
         monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "approve")
-        res = request_tool_approval("terminal", "smtp send")
+        res = request_tool_approval("terminal", "smtp send", rule_key="smtp-send")
         assert res["approved"] is True
 
 
-    def test_distinct_reasons_get_distinct_keys(self, monkeypatch):
-        """Two different reasons on the SAME tool must not share an [a]lways
-        allowlist entry (Finding 3: tool_name alone was too coarse)."""
+    def test_distinct_rule_keys_get_distinct_pattern_keys(self, monkeypatch):
+        """Two different rules on the SAME tool must not share an [a]lways allowlist entry."""
         monkeypatch.setattr(approval, "_is_interactive_cli", lambda: True)
         monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: False)
         monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: False)
         monkeypatch.setattr(approval, "prompt_dangerous_approval", lambda *a, **k: "deny")
         monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", lambda *a, **k: "deny")
-        k1 = request_tool_approval("write_file", "write to ~/.ssh")["pattern_key"]
-        k2 = request_tool_approval("write_file", "send an email")["pattern_key"]
+        k1 = request_tool_approval("write_file", "write to ~/.ssh", rule_key="ssh-writes")["pattern_key"]
+        k2 = request_tool_approval("write_file", "send an email", rule_key="email-sends")["pattern_key"]
         assert k1 != k2
+
+    def test_rule_key_is_required_and_must_name_something(self):
+        from tools.approval_scope import UnscopedApproval
+
+        with pytest.raises(TypeError):
+            request_tool_approval("write_file", "write to ~/.ssh")
+        with pytest.raises(UnscopedApproval):
+            request_tool_approval("write_file", "write to ~/.ssh", rule_key="")
+
+    def test_plugin_directive_without_rule_key_gets_a_key_per_message(self, monkeypatch):
+        """The plugin path (not the gate) derives ``tool:sha256(message)[:12]`` for a directive with no rule_key."""
+        import hashlib
+        from types import SimpleNamespace
+
+        from hermes_cli.plugins import _resolve_block_from_details
+
+        seen = []
+
+        def fake(tool_name, reason, **kwargs):
+            seen.append((tool_name, reason, kwargs["rule_key"]))
+            return {"approved": True}
+
+        monkeypatch.setattr("tools.approval.request_tool_approval", fake)
+        for message in ("write to ~/.ssh", "send an email"):
+            details = SimpleNamespace(action="approve", message=message, rule_key="", login_grant=None)
+            assert _resolve_block_from_details(details, "write_file") is None
+        assert seen[0][2] == "write_file:" + hashlib.sha256(b"write to ~/.ssh").hexdigest()[:12]
+        assert seen[1][2] == "write_file:" + hashlib.sha256(b"send an email").hexdigest()[:12]
+        assert seen[0][2] != seen[1][2]
 
     def test_explicit_rule_key_overrides_derivation(self, monkeypatch):
         monkeypatch.setattr(approval, "_is_interactive_cli", lambda: True)
@@ -164,7 +192,7 @@ class TestRequestToolApproval:
         monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: False)
         monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: False)
         monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: False)
-        res = request_tool_approval("terminal", "smtp send")
+        res = request_tool_approval("terminal", "smtp send", rule_key="smtp-send")
         assert res["approved"] is False
         assert "no interactive user or gateway" in res["message"].lower()
 

@@ -1367,8 +1367,8 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
     except Exception:
         return _json_error(_openai_error, "Invalid JSON", status=400)
     if getattr(self.gateway_runner, 'session_authority', None) is not None:
-        if self._room_grant_token(request) and body.get('choice') not in {'once', 'deny'}:
-            return _json_error(_openai_error, 'Room approvals require once or deny', status=400)
+        if self._room_grant_token(request) and body.get('choice') not in {'once', 'session', 'always', 'deny'}:
+            return _json_error(_openai_error, 'Room approvals require once, session, always or deny', status=400)
         return await _respond_authority_run(self, run_id, body, kind='approval', _api_server=_api_server)
     # Normalize before the allow-list check below so aliases ("approve") aren't rejected here; the
     # alias map lives in tools.approval (lazy import: this module must not pull it in at load time).
@@ -1377,8 +1377,7 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
     room_scoped = bool(self._room_grant_token(request))
     raw_request_id = body.get("request_id")
     request_id = raw_request_id.strip() if isinstance(raw_request_id, str) else ""
-    # Room grants may resolve exactly one request and never widen to session/always.
-    allowed = {"once", "deny"} if room_scoped else {"once", "session", "always", "deny"}
+    allowed = {"once", "session", "always", "deny"}
     resolve_all = any(_api_server._coerce_request_bool(body.get(k), default=False) for k in ("all", "resolve_all"))
     approval_session_key = self._run_approval_sessions.get(run_id)
     for failed, message, code, status in (

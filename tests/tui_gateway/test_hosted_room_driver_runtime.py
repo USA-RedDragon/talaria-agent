@@ -1883,7 +1883,7 @@ def test_pending_local_approval_is_reported_with_safe_choices(db: Path, store):
     _room, member, action = next(item for item in actions if item[2] is not None)
     assert member == PROFILE
     assert action["request_id"] == "approval-1"
-    assert action["approval"]["choices"] == ["once", "deny"]
+    assert action["approval"]["choices"] == ["once", "session", "always", "deny"]
     assert runtime.stop(timeout=5.0)
 
 

@@ -1115,11 +1115,9 @@ class CLIModalMixin:
     def _approval_choices(self, command: str, *, allow_permanent: bool = True,
                           allow_session: bool = True,
                           smart_denied: bool = False) -> list[str]:
-        """Smart-DENY overrides and re-ask-every-time gates (allow_session=False) show only
-        once/deny; ``allow_permanent=False`` for another reason hides only 'always'."""
-        if smart_denied or not allow_session:
-            choices = ["once", "deny"]
-        elif allow_permanent:
+        """Every approval offers once, session and deny (``tools.approval_scope``); ``allow_permanent=False``
+        (a card with an ``always_exempt`` reason) hides only 'always'."""
+        if allow_permanent:
             choices = ["once", "session", "always", "deny"]
         else:
             choices = ["once", "session", "deny"]

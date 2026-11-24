@@ -596,8 +596,9 @@ class HostedRoomRuntime:
             return
         approval, action = info.get("pending_approval") or info.get("approval"), None
         if isinstance(approval, Mapping):
-            choices = [c for c in approval.get("choices") or () if c in {"once", "deny"}]
-            safe_approval = {**approval, "choices": choices or ["once", "deny"]}
+            from tools.approval_scope import offer
+            choices = [c for c in approval.get("choices") or () if c in {"once", "session", "always", "device", "deny"}]
+            safe_approval = {**approval, "choices": choices or offer({**approval, "pattern_key": "room"})}
             action = {
                 "kind": "approval", "task_id": task["identity"].task_id,
                 "execution_generation": int(task["execution_generation"]),

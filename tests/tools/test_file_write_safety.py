@@ -700,25 +700,41 @@ class TestProtectedInstructionFiles:
         assert len(approvals["calls"]) == 1, "yolo bypassed the protected gate"
 
     def test_second_write_prompts_again(self, tmp_path, approvals):
-        """One-operation approval: no session stickiness."""
+        """An Allow once answer covers one operation: no stickiness."""
         target = tmp_path / "AGENTS.md"
         approvals["answer"] = "once"
         self._write(target)
         self._write(target, "second")
         assert len(approvals["calls"]) == 2
 
-    def test_cli_prompt_is_told_no_scope_persists(self, tmp_path, approvals):
-        """The prompt must not advertise a scope this gate discards.
-
-        Since nothing is persisted, a rendered "session"/"always" option
-        re-prompts on the very next write and reads as a broken gate
-        (#81887).
-        """
+    def test_cli_prompt_offers_once_session_and_always(self, tmp_path, approvals):
+        """The card is never a bare once/deny: it offers this chat and always too."""
         approvals["answer"] = "once"
         self._write(tmp_path / "SOUL.md")
         call = approvals["calls"][0]
-        assert call["allow_session"] is False
-        assert call["allow_permanent"] is False
+        assert call.get("allow_session", True) is True
+        assert call["allow_permanent"] is True
+
+    @pytest.fixture
+    def isolated_grants(self, monkeypatch):
+        import tools.approval as A
+        monkeypatch.setattr(A, "_session_approved", {})
+        monkeypatch.setattr(A, "_permanent_approved", set())
+        monkeypatch.setattr(A, "_permanent_approved_by_home", {})
+        monkeypatch.setattr(A, "_permanent_baseline_by_home", {})
+        monkeypatch.setattr(A, "save_permanent_allowlist", lambda grants: None)
+
+    @pytest.mark.parametrize("answer", ["session", "always"])
+    def test_session_and_always_answers_cover_the_same_files_only(
+            self, tmp_path, approvals, isolated_grants, answer):
+        approvals["answer"] = answer
+        res = self._write(tmp_path / "AGENTS.md", "first")
+        assert not res.get("error"), res
+        res = self._write(tmp_path / "AGENTS.md", "second")
+        assert not res.get("error"), res
+        assert len(approvals["calls"]) == 1
+        self._write(tmp_path / "SOUL.md")
+        assert len(approvals["calls"]) == 2
 
     def test_regular_file_never_prompts(self, tmp_path, approvals):
         res = self._write(tmp_path / "notes.md", "hello")
@@ -934,9 +950,9 @@ class TestProtectedInstructionFiles:
         token = approval_context.set_current_session_key(session_key)
         try:
             def notify(approval_data):
-                # Buttons must not offer persistent scopes for this gate.
-                assert approval_data.get("allow_permanent") is False
-                assert approval_data.get("allow_session") is False
+                assert approval_data.get("allow_permanent") is not False
+                assert approval_data.get("allow_session") is not False
+                assert approval_data["pattern_keys"] == ["protected_instruction_file:AGENTS.md"]
                 A.resolve_gateway_approval(session_key, "once")
 
             A.register_gateway_notify(session_key, notify)
@@ -949,13 +965,12 @@ class TestProtectedInstructionFiles:
         finally:
             approval_context.reset_current_session_key(token)
 
-    def test_gateway_payload_renders_only_once_and_deny(self, tmp_path):
+    def test_gateway_payload_renders_every_choice(self, tmp_path):
         """End-to-end: what this gate emits, a TUI/desktop client can render.
 
-        The transport used to derive its button set from ``allow_permanent``
-        alone, so it re-added a "session" scope the gate refuses to persist —
-        users tapped it and got re-prompted on every write (#81887). Asserting
-        the two layers together is what catches that drift.
+        The gate offers once / session / always (persisted under the files'
+        own key) and deny; asserting the two layers together catches drift
+        between what the gate persists and what the transport renders.
         """
         import tools.approval as A
         from tools import approval_context
@@ -977,7 +992,7 @@ class TestProtectedInstructionFiles:
         finally:
             approval_context.reset_current_session_key(token)
 
-        assert rendered["choices"] == ["once", "deny"]
+        assert rendered["choices"] == ["once", "session", "always", "deny"]
 
 
 class TestProfileHomeExemptsHermesRoot:

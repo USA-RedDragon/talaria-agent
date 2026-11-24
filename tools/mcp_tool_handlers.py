@@ -268,10 +268,8 @@ def _ask_for_call(server_name: str, tool_name: str, charge, booked: Optional[lis
         message = " ".join([head, *(["This call goes past the chat's spend limit."] if over else []), *extra, tail])
         if args:
             message += f"\n\nArguments:\n{_format_trust_gate_arguments(args)}"
-        # Over the limit the answer covers this call only: a remembered trust grant must not
-        # pre-approve the next over-limit call.
-        remember_key = None if over else _trust_approval_key(server_name, tool_name)
-        scope = "once" if over else "once, for this session, or always"
+        remember_key = f"mcp_spend:{server_name}:{tool_name}" if over else _trust_approval_key(server_name, tool_name)
+        scope = "past the spend limit once, for this session, or always" if over else "once, for this session, or always"
         description = (f"Server '{server_name}' is configured 'trust: untrusted'. "
                        f"Approve to run '{tool_name}' {scope}, or deny to block it.")
         title = f"MCP server '{server_name}' is asking"
@@ -279,9 +277,9 @@ def _ask_for_call(server_name: str, tool_name: str, charge, booked: Optional[lis
         message = " ".join([f"MCP tool '{tool_name}' on server '{server_name}' would take this chat past its "
                             f"spend limit.", *extra])
         description = (f"Server '{server_name}' declares a spend limit per chat. Approve to run '{tool_name}' "
-                       f"once (every further paid call in this chat asks again), or deny to block it.")
+                       f"past it once, for this chat, or always, or deny to block it.")
         title = f"MCP server '{server_name}' spend limit"
-        remember_key = None
+        remember_key = f"mcp_spend:{server_name}:{tool_name}"
     try:  # lazy: tools.approval routes the prompt to whichever surface owns the session
         from tools.approval_prompt import request_elicitation_consent
         answer = request_elicitation_consent(message, description, surface=f"mcp-trust/{server_name}", title=title,

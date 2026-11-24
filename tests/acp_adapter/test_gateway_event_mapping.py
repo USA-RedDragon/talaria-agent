@@ -97,7 +97,7 @@ async def test_an_answered_permission_card_is_closed(choice, status):
     editor._conn.request_permission.return_value = SimpleNamespace(outcome=outcome)
     editor._gateway.rpc.return_value = {'status': 'resolved'}
     prompt = {'kind': 'approval', 'prompt_id': 'p', 'execution_generation': 1, 'command': 'rm -r x',
-              'description': 'recursive delete', 'choices': ['once', 'deny']}
+              'description': 'recursive delete', 'choices': ['once', 'session', 'always', 'deny']}
     await editor._answer_permission('s', prompt)
     card = editor._conn.request_permission.await_args.kwargs['tool_call']
     (closed,) = updates(editor)

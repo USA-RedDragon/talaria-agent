@@ -1,8 +1,9 @@
 """A device plugin's approval can carry a ``login_grant`` (ask to use a saved login on a host).
 
   1. The approve directive of ``pre_tool_call`` keeps the ``login_grant`` dict and hands it to the gate.
-  2. The pending card carries the sanitized object and the choices once/device/deny.
+  2. The pending card carries the sanitized object and the choices once/session/device/deny.
   3. ``device`` approves this one call like ``once`` and writes nothing; it is refused on a normal prompt.
+     ``session`` approves and is remembered for the chat under the card's rule key.
   4. Only a human answers: yolo, approvals.mode off, smart approval and allowlisted rules do not skip the card;
      with no human the call is blocked.
 """
@@ -128,10 +129,10 @@ def test_sanitize_keeps_only_known_bounded_keys():
 
 # --- 2. the card ----------------------------------------------------------------------------------------
 
-def test_card_has_the_object_and_three_choices(gateway):
+def test_card_has_the_object_and_four_choices(gateway):
     worker, result = _ask()
     card = _wait_card(gateway)
-    assert card["login_grant"] == GRANT and card["allow_session"] is False and card["allow_permanent"] is False
+    assert card["login_grant"] == GRANT and card["allow_session"] is True
     from gateway.session_pending_controls import PendingControls
 
     class _Events:
@@ -143,7 +144,7 @@ def test_card_has_the_object_and_three_choices(gateway):
     controls = PendingControls(_Events())
     controls.register("s", object(), 1, {**card, "login_grant": {**GRANT, "evil": 1}})
     prompt = controls.pending[card["request_id"]][1]
-    assert prompt["choices"] == ["once", "device", "deny"]
+    assert prompt["choices"] == ["once", "session", "device", "deny"]
     assert prompt["login_grant"] == GRANT
     approval_mod.resolve_gateway_approval(KEY, "deny", request_id=card["request_id"])
     worker.join(30)
@@ -160,7 +161,8 @@ def test_normal_prompt_has_no_device_choice():
             pass
 
     controls = PendingControls(_Events())
-    controls.register("s", object(), 1, {"request_id": "r", "command": "c", "description": "d"})
+    controls.register("s", object(), 1, {"request_id": "r", "command": "c", "description": "d",
+                                         "pattern_key": "k"})
     prompt = controls.pending["r"][1]
     assert "device" not in prompt["choices"] and "login_grant" not in prompt
 
@@ -184,7 +186,7 @@ def test_once_and_device_approve_one_call_and_persist_nothing(gateway, choice):
     assert result["value"]["approved"] is False
 
 
-@pytest.mark.parametrize("choice", ["session", "always", "source", "bogus"])
+@pytest.mark.parametrize("choice", ["always", "source", "bogus"])
 def test_login_grant_card_refuses_other_choices(gateway, choice):
     worker, result = _ask()
     card = _wait_card(gateway)
@@ -192,6 +194,16 @@ def test_login_grant_card_refuses_other_choices(gateway, choice):
     worker.join(30)
     assert result["value"]["approved"] is False
     assert _persisted() == (False, False)
+
+
+def test_session_answer_approves_and_remembers_for_the_chat(gateway):
+    worker, result = _ask()
+    card = _wait_card(gateway)
+    assert approval_mod.resolve_gateway_approval(KEY, "session", request_id=card["request_id"]) == 1
+    worker.join(30)
+    assert result["value"]["approved"] is True and result["value"]["login_scope"] == "session"
+    assert _persisted() == (True, False)
+    assert approval_mod._session_approved.get(KEY)
 
 
 def test_device_is_refused_on_a_normal_prompt(gateway):
@@ -259,7 +271,7 @@ def test_allowlisted_rule_does_not_skip_the_card(gateway):
     assert result["value"]["approved"] is False
 
 
-def test_cli_prompt_offers_once_and_deny_only(monkeypatch):
+def test_cli_prompt_offers_once_session_and_deny(monkeypatch):
     seen = {}
 
     def callback(command, description, **kwargs):
@@ -268,9 +280,10 @@ def test_cli_prompt_offers_once_and_deny_only(monkeypatch):
 
     monkeypatch.setattr(approval_mod, "_presence", lambda cb=None: (callback, True, False, False))
     monkeypatch.setattr(approval_mod, "get_current_session_key", lambda default="": KEY)
-    result = approval_mod.request_tool_approval("browser_login", "r", login_grant=dict(GRANT))
+    result = approval_mod.request_tool_approval("browser_login", "r", rule_key="browser:login-grant:d_abc:portal.example.com",
+                                                login_grant=dict(GRANT))
     assert result["approved"] is True
-    assert seen.get("allow_permanent") is False and seen.get("allow_session") is False
+    assert seen.get("allow_permanent") is False and seen.get("allow_session", True) is True
     assert _persisted() == (False, False)
 
 
@@ -280,6 +293,7 @@ def test_no_human_is_blocked(monkeypatch, mode):
     monkeypatch.setattr(approval_mod, "_yolo_active", lambda: True)
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: mode)
     monkeypatch.setattr(approval_mod, "get_current_session_key", lambda default="": KEY)
-    result = approval_mod.request_tool_approval("browser_login", "r", login_grant=dict(GRANT))
+    result = approval_mod.request_tool_approval("browser_login", "r", rule_key="browser:login-grant:d_abc:portal.example.com",
+                                                login_grant=dict(GRANT))
     assert result["approved"] is False
     assert "BLOCKED" in result["message"] and "portal.example.com" in result["message"]

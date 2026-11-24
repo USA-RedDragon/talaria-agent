@@ -53,7 +53,7 @@ def _clean(monkeypatch):
 
 
 def _probe() -> dict:
-    gate = approval.request_tool_approval("browser_click", "a person-only card")
+    gate = approval.request_tool_approval("browser_click", "a person-only card", rule_key="browser_click:person-only")
     return {"bypass": approval.is_approval_bypass_active(), "yolo": approval._yolo_active(),
             "approved": bool(gate.get("approved"))}
 

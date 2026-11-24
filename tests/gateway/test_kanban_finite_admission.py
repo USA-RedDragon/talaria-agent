@@ -140,7 +140,7 @@ def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_own
                                {'execution_id': 'probe'})
             with worker_turn_scope(frame):
                 assert _is_single_query_approval_context(), 'persisted card must reach worker as single-query'
-                result = request_tool_approval('execute_code', 'headless test',
+                result = request_tool_approval('execute_code', 'headless test', rule_key='execute_code:headless-test',
                     approval_callback=lambda *args: (_ for _ in ()).throw(AssertionError('must not prompt')))
                 assert result['approved'] is (mode == 'approve')
                 if mode == 'deny':

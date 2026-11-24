@@ -100,20 +100,28 @@ class TestApprovalBridge:
             "deny_always",
         ]
 
-    def test_session_less_gate_offers_only_once_and_deny(self):
-        """allow_session=False collapses the editor menu to once/deny.
+    def test_session_less_gate_is_refused(self):
+        """A card without Allow in this chat is never shown: a bare once/deny menu is unscoped."""
+        from tools.approval_scope import UnscopedApproval
 
-        Hermes discards any scope broader than one operation for the
-        protected agent-instruction gate, so an editor that renders
-        "Allow for session" would re-prompt on the next write (#81887).
-        """
+        with pytest.raises(UnscopedApproval):
+            _invoke_callback(
+                AllowedOutcome(option_id="allow_once", outcome="selected"),
+                allow_permanent=False,
+                allow_session=False,
+            )
+
+    def test_always_exempt_gate_still_offers_the_session_choice(self):
         _, kwargs, _, _, _ = _invoke_callback(
             AllowedOutcome(option_id="allow_once", outcome="selected"),
             allow_permanent=False,
-            allow_session=False,
+            allow_session=True,
         )
 
-        assert [option.option_id for option in kwargs["options"]] == ["allow_once", "deny"]
+        ids = [option.option_id for option in kwargs["options"]]
+        assert ids[:2] == ["allow_once", "allow_session"]
+        assert "allow_always" not in ids
+        assert "deny" in ids
 
     def test_tool_call_ids_are_unique(self):
         _, first_kwargs, _, _, _ = _invoke_callback(

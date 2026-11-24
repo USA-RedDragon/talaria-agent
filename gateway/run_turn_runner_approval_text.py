@@ -52,11 +52,10 @@ def _cutting_text_prompt(adapter: Any, chat_id: str, command: str, description: 
         return (f"{heading}\n\n{instructions}{notice}{format_approval_deadline_line(approval_timeout_seconds())}"
                 f"\n\n{ea_reason_label_text()}: {description}\n{fence}\n{shown}\n{fence}")
 
-    choices = [t("gateway.exec_approval.text_choice_once", prefix=prefix)]
-    if not smart_denied and allow_session:
-        choices.append(t("gateway.exec_approval.text_choice_session", prefix=prefix))
-        if allow_permanent:
-            choices.append(t("gateway.exec_approval.text_choice_always", prefix=prefix))
+    choices = [t("gateway.exec_approval.text_choice_once", prefix=prefix),
+               t("gateway.exec_approval.text_choice_session", prefix=prefix)]
+    if allow_permanent:
+        choices.append(t("gateway.exec_approval.text_choice_always", prefix=prefix))
     choices.append(t("gateway.exec_approval.text_choice_deny", prefix=prefix))
     full = prompt(choices, "", command, code_fence(command))
     if measure(full) <= limit:

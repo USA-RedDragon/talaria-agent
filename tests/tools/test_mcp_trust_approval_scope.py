@@ -1,8 +1,8 @@
 """MCP trust-gate approval scopes: what a prompt offers is what the answer does.
 
 The ``trust: untrusted`` gate offers Once / Session / Always and honours them per (server, tool)
-through the real gateway approval queue; consent prompts with no identity to remember
-(elicitation, sampling, payment fill) offer only Once / Deny on every surface.
+through the real gateway approval queue; consent prompts (elicitation, sampling, payment fill) offer Once / Session / Always / Deny on every
+surface and remember the answer under their remember_key.
 """
 
 from unittest.mock import patch
@@ -88,18 +88,60 @@ def test_handler_rechecks_gate_when_rediscovery_drops_read_only_hint(monkeypatch
     assert asked == [("srv", "write")]
 
 
-def test_consent_without_an_identity_offers_and_records_only_once(monkeypatch):
-    """Elicitation-style consent: the card offers Once / Deny, the CLI panel is asked for once/deny,
-    and a stale broader answer approves this call without remembering anything."""
-    with _Chat("tg:chat-c", "session") as chat:
-        assert approval_prompt.request_elicitation_consent("Use the camera?", "server asks") == "accept"
-    assert chat.cards[0]["allow_session"] is False and chat.cards[0]["allow_permanent"] is False
+@pytest.mark.parametrize("choice", ["session", "always"])
+def test_consent_offers_every_choice_and_records_under_its_remember_key(choice):
+    """Elicitation-style consent: the card offers Once / Session / Always / Deny and a session or always
+    answer is remembered under the card's remember_key, so the same ask is not repeated."""
+    key = "mcp_elicitation:camera"
+    with _Chat("tg:chat-c", choice) as chat:
+        assert approval_prompt.request_elicitation_consent(
+            "Use the camera?", "server asks", remember_key=key) == "accept"
+        assert approval_prompt.request_elicitation_consent(
+            "Use the camera?", "server asks", remember_key=key) == "accept"
+    assert len(chat.cards) == 1
+    assert chat.cards[0]["allow_session"] is True and chat.cards[0]["allow_permanent"] is True
+    assert chat.cards[0]["pattern_keys"] == [key]
+    assert approval.is_approved("tg:chat-c", key)
+
+    with _Chat("tg:chat-d", "deny") as other:
+        blocked = approval_prompt.request_elicitation_consent(
+            "Use the camera?", "server asks", remember_key=key)
+    if choice == "session":  # another chat is not covered
+        assert blocked == "decline" and len(other.cards) == 1
+    else:
+        assert blocked == "accept" and other.cards == []
+
+
+def test_consent_once_answer_remembers_nothing(monkeypatch):
+    key = "mcp_elicitation:mic"
+    with _Chat("tg:chat-e", "once") as chat:
+        assert approval_prompt.request_elicitation_consent("Use the mic?", "asks", remember_key=key) == "accept"
+        assert approval_prompt.request_elicitation_consent("Use the mic?", "asks", remember_key=key) == "accept"
+    assert len(chat.cards) == 2
     assert approval._session_approved == {}
 
     asked = []
     monkeypatch.setattr("tools.terminal_tool._get_approval_callback",
-                        lambda: lambda *a, **kw: asked.append(kw) or "always")
+                        lambda: lambda *a, **kw: asked.append(kw) or "once")
     monkeypatch.setattr(approval_prompt._ctx, "_no_user_can_answer", lambda: False)
-    assert approval_prompt.request_elicitation_consent("Fill card?", "pay") == "accept"
-    assert asked[0]["allow_session"] is False and asked[0]["allow_permanent"] is False
+    assert approval_prompt.request_elicitation_consent("Fill card?", "pay", remember_key="vault_fill:x") == "accept"
+    assert asked[0].get("allow_session", True) is True and asked[0]["allow_permanent"] is True
     assert approval._session_approved == {} and approval._permanent_approved == set()
+
+
+def test_always_exempt_consent_offers_once_session_and_deny():
+    with _Chat("tg:chat-f", "always") as chat:
+        assert approval_prompt.request_elicitation_consent(
+            "Pay?", "pay", remember_key="vault_pay:x", always_exempt="a payment is never pre-approved") == "accept"
+    assert chat.cards[0]["allow_session"] is True and chat.cards[0]["allow_permanent"] is False
+    assert chat.cards[0]["always_exempt"]
+    assert approval._permanent_approved == set()
+
+
+def test_consent_without_a_remember_key_is_refused():
+    from tools.approval_scope import UnscopedApproval
+
+    with pytest.raises(TypeError):
+        approval_prompt.request_elicitation_consent("Use the camera?", "server asks")
+    with pytest.raises(UnscopedApproval):
+        approval_prompt.request_elicitation_consent("Use the camera?", "server asks", remember_key="")

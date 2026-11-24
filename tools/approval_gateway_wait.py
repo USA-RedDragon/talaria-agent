@@ -217,7 +217,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     from tools import approval as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
-    approval_data = _name_subagent(approval_data)
+    from tools.approval_scope import normalized
+    approval_data = normalized(_name_subagent(approval_data))
     primary_key = approval_data.get("pattern_key", "")
     if surface == "gateway":
         surface = _ctx.gateway_approval_surface()

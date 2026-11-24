@@ -1,7 +1,7 @@
 """Invariants for the exec-approval template method on BasePlatformAdapter.
 
-The choice set (once / session / always / deny, minus the persistent tiers under a smart deny)
-used to be re-derived in every button adapter and needed three separate "same fix × N adapters"
+The choice set (once / session / always / deny; always is left out only for an always-exempt card, and a
+smart deny offers every choice) used to be re-derived in every button adapter and needed three separate "same fix × N adapters"
 sweeps. It now comes from one place; adapters only render it.
 """
 
@@ -46,9 +46,8 @@ class _Buttons(_Plain):
     [
         (True, True, False, ["once", "session", "always", "deny"]),
         (False, True, False, ["once", "session", "deny"]),
-        (True, False, False, ["once", "deny"]),          # no session tier → no permanent tier either
-        (True, True, True, ["once", "deny"]),            # smart deny: owner override is one-shot
-        (False, False, True, ["once", "deny"]),
+        (True, True, True, ["once", "session", "always", "deny"]),   # smart deny: every choice
+        (False, True, True, ["once", "session", "deny"]),
     ],
 )
 @pytest.mark.asyncio

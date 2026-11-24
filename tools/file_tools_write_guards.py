@@ -268,11 +268,12 @@ _NO_HUMAN = "requires approval but no interactive user or gateway is present to 
 def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
-    Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
-    allowlists): this gate is one-operation approval EVERY time, no persisted
-    scope, fail-closed without a human channel.
+    Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and the command allowlist): only a
+    person's answer on this card clears it, never yolo or auto-approve. The card offers once, this chat and
+    always for exactly these files (``protected_instruction_file:<files>``); fail-closed without a human channel.
     """
     targets = ", ".join(dict.fromkeys(reasons))
+    scope_key = "protected_instruction_file:" + ",".join(sorted(dict.fromkeys(reasons)))
     description = (
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
@@ -298,16 +299,17 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     # is registered for this session, or a background child's lease carries one
     # past its parent turn (#133514). One-operation only — no scope buttons.
     session_key = get_current_session_key()
+    if _approval.is_approved(session_key, scope_key):
+        return None
     notify_cb = _approval._gateway_notify_cb(session_key)
 
     if notify_cb is not None:
         approval_data = {
             "command": display,
-            "pattern_key": "protected_instruction_file",
-            "pattern_keys": ["protected_instruction_file"],
+            "pattern_key": scope_key,
+            "pattern_keys": [scope_key],
             "description": description,
-            "allow_permanent": False,
-            "allow_session": False}
+            "scope": f"writes to {targets}"}
         decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway")
         if decision.get("notify_failed"):
             return blocked.format(why="requires approval but the approval request could not be delivered.")
@@ -332,18 +334,18 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
         # dangerous-command CLI prompt in tools/approval.py.
-        hook_kwargs = dict(command=display, description=description, pattern_key="protected_instruction_file",
-                           pattern_keys=["protected_instruction_file"], session_key=session_key, surface="cli")
+        hook_kwargs = dict(command=display, description=description, pattern_key=scope_key,
+                           pattern_keys=[scope_key], session_key=session_key, surface="cli")
         _fire_approval_hook("pre_approval_request", **hook_kwargs)
         choice = prompt_dangerous_approval(
-            display, description, allow_permanent=False, allow_session=False, approval_callback=callback)
+            display, description, approval_callback=callback)
         _fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
         if choice == "cancelled":
             return blocked.format(why="approval prompt could not be delivered or was not answered "
                                       f"({getattr(choice, 'cause', 'no answer')}).")
         timed = choice == "timeout"
-    # Any tapped scope is a one-operation grant; nothing is persisted.
     if not timed and choice in {"once", "session", "always"}:
+        _approval._persist_choice(session_key, choice, [scope_key])
         return None
     return timed_out if timed else denied
 

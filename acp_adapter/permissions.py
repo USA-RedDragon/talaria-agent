@@ -34,19 +34,16 @@ def _build_permission_options(
     *, allow_permanent: bool, allow_session: bool = True, smart_denied: bool = False,
 ) -> list[PermissionOption]:
     """Return ACP options that match Hermes approval semantics."""
-    # A gate that re-asks every time (allow_session=False, e.g. protected
-    # agent-instruction writes) collapses to the same two options as a Smart
-    # DENY override — offering a scope Hermes discards would re-prompt every write.
-    # See #81887.
-    once_only = smart_denied or not allow_session
+    from tools.approval_scope import require
+    require({"pattern_key": "acp", "allow_session": allow_session, "allow_permanent": allow_permanent,
+             "always_exempt": "" if allow_permanent else "acp"})
     options = [PermissionOption(option_id="allow_once", kind="allow_once", name="Allow once")]
-    if not once_only:
-        # ACP has no session-scoped kind: closest persistent hint, Hermes semantics in the id.
-        options.append(PermissionOption(option_id="allow_session", kind="allow_always", name="Allow for session"))
-        if allow_permanent:
-            options.append(PermissionOption(option_id="allow_always", kind="allow_always", name="Allow always"))
+    # ACP has no session-scoped kind: closest persistent hint, Hermes semantics in the id.
+    options.append(PermissionOption(option_id="allow_session", kind="allow_always", name="Allow for session"))
+    if allow_permanent:
+        options.append(PermissionOption(option_id="allow_always", kind="allow_always", name="Allow always"))
     options.append(PermissionOption(option_id="deny", kind="reject_once", name="Deny"))
-    if not once_only and _permission_option_supports_kind("reject_always"):
+    if _permission_option_supports_kind("reject_always"):
         options.append(PermissionOption(option_id="deny_always", kind="reject_always", name="Deny always"))
     return options
 

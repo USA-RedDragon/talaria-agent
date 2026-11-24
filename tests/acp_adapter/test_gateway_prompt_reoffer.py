@@ -9,7 +9,7 @@ from acp_adapter.gateway_server import GatewayACPAgent
 from hermes_cli.gateway_client import GatewayClientError
 
 APPROVAL = {"kind": "approval", "prompt_id": "p-1", "execution_generation": 3, "command": "rm -r x",
-            "description": "remove", "choices": ["once", "deny"]}
+            "description": "remove", "choices": ["once", "session", "always", "deny"]}
 CLARIFY = {"kind": "clarify", "prompt_id": "q-1", "execution_generation": 3, "question": "Pick a color",
            "choices": ["blue", "green"], "multi_select": False}
 

@@ -84,14 +84,8 @@ class PendingControls:
         from gateway.run import _redact_approval_command
         with self.events.lock:
             prompt_id = data['request_id']
-            choices = ['once', 'deny']
-            if data.get('allow_session', True) and not data.get('smart_denied', False):
-                choices.append('session')
-            if data.get('allow_permanent', True) and not data.get('smart_denied', False):
-                choices.append('always')
-            if data.get('grant_source'):
-                # Smart approval: "Always allow code from this source in this chat" (a chat grant, never config).
-                choices.append('source')
+            from tools.approval_scope import offer
+            choices = offer({**data, 'pattern_key': data.get('pattern_key') or 'approval'})
             prompt = {'kind': 'approval', 'prompt_id': prompt_id,
                       'execution_generation': generation,
                       'command': _redact_approval_command(data.get('command', '')),
@@ -102,17 +96,16 @@ class PendingControls:
             for part in ('rule', 'reason'):  # the card's parts; ``description`` stays for older clients
                 if data.get(part):
                     prompt[part] = _redact_approval_command(str(data[part]))
-            if data.get('grant_source'):
-                prompt['grant_source'] = _redact_approval_command(str(data['grant_source']))
+            for part in ('grant_source', 'scope', 'always_exempt'):
+                if data.get(part):
+                    prompt[part] = _redact_approval_command(str(data[part]))
             if data.get('login_grant') is not None:
                 # A device plugin asks to use a saved login: a human-only card. ``device`` approves this one call
                 # (nothing is stored here); the hub signs and delivers the grant before it answers.
                 from tools.approval import sanitize_login_grant
                 prompt['login_grant'] = sanitize_login_grant(data['login_grant'])
-                prompt['choices'] = ['once', 'device', 'deny']
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
-                prompt['choices'] = ['once', 'deny']
             if timeout_s is not None:
                 prompt['timeout_s'] = timeout_s
             self.pending[prompt_id] = (route, prompt)

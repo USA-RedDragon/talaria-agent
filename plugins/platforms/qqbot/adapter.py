@@ -634,7 +634,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # Button decision → ``choice`` for tools.approval.resolve_gateway_approval. The
     # 3-button layout folds "session" into "always"; ``/approve session`` still works.
-    _APPROVAL_BUTTON_TO_CHOICE = {"allow-once": "once", "allow-always": "always", "deny": "deny"}
+    _APPROVAL_BUTTON_TO_CHOICE = {"allow-once": "once", "allow-session": "session", "allow-always": "always",
+                                  "deny": "deny"}
 
     @staticmethod
     def _parse_gateway_session_key(session_key: str) -> Optional[dict[str, str]]:

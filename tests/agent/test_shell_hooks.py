@@ -174,7 +174,7 @@ class TestCallbackSubprocess:
             return {"approved": False, "message": "denied by human"}
 
         monkeypatch.setattr("tools.approval.request_tool_approval", _gate)
-        assert plugins.resolve_pre_tool_block("terminal", {"command": "rm"}) == "denied by human"
+        assert plugins.resolve_pre_tool_block("terminal", {"command": "rm"}).startswith("denied by human")
         assert seen == [("terminal", "risky", "terminal:rm")]
 
     def test_matcher_regex_filters_callback(self, tmp_path, monkeypatch):
