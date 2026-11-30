@@ -289,6 +289,26 @@ def get_session_cwd(session_key: Optional[str]) -> Optional[str]:
         return _session_cwd.get(_qualify_task_key(str(session_key or "default")))
 
 
+def session_cwd_key(session_key: Optional[str], task_id: Optional[str]) -> Optional[str]:
+    """Key of the cwd record a terminal call reads and writes. A delegate child runs in a copy of its
+    parent's context, so its gateway session key is the parent's: it keys its own record by its task id,
+    which :func:`record_session_cwd` seeds from the parent's at spawn."""
+    from agent.delegation_context import is_delegated_child_context
+
+    if task_id and is_delegated_child_context():
+        return task_id
+    return session_key
+
+
+def get_task_session_cwd(task_id: Optional[str]) -> Optional[str]:
+    """The cwd record the terminal tool keeps for the agent running *task_id*, read in that agent's own
+    context (the gateway session key for a chat, the task id for a delegate child)."""
+    from tools.approval import get_current_session_key
+
+    key = session_cwd_key(get_current_session_key(default="") or (task_id or ""), task_id)
+    return get_session_cwd(key) or get_session_cwd(task_id)
+
+
 def clear_session_cwd(session_key: str) -> None:
     """Drop a session's cwd record (session teardown)."""
     with _session_cwd_lock:
@@ -1654,9 +1674,7 @@ def terminal_tool(
             # but its cwd is its own: seed_workspace records it under the child's task id, and
             # sibling children share the parent's key, so reading cwd by that key runs one child
             # in another's directory (its isolation worktree).
-            from agent.delegation_context import is_delegated_child_context
-
-            cwd_key = (task_id or session_key) if is_delegated_child_context() else session_key
+            cwd_key = session_cwd_key(session_key, task_id)
 
             # The supervised-gateway identity probe ends in a kernel process query
             # (psutil create_time) that has wedged for the better part of an hour on

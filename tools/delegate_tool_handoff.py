@@ -163,8 +163,8 @@ def _parent_snapshot(parent: Any) -> dict[str, Any]:
     if snap["enabled_toolsets"] is None and getattr(parent, "valid_tool_names", None):
         snap["valid_tool_names"] = sorted(parent.valid_tool_names)
     try:
-        from tools.terminal_tool import get_session_cwd
-        snap["cwd"] = get_session_cwd(getattr(parent, "_current_task_id", None))
+        from tools.terminal_tool import get_task_session_cwd
+        snap["cwd"] = get_task_session_cwd(getattr(parent, "_current_task_id", None))
     except Exception:
         snap["cwd"] = None
     return snap
