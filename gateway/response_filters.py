@@ -329,7 +329,8 @@ def display_metadata_for_event(event: Any) -> dict:
     ``title_preview`` (titler-only) a canonical admission committed for this exact event."""
     from gateway.session_display import admission_display
     preview = admission_display(event).get("title_preview")
-    return {**_producer_card(event), **({"title_preview": preview} if preview else {})}
+    digest = {"authorship": {"by": "hermes", "kind": "batch_header"}} if getattr(event, "_event_digest", None) else {}
+    return {**_producer_card(event), **({"title_preview": preview} if preview else {}), **digest}
 
 
 def persisted_user_metadata_for_event(event: Any) -> dict:

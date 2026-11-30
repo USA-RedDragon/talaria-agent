@@ -2410,6 +2410,12 @@ DEFAULT_CONFIG = {
         # A background subagent's result that arrives while its local session's turn runs rides that turn's next
         # tool result instead of waiting behind the turn; it goes back to the queue when no tool result takes it.
         "mid_turn_subagent_results": False,
+        # Background events (process notices, watch hits, subagent results, agent messages, /goal continuations)
+        # queued behind a running turn run as ONE digest turn at its boundary instead of one turn each; a
+        # person's message is never merged into it. An idle chat waits the debounce window (seconds) for the
+        # rest of a burst before starting the digest. false = one turn per event.
+        "busy_event_digest": True,
+        "busy_event_digest_debounce_s": 2.0,
         # A model pick settles the pick still stored for its session (made while a turn ran, or asked at the
         # turn boundary): one that is asked replaces it, one that is refused or resets to the default clears
         # it, and the confirm token of a replaced or cleared pick is refused. false = the stored pick stays.

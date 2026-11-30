@@ -42,7 +42,7 @@ class _Gateway:
             home.mkdir(parents=True, exist_ok=True, mode=0o700)
             (home / 'config.yaml').write_text(json.dumps({'model': {
                 'default': f'{name}-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1',
-                'api_key': 'loopback-only'}}))
+                'api_key': 'loopback-only'}, 'sessions': {'busy_event_digest': False}}))
         monkeypatch.setattr(Path, 'home', lambda: tmp_path)
         monkeypatch.setenv('HERMES_HOME', str(root))
         self.turns, self.gate = [], None

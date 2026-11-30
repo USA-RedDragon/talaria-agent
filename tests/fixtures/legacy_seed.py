@@ -81,3 +81,8 @@ def begin_turn_carry(store, *, epoch, record):
 
 def turn_carry_record(store):
     return store.runtime.turn_carry_record()
+
+
+def list_session_admissions(store, *, session_id, pending_only=True):
+    from gateway.session_authority import admission_row
+    return [admission_row(r) for r in store.admissions.list(session_id=session_id, pending_only=pending_only)]

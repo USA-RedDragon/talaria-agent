@@ -33,6 +33,8 @@ async def headless(tmp_path, monkeypatch, api_store):
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.chdir(tmp_path)  # symbolic profile_id is a relative home: its seeded SOUL.md stays in tmp_path
+    # Each delivery is checked as its own turn: no busy-event digest.
+    (tmp_path / 'config.yaml').write_text('sessions:\n  busy_event_digest: false\n')
     # A following Bot Chat reads the profile config by path.
     monkeypatch.setattr(run, '_load_gateway_config',
                         lambda *_path: {'platform_toolsets': {'cli': []}, 'model': {'default': 'fixture'}})

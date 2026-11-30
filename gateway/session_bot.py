@@ -414,7 +414,10 @@ def _admission_outcome(authority, admission_id, fallback=None):
     if row is None:
         return _expired_outcome(authority, fallback)
     from gateway.session_results import admission_result
-    saved = admission_result(store, admission_id)
+    if row.status == 'terminal' and row.outcome == 'steered':
+        # Handed to a running claim (a busy event digest, a queued steer): that claim's reply is its reply.
+        row = _steer_carrier(store, row) or row
+    saved = admission_result(store, row.admission_id)
     if saved is not None and row.status != 'terminal':
         # The settlement committed (from its worker thread) between these two reads. Its result and
         # terminal outcome commit together, so re-read the row: the stale ``started`` row has no
@@ -443,6 +446,14 @@ def _admission_outcome(authority, admission_id, fallback=None):
     elif fallback is not None and fallback.get('status') in {'settled', 'failed'}:
         status = fallback['status']
     return status, reply
+
+
+def _steer_carrier(store, row):
+    """The settled claim a ``steered`` admission was handed to: same target, owner epoch and generation."""
+    return next((other for other in store.admissions.list(session_id=row.target_session_id, pending_only=False)
+                 if other.owner_epoch == row.owner_epoch and other.generation == row.generation
+                 and other.status == 'terminal' and other.outcome in ('completed', 'interrupted', 'failed')
+                 and other.admission_id != row.admission_id), None)
 
 
 def _expired_outcome(authority, record):

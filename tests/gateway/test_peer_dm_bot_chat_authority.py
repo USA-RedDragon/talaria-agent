@@ -33,6 +33,8 @@ async def peer(tmp_path, monkeypatch, api_store):
     from gateway.session_local_title import title_new_session
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    # The peer waits for this DM's own reply: no busy-event debounce before an idle chat claims it.
+    (tmp_path / 'config.yaml').write_text('sessions:\n  busy_event_digest_debounce_s: 0\n')
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
     monkeypatch.setattr('tools.bot_mode_dm._LIVE_WAIT_SECONDS', 2.0)
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())

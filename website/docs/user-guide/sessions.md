@@ -1299,6 +1299,20 @@ or is stopped first, the result goes back to its place in the queue and runs
 or is noted after the turn as before. Only a result dispatched from the same
 conversation is handed over; an idle session is unchanged.
 
+**Background events while a chat is busy.** Process completions and watch
+hits, background subagent results, agent messages and `/goal` continuations
+that queue up behind a running turn run as one digest turn when it ends,
+instead of one turn each. The digest lists every event in arrival order under a
+short `source · id` line with its full text. A message you send is never
+merged into a digest or moved behind events that arrived after it. When the
+chat is idle, the first event waits a short window for the rest of a burst:
+
+```yaml
+sessions:
+  busy_event_digest: true            # false: one turn per event
+  busy_event_digest_debounce_s: 2.0  # 0: start at once
+```
+
 **Stale model picks.** A model pick made while a turn runs is kept until the
 turn ends. If its target is guarded (cost, data policy or a large context), it
 is then asked and stays stored, and a viewer that attaches later is asked

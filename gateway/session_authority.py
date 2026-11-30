@@ -1484,6 +1484,8 @@ class SessionAuthority:
     async def _drain(self, ref):
         from gateway.session_managed_worker import ManagedExecutionUnknown
         live = self.sessions[ref.session_id]
+        from gateway.session_event_digest import absorb_followers, await_burst
+        await await_burst(self, ref, live)
         while True:
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:
@@ -1515,6 +1517,7 @@ class SessionAuthority:
                 return
             admission_id = row['admission_id']
             from gateway.run_plugin_injection import admission_turn_scope
+            row = await absorb_followers(self, ref, live, row)
             try:
                 with admission_turn_scope(self, ref, live, row):
                     response, outcome = await self._execute_claimed(ref, live, row)

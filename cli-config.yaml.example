@@ -1156,6 +1156,12 @@ hosted_rooms:
 # tool is cut short). When the turn makes no further tool call, the result
 # runs or is noted after the turn as before.
 #
+# Background events (process completions and watch hits, subagent results,
+# agent messages, /goal continuations) queued behind a running turn run as ONE
+# digest turn at its boundary (busy_event_digest, default true); a person's
+# message is never merged into it. An idle chat waits
+# busy_event_digest_debounce_s for the rest of a burst first.
+#
 # A model pick made while a turn runs waits for the turn boundary, where a
 # guarded one (cost, data policy, large context) is asked and stays stored.
 # newest_pick_supersedes: true lets a later pick settle it: a later pick that
@@ -1183,6 +1189,8 @@ hosted_rooms:
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
 #   mid_turn_subagent_results: false
+#   busy_event_digest: true
+#   busy_event_digest_debounce_s: 2.0
 #   newest_pick_supersedes: false
 #   reclaim_orphaned_turn_leases: false
 #   acp_list_sources: [acp]
