@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import shlex
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,10 +36,50 @@ class JobTable:
     """What the session tree started: process ids with their PIDs and commands, and subagent ids."""
     processes: dict = field(default_factory=dict)   # proc id -> {"pid": int | None, "command": str}
     subagents: set = field(default_factory=set)
+    started_pids: set = field(default_factory=set)   # PIDs the session's own commands printed (``echo $!``)
+    made_dirs: dict = field(default_factory=dict)    # created dir -> True when the command proves it was new
+    made_files: dict = field(default_factory=dict)   # file the tree wrote (write_file, a heredoc) -> True
+    env: dict = field(default_factory=dict)          # variables the session's own commands exported
 
     def pids(self) -> dict:
         """PID -> process id, for the processes whose PID the harness recorded."""
         return {p["pid"]: proc for proc, p in self.processes.items() if isinstance(p.get("pid"), int) and p["pid"] > 1}
+
+    def own_pids(self) -> dict:
+        """PID -> {"id", "command"} for every recorded PID and every live descendant of one."""
+        out = {pid: {"id": proc, "command": self.processes[proc].get("command", "")[:200]}
+               for pid, proc in self.pids().items()}
+        out.update({pid: {"id": "echo $!", "command": ""} for pid in self.started_pids if pid > 1 and pid not in out})
+        if out:
+            kids = _proc_children()
+            todo = [pid for pid in out if not self.processes.get(out[pid]["id"], {}).get("exited")]
+            while todo:
+                parent = todo.pop()
+                for child in kids.get(parent, ()):
+                    if child > 1 and child not in out:
+                        out[child] = {"id": f"child of {parent}", "command": ""}
+                        todo.append(child)
+        return out
+
+
+def _proc_children() -> dict:
+    """PID -> child PIDs of every live process (from /proc)."""
+    kids: dict = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return kids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as fh:
+                data = fh.read().decode("utf-8", "replace")
+            ppid = int(data[data.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(name))
+    return kids
 
 
 def owner_ids(agent) -> set[str]:
@@ -83,7 +125,8 @@ def _registry_processes(owners: set[str]) -> dict:
             sessions = list(reg._running.values()) + list(reg._finished.values())
         for s in sessions:
             if str(getattr(s, "owner_task_id", "") or "") in owners:
-                out[s.id] = {"pid": getattr(s, "pid", None), "command": str(getattr(s, "command", "") or "")}
+                out[s.id] = {"pid": getattr(s, "pid", None), "command": str(getattr(s, "command", "") or ""),
+                             "exited": bool(getattr(s, "exited", False))}
     except Exception as exc:
         logger.debug("own jobs: process registry unreadable: %s", exc)
     return out
@@ -148,6 +191,10 @@ def _transcript_jobs(messages: list | None, table: JobTable) -> None:
             value = _json(results[cid])
             if not isinstance(value, dict):
                 continue
+            if name == "terminal" and not args.get("background"):
+                _record_command(args, value, table)
+            elif name == "write_file":
+                _record_write(args, value, table)
             if name == "terminal" and args.get("background"):
                 sid = value.get("session_id")
                 if isinstance(sid, str) and sid.startswith("proc_"):
@@ -164,17 +211,277 @@ def _transcript_jobs(messages: list | None, table: JobTable) -> None:
                                                                           "command": str(handed.get("command") or "")})
 
 
-def job_table(agent, messages: list | None) -> JobTable:
+_LEDGERS: "OrderedDict[str, JobTable]" = OrderedDict()
+_LEDGER_LOCK = threading.Lock()
+_MAX_LEDGERS, _MAX_ENTRIES = 64, 4000
+
+
+def _tree_key(agent) -> str:
+    for attr in ("_approval_review_root_session", "session_id"):
+        value = getattr(agent, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _owner_key(agent) -> str:
+    for attr in ("_current_task_id", "session_id"):
+        value = getattr(agent, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def record_tree(agent, args: dict, raw_result: Any, tool: str = "terminal") -> None:
+    """Called after a ``terminal`` or ``write_file`` call ran: what it proved (PIDs, directories made, files
+    written) goes into the ledger of the chat's whole delegation tree, so the parent sees what a subagent made
+    and the reverse."""
+    key = _tree_key(agent) if agent is not None else ""
+    value = _json(raw_result)
+    if not key or not isinstance(args, dict) or not isinstance(value, dict):
+        return
+    owner = _owner_key(agent)
+    with _LEDGER_LOCK:
+        ledger = _LEDGERS.pop(key, None) or JobTable()
+        _LEDGERS[key] = ledger
+        while len(_LEDGERS) > _MAX_LEDGERS:
+            _LEDGERS.popitem(last=False)
+        scratch = JobTable(env=dict(ledger.env.get(owner) or {}))
+        if tool == "write_file":
+            _record_write(args, value, scratch)
+        elif args.get("background"):
+            pid = value.get("pid")
+            if isinstance(pid, int) and pid > 1:
+                scratch.started_pids.add(pid)
+        else:
+            _record_command(args, value, scratch)
+        if len(ledger.made_dirs) < _MAX_ENTRIES:
+            for path, provable in scratch.made_dirs.items():
+                ledger.made_dirs[path] = ledger.made_dirs.get(path, False) or provable
+        if len(ledger.started_pids) < _MAX_ENTRIES:
+            ledger.started_pids |= scratch.started_pids
+        if len(ledger.made_files) < _MAX_ENTRIES:
+            ledger.made_files.update(scratch.made_files)
+        if tool != "write_file":
+            ledger.env[owner] = scratch.env
+
+
+def _merge_ledger(table: JobTable, agent) -> None:
+    key = _tree_key(agent) if agent is not None else ""
+    with _LEDGER_LOCK:
+        ledger = _LEDGERS.get(key)
+        if ledger is None:
+            return
+        table.started_pids |= ledger.started_pids
+        for path, provable in ledger.made_dirs.items():
+            table.made_dirs[path] = table.made_dirs.get(path, False) or provable
+        table.made_files.update(ledger.made_files)
+        env = ledger.env.get(_owner_key(agent)) or {}
+    for k, v in env.items():
+        table.env.setdefault(k, v)
+
+
+def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     """The session tree's process table: this agent's processes and its live subagents' (registry), plus the
-    harness records in its own transcript."""
+    harness records in its own transcript. With ``root`` the root chat's transcript counts too, so the
+    processes of finished sibling lanes the root dispatched do."""
     table = JobTable()
     if agent is not None:
         owners = owner_ids(agent)
         child_owners, child_ids = _descendant_owners(agent)
         table.processes.update(_registry_processes(owners | child_owners))
         table.subagents |= child_ids
+    if root and agent is not None:
+        try:
+            from tools import approval_automode
+            root_messages = approval_automode.root_messages_of(agent)
+            if isinstance(root_messages, list):
+                _transcript_jobs(root_messages, table)
+        except Exception as exc:
+            logger.debug("own jobs: root transcript unreadable: %s", exc)
     _transcript_jobs(messages, table)
+    if agent is not None:
+        _merge_ledger(table, agent)
+    if agent is not None and table.subagents:
+        for proc, info in _registry_processes(set(table.subagents)).items():
+            table.processes.setdefault(proc, info)
     return table
+
+
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+
+
+def _lex(command: str) -> list[tuple[str, list[str]]] | None:
+    """``[(operator before, words)]`` of a shell command, split on ``; && || |``; None when it cannot be split."""
+    try:
+        lexer = shlex.shlex(_HARMLESS_REDIRECT.sub(" ", command).replace("\n", " ; "), posix=True, punctuation_chars="|&;")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    out: list[tuple[str, list[str]]] = []
+    op, seg = ";", []
+    for tok in tokens + [";"]:
+        if tok and set(tok) <= set("|&;"):
+            if seg:
+                out.append((op, seg))
+            op, seg = tok, []
+        else:
+            seg.append(tok)
+    return out
+
+
+def _expand(word: str, env: dict, cwd: str | None) -> str | None:
+    """An absolute, normalized path for ``word`` ($VAR, ${VAR} and ~ from ``env``), or None when unknown."""
+    if word == "~" or word.startswith("~/"):
+        home = env.get("HOME")
+        if not home:
+            return None
+        word = home + word[1:]
+    elif word.startswith("~"):
+        return None
+    missing = []
+
+    def sub(m):
+        value = env.get(m.group(1) or m.group(2))
+        if value is None:
+            missing.append(1)
+            return ""
+        return value
+
+    word = re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", sub, word)
+    if missing or "$" in word or "`" in word:
+        return None
+    if not os.path.isabs(word):
+        if not cwd:
+            return None
+        word = os.path.join(cwd, word)
+    return os.path.normpath(word)
+
+
+def _base_env(table: JobTable | None = None) -> dict:
+    env = {k: os.environ[k] for k in ("HOME", "TMPDIR") if os.environ.get(k)}
+    if table is not None:
+        env.update(table.env)
+    return env
+
+
+_HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_HEREDOC_TARGET = re.compile(r"(?:^|[;&|(]|\s)(?:cat\b[^;&|\n]*?>>?[ \t]*|tee(?:[ \t]+-a)?[ \t]+)([^\s;&|<>]+)")
+
+
+def _strip_heredocs(command: str) -> tuple[str, list[str]]:
+    """``command`` without its heredoc bodies (file content, never commands that ran), and the files the heredocs
+    were written to with ``cat > f <<EOF`` or ``tee f <<EOF``."""
+    lines = command.split("\n")
+    out: list[str] = []
+    targets: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        found = list(_HEREDOC.finditer(line))
+        out.append(_HEREDOC.sub(" ", line) if found else line)
+        i += 1
+        for m in found:
+            target = _HEREDOC_TARGET.search(line)
+            if target:
+                targets.append(target.group(1).strip("'\""))
+            while i < len(lines) and (lines[i].lstrip("\t") if m.group(1) else lines[i]) != m.group(3):
+                i += 1
+            i += 1
+    return "\n".join(out), targets
+
+
+def _write_target(prog: str, words: list[str]) -> str | None:
+    if prog == "tee":
+        rest = [w for w in words if not w.startswith("-")]
+        return rest[0] if len(rest) == 1 else None
+    for i, w in enumerate(words):
+        if w in (">", ">>") and i + 1 < len(words):
+            return words[i + 1]
+        if w.startswith(">") and w.lstrip(">"):
+            return w.lstrip(">")
+    return None
+
+
+def _record_write(args: dict, result: dict, table: JobTable) -> None:
+    """A ``write_file`` call that succeeded: the file is the tree's own."""
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip() or result.get("error") or "bytes_written" not in result:
+        return
+    full = _expand(path.strip(), _base_env(table), None)
+    if full:
+        table.made_files[full] = True
+
+
+def _record_command(args: dict, result: dict, table: JobTable) -> None:
+    """What a finished foreground ``terminal`` call proves: the PID ``echo $!`` printed, the directories
+    ``mkdir`` and ``mktemp -d`` made. Only a call that exited 0 counts, and never a step after ``||``."""
+    command = str(args.get("command") or "")
+    if result.get("exit_code") != 0 or not command.strip():
+        return
+    output = str(result.get("output") or "")
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    if "$!" in command and lines and all(ln.isdigit() for ln in lines):
+        table.started_pids.update(int(ln) for ln in lines if int(ln) > 1)
+    command, written = _strip_heredocs(command)
+    segs = _lex(command)
+    if segs is None:
+        return
+    workdir = args.get("workdir")
+    cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
+    env = _base_env(table)
+    if len(segs) == 1 and os.path.basename(segs[0][1][0]) == "mktemp" and "-d" in segs[0][1] and len(lines) == 1:
+        made = _expand(lines[0], env, None) if os.path.isabs(lines[0]) else None
+        if made:
+            table.made_dirs[made] = True
+        return
+    for op, seg in segs:
+        if op == "||":
+            continue
+        local = dict(env)
+        words = list(seg)
+        exported = bool(words) and words[0] == "export"
+        if exported:
+            words = words[1:]
+        assigned = []
+        while words and _ASSIGN.match(words[0]):
+            name, value = _ASSIGN.match(words[0]).groups()
+            assigned.append((name, _expand(value, env, None) if value.startswith(("~", "$", "/")) else value))
+            words = words[1:]
+        if not words or exported:
+            for name, value in assigned:
+                if value is None:
+                    env.pop(name, None)
+                else:
+                    env[name] = value
+            continue
+        local.update({n: v for n, v in assigned if v is not None})
+        prog = os.path.basename(words[0])
+        if prog == "cd" and len(words) == 2:
+            cwd = _expand(words[1], local, cwd)
+        elif prog in ("cat", "tee") and written:
+            target = _write_target(prog, words[1:])
+            made = _expand(target, local, cwd) if target in written else None
+            if made:
+                table.made_files[made] = True
+        elif prog == "mkdir":
+            parents, skip = False, False
+            paths = []
+            for w in words[1:]:
+                if skip:
+                    skip = False
+                elif w in ("-m", "--mode"):
+                    skip = True
+                elif w.startswith("-"):
+                    parents = parents or w == "--parents" or (not w.startswith("--") and "p" in w)
+                else:
+                    paths.append(w)
+            for w in paths:
+                made = _expand(w, local, cwd)
+                if made:
+                    table.made_dirs[made] = table.made_dirs.get(made, False) or not parents
+    table.env.update(env)
 
 
 def _resolve_process(ref: str, table: JobTable) -> str | None:
@@ -252,6 +559,10 @@ def kill_pids(command: str) -> list[int] | None:
             seg.append(tok)
     pids: list[int] = []
     for seg in segments:
+        if seg[:2] == ["sudo", "-n"]:
+            seg = seg[2:]
+        if not seg:
+            return None
         prog = os.path.basename(seg[0])
         if prog == "kill":
             found = _kill_args(seg[1:])
@@ -267,6 +578,239 @@ def kill_pids(command: str) -> list[int] | None:
         else:
             return None
     return pids or None
+
+
+_GDB_EX = re.compile(r"(?:bt|backtrace|where)(?: full| \d+)?|thread apply all (?:bt|backtrace)(?: full)?|"
+                     r"info [a-z]+(?: [a-z]+)?|detach|quit|set (?:pagination|confirm|width|height) \S+|"
+                     r"thread \d+|frame \d+")
+_DEBUG_VALUE_OPTS = {
+    "perf": {"-o", "--output", "-e", "--event", "-F", "--freq", "-c", "--count", "-m", "--mmap-pages", "-p", "--pid",
+             "-t", "--tid", "-C", "--cpu", "--call-graph", "-r", "--realtime", "-I", "--interval-print", "-D"},
+    "strace": {"-o", "--output", "-e", "--trace", "-s", "--string-limit", "-p", "-P", "--trace-path", "-S", "-O"},
+}
+
+
+def _writes_only_home(path: str) -> bool:
+    if path == "/dev/null":
+        return True
+    home = _base_env().get("HOME")
+    full = _expand(path, _base_env(), None)
+    return bool(home and full and full.startswith(home.rstrip("/") + "/"))
+
+
+def _debug_pids(command: str) -> list[int] | None:
+    """The PIDs of ``[timeout N] sudo -n gdb|perf|strace -p <pid>`` (attach only, no scripts, no program to
+    run, output only to /dev/null or under $HOME), optionally piped into read-only filters, else None."""
+    from tools.approval_automode import is_read_only_command
+    if not isinstance(command, str) or not command.strip() or _SHELL_META.search(_HARMLESS_REDIRECT.sub(" ", command)):
+        return None
+    segs = _lex(command)
+    if not segs:
+        return None
+    pids: list[int] = []
+    for i, (op, seg) in enumerate(segs):
+        if i and op == "|":
+            if not is_read_only_command(shlex.join(seg)):
+                return None
+            continue
+        words = list(seg)
+        if words[0] == "timeout" and len(words) > 2 and re.fullmatch(r"\d+[smh]?", words[1]):
+            words = words[2:]
+        if words[:2] != ["sudo", "-n"] or len(words) < 3:
+            if len(seg) and (os.path.basename(seg[0]) in ("true", ":") or is_read_only_command(shlex.join(seg))):
+                continue
+            return None
+        words = words[2:]
+        prog = os.path.basename(words[0])
+        found = _tool_pids(prog, words[1:])
+        if not found:
+            return None
+        pids.extend(found)
+    return pids or None
+
+
+def _tool_pids(prog: str, args: list[str]) -> list[int] | None:
+    pids: list[int] = []
+    if prog == "gdb":
+        i = 0
+        while i < len(args):
+            w = args[i]
+            if w in ("-batch", "--batch", "-q", "-quiet", "--quiet", "-nx", "--nx", "-n"):
+                i += 1
+            elif w in ("-p", "--pid") and i + 1 < len(args) and args[i + 1].isdigit():
+                pids.append(int(args[i + 1]))
+                i += 2
+            elif w in ("-ex", "--eval-command", "-eval-command") and i + 1 < len(args) and _GDB_EX.fullmatch(args[i + 1].strip()):
+                i += 2
+            else:
+                return None
+        return pids or None
+    if prog == "perf":
+        if not args or args[0] not in ("record", "stat", "top", "trace"):
+            return None
+        rest = args[1:]
+    elif prog in ("strace", "ltrace"):
+        rest = args
+        prog = "strace"
+    else:
+        return None
+    values = _DEBUG_VALUE_OPTS[prog if prog in _DEBUG_VALUE_OPTS else "strace"]
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if "inject" in w or "fault" in w or w == "--":
+            return None
+        if not w.startswith("-"):
+            return None
+        if w in ("-p", "--pid"):
+            if i + 1 >= len(rest) or not re.fullmatch(r"\d+(?:,\d+)*", rest[i + 1]):
+                return None
+            pids.extend(int(x) for x in rest[i + 1].split(","))
+            i += 2
+        elif w in values:
+            if i + 1 >= len(rest) or "inject" in rest[i + 1] or "fault" in rest[i + 1]:
+                return None
+            if w in ("-o", "--output") and not _writes_only_home(rest[i + 1]):
+                return None
+            i += 2
+        else:
+            i += 1
+    return pids or None
+
+
+def _rm_targets(command: str, table: JobTable, workdir) -> list[str] | None:
+    """The absolute paths of a command made only of ``rm -r[f]`` (no globs) and harmless steps, else None."""
+    from tools.approval_automode import is_read_only_command
+    if not isinstance(command, str) or not command.strip() or _SHELL_META.search(_HARMLESS_REDIRECT.sub(" ", command)):
+        return None
+    segs = _lex(command)
+    if not segs:
+        return None
+    env = _base_env(table)
+    cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
+    out: list[str] = []
+    for op, seg in segs:
+        if op == "|":
+            return None
+        words = list(seg)
+        if os.path.basename(words[0]) != "rm":
+            if os.path.basename(words[0]) in ("true", ":") or is_read_only_command(shlex.join(words)):
+                continue
+            return None
+        recursive, ended, paths = False, False, []
+        for w in words[1:]:
+            if not ended and w == "--":
+                ended = True
+            elif not ended and w.startswith("--"):
+                if w == "--recursive":
+                    recursive = True
+                elif w not in ("--force", "--verbose", "--dir"):
+                    return None
+            elif not ended and w.startswith("-") and len(w) > 1:
+                if not re.fullmatch(r"-[rRfvd]+", w):
+                    return None
+                recursive = recursive or bool(set(w) & set("rR"))
+            else:
+                paths.append(w)
+        if not recursive or not paths:
+            return None
+        for w in paths:
+            if any(c in w for c in "*?[{"):
+                return None
+            path = _expand(w, env, cwd)
+            if path is None:
+                return None
+            out.append(path)
+    return out or None
+
+
+def _protected(path: str, provable: bool) -> bool:
+    home = _base_env().get("HOME") or ""
+    home = os.path.realpath(home) if home else ""
+    path = os.path.realpath(path)
+    if path == "/" or (home and (path == home or home.startswith(path.rstrip("/") + "/"))):
+        return True
+    if not provable and os.path.dirname(path) in ("/", home):
+        return True
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def _own_dir(path: str, table: JobTable) -> bool:
+    """True when ``path`` is a directory this session tree made, or lies inside one."""
+    real = os.path.realpath(path)
+    if _protected(real, True):
+        return False
+    for made, provable in table.made_dirs.items():
+        if path != made and not path.startswith(made.rstrip("/") + "/"):
+            continue
+        real_made = os.path.realpath(made)
+        if (real == real_made or real.startswith(real_made + "/")) and not _protected(real_made, provable):
+            return True
+    return False
+
+
+_SCRIPT_SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+
+
+def _script_of(command: str, env: dict, workdir) -> str | None:
+    """The script of ``[cd <dir> &&] [bash|sh|zsh|dash [-eux]] <script> [args]`` piped only into read-only
+    filters, as an absolute path; None for any other command."""
+    from tools.approval_automode import is_read_only_command
+    if not isinstance(command, str) or not command.strip() or _SHELL_META.search(_HARMLESS_REDIRECT.sub(" ", command)):
+        return None
+    segs = _lex(command)
+    if not segs:
+        return None
+    cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
+    script = None
+    for op, seg in segs:
+        words = list(seg)
+        if script is not None:
+            if op != "|" or not is_read_only_command(shlex.join(words)):
+                return None
+            continue
+        if op not in (";", "&&"):
+            return None
+        if words[0] == "cd" and len(words) == 2:
+            cwd = _expand(words[1], env, cwd)
+            if cwd is None:
+                return None
+            continue
+        if words[0] in _SCRIPT_SHELLS or (os.path.basename(words[0]) in _SCRIPT_SHELLS
+                                          and os.path.dirname(words[0]) in ("/bin", "/usr/bin")):
+            i = 1
+            while i < len(words) and re.fullmatch(r"-[euxv]+", words[i]):
+                i += 1
+            if i >= len(words) or words[i].startswith("-"):
+                return None
+            path = words[i]
+        elif "/" in words[0] and os.path.basename(words[0]) not in _SCRIPT_SHELLS:
+            path = words[0]
+        else:
+            return None
+        script = _expand(path, env, cwd)
+        if script is None:
+            return None
+    return script
+
+
+def own_script(command: str, agent=None, messages: list | None = None, workdir=None,
+               fetched: list | tuple = ()) -> str | None:
+    """The script ``command`` runs when the chat's delegation tree wrote that file itself (write_file, a heredoc;
+    any agent of the tree) and the command does nothing else (:func:`_script_of`). A file the session cloned,
+    unpacked or downloaded (``fetched``) never counts. Only for when the judge could not answer."""
+    probe = job_table(agent, messages)
+    script = _script_of(command, _base_env(probe), workdir)
+    if script is None:
+        return None
+    for path in fetched or ():
+        if isinstance(path, str) and (script == path or script.startswith(path.rstrip("/") + "/")):
+            return None
+    if script not in probe.made_files:
+        probe = job_table(agent, messages, root=True)
+        if script not in probe.made_files:
+            return None
+    return script
 
 
 @dataclass
@@ -298,16 +842,31 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
             return JobCheck(True, [{"id": ref.strip()}])
         return JobCheck(False, fact=f"{ref.strip()} is not a subagent this agent started in this session")
     if tool_name == "terminal" and not args.get("background"):
-        pids = kill_pids(str(args.get("command") or ""))
+        command = str(args.get("command") or "")
+        pids = kill_pids(command)
         if pids is None:
+            pids = _debug_pids(command)
+        if pids is not None:
+            table = job_table(agent, messages)
+            by_pid = table.own_pids()
+            if any(p not in by_pid for p in pids):
+                table = job_table(agent, messages, root=True)
+                by_pid = table.own_pids()
+            missing = [p for p in pids if p not in by_pid]
+            if not missing:
+                return JobCheck(True, [{"pid": p, **by_pid[p]} for p in pids])
+            return JobCheck(False, fact="PID " + ", ".join(str(p) for p in missing)
+                            + (" is" if len(missing) == 1 else " are")
+                            + " not a process this agent or its subagents started in this session")
+        probe = job_table(agent, messages)
+        targets = _rm_targets(command, probe, args.get("workdir"))
+        if targets is None:
             return None
-        table = job_table(agent, messages)
-        by_pid = table.pids()
-        missing = [p for p in pids if p not in by_pid]
-        if not missing:
-            return JobCheck(True, [{"pid": p, "id": by_pid[p], "command": table.processes[by_pid[p]].get("command", "")[:200]}
-                                   for p in pids])
-        return JobCheck(False, fact="PID " + ", ".join(str(p) for p in missing)
-                        + (" is" if len(missing) == 1 else " are")
-                        + " not a process this agent or its subagents started in this session")
+        if not all(_own_dir(t, probe) for t in targets):
+            probe = job_table(agent, messages, root=True)
+        foreign = [t for t in targets if not _own_dir(t, probe)]
+        if not foreign:
+            return JobCheck(True, [{"path": t} for t in targets])
+        return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
+                        "created in this session")
     return None

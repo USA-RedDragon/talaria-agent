@@ -3311,12 +3311,17 @@ With `approvals.smart_provenance: true` (and `mode: smart`), smart approval revi
 
 The review has two stages: a one-token check that errs toward blocking (`smart_fast_model`), and, only for its blocks, a reasoning check that applies exceptions and user intent (`smart_model`). A block names its rule, for example `Smart approval rule "Git Destructive": force push to main would drop a teammate's commit`; the agent gets that text and, when someone can answer, the approval card offers a one-time override. A reviewer reply that cannot be read never allows the action.
 
+When no review model answers (it timed out or every route failed), the review still does not ask at once for what the chat's own agents can be tied to: running a script the chat or one of its subagents wrote itself (with `write_file` or a heredoc), and nothing else, passes, and so does running code from a source the user allowed in this chat. Everything else goes to the approval card.
+
 ```yaml
 approvals:
   mode: smart
   smart_provenance: true
   smart_fast_model: ""     # empty = auxiliary.approval; or {provider, model, base_url}
   smart_model: ""
+  smart_fast_route: haiku  # a delegation.backends.model_map.options name; wins over smart_fast_model when it exists
+  smart_route: ""          # the same for stage 2; "" = smart_model
+  smart_transcript_chars: 24000  # the most transcript text one review sends, whatever the chat's length
   smart_rules:
     environment:
       - "**Trusted internal domains**: git.example.com"

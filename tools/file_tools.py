@@ -1445,11 +1445,18 @@ def _handle_write_file(args, **kw):
         )
     from hermes_cli.observability.shared_metrics_harness import record_file_edit
 
-    return record_file_edit("write_file", "whole_file", lambda: _owned(kw.get("session_id") or tid, write_file_tool,
+    result = record_file_edit("write_file", "whole_file", lambda: _owned(kw.get("session_id") or tid, write_file_tool,
         path=args["path"], content=args["content"], task_id=tid,
         cross_profile=bool(args.get("cross_profile", False)),
         session_id=kw.get("session_id"),
     ))
+    try:
+        from tools import approval_automode, approval_own_jobs
+        approval_own_jobs.record_tree(approval_automode._current_agent(), {"path": args["path"]}, result,
+                                      tool="write_file")
+    except Exception:
+        logger.debug("own jobs: tree record failed", exc_info=True)
+    return result
 
 
 def _owned(owner: str, fn, **call_kwargs):

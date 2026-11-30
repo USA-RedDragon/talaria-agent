@@ -1731,6 +1731,12 @@ DEFAULT_CONFIG = {
         # task's provider, or {provider, model, base_url}. Empty uses auxiliary.approval.
         "smart_fast_model": "",
         "smart_model": "",
+        # A delegation.backends.model_map.options name each stage runs on instead, when that option exists
+        # (stage 1 defaults to the small fast "haiku" route; "" uses smart_fast_model / smart_model).
+        "smart_fast_route": "haiku",
+        "smart_route": "",
+        # The most transcript text one review sends the judge, whatever the chat's length.
+        "smart_transcript_chars": 24000,
         # Extra rules: {hard_block: [...], soft_block: [...], allow: [...], environment: [...]}; each rule
         # is {name, must_name, text} or "Name: text".
         "smart_rules": {},

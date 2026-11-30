@@ -1876,7 +1876,7 @@ def _handle_terminal(args, **kw):
             )
     if heartbeat:
         notify_on_complete = True  # the heartbeat rides the completion delivery path
-    return terminal_tool(
+    result = terminal_tool(
         command=args.get("command"),
         background=args.get("background", False),
         timeout=args.get("timeout"),
@@ -1889,6 +1889,12 @@ def _handle_terminal(args, **kw):
         heartbeat=heartbeat,
         persist_on_release=persist_on_release,
     )
+    try:
+        from tools import approval_automode, approval_own_jobs
+        approval_own_jobs.record_tree(approval_automode._current_agent(), args, result)
+    except Exception:
+        logger.debug("own jobs: tree record failed", exc_info=True)
+    return result
 
 
 def _terminal_deadline_floor(args: dict) -> float | None:

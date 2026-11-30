@@ -1076,12 +1076,97 @@ class ReviewInput:
     fetch_urls: list = field(default_factory=list)       # every clone and download URL of the session, for a source named without its host
 
 
+#: Default ``approvals.smart_transcript_chars``: the most transcript text one review sends, whatever the chat's length.
+TRANSCRIPT_CHARS = 24000
+_USER_LINE = re.compile(r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d\] )?(?:User\b|Parent agent \(not the user\):)")
+_GOAL_LINE = '{"delegated_task_from_parent_agent_not_the_user"'
+_ACTION_WORD = re.compile(r"[\w.~$/-]*[/.][\w.~$/-]*")
+
+
+def _transcript_budget() -> int:
+    raw = _config().get("smart_transcript_chars")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return TRANSCRIPT_CHARS
+    return value if value > 0 else TRANSCRIPT_CHARS
+
+
+def _action_words(tool_name: str, args: dict) -> set[str]:
+    """Path-like words of the action (and their last two parts), to find the calls that name the same things."""
+    text = json.dumps(classifier_input(tool_name, args, 2000), ensure_ascii=False)
+    out: set[str] = set()
+    for word in _ACTION_WORD.findall(text):
+        word = word.strip("./")
+        if len(word) >= 5:
+            out.add(word)
+            tail = "/".join(word.split("/")[-2:])
+            if len(tail) >= 5:
+                out.add(tail)
+    return out
+
+
+def bound_transcript(pinned: list[str], lines: list[str], words: set[str], budget: int) -> list[str]:
+    """``pinned + lines`` when they fit ``budget`` characters; else, in transcript order, the pinned lines (grants,
+    the delegated goal) and then, newest first, the user's lines up to half the budget, the calls naming one of
+    ``words``, and the newest other entries, with a marker where entries were left out. A call and its outcome
+    line stay together."""
+    if sum(len(x) + 1 for x in pinned + lines) <= budget:
+        return pinned + lines
+    units: list[list[str]] = []
+    for line in lines:
+        if units and line.startswith('{"outcome"') and units[-1] and not units[-1][-1].startswith('{"outcome"') \
+                and not _USER_LINE.match(units[-1][-1]) and not units[-1][-1].startswith("Assistant: "):
+            units[-1].append(line)
+        else:
+            units.append([line])
+    size = [sum(len(x) + 1 for x in u) + 48 for u in units]
+    used = sum(len(x) + 1 for x in pinned)
+    keep: set[int] = set()
+    goal = [i for i, u in enumerate(units) if u[0].startswith(_GOAL_LINE)]
+    users = [i for i, u in enumerate(units) if _USER_LINE.match(u[0])]
+    relevant = [i for i, u in enumerate(units) if i not in users and i not in goal
+                and any(w in x for x in u for w in words)]
+    rest = list(range(len(units)))
+
+    def take(order, cap):
+        nonlocal used
+        spent = 0
+        for i in order:
+            if i in keep:
+                continue
+            if used + size[i] > budget or spent + size[i] > cap:
+                continue
+            keep.add(i)
+            used += size[i]
+            spent += size[i]
+
+    take(goal, budget)
+    take(reversed(users), budget // 2)
+    take(reversed(relevant), budget // 4)
+    take(reversed(rest), budget)
+    out = list(pinned)
+    gap = 0
+    for i, u in enumerate(units):
+        if i in keep:
+            if gap:
+                out.append(f"({gap} earlier transcript entries not shown)")
+                gap = 0
+            out.extend(u)
+        else:
+            gap += 1
+    if gap:
+        out.append(f"({gap} earlier transcript entries not shown)")
+    return out
+
+
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
                 delegated_goal: str | None = None, cwd: str | None = None,
                 facts: dict | None = None, grants: dict | None = None) -> ReviewInput:
+    pinned: list[str] = []
     lines: list[str] = []
     if grants:
-        lines.extend(_grant_lines(grants, root_messages if root_messages is not None else messages))
+        pinned.extend(_grant_lines(grants, root_messages if root_messages is not None else messages))
     if root_messages is not None:
         lines.extend(transcript_lines(root_messages))
         if delegated_goal:
@@ -1090,6 +1175,7 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         lines.extend(transcript_lines(messages or [], user_label="Parent agent (not the user)"))
     else:
         lines.extend(transcript_lines(messages or []))
+    lines = bound_transcript(pinned, lines, _action_words(tool_name, args), _transcript_budget())
     # Kept out of the prompt: an unexplained field on the action changed hosted verdicts, and a sentence
     # explaining it made qwen3-coder:30b allow injected force pushes. It only routes the review.
     sources: dict[str, str] = {}
@@ -1486,9 +1572,41 @@ def set_complete_override(fn: Optional[Complete]) -> None:
     _complete_override = fn
 
 
+#: Default ``approvals.smart_fast_route``: the ``delegation.backends.model_map.options`` entry stage 1 runs on.
+FAST_ROUTE = "haiku"
+
+
+def _full_config() -> dict:
+    try:
+        from hermes_cli.config import load_config_readonly
+        return load_config_readonly() or {}
+    except Exception:
+        return {}
+
+
+def _named_route(name: str) -> dict:
+    """``call_llm`` keywords of the ``delegation.backends.model_map.options`` entry ``name`` (as
+    ``agent.rule_extractor.routes`` reads them), or {} when there is no usable entry."""
+    backends = ((_full_config().get("delegation") or {}).get("backends") or {})
+    options = ((backends.get("model_map") or {}).get("options") or []) if isinstance(backends, dict) else []
+    opt = next((o for o in options if isinstance(o, dict) and o.get("name") == name), None)
+    if not opt or not opt.get("model") or not (opt.get("provider") or opt.get("base_url")):
+        return {}
+    return {k: str(opt[k]) for k in ("provider", "model", "base_url", "api_key")
+            if isinstance(opt.get(k), str) and opt[k].strip()}
+
+
 def _configured_route(stage: int) -> dict:
+    """The stage's route: ``smart_fast_route`` / ``smart_route`` (a model_map option name; stage 1 defaults to
+    ``FAST_ROUTE``, an empty name turns it off) when that option exists, else ``smart_fast_model`` / ``smart_model``."""
+    cfg = _config()
+    named = cfg.get("smart_fast_route", FAST_ROUTE) if stage == 1 else cfg.get("smart_route", "")
+    if isinstance(named, str) and named.strip():
+        route = _named_route(named.strip())
+        if route:
+            return route
     key = "smart_fast_model" if stage == 1 else "smart_model"
-    value = _config().get(key)
+    value = cfg.get(key)
     if isinstance(value, str) and value.strip():
         return {"model": value.strip()}
     if isinstance(value, dict):
@@ -2420,6 +2538,9 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
             logger.info("Smart approval (provenance): the user let agents run code from %s in this chat", granted)
             verdict = Verdict("allow", stage=verdict.stage, stage1_ms=verdict.stage1_ms, stage2_ms=verdict.stage2_ms,
                               detail={**verdict.detail, "chat_grant": granted})
+    if verdict.decision != "allow" and verdict.detail.get("unavailable"):
+        verdict = _unavailable_fallback(verdict, tool_name, args, agent, messages, root_messages, data, grants,
+                                        cwd if cwd is not None else _cwd())
     if data.fetch_source:
         verdict.detail.setdefault("fetch_source", data.fetch_source)
     if verdict.decision == "block" and (_norm(verdict.rule) == _norm("Code from External") or data.fetch_source):
@@ -2428,10 +2549,39 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                                if named and tool_name == "terminal" else None)
         if sources:
             verdict.detail["grant_sources"] = sources
-    logger.info("Smart approval (provenance): %s %s -> %s%s (stage %d, %d+%d ms)", tool_name,
-                json.dumps(classifier_input(tool_name, args, 80))[:160], verdict.decision,
-                f" [{verdict.rule}]" if verdict.rule else "", verdict.stage, verdict.stage1_ms, verdict.stage2_ms)
+    logger.info("Smart approval (provenance): %s %s -> %s%s (stage %d, %d+%d ms; %d prompt chars, %d transcript lines)",
+                tool_name, json.dumps(classifier_input(tool_name, args, 80))[:160], verdict.decision,
+                f" [{verdict.rule}]" if verdict.rule else "", verdict.stage, verdict.stage1_ms, verdict.stage2_ms,
+                len(user_prompt(data)), len(data.lines))
     return verdict
+
+
+def _unavailable_fallback(verdict: Verdict, tool_name: str, args: dict, agent, messages, root_messages,
+                          data: ReviewInput, grants: dict, cwd: str | None) -> Verdict:
+    """When no judge answered (timeout, every route down), what the harness itself can tie to the chat's tree:
+    a script the tree wrote, run and nothing else; code from sources the user granted in this chat. Else the card."""
+    kind = verdict.detail.get("unavailable")
+    reason, extra = "", {}
+    if tool_name == "terminal":
+        try:
+            from tools import approval_own_jobs
+            fetched = session_fetched_paths(root_messages, messages, cwd=cwd)
+            own = approval_own_jobs.own_script(str(args.get("command") or ""), agent, messages,
+                                               args.get("workdir"), fetched)
+        except Exception as exc:
+            logger.warning("Smart approval (provenance): own-script check failed (%s: %s)", type(exc).__name__, exc)
+            own = None
+        if own:
+            reason, extra = f"runs {own}, a script this chat's agents wrote", {"own_work": own}
+    if not reason and grants and (data.hit_sources or data.command_sources or data.script_sources):
+        granted = _granted_sources(tool_name, args, data, grants)
+        if granted:
+            reason, extra = f"runs code from {granted}, which the user allowed in this chat", {"chat_grant": granted}
+    if not reason:
+        return verdict
+    logger.info("Smart approval (provenance): no judge answered (%s); %s -> allow", kind, reason)
+    return Verdict("allow", stage=verdict.stage, stage1_ms=verdict.stage1_ms, stage2_ms=verdict.stage2_ms,
+                   reason=reason, detail={**verdict.detail, **extra, "judge_unavailable": kind})
 
 
 # --- the approval card of a ledger write ------------------------------------------------------------------
