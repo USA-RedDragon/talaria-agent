@@ -505,7 +505,7 @@ class _ResumedUnit:
         return combined
 
     def _build(self, index: int, spec: dict, parent: _ResumeParent, db: Any) -> Any:
-        from tools.delegate_tool import DEFAULT_MAX_ITERATIONS, _normalize_role, _route_overrides
+        from tools.delegate_tool import _configured_max_iterations, _normalize_role, _route_overrides
         from tools.delegate_tool_config import _load_config
         from tools.delegate_tool_continue import _conversation
         from tools.delegate_tool_results import _build_child_preserving_parent_tools
@@ -531,7 +531,7 @@ class _ResumedUnit:
         context = append_output_contract(spec.get("context"), schema) if isinstance(schema, dict) else spec.get("context")
         child = _build_child_preserving_parent_tools(
             task_index=index, goal=spec["goal"], context=context, toolsets=None, model=route.creds["model"],
-            max_iterations=spec.get("max_iterations") or cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS),
+            max_iterations=spec.get("max_iterations") or _configured_max_iterations(cfg),
             task_count=int(self.spec.get("task_count") or 1), parent_agent=parent,
             role=_normalize_role(spec.get("role") or self.spec.get("top_role")),
             resume_session_id=session_id, subagent_id=subagent_id, **_route_overrides(route))

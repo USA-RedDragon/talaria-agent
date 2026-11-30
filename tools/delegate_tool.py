@@ -13,6 +13,7 @@ tool calls or reasoning.
 
 import json
 import logging
+import sys
 import time
 import weakref
 from pathlib import Path
@@ -106,7 +107,7 @@ def _normalize_role(r: Optional[str]) -> str:
         return "leaf"
     return r_norm
 
-DEFAULT_MAX_ITERATIONS = 250
+DEFAULT_MAX_ITERATIONS = sys.maxsize
 
 def check_delegate_requirements() -> bool:
     """Delegation has no external requirements -- always available."""
@@ -298,6 +299,7 @@ def _build_child_agent(
     see ``_ChildRun.await_child``) the child inside that profile's scope; it never shares the parent's pool."""
     import uuid as _uuid
     from run_agent import AIAgent
+    from hermes_cli.config import resolve_turn_limit
     from agent.delegation_context import delegated_child_context
     from tools.delegate_tool_resumable import endpoint_identity
     from tools.delegate_tool_routes import delegated_profile_scope
@@ -373,7 +375,7 @@ def _build_child_agent(
         with delegated_child_context():
             try:
                 child = AIAgent(
-                    **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
+                    **rt, max_iterations=resolve_turn_limit(max_iterations), prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
                     side_agent=True,
@@ -572,6 +574,12 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
     }
 
 
+def _configured_max_iterations(cfg: dict[str, Any]) -> int:
+    """delegation.max_iterations; 0, null or absent means no cap."""
+    from hermes_cli.config import resolve_turn_limit
+    return resolve_turn_limit(cfg.get("max_iterations"))
+
+
 def _route_overrides(route: Any) -> dict[str, Any]:
     """``_build_child_agent`` kwargs for one task route (``tools.delegate_tool_routes.TaskRoute``)."""
     return {
@@ -750,7 +758,7 @@ def delegate_task(
         )
 
     cfg = delegate_tool_config._load_config()
-    default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    default_max_iter = _configured_max_iterations(cfg)
     # Caller-supplied max_iterations is ignored: the config value is authoritative
     # so budgets stay predictable (kwarg kept for internal callers/tests).
     if max_iterations is not None and max_iterations != default_max_iter:
