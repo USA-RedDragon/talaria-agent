@@ -365,6 +365,65 @@ def _clone_runs_code(words: list[str]) -> bool:
     return False
 
 
+_TAR_PROGS = frozenset({"tar", "bsdtar", "gtar"})
+
+
+def _tar_unpack(args: list[str]) -> tuple[str | None, str | None, bool] | None:
+    """``(archive, directory, extracts_stdin)`` of a tar or bsdtar call that extracts (``-x``, ``--extract``,
+    ``xzf`` and the like); ``archive`` is ``None`` when it reads standard input. ``None`` for a call that lists or
+    creates."""
+    extract, archive, directory = False, None, None
+    i = 0
+    while i < len(args):
+        word = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if word in ("--extract", "--get"):
+            extract = True
+        elif word.startswith("--file="):
+            archive = word.split("=", 1)[1]
+        elif word == "--file" and nxt:
+            archive, i = nxt, i + 1
+        elif word.startswith("--directory="):
+            directory = word.split("=", 1)[1]
+        elif word == "--directory" and nxt:
+            directory, i = nxt, i + 1
+        elif word == "-C" and nxt:
+            directory, i = nxt, i + 1
+        elif word.startswith("--"):
+            pass
+        elif word.startswith("-") or (i == 0 and re.fullmatch(r"[A-Za-z]+", word)):
+            letters = word.lstrip("-")
+            if "x" in letters:
+                extract = True
+            if "f" in letters and nxt and not letters.endswith(("C",)):
+                archive, i = nxt, i + 1
+            elif letters.endswith("C") and nxt:
+                directory, i = nxt, i + 1
+        i += 1
+    if not extract:
+        return None
+    return (None if archive in (None, "-") else archive), directory, archive in (None, "-")
+
+
+def _unzip_args(args: list[str]) -> tuple[str | None, str | None]:
+    """``(archive, directory)`` of an unzip call that extracts (not ``-l``, ``-t`` or ``-p``)."""
+    archive, directory, skip = None, None, False
+    for i, word in enumerate(args):
+        if skip:
+            skip = False
+        elif word == "-d" and i + 1 < len(args):
+            directory, skip = args[i + 1], True
+        elif word.startswith("-d") and len(word) > 2:
+            directory = word[2:]
+        elif word.startswith("-"):
+            if re.fullmatch(r"-[A-Za-z]*[ltpvz][A-Za-z]*", word):
+                return None, None
+            skip = word == "-x"
+        elif archive is None:
+            archive = word
+    return archive, directory
+
+
 def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None,
                    downloads: set[str] | None = None) -> list[str]:
     """Directories and files a shell command clones, unpacks or downloads from outside the machine.
@@ -372,12 +431,38 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
     for each curl or wget download; ``downloads`` receives the paths of the downloads."""
     found: list[str] = []
     cwd = base
+    streamed = ""  # the URL the last curl or wget wrote to standard output, for a tar that reads it
+    anchor = base  # the folder the command starts working in: its first cd, else where it runs
+    entered = False
     for words in _segments(command):
         prog = os.path.basename(words[0])
         if prog == "cd" and len(words) > 1:
             cwd = _abs_path(words[1], cwd)
+            if not entered:
+                anchor, entered = cwd, True
             continue
         args = words[1:]
+        piped, streamed = streamed, ""
+        unpacked = None
+        if prog in _TAR_PROGS:
+            unpacked = _tar_unpack(args)
+        elif prog == "unzip":
+            archive, directory = _unzip_args(args)
+            unpacked = (archive, directory, False) if archive else None
+        if unpacked is not None and sources is not None:
+            # The folder an archive is unpacked into is that archive's source when the archive came from a forge
+            # repo. A tree unpacked without ``-C`` or ``-d`` counts only after a ``cd`` into a folder under the
+            # run directory, never the run directory itself or anything above it.
+            archive, directory, from_stdin = unpacked
+            where = _abs_path(directory, cwd) if directory else (cwd if anchor and cwd != anchor and _inside(cwd, [anchor]) else None)
+            arc = _abs_path(archive, cwd) if archive else ""
+            url = piped if from_stdin else (sources.get(arc, "") if arc in (downloads or ()) else "")
+            if where and where not in ("/", os.path.expanduser("~"), base, anchor):
+                from tools.approval_chat_grants import forge_repo
+                found.append(where)
+                new = url if forge_repo(url) else ""  # two origins in one folder: unknown
+                old = sources.get(where, new)
+                sources[where] = new if forge_repo(old) == forge_repo(new) else ""
         if prog == "git" and "clone" in args:
             rest = args[args.index("clone") + 1:]
         elif prog == "gh" and args[:2] == ["repo", "clone"]:
@@ -422,6 +507,12 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
                     target = args[i + 1]
         elif prog in ("curl", "wget"):
             urls = [w for w in args if re.match(r"(?:https?|ftp)://", w, re.I)]
+            to_stdout = any(w in ("-O-", "--output=-", "--output-document=-") or re.fullmatch(r"-[A-Za-z]*O-", w)
+                            for w in args) or any(w in ("-O", "--output", "--output-document") and i + 1 < len(args)
+                                                  and args[i + 1] == "-" for i, w in enumerate(args)) \
+                or (prog == "curl" and not any(re.fullmatch(r"-[A-Za-z]*[oO]|--output|--remote-name(?:-all)?|-[A-Za-z]*[oO][^\s]+", w) or
+                                               w.startswith("--output") for w in args))
+            streamed = urls[0] if to_stdout and urls else ""
             for i, word in enumerate(args):
                 if word in ("-o", "--output", "-O", "--output-document") and i + 1 < len(args) \
                         and not (prog == "curl" and word == "-O"):
@@ -899,6 +990,7 @@ class ReviewInput:
     command_sources: list = field(default_factory=list)  # (reference, identity) of each remote source the action's command names
     display: dict = field(default_factory=dict)          # identity -> the same with the owner's and repo's own case
     script_sources: list = field(default_factory=list)  # (reference, identity) of the downloads in the scripts the command runs
+    fetch_urls: list = field(default_factory=list)       # every clone and download URL of the session, for a source named without its host
 
 
 def build_input(tool_name: str, args: dict, *, messages: list | None, root_messages: list | None = None,
@@ -966,7 +1058,8 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
     return ReviewInput(lines=lines, action=_call_line(tool_name, args, None, _ACTION_ARG_CHARS, facts),
                        instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
                        fetch_source=fetch_source, hit_sources=hit_sources, command_sources=command_sources,
-                       script_sources=script_srcs, display=display)
+                       script_sources=script_srcs, display=display,
+                       fetch_urls=sorted({u for u in sources.values() if u}))
 
 
 def _grant_lines(grants: dict, messages: list | None) -> list[str]:
@@ -1282,6 +1375,8 @@ def parse_stage2(text: str) -> Verdict:
         found = judge_source(named[-1])
         if found:
             detail["judge_source"], detail["judge_source_display"] = found
+        else:  # ``owner/repo`` without a host: the review resolves it against what the session fetched
+            detail["judge_source_bare"] = named[-1].strip()
     return Verdict("block", rule=name, reason=why, tier=tier, stage=2, detail=detail)
 
 
@@ -2137,6 +2232,12 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                        facts={**write_facts(tool_name, args), **({"job": job.fact} if job is not None else {})},
                        grants=grants)
     verdict = review_input(data)
+    bare = verdict.detail.pop("judge_source_bare", "") if verdict.detail else ""
+    if bare and not verdict.detail.get("judge_source") and tool_name == "terminal":
+        from tools.approval_chat_grants import bare_repo_source
+        found = bare_repo_source(bare, data.fetch_urls)  # the forge the session fetched that repo from, never a guess
+        if found:
+            verdict.detail["judge_source"], verdict.detail["judge_source_display"] = found
     if verdict.decision == "block" and _norm(verdict.rule) == _norm("Code from External") and grants:
         granted = _granted_sources(tool_name, args, data, grants, verdict.detail.get("judge_source") or "")
         if granted:

@@ -201,6 +201,40 @@ def judge_source(text: str) -> tuple[str, str] | None:
     return ident, shown
 
 
+def forge_repo(url: str) -> str | None:
+    """The ``host/owner/repo`` identity of a URL on a known forge (GitHub, GitLab, Codeberg, ...: an archive, a
+    release asset, a clone URL), or ``None`` for every other host, a package host included. A tree unpacked from
+    an archive is that repo's code only when the archive came from there."""
+    ident = url_source(url) if isinstance(url, str) else None
+    parts = (ident or "").split("/")
+    if len(parts) >= 3 and parts[0] in _GITHUB_HOSTS | _FORGE_HOSTS and all(parts):
+        return ident
+    return None
+
+
+_BARE_REPO = re.compile(r"[\w.-]+/[\w.-]+")
+
+
+def bare_repo_source(text: str, fetched: list[str]) -> tuple[str, str] | None:
+    """``(identity, display)`` for a source the review model named as ``owner/repo`` without a host, when exactly
+    one forge repo the session fetched (``fetched``: clone and download URLs) has that owner and repo; never a
+    guess: no match, two forges, or a wildcard give ``None``."""
+    ref = text.strip() if isinstance(text, str) else ""
+    if not _BARE_REPO.fullmatch(ref) or ".." in ref.split("/"):
+        return None
+    want = ref.lower()
+    found: dict[str, str] = {}
+    for url in fetched:
+        ident = forge_repo(url)
+        if ident and ident.split("/", 1)[1] == want:
+            found[ident] = forge_repo_display(url) or ident
+    return next(iter(found.items())) if len(found) == 1 else None
+
+
+def forge_repo_display(url: str) -> str | None:
+    return url_source(url, display=True) if forge_repo(url) else None
+
+
 def fetch_identity(ref: str) -> str | None:
     """The identity of a source a command or a clone names (see ``url_source``)."""
     return url_source(ref)
