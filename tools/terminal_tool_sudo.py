@@ -330,8 +330,41 @@ def _rewrite_real_sudo_invocations(command: str, askpass: bool = False) -> tuple
     with ``SUDO_ASKPASS="$__hermes_sudo_dir/a"`` and gets an option word the askpass prologue
     sets to ``-A``, or to ``-S -p ''`` when its setup fails (see ``terminal_tool_sudo_askpass``).
     """
+    rewritten, sudo_count, _ = _scan_real_sudo(command, askpass)
+    return rewritten, sudo_count
+
+
+# sudo's short options that take a value (the rest of the word, or the next word).
+_SUDO_VALUE_OPTIONS = frozenset("CDghpRrTtUu")
+_SUDO_LONG_VALUE_OPTIONS = frozenset({"--close-from", "--chdir", "--group", "--host", "--prompt", "--chroot",
+                                      "--role", "--command-timeout", "--type", "--other-user", "--user"})
+
+
+def _sudo_option_state(word: str) -> tuple[bool, bool, bool]:
+    """(an option word, it asks for non-interactive mode, the next word is its value) for one word after sudo."""
+    if word == "--" or not word.startswith("-") or word == "-":
+        return False, False, False
+    if word.startswith("--"):
+        name = word.split("=", 1)[0]
+        return True, name == "--non-interactive", name in _SUDO_LONG_VALUE_OPTIONS and "=" not in word
+    for i, letter in enumerate(word[1:], 1):
+        if letter == "n":
+            return True, True, False
+        if letter in _SUDO_VALUE_OPTIONS:
+            return True, False, i == len(word) - 1
+    return True, False, False
+
+
+def _all_sudo_noninteractive(command: str) -> bool:
+    """True when every real sudo invocation passes -n: none of them can read a password, so asking is pointless."""
+    _, count, noninteractive = _scan_real_sudo(command)
+    return count > 0 and noninteractive == count
+
+
+def _scan_real_sudo(command: str, askpass: bool = False) -> tuple[str, int, int]:
     out: list[str] = []
-    sudo_count = 0
+    sudo_count = noninteractive = 0
+    sudo_opts = sudo_value = False
     in_env = env_operand = env_options = False
     value_options = {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}
     flag_options = {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug"}
@@ -340,6 +373,23 @@ def _rewrite_real_sudo_invocations(command: str, askpass: bool = False) -> tuple
         out.append(text)
         if kind == "op" or (kind == "ws" and text == "\n"):
             in_env = env_operand = env_options = False
+            sudo_opts = sudo_value = False
+        if kind == "word" and sudo_opts and not at_start:
+            if sudo_value:
+                sudo_value = False
+                continue
+            try:
+                option_words = shlex.split(text)
+            except ValueError:
+                option_words = []
+            is_option, asks_n, sudo_value = _sudo_option_state(option_words[0]) if len(option_words) == 1 \
+                else (False, False, False)
+            if asks_n:
+                noninteractive += 1
+                sudo_opts = sudo_value = False
+            elif not is_option:
+                sudo_opts = False
+            continue
         if kind != "word" or not (at_start or in_env):
             continue
         try:
@@ -383,7 +433,9 @@ def _rewrite_real_sudo_invocations(command: str, askpass: bool = False) -> tuple
             else:
                 out[-1] += " -S -p ''"
             sudo_count += 1
-    return "".join(out), sudo_count
+            sudo_opts, sudo_value = True, False
+            in_env = env_options = False
+    return "".join(out), sudo_count, noninteractive
 
 
 def _count_real_sudo_invocations(command: str) -> int:
@@ -498,7 +550,8 @@ def _transform_sudo_command(
     should_prompt_for_sudo = (
         env_var_enabled("HERMES_INTERACTIVE") or _get_sudo_password_callback() is not None
     ) and not _no_sudo_user()
-    if not has_configured_password and not sudo_password and should_prompt_for_sudo:
+    if not has_configured_password and not sudo_password and should_prompt_for_sudo \
+            and not _all_sudo_noninteractive(command):
         # sudoers NOPASSWD must not be forced through the prompt or the -S pipe. The probe is
         # a round trip on the selected backend (an ssh exec for SSH), so it only runs when a
         # prompt would otherwise fire: headless callers end up at ``(command, None)`` either

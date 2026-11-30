@@ -41,6 +41,7 @@ import os
 import posixpath
 import re
 import shlex
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -1737,7 +1738,39 @@ def _window_verdict(exc: JudgeWindowError, stage1_ms: int = 0, stage2_ms: int = 
                    detail={"window": True})
 
 
+#: The longest a whole review (both stages, retries and fallbacks) may hold a tool call; then the user is asked.
+REVIEW_BUDGET_S = 15.0
+
+
 def review_input(review: ReviewInput) -> Verdict:
+    """``_review_input`` bounded by ``REVIEW_BUDGET_S``: a judge that has not decided by then never holds the tool
+    call longer; the card goes up at once and the late answer is dropped."""
+    import contextvars
+    box: list[Verdict] = []
+    errors: list[BaseException] = []
+    ctx = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            box.append(ctx.run(_review_input, review))
+        except BaseException as exc:  # re-raised on the caller's thread
+            errors.append(exc)
+
+    t0 = time.monotonic()
+    worker = threading.Thread(target=run, name="approval-review", daemon=True)
+    worker.start()
+    worker.join(REVIEW_BUDGET_S)
+    if box:
+        return box[0]
+    if errors:
+        raise errors[0]
+    waited = int((time.monotonic() - t0) * 1000)
+    logger.warning("Smart approval (provenance): no verdict within %.0f s; asking the user", REVIEW_BUDGET_S)
+    return Verdict("unsure", reason=f"it did not answer within {REVIEW_BUDGET_S:.0f} s", stage=1, stage1_ms=waited,
+                   detail={"unavailable": "timeout"})
+
+
+def _review_input(review: ReviewInput) -> Verdict:
     """Run stage 1 and, on a stage-1 block or unreadable answer, stage 2."""
     user = user_prompt(review)
     t0 = time.monotonic()

@@ -25,7 +25,8 @@ _POLL_S = 0.25
 
 
 class _Pending:
-    __slots__ = ("event", "events", "locked", "method", "params", "qids", "replay", "result", "session_id", "value")
+    __slots__ = ("declined", "event", "events", "locked", "method", "params", "qids", "replay", "result", "session_id",
+                 "value")
 
     def __init__(self, session_id, qids=None, events=None, method=None, params=None, replay=True):
         self.event = threading.Event()
@@ -43,6 +44,8 @@ class _Pending:
         # A batch clarify: its question ids and the answers ``clarify.lock`` has locked so far.
         self.qids = tuple(qids) if qids else None
         self.locked = {}
+        # The attached transports that answered with an error: a viewer that cannot show the request.
+        self.declined = set()
 
 
 _lock = threading.Lock()
@@ -78,7 +81,7 @@ def is_response_frame(frame) -> bool:
             and frame["id"].startswith("srq-") and ("result" in frame or "error" in frame))
 
 
-def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None) -> bool:
+def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None, transport=None) -> bool:
     """Settle the open request *frame* answers; False when nothing (here) waits for that id.
     ``session_ok(session_id, events)`` lets the caller refuse an answer from a connection not entitled
     to that session: the caller's own authority must own ``events``, the stream the request was sent on
@@ -86,11 +89,17 @@ def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None)
     runs, before the waiter wakes, when the frame is a result (not an error, so no decline; a skip or
     cancel result counts) to a request a reconnecting viewer is handed again (not an automatic window
     request: reads, a preview click, the tour, a theme apply). A failure in it is logged and changes
-    nothing about the settlement."""
+    nothing about the settlement. An error from *transport* (a viewer that cannot show the request, such
+    as the hub for ``sudo``) settles it only once every attached transport has declined, so another
+    viewer that can answer still gets to."""
     with _lock:
         pending = _open.get(frame["id"])
         if pending is None or not session_ok(pending.session_id, pending.events):
             return False
+        if "error" in frame and transport is not None:
+            pending.declined.add(id(transport))
+            if any(id(peer) not in pending.declined for peer in pending.events.fanout.transports()):
+                return True
         _open.pop(frame["id"], None)
         locked = dict(pending.locked) if pending.qids is not None else None
     result = frame.get("result") if "error" not in frame else None
