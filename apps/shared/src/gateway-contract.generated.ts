@@ -5337,10 +5337,26 @@ export interface CanonicalPendingPrompt {
   subagent?: string | null
   rule?: string | null
   reason?: string | null
+  scope?: string | null
+  grant_source?: string | null
+  always_exempt?: string | null
+  login_grant?: CanonicalLoginGrant | null
   edit?: Record<string, unknown> | null
   question?: string | null
   multi_select?: boolean | null
   timeout_s?: number | null
+}
+/** A sign-in grant card's request as ``tools.approval.sanitize_login_grant`` cuts it down. */
+export interface CanonicalLoginGrant {
+  device_id?: string | null
+  device_name?: string | null
+  host?: string | null
+  method?: string | null
+  existing?: string | null
+  job_id?: string | null
+  saved_logins?: number | null
+  methods?: string[] | null
+  post_hosts?: string[] | null
 }
 export interface CanonicalSnapshotInfo {
   provider?: string | null

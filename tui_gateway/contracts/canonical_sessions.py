@@ -98,6 +98,20 @@ class CanonicalPendingAdmission(AdmissionStatus):
     steering: bool | None = None
 
 
+class CanonicalLoginGrant(Result):
+    """A sign-in grant card's request as ``tools.approval.sanitize_login_grant`` cuts it down."""
+
+    device_id: str | None = None
+    device_name: str | None = None
+    host: str | None = None
+    method: str | None = None
+    existing: str | None = None
+    job_id: str | None = None
+    saved_logins: int | None = None
+    methods: list[str] | None = None
+    post_hosts: list[str] | None = None
+
+
 class CanonicalPendingPrompt(Result):
     kind: Literal['approval', 'clarify']
     prompt_id: str
@@ -111,6 +125,13 @@ class CanonicalPendingPrompt(Result):
     # its entry and source as further lines). ``description`` carries the same text as one string.
     rule: str | None = None
     reason: str | None = None
+    # The thing the card's session and always choices grant (``tools.approval_scope``): the scope in words, the
+    # code source a smart approval names, and why a card leaves out Always.
+    scope: str | None = None
+    grant_source: str | None = None
+    always_exempt: str | None = None
+    # A sign-in grant card (once/session/device/deny).
+    login_grant: CanonicalLoginGrant | None = None
     edit: dict[str, JsonValue] | None = None
     question: str | None = None
     multi_select: bool | None = None
