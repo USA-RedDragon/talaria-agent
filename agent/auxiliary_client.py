@@ -451,6 +451,29 @@ def aux_stream_deadline(deadline: float | Callable[[], float | None] | None):
         _aux_stream_deadline.value = previous
 
 
+def carry_aux_thread_state(target: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap ``target`` to run on another thread with this thread's aux progress, dispatch and response hooks,
+    host stream deadline and interrupt protection (including its explicit cancel path) installed."""
+    progress = getattr(_aux_progress, "hook", None)
+    dispatch = getattr(_aux_dispatch, "hook", None)
+    response = getattr(_aux_provider_response, "hook", None)
+    deadline = getattr(_aux_stream_deadline, "value", None)
+    protected = getattr(_aux_interrupt_protection, "active", False)
+    cancel_check = getattr(_aux_interrupt_protection, "cancel_check", None)
+    cancel_event = getattr(_aux_interrupt_protection, "cancel_event", None)
+
+    def _runner(*args: Any, **kwargs: Any) -> Any:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_aux_thread_local_hook(_aux_progress, progress))
+            stack.enter_context(_aux_thread_local_hook(_aux_dispatch, dispatch))
+            stack.enter_context(_aux_thread_local_hook(_aux_provider_response, response))
+            stack.enter_context(aux_stream_deadline(deadline))
+            stack.enter_context(aux_interrupt_protection(protected, cancel_check, cancel_event))
+            return target(*args, **kwargs)
+
+    return _runner
+
+
 def _run_protected_sync_provider_call(callback: Callable[[dict[str, Any]], Any], kwargs: dict[str, Any]) -> Any:
     """Run one protected provider callback in an attempt-isolated daemon thread.
 

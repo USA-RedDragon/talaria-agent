@@ -1,12 +1,13 @@
-"""Lean compaction makes EXACTLY ONE auxiliary LLM request per attempt.
+"""Lean compaction's auxiliary LLM requests per attempt.
 
-Contract (#96603 — the per-chunk digest loop made up to 28 extra aux calls
-and pushed compactions to 7-11 minutes on slow aux routes):
+Contract (#96603 — an unbounded per-chunk digest loop made up to 28 extra aux
+calls and pushed compactions to 7-11 minutes on slow aux routes; even sampling
+then hid most of a large region from the summarizer):
 
-(a) exactly one ``call_llm`` per compaction attempt in lean mode;
-(b) the single response's detailed-session-log section lands in the summary;
-(c) an oversized region is EVEN-SAMPLED into the one request's input (with
-    explicit elision markers), never split into extra requests;
+(a) a region within the summary input budget gets exactly one ``call_llm``;
+(b) the final response's detailed-session-log section lands in the summary;
+(c) an oversized region is digested in a bounded number of budget-sized chunks
+    plus one final call, with no record elided;
 (d) the LLM-free anchor index and the session_search recovery footer are
     still appended.
 """
@@ -78,9 +79,9 @@ SUMMARY_BODY = (
 
 
 class TestLeanSingleAuxiliaryCall:
-    def test_exactly_one_call_llm_per_lean_attempt(self):
+    def test_exactly_one_call_llm_when_region_fits_budget(self):
         c = _mk_compressor()
-        turns = _big_region()
+        turns = _big_region(n_rounds=20)
         with patch(
             "agent.context_compressor.call_llm",
             return_value=_llm_response(SUMMARY_BODY),
@@ -90,7 +91,6 @@ class TestLeanSingleAuxiliaryCall:
         ) as aux_call:
             summary = c._generate_summary(turns)
         assert summary is not None
-        # THE contract: one auxiliary request per compaction attempt, total.
         assert main_call.call_count + aux_call.call_count == 1
 
     def test_session_log_heading_lands_in_summary(self):
@@ -116,7 +116,7 @@ class TestLeanSingleAuxiliaryCall:
         assert _LEAN_RECOVERY_HEADING in summary
         assert "session_search" in summary
 
-    def test_oversized_region_sampled_not_split_into_more_requests(self):
+    def test_oversized_region_digested_in_bounded_chunks(self):
         c = _mk_compressor()
         turns = _big_region(n_rounds=120, tool_chars=6_000)  # ~720K chars raw
         with patch(
@@ -124,11 +124,14 @@ class TestLeanSingleAuxiliaryCall:
             return_value=_llm_response(SUMMARY_BODY),
         ) as mock_call:
             c._generate_summary(turns)
-        assert mock_call.call_count == 1
-        prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
-        # Bounded input with explicit elision markers, not a second request.
-        assert len(prompt) <= c._SUMMARY_INPUT_MAX_CHARS + 20_000
-        assert "chars elided" in prompt
+        prompts = [call.kwargs["messages"][0]["content"] for call in mock_call.call_args_list]
+        total = sum(len(t["content"]) for t in turns)
+        assert 2 < len(prompts) <= -(-total // c._SUMMARY_INPUT_MAX_CHARS) + 2
+        for prompt in prompts:
+            assert len(prompt) <= c._SUMMARY_INPUT_MAX_CHARS + 20_000
+            assert "chars elided" not in prompt
+        for i in range(120):
+            assert sum(f"round {i} output: " in p for p in prompts) == 1
 
 
 class TestSampledSummaryInput:
@@ -150,7 +153,7 @@ class TestSampledSummaryInput:
         # The newest record anchors the last slice, so its token must be present outright.
         assert "<seg09>" in out
 
-    def test_legacy_mode_keeps_head_tail_bound(self):
+    def test_legacy_mode_covers_every_record_too(self):
         c = _mk_compressor(tail_mode="legacy")
         turns = _big_region(n_rounds=120, tool_chars=6_000)
         with patch(
@@ -158,9 +161,11 @@ class TestSampledSummaryInput:
             return_value=_llm_response("## Historical Task Snapshot\nNone."),
         ) as mock_call:
             c._generate_summary(turns)
-        assert mock_call.call_count == 1
-        prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
-        assert "summary input truncated" in prompt
+        prompts = [call.kwargs["messages"][0]["content"] for call in mock_call.call_args_list]
+        assert len(prompts) > 2
+        assert not any("summary input truncated" in p for p in prompts)
+        for i in range(120):
+            assert sum(f"round {i} output: " in p for p in prompts) == 1
 
 
 if __name__ == "__main__":

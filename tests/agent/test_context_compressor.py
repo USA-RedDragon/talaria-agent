@@ -3134,10 +3134,10 @@ class TestSummaryPromptBounding:
 
     _ELISION_MARKER = re.compile(r"\n*\.\.\.\[[^\]]*elided[^\n]*\.\.\.\n*")
 
-    def test_lean_sampling_keeps_record_boundaries(self):
-        """Lean sampling must elide whole serialized records: no section between elision markers
-        may start mid-record, and every retained record must be complete — including records
-        whose body contains blank lines, which are not record delimiters."""
+    def test_lean_chunking_keeps_record_boundaries(self):
+        """An oversized lean region is split between whole serialized records: every record reaches exactly
+        one chunk call complete — including records whose body contains blank lines, which are not record
+        delimiters — and telemetry reports full coverage."""
         compressor = ContextCompressor(
             model="test/model", threshold_percent=0.85, protect_first_n=2, protect_last_n=2,
             quiet_mode=True, tail_mode="lean",
@@ -3151,26 +3151,22 @@ class TestSummaryPromptBounding:
         telemetry = compressor._begin_compression_telemetry(current_tokens=1_000_000)
         with patch("agent.context_compressor.call_llm", return_value=resp) as mock_call:
             assert compressor._generate_summary(messages) is not None
-        assert mock_call.call_count == 1
-        prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
-        assert "chars elided" in prompt
-
-        # Each retained record is a whole user turn in its own role (#146750), never a fragment.
-        transcript = "\n\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"][1:-1] if m["role"] == "user")
-        transcript = transcript[transcript.index("record-"):]
-        whole = ["[USER]: " + r for r in re.findall(r"record-\d{4} " + re.escape(body) + r"(?=\n\nrecord-|\n\n\[|$)", transcript)]
-        assert len(whole) == transcript.count("record-") > 8
-        # Newest record anchors the tail and both ends of the history are represented.
-        assert whole[-1].startswith("[USER]: record-1199 ")
-        assert whole[0].startswith("[USER]: record-0000 ")
-        # Coverage telemetry describes exactly what the prompt shows, in records and record chars.
+        prompts = [call.kwargs["messages"][0]["content"] for call in mock_call.call_args_list]
+        chunk_prompts = [p for p in prompts if "[USER]: record-" in p]
+        assert len(chunk_prompts) > 1 and mock_call.call_count == len(chunk_prompts) + 1
+        seen = []
+        for prompt in chunk_prompts:
+            assert "chars elided" not in prompt
+            transcript = prompt[prompt.index("[USER]: record-"):]
+            whole = re.findall(r"\[USER\]: record-(\d{4}) " + re.escape(body) + r"(?=\n\n|\n*$)", transcript)
+            assert len(whole) == transcript.count("[USER]: record-")
+            seen.extend(int(i) for i in whole)
+        assert sorted(seen) == list(range(1200))
         assert telemetry["summary_input_record_count"] == 1200
-        assert telemetry["summary_input_sampled_record_count"] == len(whole)
-        assert telemetry["summary_input_elided_record_count"] == 1200 - len(whole)
-        assert telemetry["summary_input_sampled_chars"] == sum(map(len, whole))
-        assert telemetry["summary_input_chars"] == (
-            telemetry["summary_input_sampled_chars"] + telemetry["summary_input_omitted_chars"]
-        )
+        assert telemetry["summary_input_sampled_record_count"] == 1200
+        assert telemetry["summary_input_elided_record_count"] == 0
+        assert telemetry["summary_input_omitted_chars"] == 0
+        assert telemetry["summary_input_sampled_chars"] == telemetry["summary_input_chars"]
 
     def test_lean_sampling_oversized_middle_record_does_not_evict_tail(self):
         """A record larger than one region's share is bounded inside itself, not allowed to consume
