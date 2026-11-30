@@ -1481,6 +1481,7 @@ def _run_foreground(
             # bounded_capture: model-facing output keeps a head/tail window
             # while streaming so a verbose command can't OOM the gateway;
             # internal env.execute() consumers stay unbounded.
+            probe = _created_probe(command, env, command_cwd, plan.cwd) if metered else None
             # Only the session's inherited cwd may fall back (the result tells the model); a
             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
             started = time.monotonic()
@@ -1524,11 +1525,34 @@ def _run_foreground(
         }, ensure_ascii=False)
     if metered:
         record_terminal_outcome(command, env_type, result)
+        _record_created(command, result, probe)
     return finalize_foreground_result(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note, ran_seconds=ran_seconds,
     )
+
+
+def _created_probe(command: str, env: Any, cwd: Optional[str], bound: Optional[str]):
+    """What ``command`` may create, probed before it runs (tools/created_paths.py), for the chat's agent."""
+    try:
+        from tools import created_paths
+        if created_paths.current_agent() is None:
+            return None
+        probe = created_paths.CommandProbe(command, cwd, created_paths.env_run(env, cwd), bound)
+        probe.before()
+        return probe
+    except Exception:
+        logger.debug("created paths: probe failed", exc_info=True)
+        return None
+
+
+def _record_created(command: str, result: Any, probe: Any) -> None:
+    try:
+        from tools import created_paths
+        created_paths.record_command(created_paths.current_agent(), command, result, probe)
+    except Exception:
+        logger.debug("created paths: record failed", exc_info=True)
 
 
 # Floor for the pre-exec guard's share of the command deadline: a short command timeout

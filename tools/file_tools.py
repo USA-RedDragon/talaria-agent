@@ -27,7 +27,7 @@ from tools.file_operations import (
 from tools.file_operations_common import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing, settle_tail, tail_offset,
     tail_request, tail_start)
-from tools import file_state
+from tools import created_paths, file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
@@ -954,8 +954,12 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = _get_file_ops(task_id).write_file(_resolved or path, content)
+            file_ops = _get_file_ops(task_id)
+            new_tops = created_paths.before_write(file_ops, [_resolved or path])
+            result = file_ops.write_file(_resolved or path, content)
             result_dict = result.to_dict()
+            if not result_dict.get("error"):
+                created_paths.after_write("write_file", new_tops, {_resolved or path: result_dict.get("bytes_written")})
             if warnings:
                 result_dict["_warning"] = warnings[0]
             if rewrite_hint and not result_dict.get("error"):
@@ -1060,12 +1064,16 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             elif mode == "patch":
                 if not patch:
                     return tool_error("patch content required")
+                new_tops = created_paths.before_write(
+                    file_ops, [_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r])
                 result = file_ops.patch_v4a(
                     _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
             else:
                 return tool_error(f"Unknown mode: {mode}")
 
             result_dict = result.to_dict()
+            if mode == "patch" and not result_dict.get("error"):
+                created_paths.after_write("patch", new_tops)
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
             if not result_dict.get("error"):

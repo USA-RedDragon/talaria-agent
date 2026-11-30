@@ -778,6 +778,11 @@ def _build_result_entry(
         exit_reason = "completed" if result.get("completed", False) else "max_iterations"
         status = "completed" if usable_summary else "failed"
 
+    try:
+        from tools import created_paths
+        created_paths.mark_finished(child)
+    except Exception:
+        logger.debug("created paths: could not mark the subagent finished", exc_info=True)
     _cost = getattr(child, "session_estimated_cost_usd", 0.0)
     _cost_status = getattr(child, "session_cost_status", None)
     # Result entry contract: see the _run_single_child docstring.

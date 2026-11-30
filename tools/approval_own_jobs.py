@@ -281,6 +281,19 @@ def _merge_ledger(table: JobTable, agent) -> None:
         table.env.setdefault(k, v)
 
 
+def _merge_created(table: JobTable, agent) -> None:
+    """The paths the chat's agents created and that are not known to be gone (tools/created_paths.py): any of
+    them, or anything inside one, is the tree's own to delete."""
+    try:
+        from tools import created_paths
+        for path, is_dir in created_paths.own_paths(agent).items():
+            table.made_dirs[path] = True
+            if not is_dir:
+                table.made_files[path] = True
+    except Exception as exc:
+        logger.debug("own jobs: created paths unreadable: %s", exc)
+
+
 def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     """The session tree's process table: this agent's processes and its live subagents' (registry), plus the
     harness records in its own transcript. With ``root`` the root chat's transcript counts too, so the
@@ -302,6 +315,7 @@ def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     _transcript_jobs(messages, table)
     if agent is not None:
         _merge_ledger(table, agent)
+        _merge_created(table, agent)
     if agent is not None and table.subagents:
         for proc, info in _registry_processes(set(table.subagents)).items():
             table.processes.setdefault(proc, info)
