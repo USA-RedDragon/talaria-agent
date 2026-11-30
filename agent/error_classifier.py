@@ -489,9 +489,11 @@ _TIMEOUT_MESSAGE_PATTERNS = (
 _CONNECTION_MESSAGE_PATTERNS = (
     "connection refused", "econnrefused", "no route to host", "network is unreachable", "network unreachable",
     "name or service not known", "temporary failure in name resolution", "nodename nor servname provided",
-    "getaddrinfo failed", "getaddrinfo enotfound", "eai_again",
+    "getaddrinfo failed", "getaddrinfo enotfound", "eai_again", "gaierror",
     "fetch failed", "failed to fetch",
     "upstream connect error",
+    # An account-pool relay that could not reach its upstream ("relay failure gaierror ... Connection dropped").
+    "relay failure", "connection dropped",
 )
 
 # SSL names keep provider-wrapped SSL errors (chain lost) as transport, not

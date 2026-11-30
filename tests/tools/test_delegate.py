@@ -572,7 +572,10 @@ class TestDelegateObservability(unittest.TestCase):
         ``failed`` flag must win over a non-empty summary."""
         parent = _make_mock_parent(depth=0)
 
-        with patch("run_agent.AIAgent") as MockAgent:
+        # Automatic resume of a transient failure is off here: this pins the entry the lane reports once
+        # its resumes are spent (tests/tools/test_delegate_transient_resume.py covers the resume).
+        with patch("run_agent.AIAgent") as MockAgent, \
+                patch("agent.transient_resume.load_settings", return_value=(0, 0.0)):
             mock_child = MagicMock()
             mock_child.model = "claude-sonnet-4-6"
             mock_child.session_prompt_tokens = 0

@@ -161,6 +161,24 @@ def _release_handed_off_child(child: Any) -> None:
         child._finalize_owned_session_row()
 
 
+def _child_stopped(child: Any) -> bool:
+    return (getattr(child, "_interrupt_requested", False) is True
+            or getattr(child, "_delegate_restart_handoff", False) is True)
+
+
+def _rest_before_transient_resume(child: Any, seconds: float) -> bool:
+    """Wait ``seconds`` before a transient-failure resume; False as soon as the child is stopped."""
+    deadline = time.monotonic() + max(seconds, 0.0)
+    while not _child_stopped(child):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True
+        with _quiet(None):
+            child._touch_activity(f"waiting {int(left)}s for the model provider before resuming")
+        time.sleep(min(left, 1.0))
+    return False
+
+
 def _with_children_lock(parent_agent: Any, op: str, child: Any) -> None:
     """``parent_agent._active_children.<op>(child)`` under the parent's lock when it has one."""
     lock = getattr(parent_agent, "_active_children_lock", None)
@@ -1058,6 +1076,28 @@ class _ChildRun:
                 message=message, history=(result or {}).get("messages"))
         if failure_entry is not None:
             stop_all(child, failure_entry)
+        return result, failure_entry, close_deferred
+
+    def resume_after_transient_failure(self, result, failure_entry, close_deferred):
+        """A child whose turn ended on a transient provider error (``agent.transient_resume``) continues its own
+        conversation after a growing wait, up to ``agent.transient_resume_attempts`` times, instead of being
+        reported failed. A stop during the wait ends it with the failure it had."""
+        from agent.transient_resume import RESUME_TEXT, delay_for, is_transient_failure, load_settings
+        attempts, first_delay = load_settings()
+        if getattr(self.child, "_delegate_no_transient_resume", False) is True:
+            attempts = 0
+        attempt = 0
+        while failure_entry is None and attempt < attempts and is_transient_failure(result) \
+                and not _child_stopped(self.child):
+            attempt += 1
+            wait_s = delay_for(attempt, first_delay)
+            logger.warning("Subagent %d ended on a transient provider error (%s); resuming it in %.0fs (%d/%d)",
+                           self.task_index, result.get("failure_reason"), wait_s, attempt, attempts)
+            if not _rest_before_transient_resume(self.child, wait_s):
+                break
+            result, failure_entry, close_deferred = self.await_child(
+                message=RESUME_TEXT, history=(result or {}).get("messages"))
+            result, failure_entry, close_deferred = self.continue_while_waiting(result, failure_entry, close_deferred)
         return result, failure_entry, close_deferred
 
     def watch_running_jobs(self) -> None:

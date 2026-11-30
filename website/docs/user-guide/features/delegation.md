@@ -514,6 +514,8 @@ delegation:
   auto_recovery_cycles: 0     # default: null = inherit agent.auto_recovery_cycles (5)
 ```
 
+Setting `delegation.auto_recovery_cycles` also turns off the child's `agent.transient_retry_window` and its automatic resume after a transient provider failure, so the cycle count alone bounds its wait.
+
 With these values a child fails after one stale window (`providers.<id>.stale_timeout_seconds`, or `providers.<id>.models.<model>.stale_timeout_seconds`, sets its length) or after its ordinary API retries on an overload, and the parent gets the provider's error.
 
 ## Failure Visibility

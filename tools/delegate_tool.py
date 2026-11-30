@@ -248,13 +248,17 @@ def _apply_child_provider_patience(child, delegation_cfg: dict) -> None:
     watching its countdown, so an operator may want it to fail fast where the parent keeps waiting:
     ``delegation.stream_stale_giveup`` (consecutive stale streams before the child's calls fail,
     in place of HERMES_STREAM_STALE_GIVEUP) and ``delegation.auto_recovery_cycles`` (in place of
-    ``agent.auto_recovery_cycles``, the overload/outage wait ladder). Unset: the child inherits."""
+    ``agent.auto_recovery_cycles``, the overload/outage wait ladder; it also turns off the child's
+    ``agent.transient_retry_window`` and the lane's automatic resume after a transient provider failure, so the
+    cycle count alone bounds its wait). Unset: the child inherits."""
     giveup = _child_patience_value(delegation_cfg, "stream_stale_giveup")
     if giveup is not None:
         child._stream_stale_giveup = giveup
     cycles = _child_patience_value(delegation_cfg, "auto_recovery_cycles")
     if cycles is not None:
         child._auto_recovery_cycles = cycles
+        child._transient_retry_window = 0.0
+        child._delegate_no_transient_resume = True
 
 
 def _build_child_agent(
@@ -530,6 +534,8 @@ def _run_single_child(
         else:
             result, failure_entry, _child_close_deferred = run.await_child()
         result, failure_entry, _child_close_deferred = run.continue_while_waiting(
+            result, failure_entry, _child_close_deferred)
+        result, failure_entry, _child_close_deferred = run.resume_after_transient_failure(
             result, failure_entry, _child_close_deferred)
         if failure_entry is not None:
             return run.settle(failure_entry)

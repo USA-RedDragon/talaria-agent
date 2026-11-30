@@ -5,7 +5,9 @@ nothing left to move to (fallback stays first). While the provider is only *temp
 (5xx, overloaded/529, connect/read timeouts) and no answer text has reached the user yet, the
 turn parks with a visible countdown instead of ending in "API failed after N retries", then
 re-enters the ordinary retry loop. Cycles: ``agent.auto_recovery_cycles`` (default 5) with a
-jittered 15/30/60/60/60 s schedule; a provider ``Retry-After`` wins up to 120 s. Non-retryable
+jittered 15/30/60/60/60 s schedule; a provider ``Retry-After`` wins up to 120 s. The ladder then keeps
+cycling until ``agent.transient_retry_window`` seconds (default 600) of waiting are spent, so a relay or
+DNS outage of a few minutes no longer ends the turn (0 keeps the cycle count as the only bound). Non-retryable
 classes (auth, format, content policy, billing, entitlement) never enter, and an interrupt
 cancels the wait cleanly. Overload-class errors use this same schedule — there is no separate
 overload backoff path.
@@ -14,6 +16,8 @@ overload backoff path.
 from __future__ import annotations
 
 import logging
+import math
+import time
 from typing import Any, Dict, Optional
 
 from agent.error_classifier import TRANSIENT_REASONS
@@ -41,6 +45,28 @@ def auto_recovery_cycles(agent: Any) -> int:
     return max(int(getattr(agent, "_auto_recovery_cycles", 0) or 0), 0)
 
 
+def transient_retry_window(agent: Any) -> float:
+    """Configured ``agent.transient_retry_window`` in seconds (0 = the cycle count alone bounds the ladder)."""
+    try:
+        return max(float(getattr(agent, "_transient_retry_window", 0) or 0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _window_left(agent: Any, _retry: Any) -> bool:
+    """True while the outage window still has time: waited (scheduled or wall clock) below the window, and
+    fewer cycles than the window could hold at the capped wait, so a zero-length wait cannot spin."""
+    window = transient_retry_window(agent)
+    if window <= 0:
+        return False
+    used = int(getattr(_retry, "auto_recovery_cycles_used", 0) or 0)
+    if used >= auto_recovery_cycles(agent) + math.ceil(window / _LADDER_CAP_S):
+        return False
+    started = getattr(_retry, "auto_recovery_started_at", None)
+    elapsed = time.monotonic() - started if started is not None else 0.0
+    return max(float(getattr(_retry, "auto_recovery_waited_s", 0.0) or 0.0), elapsed) < window
+
+
 def ladder_wait_seconds(cycle: int, api_error: Any) -> float:
     """Wait before recovery ``cycle`` (1-based): jittered 15/30/60/60/60 s, or the provider's
     ``Retry-After`` when present (honoured past the 60 s cap, up to 120 s)."""
@@ -63,7 +89,9 @@ def ladder_eligible(agent: Any, classified: Any) -> bool:
 
 def ladder_notice(agent: Any, *, wait_s: float, cycle: int, total: int) -> str:
     hint = _STOP_HINTS.get(str(getattr(agent, "platform", "") or "").lower(), _DEFAULT_STOP_HINT)
-    text = f"⏳ Provider temporarily unavailable — retrying automatically in {wait_s:.0f}s (cycle {cycle}/{total})"
+    window = transient_retry_window(agent)
+    where = f"cycle {cycle}/{total}" if cycle <= total or window <= 0 else f"cycle {cycle}, for up to {window / 60:g} min"
+    text = f"⏳ Provider temporarily unavailable — retrying automatically in {wait_s:.0f}s ({where})"
     return f"{text}; {hint}" if hint else text
 
 
@@ -81,14 +109,17 @@ def auto_recover_after_exhaustion(
         return None
     total = auto_recovery_cycles(agent)
     used = int(getattr(_retry, "auto_recovery_cycles_used", 0) or 0)
-    if used >= total:
+    if used >= total and not _window_left(agent, _retry):
         agent._emit_diagnostic_status(
-            f"⏳ Automatic recovery gave up after {total} cycles — the provider is still unavailable."
+            f"⏳ Automatic recovery gave up after {used} cycles — the provider is still unavailable."
         )
         return None
     cycle = used + 1
     _retry.auto_recovery_cycles_used = cycle
+    if getattr(_retry, "auto_recovery_started_at", None) is None:
+        _retry.auto_recovery_started_at = time.monotonic()
     wait_s = ladder_wait_seconds(cycle, api_error)
+    _retry.auto_recovery_waited_s = float(getattr(_retry, "auto_recovery_waited_s", 0.0) or 0.0) + wait_s
     notice = ladder_notice(agent, wait_s=wait_s, cycle=cycle, total=total)
     # Durable line on every surface (CLI print, TUI status.update, gateway bubble, api_server SSE)
     # plus the live wait line (spinner / thinking.delta / activity heartbeat).

@@ -126,6 +126,14 @@ DEFAULT_CONFIG = {
         # visible "retrying automatically" countdown instead of ending the turn. Esc/interrupt stops
         # the wait; auth/format/billing/policy errors never enter. 0 disables.
         "auto_recovery_cycles": 5,
+        # Seconds of waiting the ladder above may spend on one transient outage (relay/DNS failure,
+        # dropped connection, 5xx, overloaded) before the turn ends; each wait stays capped near 60s.
+        # 0 = auto_recovery_cycles alone bounds it.
+        "transient_retry_window": 600,
+        # A gateway turn that still ends on a transient provider error is resumed automatically this
+        # many times, the first after transient_resume_delay seconds, doubling each time. 0 disables.
+        "transient_resume_attempts": 3,
+        "transient_resume_delay": 60,
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response
