@@ -8,8 +8,10 @@ withdrawals it finds, each with an exact quote. An item is kept only when its qu
 a message the user wrote: words from a peer agent, a subagent or a tool never reach the model as the user's,
 and a paraphrase or an invented quote is dropped. A complaint with no rule in it is dropped too.
 
-The run never competes with the user: it starts after a turn is delivered and is cancelled when the next
-turn of the session starts (a result that lands after that is discarded). Kept items go to a sidecar file
+The run never competes with the user: it starts after a turn is delivered, on a route of its own, at most
+two at a time. A new turn does not cancel it, since in a busy chat it would then never finish: it runs to the
+end and is stored, and what it changes in the live session (a withdrawn rule leaving the prompt) waits for the
+end of that turn. Messages of turns that end while it runs are extracted right after it. Kept items go to a sidecar file
 next to the ledger archive; each compaction merges them into the ledger, which carries them across
 handoffs and pins them in the system prompt (``pinned_rules``). A withdrawal closes the pinned entry it
 names and takes it out of the live system prompt at once.
@@ -161,11 +163,11 @@ def merge(ledger: dl.Ledger, session_id: str) -> dl.Ledger:
 
 # ------------------------------------------------------------------ the run
 def _user_messages(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    from agent.conversation_compression_scaffolding import user_authored_text
+    from agent.conversation_compression_scaffolding import typed_user_words
 
     out = []
     for m in messages:
-        words = user_authored_text(m)
+        words = typed_user_words(m)
         if words and words.strip():
             out.append((words.strip(), m))
     return out
@@ -178,7 +180,10 @@ def quote_ok(quote: str, sources: list[str]) -> bool:
 
 
 def _complaint(quote: str) -> bool:
-    return (bool(_COMPLAINT_RE.search(quote)) and not dl.keep_reason(quote)) or dl.is_outburst(quote)
+    """A quote with no instruction or fact in it: every sentence is a reaction or a complaint. A rule said in
+    anger keeps its rule."""
+    sentences = dl._SENTENCE_RE.findall(quote) or [quote]
+    return all(dl.is_reaction(s) or (_COMPLAINT_RE.search(s) and not dl.keep_reason(s)) for s in sentences)
 
 
 def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, Any]]:
@@ -279,46 +284,109 @@ def _trim(session_id: str) -> None:
 
 
 # ------------------------------------------------------------------ scheduling
+class _Run:
+    def __init__(self) -> None:
+        self.stop = threading.Event()
+        self.idle = threading.Event()
+        self.pending: Optional[tuple[Any, list[dict[str, Any]], Optional[Callable]]] = None
+        self.in_turn = False
+        self.deferred: list[tuple[Callable, list[dict[str, Any]]]] = []
+
+
+_SLOTS = threading.BoundedSemaphore(2)
+
+
 def cancel(session_id: str) -> None:
-    """A turn of *session_id* starts: stop its running extraction (its result is discarded)."""
+    """Stop *session_id*'s extraction for good (the session ends): a result that lands later is discarded."""
     with _RUNS_LOCK:
-        event = _RUNS.pop(session_id or "", None)
-    if event is not None:
-        event.set()
+        run = _RUNS.pop(session_id or "", None)
+    if run is not None:
+        run.pending = None
+        run.stop.set()
+
+
+def yield_to_turn(session_id: str) -> None:
+    """A turn of *session_id* starts. A running extraction keeps going (it is stored when it lands), but what
+    it changes in the live session waits for the end of the turn, so the user's turn goes first."""
+    with _RUNS_LOCK:
+        run = _RUNS.get(session_id or "")
+        if run is not None:
+            run.in_turn = True
+
+
+def wait_idle(session_id: str, timeout: float) -> bool:
+    """Wait until *session_id* has no extraction running or waiting."""
+    with _RUNS_LOCK:
+        run = _RUNS.get(session_id or "")
+    return True if run is None else run.idle.wait(timeout)
 
 
 def schedule(agent: Any, messages: list[dict[str, Any]],
              on_done: Optional[Callable[[Any, list[dict[str, Any]], list[dict[str, Any]]], None]] = None) -> bool:
-    """Start an extraction for *agent*'s session in the background after its turn. Returns whether one started."""
+    """After a turn, extract from *agent*'s session in the background. A run already going is never cancelled:
+    the new messages are extracted when it finishes, and its effects held back during the turn apply now.
+    Returns whether a run is going or queued."""
     session_id = getattr(agent, "session_id", "") or ""
     if (not session_id or getattr(agent, "skip_background_review", False) or getattr(agent, "_delegate_depth", 0)
             or not route_names()):
         return False
-    from agent.conversation_compression_scaffolding import user_authored_text
+    from agent.conversation_compression_scaffolding import typed_user_words
 
-    if not any(user_authored_text(m) for m in messages[-40:]):
-        return False
-    event = threading.Event()
-    with _RUNS_LOCK:
-        old = _RUNS.get(session_id)
-        if old is not None:
-            old.set()
-        _RUNS[session_id] = event
     snapshot = list(messages)
-
-    def run() -> None:
+    with _RUNS_LOCK:
+        run = _RUNS.get(session_id)
+        deferred = []
+        if run is not None:
+            run.in_turn = False
+            deferred, run.deferred = run.deferred, []
+    for done, _ in deferred:
         try:
-            found = extract(session_id, snapshot, cancelled=event)
-            if found and not event.is_set():
-                (on_done or _after)(agent, snapshot, found)
+            done(agent, snapshot)
         except Exception:
-            logger.debug("Rule extraction failed", exc_info=True)
-        finally:
-            with _RUNS_LOCK:
-                if _RUNS.get(session_id) is event:
-                    _RUNS.pop(session_id, None)
+            logger.debug("Deferred rule extraction effect failed", exc_info=True)
+    if not any(typed_user_words(m) for m in snapshot[-40:]):
+        return run is not None and not run.idle.is_set()
+    with _RUNS_LOCK:
+        run = _RUNS.get(session_id)
+        if run is not None and not run.idle.is_set():
+            run.pending = (agent, snapshot, on_done)
+            return True
+        run = _Run()
+        run.pending = (agent, snapshot, on_done)
+        _RUNS[session_id] = run
 
-    threading.Thread(target=run, name=f"rule-extractor-{session_id[:12]}", daemon=True).start()
+    def finish(found: list[dict[str, Any]], owner: Any, snap: list[dict[str, Any]], callback: Optional[Callable]) -> None:
+        def effect(a: Any, msgs: list[dict[str, Any]]) -> None:
+            (callback or _after)(a, msgs, found)
+
+        with _RUNS_LOCK:
+            if run.in_turn:
+                run.deferred.append((effect, snap))
+                return
+        effect(owner, snap)
+
+    def loop() -> None:
+        try:
+            while True:
+                with _RUNS_LOCK:
+                    job, run.pending = run.pending, None
+                    if job is None or run.stop.is_set():
+                        if _RUNS.get(session_id) is run and not run.deferred:
+                            _RUNS.pop(session_id, None)
+                        run.idle.set()
+                        return
+                owner, snap, callback = job
+                try:
+                    with _SLOTS:
+                        found = extract(session_id, snap, cancelled=run.stop)
+                    if found and not run.stop.is_set():
+                        finish(found, owner, snap, callback)
+                except Exception:
+                    logger.debug("Rule extraction failed", exc_info=True)
+        finally:
+            run.idle.set()
+
+    threading.Thread(target=loop, name=f"rule-extractor-{session_id[:12]}", daemon=True).start()
     return True
 
 

@@ -17,6 +17,7 @@ from session_rules.turns import (
     _AUTO_LOAD_HEADER_RE,
     _AUTO_LOAD_PREFIX,
     _AUTO_LOAD_SUFFIX_RE,
+    _describe_auto_loaded_skill_turn,
     _BUNDLE_MARKER,
     _RUNTIME_NOTE,
     _SINGLE_SKILL_INSTRUCTION,
@@ -119,6 +120,20 @@ def skills_loaded_by_scaffold(content: Any) -> list[str]:
         return [n.strip() for n in loaded.group(1).split(",") if n.strip()] if loaded else []
     match = _SKILL_NAME_RE.match(content)
     return [match.group(1)] if header.endswith(_SINGLE_SKILL_MARKER) and match and match.group(1) else []
+
+
+def typed_words_of_skill_turn(content: Any) -> Optional[str]:
+    """The words the user typed with a skill turn (slash, bundle, stacked or gateway auto-load), without any
+    skill body; ``None`` for a bare invocation."""
+    if not isinstance(content, str):
+        return None
+    if content.startswith(_AUTO_LOAD_PREFIX):
+        typed = _describe_auto_loaded_skill_turn(content)
+        return None if typed is None or re.fullmatch(r"/\S*", typed) else typed
+    typed = extract_user_instruction_from_skill_message(content)
+    if not isinstance(typed, str):
+        return None
+    return typed.strip() or None
 
 
 def skill_invocation_body(content: Any) -> Optional[str]:

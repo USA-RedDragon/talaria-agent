@@ -34,9 +34,17 @@ WITHDRAWN = ("closed", "revoked")
 
 
 def pinned_entries(ledger: dl.Ledger) -> list[dl.Entry]:
-    """The user's rules, facts, corrections and approvals in *ledger* that still hold, oldest first."""
-    return [e for e in ledger.entries
-            if e.section == "user" and e.fields.get("keep") and e.status not in WITHDRAWN]
+    """The user's rules, facts, corrections and approvals in *ledger* that still hold, oldest first. Text a
+    skill turn carried is never the user's rule."""
+    entries = [e for e in ledger.entries
+               if e.section == "user" and e.fields.get("keep") and e.status not in WITHDRAWN]
+    if not entries:
+        return entries
+    try:
+        bodies = dl._skill_texts()
+    except Exception:
+        bodies = []
+    return [e for e in entries if not dl.is_skill_text(e.text, bodies)] if bodies else entries
 
 
 def _line(e: dl.Entry) -> str:

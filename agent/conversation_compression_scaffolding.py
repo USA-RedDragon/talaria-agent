@@ -104,6 +104,42 @@ def user_authored_text(message: Any) -> Optional[str]:
     return user_authored_text_of(_message_text(message))
 
 
+def _authorship(message: dict) -> Optional[dict]:
+    meta = message.get("display_metadata")
+    if isinstance(meta, str):
+        try:
+            import json
+
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    value = meta.get("authorship") if isinstance(meta, dict) else None
+    return value if isinstance(value, dict) and value.get("by") else None
+
+
+def typed_user_words(message: Any) -> Optional[str]:
+    """What the person typed in *message*, for rules and facts kept in their name: ``None`` for a row Hermes
+    wrote (by its authorship, or ``user_authored_text``), the typed text the row's authorship records, and for
+    a skill turn only the instruction typed with it (never the skill's body)."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return None
+    author = _authorship(message)
+    if author is not None:
+        if author.get("by") != "user":
+            return None
+        typed = author.get("typed_text")
+        if isinstance(typed, str):
+            return typed.strip() or None
+    words = user_authored_text(message)
+    if words is None:
+        return None
+    from agent.skill_commands import skills_loaded_by_scaffold, typed_words_of_skill_turn
+
+    if skills_loaded_by_scaffold(words):
+        return typed_words_of_skill_turn(words)
+    return words
+
+
 def is_page_answer(text: str) -> bool:
     """Whether *text* (as ``user_authored_text`` returns it) is an answer sent from a hub page."""
     return isinstance(text, str) and text.startswith(PAGE_ANSWER_PREFIX)

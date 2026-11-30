@@ -84,6 +84,9 @@ _KEEP_RES = (
         r"|(?:is|are) (?:not )?allowed|no more \w+|only ever|stop \w+ing|do not \w+|don'?t \w+|the rule is"
         r"|there (?:needs|has) to be|needs? (?:\w+ )?to back|every (?:\d+|few|other) ?-? ?(?:min\w*|hours?|days?|turns?)"
         r"|(?:runs|builds|tests|jobs|commits) (?:are|must be|should be|stay)\b"
+        r"|should(?:n'?t| not| never| always| only) \w+|(?<!\bthis )(?<!\bthat )(?<!\bit )(?:is|are)(?: not|n'?t) "
+        r"(?:appropriate|acceptable|allowed|wanted|ok|okay)\b|you(?:'re| are) (?:tasked|supposed|expected) (?:with|to)"
+        r"|(?-i:\bNO [A-Z][A-Z]{2,}\b)"
         r"|so (?:that )?i can (?:watch|see|follow|check|review)\b|\bruns? (?:headed|headless)\b)", re.IGNORECASE)),
     ("fact", re.compile(
         r"\b(?:the (?:way|trick|key|fix|answer|button|command|shortcut) (?:to|for) [^.!?\n]{2,80}\b(?:is|was)\b"
@@ -105,34 +108,98 @@ _OUTBURST_RE = re.compile(
     r"\b(?:unacceptable|unnatural|ridiculous|useless|terrible|awful|garbage|stupid|insane|absurd|gross|wtf|"
     r"pathetic|not a fix|hate this|sick of|tired of)\b", re.IGNORECASE)
 _NOT_A_RULE_RE = re.compile(
-    r"\bnever mind\b|\bstop (?:doing|saying|telling me|sending|showing|making) (?:this|that|it|these|those)\b",
+    r"\bnever mind\b|\bstop (?:doing|saying|telling me|sending|showing|making) (?:this|that|it|these|those)\b"
+    r"|\b(?:i )?(?:don'?t|do not) (?:care|know|get it|understand|think|see why|even)\b",
     re.IGNORECASE)
 _CONCRETE_RE = re.compile(r"`|[/~]\w|--\w|\w\.\w{1,5}\b|\d")
+_QUESTION_RE = re.compile(r"^\W*(?:why|what|how|who|where|when|wtf)\b|\?\W*$", re.IGNORECASE)
+
+
+def _shouting(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    return len(letters) >= 8 and sum(c.isupper() for c in letters) / len(letters) > 0.7
+
+
+def is_reaction(sentence: str) -> bool:
+    """One sentence that carries nothing to act on: a question, or a complaint, insult or shout with no rule or
+    fact in it."""
+    body = (sentence or "").strip()
+    if not re.search(r"[^\W\d_]", body):
+        return True
+    if _QUESTION_RE.search(body):
+        return True
+    if keep_reason(body):
+        return False
+    return bool(_OUTBURST_RE.search(body)) or _shouting(body) or bool(_NOT_A_RULE_RE.fullmatch(body.strip(" .!")))
 
 
 def is_outburst(text: str) -> bool:
-    """A reaction, insult or complaint with nothing to act on once the conversation is gone."""
+    """A reaction, insult or complaint with nothing to act on once the conversation is gone: every sentence of
+    it is a reaction. Anger around an instruction does not make it one."""
     body = (text or "").strip()
-    if _CONCRETE_RE.search(body):
+    if _CONCRETE_RE.search(body) or keep_reason(body):
         return False
-    if _OUTBURST_RE.search(body):
-        return True
-    letters = [c for c in body if c.isalpha()]
-    return len(letters) >= 8 and sum(c.isupper() for c in letters) / len(letters) > 0.7 and not re.search(
-        r"\b(?:always|never|must|from now on|going forward)\b", body, re.IGNORECASE)
+    return all(is_reaction(s) for s in _SENTENCE_RE.findall(body)) and bool(
+        _OUTBURST_RE.search(body) or _shouting(body) or _QUESTION_RE.search(body))
 
 
 def keep_reason(text: str) -> str:
-    """Why a user message is kept as a fact or rule: ``correction``, ``rule``, ``fact``, ``approval`` or ``""``."""
+    """Why a user message is kept as a fact or rule: ``correction``, ``rule``, ``fact``, ``approval`` or ``""``.
+    A rule said in anger is still a rule."""
     body = (text or "").strip()
     if not body or body.endswith("?") and len(body) < 120:
         return ""
     for label, rx in _KEEP_RES:
         if rx.search(_NOT_A_RULE_RE.sub(" ", body) if label == "rule" else body):
-            if label == "rule" and is_outburst(body):
-                continue
             return label
     return ""
+
+
+_SKILL_TEXTS: dict[tuple[str, float], str] = {}
+
+
+def _skill_texts() -> list[str]:
+    """The bodies of the installed skills, whitespace-normalized (re-read when a file changes)."""
+    from agent.skill_commands import get_skill_commands
+
+    out = []
+    for info in (get_skill_commands() or {}).values():
+        path = info.get("skill_md_path") if isinstance(info, dict) else None
+        if not path:
+            continue
+        try:
+            key = (str(path), Path(path).stat().st_mtime)
+            if key not in _SKILL_TEXTS:
+                _SKILL_TEXTS[key] = " ".join(Path(path).read_text(encoding="utf-8").split())
+        except OSError:
+            continue
+        out.append(_SKILL_TEXTS[key])
+    return out
+
+
+def is_skill_text(text: str, bodies: Optional[list[str]] = None) -> bool:
+    """Whether *text* is copied from an installed skill (a user entry that a skill turn put in the ledger)."""
+    parts = [" ".join(p.split()).strip("… ") for p in (text or "").split(" … ")]
+    parts = [p for p in parts if p]
+    if not parts or sum(map(len, parts)) < 24:
+        return False
+    if bodies is None:
+        try:
+            bodies = _skill_texts()
+        except Exception:
+            return False
+    return any(all(p in body for p in parts) for body in bodies)
+
+
+def drop_skill_text(ledger: "Ledger") -> "Ledger":
+    """*ledger* without the user entries that hold a skill's text, not words the user wrote."""
+    try:
+        bodies = _skill_texts()
+    except Exception:
+        return ledger
+    if bodies:
+        ledger.entries = [e for e in ledger.entries if not (e.section == "user" and is_skill_text(e.text, bodies))]
+    return ledger
 
 
 def _keep_text(words: str) -> str:
@@ -329,7 +396,7 @@ def capture(
 ) -> Ledger:
     """Add the entries of ``messages[start:end]`` to *ledger* (in place, returned). Rows outside the range are
     read only for context: the question a captured answer refers to, and whether a question was answered."""
-    from agent.conversation_compression_scaffolding import is_page_answer, user_authored_text
+    from agent.conversation_compression_scaffolding import is_page_answer, typed_user_words, user_authored_text
 
     calls: dict[str, tuple[str, str]] = {}
     for m in messages:
@@ -377,6 +444,11 @@ def capture(
             if inside and _ASYNC_DONE_RE.match(notice):
                 _settle_dispatch(ledger, notice)
             continue
+        if not is_page_answer(words):
+            words = typed_user_words(m)
+            if words is None:
+                last_question, after_handoff = "", False
+                continue
         if inside:
             # Only an assistant question gives context ("Which one?", a page); a statement does not.
             q = _question_tail(last_question) if "?" in last_question[-600:] else ""
@@ -706,7 +778,7 @@ def attach(
     """*summary* with the updated ledger block at its end. Off (unchanged) when *max_chars* <= 0."""
     if max_chars <= 0:
         return summary
-    ledger = from_messages(messages[:end])
+    ledger = drop_skill_text(from_messages(messages[:end]))
     capture(ledger, messages, start, end)
     if session_id:
         from agent.rule_extractor import merge

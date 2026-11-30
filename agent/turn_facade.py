@@ -62,9 +62,9 @@ class TurnFacadeMixin:
         from agent.background_review import cancel_background_review_for_live_turn
 
         cancel_background_review_for_live_turn(self)
-        from agent.rule_extractor import cancel as cancel_rule_extraction
+        from agent.rule_extractor import yield_to_turn
 
-        cancel_rule_extraction(getattr(self, "session_id", "") or "")
+        yield_to_turn(getattr(self, "session_id", "") or "")
 
         from agent import relay_runtime
         from agent.agent_init_session import agent_interface
