@@ -40,6 +40,11 @@ def compress_in_transaction(holder, conn, session_id, payload, prepared):
     if prepared['in_place']:
         child = target
         archive_on_connection(holder, conn, target, prepared['messages'])
+        if prepared.get('system_prompt'):
+            conn.execute('UPDATE sessions SET system_prompt_hash=?, system_prompt=NULL WHERE id=?',
+                         (holder._store_system_prompt(conn, prepared['system_prompt']), target))
+            from ..conversation._store.core import _delete_unreferenced_system_prompts
+            _delete_unreferenced_system_prompts(conn)
         affected = {session_id, target}
     else:
         child = uuid.uuid4().hex

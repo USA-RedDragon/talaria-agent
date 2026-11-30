@@ -89,6 +89,10 @@ async def prepare_compress(authority, live, payload, prepared):
                 protect_first_n=options.get('protect_first_n', 3), protect_last_n=options.get('protect_last_n', 20),
                 min_tail_user_messages=max(1, _parse_config_int(options.get('min_tail_user_messages', 1), 1)),
                 custom_providers=config.get('custom_providers'))
+            from agent.compaction_settings import apply_handoff_settings
+            apply_handoff_settings(compressor, options)
+            # Only the id: bind_session_state would load and persist this row's cooldowns outside the receipt.
+            compressor._session_id = snapshot['target']
             compressed = compressor.compress(json.loads(json.dumps(head)), force=True,
                                                focus_topic=request.focus_topic, memory_context=memory_context)
             if not any(m.get('_compressed_summary') for m in compressed):
@@ -97,6 +101,11 @@ async def prepare_compress(authority, live, payload, prepared):
     compressed, compressor = await asyncio.to_thread(summarize)
     owner.context_compressor = compressor
     owner.owned = resident is None and not isinstance(compressor, ContextCompressor)
+    if compressed is not None:
+        compressed = await asyncio.to_thread(_carry_plan, store, snapshot['target'], compressed)
+    system_prompt = None
+    if compressed is not None:
+        system_prompt = await asyncio.to_thread(_pinned_prompt, store, snapshot['target'], compressed, options)
     # The same report every native /compress prints ("Compressed: N → M messages").
     from agent.manual_compression_feedback import summarize_manual_compression
     if compressed is None:
@@ -118,7 +127,42 @@ async def prepare_compress(authority, live, payload, prepared):
     # The committed boundary is announced to the engine that compressed (``on_session_start``
     # with boundary_reason="compression"), as the agent path does after its own commit.
     return dict(prepared, messages=compressed, summary=summary, post_compaction=hook, engine_owner=owner,
-                in_place=is_truthy_value(options.get('in_place'), default=True))
+                in_place=is_truthy_value(options.get('in_place'), default=True), system_prompt=system_prompt)
+
+
+def _carry_plan(store, session_id, compressed):
+    """The agent path's todo fold: the open items of the session's stored list ride the compacted
+    transcript, so the first turn after this ``/compress`` still sees the plan."""
+    from agent.agent_runtime_helpers import repair_message_sequence
+    from agent.conversation_compression import _fold_todo_snapshot
+    from tools.todo_tool import TodoStore
+    owner = SimpleNamespace(_todo_store=TodoStore(), persistence=store, session_id=session_id)
+    owner._repair_message_sequence = lambda messages: repair_message_sequence(owner, messages)
+    try:
+        _fold_todo_snapshot(owner, compressed)
+    except Exception:  # health: allow BLE001 -- the plan is re-readable with the todo tool; never fail /compress
+        logger.warning('Folding the todo list into the compacted transcript failed', exc_info=True)
+    return compressed
+
+
+def _pinned_prompt(store, session_id, compressed, options):
+    """The stored system prompt with the user's standing rules rebuilt from the compacted transcript, as the
+    agent path rebuilds them at its commit boundary; ``None`` when the rules are off or nothing changes."""
+    from agent import pinned_rules
+    from agent.compaction_settings import _count
+    limit = _count(options.get('pin_user_rules_chars', 0))
+    if not limit:
+        return None
+    try:
+        record = store.sessions.get(session_id)
+        prompt = record.system_prompt if record is not None else None
+        if not prompt:
+            return None
+        block = pinned_rules.block_for(compressed, limit, session_id=session_id)
+        return None if pinned_rules.extract(prompt) == block else pinned_rules.apply(prompt, block)
+    except Exception:  # health: allow BLE001 -- the next fresh agent primes the rules from the transcript
+        logger.warning('Rebuilding the standing rules for /compress failed', exc_info=True)
+        return None
 
 
 def _engine_compress(engine, head, tail, messages, request, memory_context):
@@ -201,6 +245,8 @@ def _plugin_engine(authority, policy, config, model, runtime, resident, target, 
     engine.update_model(model=model, context_length=context_length, base_url=base_url, api_key=api_key,
                         provider=provider, api_mode=runtime.get('api_mode') or '')
     owner.context_compressor = engine
+    from agent.compaction_settings import apply_handoff_settings
+    apply_handoff_settings(engine, config.get('compression'))
     bind = getattr(engine, 'bind_session_state', None)
     if callable(bind):
         from agent.conversation_compression import context_engine_persistence, context_engine_session_db

@@ -1865,20 +1865,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         (_ctx_section if isinstance(_ctx_section, dict) else {}).get("collapse_agent_messages"), default=False)
     with suppress(Exception):
         agent.context_compressor.collapse_agent_messages = agent._collapse_agent_messages
-    # compression.decision_ledger_chars (0 = off): the decision ledger rides every handoff, bounded to N chars.
-    _comp_section = _agent_cfg.get("compression") if isinstance(_agent_cfg, dict) else None
-    _comp_section = _comp_section if isinstance(_comp_section, dict) else {}
-    with suppress(Exception):
-        agent.context_compressor.decision_ledger_chars = max(
-            0, _parse_config_int(_comp_section.get("decision_ledger_chars", 0), 0))
-        agent.context_compressor.restore_budget_chars = max(
-            0, _parse_config_int(_comp_section.get("restore_budget_chars", 0), 0))
-        agent.context_compressor.pin_user_rules_chars = max(
-            0, _parse_config_int(_comp_section.get("pin_user_rules_chars", 0), 0))
-    # compression.summary_style (legacy): "structured" writes Claude Code's nine-section summary, validated.
-    _style = str(_comp_section.get("summary_style") or "legacy").strip().lower()
-    with suppress(Exception):
-        agent.context_compressor.summary_style = _style if _style in ("legacy", "structured", "compact") else "legacy"
+    from agent.compaction_settings import apply_handoff_settings
+    apply_handoff_settings(agent.context_compressor, _agent_cfg.get("compression") if isinstance(_agent_cfg, dict) else None)
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor

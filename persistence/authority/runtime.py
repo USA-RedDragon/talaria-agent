@@ -392,7 +392,7 @@ class LocalSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class PreparedMutation:
-    """The owner's prepared commit for a policy, branch or compress mutation: the snapshot it was derived from and the prepared values under their keys (``policy``, ``git``, ``tools_changed``, ``mcp_servers``, ``in_place``, ``messages``, ``summary``, ``child``, ``request_id``, ``parent_editor_mcp_json``, ``editor_mcp_json``, ``toolsets``, ``config_secret_ref``)."""
+    """The owner's prepared commit for a policy, branch or compress mutation: the snapshot it was derived from and the prepared values under their keys (``policy``, ``git``, ``tools_changed``, ``mcp_servers``, ``in_place``, ``messages``, ``summary``, ``child``, ``request_id``, ``parent_editor_mcp_json``, ``editor_mcp_json``, ``toolsets``, ``config_secret_ref``, ``system_prompt``: compress's rebuilt standing-rules prompt for an in-place commit)."""
 
     snapshot: LocalSnapshot
     values: Mapping[str, Any] = field(default_factory=dict)
