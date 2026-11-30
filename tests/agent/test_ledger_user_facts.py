@@ -141,19 +141,12 @@ def _ask(questions, msgs, answer="later"):
         return json.loads(clarify_tool(questions, callback=callback, messages=msgs)), callback
 
 
-def test_clarify_returns_the_users_earlier_words_instead_of_asking():
+def test_clarify_shows_the_users_earlier_words_as_a_hint_and_still_asks():
     msgs = _with_ledger("Hold + to skip the cutscene.")
     questions = [{"question": "How do you skip the intro cutscene?"}]
     first, callback = _ask(questions, msgs)
-    assert first["outcome"] == PRECHECK_OUTCOME and not callback.called
+    assert callback.called and first["outcome"] == "submitted"
     assert any("Hold + to skip the cutscene." in line for line in first["prior_user_words"])
-    msgs += [{"role": "assistant", "content": "", "tool_calls": [
-        {"id": "c1", "type": "function", "function": {"name": "clarify", "arguments": json.dumps({"questions": questions})}}]},
-        {"role": "tool", "tool_call_id": "c1", "content": json.dumps(first)}]
-    second, callback = _ask(questions, msgs)
-    assert callback.called and second["outcome"] == "submitted"
-    assert second["prior_user_words"] == first["prior_user_words"]
-    assert not [e for e in dl.current(msgs).entries if e.kind == "CLARIFY"]
 
 
 def test_clarify_asks_when_nothing_matches_or_precheck_is_off():

@@ -750,26 +750,58 @@ def _terms(text: str) -> set[str]:
     return out
 
 
-def prior_user_words(messages: list[dict[str, Any]], texts: Iterable[str], limit: int = 5) -> list[str]:
-    """Ledger lines (the live ledger and its archive file) holding the user's own words that share enough
-    terms with *texts* (a clarify question and its choices) to likely answer it already, best first."""
-    query = set().union(*(_terms(t) for t in texts)) if texts else set()
-    if not query:
-        return []
+def _question_key(text: str) -> str:
+    return _norm(strip_recommended_mark(text))
+
+
+def strip_recommended_mark(text: str) -> str:
+    return re.sub(r"\s*\(Recommended\)\s*$", "", text or "")
+
+
+def _user_entries(messages: list[dict[str, Any]]) -> list[Entry]:
+    """The user entries of the live ledger and of its archive file."""
     ledger = current(list(messages or []))
-    lines = [e.render() for e in ledger.entries if e.section == "user"]
+    entries = [e for e in ledger.entries if e.section == "user"]
     if ledger.archive_path:
         try:
-            lines += [ln for ln in Path(ledger.archive_path).read_text(encoding="utf-8").splitlines()
-                      if (m := _LINE_RE.match(ln)) is not None and m.group("kind") in USER_KINDS]
+            archived = parse(LEDGER_HEADING + "\n" + Path(ledger.archive_path).read_text(encoding="utf-8"))
         except OSError:
-            pass
-    scored = []
-    for n, line in enumerate(dict.fromkeys(lines)):
-        shared = len(query & _terms(line.split(": ", 1)[-1]))
-        if shared >= 2 or (shared == 1 and len(query) <= 2):
-            scored.append((-shared, n, line))
-    return [line for _, _, line in sorted(scored)[:limit]]
+            archived = None
+        if archived is not None:
+            entries += [e for e in archived.entries if e.section == "user"]
+    return list({e.render(): e for e in entries}.values())
+
+
+def prior_answers(messages: list[dict[str, Any]], question: str, limit: int = 5) -> tuple[list[str], list[str]]:
+    """Ledger lines (live and archived) of the user's own words for a clarify *question*: ``(exact, related)``.
+    ``exact`` answered this same question before (the same words, by its key). ``related`` share the question's
+    topic: at least two of its terms and half of them, matched against the question an entry answered (or its
+    text when it answered none). The choices offered never count: they hold generic words ("work around it")."""
+    key, query = _question_key(question), _terms(strip_recommended_mark(question))
+    if not key:
+        return [], []
+    exact, scored = [], []
+    for n, e in enumerate(_user_entries(messages)):
+        asked = e.fields.get("answering", "")
+        if asked and _question_key(asked) == key:
+            exact.append(e.render())
+            continue
+        if not query:
+            continue
+        shared = len(query & _terms(asked or e.text))
+        if shared >= max(2, -(-len(query) // 2)):
+            scored.append((-shared, n, e.render()))
+    return exact[:limit], [line for _, _, line in sorted(scored)[:limit]]
+
+
+def prior_user_words(messages: list[dict[str, Any]], texts: Iterable[str], limit: int = 5) -> list[str]:
+    """Ledger lines holding the user's own words on the questions in *texts*: exact answers first, then
+    related ones (``prior_answers``)."""
+    out: list[str] = []
+    for text in texts or []:
+        exact, related = prior_answers(messages, text, limit)
+        out += [line for line in exact + related if line not in out]
+    return out[:limit]
 
 
 def attach(

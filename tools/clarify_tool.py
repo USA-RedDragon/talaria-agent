@@ -168,29 +168,33 @@ def _prechecked_before(messages: list, questions: list[str]) -> bool:
 
 
 def _precheck(normalized: list[dict], messages: Optional[list]) -> tuple[list[str], bool]:
-    """Ledger lines of the user's own words that likely answer these questions already, and whether this
-    is the first ask (the call then returns them instead of asking)."""
+    """Ledger lines of the user's own words on these questions, and whether to return them instead of asking:
+    only on the first ask, and only when every question was answered before in the same words. A related
+    answer is a hint that rides the user's answer; it never stands in for it."""
     if messages is None or not _precheck_enabled():
         return [], False
-    from agent.decision_ledger import prior_user_words
+    from agent.decision_ledger import prior_answers
 
-    texts = []
-    for q in normalized:
-        texts.append(" ".join([q["question"], *(q["choices_offered"] or [])]))
+    found: list[str] = []
+    all_exact = True
     try:
-        found = prior_user_words(messages, texts)
+        for q in normalized:
+            exact, related = prior_answers(messages, q["question"])
+            all_exact = all_exact and bool(exact)
+            found += [line for line in exact + related if line not in found]
     except Exception:
         return [], False
-    return found, bool(found) and not _prechecked_before(messages, _question_texts(normalized))
+    return found, bool(found) and all_exact and not _prechecked_before(messages, _question_texts(normalized))
 
 
 def clarify_tool(questions, callback: Optional[Callable] = None, messages: Optional[list] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
 
-    With the transcript in *messages*, the decision ledger (and its archive) is searched first: a first ask
-    whose question the user's own recorded words likely answer returns those words instead of asking
-    (outcome ``prior_answer_found``); the same questions asked again go to the user, with the words attached."""
+    With the transcript in *messages*, the decision ledger (and its archive) is searched first: a first ask of
+    questions the user already answered in the same words returns those answers instead of asking (outcome
+    ``prior_answer_found``); asked again, they go to the user. Words on the same topic only ride the user's
+    answer as ``prior_user_words``, a hint."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
@@ -200,9 +204,9 @@ def clarify_tool(questions, callback: Optional[Callable] = None, messages: Optio
     if hold:
         return json.dumps({
             "outcome": PRECHECK_OUTCOME, "questions": _question_texts(normalized), "prior_user_words": prior,
-            "notice": ("Not asked: the decision ledger holds the user's own words that likely answer this "
-                       "already. If they do, act on them and do not ask. If they do not, or they are stale, "
-                       "call clarify again with the same questions and it goes to the user."),
+            "notice": ("Not asked: the user already answered these same questions (the decision ledger holds "
+                       "their words). Act on them. If they are stale, call clarify again with the same questions "
+                       "and it goes to the user."),
         }, ensure_ascii=False)
     from agent.redact import redact_approval_display
     from tools.human_input_hooks import human_input_request
