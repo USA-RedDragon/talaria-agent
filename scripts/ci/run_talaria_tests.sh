@@ -48,6 +48,7 @@ sort -k2 "$out/summary"
 bad=0
 while read -r rc f; do
   [ "$rc" = 0 ] && continue
+  [ "$rc" = 5 ] && continue # pytest collected nothing (a helper module, or a file of skipped cases)
   if grep -qxF "$f" .github/known-failures.txt 2>/dev/null; then
     echo "::warning file=$f::fails on upstream too (known failure)"
     continue
