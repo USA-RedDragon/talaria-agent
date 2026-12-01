@@ -13,6 +13,11 @@ whether it still exists. Before an agent reports done it is shown what it create
 (``agent/turn_stop_gates.py``) and deletes each item, keeps it with a reason or hands it to the user
 (the ``leftovers`` tool). Nothing is ever deleted automatically. Deleting a recorded path needs no approval
 card (``tools/approval_own_jobs.py``), for the chat's own agents only.
+
+An agent manages its own lane: the paths it created and those of every subagent below it (a parent owns its
+subagents), live or finished; ``leftovers(action="list" | "keep" | "hand_over" | "delete")`` never reaches a
+sibling's, a parent's or another chat's. What a subagent decided passes to its parent's gate when the subagent
+finishes, and a keep that is a day old is asked about again at the next real final answer.
 """
 
 from __future__ import annotations
@@ -32,7 +37,9 @@ logger = logging.getLogger(__name__)
 
 MAX_ENTRIES = 2000
 MAX_NOTICE_ITEMS = 40
+STALE_KEEP_S = 24 * 3600
 _DECISIONS = ("keep", "hand_over")
+VOLUME_PREFIX = "docker-volume:"
 _LOCK = threading.RLock()
 _SAFE_KEY = re.compile(r"[^A-Za-z0-9_.-]")
 _PROTECTED = frozenset({"/", "/home", "/root", "/tmp", "/var", "/usr", "/etc", "/opt", "/srv", "/mnt", "/media"})
@@ -300,8 +307,38 @@ def mark_finished(agent: Any) -> None:
             _save(key, data)
 
 
+def in_lane(data: dict, e: dict, me: str) -> bool:
+    """The entry was created by ``me`` or by a subagent below it (live or finished)."""
+    return me in lineage(data, str(e.get("by") or ""))
+
+
+def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
+    data = data if data is not None else load(chat_key(agent))
+    me = creator_id(agent)
+    return [e for e in data["entries"] if isinstance(e, dict) and in_lane(data, e, me)]
+
+
+def _revisit(e: dict, data: dict, me: str, finished: set) -> bool:
+    """A decision that is asked about again at ``me``'s gate: one a finished subagent below ``me`` made (it passes
+    to its parent when it finishes), or a keep that is a day old. The user's own keep and a hand-over to the user
+    are left alone."""
+    d = e.get("decision")
+    if not isinstance(d, dict) or e.get("user") == "keep":
+        return False
+    by = str(d.get("by") or "")
+    if by and by != me and by in finished and me in lineage(data, by):
+        return True
+    if d.get("action") != "keep" or d.get("handed_over"):
+        return False
+    try:
+        return time.time() - float(d.get("time") or 0) >= STALE_KEEP_S
+    except (TypeError, ValueError):
+        return False
+
+
 def pending(agent: Any, data: Optional[dict] = None) -> list[dict]:
-    """Existing, undecided entries that ``agent`` or a finished subagent below it created. A subagent counts as
+    """Existing entries that ``agent`` or a finished subagent below it created and that need its decision:
+    undecided ones, ones a finished subagent below it only kept, and keeps a day old. A subagent counts as
     finished only once its final result was given; until then its paths are its own gate's."""
     key = chat_key(agent)
     data = data if data is not None else load(key)
@@ -310,7 +347,9 @@ def pending(agent: Any, data: Optional[dict] = None) -> list[dict]:
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
     out = []
     for e in data["entries"]:
-        if not isinstance(e, dict) or not e.get("exists", True) or settled(e) or _covered(e, data):
+        if not isinstance(e, dict) or not e.get("exists", True) or _covered(e, data):
+            continue
+        if settled(e) and not _revisit(e, data, me, finished):
             continue
         chain = lineage(data, str(e.get("by") or ""))
         if me in chain and not running.intersection(chain[:chain.index(me)]):
@@ -348,21 +387,113 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         return {"ok": False, "error": "a keep must be for good: if you still need the path, keep working and delete it "
                                       "when you are done; otherwise hand it to the user with a reason"}
     key = chat_key(agent)
+    me = creator_id(agent)
     wanted = {posixpath.normpath(p) for p in paths if isinstance(p, str) and p}
     done, unknown = [], []
     with _LOCK:
         data = load(key)
         for e in data["entries"]:
-            if e.get("path") in wanted:
-                e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": creator_id(agent),
+            if e.get("path") in wanted and e.get("exists", True) and in_lane(data, e, me):
+                e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
                                  "time": time.time()}
                 if action == "hand_over":
                     e["decision"]["handed_over"] = True
                 done.append(e["path"])
         unknown = sorted(wanted - set(done))
         if done:
+            _remember_lane(agent, data)
             _save(key, data)
     return {"ok": bool(done), "decided": done, "unknown": unknown}
+
+
+def _remember_lane(agent: Any, data: dict) -> None:
+    """A subagent that decides on its children's items is part of the tree even if it made nothing itself, so
+    its own finish passes its decisions to its parent."""
+    by, key = creator_id(agent), chat_key(agent)
+    if by != key and by not in data["tree"]:
+        data["tree"][by] = _parent_id(agent) or key
+        name = task_name(agent)
+        if name:
+            data.setdefault("names", {})[by] = name
+
+
+def _home(run: Run) -> str:
+    try:
+        code, out = run('printf %s "$HOME"')
+    except Exception:
+        return ""
+    return out.strip() if code == 0 and out.strip().startswith("/") else ""
+
+
+_DELETE_SCRIPT = ('p=$1; if [ -f "$p/.git" ]; then git -C "$p" worktree remove --force "$p" >/dev/null 2>&1; fi; '
+                  'if [ -L "$p" ] || [ -e "$p" ]; then rm -rf -- "$p"; fi; '
+                  'if [ -L "$p" ] || [ -e "$p" ]; then echo STILL; else echo GONE; fi')
+
+
+def delete(agent: Any, paths: list[str]) -> dict:
+    """Delete ``paths`` of the agent's own lane (its chat's own and its subagents', recorded as made by an agent
+    of the chat) and record them as gone, in one step and without an approval card. Never a path of another
+    lane or chat, one the user kept, one a live subagent still works in, one that was only reported along with
+    other paths, a path that holds another lane's item, nor $HOME and the folders above it."""
+    key, me = chat_key(agent), creator_id(agent)
+    run = agent_run(agent)
+    if run is None:
+        return {"ok": False, "error": "no backend to delete on", "deleted": [], "refused": {}, "unknown": []}
+    wanted = list(dict.fromkeys(posixpath.normpath(p) if p.startswith("/") else p
+                                for p in paths if isinstance(p, str) and p))
+    home = _home(run)
+    deleted: list[str] = []
+    refused: dict[str, str] = {}
+    unknown: list[str] = []
+    with _LOCK:
+        data = load(key)
+        finished = set(data.get("finished") or [])
+        live = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
+        index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
+        for p in wanted:
+            e = index.get(p)
+            if e is None or not in_lane(data, e, me):
+                unknown.append(p)
+                continue
+            chain = lineage(data, str(e.get("by") or ""))
+            why = ""
+            if e.get("user") == "keep":
+                why = "the user kept it on the Leftovers page"
+            elif live.intersection(chain[:chain.index(me)]):
+                why = "a subagent that made it still runs"
+            elif e.get("exact", True) is False:
+                why = "it was reported together with other paths, so it may hold more than the agents made"
+            elif p.startswith(VOLUME_PREFIX):
+                why = ""
+            elif not _valid_path(p) or not home or p == home or _within(home, p):
+                why = "it is, or holds, the home folder"
+            else:
+                held = [o for o in index.values() if o is not e and _within(str(o.get("path")), p)
+                        and not in_lane(data, o, me)]
+                if held:
+                    why = f"it holds {held[0]['path']}, which is not in your lane"
+            if why:
+                refused[p] = why
+                continue
+            try:
+                if p.startswith(VOLUME_PREFIX):
+                    code, out = run(f"docker volume rm -- {_q(p[len(VOLUME_PREFIX):])} >/dev/null 2>&1 "
+                                    f"|| ! docker volume inspect -- {_q(p[len(VOLUME_PREFIX):])} >/dev/null 2>&1; "
+                                    "echo GONE")
+                else:
+                    code, out = run(f"set -- {_q(p)}; " + _DELETE_SCRIPT)
+            except Exception as exc:
+                refused[p] = f"the delete failed: {exc}"
+                continue
+            if code != 0 or "GONE" not in out:
+                refused[p] = "it is still there after the delete"
+                continue
+            e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
+            deleted.append(p)
+        if deleted:
+            _save(key, data)
+    return {"ok": bool(deleted) and not refused and not unknown, "deleted": deleted, "refused": refused,
+            "unknown": unknown}
 
 
 def chats() -> list[str]:
@@ -780,12 +911,15 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
                   "calls, before any other text.", ""]
     lines += [
              "Before you report done, decide each item below:",
-             "- delete it (rm -rf <path>; paths this chat created need no approval),",
+             "- delete it: leftovers(action=\"delete\", paths=[...]) (no approval; it works for what your subagents "
+             "made too),",
              "- keep it: leftovers(action=\"keep\", paths=[...], reason=\"one line why\"),",
              "- or, when only the user can judge it, leftovers(action=\"hand_over\", paths=[...], reason=\"...\"): it is "
              "kept and listed on the user's Leftovers page; nobody is asked in the chat.",
              "Keep what is the work product (files the user asked for, repos, commits). Delete scratch, "
-             "worktrees and build output you no longer need. Then give your final answer again.", ""]
+             "worktrees and build output you no longer need. An item marked kept was decided earlier, by a "
+             "subagent or a day or more ago: delete it, or keep it again with a fresh reason. Then give your final "
+             "answer again.", ""]
     for e in items[:MAX_NOTICE_ITEMS]:
         by = e.get("by") or "?"
         name = (names or {}).get(by) or ""
@@ -796,11 +930,51 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
         d = e.get("decision") if isinstance(e.get("decision"), dict) else None
         if d and temporary_reason(d.get("reason")):
             what += f'; you kept it "{d.get("reason")}", which is not a decision now that you are done'
+        elif d:
+            dby = str(d.get("by") or "")
+            who_kept = "you" if dby == me else ((names or {}).get(dby) or "a subagent")
+            what += f'; kept by {who_kept[:60]} {_age(d.get("time"))} ago: "{str(d.get("reason") or "")[:120]}"'
         lines.append(f"- {e['path']}{'/' if e.get('dir') else ''} ({human_size(e.get('size') or 0)}, "
                      f"{_age(e.get('time'))} ago{who}; {what})")
     if len(items) > MAX_NOTICE_ITEMS:
         lines.append(f"- and {len(items) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
     return "\n".join(lines)
+
+
+REVIEW_TITLE = "Tidy up your leftovers now"
+
+
+def review_request(chat: str) -> Optional[dict]:
+    """What the hub's \"Tidy up\" button sends to one chat: ``{"kind", "text"}``, the text of a short turn that
+    only reviews the chat's leftovers with the ``leftovers`` tool and reports what it deleted and kept. The hub
+    submits it as an injected kind (``agent/authorship.py``), so it never shows as the user's message. ``None``
+    when the chat has nothing left to review. Every existing item is listed, decided or not: the user asked."""
+    from agent.authorship import LEFTOVERS_REVIEW
+    data = load(chat)
+    items = [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)
+             and e.get("user") != "keep" and not _covered(e, data)]
+    if not items:
+        return None
+    items.sort(key=lambda e: -(e.get("size") or 0))
+    names = data.get("names") or {}
+    lines = [REVIEW_TITLE, "",
+             "The user asked you to review everything your agents created that still exists. Do only this: no "
+             "other work, no other tools than leftovers (and a read of a file when you must know what it is).",
+             "- delete what is scratch or no longer needed: leftovers(action=\"delete\", paths=[...]),",
+             "- keep the work product with a fresh one-line reason: leftovers(action=\"keep\", paths=[...], reason=...),",
+             "- or, when only the user can judge, leftovers(action=\"hand_over\", paths=[...], reason=...).",
+             "Then report in one or two lines what you deleted and what you kept, and why. Skip an item a "
+             "subagent that is still running works in.", ""]
+    for e in items[:MAX_NOTICE_ITEMS]:
+        by = str(e.get("by") or "")
+        d = e.get("decision") if isinstance(e.get("decision"), dict) else None
+        note = f'; kept {_age(d.get("time"))} ago: "{str(d.get("reason") or "")[:120]}"' if d else "; undecided"
+        who = "" if by == chat else f", by {(names.get(by) or 'a subagent')[:60]}"
+        lines.append(f"- {e['path']}{'/' if e.get('dir') else ''} ({human_size(e.get('size') or 0)}, "
+                     f"{_age(e.get('time'))} ago{who}{note})")
+    if len(items) > MAX_NOTICE_ITEMS:
+        lines.append(f"- and {len(items) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
+    return {"kind": LEFTOVERS_REVIEW, "text": "\n".join(lines)}
 
 
 def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: str = "", agent: Any = None) -> str:
@@ -811,10 +985,24 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
     action = (action or "list").strip().lower()
     if action == "list":
         data = load(key)
-        rows = [{k: e.get(k) for k in ("path", "by", "tool", "size", "dir", "exists", "decision")}
-                for e in data["entries"] if e.get("exists", True)]
+        me, names = creator_id(agent), data.get("names") or {}
+        rows = []
+        for e in lane_entries(agent, data):
+            if not e.get("exists", True):
+                continue
+            row = {k: e.get(k) for k in ("path", "by", "tool", "size", "dir", "exists", "decision")}
+            row["exists"] = True
+            row["goal"] = "" if row["by"] == key else str(names.get(row["by"]) or "")
+            row["creator"] = "this chat" if row["by"] == key else row["by"]
+            row["mine"] = row["by"] == me
+            row["age"] = _age(e.get("time"))
+            rows.append(row)
         rows.sort(key=lambda r: -(r.get("size") or 0))
         return json.dumps({"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}, ensure_ascii=False)
+    if action == "delete":
+        if not isinstance(paths, list) or not paths:
+            return json.dumps({"ok": False, "error": "paths is required"})
+        return json.dumps(delete(agent, [str(p) for p in paths]), ensure_ascii=False)
     if action in _DECISIONS:
         if not isinstance(paths, list) or not paths:
             return json.dumps({"ok": False, "error": "paths is required"})
@@ -827,19 +1015,20 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
 LEFTOVERS_SCHEMA = {
     "name": "leftovers",
     "description": (
-        "List and decide the files this chat's agents created. They come from write_file, patch, and new "
+        "List, decide and delete the files your lane created. That is yours and every subagent's below you, "
+        "finished or not, never a sibling's, a parent's or another chat's. They come from write_file, patch, and new "
         "paths a terminal command made under ~/.cache, ~/Projects, $HOME or the chat's folder. Before you "
-        "report done, delete "
-        "what you no longer need (rm -rf; this chat's own paths need no approval), and decide the rest: keep "
-        "(the work product; give a one-line reason) or hand_over (kept for the user to look at on their Leftovers page "
-        "when they want; nothing is shown in the chat; say what it is). "
-        "Actions: list, keep, hand_over."
+        "report done, delete what you no longer need (action delete: no approval card, one step), and decide the "
+        "rest: keep (the work product; give a one-line reason) or hand_over (kept for the user to look at on their "
+        "Leftovers page when they want; nothing is shown in the chat; say what it is). keep, hand_over and delete "
+        "also change a decision a subagent made. "
+        "Actions: list, keep, hand_over, delete."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["list", "keep", "hand_over"]},
-            "paths": {"type": "array", "items": {"type": "string"}, "description": "For keep and hand_over."},
+            "action": {"type": "string", "enum": ["list", "keep", "hand_over", "delete"]},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "For keep, hand_over and delete."},
             "reason": {"type": "string", "description": "For keep and hand_over: one line."},
         },
         "required": ["action"],

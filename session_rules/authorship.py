@@ -49,6 +49,7 @@ HEARTBEAT = "heartbeat"
 GOAL = "goal"
 KANBAN = "kanban"
 WAKE = "wake"
+LEFTOVERS_REVIEW = "leftovers_review"
 PLUGIN = "plugin"
 IMPORTED = "imported"
 HIDDEN = "hidden"
@@ -59,7 +60,7 @@ UNATTRIBUTED = "unattributed"
 KINDS = frozenset({
     PROCESS_NOTICE, BATCH_HEADER, SUBAGENT_RESULT, SUBAGENT_TASK, AGENT_MESSAGE, CRON, NOTE, SKILL, NUDGE,
     COMPACTION, MODEL_SWITCH, PERSONALITY_SWITCH, AUTO_CONTINUE, FAILED_TURN, HEARTBEAT, GOAL, KANBAN, WAKE,
-    PLUGIN, IMPORTED, HIDDEN, TOOL_RESULT, MIRROR, UNATTRIBUTED,
+    PLUGIN, IMPORTED, HIDDEN, TOOL_RESULT, MIRROR, UNATTRIBUTED, LEFTOVERS_REVIEW,
 })
 
 # Display kinds of rows whose words the user typed (Hermes wraps or expands them; the row keeps them).
