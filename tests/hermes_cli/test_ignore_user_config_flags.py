@@ -17,6 +17,7 @@ argparse → cmd_chat → cli.main() → HermesCLI → AIAgent call chain.
 from __future__ import annotations
 
 import os
+import sys
 import textwrap
 
 import pytest
@@ -138,8 +139,10 @@ class TestIgnoreUserConfigDelegationDefault:
         import cli
         from tools.delegate_tool import DEFAULT_MAX_ITERATIONS
 
-        assert DEFAULT_MAX_ITERATIONS == _default("delegation", "max_iterations")
-        assert cli._cli_config_defaults()["delegation"]["max_iterations"] == DEFAULT_MAX_ITERATIONS
+        # 0 is the configured "no step cap"; the tool reads it as sys.maxsize.
+        assert _default("delegation", "max_iterations") == 0
+        assert DEFAULT_MAX_ITERATIONS == sys.maxsize
+        assert cli._cli_config_defaults()["delegation"]["max_iterations"] == _default("delegation", "max_iterations")
 
     def test_ignore_user_config_resolves_the_shared_iteration_cap(self, tmp_path):
         """Fresh startup sees the user cap without the flag and the shared cap with it."""

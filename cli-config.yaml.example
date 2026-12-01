@@ -2042,7 +2042,7 @@ delegation:
   #     profiles:                             # profile's subagents use ITS credentials, pool, SOUL.md and terminal policy.
   #       - name: coder
   #         description: "Writes and refactors code; runs tests."
-  max_iterations: 250                         # Max tool-calling turns per child (default: 250)
+  max_iterations: 0                           # Max tool-calling turns per child; 0 is no cap (default: 0)
   # max_concurrent_children: 10               # Max parallel child agents per batch (default: 10, floor: 1, no ceiling).
                                               # WARNING: values above 10 multiply API cost linearly.
   # restart_handoff: false                    # A graceful gateway restart hands running background subagents to the
