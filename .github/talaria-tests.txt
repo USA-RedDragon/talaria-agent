@@ -125,6 +125,7 @@ tests/agent/test_iteration_budget_warning.py
 tests/agent/test_kanban_turn_recovery.py
 tests/agent/test_lean_single_aux_call.py
 tests/agent/test_ledger_user_facts.py
+tests/agent/test_leftovers_live_subagents.py
 tests/agent/test_leftovers_stop_gate.py
 tests/agent/test_legacy_cli.py
 tests/agent/test_local_probe_disk_cache.py
@@ -312,6 +313,7 @@ tests/gateway/test_authority_unknown_resolution.py
 tests/gateway/test_automation_notification_category.py
 tests/gateway/test_automation_wake_route.py
 tests/gateway/test_background_child_approval_after_turn.py
+tests/gateway/test_background_process_notifications.py
 tests/gateway/test_baseexception_turn_notify.py
 tests/gateway/test_bootstrap_deferred_integrity_scan.py
 tests/gateway/test_bootstrap_early_exit_teardown.py
@@ -973,6 +975,7 @@ tests/tools/test_base_environment.py
 tests/tools/test_browser_use_cli.py
 tests/tools/test_clarify_gateway.py
 tests/tools/test_clarify_precheck_match.py
+tests/tools/test_clarify_result_background_notice.py
 tests/tools/test_clarify_tool.py
 tests/tools/test_code_execution.py
 tests/tools/test_code_execution_device_cwd.py
@@ -987,6 +990,7 @@ tests/tools/test_connectors_catalog.py
 tests/tools/test_connectors_tool.py
 tests/tools/test_created_paths.py
 tests/tools/test_created_paths_approval.py
+tests/tools/test_created_paths_no_leak.py
 tests/tools/test_cron_approval_mode.py
 tests/tools/test_cron_run_notice_own_output.py
 tests/tools/test_cron_run_notice_usage.py
@@ -1053,6 +1057,8 @@ tests/tools/test_finite_delegation_outcomes.py
 tests/tools/test_hub_stop_notice.py
 tests/tools/test_human_input_hooks.py
 tests/tools/test_interrupted_command_cwd.py
+tests/tools/test_leftovers_manage.py
+tests/tools/test_leftovers_more_patterns.py
 tests/tools/test_login_grant_post_hosts.py
 tests/tools/test_mcp_image_content.py
 tests/tools/test_mcp_trust_approval_scope.py
@@ -1074,6 +1080,7 @@ tests/tools/test_process_registry_list_exit.py
 tests/tools/test_process_registry_owner_chain.py
 tests/tools/test_process_registry_pty_kill.py
 tests/tools/test_process_run_time.py
+tests/tools/test_process_stall.py
 tests/tools/test_process_wait_clarity.py
 tests/tools/test_project_skills_scope.py
 tests/tools/test_registry.py
