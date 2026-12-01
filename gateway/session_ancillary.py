@@ -318,7 +318,9 @@ async def kill_process(connection, ref, params):
     if not ids:
         # Never ``not_found``: Desktop reads that reason as "this chat is gone" (dokterdok N64).
         raise AuthorityRefusal('process_not_found')
-    return await asyncio.to_thread(registry.kill_process, ids[0])
+    # The user's stop, not the agent's own: the owning agent is told (tools/process_hub_stop.py).
+    from tools.process_hub_stop import stop_from_hub
+    return await asyncio.to_thread(stop_from_hub, registry, ids[0])
 
 
 async def reload_mcp(connection, ref, params):
