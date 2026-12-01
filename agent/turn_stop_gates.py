@@ -1,9 +1,10 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, four gates may instead append the answer as an
+When the model stops with a text answer, five gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and the
+notice of files the agent created that still exist (``tools/created_paths.py``).
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -93,6 +94,42 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
 
 
 _MAX_LSP_TURN_END_NOTES = 3
+
+
+def _leftovers_notice(agent) -> Optional[str]:
+    """What this agent (or a finished subagent below it) created that still exists and has no decision yet
+    (``tools/created_paths.py``). A final answer is not accepted while any is undecided: the agent is shown the
+    list and its turn goes on, as often as it takes, with a stricter prompt after the first. A turn that ends
+    while the agent still waits on its own background work (a process, a subagent, an undelivered completion)
+    is not its finish, so nothing is asked then. Nothing is deleted or decided for the agent."""
+    if os.environ.get("HERMES_LEFTOVERS_ON_STOP", "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        from tools import created_paths
+
+        items = created_paths.pending(agent)
+        if not items:
+            return None
+        waiting = created_paths.pending_work(agent)
+        if waiting:
+            logger.info("leftovers: %s still waits on %s; not its finish", created_paths.creator_id(agent),
+                        ", ".join(waiting[:5]))
+            return None
+        items = created_paths.refresh(agent, created_paths.agent_run(agent), items)
+        if not items:
+            return None
+        turn = getattr(agent, "_current_turn_id", None)
+        asked = getattr(agent, "_leftovers_asked", None)
+        count = asked[1] + 1 if isinstance(asked, tuple) and asked[0] == turn else 1
+        agent._leftovers_asked = (turn, count)
+        if count > 1:
+            logger.warning("leftovers: %s answered without deciding %d item(s); asking again (%d)",
+                           created_paths.creator_id(agent), len(items), count)
+        names = created_paths.load(created_paths.chat_key(agent)).get("names") or {}
+        return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count)
+    except Exception:
+        logger.debug("leftovers check failed", exc_info=True)
+        return None
 
 
 def _late_lsp_verdicts(agent) -> Optional[str]:
@@ -218,6 +255,20 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
         return verdict
+    _leftovers = _leftovers_notice(agent)
+    if _leftovers:
+        final_msg["finish_reason"] = "leftovers_required"
+        _append_interim_answer(
+            agent, final_msg, messages, conversation_history, "leftovers interim flush failed"
+        )
+        from agent.authorship import HIDDEN, injected, user_row
+        append_message(messages, user_row(_leftovers, injected(HIDDEN)))
+        agent._session_messages = messages
+        return StopGateVerdict(
+            continue_turn=True, final_response=None,
+            pending_verification_response=final_response,
+            pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
+        )
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,

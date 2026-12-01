@@ -413,6 +413,9 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # makes ensure() raise FeatureUnavailable immediately instead.
     # extras tests override this var in both directions.
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    # Scripted models answer a fixed number of calls; the notice of files an agent created (Talaria 0202)
+    # would ask for one more. Its own tests turn it back on.
+    monkeypatch.setenv("HERMES_LEFTOVERS_ON_STOP", "0")
 
     # 5. Reset plugin singleton so tests don't leak plugins from
     #    ~/.hermes/plugins/ (which, per step 3, is now empty — but the
