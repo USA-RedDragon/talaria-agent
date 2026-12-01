@@ -2,8 +2,11 @@
 
 Scope: the two Hermes instances in home-cluster-flux, `hermes-kittykat` (Katelyn) first, then `hermes`
 (Jacob). Today both run `ghcr.io/usa-reddragon/talaria-hermes:v0.23.1-p14x`, which is upstream v0.23.1 plus
-talaria's `hermes/patches`. Afterwards they run the image this repository releases, `v0.23.5-tN`, on the same
-image name.
+talaria's `hermes/patches`. Afterwards they run the image this repository releases, on the same image name. The first release:
+
+- `ghcr.io/usa-reddragon/talaria-hermes:v0.23.5-t1@sha256:5ee6f145a9b784ea893b0de3af99727d352f3df7ce10ed8cef2e2dbfba59861b`
+  (multi-platform index, amd64 and arm64; git tag `v0.23.5-t1` = `bba8cf0ecd`, Release run 46754293505 with
+  CI green). Through the cluster's mirror: `jacob.pub/ghcr.io/usa-reddragon/talaria-hermes`.
 
 ## What changes in state.db
 
@@ -35,9 +38,8 @@ Dry run on copies of both stores (2026-12-01, talaria-agent `a0285ae4f3`):
 
 ## Before the switch
 
-1. Clear the blockers below. In particular, the `talaria-agent` release must publish an image, and the
-   talaria plugins must run on it.
-2. Check that main's CI and Release runs are green, and note the release tag and digest, `v0.23.5-tN@sha256:...`.
+1. Clear the blockers below. In particular, the talaria plugins must run on the new image.
+2. Use `v0.23.5-t1` above, or a newer `v0.23.5-tN` whose Release run is green.
 3. Run the image against a copy of Katelyn's home once, off-cluster: `talaria-agent gateway run` on a copied
    `/opt/data/hermes`. Check that the plugins load (`plugins list`) and that one chat resumes.
 4. Take a fresh backup: run the instance's restic backup on demand (`apps/<app>/resources/restic`), and also
@@ -47,7 +49,7 @@ Dry run on copies of both stores (2026-12-01, talaria-agent `a0285ae4f3`):
 ## Switch (one instance at a time, Katelyn's first)
 
 1. In a fresh temporary worktree of home-cluster-flux, change `apps/hermes-kittykat/resources/app/values.yaml`:
-   - `hermesTag` → `v0.23.5-tN@sha256:...` (the anchor feeds the gateway, the init containers and
+   - `hermesTag` → `v0.23.5-t1@sha256:5ee6f145a9b784ea893b0de3af99727d352f3df7ce10ed8cef2e2dbfba59861b` (the anchor feeds the gateway, the init containers and
      `HERMES_IMAGE_TAG`);
    - `HERMES_BASE_IMAGE` → `docker.io/nousresearch/hermes-agent:v0.23.5@sha256:...`;
    - leave every other key alone. The `hermes` command, `/opt/hermes/.venv` and `HERMES_HOME` keep their
@@ -73,12 +75,9 @@ Dry run on copies of both stores (2026-12-01, talaria-agent `a0285ae4f3`):
 
 ## Blockers
 
-1. Image publishing. The Release workflow builds, but the push to `ghcr.io/usa-reddragon/talaria-hermes` is
-   refused (`permission_denied: write_package`). Jacob must grant the `talaria-agent` repository Actions
-   write access on that package (package settings → Manage Actions access).
-2. Upstream sync. `upstream-sync.yaml` needs the repository variable `AUTO_COMMIT_APP_ID` and the secret
-   `AUTO_COMMIT_APP_KEY`.
-3. Talaria plugins use the removed `SessionDB` internals. v0.23.5 keeps `hermes_state` only as a compatibility
+1. (Cleared 2026-12-01) Image publishing and upstream-sync secrets: write access on the package is granted,
+   `AUTO_COMMIT_APP_ID`/`AUTO_COMMIT_APP_KEY` are set, and `v0.23.5-t1` is published.
+2. Talaria plugins use the removed `SessionDB` internals. v0.23.5 keeps `hermes_state` only as a compatibility
    module with the public names, so these break:
    - `plugins/subagent-routes/routes.py` (`SessionDB(read_only=True)`, `_is_compression_child_row`);
    - `plugin/device/insights.py` (`_read_ctx`, `_decode_content`, `get_compression_tip`,
@@ -87,7 +86,7 @@ Dry run on copies of both stores (2026-12-01, talaria-agent `a0285ae4f3`):
    Both need porting to the storage interface (`persistence_assembly.open_persistence_reader`,
    `reader.lineage`, `reader.messages`) before the switch. `talaria-private-plugins` (claude-accounts,
    claude-subscription-directsdk, project-memory and others) needs the same check; it was not reviewed here.
-4. Rollout tooling. `~/.cache/hx-allroll-carry.sh` matches only `v0.23.1-pN` tags, so it needs a
+3. Rollout tooling. `~/.cache/hx-allroll-carry.sh` matches only `v0.23.1-pN` tags, so it needs a
    `v0.23.5-tN` pattern before it can carry the new image.
-5. The talaria repository's `hermes/` build (Dockerfile, `apply-patches.sh`, the patch table) stays the
+4. The talaria repository's `hermes/` build (Dockerfile, `apply-patches.sh`, the patch table) stays the
    production source until the switch. Patches landed there after 0216 must be ported here first.
