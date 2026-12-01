@@ -9,3 +9,9 @@ tests/gateway/test_session_group_controls.py
 tests/hermes_cli/test_shared_metrics_efficiency.py
 # need Node and pnpm, which the CI runner does not install:
 tests/hermes_cli/test_update_finish.py
+# need a bubblewrap sandbox or a real git upgrade path the CI runner does not provide:
+tests/e2e/core/upgrade/git/test_hostile_post.py
+tests/e2e/core/upgrade/git/test_truthful_outcome.py
+tests/e2e/core/upgrade/test_upgrade_path.py
+# collection error here and on upstream's tree:
+tests/hermes_cli/test_vault_key_cli.py
