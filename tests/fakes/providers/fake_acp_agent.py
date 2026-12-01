@@ -288,7 +288,7 @@ class Agent:
         if method in ("session/new", "session/load") and not os.path.isabs(parsed.cwd):
             errors.append("cwd must be an absolute path")
         sid = getattr(parsed, "session_id", None)
-        if method not in ("session/load",) and sid is not None and sid not in self.sessions:
+        if method != "session/load" and sid is not None and sid not in self.sessions:
             errors.append(f"unknown sessionId {sid!r}")
         return errors
 

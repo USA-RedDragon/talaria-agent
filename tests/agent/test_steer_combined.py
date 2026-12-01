@@ -75,7 +75,7 @@ def test_a_steer_during_a_process_wait_releases_it_and_the_message_reaches_the_n
 def test_a_steer_that_can_wait_for_its_tool_does_not_release_the_wait(registry):
     agent = _running_tools(_bare_agent())
     session = registry.spawn_local("sleep 60", cwd="/tmp", task_id="t-steerwait2")
-    thread, out = _wait_in_tool_worker(agent, registry, session.id)
+    thread, _out = _wait_in_tool_worker(agent, registry, session.id)
     try:
         assert agent.steer("later", yield_tools=False)
         thread.join(1.5)

@@ -87,7 +87,7 @@ def _qqbot_extract_file_info(upload: dict):
     if not isinstance(upload, dict):
         return None
     file_info = upload.get("file_info") or (upload.get("data") or {}).get("file_info")
-    return file_info if file_info else None
+    return file_info or None
 
 
 async def _qqbot_send_media_message(client, headers, chat_type, chat_id, file_info,

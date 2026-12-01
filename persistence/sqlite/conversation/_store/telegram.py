@@ -14,7 +14,7 @@ def _normalize_telegram_topic_profile_name(profile_name: Optional[str] = None) -
     Multiplexed callers must pass the *routed* profile (``source.profile``), never the
     process-global active profile."""
     name = str(profile_name or "").strip()
-    return name if name else "default"
+    return name or "default"
 
 
 _UNLINKED_SELECT_HEAD = f"""

@@ -66,7 +66,7 @@ def test_a_key_left_in_the_environment_keeps_the_default(client, monkeypatch):
     _setup(True)
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-from-the-deployment")
     from hermes_cli.web_routers import config_env
-    monkeypatch.setattr(config_env, "load_env", lambda: {})
+    monkeypatch.setattr(config_env, "load_env", dict)
     assert config_env._providers_left_without_key("OPENROUTER_API_KEY", []) == []
     monkeypatch.delenv("OPENROUTER_API_KEY")
     assert config_env._providers_left_without_key("OPENROUTER_API_KEY", []) == ["openrouter"]
@@ -90,7 +90,7 @@ def test_removing_the_default_custom_endpoint(client, detach):
 
 def test_signing_out_of_the_default_provider(client, monkeypatch):
     _setup(True, provider="nous", model="Hermes-4-405B")
-    import hermes_cli.auth as auth
+    from hermes_cli import auth
     monkeypatch.setattr(auth, "clear_provider_auth", lambda provider_id: True)
     from hermes_cli.web_routers import oauth
     monkeypatch.setattr(oauth, "_resolve_provider_status", lambda *a, **k: {"logged_in": True})

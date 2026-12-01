@@ -26,7 +26,7 @@ class Agent:
 
 def bash(home: Path):
     def run(script: str):
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "HOME": str(home)})
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, env={**os.environ, "HOME": str(home)})
         return p.returncode, p.stdout
     return run
 
@@ -119,7 +119,7 @@ def test_record_collapses_and_keeps_first_creator(home):
 
 def test_write_file_records_the_top_most_new_folder(home, monkeypatch):
     from tools.registry import registry
-    import model_tools  # noqa: F401  (registers the tools)
+    import model_tools
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TERMINAL_ENV", "local")
     target = home / ".cache" / "new" / "deep" / "f.txt"
@@ -138,7 +138,7 @@ def test_write_file_records_the_top_most_new_folder(home, monkeypatch):
 
 def test_terminal_tool_records_command_patterns(home, monkeypatch):
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import model_tools
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TERMINAL_ENV", "local")
     agent = Agent()

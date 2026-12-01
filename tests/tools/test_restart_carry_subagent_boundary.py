@@ -41,9 +41,9 @@ def _bare_agent():
 @pytest.fixture
 def one_turn(monkeypatch):
     """``run_conversation`` around a turn body that only binds its thread, as the real one does first."""
-    import agent.turn_context as turn_context
-    import agent.turn_finalizer as turn_finalizer
-    import agent.voice_turn_route as voice_turn_route
+    from agent import turn_context
+    from agent import turn_finalizer
+    from agent import voice_turn_route
 
     def turn(agent, *_a, **_k):
         _bind_interrupt_scope(agent, lambda: run_agent)

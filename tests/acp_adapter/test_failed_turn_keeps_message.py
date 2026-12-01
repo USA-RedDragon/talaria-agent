@@ -10,7 +10,7 @@ the user the request "was not processed" and to send it again).
 
 from __future__ import annotations
 
-from tests.acp_adapter.test_failed_turn_closure import acp  # noqa: F401  (fixture)
+from tests.acp_adapter.test_failed_turn_closure import acp
 
 _QUEUED = "queued message A: rename the build job"
 _NEXT = "message B: and tag the release"

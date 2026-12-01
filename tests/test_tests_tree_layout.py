@@ -62,7 +62,7 @@ def test_every_test_directory_mirrors_a_source_directory_or_is_declared():
         d.name
         for d in TESTS_ROOT.iterdir()
         if d.is_dir()
-        and d.name not in ("__pycache__",)
+        and d.name != "__pycache__"
         and d.name not in source_dirs
         and d.name not in _NON_MIRROR_DIRS
     )

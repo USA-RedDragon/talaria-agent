@@ -49,7 +49,7 @@ async def _with_retry(connect, deadline):
     while True:
         try:
             return await connect()
-        except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError):
             if loop.time() + CONNECT_RETRY_S >= deadline:
                 raise
             await asyncio.sleep(CONNECT_RETRY_S)
@@ -151,7 +151,7 @@ async def forward_websocket(scope, receive, send, target, deadline) -> None:
 
             tasks = {asyncio.ensure_future(client_to_upstream()), asyncio.ensure_future(upstream_to_client())}
             try:
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 for task in tasks:
                     task.cancel()

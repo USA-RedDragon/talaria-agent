@@ -104,7 +104,7 @@ def _ask_text(question: str, current: str) -> Any:
     except (EOFError, KeyboardInterrupt):
         print()
         return _UNCHANGED
-    return raw if raw else _UNCHANGED
+    return raw or _UNCHANGED
 
 
 def _edit_string(field, spec) -> Any:
@@ -173,7 +173,7 @@ def _edit_env(field, spec) -> Any:
     except (EOFError, KeyboardInterrupt):
         print()
         return _UNCHANGED
-    return raw if raw else _UNCHANGED
+    return raw or _UNCHANGED
 
 
 _EDITORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], Any]] = {

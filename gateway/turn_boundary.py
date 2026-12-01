@@ -65,7 +65,7 @@ def handed_off_here(admission_id) -> bool:
 
 
 class _Turn:
-    __slots__ = ("authority", "session_id", "live", "generation", "admission_id", "agent")
+    __slots__ = ("admission_id", "agent", "authority", "generation", "live", "session_id")
 
     def __init__(self, authority, session_id, live, generation, admission_id, agent):
         self.authority, self.session_id, self.live = authority, session_id, live

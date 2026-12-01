@@ -122,7 +122,7 @@ def test_a_second_report_is_written_once_the_gap_has_passed(tmp_path):
         await asyncio.sleep(0.2)
         _blocking_frame_for_test(0.6)
         await asyncio.sleep(0.3)
-        time.sleep(1.1)
+        threading.Event().wait(1.1)
         _blocking_frame_for_test(0.6)
         await asyncio.sleep(0.3)
         dog.stop()
@@ -139,8 +139,8 @@ def test_two_reports_in_one_wall_clock_second_are_two_files(tmp_path, monkeypatc
     import datetime as real
 
     class FrozenSecond(real.datetime):
-        ticks = iter([real.datetime(2026, 11, 19, 12, 0, 7, 120000, tzinfo=real.timezone.utc),
-                      real.datetime(2026, 11, 19, 12, 0, 7, 940000, tzinfo=real.timezone.utc)])
+        ticks = iter([real.datetime(2026, 11, 19, 12, 0, 7, 120000, tzinfo=real.UTC),
+                      real.datetime(2026, 11, 19, 12, 0, 7, 940000, tzinfo=real.UTC)])
 
         @classmethod
         def now(cls, tz=None):

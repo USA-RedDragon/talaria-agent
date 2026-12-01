@@ -514,7 +514,7 @@ def _strip_orphaned_tool_blocks(result: list[dict[str, Any]]) -> None:
         # _manage_thinking_signatures demotes it.
         if len(kept) != len(m["content"]) and _has_block_type(m["content"], _THINKING_TYPES):
             m["_thinking_signature_invalidated"] = True
-        m["content"] = kept if kept else [_text_block("(tool call removed)")]
+        m["content"] = kept or [_text_block("(tool call removed)")]
     # Pass 2: tool_result whose tool_use no longer exists anywhere.
     surviving_tool_use_ids: set = set()
     for _, m in _assistant_block_lists(result):
@@ -526,7 +526,7 @@ def _strip_orphaned_tool_blocks(result: list[dict[str, Any]]) -> None:
             b for b in m["content"] if _block_type(b) != "tool_result" or b.get("tool_use_id") in surviving_tool_use_ids
         ]
         if len(new_content) != len(m["content"]):
-            m["content"] = new_content if new_content else [_text_block("(tool result removed)")]
+            m["content"] = new_content or [_text_block("(tool result removed)")]
 
 
 def _concat_content(prev: Any, curr: Any) -> list[Any]:

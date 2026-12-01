@@ -279,7 +279,7 @@ def _apply_unicodezwj(word):
     result = []
     for c in word:
         mapped = UNICODE_MAP.get(c.lower())
-        result.append(mapped if mapped else c)
+        result.append(mapped or c)
     return '\u200C'.join(result)
 
 def _apply_base64hint(word):
@@ -309,7 +309,7 @@ def _apply_dottedunicode(word):
     result = []
     for c in word:
         mapped = UNICODE_MAP.get(c.lower())
-        result.append(mapped if mapped else c)
+        result.append(mapped or c)
     return '.'.join(result)
 
 def _apply_fullwidthmixed(word):

@@ -654,7 +654,7 @@ def _drop_default_model(model_cfg: dict[str, Any]) -> None:
         model_cfg.pop(field, None)
 
 
-def detach_removed_default(providers: List[str]) -> bool:
+def detach_removed_default(providers: list[str]) -> bool:
     """With ``dashboard.detach_removed_default``, drop the main model when its provider was removed.
 
     A removed API key or sign-in left ``model.provider`` and ``model.default`` naming a provider with no
@@ -681,7 +681,7 @@ def detach_removed_default(providers: List[str]) -> bool:
         return True
 
 
-def _providers_left_without_key(env_var: str, providers: List[str]) -> List[str]:
+def _providers_left_without_key(env_var: str, providers: list[str]) -> list[str]:
     """The providers ``env_var`` served (``providers`` plus the catalog's) that no longer hold any of their API
     keys in ``.env`` or the environment."""
     import os

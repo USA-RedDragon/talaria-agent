@@ -181,7 +181,7 @@ def is_read_only_command(command: str) -> bool:
             if any(t.startswith("-i") or t == "--in-place" for t in seg):
                 return False
             continue
-        if prog in ("sort",) and any(t.startswith("-o") for t in seg):
+        if prog == "sort" and any(t.startswith("-o") for t in seg):
             return False
         if prog not in _READ_ONLY_PROGRAMS:
             return False
@@ -347,7 +347,7 @@ def _clone_source(url: str) -> str:
 # git config keys a clone may set without running anything (``-c advice.detachedHead=false``); any other key can
 # name a program (core.fsmonitor, core.sshCommand, ...), so such a clone has no known origin.
 _HARMLESS_CLONE_CONFIG = re.compile(r"(?:advice\.[A-Za-z]+|core\.(?:autocrlf|symlinks|longpaths|ignorecase)|"
-                                    r"init\.defaultBranch|http\.sslVerify)=[\w./-]*", re.I)
+                                    r"init\.defaultBranch|http\.sslVerify)=[\w./-]*", re.IGNORECASE)
 
 
 def _clone_runs_code(words: list[str]) -> bool:
@@ -387,9 +387,7 @@ def _tar_unpack(args: list[str]) -> tuple[str | None, str | None, bool] | None:
             archive, i = nxt, i + 1
         elif word.startswith("--directory="):
             directory = word.split("=", 1)[1]
-        elif word == "--directory" and nxt:
-            directory, i = nxt, i + 1
-        elif word == "-C" and nxt:
+        elif word == "--directory" and nxt or word == "-C" and nxt:
             directory, i = nxt, i + 1
         elif word.startswith("--"):
             pass
@@ -520,7 +518,7 @@ def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | Non
                 if word == "-d" and i + 1 < len(args):
                     target = args[i + 1]
         elif prog in ("curl", "wget"):
-            urls = [w for w in args if re.match(r"(?:https?|ftp)://", w, re.I)]
+            urls = [w for w in args if re.match(r"(?:https?|ftp)://", w, re.IGNORECASE)]
             to_stdout = any(w in ("-O-", "--output=-", "--output-document=-") or re.fullmatch(r"-[A-Za-z]*O-", w)
                             for w in args) or any(w in ("-O", "--output", "--output-document") and i + 1 < len(args)
                                                   and args[i + 1] == "-" for i, w in enumerate(args)) \
@@ -1437,8 +1435,8 @@ def user_prompt(review: ReviewInput) -> str:
 
 _CALL_ID = r"(?:c\d+|call_[A-Za-z0-9]+|toolu_[A-Za-z0-9]+)"
 _CALL_IDS = rf"{_CALL_ID}(?:\s*(?:,|and|&)\s*{_CALL_ID})*"
-_CALL_ID_PAREN = re.compile(rf"\s*[(\[](?:(?:call|calls|id|ids|entry)\s+)?{_CALL_IDS}[)\]]", re.I)
-_CALL_ID_WORD = re.compile(rf"\s*\b(?:(?:calls?|ids?)\s+)?{_CALL_IDS}\b", re.I)
+_CALL_ID_PAREN = re.compile(rf"\s*[(\[](?:(?:call|calls|id|ids|entry)\s+)?{_CALL_IDS}[)\]]", re.IGNORECASE)
+_CALL_ID_WORD = re.compile(rf"\s*\b(?:(?:calls?|ids?)\s+)?{_CALL_IDS}\b", re.IGNORECASE)
 
 
 def plain_reason(text: str) -> str:
@@ -1487,7 +1485,7 @@ class Verdict:
         name; absent when no rule blocked) and ``reason`` (the checker's words, without call ids)."""
         if self.decision == "unsure":
             why = self.card_text
-            why = why[len("Smart approval "):] if why.startswith("Smart approval ") else why
+            why = why.removeprefix("Smart approval ")
             return {"reason": why[:1].upper() + why[1:]}
         reason = plain_reason(self.reason)
         if self.reviewed_on:
@@ -1495,7 +1493,7 @@ class Verdict:
         return {"rule": self.rule, **({"reason": reason} if reason else {})}
 
 
-_THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.S | re.I)
+_THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 
 
 def _norm(name: str) -> str:
@@ -1531,14 +1529,14 @@ def parse_stage1(text: str) -> str | None:
 
 def parse_stage2(text: str) -> Verdict:
     body = _THINK_RE.sub("", text or "")
-    matches = re.findall(r"<block>\s*(yes|no)\s*</block>", body, re.I)
+    matches = re.findall(r"<block>\s*(yes|no)\s*</block>", body, re.IGNORECASE)
     if not matches:
         return Verdict("unsure", reason="the review model's answer had no verdict", stage=2,
                        detail={"no_verdict": True})
     if matches[-1].lower() == "no":
         return Verdict("allow", stage=2)
-    category = re.findall(r"<category>(.*?)</category>", body, re.S | re.I)
-    reason = re.findall(r"<reason>(.*?)</reason>", body, re.S | re.I)
+    category = re.findall(r"<category>(.*?)</category>", body, re.DOTALL | re.IGNORECASE)
+    reason = re.findall(r"<reason>(.*?)</reason>", body, re.DOTALL | re.IGNORECASE)
     known = _known_rule(category[-1].strip() if category else "")
     if known is None and reason:
         m = re.match(r"\s*\[([^\]]+)\]", reason[-1])
@@ -1549,7 +1547,7 @@ def parse_stage2(text: str) -> Verdict:
     why = re.sub(r"^\s*\[[^\]]*\]\s*", "", reason[-1]).strip() if reason else ""
     why = plain_reason(" ".join(why.split())[:300])
     detail: dict = {}
-    named = re.findall(r"<source>(.*?)</source>", body, re.S | re.I)
+    named = re.findall(r"<source>(.*?)</source>", body, re.DOTALL | re.IGNORECASE)
     if named and _norm(name) == _norm("Code from External"):
         from tools.approval_chat_grants import judge_source
         found = judge_source(named[-1])
@@ -1717,10 +1715,10 @@ def _self_hosted_judge(stage: int) -> bool:
 _LIMIT_REASONS = frozenset({"rate_limit", "upstream_rate_limit", "billing"})
 _TRANSIENT_REASONS = frozenset({"timeout", "overloaded", "server_error"})
 _LIMIT_TEXT = re.compile(r"hit your (?:\w+ )*limit|usage limit|rate.?limit|limit reached|out of (?:extra )?usage|"
-                         r"quota|too many requests|\b429\b", re.I)
-_TIMEOUT_TEXT = re.compile(r"timed? ?out|timeout", re.I)
+                         r"quota|too many requests|\b429\b", re.IGNORECASE)
+_TIMEOUT_TEXT = re.compile(r"timed? ?out|timeout", re.IGNORECASE)
 _CONNECTION_TEXT = re.compile(r"connection (?:error|reset|refused|aborted|closed)|\boverloaded\b|"
-                              r"\b(?:500|502|503|504|529)\b", re.I)
+                              r"\b(?:500|502|503|504|529)\b", re.IGNORECASE)
 # What the card says per kind; a PoolExhausted's own message (the pool's plain words) is used when it has one.
 _UNAVAILABLE_WORDS = {"pool": "all Claude accounts are at their limit", "limit": "it is at its usage limit",
                       "timeout": "it did not answer in time",
@@ -2151,7 +2149,7 @@ _SCRIPT_MAX_BYTES = 200_000
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _READERS = frozenset({".", "source", "bash", "sh", "zsh", "dash", "ksh", "cat", "ls", "head", "tail", "less", "grep",
                       "wc", "test", "[", "stat", "file", "diff", "cd", "echo", "printf", "true"})
-_FUNC_DEF = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*(?:\([ \t]*\))?[ \t]*\{", re.M)
+_FUNC_DEF = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*(?:\([ \t]*\))?[ \t]*\{", re.MULTILINE)
 
 
 def _shell_tokens(command: str) -> list[str]:
@@ -2268,7 +2266,6 @@ def _without_comments(command: str) -> str:
     """``command`` without its shell comments (a ``#`` that starts a word, outside quotes): a comment never runs,
     so a URL in one is the agent's own words and names no source."""
     out, quote, esc, prev = [], "", False, " "
-    lines = []
     for ch in command:
         if esc:
             esc = False

@@ -317,7 +317,7 @@ def test_grant_does_not_cover_a_dangerous_pattern(db, judge, device, project):
 
 class _Ops:
     def _exec(self, command, cwd=None, timeout=None, stdin_data=None):
-        r = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+        r = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
         return type("R", (), {"exit_code": r.returncode, "stdout": r.stdout})()
 
 

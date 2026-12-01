@@ -233,7 +233,7 @@ def main() -> int:
 
         for py_file in resolved.rglob("*.py"):
             rel = str(py_file)
-            if py_file.name in ("conftest.py",) or "/tests/" in rel:
+            if py_file.name == "conftest.py" or "/tests/" in rel:
                 continue
 
             try:

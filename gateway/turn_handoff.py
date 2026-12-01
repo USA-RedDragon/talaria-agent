@@ -148,7 +148,7 @@ async def _continue_one(runner, authority, turn) -> str:
     session_id = turn["session_id"]
     row = await asyncio.to_thread(_admission, authority, turn.get("admission_id") or "")
     status, outcome = (row or {}).get("status"), (row or {}).get("outcome")
-    if status == "terminal" and outcome not in ("interrupted",):
+    if status == "terminal" and outcome != "interrupted":
         return "finished"
     ref = SessionRef(authority.profile_id, session_id)
     if status == "unknown":

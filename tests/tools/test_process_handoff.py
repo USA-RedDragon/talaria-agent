@@ -33,7 +33,7 @@ class ShellEnv:
         if not self.reachable:
             return {"output": "[device alice-pc is not connected, so the command did not run]", "returncode": 255}
         with tempfile.TemporaryFile(dir=self.temp_dir) as out:
-            result = subprocess.run(["bash", "-c", command], stdout=out, stderr=subprocess.STDOUT,
+            result = subprocess.run(["bash", "-c", command], check=False, stdout=out, stderr=subprocess.STDOUT,
                                     timeout=timeout, cwd=cwd or None, stdin=subprocess.DEVNULL)
             out.seek(0)
             return {"output": out.read().decode(errors="replace"), "returncode": result.returncode}
@@ -87,7 +87,7 @@ def _pid_alive(pid):
 
 
 def test_backends_default_to_none(monkeypatch):
-    monkeypatch.setattr("tools.process_registry_wait_policy._effective_config", lambda: {})
+    monkeypatch.setattr("tools.process_registry_wait_policy._effective_config", dict)
     assert handoff.configured_handoff_backends() == []
     monkeypatch.setattr("tools.process_registry_wait_policy._effective_config",
                         lambda: {"terminal": {"process_handoff_backends": ["device", "local", " "]}})
@@ -246,14 +246,14 @@ async def test_gateway_hands_off_only_on_a_restart(monkeypatch):
     assert calls == []
     await GatewayShutdownMixin._stop_hand_off_processes(SimpleNamespace(_restart_requested=True))
     assert calls == [["device"]]
-    monkeypatch.setattr(handoff, "configured_handoff_backends", lambda: [])
+    monkeypatch.setattr(handoff, "configured_handoff_backends", list)
     await GatewayShutdownMixin._stop_hand_off_processes(SimpleNamespace(_restart_requested=True))
     assert calls == [["device"]]
 
 
 @pytest.mark.platforms("linux")
 def test_other_backends_still_read_error_text_as_an_exit(tmp_path, checkpoint, monkeypatch):
-    monkeypatch.setattr(handoff, "configured_handoff_backends", lambda: [])
+    monkeypatch.setattr(handoff, "configured_handoff_backends", list)
     env = ShellEnv(tmp_path)
     registry = ProcessRegistry()
     session = _spawn(registry, env, "sleep 30")

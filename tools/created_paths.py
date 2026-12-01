@@ -264,7 +264,7 @@ def pending_work(agent: Any) -> list[str]:
 
 _TEMPORARY = re.compile(r"\b(until|till|after|once|for now|temporar\w*|in the meantime|meanwhile|will be "
                         r"(?:removed|deleted|cleaned)|remove (?:it )?later|delete (?:it )?later|clean(?:ed)? up later|"
-                        r"still (?:running|in use|needed)|in progress)\b", re.I)
+                        r"still (?:running|in use|needed)|in progress)\b", re.IGNORECASE)
 
 
 def temporary_reason(reason: Any) -> bool:
@@ -651,7 +651,7 @@ class CommandProbe:
                        "docker volume inspect -- \"$v\" >/dev/null 2>&1 || printf 'V\\t%s\\n' \"$v\"; done; ")
         script += "echo DONE"
         try:
-            code, out = self.run(script)
+            _code, out = self.run(script)
         except Exception:
             self.active = False
             return
@@ -846,7 +846,7 @@ LEFTOVERS_SCHEMA = {
     },
 }
 
-from tools.registry import registry  # noqa: E402
+from tools.registry import registry
 
 registry.register(
     name="leftovers", toolset="file", schema=LEFTOVERS_SCHEMA,

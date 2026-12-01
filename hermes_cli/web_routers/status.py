@@ -672,7 +672,7 @@ async def get_status(profile: Optional[str] = None,
         status["components"] = components
         status["overall"] = ("ok" if all(item.get("status") == "ok" for item in components.values())
                              else "degraded")
-        await _advisory_pressure(status, profile_dir if profile_dir else get_hermes_home())
+        await _advisory_pressure(status, profile_dir or get_hermes_home())
 
         # Profile NAMES and ``gateway_mode`` are low-sensitivity product surface (Hermes Cloud
         # renders the profile list over a gated bind) so they survive the auth gate; the

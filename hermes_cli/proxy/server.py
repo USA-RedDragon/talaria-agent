@@ -141,7 +141,7 @@ async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred:
         return _json_error(500, f"proxy session init failed: {exc}"), None
     try:
         upstream_resp = await session.request(
-            request.method, upstream_url, data=body if body else None, headers=fwd_headers, allow_redirects=False
+            request.method, upstream_url, data=body or None, headers=fwd_headers, allow_redirects=False
         )
     except RuntimeError as exc:
         await session.close()

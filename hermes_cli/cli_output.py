@@ -70,7 +70,7 @@ def prompt(question: str, default: str | None = None, password: bool = False) ->
     display = color(f"  {question}{suffix}: ", Colors.YELLOW)
     try:
         value = (masked_secret_prompt(display) if password else line_input(display)).strip()
-        return value if value else (default or "")
+        return value or (default or "")
     except (KeyboardInterrupt, EOFError):
         print()
         return ""

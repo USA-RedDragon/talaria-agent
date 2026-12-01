@@ -128,7 +128,7 @@ def _resume_with(results_for):
 def test_off_by_default(monkeypatch):
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["delegation"]["restart_handoff"] is False
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", lambda: {})
+    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
     assert handoff.unit_handoff(SimpleNamespace(children=[]), None) == (None, None)
     release = threading.Event()
     handle = ad.dispatch_async_delegation_batch(
@@ -461,7 +461,7 @@ async def test_gateway_hands_off_only_on_a_restart_with_the_option_on(monkeypatc
     assert calls == []
     await GatewayShutdownMixin._stop_hand_off_delegations(SimpleNamespace(_restart_requested=True), ctx)
     assert calls == [(30.0, 60.0)]
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", lambda: {})
+    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
     await GatewayShutdownMixin._stop_hand_off_delegations(SimpleNamespace(_restart_requested=True), ctx)
     assert calls == [(30.0, 60.0)]
 
@@ -598,7 +598,7 @@ def test_queued_unit_is_handed_off_whole_and_queued_again_on_the_next_gateway():
     ad._reset_for_tests()
     _drain(process_registry.completion_queue)
     second_release = _occupy_only_slot()
-    make_runner, seen = _resume_with(lambda i: _entry(i, "completed", f"resumed {i}"))
+    make_runner, _seen = _resume_with(lambda i: _entry(i, "completed", f"resumed {i}"))
     assert ad.adopt_handed_off_delegations(make_runner) == 1
     assert [r["status"] for r in ad.list_async_delegations() if r["delegation_id"] == "deleg_call"] == ["queued"]
     assert _completions("deleg_call") == []

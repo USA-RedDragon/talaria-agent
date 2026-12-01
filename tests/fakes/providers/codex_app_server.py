@@ -296,7 +296,7 @@ class FakeAppServer:
     def _on_client_message(self, msg: dict) -> None:
         method, rid, params = msg.get("method"), msg.get("id"), msg.get("params")
         if rid is None:  # notification
-            known = method in {"initialized"}
+            known = method == "initialized"
             self.record({"dir": "in", "msg": msg, **({} if known else {"violation": f"unknown notification {method}"})})
             return
         spec = REQUEST_PARAMS.get(method)

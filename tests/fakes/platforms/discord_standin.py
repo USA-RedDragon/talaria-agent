@@ -304,7 +304,7 @@ class DiscordStandin(StandinServer):
                      "approximate_guild_count": 1, "integration_types_config": {"0": {}, "1": {}}}
 
     def _command(self, body: dict[str, Any]) -> dict[str, Any]:
-        cmd = {k: v for k, v in body.items() if not k.startswith("_") and k not in ("app",)}
+        cmd = {k: v for k, v in body.items() if not k.startswith("_") and k != "app"}
         cmd.setdefault("id", self.snowflake())
         cmd.update(application_id=APP_ID, version=self.snowflake(), type=cmd.get("type", 1))
         cmd.setdefault("default_member_permissions", None)

@@ -4233,8 +4233,8 @@ def compress_context(
 
 __all__ = [
     "COMPACTION_DONE_STATUS",
-    "COMPACTION_SKIPPED_STATUS",
     "COMPACTION_HEARTBEAT_STATUS",
+    "COMPACTION_SKIPPED_STATUS",
     "COMPACTION_STATUS",
     "COMPACTION_STATUS_MARKER",
     "check_compression_model_feasibility",

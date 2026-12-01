@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.tools.test_smart_provenance_judge_account import (  # noqa: F401  (fixtures and helpers)
+from tests.tools.test_smart_provenance_judge_account import (
     API, POOL_CHAT, PoolExhausted, _chat, _credit, _credits, _review, models,
 )
 from tools import approval_judge_route as R

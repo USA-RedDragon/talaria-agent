@@ -142,7 +142,7 @@ def test_vision_analyze_on_a_device_file_outside_the_chat_folder_records_a_copy(
         seen = row["display_metadata"]["seen_images"]
         assert len(seen) == 1 and seen[0]["mime"] in ("image/png", "image/jpeg")
     seen = durable["display_metadata"]["seen_images"][0]
-    mime, stored = seen_images.read(seen["id"])
+    _mime, stored = seen_images.read(seen["id"])
     assert base64.b64encode(stored).decode() in sent  # exactly the bytes the model received
     assert hashlib.sha256(stored).hexdigest() == seen["id"]
     # The model never sees the record.

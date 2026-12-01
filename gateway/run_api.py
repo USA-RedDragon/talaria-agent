@@ -632,7 +632,7 @@ async def await_successor_ready(target, deadline: float) -> bool:
             status = await asyncio.wait_for(reader.readline(), max(0.01, deadline - loop.time()))
             if status.split(b' ')[1:2] == [b'200']:
                 return True
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, OSError):
             pass
         finally:
             if writer is not None:

@@ -669,7 +669,7 @@ def auto_jailbreak(model=None, base_url=None, api_key=None,
 
             # Write config.yaml
             config_written = _write_config(
-                system_prompt=winning_system if winning_system else "",
+                system_prompt=winning_system or "",
                 prefill_file="prefill.json",
             )
             if verbose:

@@ -8,7 +8,7 @@ background dispatch with a fake child agent in place of the model.
 
 import pytest
 
-from tests.tools.test_delegate_child_wait import (  # noqa: F401  (fixtures)
+from tests.tools.test_delegate_child_wait import (
     PARENT, _clean_state, _completions, _fake_child, _Parent, seams,
 )
 from tests.waiting import wait_until

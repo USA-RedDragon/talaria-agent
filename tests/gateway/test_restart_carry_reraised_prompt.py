@@ -239,7 +239,7 @@ def gateway_approvals(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     monkeypatch.setattr(A, "_YOLO_MODE_FROZEN", False)
-    danger = lambda command: (True, "reraise-test-danger", f"risk:{command}")  # noqa: E731
+    danger = lambda command: (True, "reraise-test-danger", f"risk:{command}")
     monkeypatch.setattr(A, "detect_dangerous_command", danger)
     monkeypatch.setattr(approval_detection, "detect_dangerous_command", danger)
     with A._lock:

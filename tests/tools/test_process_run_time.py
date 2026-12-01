@@ -49,7 +49,7 @@ def test_poll_of_a_running_command_has_its_start():
         polled = process_registry.poll(session.id)
         assert polled["status"] == "running" and polled["started_at"] == session.started_at
         assert "exited_at" not in polled
-        listed = [e for e in process_registry.list_sessions() if e["session_id"] == session.id][0]
+        listed = next(e for e in process_registry.list_sessions() if e["session_id"] == session.id)
         assert listed["started_at_unix"] == session.started_at
         assert listed["uptime_seconds"] <= 2
     finally:

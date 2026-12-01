@@ -253,7 +253,7 @@ def test_the_rollout_incident_raises_no_card(slow_judge, home, monkeypatch):
     within 15 s, and the command went to Jacob."""
     from agent.subagent_lifecycle import bind_subagent_parent
     approval, cards = _smart_guard(monkeypatch, "rollout-incident")
-    root = _agent(task="turn-root-r", sid="sess-root-r")
+    _agent(task="turn-root-r", sid="sess-root-r")
     child = _agent(_lane(home), task="sa-0-roll", sid="sess-roll")
     child._approval_review_root_session = "sess-root-r"
     monkeypatch.setattr(A, "root_messages_of", lambda agent: [{"role": "user", "content": "roll it out"}]
@@ -294,7 +294,7 @@ def test_the_judge_prompt_is_bounded_whatever_the_chat_length(calls, monkeypatch
 
 
 def test_a_short_chat_is_unchanged(monkeypatch):
-    monkeypatch.setattr(A, "_config", lambda: {})
+    monkeypatch.setattr(A, "_config", dict)
     msgs = _long_chat(5, users=5)
     data = A.build_input("terminal", {"command": "true"}, messages=msgs)
     assert data.lines == A.transcript_lines(msgs)

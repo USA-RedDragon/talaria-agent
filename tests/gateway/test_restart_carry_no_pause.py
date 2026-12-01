@@ -48,7 +48,7 @@ def _clean(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_a_foreground_command_finishes_on_the_carrier_and_processes_move_after_it(owner, tmp_path, monkeypatch):
     _reserve_profile(tmp_path)
-    row, live, agent = _claimed_turn(owner, "cmd")
+    row, _live, agent = _claimed_turn(owner, "cmd")
     agent._executing_tools = True  # a 40 s foreground command runs
     yields = []
     agent.request_tool_yield = lambda *a, **k: yields.append(a) or 1
@@ -171,7 +171,7 @@ async def _kept_socket(monkeypatch):
 async def test_the_hub_socket_keeps_streaming_the_carried_turn_past_the_seal(monkeypatch):
     from gateway.run_api import KEPT_SCOPE_KEY
     from tests.gateway.test_restart_socket_close_delay import _successor
-    runner, s = await _kept_socket(monkeypatch)
+    _runner, s = await _kept_socket(monkeypatch)
     assert s.scope[KEPT_SCOPE_KEY].is_set()
     await asyncio.sleep(0.3)
     assert not s.ended.is_set()  # its session (and its subscriptions) live on: no close, no reconnect
@@ -203,7 +203,7 @@ async def _send_through(s, message):
 @pytest.mark.asyncio
 async def test_a_request_on_the_kept_socket_ends_it_once_the_next_gateway_is_ready(monkeypatch):
     from tests.gateway.test_restart_socket_close_delay import _successor
-    runner, s = await _kept_socket(monkeypatch)
+    _runner, s = await _kept_socket(monkeypatch)
     await s.to_app.put({"type": "websocket.receive", "text": '{"method": "prompt.submit"}'})
     await asyncio.sleep(0.3)
     # Not served here, and the next gateway is not ready: the carried turn's frames still reach the client.

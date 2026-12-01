@@ -41,20 +41,20 @@ _REF_RE = re.compile(
     r"|(?:[\w.-]+@(?P<h2>[\w.-]+\.[a-z]{2,}):/?(?P<p2>[\w.-]+/[\w.-]+))"
     r"|(?:(?<![\w./@:-])(?P<h3>[\w-]+(?:\.[\w-]+)*\.[a-z]{2,})/(?P<p3>[\w.-]+/[\w.-]+))"
     r"|(?:(?<![\w./@:~-])(?P<p4>[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*)(?![\w/]))",
-    re.I)
+    re.IGNORECASE)
 
 _RUN = re.compile(r"\b(run|runs|running|execute|executing|exec|test|tests|testing|build|building|install|"
-                  r"installing|import|importing)\b", re.I)
+                  r"installing|import|importing)\b", re.IGNORECASE)
 _PERMIT = re.compile(r"\b(approved|approval|allowed|allow|permitted|permission|authori[sz]ed|ok|okay|fine|"
                      r"free to|go ahead|consent|granted)\b"
-                     r"|\b(you|agents?|subagents?|they|it)\s+(can|may)\b", re.I)
+                     r"|\b(you|agents?|subagents?|they|it)\s+(can|may)\b", re.IGNORECASE)
 _NEGATION = re.compile(r"(\b(not|never|don't|dont|cannot|can't|cant|mustn't|shouldn't|won't|stop|"
                        r"revoke[ds]?|revoking|withdraw[ns]?|withdrew|rescind(?:ed)?|disallow(?:ed)?|"
-                       r"forbid(?:den)?|anymore|longer)\b|\bno\s+(code|running|tests?|more)\b)", re.I)
+                       r"forbid(?:den)?|anymore|longer)\b|\bno\s+(code|running|tests?|more)\b)", re.IGNORECASE)
 # Wording that limits or excludes: such a sentence neither grants nor withdraws (the review model reads it).
-_LIMIT = re.compile(r"\b(except|unless|other than|besides|without|but not|only if|if)\b", re.I)
+_LIMIT = re.compile(r"\b(except|unless|other than|besides|without|but not|only if|if)\b", re.IGNORECASE)
 _WITHDRAW = re.compile(r"\b(revoke[ds]?|revoking|withdraw[ns]?|withdrew|rescind(?:ed)?|take back|no longer|"
-                       r"not allowed anymore|not approved anymore|disallow(?:ed)?|forbid(?:den)?)\b", re.I)
+                       r"not allowed anymore|not approved anymore|disallow(?:ed)?|forbid(?:den)?)\b", re.IGNORECASE)
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
@@ -98,7 +98,7 @@ _PROJECT_HOSTS = {
 }
 _HOST_RE = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
 _SEG_RE = re.compile(r"[\w.@~+-]+")
-_NPM_SHORTHAND = re.compile(r"(github|gitlab|bitbucket|gist):([\w.-]+/[\w.-]+)", re.I)
+_NPM_SHORTHAND = re.compile(r"(github|gitlab|bitbucket|gist):([\w.-]+/[\w.-]+)", re.IGNORECASE)
 
 
 def _identity(host: str, segments: list[str], keep: int, display: bool = False) -> str:
@@ -124,7 +124,7 @@ def url_source(ref: str, *, clone: bool = False, display: bool = False) -> str |
         host = {"github": "github.com", "gist": "gist.github.com", "gitlab": "gitlab.com",
                 "bitbucket": "bitbucket.org"}[m.group(1).lower()]
         return source_identity(f"https://{host}/{m.group(2)}")
-    scp = re.fullmatch(r"[\w.-]+@(?P<h>[\w.-]+\.[a-z]{2,}):/?(?P<p>[\w.-]+/[\w.-]+?)(?:\.git)?/?", ref, re.I)
+    scp = re.fullmatch(r"[\w.-]+@(?P<h>[\w.-]+\.[a-z]{2,}):/?(?P<p>[\w.-]+/[\w.-]+?)(?:\.git)?/?", ref, re.IGNORECASE)
     if scp:
         return source_identity(f"https://{scp.group('h')}/{scp.group('p')}")
     if ref.lower().startswith("git+"):
@@ -322,7 +322,7 @@ def covers(grants: Any, ref: str) -> bool:
 _CMD_URL = re.compile(
     r"(?:git\+)?(?:https?|ssh|git|ftp)://[^\s'\"<>|;&`)(\\]+"
     r"|\b[\w.-]+@[\w.-]+\.[a-z]{2,}:/?[\w.-]+/[\w.-]+"
-    r"|\b(?:github|gitlab|bitbucket|gist):[\w.-]+/[\w.-]+", re.I)
+    r"|\b(?:github|gitlab|bitbucket|gist):[\w.-]+/[\w.-]+", re.IGNORECASE)
 _PKG_CMD = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|exec|dlx|x)\b|\bnpx\b|\bgo\s+(?:install|run|get)\b")
 
 
@@ -351,7 +351,7 @@ def command_sources(command: str) -> list[tuple[str, str | None]]:
             if word.startswith(("-", ".", "/", "~", "$")) or "://" in word or ":" in word:
                 continue
             if golike:  # go install host/owner/repo/cmd@version
-                if re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[\w.-]+/[\w.-]+(?:/[\w./-]*)?(?:@[\w.-]+)?", word, re.I):
+                if re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[\w.-]+/[\w.-]+(?:/[\w./-]*)?(?:@[\w.-]+)?", word, re.IGNORECASE):
                     add(word, url_source("https://" + word.split("@")[0], clone=True))
             elif re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*(?:#[\w./-]+)?", word):  # npm: owner/repo is GitHub
                 add(word, source_identity("github.com/" + word.split("#")[0]))
@@ -388,7 +388,7 @@ def events_of_text(text: str) -> list[tuple[str, str | None]]:
                 continue
             if _RUN.search(sentence) and _PERMIT.search(sentence):
                 out.extend(("grant", s) for s in srcs)
-        elif _WITHDRAW.search(sentence) and re.search(r"\b(approv|grant|permission|allow|run|code)", sentence, re.I):
+        elif _WITHDRAW.search(sentence) and re.search(r"\b(approv|grant|permission|allow|run|code)", sentence, re.IGNORECASE):
             out.append(("withdraw", None))
     return out
 
@@ -498,7 +498,7 @@ def card_identity(ref: str) -> str | None:
     if not ref or any(c.isspace() for c in ref) or "," in ref:
         return None
     if "://" not in ref and "@" not in ref and ":" not in ref.split("/", 1)[0] and "." in ref.split("/", 1)[0]:
-        return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.I) else None
+        return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.IGNORECASE) else None
     return url_source(ref) or source_identity(ref)
 
 

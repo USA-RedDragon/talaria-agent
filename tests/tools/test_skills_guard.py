@@ -522,7 +522,7 @@ class TestScanSkillCached:
             monkeypatch.setattr(
                 skills_guard, "_COMPILED_THREAT_PATTERNS",
                 [row for row in old_table
-                 if row[1] not in ("inline_shell_exec",)
+                 if row[1] != "inline_shell_exec"
                  and not (row[1] == "destructive_home_rm" and "~" in row[0].pattern)])
             _first, prov_first = skills_guard.scan_skill_cached(skill_dir, cache_dir=tmp_path / "cache")
             assert "inline_shell_exec" not in prov_first.get("rules", [])

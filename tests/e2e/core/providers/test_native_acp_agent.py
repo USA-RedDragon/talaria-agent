@@ -237,7 +237,7 @@ def test_every_request_is_schema_valid_and_selects_the_configured_model(outcomes
     grouped = _calls(sc.fake)
     assert len(grouped) == 3, f"one agent process per model call expected, got {len(grouped)}"
     for pid, recs in grouped.items():
-        methods = [r["msg"]["method"] for r in recs if r["msg"]["method"] not in ("session/cancel",)]
+        methods = [r["msg"]["method"] for r in recs if r["msg"]["method"] != "session/cancel"]
         assert methods == ["initialize", "session/new", "session/set_config_option", "session/prompt"], (pid, methods)
         init, new, select, prompt = (r["msg"]["params"] for r in recs[:4])
         assert init["protocolVersion"] == acp.PROTOCOL_VERSION

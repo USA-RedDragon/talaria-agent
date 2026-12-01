@@ -136,7 +136,7 @@ def test_another_path_to_the_marked_home_is_withheld_too(root):
     _mark(root)
     other = root / "profiles" / "dev" / ".." / "OPS"
     (root / "profiles" / "dev").mkdir()
-    assert secret_scope.load_env_file(other / ".env") in ({}, )  # as written or resolved: the same profile
+    assert secret_scope.load_env_file(other / ".env") == {}  # as written or resolved: the same profile
     assert secret_scope.load_env_file(Path(str(_ops(root)) + os.sep) / ".env") == {}
 
 

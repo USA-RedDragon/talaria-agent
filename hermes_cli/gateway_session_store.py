@@ -510,7 +510,7 @@ class SurfaceLabelReader:
         return [{**entry.session.as_session_row(), "last_active": entry.last_active} for entry in entries]
 
     def list_sessions_rich(self, source=None, sources=None, limit=20, offset=0, **kw):
-        requested = sources if sources else ([source] if source else None)
+        requested = sources or ([source] if source else None)
         if not requested:
             return self._list(None, limit, offset, None, **kw)
         return self._labelled(

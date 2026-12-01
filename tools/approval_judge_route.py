@@ -177,7 +177,7 @@ def account_label(provider: str) -> str:
     """\"API account caam\" for ``claude-api-caam``, as the hub names it; \"API credits\" for the pooled provider."""
     if provider == CREDITS_PROVIDER:
         return "API credits"
-    return "API account " + (provider[len(API_PREFIX):] if provider.startswith(API_PREFIX) else provider)
+    return "API account " + (provider.removeprefix(API_PREFIX))
 
 
 def used_api_account() -> Optional[str]:

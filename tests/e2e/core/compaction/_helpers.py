@@ -291,7 +291,7 @@ def norm(msg: dict[str, Any]) -> tuple:
     text = flatten(msg.get("content"))
     if role == "user":
         marks = tuple(sorted(set(MARKER_RE.findall(text))))
-        return ("user", marks if marks else _squash(text))
+        return ("user", marks or _squash(text))
     if role == "assistant":
         return ("assistant", _squash(text), _calls(msg.get("tool_calls")))
     if role == "tool":

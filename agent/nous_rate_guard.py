@@ -54,7 +54,7 @@ def _parse_reset_seconds(headers: Optional[Mapping[str, str]]) -> Optional[float
         if val > 0:
             return val
     retry_after = parse_retry_after_seconds(lowered.get("retry-after"))
-    return retry_after if retry_after else None
+    return retry_after or None
 
 
 def record_nous_rate_limit(

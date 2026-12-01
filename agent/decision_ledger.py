@@ -191,7 +191,7 @@ def is_skill_text(text: str, bodies: Optional[list[str]] = None) -> bool:
     return any(all(p in body for p in parts) for body in bodies)
 
 
-def drop_skill_text(ledger: "Ledger") -> "Ledger":
+def drop_skill_text(ledger: Ledger) -> Ledger:
     """*ledger* without the user entries that hold a skill's text, not words the user wrote."""
     try:
         bodies = _skill_texts()
@@ -502,7 +502,7 @@ def _provenance(message: dict[str, Any], raw: str) -> dict[str, str]:
         except Exception:
             when = None
     if isinstance(when, (int, float)) and when > 0:
-        out["at"] = _dt.datetime.fromtimestamp(when, _dt.timezone.utc).strftime("%Y-%m-%d")
+        out["at"] = _dt.datetime.fromtimestamp(when, _dt.UTC).strftime("%Y-%m-%d")
     elif isinstance(when, str) and re.match(r"\d{4}-\d{2}-\d{2}", when):
         out["at"] = when[:10]
     row = message.get("_row_id") or message.get("message_id")

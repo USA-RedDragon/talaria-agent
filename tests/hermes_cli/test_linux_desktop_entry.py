@@ -359,7 +359,7 @@ def test_exec_keeps_resolver_fallback_when_no_wrapper_on_path(
 
     def fake_resolve():
         # Mirror resolve_hermes_bin's chain: argv[0] → relative → PATH → None.
-        return sys.argv[0] if sys.argv[0] else None
+        return sys.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
 
@@ -409,7 +409,7 @@ def test_exec_uses_known_wrapper_when_path_lookup_misses(
     monkeypatch.setattr("shutil.which", lambda name: None)
 
     def fake_resolve():
-        return sys.argv[0] if sys.argv[0] else None
+        return sys.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
@@ -607,7 +607,7 @@ def test_exec_rejects_known_wrapper_from_another_checkout(
     monkeypatch.setattr("shutil.which", lambda name: None)
 
     def fake_resolve():
-        return sys.argv[0] if sys.argv[0] else None
+        return sys.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
@@ -965,7 +965,7 @@ def test_exec_falls_back_to_running_interpreter_when_probe_fails(
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
 
     def fake_resolve():
-        return _s.argv[0] if _s.argv[0] else None
+        return _s.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
     # Force the probe to fail for whatever interpreter gets chosen first.
@@ -1048,7 +1048,7 @@ def test_wrapper_ownership_accepts_shim_via_symlinked_home(tmp_path, monkeypatch
     repo_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", [str(repo_script), "desktop"])
     assert lde._resolve_hermes_bin_for_desktop_entry(
-        resolve_fn=lambda: sys.argv[0] if sys.argv[0] else None,
+        resolve_fn=lambda: sys.argv[0] or None,
         checkout_root=lexical_checkout,
     ) == str(shim)
 
@@ -1163,7 +1163,7 @@ def test_probe_skips_wrapper_with_escaping_python_shebang(
     monkeypatch.setattr("shutil.which", lambda name: None)
 
     def fake_resolve():
-        return sys.argv[0] if sys.argv[0] else None
+        return sys.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
@@ -1197,7 +1197,7 @@ def test_probe_accepts_shell_launcher_wrapper(tmp_path, xdg_home, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
 
     def fake_resolve():
-        return sys.argv[0] if sys.argv[0] else None
+        return sys.argv[0] or None
 
     monkeypatch.setattr("hermes_cli.relaunch.resolve_hermes_bin", fake_resolve)
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])

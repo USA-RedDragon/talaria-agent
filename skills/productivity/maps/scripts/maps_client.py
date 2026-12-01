@@ -362,7 +362,7 @@ def build_overpass_nearby(tag_key, tag_val, lat, lon, radius, limit,
     tagged under more than one OSM key). Otherwise falls back to the
     single ``tag_key``/``tag_val`` pair for back-compat.
     """
-    pairs = tag_pairs if tag_pairs else [(tag_key, tag_val)]
+    pairs = tag_pairs or [(tag_key, tag_val)]
     religion_filter = ""
     if religion:
         religion_filter = f'["religion"="{religion}"]'
@@ -392,7 +392,7 @@ def build_overpass_bbox(tag_key, tag_val, south, west, north, east, limit,
 
     See ``build_overpass_nearby`` for ``tag_pairs`` semantics.
     """
-    pairs = tag_pairs if tag_pairs else [(tag_key, tag_val)]
+    pairs = tag_pairs or [(tag_key, tag_val)]
     religion_filter = ""
     if religion:
         religion_filter = f'["religion"="{religion}"]'

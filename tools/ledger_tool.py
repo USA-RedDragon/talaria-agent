@@ -65,7 +65,7 @@ def _search(ledger: dl.Ledger, query: str) -> list[str]:
 
 
 def ledger_tool(
-    action: str, kind: Optional[str] = None, text: Optional[str] = None, id: Optional[str] = None,  # noqa: A002
+    action: str, kind: Optional[str] = None, text: Optional[str] = None, id: Optional[str] = None,
     note: Optional[str] = None, query: Optional[str] = None, messages: Optional[list] = None,
     tool_call_id: Optional[str] = None, agent: Any = None,
 ) -> str:
@@ -104,7 +104,7 @@ def ledger_tool(
     return json.dumps({"ok": False, "error": f"unknown action {action!r}"})
 
 
-from tools.registry import registry  # noqa: E402
+from tools.registry import registry
 
 registry.register(
     name="ledger", toolset="todo", schema=LEDGER_SCHEMA, check_fn=check_ledger_requirements,

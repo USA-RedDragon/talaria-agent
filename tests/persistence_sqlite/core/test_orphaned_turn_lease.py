@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-import persistence.core.turn_holders as turn_holders
+from persistence.core import turn_holders
 from persistence.sqlite._state.errors import SessionTurnLeaseLostError
 from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards
 from persistence_assembly import open_persistence, profile_scope

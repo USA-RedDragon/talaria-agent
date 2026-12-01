@@ -1727,7 +1727,7 @@ def _probe_exit_diag(diag_path: Path) -> None:
         try:
             event = json.loads(last_event)
             tag = event.get("tag", "?")
-            _probe(6, tag in ("gateway.start",), f"Last lifecycle event: tag={tag} pid={event.get('pid', '?')} ts={event.get('ts', '?')}")
+            _probe(6, tag == "gateway.start", f"Last lifecycle event: tag={tag} pid={event.get('pid', '?')} ts={event.get('ts', '?')}")
         except Exception:
             _probe(6, False, f"Last lifecycle line not JSON: {last_event[:120]}")
     except Exception as exc:

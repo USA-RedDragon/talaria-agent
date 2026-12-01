@@ -284,7 +284,7 @@ def get_toolset(name: str, *, include_registry: bool = True) -> Optional[dict[st
 
     registry = _registry()
     if registry is None:
-        return toolset if toolset else None
+        return toolset or None
 
     if toolset:
         merged_tools = set(toolset.get("tools", [])) | set(registry.get_tool_names_for_toolset(name))

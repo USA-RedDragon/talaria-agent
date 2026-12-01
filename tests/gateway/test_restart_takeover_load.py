@@ -35,7 +35,7 @@ def test_an_unchanged_in_flight_count_is_not_published_again(monkeypatch):
     running = []
     runner = SimpleNamespace(_active_work_count=lambda: len(running),
                              _running_agent_items=lambda: [(key, object()) for key in running])
-    persist = lambda: GatewayAgentCacheMixin._persist_active_agents(runner)  # noqa: E731
+    persist = lambda: GatewayAgentCacheMixin._persist_active_agents(runner)
     running.append("a")
     persist()
     for _ in range(20):  # each tracked mutation's end
@@ -64,7 +64,7 @@ def _skills(home):
 
 
 def test_each_cli_inventory_reuses_the_skill_catalog_and_keeps_its_kanban_view(_home, monkeypatch):
-    import agent.skill_utils as skill_utils
+    from agent import skill_utils
     from gateway.session_local_inventory import _cli_skills
     from tools import skills_tool
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)

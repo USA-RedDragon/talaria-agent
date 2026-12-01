@@ -580,7 +580,7 @@ def test_zz_whole_run_audit(gw, director):
         if token in gaps or ".crash-" in token:  # crash scenarios run on their own homes
             continue
         ids = {m.group(1) for v in visible for m in head.finditer(v.text)
-               if m.group(1) in (f"A-{token}",) or m.group(1).startswith((f"R-{token}-", f"{token}-extra"))}
+               if m.group(1) == f"A-{token}" or m.group(1).startswith((f"R-{token}-", f"{token}-extra"))}
         unmarked = 0
         for aid in ids:
             by_chat: dict[str, list] = {}

@@ -149,7 +149,7 @@ def test_steer_while_queued_joins_the_goal(full_pool):
 
 
 def test_stop_while_queued_settles_without_running(full_pool):
-    home, release, completions, _ = full_pool
+    home, _release, completions, _ = full_pool
     _config(home, "queue")
     parent, child = _Parent(), _Child(3)
     result = json.loads(_dispatch_background(_batch(parent, child)))
@@ -163,7 +163,7 @@ def test_stop_while_queued_settles_without_running(full_pool):
 
 
 def test_session_interrupt_reaches_queued_units(full_pool):
-    home, release, completions, _ = full_pool
+    home, _release, completions, _ = full_pool
     _config(home, "queue")
     parent, child = _Parent(), _Child(4)
     result = json.loads(_dispatch_background(_batch(parent, child)))

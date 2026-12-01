@@ -24,7 +24,7 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -130,7 +130,7 @@ def _child_counts() -> Optional[dict[str, int]]:
 
 
 def build_report(loop: asyncio.AbstractEventLoop, loop_thread: Optional[int], stalled_s: float) -> str:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     out = [
         f"time_utc: {now.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z",
         f"pid: {os.getpid()}",
@@ -195,7 +195,7 @@ class StallWatchdog:
         self._last_report: Optional[float] = None
         self._thread = threading.Thread(target=self._run, name="stall-watchdog", daemon=True)
 
-    def start(self) -> "StallWatchdog":
+    def start(self) -> StallWatchdog:
         self._thread.start()
         return self
 
@@ -233,7 +233,7 @@ class StallWatchdog:
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             # To the millisecond: two reports less than a second apart (a short min_gap_s) must not share a file.
-            when = datetime.now(timezone.utc)
+            when = datetime.now(UTC)
             stamp = when.strftime("%Y%m%dT%H%M%S") + f"{when.microsecond // 1000:03d}Z"
             path = self.directory / f"stall-{stamp}.txt"
             path.write_text(build_report(self.loop, self.loop_thread, stalled_s), encoding="utf-8")

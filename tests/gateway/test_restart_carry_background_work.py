@@ -171,7 +171,7 @@ def _probe(monkeypatch):
 
 
 def test_the_next_gateway_uses_the_kept_probe_while_the_device_is_still_on_the_carrier(_probe):
-    pb, connected, runs = _probe
+    pb, connected, _runs = _probe
     connected.set()  # the old gateway probed its device once
     assert pb._probe_remote_backend("device") == "  OS: Linux 7.2.9-arch1-1"
     pb._BACKEND_PROBE_CACHE.clear()  # a new process: the next gateway

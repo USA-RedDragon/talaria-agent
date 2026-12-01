@@ -54,7 +54,7 @@ def test_answering_an_older_subagent_prompt_prunes_by_the_running_generation(kin
             controls.register_clarify('s', 4, sub, background=True)
             answer = {'answer': 'a'}
         else:
-            import tools.approval as approval
+            from tools import approval
             monkeypatch.setattr(approval, 'resolve_gateway_approval', lambda *a, **k: True)
             import gateway.session_pending_controls as spc
             monkeypatch.setattr(spc, 'list_gateway_approvals', lambda route: [{'request_id': 'sub-q'}])

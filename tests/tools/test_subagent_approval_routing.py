@@ -52,7 +52,7 @@ def _ask(goal=None):
 
 
 def test_a_subagent_prompt_names_the_subagent_and_waits_the_chats_timeout(gateway_session):
-    thread, holder, seen = _ask("Check the rollout and report")
+    thread, _holder, seen = _ask("Check the rollout and report")
     try:
         (data,) = seen
         assert data["subagent"] == "Check the rollout and report"
@@ -65,7 +65,7 @@ def test_a_subagent_prompt_names_the_subagent_and_waits_the_chats_timeout(gatewa
 
 
 def test_a_chat_prompt_is_unchanged(gateway_session):
-    thread, holder, seen = _ask(None)
+    thread, _holder, seen = _ask(None)
     try:
         (data,) = seen
         assert "subagent" not in data
@@ -77,7 +77,7 @@ def test_a_chat_prompt_is_unchanged(gateway_session):
 
 
 def test_a_long_goal_is_cut_to_one_line(gateway_session):
-    thread, holder, seen = _ask("first line\nsecond " + "x" * 400)
+    thread, _holder, seen = _ask("first line\nsecond " + "x" * 400)
     try:
         goal = seen[0]["subagent"]
         assert "\n" not in goal and len(goal) <= 160 and goal.endswith("\u2026")
@@ -100,7 +100,7 @@ def test_the_end_of_the_turn_keeps_a_subagent_waiting_and_an_answer_reaches_it(g
 
 
 def test_the_end_of_the_turn_still_withdraws_the_chats_own_prompt(gateway_session):
-    thread, holder, seen = _ask(None)
+    thread, holder, _seen = _ask(None)
     mod.release_gateway_turn(KEY, lambda data: None)
     thread.join(timeout=10)
     assert not thread.is_alive()
@@ -109,7 +109,7 @@ def test_the_end_of_the_turn_still_withdraws_the_chats_own_prompt(gateway_sessio
 
 
 def test_without_a_background_notifier_the_end_of_the_turn_withdraws_everything(gateway_session):
-    thread, holder, seen = _ask("Check the rollout and report")
+    thread, holder, _seen = _ask("Check the rollout and report")
     mod.release_gateway_turn(KEY, None)
     thread.join(timeout=10)
     assert not thread.is_alive()

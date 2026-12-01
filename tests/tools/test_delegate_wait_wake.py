@@ -6,7 +6,7 @@ Same seams as test_delegate_child_wait: a real background dispatch and registrie
 import json
 import time
 
-from tests.tools.test_delegate_child_wait import (  # noqa: F401  (fixtures)
+from tests.tools.test_delegate_child_wait import (
     _Parent, _call, _clean_state, _completions, _fake_child, _sid, seams,
 )
 from tests.waiting import wait_until

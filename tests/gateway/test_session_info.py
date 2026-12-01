@@ -104,9 +104,7 @@ class TestFormatSessionInfo:
         ), patch(
             "agent.model_metadata.get_model_context_length",
             side_effect=lambda *args, **kwargs: (
-                kwargs.get("config_context_length")
-                if kwargs.get("config_context_length")
-                else 131072
+                kwargs.get("config_context_length") or 131072
             ),
         ):
             info = runner._format_session_info()

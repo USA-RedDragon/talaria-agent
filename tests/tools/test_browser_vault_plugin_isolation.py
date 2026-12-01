@@ -301,7 +301,7 @@ def test_builtin_namespaces_are_reserved_and_backend_names_cannot_be_taken_over(
     load(["beta_vault", "zz_squatter"], {**{n: "true" for n in reserved if n not in builtin}, "beta": "true"})
 
     from agent.vault_backends import enabled_backends
-    plugin_names = [b.name for b in enabled_backends() if b.name not in ("local",)]
+    plugin_names = [b.name for b in enabled_backends() if b.name != "local"]
     assert plugin_names == ["beta"]
     assert "beta_vault" in type(_backend("beta")).__module__
     for name in reserved:

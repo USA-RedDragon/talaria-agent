@@ -1504,7 +1504,7 @@ class CLITuiMixin:
             self._queue_enqueue(text)
         elif _effective_mode == "queue":
             self._pending_input.put(payload)
-            preview = text if text else _tn("cli.tui.images_attached_preview", len(images))
+            preview = text or _tn("cli.tui.images_attached_preview", len(images))
             preview = preview[:80] + ('...' if len(preview) > 80 else '')
             _cprint("  " + t("cli.tui.queued_next_turn", preview=preview))
         elif _effective_mode == "interrupt":

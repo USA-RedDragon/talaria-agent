@@ -471,10 +471,10 @@ class TestSessionCwdSurvivesEnvRecreation:
 
             create_call = mock_create_env.call_args
             assert create_call is not None, "_create_environment was not called"
-            kwargs = create_call.kwargs if create_call.kwargs else {}
+            kwargs = create_call.kwargs or {}
             cwd_passed = kwargs.get("cwd", None)
             if cwd_passed is None:
-                args = create_call.args if create_call.args else []
+                args = create_call.args or []
                 if len(args) >= 3:
                     cwd_passed = args[2]
 
@@ -520,10 +520,10 @@ class TestSessionCwdSurvivesEnvRecreation:
 
             create_call = mock_create_env.call_args
             assert create_call is not None, "_create_environment was not called"
-            kwargs = create_call.kwargs if create_call.kwargs else {}
+            kwargs = create_call.kwargs or {}
             cwd_passed = kwargs.get("cwd", None)
             if cwd_passed is None:
-                args = create_call.args if create_call.args else []
+                args = create_call.args or []
                 if len(args) >= 3:
                     cwd_passed = args[2]
 

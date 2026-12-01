@@ -1417,7 +1417,7 @@ def _restart_systemd_gateway_units(
         # Discovery timeout — skip this scope, keep the other.
         print(
             f"  ⚠ systemctl timed out listing {scope}-scope "
-            f"gateway units ({exc.cmd if exc.cmd else 'unknown command'}). "
+            f"gateway units ({exc.cmd or 'unknown command'}). "
             f"Check the gateway with: hermes gateway status"
         )
 
@@ -1428,7 +1428,7 @@ def _restart_systemd_gateway_units(
         print(
             # See #68523.
             f"  ⚠ systemctl timed out restarting {svc_name} "
-            f"({exc.cmd if exc.cmd else 'unknown command'}); "
+            f"({exc.cmd or 'unknown command'}); "
             f"continuing with remaining gateways"
         )
 

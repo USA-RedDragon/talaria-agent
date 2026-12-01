@@ -211,7 +211,7 @@ def _transcript_jobs(messages: list | None, table: JobTable) -> None:
                                                                           "command": str(handed.get("command") or "")})
 
 
-_LEDGERS: "OrderedDict[str, JobTable]" = OrderedDict()
+_LEDGERS: OrderedDict[str, JobTable] = OrderedDict()
 _LEDGER_LOCK = threading.Lock()
 _MAX_LEDGERS, _MAX_ENTRIES = 64, 4000
 
@@ -621,11 +621,7 @@ def kill_pids(command: str) -> list[int] | None:
             if not found:
                 return None
             pids.extend(found)
-        elif prog == "sleep" and len(seg) == 2 and re.fullmatch(r"\d+(?:\.\d+)?", seg[1]) and float(seg[1]) <= 10:
-            continue
-        elif prog in ("true", ":"):
-            continue
-        elif is_read_only_command(shlex.join(seg)):
+        elif prog == "sleep" and len(seg) == 2 and re.fullmatch(r"\d+(?:\.\d+)?", seg[1]) and float(seg[1]) <= 10 or prog in ("true", ":") or is_read_only_command(shlex.join(seg)):
             continue
         else:
             return None

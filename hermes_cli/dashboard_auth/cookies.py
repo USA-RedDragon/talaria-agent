@@ -69,7 +69,7 @@ def gateway_cookie_name(bare: str, gateway: str = "") -> str:
 
 def _cookie_path(prefix: str) -> str:
     """``Path=/hermes`` under a proxy prefix (no leak to sibling apps), else ``/``."""
-    return prefix if prefix else "/"
+    return prefix or "/"
 
 
 def _common_attrs(*, use_https: bool, prefix: str) -> dict:

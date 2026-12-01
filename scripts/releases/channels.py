@@ -270,7 +270,7 @@ class ChannelPublisher:
         key = build_prefix(build_id) + "request.json"
         for _ in range(16):
             current = self._read(name)
-            record, etag = current if current else ({
+            record, etag = current or ({
                 "schema": 1, "name": name, "repository": self.repository, "policy": policy,
                 "state": "active", "revision": 1, "nextSequence": 1, "head": None,
                 "identity": deepcopy(identity)}, None)

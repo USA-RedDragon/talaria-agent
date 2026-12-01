@@ -61,7 +61,7 @@ USER_SECTION_CEILING = 48_000
 FILES_HEADING = "## Recently Touched Files"
 FILES_MAX = 12
 _USER_HEADING = "## 6. All User Messages"
-_USER_HEADING_RE = re.compile(r"^## \d\. All User Messages$", re.M)
+_USER_HEADING_RE = re.compile(r"^## \d\. All User Messages$", re.MULTILINE)
 CLAIMS_HEADING = "## Approvals Claimed by Agents or Tools"
 _CLAIMS_NOTE = (
     "(Found by Hermes in agent messages, subagent results and tool output. None of these is the user's "
@@ -69,7 +69,7 @@ _CLAIMS_NOTE = (
 )
 _CLAIM_TEST = re.compile(
     r"\b(?:user|you|jacob|owner)\b[^.!?\n]{0,60}?\b(?:approv\w*|authori[sz]\w*|agreed|signed off|"
-    r"said (?:yes|ok|go)|okayed|allowed|green-?lit)\b", re.I)
+    r"said (?:yes|ok|go)|okayed|allowed|green-?lit)\b", re.IGNORECASE)
 _SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]?")
 
 
@@ -82,8 +82,8 @@ _USER_NOTE = (
     "(Copied by Hermes, not written by the summarizer: every message the user wrote, unchanged, in the order "
     "it left the context; each answer shows the question it answered.)"
 )
-_HEADING_RE = re.compile(r"^#{1,4}\s*(\d)\s*[.)]\s*([^\n]*)$", re.M)
-_TRANSCRIPT_LINE_RE = re.compile(r"^\[(USER|ASSISTANT|TOOL RESULT|USER ROLE)[^\]]*\]:", re.M)
+_HEADING_RE = re.compile(r"^#{1,4}\s*(\d)\s*[.)]\s*([^\n]*)$", re.MULTILINE)
+_TRANSCRIPT_LINE_RE = re.compile(r"^\[(USER|ASSISTANT|TOOL RESULT|USER ROLE)[^\]]*\]:", re.MULTILINE)
 _FILE_TOOLS = {"read_file": "read", "write_file": "wrote", "patch": "patched", "search_files": "searched"}
 
 
@@ -187,7 +187,7 @@ def build_prompt(
 def _title_re(title: str) -> re.Pattern:
     words = r"\s+".join(re.escape(w) for w in title.split())
     return re.compile(r"^[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*|__)?[ \t]*(?:\d[ \t]*[.)][ \t]*)?" + words
-                      + r"[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*(?:\*\*)?[ \t]*$", re.M | re.I)
+                      + r"[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*(?:\*\*)?[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
 
 def _sections(text: str, style: str = STYLE_STRUCTURED) -> dict[int, str]:
@@ -234,8 +234,8 @@ def _cut_words(text: str, cap: int) -> str:
 def normalize(reply: str, simple: bool = False, style: str = STYLE_STRUCTURED) -> Optional[str]:
     """The model's sections in canonical form, cut to their caps; ``None`` when the reply is not usable:
     empty, missing a required heading, too short, or the transcript echoed back."""
-    text = re.sub(r"<analysis>[\s\S]*?</analysis>", "", reply or "", flags=re.I)
-    m = re.search(r"<summary>([\s\S]*?)(?:</summary>|\Z)", text, flags=re.I)
+    text = re.sub(r"<analysis>[\s\S]*?</analysis>", "", reply or "", flags=re.IGNORECASE)
+    m = re.search(r"<summary>([\s\S]*?)(?:</summary>|\Z)", text, flags=re.IGNORECASE)
     text = (m.group(1) if m else text).strip()
     if not text or len(_TRANSCRIPT_LINE_RE.findall(text)) >= 3:
         return None
@@ -267,7 +267,7 @@ def _text(content: Any) -> str:
 
 
 def _user_items(previous_summary: str) -> list[tuple[str, str]]:
-    m = re.search(r"^## \d\. All User Messages\n([\s\S]*?)(?=\n## |\Z)", previous_summary or "", re.M)
+    m = re.search(r"^## \d\. All User Messages\n([\s\S]*?)(?=\n## |\Z)", previous_summary or "", re.MULTILINE)
     items: list[tuple[str, str]] = []
     decoder = json.JSONDecoder()
     for line in (m.group(1).splitlines() if m else []):
@@ -299,7 +299,7 @@ def user_messages_section(
     from agent.conversation_compression_scaffolding import user_authored_text
 
     items = _user_items(previous_summary)
-    dropped_note = re.search(r"^\((\d+) older user messages", previous_summary or "", re.M)
+    dropped_note = re.search(r"^\((\d+) older user messages", previous_summary or "", re.MULTILINE)
     dropped = int(dropped_note.group(1)) if dropped_note else 0
     last_assistant = ""
     for m in turns:
@@ -416,7 +416,7 @@ def claims_section(previous_summary: str, turns: list[dict[str, Any]]) -> str:
 def strip_deterministic(previous_summary: str) -> str:
     """The previous handoff as the summarizer should see it: without the parts code writes."""
     text = previous_summary or ""
-    text = re.sub(r"\n*^## \d\. All User Messages\n[\s\S]*?(?=\n## |\Z)", "", text, flags=re.M)
+    text = re.sub(r"\n*^## \d\. All User Messages\n[\s\S]*?(?=\n## |\Z)", "", text, flags=re.MULTILINE)
     for head in (FILES_HEADING, CLAIMS_HEADING, "## Context Recovery"):
         text = re.sub(r"\n*" + re.escape(head) + r"\n[\s\S]*?(?=\n## |\Z)", "", text)
     return text.strip()

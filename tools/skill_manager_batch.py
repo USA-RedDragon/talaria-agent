@@ -266,7 +266,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         for i, op in enumerate(operations):
             scope_of.setdefault(names[i], _smt._create_scope(op.get("scope"))[0] if op.get("action") == "create"
                                 else op.get("scope"))
-        find_skill = lambda nm: _smt._find_skill(nm, scope=scope_of.get(nm))  # noqa: E731
+        find_skill = lambda nm: _smt._find_skill(nm, scope=scope_of.get(nm))
         create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"), scope_of[names[i]])
                           for i, op in enumerate(operations) if op.get("action") == "create"}
         snapshots, snap_err = _snapshot_skills(names, snap_root, find_skill, create_targets)

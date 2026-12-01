@@ -1496,7 +1496,7 @@ def _nous_device_code_login(
         or pconfig.inference_base_url).rstrip("/")
     client_id = client_id or pconfig.client_id
     scope = scope or pconfig.scope
-    verify: bool | str = False if insecure else (ca_bundle if ca_bundle else True)
+    verify: bool | str = False if insecure else (ca_bundle or True)
     if _is_remote_session():
         open_browser = False
     print(f"Starting Hermes login via {pconfig.name}...")

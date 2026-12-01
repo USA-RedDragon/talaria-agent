@@ -12,7 +12,7 @@ import time
 import pytest
 
 from agent.interrupt_control import NEW_MESSAGE_INTERRUPT_REASON, InterruptControlMixin
-from tests.tools.test_delegate_child_wait import (  # noqa: F401  (fixtures)
+from tests.tools.test_delegate_child_wait import (
     PARENT, _Parent, _call, _clean_state, _completions, _fake_child, _sid, seams,
 )
 from tests.waiting import wait_until
@@ -90,7 +90,7 @@ def test_new_message_reason_interrupt_does_not_stop_a_child_either(waiting_child
 
 
 def test_parent_redirect_during_its_tools_does_not_yield_a_childs_wait(waiting_child):
-    parent, child, thread, out = waiting_child
+    parent, _child, thread, out = waiting_child
     parent._executing_tools = True
     # The child's tool worker also appears among the parent's workers (a child run on the parent's thread).
     with parent._tool_worker_threads_lock:

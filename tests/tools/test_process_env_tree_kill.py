@@ -23,7 +23,7 @@ class _ShellEnv:
 
     def execute(self, command, cwd="", timeout=10, **_kwargs):
         with tempfile.TemporaryFile(mode="w+") as out:
-            code = subprocess.run(["bash", "-c", command], cwd=cwd or self.tmp, stdout=out, stderr=subprocess.STDOUT,
+            code = subprocess.run(["bash", "-c", command], check=False, cwd=cwd or self.tmp, stdout=out, stderr=subprocess.STDOUT,
                                   stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True).returncode
             out.seek(0)
             return {"output": out.read(), "returncode": code}

@@ -52,7 +52,7 @@ def _agent(task, sid, subagent_id=None):
 def test_subagent_written_dir_is_deletable_by_its_parent_without_a_card(judge, home):
     from agent.subagent_lifecycle import bind_subagent_parent
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import model_tools
 
     child = _agent("sa-0-kid", "sess-kid", subagent_id="sa-0-kid")
     made = home / ".cache" / "lane" / "out"

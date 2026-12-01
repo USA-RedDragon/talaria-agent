@@ -183,7 +183,7 @@ def _killer_targets_host_interpreter(name: str, args: list[str]) -> bool:
     for position, token in enumerate(args):
         option, _, inline_value = token.partition(":")
         if option.lower() in ("-name", "-processname", "-n"):
-            values.append(inline_value if inline_value else (args[position + 1] if position + 1 < len(args) else ""))
+            values.append(inline_value or (args[position + 1] if position + 1 < len(args) else ""))
         elif name == "get-process" and not token.startswith("-") and (position == 0 or not args[position - 1].startswith("-")):
             values.append(token)
     return any(_is_interpreter_image(part) for value in values for part in value.split(","))

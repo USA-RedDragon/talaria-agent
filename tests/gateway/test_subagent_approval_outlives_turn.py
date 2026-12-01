@@ -74,7 +74,7 @@ async def test_a_subagent_prompt_stays_listed_and_answerable_after_the_turn_ende
     assert live.controls.has_background('s', generation)
 
     # A later turn changes the generation; the answer still reaches the subagent's wait.
-    admission2, generation2 = _run_a_turn(owner, 'second')
+    _admission2, generation2 = _run_a_turn(owner, 'second')
     assert generation2 != generation
     result = await authority.respond(actor, ref, generation, 'sub-1', {'choice': 'once'})
     assert result['status'] == 'resolved'

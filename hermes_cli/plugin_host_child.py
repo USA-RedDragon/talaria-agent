@@ -469,7 +469,7 @@ class _CapturingContext(RemotePluginContext):
                 if isinstance(obj, self._base) and not self._captured:
                     self._captured.append(obj)
             return capture
-        if not self._forward and (name.startswith("register_") or name in {"subscribe"}):
+        if not self._forward and (name.startswith("register_") or name == "subscribe"):
             return lambda *_args, **_kwargs: None
         return super().__getattr__(name)
 

@@ -154,7 +154,7 @@ async def test_a_held_request_is_forwarded_to_the_successor_once_released():
         assert not call.done()  # held, not refused
         assert len(api.held) == 1
         api.forward_to(target, 5)
-        status, headers, body = await asyncio.wait_for(call, 5)
+        status, _headers, body = await asyncio.wait_for(call, 5)
         assert (status, body) == (201, b"new:hello")
         assert seen == [("PUT", "/api/config?x=1", "hermes:9120", "s=abc", b"hello")]
         assert reached == []
@@ -381,7 +381,7 @@ def _kept_runner(config):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hold, kept", [(60, True), (0, False)])
 async def test_a_webapp_socket_opened_before_the_restart_wait_stays_open_through_it(monkeypatch, hold, kept):
-    import gateway.run_api as run_api
+    from gateway import run_api
     monkeypatch.setattr("hermes_cli.web_server_boundary._gateway_ws_ticket_from_subprotocol",
                         lambda ws: ("abc", "ok"))
     monkeypatch.setattr("hermes_cli.web_server_surface.policy", lambda state: SimpleNamespace(gateway_ticket=True))

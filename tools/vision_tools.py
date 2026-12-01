@@ -494,7 +494,7 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
             if img.mode not in {"RGB", "RGBA", "L", "LA"}:
                 img = img.convert("RGBA" if "transparency" in img.info or "A" in img.mode else "RGB")
             ratio = max_dimension / longest
-            img = img.resize((max(int(round(img.width * ratio)), 1), max(int(round(img.height * ratio)), 1)),
+            img = img.resize((max(round(img.width * ratio), 1), max(round(img.height * ratio), 1)),
                              Image.LANCZOS)
             prev_dims = (img.width, img.height)
             logger.info("Scaled to fit %dx%d (max_dimension=%d)", img.width, img.height, max_dimension)

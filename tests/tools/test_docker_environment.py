@@ -786,7 +786,7 @@ def test_symlinked_skills_tree_reuses_container_across_processes(monkeypatch, tm
     # comes from canonicalization, not from the mount happening to be stable.
     mounts = []
     for entry in docker_env._readonly_skill_mount_args():
-        if entry not in ("-v",) and ":/root/.hermes/skills" in entry:
+        if entry != "-v" and ":/root/.hermes/skills" in entry:
             mounts.append(entry)
     assert mounts, "expected a skills mount from the symlink-safe copy"
 

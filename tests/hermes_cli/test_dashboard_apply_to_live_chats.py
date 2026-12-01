@@ -46,7 +46,7 @@ def _gate(on):
 @pytest.fixture
 def gateway(monkeypatch):
     """The in-process gateway with its refresh and RPC entry recorded instead of run."""
-    import tui_gateway.server as server
+    from tui_gateway import server
     import tools.mcp_tool_agent as mta
 
     calls = []
@@ -75,7 +75,7 @@ def _epoch():
 def _a_toolset():
     from hermes_cli.tools_config import _get_effective_configurable_toolsets
 
-    return next(name for name, _, _ in _get_effective_configurable_toolsets() if name not in {"stt"})
+    return next(name for name, _, _ in _get_effective_configurable_toolsets() if name != "stt")
 
 
 def test_off_by_default_changes_nothing_live(client, gateway):
@@ -176,7 +176,7 @@ def test_a_failed_refresh_answers_false_and_keeps_the_change(client, gateway, mo
 
 def test_live_refresh_reresolves_each_open_chats_toolsets(monkeypatch, _isolate_hermes_home):
     """The real gateway's refresh rebuilds every open chat's tools from the saved toolsets."""
-    import tui_gateway.server as server
+    from tui_gateway import server
     import tools.mcp_tool_agent as mta
     from hermes_cli import dashboard_live
 

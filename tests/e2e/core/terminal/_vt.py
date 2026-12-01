@@ -263,7 +263,7 @@ class Screen:
             return
         if private:
             return
-        self._pending_wrap = False if final not in "m" else self._pending_wrap
+        self._pending_wrap = False if final != "m" else self._pending_wrap
         g = self.grid
         if final == "A":
             self.y = max(self.top if self.y >= self.top else 0, self.y - a())

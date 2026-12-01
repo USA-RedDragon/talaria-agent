@@ -89,7 +89,7 @@ def test_handed_off_admission_is_requeued_and_resumed_by_exactly_one_claim(tmp_p
 
 
 def test_a_stale_owner_cannot_hand_off(tmp_path):
-    from persistence.core.errors import AuthorityRefusal as AuthorityRefusal
+    from persistence.core.errors import AuthorityRefusal
     db = _store(tmp_path)
     old = begin_runtime_epoch(db, instance_id="old")
     claimed = _started(db, old)
@@ -238,7 +238,7 @@ def smart_gateway(monkeypatch):
     monkeypatch.setattr(A, "_YOLO_MODE_FROZEN", False)
     reviews = []
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: reviews.append(c) or "escalate")
-    danger = lambda command: (True, "handoff-test-danger", f"risk:{command}")  # noqa: E731
+    danger = lambda command: (True, "handoff-test-danger", f"risk:{command}")
     monkeypatch.setattr(A, "detect_dangerous_command", danger)
     monkeypatch.setattr(approval_detection, "detect_dangerous_command", danger)
     key = "route-1"

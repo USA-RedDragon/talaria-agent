@@ -1331,7 +1331,7 @@ def create_task(
 
 
 def _board_meta_for(board: Optional[str]) -> dict:
-    return read_board_metadata(board if board else get_current_board())
+    return read_board_metadata(board or get_current_board())
 
 
 def _project_branch_name(project_obj: Any, task_id: str, title: Optional[str]) -> Optional[str]:
@@ -1725,7 +1725,7 @@ def _safe_attachment_name(raw: str) -> str:
     control chars and leading dots (no dotfiles, no traversal); ValueError when
     nothing usable remains. Only ever joined under the per-task attachments dir."""
     name = (raw or "").replace("\\", "/").split("/")[-1].strip()
-    name = "".join(ch for ch in name if ch.isprintable() and ch not in "\x00").strip()
+    name = "".join(ch for ch in name if ch.isprintable() and ch != "\x00").strip()
     name = name.lstrip(".").strip()
     if not name:
         raise ValueError("invalid attachment filename")

@@ -344,7 +344,7 @@ class LobeHubSource(SkillSource):
         fm_lines = ["---", f"name: {identifier}", f"description: {description[:500]}", "metadata:", "  hermes:",
                     f"    tags: [{', '.join(str(t) for t in tag_list)}]", "  lobehub:", "    source: lobehub", "---"]
         body_lines = [f"# {title}", "", description, "", "## Instructions", "",
-                      system_role if system_role else "(No system role defined)"]
+                      system_role or "(No system role defined)"]
         return "\n".join(fm_lines) + "\n\n" + "\n".join(body_lines) + "\n"
 
 

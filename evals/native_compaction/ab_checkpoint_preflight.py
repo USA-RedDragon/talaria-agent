@@ -263,7 +263,7 @@ def main() -> int:
         wire.close()
     Path(args.out).write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     print(json.dumps({k: (v if not isinstance(v, dict) else {
-        kk: vv for kk, vv in v.items() if kk not in ("requests",)
+        kk: vv for kk, vv in v.items() if kk != "requests"
     }) for k, v in result.items()}, indent=2, default=str))
     return 0
 

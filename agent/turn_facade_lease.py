@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.agent_init_session import agent_interface
 from process_identity import holder_namespace_token
-import persistence.core.turn_holders as turn_holders
+from persistence.core import turn_holders
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")

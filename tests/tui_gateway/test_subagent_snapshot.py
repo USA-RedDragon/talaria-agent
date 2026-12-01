@@ -332,7 +332,7 @@ def test_snapshot_carries_the_whole_goal_and_context(runtime):
     from tools.delegate_tool_child_run import _register_child
     from tools.delegate_tool_registry import _unregister_subagent
 
-    server, owner, transport, call = runtime
+    _server, owner, transport, call = runtime
     goal = "first line of the goal\n" + "a long line of the goal " * 2000
     context = "context line one\n\ncontext line three " + "y" * 30000
     child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, model="test", _delegate_context=context)
@@ -353,7 +353,7 @@ def test_snapshot_last_preview_is_cut_and_follows_the_latest_tool(runtime):
     from tools.delegate_tool_registry import _unregister_subagent
     from tools.delegate_tool_progress import _build_child_progress_callback
 
-    server, owner, transport, call = runtime
+    _server, owner, transport, call = runtime
     child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, model="test")
     _register_child(child, None, "task", owner_session_id="ui-owner",
                     owner_transport=transport, owner_session_record=owner)

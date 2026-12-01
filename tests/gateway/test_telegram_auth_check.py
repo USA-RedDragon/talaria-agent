@@ -341,7 +341,7 @@ def test_group_allowlist_authorized_under_multiplex_closure_handler(monkeypatch)
     # through the full auth chain (here: the chat allowlist) regardless of how
     # the message handler is wrapped.
     def auth_check(user_id, chat_type=None, chat_id=None):
-        return str(chat_id) in {"-100123"}
+        return str(chat_id) == "-100123"
 
     adapter.set_authorization_check(auth_check)
 

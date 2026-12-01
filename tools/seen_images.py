@@ -41,7 +41,7 @@ MAX_TOTAL_BYTES = 4 * 1024 ** 3
 _PRUNE_EVERY_S = 3600
 _TOUCH_EVERY_S = 86400
 
-_DATA_URL = re.compile(r"data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)", re.I)
+_DATA_URL = re.compile(r"data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)", re.IGNORECASE)
 _prune_lock = threading.Lock()
 _last_prune = 0.0
 

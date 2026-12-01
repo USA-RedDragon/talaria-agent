@@ -110,7 +110,7 @@ def test_card_and_prompt_carry_post_hosts(gateway):
 
 def test_card_without_post_hosts_is_unchanged(gateway):
     grant = {k: v for k, v in GRANT.items() if k != "post_hosts"}
-    worker, result = _ask_in_thread(grant)
+    worker, _result = _ask_in_thread(grant)
     card = _wait_card(gateway)
     assert card["login_grant"] == grant
     controls = _controls()

@@ -23,7 +23,7 @@ _TAIL_S = 2.0  # keep sampling this long after the final mark
 _MAX_FRAMES = 12
 
 _lock = threading.Lock()
-_trace: Optional["_Trace"] = None
+_trace: Optional[_Trace] = None
 
 
 def _enabled(runner: Any) -> bool:

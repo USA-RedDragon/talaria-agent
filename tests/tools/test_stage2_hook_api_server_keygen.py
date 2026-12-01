@@ -278,7 +278,7 @@ def test_dockerignore_keeps_env_example_template() -> None:
     for rule in rules:
         negate = rule.startswith("!")
         pattern = rule.lstrip("!")
-        if pattern in (".env.example",) or _dockerignore_match(pattern):
+        if pattern == ".env.example" or _dockerignore_match(pattern):
             verdict = "included" if negate else "excluded"
     assert verdict == "included", (
         ".env.example must survive .dockerignore — docker/stage2-hook.sh "

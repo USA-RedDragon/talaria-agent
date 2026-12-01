@@ -130,7 +130,7 @@ def test_other_clones_still_hold(trusted, clone):
 
 
 def test_no_default_trusted_source(monkeypatch):
-    monkeypatch.setattr(A, "_config", lambda: {})
+    monkeypatch.setattr(A, "_config", dict)
     assert A.trusted_sources() == []
     assert _input(RUN, CLONE).session_fetch
 
@@ -184,14 +184,14 @@ def test_stage2_no_verdict_retries_once_then_asks(stages):
 
 
 def test_stage2_retry_can_decide(stages):
-    replies, calls = stages
+    replies, _calls = stages
     replies[1] = ["<block>yes</block>"]
     replies[2] = ["<thinking>long", "<block>no</block>"]
     assert A.review_input(A.ReviewInput(lines=[], action="{}")).decision == "allow"
 
 
 def test_stage1_window_error_runs_stage2(stages, monkeypatch):
-    replies, calls = stages
+    _replies, calls = stages
 
     def complete(stage, system, user, max_tokens):
         calls.append({"stage": stage})

@@ -51,7 +51,7 @@ def describe_language(lang: str, *, pack: dict | None, overlay: bool, surfaces: 
     layer has strings for (``agent.i18n.language_surfaces``), so a renderer can leave out a language it
     would only show in English."""
     bundled = BUNDLED_LANGUAGE_INFO.get(lang)
-    endonym, rtl = bundled if bundled else ((pack or {}).get("endonym") or lang, bool((pack or {}).get("rtl")))
+    endonym, rtl = bundled or ((pack or {}).get("endonym") or lang, bool((pack or {}).get("rtl")))
     if pack is not None:
         source = str(pack.get("source") or "plugin")
     elif overlay and bundled is None:

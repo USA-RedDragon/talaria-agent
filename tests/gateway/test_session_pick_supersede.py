@@ -107,7 +107,7 @@ async def test_a_newer_asked_pick_replaces_the_stored_one(tmp_path, monkeypatch,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('enabled', [True, False])
 async def test_a_newer_refused_pick_clears_the_stored_one(tmp_path, monkeypatch, enabled):
-    store, db, authority, owner, ref, events, _ = await _guarded_setup(tmp_path, monkeypatch, enabled)
+    store, db, _authority, owner, ref, events, _ = await _guarded_setup(tmp_path, monkeypatch, enabled)
     try:
         old = _asks(events)[0]
         refused = await _mutate(owner, db, ref, 'pick-gone', 'gone', call=2)
@@ -126,7 +126,7 @@ async def test_a_newer_refused_pick_clears_the_stored_one(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 async def test_a_fence_refusal_leaves_the_stored_pick(tmp_path, monkeypatch):
-    store, db, authority, owner, ref, events, _ = await _guarded_setup(tmp_path, monkeypatch, True)
+    store, db, _authority, owner, ref, _events, _ = await _guarded_setup(tmp_path, monkeypatch, True)
     try:
         snap = session_row(db, ref.session_id)
         stale = await owner.dispatch({'id': 2, 'method': 'session.mutate', 'params': {
@@ -165,7 +165,7 @@ async def test_a_newer_deferred_pick_supersedes_the_asked_one(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 async def test_a_reasoning_level_stored_beside_the_pick_survives_a_newer_ask(tmp_path, monkeypatch):
-    store, db, authority, owner, ref, events, _ = await _guarded_setup(tmp_path, monkeypatch, True)
+    store, db, _authority, owner, ref, _events, _ = await _guarded_setup(tmp_path, monkeypatch, True)
     try:
         def add_level(conn):
             key = 'gateway.deferred_pick.v1.' + ref.session_id

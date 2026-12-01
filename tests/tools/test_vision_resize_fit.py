@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
 
 pytestmark = pytest.mark.skipif(Image is None, reason="Pillow not installed")
 
-from tools import vision_tools, vision_tools_history_budget as budget  # noqa: E402
+from tools import vision_tools, vision_tools_history_budget as budget
 
 
 def _screenshot(path, size=(1920, 1080)):
@@ -28,7 +28,7 @@ def _screenshot(path, size=(1920, 1080)):
     img = Image.new("RGB", size, (250, 250, 250))
     draw = ImageDraw.Draw(img)
     for y in range(20, size[1] - 20, 30):
-        draw.text((20, y), "M49J-XC7T  small text line %d" % y, fill=(10, 10, 10))
+        draw.text((20, y), f"M49J-XC7T  small text line {y}", fill=(10, 10, 10))
     img.save(path, format="PNG")
     return path
 

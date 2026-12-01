@@ -70,7 +70,7 @@ def test_an_agent_that_ignores_the_list_is_asked_until_it_decides(work, caplog):
             verdict = _stop(agent, messages)
             assert verdict.continue_turn and verdict.final_response is None, attempt
             text = messages[-1]["content"]
-            assert ("request %d" % attempt in text) == (attempt > 1), text
+            assert (f"request {attempt}" in text) == (attempt > 1), text
     assert sum("asking again" in r.message for r in caplog.records) == 3
     entry = cp.load("chat-1")["entries"][0]
     assert "decision" not in entry and cp.pending(agent)

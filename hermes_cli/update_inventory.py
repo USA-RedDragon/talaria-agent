@@ -206,7 +206,7 @@ def _collect_gateway_runtimes(plan: UpdatePlan, profile_homes: list, seen: set[i
 
                 # The protocol's "none" (manual or desktop) is no answer: classify it outside-in.
                 declared = launch_supervisor(record)
-                sup = declared if declared else supervisor(pid)
+                sup = declared or supervisor(pid)
             else:
                 # Verified identity, not bare PID existence: a ``stopped`` record whose PID was recycled
                 # by an unrelated process fabricated a phantom gateway the restart phase could never

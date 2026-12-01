@@ -68,7 +68,7 @@ def route_namespace(session_key: Optional[str]) -> str:
 def normalize_topic_profile_name(profile_name: Optional[str] = None) -> str:
     """The stripped profile name of a topic row; empty or missing reads ``default``."""
     name = str(profile_name or "").strip()
-    return name if name else "default"
+    return name or "default"
 
 
 class TopicAlreadyLinked(Conflict, ValueError):

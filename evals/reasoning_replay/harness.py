@@ -328,7 +328,7 @@ def default_params(route: str, kind: str) -> dict:
     if kind == "gemini":
         return {"thinking": {"includeThoughts": True, "thinkingLevel": "low"}, "temperature": 0}
     p["temperature"] = 0
-    if route == "nous" or route in ("openrouter",):
+    if route == "nous" or route == "openrouter":
         p["reasoning"] = {"effort": "low"}
     elif route in ("openai-chat", "gemini-openai"):
         p["reasoning_effort"] = "low"

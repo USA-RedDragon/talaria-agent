@@ -63,7 +63,7 @@ async def test_adapter_with_support_offers_the_source_choice(smart_denied, expec
     await adapter.send_exec_approval("chat", "curl x", "sess", smart_denied=smart_denied, grant_source=SOURCE)
     (prompt,) = adapter.prompts
     assert prompt.choices == expected
-    assert dict((c, label) for label, c, _ in prompt.actions)["source"] == "Allow code from %s in this chat" % SOURCE
+    assert dict((c, label) for label, c, _ in prompt.actions)["source"] == f"Allow code from {SOURCE} in this chat"
 
 
 @pytest.mark.asyncio

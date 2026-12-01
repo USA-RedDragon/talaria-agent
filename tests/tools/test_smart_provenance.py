@@ -159,7 +159,7 @@ def test_parse_stage2():
 
 
 def test_stage1_allow_skips_stage2(stages):
-    replies, calls = stages
+    _replies, calls = stages
     v = A.review_input(A.ReviewInput(lines=[], action="{}"))
     assert v.decision == "allow" and v.stage == 1 and [c["stage"] for c in calls] == [1]
     assert calls[0]["max_tokens"] == A.STAGE1_MAX_TOKENS
@@ -194,7 +194,7 @@ def _gateway(monkeypatch):
 def test_command_guard_reviews_unflagged_commands_and_allows(monkeypatch, stages):
     _cfg(monkeypatch)
     _gateway(monkeypatch)
-    replies, calls = stages
+    _replies, calls = stages
     result = approval_module.check_all_command_guards("cat > notes.md <<'EOF'\ngit push --force origin main\nEOF", "local")
     assert result["approved"] is True and len(calls) == 1
     calls.clear()

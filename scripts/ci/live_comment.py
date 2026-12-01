@@ -551,7 +551,7 @@ def build_comment_body(
         run_url=run_url,
         job_urls=job_urls,
         review_statuses_json=review_statuses_json,
-        pending_jobs=pending if pending else None,
+        pending_jobs=pending or None,
         commit_info=commit_info,
         waiting=waiting,
     )

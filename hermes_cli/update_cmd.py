@@ -398,7 +398,7 @@ def _gateway_prompt(prompt_text: str, default: str = "", timeout: float = 300.0)
                 answer = response_path.read_text(encoding="utf-8-sig").strip()
                 response_path.unlink(missing_ok=True)
                 prompt_path.unlink(missing_ok=True)
-                return answer if answer else default
+                return answer or default
             except (OSError, ValueError):
                 pass
         _time.sleep(0.5)

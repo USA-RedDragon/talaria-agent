@@ -360,7 +360,7 @@ def fts_problems(db: Path, sample_tokens: list[str]) -> list[str]:
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master").fetchall()}
         meta = dict(conn.execute("SELECT key, value FROM state_meta").fetchall()) if "state_meta" in tables else {}
-        pending = {k: v for k, v in meta.items() if k.startswith("fts_rebuild") or k in ("fts_stale",)}
+        pending = {k: v for k, v in meta.items() if k.startswith("fts_rebuild") or k == "fts_stale"}
         if pending:
             problems.append(f"FTS recovery still pending in state_meta: {pending}")
         canon = conn.execute("SELECT count(*) FROM messages").fetchone()[0]

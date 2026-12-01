@@ -607,7 +607,7 @@ def manual_steps(old_host: Optional[str], old_port: Optional[int], item: Optiona
 def _unsupported_entry(item: Optional[BackendItem], kind: str, host) -> tuple:
     """``(item, why, steps)`` for a backend this command will not drive (exit 6)."""
     address = _address_of(item, host) if item else None
-    old_host, old_port = address if address else (None, None)
+    old_host, old_port = address or (None, None)
     why = _UNSUPPORTED[kind] if address or item is None else _UNSUPPORTED[kind] + " " + _UNSUPPORTED["unknown-address"]
     env = _manual_launcher_env(item, kind, host)  # names only leave this function
     keys: list[str] = []

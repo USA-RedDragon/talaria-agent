@@ -1454,4 +1454,4 @@ def run_slash(rest: str) -> str:
     out, err = buf_out.getvalue().rstrip(), buf_err.getvalue().rstrip()
     if err and out:
         return f"{out}\n{err}"
-    return err if err else (out or "(no output)")
+    return err or (out or "(no output)")

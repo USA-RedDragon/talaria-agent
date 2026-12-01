@@ -116,7 +116,7 @@ def hermetic_env(home: Path, hermes_home: Path, tag: str) -> dict[str, str]:
         if not (
             k.endswith(("_API_KEY", "_TOKEN", "_SECRET"))
             or k.startswith(("HERMES_", "OPENROUTER", "ANTHROPIC", "OPENAI", "NOUS_"))
-            or k in {"PYTEST_CURRENT_TEST"}
+            or k == "PYTEST_CURRENT_TEST"
         )
     }
     env.update({

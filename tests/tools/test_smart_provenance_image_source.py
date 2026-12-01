@@ -189,7 +189,7 @@ def test_live_card_offers_this_chat_and_always_for_the_image(
 
 def test_always_clears_the_image_in_a_new_chat(db, judge, gateway, monkeypatch, tmp_path):
     root = _root(db)
-    card, result = _answer(_child(root, db, UNPACK, tmp_path), gateway, monkeypatch, tmp_path, "always")
+    _card, result = _answer(_child(root, db, UNPACK, tmp_path), gateway, monkeypatch, tmp_path, "always")
     assert result["approved"] is True
     assert "code_source:" + IMAGE in approval_mod.load_permanent_allowlist()
     create_session(db, "other", source="cli")
@@ -206,7 +206,7 @@ def test_card_without_a_source_scopes_to_the_exact_action(db, judge, gateway, mo
     assert offer(card) == ["once", "session", "always", "deny"]
     assert card["scope_keys"] == [approval_mod.override_key("<terminal> " + command)]
     assert result["approved"] is True
-    key, cards = gateway
+    _key, cards = gateway
     cards.clear()
     again: dict = {}
     _ask(_child(root, db, "", tmp_path), monkeypatch, tmp_path, again, command)

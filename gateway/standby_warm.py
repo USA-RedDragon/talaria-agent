@@ -102,7 +102,7 @@ def _warm_openai_client() -> None:
     from agent.process_bootstrap import _load_openai_cls
     client = _load_openai_cls()(api_key="standby-warm", base_url="http://127.0.0.1:9/v1", max_retries=0)
     try:
-        client.chat.completions  # noqa: B018 - builds the cached resource tree
+        client.chat.completions
     finally:
         client.close()
 

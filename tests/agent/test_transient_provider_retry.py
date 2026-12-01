@@ -114,7 +114,6 @@ def _run(agent, side_effect):
 
     def fake_wait(agent_, wait_time, *a, **k):
         waited.append(wait_time)
-        return None
 
     with patch("agent.turn_recovery.interruptible_backoff_sleep", fake_wait), \
             patch("agent.turn_api_error.interruptible_backoff_sleep", fake_wait), \
@@ -160,7 +159,7 @@ def test_non_transient_error_ends_fast(loop_agent):
     class AuthError(Exception):
         status_code = 401
 
-    result, waited = _run(loop_agent, AuthError("Incorrect API key provided"))
+    result, _waited = _run(loop_agent, AuthError("Incorrect API key provided"))
     assert result["failed"] is True
     assert result["failure_retryable"] is False
     assert not any("retrying automatically" in s for s in loop_agent.statuses)

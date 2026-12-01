@@ -281,7 +281,7 @@ async def test_an_api_request_sent_to_the_old_gateway_during_the_restart_is_serv
     runner.adapters = {Platform.API_SERVER: adapter}
     import gateway.listener_relay as relay
     monkeypatch.setattr(relay, "successor_target", lambda _marker: ("127.0.0.1", 1))
-    row, live, _agent = _claimed_turn(owner, "api")
+    row, _live, _agent = _claimed_turn(owner, "api")
     carry = asyncio.ensure_future(turn_carry.carry_restart(runner))
     await _until(turn_carry.released)
     assert adapter._site is None

@@ -27,7 +27,7 @@ def _forget():
 @pytest.fixture
 def builds(monkeypatch):
     """Counts each profile-wide section build; the policy's config read is the stored one."""
-    import hermes_cli.banner as banner
+    from hermes_cli import banner
     import tools.mcp_tool_discovery as mcp
     from tui_gateway import git_probe
     _forget()
@@ -44,7 +44,7 @@ def builds(monkeypatch):
         "policy_tools", lambda: (["terminal"], [{"function": {"name": "terminal"}}])))
     monkeypatch.setattr(banner, "compute_toolset_availability", count("availability", lambda: {"terminal": "ok"}))
     monkeypatch.setattr(banner, "get_available_skills", count("skills", lambda: {"devops": ["arxiv"]}))
-    monkeypatch.setattr(mcp, "get_mcp_status", count("mcp", lambda: []))
+    monkeypatch.setattr(mcp, "get_mcp_status", count("mcp", list))
     monkeypatch.setattr(LocalSessionPolicy, "config", lambda self, authority=None, secrets=True: {})
     yield calls
     _forget()
@@ -52,9 +52,9 @@ def builds(monkeypatch):
 
 @pytest.fixture
 def snapshot(monkeypatch):
-    import gateway.session_local as session_local
-    import gateway.session_policy as session_policy
-    import gateway.session_usage as session_usage
+    from gateway import session_local
+    from gateway import session_policy
+    from gateway import session_usage
     policies, agents = {}, {}
     monkeypatch.setattr(session_local, "local_session_info",
                         lambda authority, ref: {"session_id": ref.session_id, "cwd": policies[ref.session_id].cwd})

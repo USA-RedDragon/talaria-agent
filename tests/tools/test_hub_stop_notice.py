@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.tools.test_delegate_child_wait import _clean_state, _completions, _sid, seams  # noqa: F401  (fixtures)
+from tests.tools.test_delegate_child_wait import _clean_state, _completions, _sid, seams
 from tests.tools.test_delegate_wait_wake import _start
 from tests.waiting import wait_until
 from tools import delegate_tool_wait as wait

@@ -103,7 +103,7 @@ def _handler(status: int = 200,
                 self.rfile.read(length)
             sc = post_status if post_status is not None else status
             ct = post_content_type if post_content_type is not None else content_type
-            pb = post_body if post_body else body
+            pb = post_body or body
             self._write(sc, ct, pb)
 
         def log_message(self, format, *args):

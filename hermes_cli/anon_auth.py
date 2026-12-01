@@ -150,7 +150,7 @@ def friendly_wait(seconds: Any) -> str:
 def anon_failure_copy(code: str, *, retry_after: Any = None) -> str:
     """The surface-agnostic sentence for a free-tier failure *code* (``ANON_FAILURE_COPY``)."""
     template = ANON_FAILURE_COPY.get(code) or ANON_FAILURE_COPY[ANON_SERVER_ERROR]
-    return template.format(wait=friendly_wait(retry_after if retry_after else 60))
+    return template.format(wait=friendly_wait(retry_after or 60))
 
 
 def guest_allowed() -> bool:

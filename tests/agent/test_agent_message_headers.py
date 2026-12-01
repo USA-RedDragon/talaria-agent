@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from agent.agent_message_headers import collapse_agent_message, collapse_agent_message_text
 from agent.context_compressor import ContextCompressor
-from tests.agent.test_api_content_sidecar import (  # noqa: F401  (wire_env is a fixture)
+from tests.agent.test_api_content_sidecar import (
     _chat_requests,
     _user_messages,
     wire_env,
@@ -54,7 +54,7 @@ def test_collapse_variants_and_non_matches():
 
 
 def _turns(agent_on: bool, wire_env):
-    make_agent, handler, db, sid = wire_env
+    make_agent, handler, _db, _sid = wire_env
     agent = make_agent()
     agent._collapse_agent_messages = agent_on
     history = [{"role": "user", "content": PEER}, {"role": "assistant", "content": "noted"}]

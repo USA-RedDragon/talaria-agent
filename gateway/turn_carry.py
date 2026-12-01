@@ -529,7 +529,7 @@ async def _record(carry) -> None:
     (Path(carry.home) / RELAY_DIR).mkdir(mode=0o700, exist_ok=True)
     for path in (events_path(carry.home, carry.epoch), control_path(carry.home, carry.epoch)):
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
-    carry.events = open(events_path(carry.home, carry.epoch), "a", encoding="utf-8")  # noqa: SIM115
+    carry.events = os.fdopen(os.open(events_path(carry.home, carry.epoch), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8")
     if carry.processes_handed.is_set():
         # Handed before the release: the next gateway adopts the handed-off subagents once it reads this frame
         # (``defers_delegations``), after the processes they wait on were reattached.
@@ -988,7 +988,7 @@ async def _apply_controls(carry) -> None:
     """Stop, steer and prompt answers the next gateway forwarded for a carried turn."""
     path = control_path(carry.home, carry.epoch)
     try:
-        with open(path, encoding="utf-8") as fh:
+        with os.fdopen(os.open(path, os.O_RDONLY), encoding="utf-8") as fh:
             fh.seek(carry.control_offset)
             chunk = fh.read()
     except OSError:
@@ -1343,7 +1343,7 @@ def forward_interrupt(authority, ref, generation) -> bool:
     remote = _remote(authority)
     if remote is None:
         return False
-    aid, turn = remote.session_turn(ref.session_id)
+    _aid, turn = remote.session_turn(ref.session_id)
     if turn is None or turn["generation"] != generation:
         return False
     remote.send({"op": "interrupt", "session_id": ref.session_id, "generation": generation})
@@ -1371,7 +1371,7 @@ def remote_agent(authority, ref, generation):
     remote = _remote(authority)
     if remote is None:
         return None
-    aid, turn = remote.session_turn(ref.session_id)
+    _aid, turn = remote.session_turn(ref.session_id)
     if turn is None or turn["generation"] != generation:
         return None
     return _RemoteAgent(remote, ref.session_id, generation)

@@ -80,7 +80,7 @@ def test_timeout_kill_reaps_setsid_grandchild(tmp_path):
         # The command must have hit the timeout/kill path.
         assert "timed out" in result.get("output", "").lower() or result.get(
             "returncode"
-        ) not in (0,), f"expected timeout, got: {result!r}"
+        ) != 0, f"expected timeout, got: {result!r}"
 
         # The grandchild wrote its pid before the kill.
         deadline = time.monotonic() + 5.0

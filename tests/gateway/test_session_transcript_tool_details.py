@@ -30,7 +30,7 @@ async def test_tool_details_list_calls_and_cap_results(tmp_path, monkeypatch):
 
     async def handle(event):
         return 'ok'
-    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
     _seed(db, transcript_target(authority, ref))
     reply = await _call(owner, 'session.transcript', session_id=ref.session_id, tool_details=30)
     rows = reply['result']['rows']
@@ -59,7 +59,7 @@ async def test_a_page_after_the_call_lists_no_calls_again(tmp_path, monkeypatch)
 
     async def handle(event):
         return 'ok'
-    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
     _seed(db, transcript_target(authority, ref))
     seen, cursor = [], None
     for _ in range(10):
@@ -79,7 +79,7 @@ async def test_a_page_after_the_call_lists_no_calls_again(tmp_path, monkeypatch)
 async def test_bad_tool_details_are_refused(tmp_path, monkeypatch, bad):
     async def handle(event):
         return 'ok'
-    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _store, _db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
     reply = await _call(owner, 'session.transcript', session_id=ref.session_id, tool_details=bad)
     assert reply['error']['message'] == 'invalid_params', reply
 
@@ -88,6 +88,6 @@ async def test_bad_tool_details_are_refused(tmp_path, monkeypatch, bad):
 async def test_runtime_advertises_tool_details(tmp_path, monkeypatch):
     async def handle(event):
         return 'ok'
-    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _store, _db, _authority, owner, _ref = _owner(tmp_path, monkeypatch, handle)
     reply = await _call(owner, 'runtime.describe')
     assert 'transcript-tool-details-v1' in reply['result']['capabilities'], reply

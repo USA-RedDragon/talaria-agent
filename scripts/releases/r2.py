@@ -680,7 +680,7 @@ def put_object(
                 continue
             raise
     else:
-        raise last_error if last_error else R2RequestError("PUT", key, 0)
+        raise last_error or R2RequestError("PUT", key, 0)
     if response is not None and response.status >= 400:
         raise R2RequestError("PUT", key, response.status, response.text())
 
@@ -1121,7 +1121,7 @@ def stale_feed_bundle_keys(
             if key[len(prefix):] in referenced:
                 continue
             lm = (last_modified_ms or {}).get(key)
-            if lm is None or lm != lm or lm in (float("inf"),) or lm >= cutoff_ms:
+            if lm is None or lm != lm or lm == float("inf") or lm >= cutoff_ms:
                 continue  # keep-days grace (fail-closed)
             doomed.append(key)
     return doomed

@@ -4272,7 +4272,7 @@ def _try_configured_fallback_for_unavailable_client(
     """Task fallback_chain when an explicit aux provider cannot build a client (no key/OAuth/pool creds);
     stops at the per-task chain — the main-agent model stays the runtime last resort."""
     explicit = (failed_provider or "").strip().lower()
-    if not task or not explicit or explicit in {"auto"}:
+    if not task or not explicit or explicit == "auto":
         return None, None, ""
     return _try_configured_fallback_chain(task, explicit, reason="provider unavailable")
 

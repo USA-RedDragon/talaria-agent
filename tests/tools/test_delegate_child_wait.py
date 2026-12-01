@@ -218,7 +218,7 @@ def test_stopping_a_waiting_child_ends_the_wait():
     session = process_registry.spawn_local("sleep 30", task_id="sa-x", owner_task_id="sa-x")
     try:
         wait.watch(child, session, "x", 24)
-        stop = threading.Timer(0.3, lambda: None)
+        threading.Timer(0.3, lambda: None)
         flag = {"stop": False}
         threading.Timer(0.3, lambda: flag.update(stop=True)).start()
         assert wait.await_exit(child, None, lambda: flag["stop"]) is None

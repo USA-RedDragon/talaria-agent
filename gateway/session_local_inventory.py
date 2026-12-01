@@ -231,9 +231,12 @@ def session_inventory(authority, policy, agent, cwd):
             info["provider"] = str((config.get("model") or {}).get("provider") or "")
             enabled = []
             if policy is not None:
+                def _tool_snapshot():
+                    names, tools = _policy_tools(policy, config)
+                    return names, _grouped(tools)
+
                 try:
-                    enabled, grouped = _section(authority, "policy_tools", (pkey, ckey), lambda: (
-                        lambda pair: (pair[0], _grouped(pair[1])))(_policy_tools(policy, config)))
+                    enabled, grouped = _section(authority, "policy_tools", (pkey, ckey), _tool_snapshot)
                     info["tools"] = grouped
                 except Exception:  # health: allow BLE001 -- main's suppress: the banner shows no tools, not an error
                     logger.warning("session inventory: tool snapshot failed", exc_info=True)

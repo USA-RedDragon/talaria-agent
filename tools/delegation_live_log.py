@@ -118,7 +118,7 @@ class LiveTranscriptWriter:
                        + (f" | context: {_one_line(context, _KICKOFF_MAX)}" if context else ""))
 
     @classmethod
-    def reopen(cls, delegation_id: str, task_index: int, path: Any) -> "LiveTranscriptWriter":
+    def reopen(cls, delegation_id: str, task_index: int, path: Any) -> LiveTranscriptWriter:
         """Append to the transcript an earlier process wrote for this task (a child resumed after a restart)."""
         writer = cls.__new__(cls)
         writer.delegation_id, writer.task_index = delegation_id, task_index
@@ -194,7 +194,7 @@ class LiveTranscriptWriter:
 
     # Event demux (the tool_progress_callback surface): handler(self, tool_name, preview, args, kwargs).
     _OBSERVERS = {
-        "tool.started": lambda s, n, p, a, kw: s.tool_start(str(n or ""), p if p else a),
+        "tool.started": lambda s, n, p, a, kw: s.tool_start(str(n or ""), p or a),
         "tool.completed": lambda s, n, p, a, kw: s.tool_result(
             str(n or ""), result=kw.get("result"), duration=kw.get("duration"),
             is_error=bool(kw.get("is_error"))),
