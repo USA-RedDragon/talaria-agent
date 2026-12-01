@@ -53,6 +53,7 @@ tests/agent/test_codex_usage_attribution.py
 tests/agent/test_command_token_source.py
 tests/agent/test_compaction_events.py
 tests/agent/test_compaction_full_coverage.py
+tests/agent/test_compaction_in_place_enforced.py
 tests/agent/test_compaction_prompt_rebuild.py
 tests/agent/test_compaction_restore.py
 tests/agent/test_compaction_skill_pin.py
@@ -320,6 +321,7 @@ tests/gateway/test_bootstrap_early_exit_teardown.py
 tests/gateway/test_bot_chat_unadoptable_local_title.py
 tests/gateway/test_bot_receipt_pin_fifo.py
 tests/gateway/test_bot_receipt_refusal.py
+tests/gateway/test_branch_after_compressed_root_delete.py
 tests/gateway/test_busy_event_digest.py
 tests/gateway/test_canonical_desktop_metadata.py
 tests/gateway/test_canonical_resume_display_projection.py
@@ -380,6 +382,7 @@ tests/gateway/test_hygiene_compaction_keeps_seeded_prompt.py
 tests/gateway/test_hygiene_deferred_compaction_card.py
 tests/gateway/test_internal_notification_marker.py
 tests/gateway/test_internal_wake_reply_anchor.py
+tests/gateway/test_journey_compress_restart_fifo.py
 tests/gateway/test_kanban_finite_admission.py
 tests/gateway/test_kanban_notifier_telegram_topic_route.py
 tests/gateway/test_launchd_exit_timeout_drain_cap.py
@@ -585,6 +588,7 @@ tests/gateway/test_tui_context_breakdown_scope.py
 tests/gateway/test_unknown_automation_settles.py
 tests/gateway/test_unviewed_completion_notes.py
 tests/gateway/test_viewer_close_lifecycle.py
+tests/gateway/test_worker_compression_admission.py
 tests/gateway/test_ws_chat_lanes_authority.py
 tests/gateway/test_yolo_restart_revocation.py
 tests/hermes_cli/gateway_migrate_backends_apply/test_engine.py

@@ -712,7 +712,7 @@ DEFAULT_CONFIG = {
         # in_place: compaction rewrites the message list and system prompt WITHOUT rotating the
         # session id (no parent_session_id chain, no `name #N` renumbering), avoiding the session-rotation
         # bug cluster. Pre-compaction turns are soft-archived under the same id (active=0, compacted=1) —
-        # still session_search-able. False = legacy rotating-compaction path.
+        # still session_search-able. False is refused (agent.compaction_settings.compaction_in_place).
         "in_place": True,
         # Per-model threshold overrides: keys substring-match the model name (longest wins), values
         # replace the global `threshold`, e.g. {"glm-5.2": 0.40}. Prefix a key with "<provider>:" to

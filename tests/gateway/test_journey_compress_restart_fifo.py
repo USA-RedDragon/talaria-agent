@@ -88,7 +88,7 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
         'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000,
-                        'threshold': 0.5, 'in_place': False},
+                        'threshold': 0.5, 'in_place': True},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 64000 if name == 'original' else 1000000,
@@ -138,8 +138,9 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
             else:
                 raise AssertionError('automatic compression never published')
             compacting = params
-            children = rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,))
-            assert len(children) == 1, children
+            # Compaction stays in place: no continuation session, the chat keeps its id.
+            assert rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,)) == []
+            children = [{'id': sid}]
             receipts = {compacting['input_id']: accepted['admission_id']}
             for name in FOLLOWERS:
                 receipts[name] = (await call(ws, 'prompt.submit', session_id=sid, input_id=name, text=name))['admission_id']
@@ -205,8 +206,8 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         assert [r['outcome'] for r in settled][-3:] == ['completed'] * 3, settled
         # Compaction state is the one committed before the restart: same single continuation, the root
         # still closed by compression, the summarized transcript a verbatim prefix of the live one.
-        assert rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,)) == [{'id': before['child']}]
-        assert rows('SELECT end_reason FROM sessions WHERE id=?', (sid,)) == [{'end_reason': 'compression'}]
+        assert rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,)) == []
+        assert rows('SELECT end_reason FROM sessions WHERE id=?', (sid,)) != [{'end_reason': 'compression'}]
         assert any('SUMMARY_RETAINED_FACTS' in str(c) for _, _, c in before['compacted'])
         assert transcript(before['child'])[:len(before['compacted'])] == before['compacted']
         stored = rows("SELECT session_id FROM messages WHERE role='user' AND content IN (?,?,?)", FOLLOWERS)

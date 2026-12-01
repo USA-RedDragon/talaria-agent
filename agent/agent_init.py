@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, urlunparse
 
+from agent.compaction_settings import compaction_in_place as _compaction_in_place
 from agent.context_compressor import ContextCompressor
 from agent.agent_init_fallback import _fallback_entries, _init_fallback_chain, recompute_init_fallback_api_mode
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
@@ -1421,9 +1422,8 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         },
         threshold_tokens=threshold_tokens,
         checkpoint_required=checkpoint_required,
-        # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
-        # (a False default flipped agents into rotation mode when the key was omitted).
-        in_place=is_truthy_value(cfg.get("in_place"), default=True),
+        # In-place compaction: no session-id rotation. A configured false is refused (one id per chat).
+        in_place=_compaction_in_place(cfg),
         # Opt-in: micro-compaction rewrites sent history per turn (breaks the cache prefix).
         micro_compact=is_truthy_value(cfg.get("micro_compact"), default=False),
         # Pass cadence in completed turns; each pass costs one prompt-cache break (>= 1).

@@ -109,7 +109,7 @@ def run_compress_case(tmp_path, mode, in_place):
             assert result['revision'] == before['revision'] + 1
             assert result['execution_generation'] == before['execution_generation'] + 1
             assert result['previous_target_session_id'] == physical
-            effective_in_place = in_place is not False
+            effective_in_place = True  # compression.in_place=false is refused: one id per chat
             assert (result['target_session_id'] == physical) is effective_in_place
             compressed = await call('session.resume', session_id=sid)
             assert 'SUMMARY_RETAINED_FACTS' in json.dumps(compressed['messages'])

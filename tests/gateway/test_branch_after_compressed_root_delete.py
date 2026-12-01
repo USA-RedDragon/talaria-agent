@@ -36,7 +36,7 @@ def test_branch_keeps_its_launch_key_after_the_compressed_root_is_deleted(tmp_pa
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
         'platform_toolsets': {'cli': []},
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'min_tail_user_messages': 1, 'in_place': False}}))
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'min_tail_user_messages': 1, 'in_place': True}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 1000000, 'output': 4000}}
         for name in ('original', 'summary')}}}))
@@ -77,6 +77,7 @@ def test_branch_keeps_its_launch_key_after_the_compressed_root_is_deleted(tmp_pa
             for i in range(5):
                 await turn(sid, f'ROOT_{i}')
             continuation = (await mutate(sid, 'compress'))['target_session_id']
+            assert continuation == sid  # compaction keeps the chat's id
             branch = (await mutate(sid, 'branch'))['branched_session_id']
             assert await turn(branch, 'BEFORE_DELETE') == ('completed', ['Bearer ' + KEY])
             assert set((await mutate(sid, 'delete'))['deleted_ids']) == {sid, continuation}
@@ -84,12 +85,17 @@ def test_branch_keeps_its_launch_key_after_the_compressed_root_is_deleted(tmp_pa
                 # Independent conversation: unparented, its fork marker kept as provenance (prune does the same).
                 parent, config = conn.execute('SELECT parent_session_id,model_config FROM sessions WHERE id=?',
                                               (branch,)).fetchone()
-            assert parent is None and json.loads(config)['_branched_from'] == continuation
+            # In-place compaction keeps one id, so the deleted root is a plain chat: a soft delete keeps its
+            # trashed row and the branch's edge to it; a hard delete unparents the branch.
+            assert parent in (None, sid) and json.loads(config)['_branched_from'] == continuation
             assert await turn(branch, 'AFTER_DELETE') == ('completed', ['Bearer ' + KEY])
             compressed = await mutate(branch, 'compress')
             assert set((await mutate(branch, 'delete'))['deleted_ids']) == {branch, compressed['target_session_id']}
             with db() as conn:
-                assert conn.execute('SELECT count(*) FROM sessions').fetchone() == (0,)
+                # Both chats are deleted: gone, or held only in the trash.
+                live = conn.execute("SELECT id FROM sessions WHERE id NOT IN (SELECT substr(key, ?) FROM state_meta "
+                                    "WHERE key LIKE 'gateway.trash.v1.%')", (len('gateway.trash.v1.') + 1,)).fetchall()
+                assert live == []
     try:
         with daemon(root, home, env, barrier=False) as (_, desc):
             asyncio.run(run(desc))

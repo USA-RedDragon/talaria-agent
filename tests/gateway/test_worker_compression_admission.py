@@ -88,7 +88,7 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000, 'threshold': 0.5, 'in_place': False},
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000, 'threshold': 0.5, 'in_place': True},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 64000 if name == 'original' else 1000000,
@@ -120,7 +120,8 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
                 deadline = time.monotonic() + 40
                 while True:
                     admission = rows('SELECT * FROM session_admissions WHERE admission_id=?', (accepted['admission_id'],))[0]
-                    children = rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,))
+                    # Compaction stays in place (one id per chat): it shows as the blocked post-summary call.
+                    children = [sid] if peer.blocked.is_set() else []
                     if children or admission['status'] in ('terminal', 'unknown'):
                         break
                     assert time.monotonic() < deadline, dict(admission)
@@ -139,7 +140,8 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
                         {'admission_id': follower['admission_id'], 'target_session_id': sid, 'status': 'queued'}]
                     worker = rows('SELECT session_id FROM worker_executions WHERE execution_id=?',
                                   ('admission-worker:' + accepted['admission_id'],))[0]
-                    assert worker['session_id'] == children[0]['id'] != sid
+                    assert worker['session_id'] == sid
+                    assert rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,)) == []
                     assert sum(request.get('model') == 'summary' for request in peer.requests) == 1
                     replay_params.update(params)
                     if ending == 'kill':

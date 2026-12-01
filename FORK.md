@@ -127,3 +127,4 @@ These changes are generic fixes or opt-in features without Talaria-specific name
 - `0176-approval-revoke-listeners`: session approvals tell listeners when they end
 - `0177-no-dead-waits-before-commands`: no dead waits before a command runs
 - `0178-subagent-cwd-own-record`: a subagent's terminal cwd stays its own
+- `compaction: refuse compression.in_place=false` (not a patch, fork commit): every chat keeps one session id; compaction never rotates it. See `docs/design/stable-chat-id.md`

@@ -29,3 +29,28 @@ def apply_handoff_settings(compressor: Any, compression: Any) -> None:
     style = str(cfg.get("summary_style") or "legacy").strip().lower()
     with contextlib.suppress(Exception):
         compressor.summary_style = style if style in SUMMARY_STYLES else "legacy"
+
+
+_IN_PLACE_REFUSED_WARNED = False
+
+
+def compaction_in_place(compression: Any) -> bool:
+    """Always ``True``: compaction rewrites the window inside the same session; a chat keeps one id.
+
+    ``compression.in_place: false`` (upstream's rotating compaction, which ends the session and continues
+    under a new id) is refused: the hub, pins, cron links, leftovers and agent messages all key on the id.
+    The refusal is logged once per process and the setting is otherwise ignored.
+    """
+    global _IN_PLACE_REFUSED_WARNED
+    cfg = compression if isinstance(compression, dict) else {}
+    if "in_place" in cfg:
+        from utils import is_truthy_value
+
+        if not is_truthy_value(cfg.get("in_place"), default=True) and not _IN_PLACE_REFUSED_WARNED:
+            _IN_PLACE_REFUSED_WARNED = True
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "compression.in_place=false is refused: compaction stays in place so every chat keeps one "
+                "session id; the setting is ignored")
+    return True
