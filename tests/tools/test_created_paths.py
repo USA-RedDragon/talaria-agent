@@ -93,7 +93,9 @@ def test_failed_command_records_nothing(home):
     assert cp.load("chat-1")["entries"] == []
 
 
-def test_device_report_and_shared_paths(home):
+def test_a_device_report_is_no_evidence(home):
+    """A device's report of what appeared while a command ran names no process: none of it is recorded, shared
+    or not (tests/tools/test_created_paths_no_leak.py)."""
     agent = Agent(session_id="child-s", subagent_id="sa-1", parent=None)
     result = {"returncode": 0, "output": "", "created_paths": [
         {"path": f"{home}/.cache/x", "dir": True, "size": 4},
@@ -101,11 +103,8 @@ def test_device_report_and_shared_paths(home):
         {"more": 3},
     ]}
     cp.record_command(agent, "make", result, None)
-    data = cp.load("chat-1")
-    entries = {e["path"]: e for e in data["entries"]}
-    assert entries[f"{home}/.cache/x"]["exact"] and not entries[f"{home}/Projects/repo/out"]["exact"]
-    assert entries[f"{home}/.cache/x"]["by"] == "sa-1" and data["tree"] == {"sa-1": "chat-1"}
-    assert cp.own_paths(agent) == {f"{home}/.cache/x": True}
+    assert cp.load("chat-1")["entries"] == []
+    assert cp.own_paths(agent) == {}
 
 
 def test_record_collapses_and_keeps_first_creator(home):
@@ -212,9 +211,9 @@ def test_subagent_task_names_are_kept(home):
 
 def test_old_undecided_hand_overs_are_undecided_again(home):
     cp._save("chat-1", {"chat": "chat-1", "tree": {}, "entries": [
-        {"path": "/w/.cache/a", "by": "chat-1", "exists": True,
+        {"path": "/w/.cache/a", "by": "chat-1", "exists": True, "source": "file_tool",
          "decision": {"action": "hand_over", "reason": "the agent finished without deciding"}},
-        {"path": "/w/.cache/b", "by": "chat-1", "exists": True,
+        {"path": "/w/.cache/b", "by": "chat-1", "exists": True, "source": "file_tool",
          "decision": {"action": "hand_over", "reason": "a cache the user may want"}}]})
     assert [e["path"] for e in cp.pending(Agent())] == ["/w/.cache/a"]
 

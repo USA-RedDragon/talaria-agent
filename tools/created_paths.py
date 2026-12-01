@@ -1,12 +1,17 @@
 """Files and folders the agents of a chat created, kept per chat so nothing an agent leaves behind is lost.
 
-Three sources record a path, each only when it did not exist before:
+A path is recorded for a chat only with evidence that one of its own agents made it, and only when it did not
+exist before:
 
 * the file tools (``write_file``, ``patch``): the top-most folder or file a write created, probed before it ran;
-* the terminal backend: a Talaria device reports, with each command's result (``created_paths``), the top-most
-  new paths under ~/.cache, ~/Projects, $HOME and the chat's bound folder while the command ran;
 * known command patterns (``mkdir``, ``git worktree add``, ``-o``/``--output``, ``>`` redirects, ``mktemp``,
-  ``docker volume create``), checked for existence before the command runs and again after it.
+  ``docker volume create``): a path the command's own words name, absent before it ran and present after it
+  succeeded. Only ``mkdir -p`` and ``git worktree add`` make parent folders, so only they record a new parent,
+  and only while it holds nothing but the way to the target.
+
+Timing is never evidence: a Talaria device's report of the paths that appeared while a command ran
+(``created_paths``, devices v0.32.18 to v0.32.23) is ignored, because inotify names no process and the report held
+other chats', the user's and builds' files. Records from it are dropped when read (``purge_unproven``).
 
 Each entry keeps the path, which chat or subagent created it, the tool or command, the time, the size and
 whether it still exists. Before an agent reports done it is shown what it created that still exists
@@ -126,11 +131,93 @@ def load(key: str) -> dict:
     data.setdefault("tree", {})
     data.setdefault("names", {})
     data["chat"] = key
+    data["entries"], _ = _proven_entries(data["entries"])
     for e in data["entries"]:
         if isinstance(e, dict) and isinstance(e.get("decision"), dict) and \
                 e["decision"].get("reason") == "the agent finished without deciding":
             del e["decision"]
     return data
+
+
+def _ancestors(path: str) -> list[str]:
+    out = []
+    while True:
+        parent = posixpath.dirname(path)
+        if parent == path:
+            return out
+        out.append(parent)
+        path = parent
+
+
+def _legacy_source(e: dict) -> str:
+    """The evidence behind an entry written before entries named their source, or "" when it has none. A file
+    tool's entry is proven by the tool. A terminal entry is proven only when its command's own words name the
+    path (or, for ``mkdir -p`` and ``git worktree add``, a path inside it); every other one came from a
+    device's report of what appeared while the command ran, which is no evidence."""
+    path, tool, command = e.get("path"), e.get("tool"), e.get("command")
+    if tool in _FILE_TOOLS:
+        return "file_tool"
+    if tool != "terminal" or not isinstance(path, str) or not isinstance(command, str) or not command:
+        return ""
+    if e.get("exact", True) is False:
+        return ""
+    if path.startswith(VOLUME_PREFIX):
+        return "command" if path[len(VOLUME_PREFIX):] in command_candidates(command, None)["volumes"] else ""
+    if not _valid_path(path):
+        return ""
+    if command_candidates(command, None)["mktemp"]:
+        return "command"
+    ancestors = _ancestors(path)
+    for cwd in [None, *ancestors]:
+        cands = command_candidates(command, cwd)
+        parents = set(cands["parents"])
+        for kind, q in cands["paths"]:
+            fulls = [q] if kind == "abs" else [posixpath.join(h, q) for h in ancestors]
+            for full in fulls:
+                if full == path or ((kind, q) in parents and _within(full, path)):
+                    return "command"
+    return ""
+
+
+def _proven_entries(entries: list) -> tuple[list[dict], int]:
+    """The entries with evidence (each with its ``source``), and how many were dropped."""
+    out, dropped = [], 0
+    for e in entries:
+        if not isinstance(e, dict):
+            dropped += 1
+            continue
+        if e.get("source") not in SOURCES:
+            source = _legacy_source(e)
+            if not source:
+                dropped += 1
+                continue
+            e["source"] = source
+        out.append(e)
+    return out, dropped
+
+
+def purge_unproven() -> dict:
+    """Drop, from every chat's record, the entries without evidence that the chat's agents made them (the
+    device watcher's reports), and stamp the source on the rest. Records only: no file is touched."""
+    counts = {"chats": 0, "changed": 0, "kept": 0, "dropped": 0}
+    with _LOCK:
+        for f in sorted(store_dir().glob("*.json")) if store_dir().is_dir() else ():
+            try:
+                raw = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                logger.warning("created paths: unreadable record %s", f.name)
+                continue
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+                continue
+            counts["chats"] += 1
+            before = json.dumps(raw["entries"], sort_keys=True)
+            raw["entries"], dropped = _proven_entries(raw["entries"])
+            counts["kept"] += len(raw["entries"])
+            counts["dropped"] += dropped
+            if json.dumps(raw["entries"], sort_keys=True) != before:
+                counts["changed"] += 1
+                _save(f.stem, raw)
+    return counts
 
 
 def _save(key: str, data: dict) -> None:
@@ -146,9 +233,14 @@ def _valid_path(path: Any) -> bool:
             and posixpath.normpath(path) not in _PROTECTED)
 
 
+_FILE_TOOLS = ("write_file", "patch")
+SOURCES = ("file_tool", "command")
+
+
 def record(agent: Any, items: Iterable[dict], tool: str, command: str = "") -> list[dict]:
     """Add the paths in ``items`` (``{"path", "dir", "size", "exact"}``) as created by ``agent``. A path the chat
-    already holds keeps its first creator; one recorded as gone is recorded again. Returns the new entries."""
+    already holds keeps its first creator; one recorded as gone is recorded again. Returns the new entries. Only
+    the file tools and ``record_command`` call it, each with its own evidence."""
     key = chat_key(agent)
     if not key:
         return []
@@ -171,6 +263,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "") -> l
                 "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
                 "dir": item.get("dir") is True, "exists": True, "checked": now,
                 "exact": item.get("exact", True) is not False,
+                "source": "file_tool" if tool in _FILE_TOOLS else "command",
             }
             old = index.get(path)
             if old is not None and old.get("exists", True):
@@ -219,7 +312,7 @@ def own_paths(agent: Any) -> dict[str, bool]:
     data = load(chat_key(agent))
     return {e["path"]: bool(e.get("dir")) for e in data["entries"]
             if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
-            and e.get("exists", True)}
+            and e.get("source") in SOURCES and e.get("exists", True)}
 
 
 def _running_subagents() -> set[str]:
@@ -654,8 +747,12 @@ _OPTS_WITH_VALUE = {"git": {"-b", "-B", "--reason", "--orphan"}, "mkdir": {"-m",
 
 def command_candidates(command: str, cwd: Optional[str]) -> dict:
     """What ``command`` may create: ``{"paths": [(kind, path)], "mktemp": bool, "volumes": [name]}``."""
-    out: dict = {"paths": [], "mktemp": False, "volumes": []}
+    out: dict = {"paths": [], "mktemp": False, "volumes": [], "parents": []}
     segs = _words(command or "")
+    if segs is None and "\n" in (command or ""):
+        # A heredoc's body (or a command cut at 300 characters inside one) does not split; its first line is
+        # the command itself.
+        segs = _words(command.split("\n", 1)[0])
     if not segs:
         return out
     for words in segs:
@@ -683,9 +780,11 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                         r = _resolve(w, gcwd if gcwd and posixpath.isabs(gcwd) else cwd)
                         if r:
                             out["paths"].append(r)
+                            out["parents"].append(r)
                         break
                 continue
         targets: list[str] = []
+        makes_parents: list[str] = []
         rest: list[str] = []
         i = 0
         while i < len(args):
@@ -707,6 +806,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
             continue
         if prog == "mkdir":
             skip = False
+            parents = any(w == "--parents" or (w.startswith("-") and not w.startswith("--") and "p" in w)
+                          for w in rest)
             for w in rest:
                 if skip:
                     skip = False
@@ -714,6 +815,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                     skip = True
                 elif not w.startswith("-"):
                     targets.append(w)
+                    if parents:
+                        makes_parents.append(w)
         elif prog == "git" and len(rest) >= 3 and rest[0] == "worktree" and rest[1] == "add":
             skip = False
             for w in rest[2:]:
@@ -723,6 +826,7 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                     skip = True
                 elif not w.startswith("-"):
                     targets.append(w)
+                    makes_parents.append(w)
                     break
         elif prog == "mktemp" and len(segs) == 1:
             out["mktemp"] = True
@@ -740,6 +844,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
             r = _resolve(t, cwd)
             if r:
                 out["paths"].append(r)
+                if t in makes_parents:
+                    out["parents"].append(r)
     return out
 
 
@@ -761,7 +867,10 @@ def watched(path: str, home: str, bound: Optional[str]) -> bool:
 
 
 class CommandProbe:
-    """Created paths of one terminal command from its own words: probed before the command runs, checked after."""
+    """Created paths of one terminal command from its own words: probed before the command runs, checked after.
+    A path counts only when the command names it, it was absent before and it exists after the command
+    succeeded. A new parent folder counts only for ``mkdir -p`` and ``git worktree add`` (the commands that make
+    parents) and only while it holds nothing but the way to the target; otherwise only the target counts."""
 
     def __init__(self, command: str, cwd: Optional[str], run: Run, bound: Optional[str]):
         self.cands = command_candidates(command, cwd)
@@ -772,10 +881,12 @@ class CommandProbe:
         self.volumes: list[str] = []
         self.active = bool(self.cands["paths"] or self.cands["mktemp"] or self.cands["volumes"])
 
+    def _full(self, kind: str, p: str) -> str:
+        return p if kind == "abs" else (posixpath.join(self.home, p) if self.home else "")
+
     def before(self) -> None:
         if not self.active:
             return
-        homes = [p for k, p in self.cands["paths"] if k == "home"]
         script = "printf 'H\\t%s\\n' \"$HOME\"; "
         if self.cands["volumes"]:
             script += ("for v in " + " ".join(_q(v) for v in self.cands["volumes"]) + "; do "
@@ -791,47 +902,57 @@ class CommandProbe:
                 self.home = line[2:].strip()
             elif line.startswith("V\t"):
                 self.volumes.append(line[2:].strip())
-        if not self.home and homes:
-            homes = []
-        paths = [p for k, p in self.cands["paths"] if k == "abs"]
-        paths += [posixpath.join(self.home, p) for p in homes]
-        paths = [p for p in paths if watched(p, self.home, self.bound)]
+        parents = {self._full(k, p) for k, p in self.cands["parents"]}
+        paths = [self._full(k, p) for k, p in self.cands["paths"]]
+        paths = [p for p in paths if p and watched(p, self.home, self.bound)]
         found = missing_tops(self.run, paths) if paths else {}
-        self.missing = {t: t for t in (found or {}).values() if watched(t, self.home, self.bound)}
+        for p, top in (found or {}).items():
+            if p in parents and watched(top, self.home, self.bound):
+                self.missing[p] = top
+            else:
+                self.missing[p] = p
 
-    def after(self, result: dict, reported: Iterable[str] = ()) -> list[dict]:
+    def _only_the_way(self, path: str, top: str) -> bool:
+        """``top`` holds nothing but the folders on the way to ``path``: nobody else put anything in it."""
+        rel = posixpath.relpath(path, top).split("/")
+        checks, cur = [], top
+        for part in rel:
+            checks.append(f"[ \"$(ls -A -- {_q(cur)} 2>/dev/null)\" = {_q(part)} ] || echo NO; ")
+            cur = posixpath.join(cur, part)
+        try:
+            code, out = self.run("".join(checks) + "echo DONE")
+        except Exception:
+            return False
+        return code == 0 and "DONE" in out and "NO" not in out
+
+    def after(self, result: dict) -> list[dict]:
         """The entries this command proved it created (``result`` is the backend's result dict)."""
         if not self.active or result.get("returncode", result.get("exit_code")) != 0:
             return []
-        tops = [t for t in self.missing if t not in set(reported)]
+        tops = []
+        for p, top in self.missing.items():
+            tops.append(top if top == p or self._only_the_way(p, top) else p)
         if self.cands["mktemp"]:
             lines = [ln.strip() for ln in str(result.get("output") or "").splitlines() if ln.strip()]
             if len(lines) == 1 and watched(lines[0], self.home, self.bound):
                 tops.append(lines[0])
+        tops = list(dict.fromkeys(tops))
         items = []
         if tops:
             found = stat_paths(self.run, tops) or {}
             items = [{"path": p, **found[p], "exact": True} for p in tops if p in found]
-        items += [{"path": p, "exact": True} for p in reported if p in self.missing]
         items += [{"path": f"docker-volume:{v}", "exact": True} for v in self.volumes]
         return items
 
 
 def record_command(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
-    """After a foreground terminal command: what the device reported, then what the command's words proved."""
-    if agent is None or not isinstance(result, dict):
+    """After a foreground terminal command: what the command's own words proved it created. A device's report of
+    what appeared while it ran (``result["created_paths"]``) is never used: it names no process."""
+    if agent is None or not isinstance(result, dict) or probe is None:
         return
-    reported = [e for e in result.get("created_paths") or () if isinstance(e, dict) and e.get("path")]
-    items = [{"path": e["path"], "dir": e.get("dir") is True, "size": e.get("size") or 0,
-              "exact": e.get("shared") is not True} for e in reported]
-    proven = probe.after(result, [e["path"] for e in reported]) if probe is not None else []
-    exact = {i["path"] for i in proven}
-    for i in items:
-        if i["path"] in exact:
-            i["exact"] = True
-    items += [i for i in proven if i["path"] not in {x["path"] for x in items}]
-    volumes = [i for i in items if i["path"].startswith("docker-volume:")]
-    items = [i for i in items if not i["path"].startswith("docker-volume:")]
+    items = probe.after(result)
+    volumes = [i for i in items if i["path"].startswith(VOLUME_PREFIX)]
+    items = [i for i in items if not i["path"].startswith(VOLUME_PREFIX)]
     if items:
         record(agent, items, "terminal", command)
     if volumes:
@@ -847,7 +968,8 @@ def _record_volumes(agent: Any, volumes: list[dict], command: str) -> None:
             if v["path"] not in have:
                 data["entries"].append({"path": v["path"], "by": creator_id(agent), "tool": "terminal",
                                         "command": command[:300], "time": time.time(), "size": 0, "dir": False,
-                                        "exists": True, "checked": time.time(), "exact": True, "kind": "volume"})
+                                        "exists": True, "checked": time.time(), "exact": True, "kind": "volume",
+                                        "source": "command"})
         _save(key, data)
 
 
@@ -1016,8 +1138,9 @@ LEFTOVERS_SCHEMA = {
     "name": "leftovers",
     "description": (
         "List, decide and delete the files your lane created. That is yours and every subagent's below you, "
-        "finished or not, never a sibling's, a parent's or another chat's. They come from write_file, patch, and new "
-        "paths a terminal command made under ~/.cache, ~/Projects, $HOME or the chat's folder. Before you "
+        "finished or not, never a sibling's, a parent's or another chat's. They come from write_file, patch, and the "
+        "paths a terminal command named and made (mkdir, git worktree add, -o, >, mktemp) under ~/.cache, "
+        "~/Projects, $HOME or the chat's folder. Before you "
         "report done, delete what you no longer need (action delete: no approval card, one step), and decide the "
         "rest: keep (the work product; give a one-line reason) or hand_over (kept for the user to look at on their "
         "Leftovers page when they want; nothing is shown in the chat; say what it is). keep, hand_over and delete "
