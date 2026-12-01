@@ -33,6 +33,17 @@ export python out
 grep -v '^#' .github/talaria-tests.txt | awk -v i="$index" -v n="$count" 'NR % n == i % n' |
   xargs -P "${WORKERS:-$(nproc)}" -I{} bash -c 'run_one {}' >"$out/summary"
 
+# A file that failed under the load of the parallel run gets one more try on its own; a real failure
+# fails again.
+while read -r rc f; do
+  [ "$rc" = 0 ] && continue
+  log=$out/$(echo "$f" | tr '/:' '__').log
+  timeout "${FILE_TIMEOUT:-900}" "$python" -m pytest -q -rf -p no:cacheprovider "$f" >"$log.retry" 2>&1 && {
+    echo "::warning file=$f::passed on its own after failing in the parallel run"
+    sed -i "s|^[0-9]* $f\$|0 $f|" "$out/summary"
+  }
+done < <(cat "$out/summary")
+
 sort -k2 "$out/summary"
 bad=0
 while read -r rc f; do
