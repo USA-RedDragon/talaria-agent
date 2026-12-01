@@ -1,5 +1,6 @@
 """Perplexity web backend — search + snippets dispatch through the real tools."""
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import asyncio
 import json
 import os
@@ -21,9 +22,9 @@ def _assert_hermes_identity_headers(headers):
     plus Perplexity's integration header."""
     from hermes_cli.version_info import get_version_info
 
-    assert headers["HTTP-Referer"] == "https://hermes-agent.nousresearch.com"
-    assert headers["X-Title"] == "Hermes Agent"
-    assert headers["User-Agent"] == f"HermesAgent/{get_version_info().base_version}"
+    assert headers["HTTP-Referer"] == PRODUCT_URL
+    assert headers["X-Title"] == PRODUCT_NAME
+    assert headers["User-Agent"] == f"TalariaAgent/{get_version_info().base_version}"
     assert headers["X-Pplx-Integration"] == "hermes-agent"
 
 

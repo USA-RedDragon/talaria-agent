@@ -67,7 +67,9 @@ def test_retire_undrained_queue_rows_replaces_marked_user_rows_at_the_end(backen
     assert store_a.sessions.retire_undrained_queue_rows(sid) == 2
     active = store_a.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))
     assert [row.content for row in active] == ["asked", "answer", "queued one", "queued two"]
-    assert [dict(row.display_metadata or {}) for row in active[2:]] == [{"_requeued_prompt": True}] * 2
+    # Every user row says who wrote it (0200), so the copies carry an authorship stamp next to the marker.
+    assert [{k: v for k, v in dict(row.display_metadata or {}).items() if k != "authorship"} for row in active[2:]] == [
+        {"_requeued_prompt": True}] * 2
     assert store_a.sessions.get(sid).end_reason == "tui_close"
     # CONTRACT: the copies count as the re-placed messages (the deactivated rows keep their counts); a second call finds nothing.
     after = store_a.sessions.get(sid)

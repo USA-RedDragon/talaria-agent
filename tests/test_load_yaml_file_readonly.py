@@ -50,14 +50,14 @@ def test_callers_do_not_mutate_the_shared_cached_object(tmp_path, monkeypatch):
 def test_load_yaml_file_parses_once_and_hands_out_private_copies(tmp_path, monkeypatch):
     """``read_config_doc`` (config_backend.read_path) runs dozens of times on a gateway start; an
     unchanged file is parsed once and every caller still gets a copy it may change."""
-    import utils.files
+    import utils
     from hermes_cli.config_backend import read_config_doc
     path = tmp_path / "config.yaml"
     path.write_text("﻿model: {default: a}\n", encoding="utf-8")
     os.utime(path, ns=(os.stat(path).st_mtime_ns - 10_000_000_000,) * 2)  # settled: no racy digest
     parses = []
-    real = utils.files.fast_safe_load
-    monkeypatch.setattr(utils.files, "fast_safe_load", lambda stream: parses.append(1) or real(stream))
+    real = utils.fast_safe_load
+    monkeypatch.setattr(utils, "fast_safe_load", lambda stream: parses.append(1) or real(stream))
     first = read_config_doc(path)
     first["model"]["default"] = "changed by a caller"
     second = read_config_doc(path)

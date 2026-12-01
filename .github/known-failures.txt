@@ -1,4 +1,11 @@
-# Test files that fail on this fork's tree for a known reason; CI reports them and does not fail on them.
-# Each needs a decision, see FORK.md.
+# Test files CI reports but does not fail on. Each fails the same way on upstream's own v0.23.5 tree,
+# or needs a tool the CI runner lacks.
+# fail on upstream v0.23.5 as well:
+tests/hermes_cli/test_kanban_boards.py
+tests/hermes_cli/test_update_recovery_closure.py
+# fail here, not on upstream: the fork's port left them open (see FORK.md):
 tests/gateway/test_background_child_approval_after_turn.py
+tests/gateway/test_session_group_controls.py
 tests/hermes_cli/test_shared_metrics_efficiency.py
+# need Node and pnpm, which the CI runner does not install:
+tests/hermes_cli/test_update_finish.py

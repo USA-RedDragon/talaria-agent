@@ -41,7 +41,7 @@ class TestFireworksHeaders:
     def test_user_agent_identifies_hermes(self, fireworks_profile):
         from hermes_cli.version_info import get_version_info
         assert fireworks_profile.default_headers["User-Agent"] == (
-            f"HermesAgent/{get_version_info().base_version}"
+            f"TalariaAgent/{get_version_info().base_version}"
         )
 
 

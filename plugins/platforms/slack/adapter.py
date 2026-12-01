@@ -1725,7 +1725,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     @staticmethod
     def _new_web_client(token: str, proxy_url: Optional[str]) -> Any:
-        client = AsyncWebClient(token=token, user_agent_prefix=hermes_user_agent("HermesAgent"))
+        client = AsyncWebClient(token=token, user_agent_prefix=hermes_user_agent("TalariaAgent"))
         _apply_slack_proxy(client, proxy_url)
         return client
 

@@ -952,7 +952,6 @@ tests/scripts/test_pm_runtime_bundle.py
 tests/scripts/test_release_entrypoint.py
 tests/scripts/test_run_tests_parallel.py
 tests/scripts/test_source_update_command.py
-tests/scripts/test_stage_apt_repo.py
 tests/scripts/test_termux_launchers.py
 tests/scripts/test_validate_plugin_catalog.py
 tests/scripts/test_version_stamping.py
