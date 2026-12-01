@@ -648,6 +648,10 @@ _ENTRIES = {
     "hermes-acp-version": Entry("hermes-acp", ("--version",), frozenset({0}), prints_version=True),
     "hermes-acp-help": Entry("hermes-acp", ("--help",), frozenset({0})),
     "hermes-agent-help": Entry("hermes-agent", ("--help",), frozenset({0})),
+    "talaria-agent-version": Entry("talaria-agent", ("--version",), frozenset({0}), prints_version=True),
+    "talaria-agent-help": Entry("talaria-agent", ("--help",), frozenset({0})),
+    "talaria-agent-acp-version": Entry("talaria-agent-acp", ("--version",), frozenset({0}), prints_version=True),
+    "talaria-agent-acp-help": Entry("talaria-agent-acp", ("--help",), frozenset({0})),
 }
 def _run_on_tty(argv: list[str], *, env: dict[str, str], cwd: Path, writable: list[Path],
                 timeout: float) -> subprocess.CompletedProcess:

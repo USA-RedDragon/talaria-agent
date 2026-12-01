@@ -13,7 +13,7 @@ from providers.base import OMIT_TEMPERATURE, LazyHeaders, ProviderProfile
 _HEADERS = {
     "HTTP-Referer": PRODUCT_URL,
     "X-Title": PRODUCT_NAME,
-    "User-Agent": lambda: hermes_user_agent("HermesAgent"),
+    "User-Agent": lambda: hermes_user_agent("TalariaAgent"),
     # Exclude brotli: httpx's brotlicffi backend has a streaming decode bug on
     # Moonshot's content-encoding: br SSE responses (#28043, #48428, #59556).
     # gzip sidesteps it while still compressing the transfer.

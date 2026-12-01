@@ -1,5 +1,6 @@
 """Tests for agent/anthropic_adapter.py — Anthropic Messages API adapter."""
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import json
 import sys
 import time
@@ -87,10 +88,10 @@ class TestBuildAnthropicClient:
             )
             kwargs = mock_sdk.Anthropic.call_args[1]
             headers = kwargs["default_headers"]
-            assert headers["HTTP-Referer"] == "https://hermes-agent.nousresearch.com"
-            assert headers["X-Title"] == "Hermes Agent"
+            assert headers["HTTP-Referer"] == PRODUCT_URL
+            assert headers["X-Title"] == PRODUCT_NAME
             from hermes_cli.version_info import get_version_info
-            assert headers["User-Agent"] == f"HermesAgent/{get_version_info().base_version}"
+            assert headers["User-Agent"] == f"TalariaAgent/{get_version_info().base_version}"
             # Auth branch is unchanged: x-api-key via api_key, betas kept.
             assert kwargs["api_key"] == "sk-opencode-secret"
             assert "anthropic-beta" in headers

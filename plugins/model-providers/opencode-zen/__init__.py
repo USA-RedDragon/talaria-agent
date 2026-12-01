@@ -18,7 +18,7 @@ from datetime import UTC
 _ATTRIBUTION_HEADERS = {
     "HTTP-Referer": PRODUCT_URL,
     "X-Title": PRODUCT_NAME,
-    "User-Agent": lambda: hermes_user_agent("HermesAgent"),
+    "User-Agent": lambda: hermes_user_agent("TalariaAgent"),
 }
 
 

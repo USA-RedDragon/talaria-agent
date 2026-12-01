@@ -37,7 +37,7 @@ fireworks = FireworksProfile(
     default_headers=LazyHeaders({
         "HTTP-Referer": PRODUCT_URL,
         "X-Title": PRODUCT_NAME,
-        "User-Agent": lambda: hermes_user_agent("HermesAgent"),
+        "User-Agent": lambda: hermes_user_agent("TalariaAgent"),
     }),
     default_aux_model="accounts/fireworks/models/glm-5p2",
     # Picker safety net when the live catalog fetch fails.

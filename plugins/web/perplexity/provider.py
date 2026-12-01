@@ -58,7 +58,7 @@ def _headers() -> dict[str, str]:
     return {
         "HTTP-Referer": PRODUCT_URL,
         "X-Title": PRODUCT_NAME,
-        "User-Agent": hermes_user_agent("HermesAgent"),
+        "User-Agent": hermes_user_agent("TalariaAgent"),
         "X-Pplx-Integration": "hermes-agent",
     }
 

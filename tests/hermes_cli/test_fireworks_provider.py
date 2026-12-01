@@ -9,6 +9,8 @@ any live network calls.
 from __future__ import annotations
 
 import contextlib
+
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import io
 import sys
 import types
@@ -136,8 +138,8 @@ class TestFireworksAuxiliary:
         client, _model, kwargs = self._resolve("fireworks")
         assert client is not None
         headers = kwargs.get("default_headers", {})
-        assert headers["HTTP-Referer"] == "https://hermes-agent.nousresearch.com"
-        assert headers["X-Title"] == "Hermes Agent"
+        assert headers["HTTP-Referer"] == PRODUCT_URL
+        assert headers["X-Title"] == PRODUCT_NAME
         assert kwargs["base_url"] == "https://api.fireworks.ai/inference/v1"
 
     def test_client_sends_hermes_user_agent(self, monkeypatch):
@@ -146,7 +148,7 @@ class TestFireworksAuxiliary:
         monkeypatch.setenv("FIREWORKS_API_KEY", "fw_test_key")
         _client, _model, kwargs = self._resolve("fireworks")
         headers = kwargs.get("default_headers", {})
-        assert headers["User-Agent"].startswith("HermesAgent/")
+        assert headers["User-Agent"].startswith("TalariaAgent/")
 
 
 class TestFireworksModelMetadata:

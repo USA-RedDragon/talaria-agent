@@ -882,8 +882,8 @@ class TestModelsEndpoint:
             data = await resp.json()
             assert data["object"] == "list"
             assert len(data["data"]) == 1
-            assert data["data"][0]["id"] == "hermes-agent"
-            assert data["data"][0]["owned_by"] == "hermes"
+            assert data["data"][0]["id"] == "talaria-agent"
+            assert data["data"][0]["owned_by"] == "talaria-agent"
 
     @pytest.mark.asyncio
     async def test_models_returns_profile_name(self):
@@ -918,7 +918,7 @@ class TestCapabilitiesEndpoint:
             data = await resp.json()
             assert data["object"] == "hermes.api_server.capabilities"
             assert data["platform"] == "hermes-agent"
-            assert data["model"] == "hermes-agent"
+            assert data["model"] == "talaria-agent"
             assert data["auth"]["type"] == "bearer"
             assert data["auth"]["required"] is False
             assert data["runtime"]["mode"] == "server_agent"

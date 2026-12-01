@@ -73,7 +73,7 @@ const identity = {
   store,
   light,
   displayName,
-  appId: `dev.mcswain.${name.kebab}${kebabSuffix}`,
+  appId: `io.github.usa-reddragon.${name.kebab}${kebabSuffix}`,
   // Store and commit builds do not publish a release feed.
   channel: store || buildCommit ? null : light ? (canary ? 'light-canary' : 'light') : (canary ? 'canary' : 'latest'),
   appNamePascal: `${name.pascal}${pascalSuffix}`,

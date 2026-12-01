@@ -92,7 +92,7 @@ def test_unauthorized_notice_is_resolved_per_call_not_at_import(module):
 def test_telegram_card_escapes_translated_text_before_html_wrapping(fake_locale):
     fake_locale()
     adapter = TelegramAdapter.__new__(TelegramAdapter)
-    assert adapter._EA_HEADER == "⚠️ <b>Hermes &lt;wants&gt; &amp; runs</b>\n\n"
+    assert adapter._EA_HEADER == "⚠️ <b>Talaria Agent &lt;wants&gt; &amp; runs</b>\n\n"
     assert adapter._EA_REASON_LABEL == "Why &lt;flag&gt;: "
     assert adapter._EA_SMART_DENY_LINE == "\n\n<b>Smart &amp; &lt;DENY&gt;:</b> one op only"
 
@@ -163,7 +163,7 @@ def test_discord_native_slash_text_respects_100_char_cap(fake_locale):
 def test_discord_card_uses_shared_contract_and_platform_copy(fake_locale):
     fake_locale()
     adapter = DiscordAdapter.__new__(DiscordAdapter)
-    assert adapter._EA_HEADER == "⚠️ **Hermes <wants> & runs**\n\nQ?\n\n**Cmd:**\n"
+    assert adapter._EA_HEADER == "⚠️ **Talaria Agent <wants> & runs**\n\nQ?\n\n**Cmd:**\n"
     assert adapter._EA_REASON_LABEL == "**Why <flag>:** "
     assert adapter._EA_SMART_DENY_LINE == "\n\n**Smart & <DENY>:** one op only"
 

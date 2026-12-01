@@ -134,7 +134,7 @@ async def test_debug_nous_upload_never_publishes_to_the_public_paste(platform, t
             patch.object(socket.socket, 'connect', guard):
         out = await _runner()._handle_debug_command(_event(platform, text))
     assert guard.calls == []
-    assert 'hermes debug share --nous' in out and 'http' not in out.lower()
+    assert 'talaria-agent debug share --nous' in out and 'http' not in out.lower()
 
 
 @pytest.mark.asyncio
