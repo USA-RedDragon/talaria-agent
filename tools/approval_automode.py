@@ -832,10 +832,8 @@ def clarify_statements(content: Any) -> list[str]:
     if text.startswith(_CLARIFY_PRUNED):  # the compressor's one-line form of an answered clarify result
         answer = text[len(_CLARIFY_PRUNED):].rstrip("\u2026").strip()
         return [f"(answering a question the assistant asked) {_cut(answer, _USER_MESSAGE_CHARS)}"] if answer else []
-    try:
-        payload = json.loads(text)
-    except Exception:
-        return []
+    from agent.background_notices import leading_json
+    payload = leading_json(text)  # a background result can follow the answer in the row; it is not the user's
     if not isinstance(payload, dict) or payload.get("outcome") != "submitted":
         return []
     out: list[str] = []

@@ -543,7 +543,8 @@ def _capture_tool_result(ledger: Ledger, message: dict[str, Any], calls: dict[st
                          _clip(answer, USER_TEXT_MAX), "",
                          {"answering": _one_line(" / ".join(questions), QUESTION_MAX)} if questions else {}))
     elif name == "clarify":
-        payload = _json(content) or {}
+        from agent.background_notices import leading_json
+        payload = leading_json(content) or {}
         for r in payload.get("responses") or [] if isinstance(payload, dict) else []:
             if isinstance(r, dict) and r.get("status") == "answered" and r.get("user_response"):
                 value = r["user_response"]

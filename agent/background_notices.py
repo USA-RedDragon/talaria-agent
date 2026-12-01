@@ -13,6 +13,7 @@ result took, and its admission goes back to its queue place, so it still runs or
 
 from __future__ import annotations
 
+import json
 import threading
 from typing import Any, Optional
 
@@ -25,6 +26,27 @@ _LOCK = threading.Lock()
 
 NOTICE_LEAD = ("[A background result arrived while this turn was running. It is not output of the tool call "
                "above; act on it as you would on its own message.]")
+
+
+def leading_json(text: Any) -> Any:
+    """The JSON value a tool result starts with, ``None`` when it starts with none.
+
+    A notice rides the tool result after its content, so the stored result of a call that was open when a
+    background result arrived is the tool's JSON followed by ``NOTICE_LEAD`` and the notice: no longer one
+    JSON document, though everything the tool said is in front of it. Readers of a tool's own record (the
+    user's answer to a ``clarify`` question, the compressor's summary, the decision ledger) use this, so the
+    tail does not make them see nothing. Only the part in front of the tail is read, never the tail.
+    """
+    if not isinstance(text, str):
+        return None
+    head = text.lstrip()
+    if head[:1] not in ("{", "["):
+        return None
+    try:
+        value, _end = json.JSONDecoder().raw_decode(head)
+    except ValueError:
+        return None
+    return value
 
 
 def _queued(agent: Any) -> list[tuple[Any, str]]:

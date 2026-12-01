@@ -1706,7 +1706,9 @@ def _sum_clarify(name, args, content, content_len, line_count):
     # Strictly below _PRUNE_MIN_CHARS so the summary survives later prune passes via the
     # min_prune_chars guard and skips the >=200-char dedup.
     max_summary_chars = _PRUNE_MIN_CHARS - 1
-    payload = _json_dict(content)
+    from agent.background_notices import leading_json
+    payload = leading_json(content)  # a background result after the answer does not hide it
+    payload = payload if isinstance(payload, dict) else {}
     responses = payload.get("responses")
     if not isinstance(responses, list) and "user_response" in payload:
         # Clarify results written before per-response status was introduced used
