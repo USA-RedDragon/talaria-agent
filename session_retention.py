@@ -8,6 +8,7 @@ from __future__ import annotations
 import glob
 import logging
 import os
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +25,22 @@ logger = logging.getLogger("hermes_state")
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
 
 
+#: Modules of the store and its retention services: a deletion's caller is the nearest frame outside them.
+_STORE_MODULES = ("hermes_state", "persistence", "session_retention")
+
+
+def _delete_caller(depth: int = 6) -> str:
+    """The code that asked for a deletion: the nearest frames outside the state store, innermost first
+    (``gateway.session_mutations:delete_session``, ``hermes_cli.sessions_cmd:_cmd_delete``, an agent tool...)."""
+    frame, out = sys._getframe(1), []
+    while frame is not None and len(out) < depth:
+        module = frame.f_globals.get("__name__", "?")
+        if module.split(".", 1)[0] not in _STORE_MODULES:
+            out.append(f"{module}:{frame.f_code.co_name}")
+        frame = frame.f_back
+    return " <- ".join(out) or "unknown"
+
+
 def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None):
     """Fire ``on_session_delete`` after a committed delete or deliberate archive.
 
@@ -32,6 +49,9 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
     ids = sorted({sid for sid in (deleted_ids or ()) if isinstance(sid, str) and sid})
     if not ids:
         return
+    # The record of who deleted a chat: a deletion is for good, and "did we delete this?" needs an answer.
+    logger.info("session deleted: reason=%s primary=%s count=%d ids=%s caller=%s",
+                reason, primary if primary in ids else ids[0], len(ids), ",".join(ids[:20]), _delete_caller())
     try:
         from hermes_cli.lifecycle import invoke_hook
         from hermes_constants import (
