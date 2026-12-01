@@ -1941,11 +1941,13 @@ def _run_agent_with_watchdog(
 
     # Establish suspend accounting before the worker can stamp its first activity.
     _awake_idle = AwakeIdleMeter()
+    from agent.authorship import call_turn
     _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     # Carry scheduler-scoped ContextVar state (e.g. env passthrough) into the worker thread.
     _cron_context = contextvars.copy_context()
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, call_turn, agent.run_conversation, prompt, task_id=task_id,
+        user_authorship={"by": "hermes", "kind": "cron"})
     if worker_state is not None:
         worker_state["future"] = _cron_future
     _inactivity_timeout = False

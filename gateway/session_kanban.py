@@ -1,4 +1,5 @@
 """Trusted dispatcher claims enter the ordinary owner's durable admission queue."""
+from agent.authorship import call_turn
 import asyncio
 import contextlib
 from contextlib import closing
@@ -284,7 +285,9 @@ def _run_worker_turns(agent, frame, history):
         from gateway.session_display import worker_display_kwargs
         author = frame.get('turn_author')
         with _worker_workspace(frame) as task_id:
-            return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
+            from gateway.session_display import worker_authorship
+            return call_turn(agent.run_conversation, frame['text'], conversation_history=history,
+                             user_authorship=worker_authorship(), **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
@@ -414,13 +417,14 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
-    result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
+    result = call_turn(agent.run_conversation, prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR,
+                                    user_authorship={"by": "hermes", "kind": "kanban"})
 
     def recover(nudge):
         nonlocal result
         prior = result.get('messages') if isinstance(result, dict) else None
-        result = agent.run_conversation(nudge, conversation_history=prior or _stored_conversation(agent),
-                                        turn_author=KANBAN_TURN_AUTHOR)
+        result = call_turn(agent.run_conversation, nudge, conversation_history=prior or _stored_conversation(agent),
+                           turn_author=KANBAN_TURN_AUTHOR, user_authorship={"by": "hermes", "kind": "nudge"})
     # Same in-place retry as the one-shot CLI worker (agent/kanban_turn_recovery.py), but the
     # carrier is this frame's bound claim, never the owner process's environment.
     from agent.kanban_turn_recovery import recover_failed_kanban_turns
@@ -442,8 +446,8 @@ def _run_task_turns(agent, frame, history, context):
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
-        result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
-                                        turn_author=KANBAN_TURN_AUTHOR)
+        result = call_turn(agent.run_conversation, prompt, conversation_history=_stored_conversation(agent),
+                           turn_author=KANBAN_TURN_AUTHOR, user_authorship={"by": "hermes", "kind": "kanban"})
         return result.get('final_response', '')
     run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,

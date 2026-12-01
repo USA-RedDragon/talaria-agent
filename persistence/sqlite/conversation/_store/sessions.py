@@ -474,6 +474,9 @@ def _retire_undrained_queue_rows_conn(holder: StoreHolder, conn, session_id: str
         metadata = dict(_decode_display_metadata(raw_metadata) or {})
         metadata.pop(QUEUED_PROMPT_METADATA_KEY, None)
         metadata[REQUEUED_PROMPT_METADATA_KEY] = True
+        if "authorship" not in metadata:  # a submit row from before authorship: the person's, unless hidden
+            from session_rules.authorship import for_display_kind
+            metadata["authorship"] = for_display_kind(display_kind)
         copy = {"role": "user", "content": _decode_content(content), "timestamp": time.time()}
         if api_content is not None:
             copy["api_content"] = api_content

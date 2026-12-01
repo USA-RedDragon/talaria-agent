@@ -13,7 +13,7 @@ from persistence.core.errors import AuthorityRefusal
 
 HIDDEN = 'hidden'
 _TITLE_PREVIEW_LIMIT = 1000
-_SUBMIT_FIELDS = ('display_kind', 'title_preview')
+_SUBMIT_FIELDS = ('display_kind', 'title_preview', 'injected_kind')
 _display_turn: ContextVar[tuple | None] = ContextVar('display_turn', default=None)
 _submission_turn: ContextVar[tuple | None] = ContextVar('submission_turn', default=None)
 
@@ -27,15 +27,23 @@ def admit_display(params):
     """Wire ``display_kind`` / ``title_preview`` -> committed ``display_v1`` (``{}`` when absent).
 
     Only ``hidden`` is a client-authorable kind; anything else is refused rather than rendered,
-    so a typo can never turn machine text into a visible user row."""
+    so a typo can never turn machine text into a visible user row. ``injected_kind``: the client sends
+    text the person did not type (the hub delivering another agent's message), of this kind
+    (agent/authorship.py); the row and the input then carry Hermes' authorship, never the user's."""
+    from agent.authorship import KINDS, UNATTRIBUTED
     kind, preview = params.get('display_kind'), params.get('title_preview')
+    injected = params.get('injected_kind')
     if kind is not None and kind != HIDDEN:
         raise AuthorityRefusal('invalid_params')
     if preview is not None and not isinstance(preview, str):
         raise AuthorityRefusal('invalid_params')
+    if injected is not None and (injected not in KINDS or injected == UNATTRIBUTED):
+        raise AuthorityRefusal('invalid_params')
     committed = {}
     if kind:
         committed['kind'] = HIDDEN
+    if injected:
+        committed['injected'] = injected
     if preview and preview.strip():
         committed['title_preview'] = preview[:_TITLE_PREVIEW_LIMIT]
     return {'display_v1': committed} if committed else {}
@@ -44,9 +52,10 @@ def admit_display(params):
 def restore_display(committed):
     """A committed ``display_v1`` arriving across a process boundary (managed worker), re-checked by the
     admission validator: only an object admission itself could have committed is accepted."""
-    if not isinstance(committed, dict) or not committed or set(committed) - {'kind', 'title_preview'}:
+    if not isinstance(committed, dict) or not committed or set(committed) - {'kind', 'title_preview', 'injected'}:
         raise AuthorityRefusal('invalid_params')
-    wire = {'display_kind': committed.get('kind'), 'title_preview': committed.get('title_preview')}
+    wire = {'display_kind': committed.get('kind'), 'title_preview': committed.get('title_preview'),
+            'injected_kind': committed.get('injected')}
     if admit_display(wire).get('display_v1') != committed:
         raise AuthorityRefusal('invalid_params')
     return committed
@@ -89,6 +98,16 @@ def admission_display(event):
     if bound is None or event is None or getattr(event, 'message_id', None) != bound[0]:
         return {}
     return bound[1]
+
+
+def worker_authorship():
+    """Who wrote the managed child's single admitted turn (agent/authorship.py)."""
+    from agent.authorship import injected, typed
+    bound = _display_turn.get()
+    committed = bound[1] if bound is not None else {}
+    if committed.get('injected'):
+        return injected(committed['injected'])
+    return injected(HIDDEN) if committed.get('kind') == HIDDEN else typed()
 
 
 def worker_display_kwargs():

@@ -442,7 +442,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
         return False
-    target.messages.append(session_id, NewMessage(role="user", content=text,
+    from agent.authorship import metadata, typed
+    target.messages.append(session_id, NewMessage(role="user", content=text, display_metadata=metadata(typed()),
                                                   timestamp=payload.get("ts", int(time.time()))))
     return True
 

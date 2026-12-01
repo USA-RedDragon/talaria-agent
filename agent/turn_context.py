@@ -763,6 +763,10 @@ def _stage_turn_user_message(
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
         user_msg["display_metadata"] = persist_user_display_metadata
+    from agent.authorship import complete_typed_text, injected, kind_for_display_kind, stamp_missing
+    if kind_for_display_kind(persist_user_display_kind):  # a synthesized turn: Hermes wrote it
+        stamp_missing(user_msg, injected(kind_for_display_kind(persist_user_display_kind)))
+    complete_typed_text(user_msg, persist_user_message, user_message)
     # Images the user sent natively: a copy of the bytes the model gets, for a client that cannot reach the file.
     if isinstance(user_message, list):
         from agent.message_metadata import SEEN_IMAGES, _set_display_metadata_key

@@ -886,6 +886,8 @@ def finalize_turn(
     _leftover_steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
     if _leftover_steer:
         result["pending_steer"] = _leftover_steer
+        from agent.interrupt_control import drained_steer_authorship
+        result["pending_steer_authorship"] = drained_steer_authorship(agent, _leftover_steer)
     agent._response_was_previewed = False
     agent._reused_response_text = None
     if interrupted and agent._interrupt_message:

@@ -494,8 +494,10 @@ class SessionAuthority:
         if text is None:
             text = payload.get('native_text_v1', {}).get('event', {}).get('text', '')
         from gateway.session_queued_controls import queued_controls
+        from gateway.session_authorship import admission_authorship
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
-                                controls=queued_controls(self, row), steering=row['outcome'] == STEERING)
+                                controls=queued_controls(self, row), steering=row['outcome'] == STEERING,
+                                authorship=admission_authorship(row))
 
     def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired
@@ -1094,8 +1096,9 @@ class SessionAuthority:
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
             latched, steers = self.pending_steers.pop(session_id, (None, ()))
+            from agent.authorship import call_steer, typed
             for text in steers if latched == generation else ():
-                agent.steer(text)
+                call_steer(agent.steer, text, typed(text))  # only session.steer latches: the user's text
         if self.completion_offers.get(session_id):
             from gateway.session_completion_steer import offer_waiting
             offer_waiting(self, session_id)
@@ -1334,6 +1337,8 @@ class SessionAuthority:
                 self.executing[ref.session_id] = row['generation']
                 from gateway.session_automation import admission_display
                 start = admission_display(row.get('payload') or {})
+                from gateway.session_authorship import admission_authorship
+                start = {**start, 'authorship': admission_authorship(row)}
                 if row.get('resume') is not None:
                     # gateway.restart_turn_handoff_boundary: the turn the previous gateway handed off goes on.
                     # Its input was shown when it first started: the frame names the same admission and no text.

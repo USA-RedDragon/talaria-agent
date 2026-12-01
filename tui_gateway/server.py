@@ -1161,7 +1161,8 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         "metadata when answering questions about what model/provider is active.]")
     # A user message, not system: strict OpenAI-compatible providers (vLLM, Qwen) reject non-leading system messages.
     # See #48338.
-    entry: dict[str, Any] = {"role": "user", "content": marker, "display_kind": "model_switch"}
+    from agent.authorship import MODEL_SWITCH, user_row, injected
+    entry: dict[str, Any] = user_row(marker, injected(MODEL_SWITCH), display_kind="model_switch")
     with session.get("history_lock") or contextlib.nullcontext():
         history = session.setdefault("history", [])
         history[:] = [h for h in history if not _is_model_switch_marker(h)]
@@ -1186,7 +1187,8 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
                 persistence.messages.deactivate_messages_by_display_kind(target, "model_switch")
                 from agent.message_metadata import stamp_message_uid
                 entry["_row_id"] = persistence.messages.append(target, NewMessage(
-                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry)))
+                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry),
+                    display_metadata=entry.get("display_metadata")))
                 entry[_DB_PERSISTED_MARKER] = True
     except Exception:
         # warning, not debug: filing the pivot in the LIVE session (#123545) means this write can now hit

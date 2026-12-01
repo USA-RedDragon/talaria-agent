@@ -955,9 +955,11 @@ def _persist_reply_when_done(proc_id: str, agent: Any) -> bool:
             return
         evt = {"type": "completion", "session_id": proc_id, **process_registry._exit_snapshot(proc, "exited")}
         try:
+            from agent.authorship import PROCESS_NOTICE, injected, metadata
             persistence.messages.append(session_id, NewMessage(
                 role="user", content=format_process_notification(evt), display_kind="process_complete",
-                display_metadata={"display_text": process_completion_display_text([evt])}))
+                display_metadata=metadata(injected(PROCESS_NOTICE),
+                                          {"display_text": process_completion_display_text([evt])})))
         except Exception as exc:
             logger.warning("message_agent: could not persist the reply of %s into session %s: %s",
                            proc_id, session_id, exc)

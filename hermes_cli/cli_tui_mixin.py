@@ -1488,7 +1488,8 @@ class CLITuiMixin:
                 accepted = False
                 try:
                     if self.agent is not None and hasattr(self.agent, "steer"):
-                        accepted = self.agent.steer(text)
+                        from agent.authorship import call_steer, typed
+                        accepted = call_steer(self.agent.steer, text, typed(text))
                 except Exception as exc:
                     _cprint(f"  {_DIM}{t('cli.tui.steer_failed_queued', error=exc)}{_RST}")
                     accepted = False

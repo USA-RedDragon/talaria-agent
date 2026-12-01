@@ -670,7 +670,8 @@ def inject_new_comments_from_env(agent: Any) -> bool:
             + " on your kanban task from the operator (delivered mid-run). "
             + "Take it into account for the work you're doing right now:\n" + "\n".join(lines))
     try:
-        return bool(agent.steer(note))
+        from agent.authorship import KANBAN, call_steer, injected
+        return bool(call_steer(agent.steer, note, injected(KANBAN)))
     except Exception:
         logger.debug("comment-inject: steer failed", exc_info=True)
         return False

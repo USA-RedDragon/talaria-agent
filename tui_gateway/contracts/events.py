@@ -145,6 +145,8 @@ class MessageStartPayload(Payload):
     #: ``stream_segments.TurnSegments`` identity of the prompt turn; a client that sees the same id again is
     #: looking at a re-sent frame of the turn it already has, not a new turn.
     turn_id: str | None = None
+    #: Who wrote the input the turn started with (agent/authorship.py); absent from the TUI gateway's emitters.
+    authorship: dict[str, JsonValue] | None = None
 
 
 event("message.start", MessageStartPayload,

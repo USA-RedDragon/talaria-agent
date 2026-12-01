@@ -86,6 +86,14 @@ class CanonicalSessionHandle(Result):
     execution_state: Literal['idle', 'running', 'waiting', 'unknown', 'terminal']
 
 
+class CanonicalAuthorship(Result):
+    """Who wrote a user-role row or an admitted input (agent/authorship.py)."""
+
+    by: Literal['user', 'hermes']
+    kind: str | None = None
+    typed_text: str | None = None
+
+
 class CanonicalPendingAdmission(AdmissionStatus):
     input_id: str
     text: str
@@ -96,6 +104,9 @@ class CanonicalPendingAdmission(AdmissionStatus):
     # until that turn settles it, but it returns to ``queued`` if its text never reached the turn, so a
     # client keeps it at its queued rank. Absent from an owner that predates it.
     steering: bool | None = None
+    # Who wrote the input (agent/authorship.py): ``{"by": "user"}`` (with ``typed_text`` when the text the
+    # person sent differs from ``text``) or ``{"by": "hermes", "kind": ...}``. Absent from an older owner.
+    authorship: CanonicalAuthorship | None = None
 
 
 class CanonicalLoginGrant(Result):
@@ -302,6 +313,9 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     # titler input only, never model input.
     display_kind: Literal['hidden'] | None = None
     title_preview: str | None = None
+    # Text the person did not type (the hub's delivery of another agent's message), of this kind
+    # (agent/authorship.py KINDS): committed as ``display_v1.injected``; the stored row is Hermes', not the user's.
+    injected_kind: str | None = None
     # Classic CLI per-turn inputs, committed per admission (``cli_turn_v1``): who wrote the turn
     # (memory attribution only), the model-facing text when it differs from the persisted ``text``
     # (voice prefix, model-switch / skills-reload notes) and a one-turn ``/model --once`` override.

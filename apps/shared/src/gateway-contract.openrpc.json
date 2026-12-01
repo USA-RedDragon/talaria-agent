@@ -8304,6 +8304,49 @@
         "title": "CanonicalAttachment",
         "type": "object"
       },
+      "CanonicalAuthorship": {
+        "additionalProperties": false,
+        "description": "Who wrote a user-role row or an admitted input (agent/authorship.py).",
+        "properties": {
+          "by": {
+            "enum": [
+              "user",
+              "hermes"
+            ],
+            "title": "By",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "typed_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Typed Text"
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "title": "CanonicalAuthorship",
+        "type": "object"
+      },
       "CanonicalBackgroundToolParams": {
         "additionalProperties": false,
         "properties": {
@@ -10019,6 +10062,17 @@
             ],
             "default": null,
             "title": "Steering"
+          },
+          "authorship": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalAuthorship"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -12538,6 +12592,18 @@
             ],
             "default": null,
             "title": "Title Preview"
+          },
+          "injected_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Injected Kind"
           },
           "turn_author": {
             "anyOf": [
@@ -25788,6 +25854,19 @@
             ],
             "default": null,
             "title": "Turn Id"
+          },
+          "authorship": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Authorship"
           }
         },
         "title": "MessageStartPayload",

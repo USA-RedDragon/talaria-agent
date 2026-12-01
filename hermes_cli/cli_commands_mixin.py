@@ -5,6 +5,7 @@ the helpers/handlers via ``from cli import ...`` — cli.py imports this module 
 """
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import argparse
 import atexit
@@ -1241,7 +1242,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
 
                 bg_agent.thinking_callback = _bg_thinking
                 try:
-                    result = bg_agent.run_conversation(user_message=prompt, task_id=task_id)
+                    result = call_turn(bg_agent.run_conversation, user_message=prompt, task_id=task_id,
+                                                       user_authorship={"by": "user"})
                     response = result.get("final_response", "") if result else ""
                     if not response and result and result.get("error"):
                         response = _gt("model.error_prefix", error=result["error"])

@@ -5,6 +5,7 @@
     agent = AIAgent(base_url="http://localhost:30000/v1", model="claude-opus-4-20250514")
     response = agent.run_conversation("Tell me about the latest Python updates")
 """
+from agent.authorship import call_turn
 
 # hermes_bootstrap must be the very first import (UTF-8 stdio on Windows; no-op on POSIX).
 try:
@@ -1610,7 +1611,7 @@ def main(
     print(f"\n📝 User Query: {user_query}")
     print("\n" + "=" * 50)
 
-    result = agent.run_conversation(user_query)
+    result = call_turn(agent.run_conversation, user_query, user_authorship={"by": "user"})
 
     print("\n" + "=" * 50 + "\n📋 CONVERSATION SUMMARY\n" + "=" * 50)
     print(f"✅ Completed: {result['completed']}\n📞 API Calls: {result['api_calls']}\n💬 Messages: {len(result['messages'])}")

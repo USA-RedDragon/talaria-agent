@@ -5326,6 +5326,13 @@ export interface CanonicalPendingAdmission {
   text: string
   controls?: ('steer' | 'replace')[] | null
   steering?: boolean | null
+  authorship?: CanonicalAuthorship | null
+}
+/** Who wrote a user-role row or an admitted input (agent/authorship.py). */
+export interface CanonicalAuthorship {
+  by: 'user' | 'hermes'
+  kind?: string | null
+  typed_text?: string | null
 }
 export interface CanonicalPendingPrompt {
   kind: 'approval' | 'clarify'
@@ -5539,6 +5546,7 @@ export interface CanonicalSubmitParams {
   voice_turn?: boolean
   display_kind?: 'hidden' | null
   title_preview?: string | null
+  injected_kind?: string | null
   turn_author?: CanonicalTurnAuthor | null
   api_text?: string | null
   model_override?: CanonicalModelOverride | null
@@ -6082,6 +6090,7 @@ export interface MessageStartPayload {
   notification_category?: string | null
   text?: string | null
   turn_id?: string | null
+  authorship?: Record<string, unknown> | null
 }
 /** ``message.delta``. A session-authority local-viewer turn also publishes ``text: null``: the reply segment boundary (the agent's ``stream_delta_callback(None)``, before tool lines) that closes the classic CLI's reply box. Every other viewer ignores an empty chunk. A prompt turn stamps ``turn_id`` + ``segment`` (interim seals before it) + ``offset`` (UTF-16 code units of that segment already sent): a client drops a re-sent chunk it already applied. */
 export interface MessageDeltaPayload {

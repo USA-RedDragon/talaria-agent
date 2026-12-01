@@ -397,8 +397,9 @@ class SubagentLifecycleService:
         with _REGISTRY.lock:
             if record.result is not None:
                 return False
+        from agent.authorship import AGENT_MESSAGE, injected
         from tools.delegate_tool_registry import steer_subagent
-        return steer_subagent(record.handle.subagent_id, text.strip())
+        return steer_subagent(record.handle.subagent_id, text.strip(), authorship=injected(AGENT_MESSAGE))
 
     @staticmethod
     def list_active() -> tuple[ActiveSubagent, ...]:
@@ -420,14 +421,16 @@ class SubagentLifecycleService:
         )
 
     @staticmethod
-    def steer_active(subagent_id: str, text: str) -> bool:
+    def steer_active(subagent_id: str, text: str, authorship: Optional[dict[str, Any]] = None) -> bool:
         """Queue text for a running child listed by :meth:`list_active`, by id and without a handle.
         This is the in-process contract of ``delegate_task``'s own steering: the caller authorizes it.
-        ``False`` for an unknown or finished child, a child that stopped accepting steering, or empty text."""
+        ``False`` for an unknown or finished child, a child that stopped accepting steering, or empty text.
+        ``authorship``: who wrote *text* (agent/authorship.py); another agent's message when not given."""
         if not isinstance(subagent_id, str) or not subagent_id or not isinstance(text, str) or not text.strip():
             return False
+        from agent.authorship import AGENT_MESSAGE, injected
         from tools.delegate_tool_registry import steer_subagent
-        return steer_subagent(subagent_id, text.strip())
+        return steer_subagent(subagent_id, text.strip(), authorship=authorship or injected(AGENT_MESSAGE))
 
     def _record(self, handle: SubagentHandle | Mapping[str, Any]) -> Optional[_Record]:
         """Registry record for a well-formed, capability-verified handle owned by the active parent."""

@@ -157,7 +157,7 @@ def test_send_wire_matches_replay_wire_after_db_round_trip(tmp_path):
     assert persisted[0].get("api_content") == "hello [with memory]" and persisted[2].get("timestamp")
 
     # What every resume surface feeds the model, with the sidecar bytes the send path replays.
-    replay = [{**m, "content": m.get("api_content") or m.get("content")}
+    replay = [{**{k: v for k, v in m.items() if k != "display_metadata"}, "content": m.get("api_content") or m.get("content")}
               for m in canonicalize_replay_history(persisted, now=now)]
     live = copy.deepcopy(persisted) + [{"role": "user", "content": "now", "timestamp": now}]
     frozen = copy.deepcopy(live)

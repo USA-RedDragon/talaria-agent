@@ -5,6 +5,7 @@ Batches are processed by a multiprocessing pool with per-batch ``batch_N.jsonl``
 checkpointing for ``--resume``, trajectories in from/value format, and tool-usage
 statistics aggregated across all batches. See ``main`` (fire CLI) for usage.
 """
+from agent.authorship import call_turn
 
 # hermes_bootstrap must be the very first import — UTF-8 stdio on Windows, no-op on POSIX.
 try:
@@ -270,7 +271,7 @@ def _process_single_prompt(
         )
         try:
             # task_id ensures each task gets its own isolated VM
-            result = agent.run_conversation(prompt, task_id=task_id)
+            result = call_turn(agent.run_conversation, prompt, task_id=task_id, user_authorship={"by": "user"})
 
             # Stats before conversion — keep the original evaluation order.
             tool_stats = _extract_tool_stats(result["messages"])

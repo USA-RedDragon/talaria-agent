@@ -210,7 +210,7 @@ def steer_subagent(subagent_id: str, text: str, **authority: Any) -> bool:
 
 def steer_outcome(
     subagent_id: str, text: str, *, owner_session_id: Optional[str] = None, owner_transport: Any = None,
-    owner_session_record: Any = None,
+    owner_session_record: Any = None, authorship: Optional[dict[str, Any]] = None,
 ) -> str:
     """Queue steering text into a running subagent without stopping it, or wake a subagent that waits on its
     background job (patch 0092) with the text as its next input: ``"queued"``, ``"woke"``, or ``""`` when refused.
@@ -235,10 +235,10 @@ def steer_outcome(
             or record.get("owner_session_record") is not owner_session_record
         ):
             return ""
-        return steer_record_locked(record, text)
+        return steer_record_locked(record, text, authorship)
 
 
-def steer_record_locked(record: dict[str, Any], text: str) -> str:
+def steer_record_locked(record: dict[str, Any], text: str, authorship: Optional[dict[str, Any]] = None) -> str:
     """Deliver ``text`` to the live agent of ``record`` (the caller holds ``_active_subagents_lock`` and has checked
     ownership and ``accepting_steer``): ``"queued"``, ``"woke"`` for a child waiting on its job, or ``""``."""
     agent = record.get("agent")
@@ -252,7 +252,8 @@ def steer_record_locked(record: dict[str, Any], text: str) -> str:
         from tools.delegate_tool_wait import wake
         return "woke" if wake(agent, text) else ""
     try:
-        return "queued" if agent.steer(text) else ""
+        from agent.authorship import AGENT_MESSAGE, call_steer, injected
+        return "queued" if call_steer(agent.steer, text, authorship or injected(AGENT_MESSAGE)) else ""
     except Exception as exc:
         logger.debug("steer of %s failed: %s", record.get("subagent_id"), exc)
         return ""
@@ -420,7 +421,8 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     if action == "stop":
         ok = interrupt_subagent(sid)
     else:
-        outcome_kind = steer_outcome(sid, text)
+        from agent.authorship import AGENT_MESSAGE, injected
+        outcome_kind = steer_outcome(sid, text, authorship=injected(AGENT_MESSAGE))
         ok, woke = bool(outcome_kind), outcome_kind == "woke"
     if ok and woke:
         return json.dumps({"action": action, "subagent_id": sid, "status": "delivered", "note": _WOKE_NOTE},

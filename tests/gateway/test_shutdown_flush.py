@@ -89,7 +89,7 @@ def test_recover_inserts_via_append_message_and_deletes_file(tmp_path, monkeypat
     assert count == 1
     mock_store.messages.append.assert_called_once_with(
         "20260728_120000_abc",
-        NewMessage(role="user", content="lost message", timestamp=ts),
+        NewMessage(role="user", content="lost message", display_metadata={"authorship": {"by": "user"}}, timestamp=ts),
     )
     assert not flush_file.exists()
 
@@ -119,7 +119,8 @@ def test_recover_payload_without_session_id_uses_resolver_and_deletes_file(
     assert count == 1
     resolver.assert_called_once_with("agent:main:whatsapp:dm:15551234567", not_after=ts)
     routed_store.messages.append.assert_called_once_with(
-        "sid-resolved", NewMessage(role="user", content="lost message", timestamp=ts)
+        "sid-resolved", NewMessage(role="user", content="lost message", display_metadata={"authorship": {"by": "user"}},
+                                   timestamp=ts)
     )
     # The resolver's store is authoritative: the owned default store never sees a resolved payload.
     mock_store.messages.append.assert_not_called()

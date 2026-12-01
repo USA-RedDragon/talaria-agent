@@ -2060,7 +2060,7 @@ def pending_user_texts(root, db, sid: str | None) -> list[str]:
     if root is not None:
         parts = vars(root).get("_pending_steer_parts") if hasattr(root, "__dict__") else None
         if isinstance(parts, list) and parts:
-            raw.extend(t for _ticket, t in parts if isinstance(t, str))
+            raw.extend(p[1] for p in parts if isinstance(p[1], str) and (len(p) < 3 or not p[2] or p[2].get("by") == "user"))
         else:
             steer = getattr(root, "_pending_steer", None)
             if isinstance(steer, str):

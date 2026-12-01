@@ -61,10 +61,11 @@ async def subagent_control(connection, ref, params, *, steer):
             nudge(child)
         return {'found': found, 'subagent_id': sub}
     from tools import delegate_tool_registry as registry
+    from agent.authorship import typed
     with registry._active_subagents_lock:  # linearized with the child's final steer drain
         record = registry._active_subagents.get(sub)
         outcome = (child is not None and record and record.get('agent') is child and record.get('accepting_steer')
-                   and registry.steer_record_locked(record, params['text']))
+                   and registry.steer_record_locked(record, params['text'], typed(params['text'])))
     # "delivered": the child was waiting on its background job and the text woke it at once (patch 0105).
     status = 'delivered' if outcome == 'woke' else 'queued' if outcome else 'rejected'
     return {'status': status, 'subagent_id': sub, 'text': params['text']}

@@ -2323,9 +2323,11 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
+            from agent.authorship import typed, user_row
+            return _insert_real_user_anchor(compressed, user_row(steer_text, typed()))
+    from agent.authorship import COMPACTION, injected, user_row
     from agent.message_metadata import append_message
-    append_message(compressed, {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT})
+    append_message(compressed, user_row(COMPRESSION_CONTINUATION_USER_CONTENT, injected(COMPACTION)))
     return "placeholder_appended"
 
 
@@ -3017,7 +3019,8 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
                 _tail["_todo_snapshot_synthetic"] = True
                 merged = True
         if not merged:
-            compressed.append({"role": "user", "content": todo_snapshot, "_todo_snapshot_synthetic": True})
+            from agent.authorship import COMPACTION, injected, user_row
+            compressed.append(user_row(todo_snapshot, injected(COMPACTION), _todo_snapshot_synthetic=True))
 
 
 def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str, compressed: Optional[list] = None) -> str:

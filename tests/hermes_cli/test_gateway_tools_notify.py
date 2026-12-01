@@ -165,7 +165,8 @@ def test_stamp_claim_publishes_the_card_and_an_ordinary_claim_stays_empty():
     SessionAuthority._stamp_claim(authority, ref, live, {"generation": 10, "admission_id": "adm-10",
                                                          "payload": {"text": "typed"}})
     assert published == [("message.start", {"display_kind": "process_complete", "display_text": DISPLAY,
-                                            "text": MODEL_TEXT}), ("message.start", {})]
+                                            "text": MODEL_TEXT, "authorship": {"by": "hermes", "kind": "process_notice"}}),
+                         ("message.start", {"authorship": {"by": "user", "typed_text": "typed"}})]
 
 
 def test_claim_stamp_carries_the_automation_card_on_message_start():

@@ -4724,7 +4724,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         from session_rules.turns import message_uid_or_none, record_absorbed_message
         if self._has_merged_inflight_replay(inflight):
             # Never copy a summary carrier (its metadata marks it synthetic): a plain user row, keeping only the ask stamp.
-            replay = {"role": "user", "content": task_text, "display_metadata": typed_ask_fields(inflight)}
+            from agent.authorship import COMPACTION, injected, metadata
+            replay = {"role": "user", "content": task_text,
+                      "display_metadata": metadata(injected(COMPACTION), typed_ask_fields(inflight))}
         else:
             replay = _fresh_compaction_message_copy(inflight)
         replay.pop(_COMPACTION_TAIL_MARKER, None)
@@ -5231,8 +5233,11 @@ Write only the summary body. Do not include any preamble or prefix."""
     def _merge_summary_into_tail_row(
         self, msg: dict[str, Any], summary: str, summary_role: str, force_user_leading: bool,
     ) -> None:
-        """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
+        """Fold the summary into a carried tail row (in place) when no standalone role alternates. A row the
+        user typed keeps their words as its ``typed_text``: the summary in front of them is Hermes'."""
         old_content = msg.get("content", "")
+        from agent.authorship import complete_typed_text
+        complete_typed_text(msg, old_content)
         if force_user_leading and summary_role == "user":
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.
@@ -5494,10 +5499,12 @@ Write only the summary body. Do not include any preamble or prefix."""
         if not merge_into_tail:
             # End marker stops weak models treating the quoted summary as fresh input (#11475) or
             # regurgitating it (#33256).
+            from agent.authorship import COMPACTION, injected
             compressed.append({
                 "role": summary_role, "content": summary + "\n\n" + _SUMMARY_END_MARKER,
                 COMPRESSED_SUMMARY_METADATA_KEY: True,
                 COMPRESSED_SUMMARY_HAS_USER_TURN_KEY: bool(self._summary_has_user_turn),
+                **({"display_metadata": {"authorship": injected(COMPACTION)}} if summary_role == "user" else {}),
             })
         # Default carrier is tail[0]: an exempt row absorbs the summary invisibly. The forced repair
         # path needs a non-empty role=user row, so it targets the template-visible row.

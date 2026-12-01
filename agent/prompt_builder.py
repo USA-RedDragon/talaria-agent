@@ -591,13 +591,26 @@ def format_steer_marker(steer_text: str) -> str:
 STEER_DISPLAY_KIND = "steer"
 
 
-def steer_user_row(steer_text: str) -> dict[str, Any]:
+def steer_user_row(steer_text: str, authorship: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """The standalone ``role:user`` row a mid-turn /steer is delivered as (after the newest tool
     result). Its own row — never smeared onto the already-persisted tool row, which append-only
     persistence would leave divergent from the live request — and typed so the alternation repair
-    never merges the next real prompt into it and history renderers can label it."""
-    return {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
-            "display_kind": STEER_DISPLAY_KIND}
+    never merges the next real prompt into it and history renderers can label it. ``authorship``
+    (agent/authorship.py): who wrote *steer_text*; the person's own steer keeps its words as
+    ``typed_text``. None leaves it to the store (an unattributed row)."""
+    row = {"role": "user", "content": format_steer_marker(steer_text).lstrip(), "display_kind": STEER_DISPLAY_KIND}
+    if authorship:
+        from agent.authorship import BY_USER, TYPED_TEXT, stamp, typed
+        if authorship.get("by") == BY_USER:
+            authorship = typed(authorship.get(TYPED_TEXT, steer_text))
+        stamp(row, authorship)
+    return row
+
+
+def steer_user_rows(agent: Any, steer_text: str) -> list[dict[str, Any]]:
+    """The row of the text the agent's last steer drain returned, with who wrote it."""
+    from agent.interrupt_control import drained_steer_authorship
+    return [steer_user_row(steer_text, drained_steer_authorship(agent, steer_text))]
 
 
 STEER_CHANNEL_NOTE = (

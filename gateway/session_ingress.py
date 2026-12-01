@@ -340,6 +340,8 @@ async def execute_admission(authority, ref, row):
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
     mark_event_digest(event, row)
+    from gateway.session_authorship import admission_authorship
+    event._authorship = admission_authorship(row)
     if event.internal and 'gateway_session_id' in event.metadata:
         # Main's ownership proof (802fd5782f3): the session the pre-claim check just validated, so the
         # turn's resolver never re-reads (and on a transient failure drops) an admitted completion.

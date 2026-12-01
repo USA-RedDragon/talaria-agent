@@ -3,6 +3,7 @@
 Bodies are rebound onto server.py's globals at install time (see
 method_ctx.bind_module), so they reference server.py globals bare.
 """
+from agent.authorship import call_turn
 
 import contextlib
 
@@ -1227,7 +1228,7 @@ def _(rid, params: dict) -> dict:
         with _side_agent_session_db(kwargs.get("session_db")) as session_db, _persistence_for(session_db) as persistence:
             agent = AIAgent(**{**kwargs, "session_db": session_db, "persistence": persistence})
             try:
-                result = agent.run_conversation(user_message=text, task_id=task_id)
+                result = call_turn(agent.run_conversation, user_message=text, task_id=task_id, user_authorship={"by": "user"})
             finally:
                 # AIAgent.close() is the owner boundary (memory shutdown, tool
                 # subprocesses, httpx clients); an unclosed side agent leaks
@@ -1290,11 +1291,12 @@ def _(rid, params: dict) -> dict:
             {"task_id": task_id, "text": f"Starting hidden restart agent{history_note}"})
         # Deliberately NOT closed via AIAgent.close(): it would kill the background
         # server this task exists to leave running.
-        result = AIAgent(
+        result = call_turn(AIAgent(
             **_ephemeral_preview_agent_kwargs(session["agent"], task_id),
             **_preview_restart_callbacks(parent, task_id),
-        ).run_conversation(
-            user_message=prompt, task_id=task_id, conversation_history=parent_history or None)
+        ).run_conversation,
+            user_message=prompt, task_id=task_id, conversation_history=parent_history or None,
+            user_authorship={"by": "hermes", "kind": "note"})
         return _final_response_text(result)
 
     def cleanup():

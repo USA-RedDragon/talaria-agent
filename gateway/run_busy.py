@@ -157,7 +157,8 @@ class GatewayBusySessionMixin:
             pending_event = self._carry_over_event(session_key, source, pending or "")
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
-    def _carry_over_event(self, session_key: str, source: SessionSource, text: str) -> MessageEvent:
+    def _carry_over_event(self, session_key: str, source: SessionSource, text: str,
+                          authorship: Optional[dict] = None) -> MessageEvent:
         """A stand-alone event for input the running turn leaves over (a late /steer, interrupt text).
 
         It continues the active channel context (the pinned prompt and source) and keeps the actor
@@ -167,8 +168,11 @@ class GatewayBusySessionMixin:
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
-        return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt,
-                            user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt,
+                             user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        from agent.authorship import typed
+        event._authorship = authorship or typed(text)
+        return event
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
         """Restore *event* at the FIFO head without dropping a staged next turn.
@@ -211,7 +215,8 @@ class GatewayBusySessionMixin:
         leftover_steer = (result.get("pending_steer") or "").strip()
         if leftover_steer:
             self._session_state(session_key).conversation.queued_events.insert(0, pending_event)
-            pending_event = self._carry_over_event(session_key, source, leftover_steer)
+            pending_event = self._carry_over_event(session_key, source, leftover_steer,
+                                                   result.get("pending_steer_authorship"))
         adapter._pending_messages[session_key] = pending_event
         logger.info("Deferring queued follow-up for session %s until after its compression-exhausted reset", session_key)
 
@@ -251,7 +256,8 @@ class GatewayBusySessionMixin:
                 )
             elif pending and not pending_event:
                 if session_key:
-                    self._enqueue_fifo(session_key, self._carry_over_event(session_key, source, leftover_steer), adapter)
+                    self._enqueue_fifo(session_key, self._carry_over_event(
+                        session_key, source, leftover_steer, result.get("pending_steer_authorship")), adapter)
                 logger.debug(
                     "Enqueued leftover /steer behind pending message for session %s: '%s...'",
                     session_key or "?", leftover_steer[:40],
@@ -418,13 +424,14 @@ class GatewayBusySessionMixin:
             return False
 
     @staticmethod
-    def _steer_active_subagents(running_agent: Any, text: str) -> int:
+    def _steer_active_subagents(running_agent: Any, text: str, authorship: Optional[dict] = None) -> int:
         """Queue *text* into every live child of *running_agent*; returns how many accepted it.
 
         A parent blocked inside ``delegate_task`` only drains its own steer queue after the tool
         returns, i.e. after the child finishes — so a steer aimed at a looping child would sit
         unread for the whole delegation (#112095, Telegram). Children are the parent's own
         ``_active_children`` (identity-scoped, same snapshot ``interrupt()`` fans out to)."""
+        from agent.authorship import call_steer, typed
         children = getattr(running_agent, "_active_children", None)
         if not isinstance(children, (list, tuple, set)) or not children:
             return 0
@@ -440,16 +447,19 @@ class GatewayBusySessionMixin:
             if not callable(steer):
                 continue
             try:
-                accepted += bool(steer(text))
+                accepted += bool(call_steer(steer, text, authorship or typed(text)))
             except Exception as exc:
                 logger.warning("Steer into subagent %r failed: %s", getattr(child, "_delegate_id", child), exc)
         return accepted
 
-    def _steer_running_agent(self, running_agent: Any, text: str) -> bool:
+    def _steer_running_agent(self, running_agent: Any, text: str, authorship: Optional[dict] = None) -> bool:
         """``running_agent.steer(text)`` plus fan-out to its active subagents (see
-        :meth:`_steer_active_subagents`); True when the parent or any child queued it."""
-        accepted = bool(running_agent.steer(text))
-        return bool(self._steer_active_subagents(running_agent, text)) or accepted
+        :meth:`_steer_active_subagents`); True when the parent or any child queued it. ``authorship``: who
+        wrote *text* (agent/authorship.py); the user when not given."""
+        from agent.authorship import call_steer, typed
+        authorship = authorship or typed(text)
+        accepted = bool(call_steer(running_agent.steer, text, authorship))
+        return bool(self._steer_active_subagents(running_agent, text, authorship)) or accepted
 
     async def _session_has_compression_in_flight(self, session_key: str) -> bool:
         """True when a compression lock is held for this session's id (callers demote interrupt →
@@ -791,7 +801,9 @@ class GatewayBusySessionMixin:
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
-                return self._steer_running_agent(running_agent, call_text)
+                from gateway.session_authorship import event_authorship
+                return self._steer_running_agent(running_agent, call_text,
+                                                 event_authorship(event) if event else None)
             return bool(getattr(running_agent, verb)(call_text))
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)

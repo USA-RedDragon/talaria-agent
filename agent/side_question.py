@@ -7,6 +7,7 @@ detached, usage attributed to the parent). Fallback (no live parent, e.g. gatewa
 the agent): a rendered transcript through :func:`agent.oneshot.run_oneshot`.
 ``auxiliary.side_question.provider``/``.model`` route the fork elsewhere with a compact digest.
 """
+from agent.authorship import call_turn
 
 import logging
 from typing import Any, Callable, Dict, List, Optional
@@ -120,7 +121,8 @@ def _answer_via_fork(parent_agent: Any, question: str, history: Optional[list[di
             "Side question (/btw) denied tool call: {tool_name}. "
             "Tools are disabled here — answer directly from the conversation context."))
         snapshot = trim_snapshot_for_fork(history)
-        result = fork.run_conversation(user_message=f"{_FORK_PROMPT}\n\nSide question: {question}",
+        result = call_turn(fork.run_conversation, user_authorship={"by": "hermes", "kind": "note"},
+                                       user_message=f"{_FORK_PROMPT}\n\nSide question: {question}",
                                        conversation_history=_digest_history(snapshot) if routed else snapshot)
         answer = (result or {}).get("final_response", "") or ""
         if not answer and result and result.get("error"):

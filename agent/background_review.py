@@ -6,6 +6,7 @@ The fork inherits the parent's live runtime (provider, model, credentials, cache
 so it hits the same prefix cache, and runs under a dispatch-side tool whitelist."""
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import contextvars
 import copy
@@ -1322,7 +1323,8 @@ def _run_review_fork(
     try:
         if review_run is None or review_run.begin_request(st.review_agent):
             # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
-            st.review_agent.run_conversation(
+            call_turn(st.review_agent.run_conversation,
+                user_authorship={"by": "hermes", "kind": "note"},
                 user_message=(
                     prompt + "\n\nYou can only call " + memory_phrase_prompt +
                     "management tools. Other tools will be denied "

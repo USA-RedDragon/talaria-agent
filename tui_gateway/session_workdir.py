@@ -800,12 +800,14 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
         return None
     from agent.context_compressor import _DB_PERSISTED_MARKER
     from agent.message_metadata import stamp_message_timestamp, stamp_message_uid
+    from agent.authorship import for_display_kind, metadata, user_row
     from persistence.conversation.messages import NewMessage
-    staged = stamp_message_timestamp({"role": "user", "content": text})
+    authorship = for_display_kind(display_kind)
+    staged = stamp_message_timestamp(user_row(text, authorship))
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata:
-        staged["display_metadata"] = {**accept_metadata}
+        staged["display_metadata"] = metadata(authorship, accept_metadata)
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is None:
             return None

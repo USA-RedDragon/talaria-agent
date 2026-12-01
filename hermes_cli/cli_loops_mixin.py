@@ -559,7 +559,8 @@ class CLILoopsMixin:
             _cprint(f"  {t('cli.steer.usage')}")
         elif self._agent_running and self.agent is not None and hasattr(self.agent, "steer"):
             try:
-                accepted = self.agent.steer(payload)
+                from agent.authorship import call_steer, typed
+                accepted = call_steer(self.agent.steer, payload, typed(payload))
             except Exception as exc:
                 _cprint(f"  {t('cli.steer.failed', error=exc)}")
             else:

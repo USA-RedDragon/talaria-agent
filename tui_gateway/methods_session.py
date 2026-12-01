@@ -2098,7 +2098,8 @@ def _(rid, params: dict) -> dict:
     owner_id = _str_param(params, "session_id")
     transport, owner = _current_session_steer_authority(owner_id)
     outcome = transport is not None and owner is not None and steer_outcome(
-        subagent_id, text, owner_session_id=owner_id, owner_transport=transport, owner_session_record=owner)
+        subagent_id, text, owner_session_id=owner_id, owner_transport=transport, owner_session_record=owner,
+        authorship={"by": "user"})
     status = "delivered" if outcome == "woke" else "queued" if outcome else "rejected"
     return _ok(rid, {"status": status, "subagent_id": subagent_id, "text": text})
 

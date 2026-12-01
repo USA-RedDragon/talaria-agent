@@ -370,12 +370,16 @@ class CLIChatTurnMixin:
             agent._persist_user_message_idx = None
             agent._persist_user_message_override = None
             agent._persist_user_message_timestamp = None
-            staged_user_message = stamp_message_timestamp({"role": "user", "content": message})
+            from agent.authorship import typed, user_row
+            staged_user_message = stamp_message_timestamp(user_row(message, typed()))
             from tools.process_registry_notifications import TimelineNotification
             if isinstance(message, TimelineNotification):
+                from agent.authorship import injected, kind_for_display_kind
                 staged_user_message.update(content=str(message), display_kind=message.display_kind,
                                            display_metadata={"display_text": message.display_text,
-                                                             "notification_category": message.notification_category})
+                                                             "notification_category": message.notification_category,
+                                                             "authorship": injected(
+                                                                 kind_for_display_kind(message.display_kind) or "note")})
             agent._pending_cli_user_message = staged_user_message
             self.conversation_history.append(staged_user_message)
 

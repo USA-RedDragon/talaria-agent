@@ -49,12 +49,16 @@ class TurnFacadeMixin:
         relay_metadata: Optional[dict[str, Any]] = None,
         title_user_message: Optional[str]=None,
         prelude: Optional[Generator]=None,
+        user_authorship: Optional[dict[str, Any]]=None,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
         # dashboard session agent) runs no further turn on this host: same refusal as ``__init__``.
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()
+        if user_authorship is not None:
+            from agent.authorship import metadata as _authorship_metadata
+            persist_user_display_metadata = _authorship_metadata(user_authorship, persist_user_display_metadata)
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
@@ -252,6 +256,7 @@ class TurnFacadeMixin:
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
-        return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
+        return self.run_conversation(message, stream_callback=stream_callback,
+                                     user_authorship={"by": "user"})["final_response"]
 
     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

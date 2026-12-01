@@ -595,9 +595,11 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
     is_summary = is_compaction_summary_message(message)
     handoff: Optional[dict[str, Any]] = None
     if is_summary:
+        from session_rules.authorship import COMPACTION, injected
         handoff = {
             "role": "user", "content": _handoff_only_content(message.get("content")),
             COMPRESSED_SUMMARY_METADATA_KEY: True, "display_kind": "hidden",
+            "display_metadata": {"authorship": injected(COMPACTION)},
         }
         if COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in message:
             handoff[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = bool(message.get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY))

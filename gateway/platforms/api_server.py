@@ -3738,7 +3738,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         register_gateway_notify(approval_session_key, approval_notify_callback)
                     try:
                         with notification_turn(agent, muted=muted, session_id=session_id or ""):
-                            result = agent.run_conversation(**conversation_kwargs)
+                            from agent.authorship import call_turn
+                            result = call_turn(agent.run_conversation, user_authorship={"by": "user"},
+                                               **conversation_kwargs)
                     finally:
                         if approval_token is not None:
                             from tools.approval_context import reset_current_session_key

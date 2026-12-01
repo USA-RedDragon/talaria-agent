@@ -195,7 +195,7 @@ def test_the_digest_row_is_authored_by_hermes_as_a_batch_header():
     assert persisted_user_metadata_for_event(event)['authorship'] == {'by': 'hermes', 'kind': 'batch_header'}
     plain = MessageEvent(text='one event', internal=True)
     mark_event_digest(plain, {})
-    assert 'authorship' not in persisted_user_metadata_for_event(plain)
+    assert persisted_user_metadata_for_event(plain)['authorship'] == {'by': 'hermes', 'kind': 'note'}
 
 
 @pytest.mark.asyncio

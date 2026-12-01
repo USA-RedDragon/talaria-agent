@@ -1024,7 +1024,10 @@ def _apply(carry, op) -> None:
         request_hard_interrupt(turn.agent)
     elif kind in ("steer", "redirect") and op.get("generation") == turn.generation:
         method = getattr(turn.agent, kind, None)
-        if callable(method):
+        if callable(method) and kind == "steer":
+            from agent.authorship import UNATTRIBUTED, call_steer, injected, normalize
+            call_steer(method, str(op.get("text") or ""), normalize(op.get("authorship")) or injected(UNATTRIBUTED))
+        elif callable(method):
             method(str(op.get("text") or ""))
     elif kind == "respond":
         field = "answer" if op.get("kind") == "clarify" else "choice"
@@ -1353,9 +1356,9 @@ class _RemoteAgent:
     def __init__(self, remote, session_id, generation):
         self._remote, self._session_id, self._generation = remote, session_id, generation
 
-    def steer(self, text) -> bool:
+    def steer(self, text, *, authorship=None) -> bool:
         self._remote.send({"op": "steer", "session_id": self._session_id, "generation": self._generation,
-                           "text": text})
+                           "text": text, **({"authorship": dict(authorship)} if authorship else {})})
         return True
 
     def redirect(self, text) -> bool:

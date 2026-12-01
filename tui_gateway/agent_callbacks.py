@@ -336,7 +336,8 @@ def _apply_personality_to_session(
     # Untagged, it counts as a real user turn on the gateway side while no client counts it, so every later
     # rewind resolves one turn too early and `replace_messages` hard-deletes the difference (#82756).
     with session["history_lock"]:
-        session["history"].append({"role": "user", "content": marker, "display_kind": "personality_switch"})
+        from agent.authorship import PERSONALITY_SWITCH, injected, user_row
+        session["history"].append(user_row(marker, injected(PERSONALITY_SWITCH), display_kind="personality_switch"))
         session["history_version"] = int(session.get("history_version", 0)) + 1
     info = _session_info(agent)
     _emit("session.info", sid, info)

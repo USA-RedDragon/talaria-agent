@@ -94,7 +94,7 @@ def test_row_is_typed_by_the_turn_start_persist(agent_db):
     row, = [r for r in conversation(db, sid) if r["role"] == "user"]
     # Typed before the turn ran — a crash from here on still reads as an event.
     assert row["display_kind"] == "auto_continue"
-    assert row["display_metadata"] == {"attempt": 2}
+    assert row["display_metadata"] == {"attempt": 2, "authorship": {"by": "hermes", "kind": "auto_continue"}}
     # The model's copy is untouched: same role, same content.
     assert row["content"] == NOTE
 

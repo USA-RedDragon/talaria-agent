@@ -1,4 +1,5 @@
 """Finite background tasks launched by the gateway /bg command."""
+from agent.authorship import call_turn
 
 from contextlib import suppress
 import logging
@@ -114,7 +115,8 @@ class GatewayBackgroundMixin:
                 agent.daybreak_surface = self._daybreak_surface(source) is True
                 agent.daybreak = self._load_daybreak(source) is True
                 try:
-                    return agent.run_conversation(user_message=enriched_prompt, task_id=task_id)
+                    return call_turn(agent.run_conversation, user_message=enriched_prompt, task_id=task_id,
+                                                  user_authorship={"by": "user"})
                 finally:
                     self._cleanup_agent_resources(agent)
 

@@ -1,0 +1,278 @@
+"""Every user-role row Hermes stores says who wrote it (agent/authorship.py): the person, or Hermes and what.
+
+A client may show only what the person typed as their message. These tests fail when a code path stores a
+user-role row without ``display_metadata.authorship`` (a scan of the call sites that write such rows, and the
+store's own refusal in strict mode), and pin the authorship of each kind of row Hermes writes itself.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent import authorship as A
+from persistence.conversation.messages import NewMessage
+from tests.fixtures.legacy_seed import append_message, create_session, owner_store
+
+ROOT = Path(__file__).resolve().parents[2]
+_SKIP_DIRS = {"tests", "evals", "website", "optional-skills", "skills", "scripts", "node_modules", ".venv", "apps",
+              "web", "ui-tui", "tests-js", "docker", "nix"}
+
+
+def _sources():
+    for path in sorted(ROOT.rglob("*.py")):
+        rel = path.relative_to(ROOT)
+        if rel.parts[0] in _SKIP_DIRS or any(part.startswith(".") for part in rel.parts):
+            continue
+        yield rel, ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
+
+
+def _keywords(call):
+    return {kw.arg for kw in call.keywords}
+
+
+def _is_user_dict(node):
+    if not isinstance(node, ast.Dict):
+        return False
+    return any(isinstance(k, ast.Constant) and k.value == "role" and isinstance(v, ast.Constant) and v.value == "user"
+               for k, v in zip(node.keys, node.values))
+
+
+def _dict_has(node, key):
+    return any(k is None or (isinstance(k, ast.Constant) and k.value == key) for k in node.keys)
+
+
+def _name(func):
+    return func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+
+
+def _is_admissions_verb(node):
+    """``<store>.admissions.steer``: the storage verb that marks an admission steered, not an agent's steer."""
+    owner = node.value
+    return (isinstance(owner, ast.Name) and owner.id == "admissions") or (
+        isinstance(owner, ast.Attribute) and owner.attr == "admissions")
+
+
+# Calls that look at a method without calling it.
+_INTROSPECTION = {"call_steer", "_accepts_keyword", "signature", "getattr", "callable", "hasattr", "isinstance"}
+
+
+def _offenders():
+    """Call sites that write a user-role row (or hand text to a turn that becomes one) without authorship."""
+    found = []
+    for rel, tree in _sources():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name, kws, where = _name(node.func), _keywords(node), f"{rel}:{node.lineno}"
+            if None in kws:  # **kwargs: the caller builds them; checked where they are built
+                continue
+            if name == "append_message" and isinstance(node.func, ast.Attribute):
+                role = next((kw.value for kw in node.keywords if kw.arg == "role"), None)
+                if role is None and len(node.args) > 1:
+                    role = node.args[1]
+                if (isinstance(role, ast.Constant) and role.value == "user"
+                        and not kws & {"authorship", "display_metadata"}):
+                    found.append(f"{where} SessionDB.append_message of a user row without authorship")
+            elif name == "append_message" and len(node.args) > 1 and _is_user_dict(node.args[1]):
+                if not _dict_has(node.args[1], "display_metadata"):
+                    found.append(f"{where} transcript append of a user row without authorship")
+            elif name == "steer" and isinstance(node.func, ast.Attribute) and node.args:
+                if "authorship" not in kws:
+                    found.append(f"{where} steer() without authorship (use agent.authorship.call_steer)")
+            elif name in {"steer_subagent", "steer_record_locked", "steer_outcome"} and "authorship" not in kws \
+                    and len(node.args) < 3:
+                found.append(f"{where} {name}() without authorship")
+            elif name == "run_conversation" and isinstance(node.func, ast.Attribute):
+                if not kws & {"user_authorship", "persist_user_display_metadata"}:
+                    found.append(f"{where} run_conversation() without user_authorship")
+            elif name not in _INTROSPECTION and any(isinstance(a, ast.Attribute) and a.attr in {"run_conversation", "steer"}
+                                              and not _is_admissions_verb(a) for a in node.args):
+                # The method handed to an executor or a wrapper: its call's keywords must name the author.
+                if not kws & {"user_authorship", "authorship"}:
+                    found.append(f"{where} run_conversation/steer handed to {name}() without authorship")
+    return found
+
+
+# A transcript helper that receives the row from its caller, or a forwarder that passes the caller's kwargs.
+_ALLOWED = {
+    "agent/turn_facade.py run_conversation()",  # the forwarder: user_authorship rides its own parameter
+}
+
+
+def test_every_user_row_write_names_its_author():
+    offenders = [o for o in _offenders()
+                 if not any(o.startswith(a.split(" ", 1)[0]) and a.split(" ", 1)[1] in o for a in _ALLOWED)]
+    assert not offenders, "user-role rows written without authorship:\n" + "\n".join(offenders)
+
+
+def test_the_scan_sees_a_bare_write(tmp_path, monkeypatch):
+    bad = ("db" ".append_message(sid, 'user', content='x')\n"
+           "append_message(messages, {'role': 'user', 'content': 'x'})\n"
+           "agent.steer('x')\n"
+           "agent.run_conversation('x')\n"
+           "pool.submit(ctx.run, agent.run_conversation, 'x')\n")
+    (tmp_path / "bad.py").write_text(bad)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    assert len(_offenders()) == 5
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    store = owner_store(tmp_path / "home")
+    create_session(store, "s", source="cli")
+    yield store
+    store.close()
+
+
+def _stored(db, session_id="s"):
+    from tests.fixtures.storage_read import conversation
+    return [m for m in conversation(db, session_id) if m["role"] == "user"]
+
+
+def _meta(row):
+    meta = row.get("display_metadata")
+    return json.loads(meta) if isinstance(meta, str) else (meta or {})
+
+
+def test_strict_store_refuses_a_user_row_without_authorship(db, monkeypatch):
+    monkeypatch.setenv(A.STRICT_ENV, "1")
+    with pytest.raises(A.AuthorshipMissing):
+        append_message(db, "s", "user", content="who wrote me?")
+    with pytest.raises(A.AuthorshipMissing):
+        db.messages.append_batch("s", [NewMessage.from_live({"role": "user", "content": "nor me"})])
+    append_message(db, "s", "user", content="hi", authorship=A.typed())
+    append_message(db, "s", "assistant", content="no authorship needed")
+
+
+def test_lenient_store_stores_an_unattributed_row_as_hermes(db, monkeypatch):
+    monkeypatch.delenv(A.STRICT_ENV, raising=False)
+    append_message(db, "s", "user", content="[IMPORTANT: something Hermes wrote]")
+    assert _meta(_stored(db)[0])["authorship"] == {"by": "hermes", "kind": "unattributed"}
+
+
+def test_typed_text_equal_to_content_is_not_repeated(db):
+    append_message(db, "s", "user", content="plain", authorship=A.typed("plain"))
+    append_message(db, "s", "user", content="typed\n\n[note for the model]", authorship=A.typed("typed"))
+    rows = _stored(db)
+    assert _meta(rows[0])["authorship"] == {"by": "user"}
+    assert _meta(rows[1])["authorship"] == {"by": "user", "typed_text": "typed"}
+
+
+def test_old_rows_keep_no_authorship(db, monkeypatch):
+    monkeypatch.setenv(A.STRICT_ENV, "1")
+    append_message(db, "s", "user", content="fresh", authorship=A.typed())
+    copy = {"role": "user", "content": "written before authorship", "message_uid": "0123456789abcdef0123456789abcdef"}
+    db.messages.append_batch("s", [NewMessage.from_live(copy)])
+    assert "authorship" not in _meta(_stored(db)[-1])
+
+
+def _admission(text, **payload):
+    return {"request_id": payload.pop("request_id", "hub:1"), "payload": {"text": text, **payload}}
+
+
+BATCH = ("[IMPORTANT: 2 background process results arrived while this session was busy. Treat them as one batch "
+         "and give one consolidated response; preserve failures and actionable results.]")
+
+
+@pytest.mark.parametrize("row,want", [
+    (_admission("hello"), {"by": "user", "typed_text": "hello"}),
+    (_admission("x", display_v1={"kind": "hidden"}), {"by": "hermes", "kind": "hidden"}),
+    (_admission("[Agent message am_0123456789abcdef from build]\nhi", display_v1={"injected": "agent_message"}),
+     {"by": "hermes", "kind": "agent_message"}),
+    (_admission(BATCH + "\n\nproc a done\n\nproc b done", request_id='["completion","k","1"]', local_automation_v1={
+        "identity": '["completion","k","1"]', "identities": ['["completion","a","1"]', '["completion","b","2"]']}),
+     {"by": "hermes", "kind": "batch_header"}),
+    (_admission("proc done", local_automation_v1={"identity": '["completion","k","1"]'}),
+     {"by": "hermes", "kind": "process_notice"}),
+    (_admission("[ASYNC DELEGATION ...]", local_automation_v1={"identity": '["async_delegation","d",""]'}),
+     {"by": "hermes", "kind": "subagent_result"}),
+    (_admission("job output", local_automation_v1={"identity": '["cron","k","u"]'}), {"by": "hermes", "kind": "cron"}),
+    (_admission("still running", local_automation_v1={"identity": '["heartbeat","p","e"]', "heartbeat": True}),
+     {"by": "hermes", "kind": "heartbeat"}),
+    (_admission("plugin text", local_automation_v1={"identity": '["plugin","p","k","u"]'}),
+     {"by": "hermes", "kind": "plugin"}),
+    (_admission("continue", local_automation_v1={"identity": '["goal-continuation","k","u"]'}),
+     {"by": "hermes", "kind": "goal"}),
+    (_admission("task", kanban_card_v1={}), {"by": "hermes", "kind": "kanban"}),
+])
+def test_admission_authorship_by_kind(row, want):
+    from gateway.session_authorship import admission_authorship
+    assert admission_authorship(row) == want
+
+
+def test_folded_completions_carry_the_batch_header_kind():
+    from gateway.session_automation import _fold_completion
+    from gateway.session_authorship import event_authorship
+    event = SimpleNamespace(text="proc b done", internal=True, metadata={"automation_identities": [
+        '["completion","b","2"]']}, message_id="m")
+    waiting = {"request_id": '["completion","a","1"]', "payload": {"text": "proc a done", "local_automation_v1": {
+        "identity": '["completion","a","1"]'}}}
+    _fold_completion(event, waiting, '["completion","b","2"]')
+    assert event.text.startswith("[IMPORTANT: 2 background process results")
+    assert event_authorship(event) == {"by": "hermes", "kind": "batch_header"}
+
+
+def test_injected_kind_is_committed_and_checked():
+    from gateway.session_display import admit_display, restore_display
+    from persistence.core.errors import AuthorityRefusal
+    assert admit_display({"injected_kind": "agent_message"}) == {"display_v1": {"injected": "agent_message"}}
+    assert restore_display({"injected": "agent_message"}) == {"injected": "agent_message"}
+    for bad in ("user", "unattributed", "made_up"):
+        with pytest.raises(AuthorityRefusal):
+            admit_display({"injected_kind": bad})
+
+
+def _agent():
+    from agent.interrupt_control import InterruptControlMixin
+    agent = type("A", (InterruptControlMixin,), {})()
+    import threading
+    agent._pending_steer, agent._pending_steer_lock = None, threading.Lock()
+    agent._interrupt_requested = False
+    return agent
+
+
+def test_steer_rows_keep_the_typed_words_and_mark_injected_text():
+    from agent.prompt_builder import steer_user_rows
+    agent = _agent()
+    agent.steer("go left", authorship=A.typed())
+    text = agent._drain_pending_steer()
+    (row,) = steer_user_rows(agent, text)
+    assert row["display_metadata"]["authorship"] == {"by": "user", "typed_text": "go left"}
+
+    agent.steer("[Agent message am_0123456789abcdef from build]\nhi", authorship=A.injected(A.AGENT_MESSAGE))
+    (row,) = steer_user_rows(agent, agent._drain_pending_steer())
+    assert row["display_metadata"]["authorship"] == {"by": "hermes", "kind": "agent_message"}
+
+    agent.steer("mine", authorship=A.typed())
+    agent.steer("[Agent message am_0123456789abcdef from build]\nhi", authorship=A.injected(A.AGENT_MESSAGE))
+    (row,) = steer_user_rows(agent, agent._drain_pending_steer())
+    assert row["display_metadata"]["authorship"] == {"by": "user", "typed_text": "mine"}
+
+    agent.steer("nobody said who")
+    (row,) = steer_user_rows(agent, agent._drain_pending_steer())
+    assert "authorship" not in (row.get("display_metadata") or {})
+
+
+def test_leftover_steer_reports_its_author():
+    from agent.interrupt_control import drained_steer_authorship
+    agent = _agent()
+    agent.steer("late words", authorship=A.typed())
+    left = agent._drain_leftover_steer()
+    assert drained_steer_authorship(agent, left) == {"by": "user", "typed_text": "late words"}
+
+
+def test_event_authorship():
+    from gateway.session_authorship import event_authorship
+    typed = SimpleNamespace(text="hi there", internal=False, metadata={}, message_id="1", media_urls=[])
+    assert event_authorship(typed) == {"by": "user", "typed_text": "hi there"}
+    note = SimpleNamespace(text="[INTERNAL NOTIFICATION ...]", internal=True, metadata={}, message_id="2")
+    assert event_authorship(note)["by"] == "hermes"
+    cron = SimpleNamespace(text="job", internal=True, metadata={"cron_wake": True}, message_id="3")
+    assert event_authorship(cron) == {"by": "hermes", "kind": "cron"}

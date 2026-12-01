@@ -231,7 +231,11 @@ async def correct(connection, ref, params, *, verb):
         method = getattr(agent, verb, None)
         if not callable(method):
             raise AuthorityRefusal('execution_not_ready')
-        accepted = method(params['text'])
+        if verb == 'steer':
+            from agent.authorship import call_steer, typed
+            accepted = call_steer(method, params['text'], typed(params['text']))
+        else:
+            accepted = method(params['text'])
         if accepted:
             person_input_joined(authority, ref)
         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),

@@ -245,7 +245,8 @@ def _prepare_gateway_compress(db, messages, config=CONFIG):
 
     for m in messages:
         append_message(db, SID, m["role"], m.get("content"), tool_calls=m.get("tool_calls"),
-                          tool_call_id=m.get("tool_call_id"))
+                          tool_call_id=m.get("tool_call_id"),
+                          display_metadata={"authorship": {"by": "user"}} if m["role"] == "user" else None)
     live = SimpleNamespace(source=SimpleNamespace(platform="cli"), route="route-1")
     prepared = {"snapshot": {"receipt": {"policy": {"source": "cli", "model": "test/model", "cwd": None}},
                              "target": SID}}
@@ -287,7 +288,8 @@ def _compact_in_agent(db):
     messages = _long_task()
     for m in messages:
         append_message(db, SID, m["role"], m.get("content"), tool_calls=m.get("tool_calls"),
-                          tool_call_id=m.get("tool_call_id"))
+                          tool_call_id=m.get("tool_call_id"),
+                          display_metadata={"authorship": {"by": "user"}} if m["role"] == "user" else None)
     agent._compress_context(conversation(db, SID), None, approx_tokens=150_000, task_id="t")
 
 

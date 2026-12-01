@@ -279,14 +279,15 @@ class TestFlushThroughTheWriterHandle:
     _LIVE_KEYS = ("_db_persisted", "_row_id", "timestamp", "content")
     _EMPTY_ROW = dict.fromkeys(_ROW_KEYS) | {"observed": 0}
     _EXPECTED_ROWS = [
-        _EMPTY_ROW | {"id": 1, "role": "user", "content": "q1", "timestamp": 1000.0, "platform_message_id": "p1"},
+        _EMPTY_ROW | {"id": 1, "role": "user", "content": "q1", "timestamp": 1000.0, "platform_message_id": "p1",
+                      "display_metadata": {"authorship": {"by": "user"}}},
         _EMPTY_ROW | {"id": 2, "role": "assistant", "content": "the final answer", "reasoning": "think",
                       "timestamp": 1001.0, "finish_reason": "tool_calls",
                       "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
         _EMPTY_ROW | {"id": 3, "role": "tool", "content": "result", "tool_call_id": "t1", "tool_name": "f",
                       "timestamp": 1002.0},
         _EMPTY_ROW | {"id": 4, "role": "user", "content": "parts", "timestamp": 1003.0,
-                      "display_metadata": {"k": "v"}},
+                      "display_metadata": {"k": "v", "authorship": {"by": "user"}}},
         _EMPTY_ROW | {"id": 5, "role": "assistant", "content": "done", "timestamp": 1004.0},
     ]
     _EXPECTED_LIVE = [
@@ -300,12 +301,13 @@ class TestFlushThroughTheWriterHandle:
 
     def _turns(self):
         return [
-            {"role": "user", "content": "q1", "timestamp": 1000.0, "platform_message_id": "p1"},
+            {"role": "user", "content": "q1", "timestamp": 1000.0, "platform_message_id": "p1",
+             "display_metadata": {"authorship": {"by": "user"}}},
             {"role": "assistant", "content": "", "reasoning": "think", "timestamp": 1001.0, "finish_reason": "tool_calls",
              "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
             {"role": "tool", "content": "result", "tool_call_id": "t1", "name": "f", "timestamp": 1002.0},
             {"role": "user", "content": [{"type": "text", "text": "parts"}], "timestamp": 1003.0,
-             "display_metadata": {"k": "v"}},
+             "display_metadata": {"k": "v", "authorship": {"by": "user"}}},
         ]
 
     def _run(self, home):

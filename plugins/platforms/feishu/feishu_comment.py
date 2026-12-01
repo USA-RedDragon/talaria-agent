@@ -4,6 +4,7 @@ or local thread replies) -> prompt -> AIAgent with feishu_doc + feishu_drive too
 add_whole_comment; local -> reply_to_comment, falling back to add_whole_comment on 1069302)."""
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import asyncio
 import contextlib
@@ -508,7 +509,8 @@ def _run_comment_agent(prompt: str, client: Any, session_key: str = "") -> str:
                         memory_agent_context="subagent", max_iterations=15, enabled_toolsets=["feishu_doc", "feishu_drive"])
         try:
             logger.info("[Feishu-Comment] _run_comment_agent: calling run_conversation (prompt=%d chars, history=%d)", len(prompt), len(history))
-            result = agent.run_conversation(prompt, conversation_history=history or None)
+            result = call_turn(agent.run_conversation, prompt, conversation_history=history or None,
+                                            user_authorship={"by": "hermes", "kind": "note"})
             response = (result.get("final_response") or "").strip()
             logger.info("[Feishu-Comment] _run_comment_agent: done api_calls=%d response_len=%d", result.get("api_calls", 0), len(response))
             if session_key and result.get("messages", []):

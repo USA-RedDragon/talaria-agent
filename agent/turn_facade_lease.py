@@ -494,6 +494,8 @@ def carry_unadmitted_user_message(
         deferred_user["display_kind"] = display_kind
     if display_metadata:
         deferred_user["display_metadata"] = display_metadata
+    from agent.authorship import complete_typed_text
+    complete_typed_text(deferred_user, persist_user_message, user_message)
     if platform_id is not None:
         deferred_user["platform_message_id"] = platform_id
     append_message(early_result["messages"], deferred_user, timestamp=timestamp)

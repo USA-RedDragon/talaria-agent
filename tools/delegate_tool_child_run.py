@@ -2,6 +2,7 @@
 timeout/failure handling, result-entry assembly and cleanup (``_ChildRun``)."""
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import logging
 import contextvars
@@ -673,10 +674,11 @@ def _validate_child_output_schema(
         from agent.delegation_context import delegated_child_context
         from tools.delegate_tool_routes import child_profile_scope
         with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-            _retry_result = child.run_conversation(
+            _retry_result = call_turn(child.run_conversation,
                 user_message=append_output_contract(build_retry_message(_schema_errors), _output_schema),
                 task_id=child_task_id,
                 stream_callback=relay_child_text, conversation_history=_history,
+                user_authorship={"by": "hermes", "kind": "nudge"},
             )
     except Exception as _retry_exc:
         logger.warning("Subagent %d schema-retry turn failed: %s", task_index, _retry_exc)
@@ -1207,8 +1209,10 @@ class _ChildRun:
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
             with child_profile_scope(child), delegated_child_context(
                     str(getattr(child, "session_id", "") or ""), self.goal):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                return call_turn(child.run_conversation,
+                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text,
+                    user_authorship={"by": "hermes", "kind": "subagent_task" if message is None else "note"},
+                    **resume,
                 )
 
         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)

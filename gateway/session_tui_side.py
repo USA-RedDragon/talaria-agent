@@ -8,6 +8,7 @@ transcript. It runs on a daemon thread
 under the owning profile's scope and the session's frozen launch policy (cwd, terminal, model
 route, toolsets), so a session that never ran a turn (no resident agent) works the same.
 """
+from agent.authorship import call_turn
 from functools import partial
 import asyncio
 import contextlib
@@ -185,7 +186,7 @@ async def background(connection, ref, params):
         with _side_scope(authority, policy, task_id):
             agent = holder[0] = _side_agent(authority, policy, live, task_id)
             try:
-                result = agent.run_conversation(user_message=text, task_id=task_id)
+                result = call_turn(agent.run_conversation, user_message=text, task_id=task_id, user_authorship={"by": "user"})
             finally:
                 # AIAgent.close() is the owner boundary (memory, tool subprocesses, clients).
                 with contextlib.suppress(Exception):
@@ -293,8 +294,9 @@ async def preview_restart(connection, ref, params):
                                     disabled_toolsets=None, session_db=None, skip_memory=True,
                                     tool_start_callback=lambda _id, name, _args: progress(f'Running {name}'))
                 holder[0] = agent
-                result = agent.run_conversation(user_message=prompt, task_id=task_id,
-                                                conversation_history=history or None)
+                result = call_turn(agent.run_conversation, user_message=prompt, task_id=task_id,
+                                                conversation_history=history or None,
+                                                user_authorship={"by": "hermes", "kind": "note"})
             finally:
                 with contextlib.suppress(Exception):
                     from tools.terminal_tool import clear_task_env_overrides

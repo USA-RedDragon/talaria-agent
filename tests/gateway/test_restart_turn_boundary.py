@@ -318,7 +318,7 @@ def test_resume_claim_starts_without_text_or_notice_and_lists_its_prompts():
     frames.clear()
     SessionAuthority._stamp_claim(authority, SimpleNamespace(session_id="s1"), live,
                                   {"admission_id": "a2", "generation": 5, "payload": {"text": "next"}})
-    assert [p for kind, p in frames if kind == "message.start"] == [{}]
+    assert [p for kind, p in frames if kind == "message.start"] == [{"authorship": {"by": "user", "typed_text": "next"}}]
 
 
 def test_waiting_resume_is_not_listed_as_a_new_pending_input():

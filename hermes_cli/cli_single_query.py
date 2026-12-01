@@ -5,6 +5,7 @@ cli-level names through ``from cli import ...`` at call time so facade monkeypat
 """
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 from typing import TYPE_CHECKING
 
@@ -81,7 +82,8 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         return
 
     def _quiet_turn(prompt: str) -> dict:
-        result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
+        result = call_turn(cli.agent.run_conversation, user_message=prompt, conversation_history=cli.conversation_history,
+                                            user_authorship={"by": "user"})
         _sync_cli_session_id_from_agent(cli)
         resp = result.get("final_response", "") if isinstance(result, dict) else str(result)
         if resp:
@@ -201,8 +203,9 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     author_kwargs = {"turn_author": author} if author is not None and _accepts_keyword(cli.agent.run_conversation, "turn_author") else {}
     with bind_quiet_session_key(getattr(cli, "session_id", "") or "default"):
         try:
-            result = cli.agent.run_conversation(
-                user_message=effective_query, conversation_history=cli.conversation_history, **author_kwargs,
+            result = call_turn(cli.agent.run_conversation,
+                user_message=effective_query, conversation_history=cli.conversation_history,
+                user_authorship={"by": "user"}, **author_kwargs,
             )
         except KeyboardInterrupt:
             _emit_interrupted_session_end(cli, reason="keyboard_interrupt")
@@ -224,8 +227,8 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
         def _quiet_recover_turn(nudge):
             nonlocal result
             _history = result.get("messages") if isinstance(result, dict) else None
-            result = cli.agent.run_conversation(
-                user_message=nudge,
+            result = call_turn(cli.agent.run_conversation,
+                user_message=nudge, user_authorship={"by": "hermes", "kind": "nudge"},
                 conversation_history=_history or cli.conversation_history,
                 **author_kwargs,
             )
@@ -253,8 +256,8 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
 
             def _follow_up(text):
                 nonlocal history
-                follow = cli.agent.run_conversation(
-                    user_message=text, conversation_history=history, **author_kwargs,
+                follow = call_turn(cli.agent.run_conversation,
+                    user_message=text, conversation_history=history, user_authorship={"by": "user"}, **author_kwargs,
                 )
                 if isinstance(follow, dict) and follow.get("messages"):
                     history = follow["messages"]

@@ -7,6 +7,7 @@ from typing import Any
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import _bump_session_counters, _check_transcript_write_guards, _message_row_params
 from persistence.sqlite.conversation._store.rules import stamp_message_uid
+from session_rules.authorship import NOTE, injected, kind_for_display_kind, settle, stamp_missing
 
 
 _LINEAGE_MATCH_SQL = """WITH RECURSIVE lineage(id) AS (SELECT ? UNION
@@ -44,6 +45,8 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
     share the writer transaction, so independent gateway processes cannot duplicate it; a live turn refuses it."""
     from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL
     msg = {"content": content, "display_kind": display_kind, "display_metadata": metadata}
+    stamp_missing(msg, injected(kind_for_display_kind(display_kind) or NOTE))
+    settle(msg, fresh=True)  # authorship is set above, so nothing comes back
     stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
     row = _message_row_params(holder, session_id, "user", msg, None, time.time(), keep_reasoning=True)
 

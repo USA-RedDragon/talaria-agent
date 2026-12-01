@@ -1,6 +1,7 @@
 """ACP agent server — exposes Hermes Agent via the Agent Client Protocol."""
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import asyncio
 from datetime import datetime, timezone, UTC
@@ -857,9 +858,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
             agent._on_session_title = _notify_title_update
             try:
-                return agent.run_conversation(
+                return call_turn(agent.run_conversation,
                     user_message=user_content, conversation_history=state.history, task_id=session_id,
-                    persist_user_message=user_text or "[Image attachment]",
+                    persist_user_message=user_text or "[Image attachment]", user_authorship={"by": "user"},
                 )
             except Exception as e:
                 logger.exception("Agent error in session %s", session_id)

@@ -11,6 +11,7 @@ from session_rules.turns import (
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
     mint_uid, coalesce_tool_call_id,
 )
+from session_rules.authorship import settle as settle_authorship
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import (
@@ -328,10 +329,13 @@ def append_message(
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
     that keeps the message as a live dict already stamped on it (``stamp_message_uid``); minted when
-    absent, but then only the row carries it."""
+    absent, but then only the row carries it. A user-role row carries who wrote it in ``display_metadata``
+    (``session_rules.authorship``)."""
     msg = dict(locals())  # every keyword above is a message-dict field of the same name
+    if role == "user" and (stored := settle_authorship(msg, fresh=True)) is not None:
+        msg["display_metadata"] = stored
     # Encode outside the write txn (display metadata first: log-order parity).
-    msg["display_metadata"] = _encode_display_metadata(display_metadata)
+    msg["display_metadata"] = _encode_display_metadata(msg["display_metadata"])
     tool_calls = _parse_tool_calls(tool_calls)
     message_timestamp = _coerce_timestamp(timestamp, time.time())
     stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
@@ -585,11 +589,12 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
 
 
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
-                         prune_checkpoints: bool = True) -> tuple[int, int]:
+                         prune_checkpoints: bool = True, imported: bool = False) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
     Never touches sessions.* counters (callers reconcile differently); reasoning kept for assistant rows.
     A caller that re-archives some rows afterwards passes ``prune_checkpoints=False`` and prunes once they
-    are archived again (:meth:`_prune_shadowed_checkpoints`)."""
+    are archived again (:meth:`_prune_shadowed_checkpoints`). ``imported``: rows of an exported session,
+    kept as written (a row without authorship reads as before authorship existed)."""
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index: dict[str, str] = {}
@@ -597,13 +602,16 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
         message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
+        stored = settle_authorship(msg, fresh=not imported and message_uid_or_none(msg) is None
+                                   and "_row_id" not in msg) if role == "user" else None
         # The durable per-message id: kept when the dict carries one (a copy of an already-stored
         # message), minted and stamped on the dict otherwise. Stamped BEFORE the bind so the row and
         # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
         stamp_message_uid(msg)
         _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
         cur = conn.execute(_INSERT_MESSAGE_SQL, _message_row_params(holder,
-            session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
+            session_id, role, msg if stored is None else {**msg, "display_metadata": stored},
+            tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
         # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
         # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
         # the generated timestamp exists only in SQLite, every copy receives a new identity and renders

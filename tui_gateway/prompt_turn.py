@@ -813,6 +813,9 @@ def _invoke_agent(
         run_kwargs["persist_user_display_kind"] = display_kind
     if display_metadata and "persist_user_display_metadata" in run_params:
         run_kwargs["persist_user_display_metadata"] = display_metadata
+    if "user_authorship" in run_params:
+        from agent.authorship import for_display_kind
+        run_kwargs["user_authorship"] = for_display_kind(display_kind)
     if turn_author and "turn_author" in run_params:
         run_kwargs["turn_author"] = turn_author
     if "prelude" in run_params:

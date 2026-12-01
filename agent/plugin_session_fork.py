@@ -548,7 +548,8 @@ def _run_bound_job(job: _ForkJob) -> None:
             snapshot = trim_snapshot_for_fork(capture.messages)
             if job.run.begin_request(fork):
                 result = fork.run_conversation(
-                    user_message=job.prompt, conversation_history=_digest_history(snapshot) if routed else snapshot)
+                    user_message=job.prompt, conversation_history=_digest_history(snapshot) if routed else snapshot,
+                    user_authorship={"by": "hermes", "kind": "plugin"})
                 actions = _tool_calls_after((result or {}).get("messages") or [], snapshot, frozenset(allowed))
         outcome = _outcome(job, fork, result, timed_out)
     except Exception:

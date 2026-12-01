@@ -1,4 +1,5 @@
 """Durable ``/v1/runs`` admission, status, events, and control handlers."""
+from agent.authorship import call_turn
 
 import asyncio
 import contextvars
@@ -979,9 +980,9 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             _api_server._publish_turn_process_ownership(agent, effective_task_id)
             # Passed only when set: a human turn keeps today's call shape.
             author_kwargs = {"turn_author": run.turn_author} if run.turn_author is not None else {}
-            r = agent.run_conversation(
+            r = call_turn(agent.run_conversation,
                 user_message=run.user_message, conversation_history=run.conversation_history,
-                task_id=effective_task_id, **author_kwargs)
+                task_id=effective_task_id, user_authorship={"by": "user"}, **author_kwargs)
         finally:
             # Clear ownership now so a later stop can't reap work this run left running.
             _api_server._clear_turn_process_ownership(agent)
@@ -1480,7 +1481,8 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
             _mark_run_event(self, run_id, "run.steered", accepted=True)
             return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
     try:
-        accepted = bool(agent.steer(steer_text))
+        from agent.authorship import call_steer, typed
+        accepted = bool(call_steer(agent.steer, steer_text, typed(steer_text)))
     except Exception as exc:
         logger.exception("[api_server] steer failed for run %s", run_id)
         return _json_error(_openai_error, _api_server._redact_api_error_text(exc), code="steer_failed", status=500)

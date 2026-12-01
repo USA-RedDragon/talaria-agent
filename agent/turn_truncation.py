@@ -343,10 +343,9 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
             agent._vprint(f"{agent.log_prefix}↻ Stream interrupted — requesting continuation ({n}/4)...", diagnostic=True)
         else:
             agent._vprint(f"{agent.log_prefix}↻ Requesting continuation ({n}/4)...", diagnostic=True)
-        append_message(messages, {
-            "role": "user", "content": _get_continuation_prompt(st.is_stub, _dropped_tools),
-            "_length_continuation_nudge": True,
-        })
+        from agent.authorship import NUDGE, injected, user_row
+        append_message(messages, user_row(_get_continuation_prompt(st.is_stub, _dropped_tools), injected(NUDGE),
+                                          _length_continuation_nudge=True))
         agent._session_messages = messages
         _retry.restart_with_length_continuation = True
         return st.done("break")
@@ -687,7 +686,8 @@ def continue_codex_incomplete(
                 )
                 # Alternation guard: the nudge may only follow an assistant row.
                 if not _already_nudged and _last_msg.get("role") == "assistant":
-                    append_message(messages, {"role": "user", "content": _CODEX_INCOMPLETE_NUDGE})
+                    from agent.authorship import NUDGE, injected, user_row
+                    append_message(messages, user_row(_CODEX_INCOMPLETE_NUDGE, injected(NUDGE)))
         if not interim_has_content and _codex_finish_reason(response) == "incomplete":
             agent._ephemeral_reasoning_off = True
             # No configured cap means the provider's own ceiling was hit: the observed

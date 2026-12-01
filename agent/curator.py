@@ -7,6 +7,7 @@ Invariants: only curator-managed skills are touched; never delete, only archive 
 all auto-transitions; the fork uses the auxiliary client and never touches the main session's prompt cache."""
 
 from __future__ import annotations
+from agent.authorship import call_turn
 
 import contextlib
 import importlib
@@ -1160,7 +1161,7 @@ def _run_llm_review(prompt: str) -> dict[str, Any]:
         # Silence the fork's tool-call chatter (CLI synchronous foreground runs).
         with open(os.devnull, "w", encoding="utf-8") as devnull, \
              contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
-            conv_result = review_agent.run_conversation(user_message=prompt)
+            conv_result = call_turn(review_agent.run_conversation, user_message=prompt, user_authorship={"by": "hermes", "kind": "note"})
         final = str(conv_result.get("final_response") or "").strip() if isinstance(conv_result, dict) else ""
         result_meta["final"] = final
         result_meta["summary"] = (final[:240] + "…") if len(final) > 240 else (final or "no change")

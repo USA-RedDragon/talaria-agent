@@ -2236,7 +2236,8 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
     # Shared constant so compaction recognizers can identify this runtime nudge by its stable
     # content after SessionDB projection strips metadata flags.
     from agent.context_compressor import MAX_ITERATIONS_SUMMARY_REQUEST
-    nudge = append_message(messages, {"role": "user", "content": MAX_ITERATIONS_SUMMARY_REQUEST})
+    from agent.authorship import NUDGE, injected, user_row
+    nudge = append_message(messages, user_row(MAX_ITERATIONS_SUMMARY_REQUEST, injected(NUDGE)))
 
     try:
         api_messages = _iteration_summary_api_messages(agent, messages)

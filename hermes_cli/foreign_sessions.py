@@ -102,7 +102,8 @@ def _merge_turns(raw_turns: list[tuple[str, str]]) -> list[dict[str, str]]:
         else:
             merged.append({"role": role, "content": text})
     if merged and merged[0]["role"] == "assistant":
-        merged.insert(0, {"role": "user", "content": "(imported conversation begins with an assistant reply)"})
+        from agent.authorship import IMPORTED, injected, user_row
+        merged.insert(0, user_row("(imported conversation begins with an assistant reply)", injected(IMPORTED)))
     return merged
 
 

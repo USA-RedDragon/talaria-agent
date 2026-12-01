@@ -363,7 +363,7 @@ def _import_session_row(holder, conn, raw: dict[str, Any], messages: list[dict[s
     archived: list[dict[str, Any]] = []
     for msg in sanitized_messages:
         (live if _coerce_or(msg.get("active"), int, 1) else archived).append(msg)
-    _insert_message_rows(holder, conn, session_id, sanitized_messages, prune_checkpoints=False)
+    _insert_message_rows(holder, conn, session_id, sanitized_messages, prune_checkpoints=False, imported=True)
     if archived:
         conn.executemany("UPDATE messages SET active = 0, compacted = ? WHERE id = ?",
                          [(1 if _coerce_or(msg.get("compacted"), int, 0) else 0, msg["_row_id"])

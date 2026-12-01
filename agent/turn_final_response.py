@@ -281,8 +281,9 @@ def finish_text_response(
             interim_msg["api_content"] = final_response
         append_message(messages, interim_msg)
         agent._emit_interim_assistant_message(interim_msg)
+        from agent.authorship import NUDGE, injected
         append_message(messages, {
-            "role": "user",
+            "role": "user", "display_metadata": {"authorship": injected(NUDGE)},
             "content": (
                 _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
                 else _CODEX_ACK_CONTINUATION_NUDGE
@@ -348,8 +349,9 @@ def finish_text_response(
         # and the finalization pop strips an unanswered tail pair.
         final_msg["_dropped_toolcall_nudge"] = True
         append_message(messages, final_msg)
+        from agent.authorship import NUDGE, injected
         append_message(messages, {
-            "role": "user",
+            "role": "user", "display_metadata": {"authorship": injected(NUDGE)},
             "content": _DROPPED_TOOLCALL_NUDGE_CONTENT,
             "_dropped_toolcall_nudge": True,
         })

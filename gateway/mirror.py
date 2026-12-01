@@ -145,5 +145,11 @@ def _append_to_sqlite(session_id: str, message: dict) -> None:
     from persistence.conversation.messages import NewMessage
     from persistence_assembly import open_persistence, profile_scope
 
+    role = message.get("role", "assistant")
+    display_metadata = None
+    if role == "user":
+        from agent.authorship import CRON, MIRROR, injected, metadata
+        display_metadata = metadata(injected(CRON if message.get("mirror_source") == "cron" else MIRROR))
     with open_persistence(profile_scope()) as store:
-        store.messages.append(session_id, NewMessage(role=message.get("role", "assistant"), content=message.get("content")))
+        store.messages.append(session_id, NewMessage(role=role, content=message.get("content"),
+                                                     display_metadata=display_metadata))

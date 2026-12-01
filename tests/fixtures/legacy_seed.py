@@ -3,8 +3,12 @@ from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
-def append_message(store, session_id, role, content=None, **fields):
-    """``SessionDB.append_message``: one message row; returns its row id."""
+def append_message(store, session_id, role, content=None, *, authorship=None, **fields):
+    """``SessionDB.append_message``: one message row; returns its row id. ``authorship`` goes into
+    ``display_metadata`` as the store keeps it."""
+    if authorship is not None:
+        from agent.authorship import metadata
+        fields["display_metadata"] = metadata(authorship, fields.get("display_metadata"))
     return seed_messages(store, session_id, {"role": role, "content": content, **fields})[0]
 
 

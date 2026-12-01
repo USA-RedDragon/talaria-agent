@@ -67,7 +67,8 @@ def _tell_subagent(record: dict, session: Any) -> bool:
     with _active_subagents_lock:
         if record.get("accepting_steer", False) is not True:
             return False
-        return bool(steer_record_locked(record, text))
+        from agent.authorship import PROCESS_NOTICE, injected
+        return bool(steer_record_locked(record, text, injected(PROCESS_NOTICE)))
 
 
 def stop_from_hub(registry: Any, proc_id: str) -> dict:

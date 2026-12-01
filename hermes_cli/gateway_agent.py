@@ -660,8 +660,8 @@ class GatewayAgent:
         return [{k: v for k, v in m.items() if k != "row_id"} for m in after.get("messages") or []
                 if not m.get("archived")], system_message
 
-    def steer(self, text):
-        return self._correct("steer", text)
+    def steer(self, text, *, authorship=None):
+        return self._correct("steer", text)  # session.steer: the owner stores it as the user's
 
     def redirect(self, text):
         accepted = self._correct("redirect", text)
@@ -749,7 +749,7 @@ class GatewayAgent:
         return "\n\n".join(t for t in texts if t), attachments
 
     def run_conversation(self, user_message, conversation_history=None, stream_callback=None,
-                         task_id=None, persist_user_message=None, turn_author=None, **_kw):
+                         task_id=None, persist_user_message=None, turn_author=None, user_authorship=None, **_kw):
         turn = self._turn = _Turn(self.session_id)  # first: a turn main gave up on stops consuming
         history = list(conversation_history or [])
         self._turn_ask_index = len(history)  # the staged ask's row in this turn's transcript
@@ -776,6 +776,8 @@ class GatewayAgent:
                 if notice:
                     return self._unadmitted(history, user_message, notice)
                 params = self._submit_params(user_message, persist_user_message, turn_author)
+                if isinstance(user_authorship, dict) and user_authorship.get("by") == "hermes":
+                    params["injected_kind"] = user_authorship.get("kind") or "note"
                 if self._stop(turn)():
                     raise CallStopped("prompt.submit")
                 receipt = self.connection.call("prompt.submit", **{**params, "session_id": turn.session_id})
@@ -1263,7 +1265,8 @@ class GatewayAgent:
         staged = self._pending_cli_user_message
         if isinstance(staged, dict):
             return staged
-        return {"role": "user", "content": user_message}
+        from agent.authorship import typed, user_row
+        return user_row(user_message, typed())
 
     def _voice_stopped(self, history):
         """TUI-26: the owner took a bare stop phrase typed into this LOCAL session's voice chat (turned

@@ -1051,10 +1051,10 @@ class CLIInfoMixin:
             ]
             tool_summary = f"{len(new_tools)} MCP tool(s) now available" if new_tools else "No MCP tools available"
             change_detail = ". ".join(change_parts) + ". " if change_parts else ""
-            self.conversation_history.append({
-                "role": "user",
-                "content": f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]",
-            })
+            from agent.authorship import NOTE, injected, user_row
+            self.conversation_history.append(user_row(
+                f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]",
+                injected(NOTE)))
 
             # Persist now so the session log reflects the refreshed tools list (best-effort).
             if self.agent is not None:

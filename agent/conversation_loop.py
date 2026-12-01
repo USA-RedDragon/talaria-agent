@@ -184,7 +184,8 @@ def _restore_user_after_reference_handoff(
     last = messages[-1] if messages else None
     if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
         return False
-    append_message(messages, {"role": "user", "content": user_message})
+    from agent.authorship import typed, user_row
+    append_message(messages, user_row(user_message, typed()))
     return True
 
 
@@ -363,7 +364,8 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
         # as assistant text the model echoes it (#81841).
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
-    append_message(messages, {"role": "user", "content": text, "api_content": correction})
+    from agent.authorship import typed, user_row
+    append_message(messages, user_row(text, typed(text), api_content=correction))
 
     # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
     # alone can't survive chunk boundaries because the block regex needs both tags in one string.
@@ -1634,6 +1636,7 @@ def _run_conversation_turn(
     moa_config: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
+    user_authorship: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run a complete conversation with tool calling until completion; returns the result dict.
 
@@ -1644,7 +1647,11 @@ def _run_conversation_turn(
     model-facing message; an empty string suppresses titling for this turn).
     ``persist_user_display_*``:
     display-only event rendering; the model still receives the message unchanged.
-    ``prelude``: scripted tool calls played before the first model call (``agent/turn_scripted_prelude.py``)."""
+    ``prelude``: scripted tool calls played before the first model call (``agent/turn_scripted_prelude.py``).
+    ``user_authorship``: who wrote ``user_message`` (agent/authorship.py), stored on its row."""
+    if user_authorship is not None:
+        from agent.authorship import metadata as _authorship_metadata
+        persist_user_display_metadata = _authorship_metadata(user_authorship, persist_user_display_metadata)
     if moa_config is None:
         user_message, moa_config, persist_user_message = _decode_inline_moa_turn(
             user_message, persist_user_message
@@ -1805,6 +1812,7 @@ def run_conversation(
     turn_author: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
+    user_authorship: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1841,6 +1849,7 @@ def run_conversation(
                 turn_author=turn_author,
                 title_user_message=title_user_message,
                 prelude=prelude,
+                user_authorship=user_authorship,
             )
         finally:
             end_voice_turn_route(agent)
@@ -1893,6 +1902,8 @@ def _hand_back_leftover_steer(agent, result: Any) -> None:
         return
     if isinstance(leftover, str) and leftover.strip():
         result["pending_steer"] = leftover
+        from agent.interrupt_control import drained_steer_authorship
+        result["pending_steer_authorship"] = drained_steer_authorship(agent, leftover)
 
 
 _FAILED_TURN_ERROR_MAX_CHARS = 2000
