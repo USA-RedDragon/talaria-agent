@@ -346,6 +346,7 @@ tests/gateway/test_config.py
 tests/gateway/test_cron_delivery_housekeeping.py
 tests/gateway/test_cron_wake.py
 tests/gateway/test_derived_session_after_delete.py
+tests/gateway/test_desktop_process_verbs.py
 tests/gateway/test_detached_conversation_lifecycle.py
 tests/gateway/test_detached_conversation_results.py
 tests/gateway/test_discord_approval_lifecycle.py
@@ -516,6 +517,7 @@ tests/gateway/test_session_hygiene_turnhold_adoption.py
 tests/gateway/test_session_info.py
 tests/gateway/test_session_info_archived.py
 tests/gateway/test_session_kanban_turn_recovery.py
+tests/gateway/test_session_kill_notifies_owner.py
 tests/gateway/test_session_list_allowed_sources.py
 tests/gateway/test_session_list_audience.py
 tests/gateway/test_session_list_cron_job.py
@@ -875,6 +877,7 @@ tests/persistence_sqlite/core/test_holder_symlink_fail_closed.py
 tests/persistence_sqlite/core/test_orphaned_turn_lease.py
 tests/persistence_sqlite/core/test_session_trash.py
 tests/persistence_sqlite/housekeeping/test_session_delete_hook.py
+tests/persistence_sqlite/housekeeping/test_session_delete_log.py
 tests/plugins/config_backends/test_remote_backend.py
 tests/plugins/config_backends/test_remote_grouped_and_migration_reads.py
 tests/plugins/image_gen/test_openai_codex_provider.py
