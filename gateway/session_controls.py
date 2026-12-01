@@ -162,6 +162,11 @@ async def _resume_transcript(authority, ref, snapshot, history, omit):
     return {'messages': [], 'messages_omitted': True, 'message_count': count, 'todo_state': todo_state}
 
 
+# Most rows one session.list may ask for. The Talaria hub reads a backend's whole history with it to find
+# the chats its newest page lacks (pinned ones); a smaller cap refused that read and hid every older pin.
+MAX_LIST_LIMIT = 20000
+
+
 class AuthorityConnection:
     def __init__(self, authority, transport, identity, *, operator=False):
         self.authority = authority
@@ -636,7 +641,7 @@ class AuthorityConnection:
         limit, workspace, picker = params.get('limit', 200), params.get('workspace'), params.get('picker', False)
         audience = params.get('audience')
         if (set(params) - {'limit', 'title', 'include_hidden', 'scope', 'workspace', 'picker', 'query', 'cursor', 'audience'}
-                or type(limit) is not int or not 1 <= limit <= 200
+                or type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT
                 or (workspace is not None and not (isinstance(workspace, str) and workspace))
                 or type(picker) is not bool or (audience is not None and not (isinstance(audience, str) and audience))):
             raise AuthorityRefusal('invalid_params')
