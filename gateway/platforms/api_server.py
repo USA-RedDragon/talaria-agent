@@ -6,6 +6,7 @@ OpenAI-compatible frontend connects at http://localhost:8642/v1 with API_SERVER_
 ``gateway.multiplex_profiles`` secondary profiles live at ``/p/<profile>/...``.
 """
 
+from hermes_constants import LEGACY_API_MODEL_ID, PRODUCT_ID
 import asyncio
 import errno
 import hashlib
@@ -287,7 +288,7 @@ def _request_agent_overrides(
 ) -> dict[str, Any]:
     """Extract per-request model/provider/options for _run_agent.
 
-    The virtual model (``hermes-agent``) means "gateway default". A bare ``model`` without
+    The virtual model (``talaria-agent``, and the old ``hermes-agent`` as an alias) means "gateway default". A bare ``model`` without
     ``provider`` is honored only when ``allow_bare_model`` (generic clients hardcode "gpt-4o";
     OpenAI-compatible handlers pass the ``direct_model_requests`` opt-in, Hermes-native
     endpoints always allow it). An explicit ``provider`` is always honored.
@@ -299,7 +300,8 @@ def _request_agent_overrides(
     if provider:
         overrides["requested_provider"] = provider
     model = _clean_request_string(body.get("model"))
-    if model and model != virtual_model and (provider or allow_bare_model):
+    if model and model != virtual_model and not (virtual_model and model == LEGACY_API_MODEL_ID) and (
+            provider or allow_bare_model):
         overrides["requested_model"] = model
     model_options = body.get("model_options")
     if isinstance(model_options, dict):
@@ -1326,7 +1328,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     @staticmethod
     def _resolve_model_name(explicit: str) -> str:
-        """Advertised /v1/models name: explicit override > active profile name > "hermes-agent"
+        """Advertised /v1/models name: explicit override > active profile name > "talaria-agent"
         (precedence owned by ``hermes_cli.model_switch.resolve_effective_model``)."""
         from hermes_cli.model_switch import resolve_effective_model
         profile_name = ""
@@ -1335,7 +1337,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             profile = get_active_profile_name()  # launch profile, pre-identity (advertised model name)
             if profile and profile not in {"default", "custom"}:
                 profile_name = profile
-        return resolve_effective_model(explicit, profile_name, "hermes-agent")
+        return resolve_effective_model(explicit, profile_name, PRODUCT_ID)
 
     def _cors_headers_for_origin(self, origin: str) -> Optional[dict[str, str]]:
         """Return CORS headers for an allowed browser origin."""
@@ -1821,7 +1823,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         """The model persisted on a session row, minus the virtual alias (replaying
         "hermes-agent" upstream as a provider model id 400s)."""
         stored = session.get("model") if isinstance(session, dict) else None
-        if not stored or stored == self._model_name:
+        if not stored or stored == self._model_name or stored == LEGACY_API_MODEL_ID:
             return None
         return stored
 
@@ -1871,7 +1873,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         route = dict(alias_route) if isinstance(alias_route, dict) else None
         # The virtual alias is not a provider model id: null it upstream of route-building and
         # every "requested" dict so it is never persisted or misread as a raw override.
-        if model == self._model_name:
+        if model == self._model_name or model == LEGACY_API_MODEL_ID:
             model = None
         route_source = "model_routes" if route else "global"
         if not route and model:
@@ -2318,14 +2320,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     @_require_auth
     async def _handle_models(self, request: web.Request) -> web.Response:
-        """GET /v1/models — hermes-agent plus configured model_routes aliases (alias + resolved
+        """GET /v1/models — talaria-agent plus configured model_routes aliases (alias + resolved
         model only, never credentials). Under /p/<profile>/ the primary id follows that profile."""
         now = int(time.time())
         # The middleware already entered the profile scope, so get_active_profile_name() resolves.
         model_name = self._resolve_model_name("") if _api_request_profile.get() else self._model_name
 
         def _model(mid: str, root: str, parent) -> dict[str, Any]:
-            return {"id": mid, "object": "model", "created": now, "owned_by": "hermes", "permission": [],
+            return {"id": mid, "object": "model", "created": now, "owned_by": PRODUCT_ID, "permission": [],
                     "root": root, "parent": parent}
         models = [_model(model_name, model_name, None)]
         models.extend(

@@ -10,6 +10,7 @@ up to 16 references) — see :func:`_select_surface`.
 
 from __future__ import annotations
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import base64
 import json
 import logging
@@ -172,8 +173,8 @@ _IMAGE_API_INTS = (
 _ATTRIBUTION_HEADERS = {
     "Content-Type": "application/json",
     # OpenRouter attribution headers (harmless against Nous Portal).
-    "HTTP-Referer": "https://github.com/NousResearch/hermes-agent",
-    "X-Title": "Hermes Agent",
+    "HTTP-Referer": PRODUCT_URL,
+    "X-Title": PRODUCT_NAME,
 }
 
 

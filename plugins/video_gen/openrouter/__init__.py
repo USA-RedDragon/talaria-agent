@@ -13,6 +13,7 @@ Docs: https://openrouter.ai/docs/guides/overview/multimodal/video-generation
 
 from __future__ import annotations
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -172,7 +173,7 @@ class OpenRouterVideoGenProvider(VideoGenProvider):
 
     def _headers(self, api_key: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/NousResearch/hermes-agent", "X-Title": "Hermes Agent"}
+                "HTTP-Referer": PRODUCT_URL, "X-Title": PRODUCT_NAME}
 
     def _session(self) -> Any:
         import requests

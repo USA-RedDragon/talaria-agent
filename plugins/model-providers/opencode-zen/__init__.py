@@ -4,6 +4,7 @@ Both route api_mode per model in core; these profiles carry the
 chat_completions reasoning translations (GLM-5.2, Kimi K2, DeepSeek, Ox Alpha).
 """
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 from typing import Any
 
 from agent import reasoning_effort as re_
@@ -15,8 +16,8 @@ from datetime import UTC
 # Attribution headers (same values as OpenRouter / Vercel / Fireworks); via
 # default_headers so they survive model switches and credential rotation.
 _ATTRIBUTION_HEADERS = {
-    "HTTP-Referer": "https://hermes-agent.nousresearch.com",
-    "X-Title": "Hermes Agent",
+    "HTTP-Referer": PRODUCT_URL,
+    "X-Title": PRODUCT_NAME,
     "User-Agent": lambda: hermes_user_agent("HermesAgent"),
 }
 

@@ -15,6 +15,19 @@ from pathlib import Path
 
 _profile_fallback_warned: bool = False
 
+# The product's own name, shown to users and sent to third parties (banner, system prompt, locale
+# text, attribution headers, ACP and API names). The one place to change it. Everything that is a
+# compatibility id stays Hermes-named on purpose: HERMES_* env, hermes_* modules, ~/.hermes, wire ids.
+PRODUCT_NAME: str = "Talaria Agent"
+PRODUCT_CLI: str = "talaria-agent"
+PRODUCT_ID: str = "talaria-agent"
+PRODUCT_URL: str = "https://github.com/USA-RedDragon/talaria-agent"
+# Nominative use of the upstream project this one is based on.
+UPSTREAM_NAME: str = "Hermes Agent"
+UPSTREAM_MAKER: str = "Nous Research"
+UPSTREAM_URL: str = "https://github.com/NousResearch/hermes-agent"
+LEGACY_API_MODEL_ID: str = "hermes-agent"
+
 # TUI busy-indicator styles (CLI /indicator, TUI gateway config, /help registry).
 # Keep in sync with INDICATOR_STYLES / DEFAULT_INDICATOR_STYLE in ui-tui/src/app/interfaces.ts.
 INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")

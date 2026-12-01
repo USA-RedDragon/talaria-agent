@@ -11,6 +11,8 @@ import re
 import sys
 from functools import lru_cache
 
+from hermes_constants import PRODUCT_CLI, PRODUCT_NAME, UPSTREAM_NAME
+
 # `--profile` / `-p` is consumed by ``main._apply_profile_override`` before argparse runs
 # (it sets ``HERMES_HOME`` and strips itself from ``sys.argv``), so it isn't on the parser.
 # Listed here so all "carry over on relaunch" metadata lives in one file.
@@ -390,8 +392,8 @@ def build_top_level_parser():
     ``subparsers.add_parser(...)``.
     """
     parser = HermesArgumentParser(
-        prog="hermes", description="Hermes Agent - AI assistant with tool-calling capabilities",
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_EPILOGUE)
+        prog=PRODUCT_CLI, description=f"{PRODUCT_NAME} - AI assistant with tool-calling capabilities (based on {UPSTREAM_NAME})",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=re.sub(r"(?m)^(\s+)hermes\b", lambda m: m.group(1) + PRODUCT_CLI, _EPILOGUE))
     _add_top_level_flags(parser)
     # metavar keeps the usage line to ``hermes [...] <command>`` instead of the brace list of
     # every subcommand name; ``hermes --help`` still lists each command with its help row.

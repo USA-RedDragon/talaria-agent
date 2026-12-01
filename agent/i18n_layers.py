@@ -70,7 +70,7 @@ def non_text_leaves(node: Any, prefix: str = "") -> list[str]:
     return [] if isinstance(node, str) else [prefix or "<root>"]
 
 
-def parse_locale_file(path: Path) -> dict[str, str]:
+def parse_locale_file(path: Path, *, brand: bool = False) -> dict[str, str]:
     """Parse one locale YAML into a flat catalog. Raises on unreadable/unparseable input or a non-mapping
     document — the strict form for registration and validation."""
     import hermes_yaml as yaml
@@ -80,7 +80,23 @@ def parse_locale_file(path: Path) -> dict[str, str]:
         return {}
     if not isinstance(data, Mapping):
         raise ValueError(f"{path}: top level must be a mapping, got {type(data).__name__}")
-    return flatten(data)
+    return brand_catalog(flatten(data)) if brand else flatten(data)
+
+
+_PRODUCT_WORD = re.compile(r"\bHermes(?: Agent)?\b")
+_CLI_HINT = re.compile(r"(?<![\w/.-])hermes(?= (?:[a-z]|-))")
+
+
+def brand_catalog(catalog: dict[str, str]) -> dict[str, str]:
+    """Show the product's own name and command in the bundled catalogs, which are upstream's text.
+
+    Only the bundled ``locales/`` files go through this; a user overlay or a pack says what it says.
+    """
+    from hermes_constants import PRODUCT_CLI, PRODUCT_NAME
+    return {
+        key: _CLI_HINT.sub(PRODUCT_CLI, _PRODUCT_WORD.sub(PRODUCT_NAME, text)) if isinstance(text, str) else text
+        for key, text in catalog.items()
+    }
 
 
 def load_locale_source(source: Any) -> dict[str, str]:

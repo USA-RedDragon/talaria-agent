@@ -140,7 +140,7 @@ from agent.auxiliary_health import (
 from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
     nous_credential_failure_detail, record_nous_credential_failure)
-from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
+from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key, PRODUCT_NAME, PRODUCT_URL
 from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, normalize_proxy_env_vars
 
 logger = logging.getLogger(__name__)
@@ -901,8 +901,8 @@ _PROVIDERS_WITHOUT_VISION: frozenset = frozenset({"kimi-coding", "kimi-coding-cn
 
 # OpenRouter app attribution (always sent). `X-Title` is what the dashboard reads.
 _OR_HEADERS_BASE = {
-    "HTTP-Referer": "https://hermes-agent.nousresearch.com",
-    "X-Title": "Hermes Agent",
+    "HTTP-Referer": PRODUCT_URL,
+    "X-Title": PRODUCT_NAME,
     "X-OpenRouter-Categories": "productivity,cli-agent",
 }
 
@@ -970,8 +970,8 @@ from hermes_cli.version_info import hermes_user_agent
 
 
 def _ai_gateway_headers() -> dict[str, str]:
-    return {"HTTP-Referer": "https://hermes-agent.nousresearch.com", "X-Title": "Hermes Agent",
-            "User-Agent": hermes_user_agent("HermesAgent")}
+    return {"HTTP-Referer": PRODUCT_URL, "X-Title": PRODUCT_NAME,
+            "User-Agent": hermes_user_agent("TalariaAgent")}
 
 # Nous Portal attribution tags, built per call. They come from agent.portal_tags so the client=
 # marker tracks the canonical base version — never inline a literal here.

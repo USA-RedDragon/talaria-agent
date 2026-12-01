@@ -36,6 +36,7 @@ Use Firecrawl / Exa / Parallel when a verbatim full-page dump is required.
 
 from __future__ import annotations
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 import logging
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -55,8 +56,8 @@ _KEY_URL = "https://www.perplexity.ai/account/api"
 # request; the call already carries the user's own API key.
 def _headers() -> dict[str, str]:
     return {
-        "HTTP-Referer": "https://hermes-agent.nousresearch.com",
-        "X-Title": "Hermes Agent",
+        "HTTP-Referer": PRODUCT_URL,
+        "X-Title": PRODUCT_NAME,
         "User-Agent": hermes_user_agent("HermesAgent"),
         "X-Pplx-Integration": "hermes-agent",
     }

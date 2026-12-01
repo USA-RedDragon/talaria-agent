@@ -1,5 +1,6 @@
 """Vercel AI Gateway provider profile: attribution headers + reasoning passthrough."""
 
+from hermes_constants import PRODUCT_NAME, PRODUCT_URL
 from typing import Any
 
 from providers import register_provider
@@ -21,7 +22,7 @@ class VercelAIGatewayProfile(ProviderProfile):
 vercel = VercelAIGatewayProfile(
     name="ai-gateway", aliases=("vercel", "vercel-ai-gateway", "ai_gateway", "aigateway"),
     env_vars=("AI_GATEWAY_API_KEY",), base_url="https://ai-gateway.vercel.sh/v1",
-    default_headers={"HTTP-Referer": "https://hermes-agent.nousresearch.com", "X-Title": "Hermes Agent"},
+    default_headers={"HTTP-Referer": PRODUCT_URL, "X-Title": PRODUCT_NAME},
     default_aux_model="google/gemini-3-flash",
 )
 

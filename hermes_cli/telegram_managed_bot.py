@@ -13,10 +13,12 @@ from typing import Optional
 
 import httpx
 
+from hermes_constants import PRODUCT_NAME
+
 # Nous-hosted pairing API; override for PoC/staging with TELEGRAM_ONBOARDING_URL.
 DEFAULT_API_URL = "https://setup.hermes-agent.nousresearch.com"
 TELEGRAM_ONBOARDING_URL_ENV = "TELEGRAM_ONBOARDING_URL"
-DEFAULT_BOT_NAME = "Hermes Agent"
+DEFAULT_BOT_NAME = PRODUCT_NAME
 DEFAULT_POLL_TIMEOUT = 180
 POLL_INTERVAL = 2
 

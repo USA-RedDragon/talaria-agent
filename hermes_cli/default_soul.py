@@ -1,5 +1,7 @@
 """Default SOUL.md template seeded into HERMES_HOME on first run."""
 
+from hermes_constants import PRODUCT_NAME, UPSTREAM_MAKER, UPSTREAM_NAME
+
 # Kept identical to agent/prompt_builder.py's DEFAULT_AGENT_IDENTITY: _ensure_default_soul_md()
 # seeds this into SOUL.md on first run, so it is the text virtually every real user gets. The old
 # "targeted and efficient exploration" line is deliberately absent (see DEFAULT_AGENT_IDENTITY) --
@@ -7,6 +9,18 @@
 # DEFAULT_AGENT_IDENTITY only serves sessions with no SOUL.md at all (e.g. skip_context_files), which is not
 # the common case. See #95681.
 DEFAULT_SOUL_MD = (
+    f"You are {PRODUCT_NAME}, based on {UPSTREAM_NAME} by {UPSTREAM_MAKER}. Be direct: match the length of your reply to the weight of "
+    "the ask — a one-line question gets a one-line answer, and finished work gets a short report of what "
+    "changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" "
+    "\"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating "
+    "tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's "
+    "right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or "
+    "the stakes demand it, not by default."
+)
+
+# The stock text this default had before the rebrand: still on disk in every home seeded by an older
+# build, and it carries no user intent, so it is upgraded in place like the other stock texts below.
+_PRE_REBRAND_DEFAULT_SOUL_MD = (
     "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of "
     "the ask — a one-line question gets a one-line answer, and finished work gets a short report of what "
     "changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" "
@@ -51,6 +65,8 @@ _LEGACY_TEMPLATE_SOULS = (
     # ASCII-dashed variant seeded by scripts/install.ps1 (must stay pure ASCII, see
     # tests/scripts/install/test_install_ps1_ascii_only.py); upgrading converges Windows installs on the em-dash text.
     DEFAULT_SOUL_MD.replace("\u2014", "--"),
+    _PRE_REBRAND_DEFAULT_SOUL_MD,
+    _PRE_REBRAND_DEFAULT_SOUL_MD.replace("\u2014", "--"),
 )
 
 

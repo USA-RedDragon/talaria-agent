@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Optional
 
 import acp
+from hermes_constants import PRODUCT_ID
 from acp.schema import (
     AgentCapabilities, AgentMessageChunk, AuthenticateResponse, ClientCapabilities, ForkSessionResponse,
     Implementation, InitializeResponse, ListSessionsResponse, LoadSessionResponse, McpServerHttp, McpServerSse,
@@ -584,7 +585,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
         return InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
-            agent_info=Implementation(name="hermes-agent", version=get_version_info().base_version),
+            agent_info=Implementation(name=PRODUCT_ID, version=get_version_info().base_version),
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=PromptCapabilities(image=True),
