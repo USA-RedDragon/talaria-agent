@@ -85,6 +85,9 @@ COMPACTION_HEARTBEAT_STATUS = CompactionProgressText(
 )
 
 COMPACTION_DONE_STATUS = "✓ Context compaction complete — continuing turn..."
+# Terminal edge of an announced attempt that committed nothing (another path holds the lock, a cancelled
+# fence): kind ``compaction_skipped``, so viewers retire the phase without showing a summary.
+COMPACTION_SKIPPED_STATUS = "Context compaction skipped — continuing turn..."
 
 
 def _strip_marker_for_comparison(msgs: Any) -> Any:
@@ -104,6 +107,14 @@ def _emit_compaction_done(agent: Any) -> None:
         return
     with _swallow('status_callback error in compaction completion', exc_info=True):
         status_callback("compacted", COMPACTION_DONE_STATUS)
+
+
+def _emit_compaction_skipped(agent: Any) -> None:
+    status_callback = getattr(agent, "status_callback", None)
+    if not status_callback:
+        return
+    with _swallow('status_callback error in compaction skip', exc_info=True):
+        status_callback("compaction_skipped", COMPACTION_SKIPPED_STATUS)
 
 
 # Every ROUTINE compression status line lives here: suppressed on chat platforms
@@ -2456,8 +2467,12 @@ class _CompactionLifecycle:
         # Suppressed start → no terminal edge. Non-compacting aborts (lock contender,
         # cancelled fence) opt in via force_terminal so clients can retire their phase.
         # Failure warnings go through _emit_warning and are never suppressed here.
-        if self.status_emitted and (self.commit_status == "committed" or force_terminal):
+        if not self.status_emitted:
+            return
+        if self.commit_status == "committed":
             _emit_compaction_done(self._agent)
+        elif force_terminal:
+            _emit_compaction_skipped(self._agent)
 
 
 class _CompressionLease:
@@ -4218,6 +4233,7 @@ def compress_context(
 
 __all__ = [
     "COMPACTION_DONE_STATUS",
+    "COMPACTION_SKIPPED_STATUS",
     "COMPACTION_HEARTBEAT_STATUS",
     "COMPACTION_STATUS",
     "COMPACTION_STATUS_MARKER",

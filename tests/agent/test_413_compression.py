@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 
 from agent.context_compressor import SUMMARY_PREFIX, _DB_PERSISTED_MARKER
-from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS
+from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_SKIPPED_STATUS, COMPACTION_STATUS
 from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 import run_agent
@@ -537,7 +537,7 @@ class TestPreflightCompression:
             pytest.raises(ValueError),
         ):
             agent._compress_context([{"role": "user", "content": "hello"}], "system prompt", approx_tokens=1234)
-        assert events == [("lifecycle", COMPACTION_STATUS), ("compacted", COMPACTION_DONE_STATUS)]
+        assert events == [("lifecycle", COMPACTION_STATUS), ("compaction_skipped", COMPACTION_SKIPPED_STATUS)]
 
     def test_compress_context_emits_one_terminal_status_when_lock_is_unavailable(self, agent):
         """A rejected lock must retire the started desktop compaction phase."""
@@ -555,8 +555,8 @@ class TestPreflightCompression:
 
         assert compressed is messages
         assert prompt == "You are helpful."
-        assert [event for event, _ in events] == ["lifecycle", "warn", "compacted"]
-        assert events[-1] == ("compacted", COMPACTION_DONE_STATUS)
+        assert [event for event, _ in events] == ["lifecycle", "warn", "compaction_skipped"]
+        assert events[-1] == ("compaction_skipped", COMPACTION_SKIPPED_STATUS)
 
     def test_compress_context_does_not_emit_completion_after_an_abort(self, agent):
         """An aborted summary must not claim that compaction completed."""

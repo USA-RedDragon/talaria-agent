@@ -32,6 +32,22 @@ def _main_model_settings() -> tuple[frozenset[str], bool]:
     return providers, cfg.get("main_model_when_larger") is True
 
 
+def main_route_summary_model(*, digest: bool = False) -> Optional[str]:
+    """The model a chat summarising on its own main route uses instead of its main model:
+    ``auxiliary.compression.digest_model`` for a chunk digest, else ``auxiliary.compression.main_model``;
+    None when unset, so the main model writes the summary."""
+    try:
+        from agent.auxiliary_task_config import _get_auxiliary_task_config
+        cfg = _get_auxiliary_task_config("compression")
+    except Exception:
+        return None
+    for key in (("digest_model", "main_model") if digest else ("main_model",)):
+        value = str(cfg.get(key) or "").strip()
+        if value:
+            return value
+    return None
+
+
 def main_model_route_identity() -> tuple:
     """The main-model settings as part of the route the feasibility latch compares."""
     providers, when_larger = _main_model_settings()

@@ -324,6 +324,22 @@ class GatewayTurnHygieneMixin:
         except Exception as _werr:
             logger.warning("Failed to deliver %s to user: %s", what, _werr)
 
+    def _hmwa_hygiene_announce_deferred_compaction(self, source):
+        """Tell a local chat's viewers that a hygiene compaction committed after its turn-hold: the worker
+        has no status callback, so without this the compaction shows no summary card."""
+        if getattr(source, "platform", None) != Platform.LOCAL:
+            return
+        try:
+            from agent.conversation_compression import COMPACTION_DONE_STATUS
+            from gateway.session_authorities import active_authority
+            authority = active_authority(self)
+            live = authority.sessions.get(source.chat_id) if authority is not None else None
+            if live is not None:
+                live.event_stream.publish(source.chat_id, {"kind": "compacted", "text": COMPACTION_DONE_STATUS},
+                                          event_type="status.update")
+        except Exception as err:
+            logger.debug("deferred hygiene compaction notice failed: %s", err)
+
     async def _hmwa_hygiene_record_failure_cooldown(self, hs, session_key, session_id, reason):
         """Escalate the failure streak (off-loop) and persist the cooldown, when enabled."""
         from gateway.run import _hygiene_cooldown_for_failure, _record_hygiene_cooldown
@@ -357,7 +373,7 @@ class GatewayTurnHygieneMixin:
             # ONLY if the worker ends without committing anything.
             _sid, _skey, _agent = session_entry.session_id, session_key, attempt.agent
 
-            def _hyg_adopt_or_space_retry(_fut, _gw=self, _sid=_sid, _skey=_skey, _agent=_agent):
+            def _hyg_adopt_or_space_retry(_fut, _gw=self, _sid=_sid, _skey=_skey, _agent=_agent, _source=source):
                 try:
                     _exc = _fut.exception()
                 except (asyncio.CancelledError, Exception):
@@ -373,6 +389,7 @@ class GatewayTurnHygieneMixin:
                         "turn-hold was released — summary adopted at the watermark-fenced "
                         "commit boundary (#97963)", _sid,
                     )
+                    _gw._hmwa_hygiene_announce_deferred_compaction(_source)
                     try:
                         _reset_hygiene_failure_streak(_gw, _skey)
                     except Exception as _rs_err:

@@ -792,7 +792,8 @@ DEFAULT_CONFIG = {
         # Compression: raise timeout for local models. no_progress_timeout: seconds a streamed call
         # goes without a substantive chunk before it fails fast into retry/fallback; None = built-in
         # 60s default. Independent of "timeout" (the overall request budget). See #108104.
-        "compression": _aux(120, no_progress_timeout=None, main_model_providers=[], main_model_when_larger=False),
+        "compression": _aux(120, no_progress_timeout=None, main_model_providers=[], main_model_when_larger=False,
+                            main_model="", digest_model=""),
         "approval": _aux(30),   # classifier — a fast/cheap model is recommended
         # /review reviewer: a full subagent on the async delegation rail, credentials resolved like
         # delegation.provider pins. "auto" + "" = main agent's model. api_mode forces transport:

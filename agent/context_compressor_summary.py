@@ -27,14 +27,17 @@ def accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
 
 
 class SummaryDispatchMixin:
-    def _apply_summary_route(self, call_kwargs: dict, pinned: Optional[dict[str, Any]] = None) -> None:
+    def _apply_summary_route(self, call_kwargs: dict, pinned: Optional[dict[str, Any]] = None,
+                             digest: bool = False) -> None:
         """Pin the summary route onto ``call_kwargs`` for both compression entry points.
 
         After a fallback, an omitted route is NOT "use the main model": ``call_llm`` re-resolves
         ``auxiliary.compression`` from config — the model that just failed — and a second fallback
         is refused, so every later attempt aborts (#123362). Name the main runtime explicitly.
         A chat that summarises on its own main model (``auxiliary.compression.main_model_providers`` /
-        ``main_model_when_larger``) takes the same main route.
+        ``main_model_when_larger``) takes the same main route, with ``auxiliary.compression.main_model``
+        (and ``digest_model`` for the chunk digests) naming a faster model of that provider when set; after
+        a fallback the chat's own model is used.
         A stall-fallback ``pinned`` route replaces the whole route: merged over the main runtime, the
         main api_key/base_url would ride into the fallback entry's call (to its host, or instead of it).
         The main route is complete even with empty fields: an authoritative task keeps compression
@@ -49,16 +52,18 @@ class SummaryDispatchMixin:
         if self.summary_model:
             call_kwargs["model"] = self.summary_model
             return
-        from agent.conversation_compression_route import summarises_on_main_model
+        from agent.conversation_compression_route import main_route_summary_model, summarises_on_main_model
 
-        if not getattr(self, "_summary_model_fallen_back", False) and not summarises_on_main_model(self):
+        fallen_back = getattr(self, "_summary_model_fallen_back", False)
+        if not fallen_back and not summarises_on_main_model(self):
             return
         from agent.auxiliary_task_config import authoritative_auxiliary_task
 
         call_kwargs["task"] = authoritative_auxiliary_task(call_kwargs.get("task") or "compression")
+        model = self.model if fallen_back else (main_route_summary_model(digest=digest) or self.model)
         for key, value in (
             ("provider", self.provider),
-            ("model", self.model),
+            ("model", model),
             ("base_url", self.base_url),
             ("api_key", self.api_key),
             ("api_mode", getattr(self, "api_mode", "")),

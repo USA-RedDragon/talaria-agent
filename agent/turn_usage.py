@@ -91,6 +91,28 @@ def note_response_reasoning_tokens(agent: Any, response: Any) -> None:
     )
 
 
+def _last_sampling_iteration(usage: Any) -> tuple[int, int] | None:
+    """``(prompt, cache_read)`` of the last ``message`` pass of an Anthropic ``usage.iterations`` list with
+    more than one pass, read from the usage itself or the ``native_usage`` a plugin route carries; else None."""
+    def _get(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    iterations = _get(usage, "iterations")
+    if not isinstance(iterations, (list, tuple)):
+        iterations = _get(_get(usage, "native_usage") or {}, "iterations")
+    if not isinstance(iterations, (list, tuple)):
+        return None
+    passes = [i for i in iterations if (_get(i, "type") or "message") == "message"]
+    if len(passes) < 2:
+        return None
+    last = passes[-1]
+    counts = [_get(last, key) for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    if not all(isinstance(c, int) or c is None for c in counts):
+        return None
+    prompt = sum(c or 0 for c in counts)
+    return (prompt, counts[1] or 0) if prompt > 0 else None
+
+
 def _loop_mod():
     """Lazy ``agent.conversation_loop`` import (avoids an import cycle)."""
     import agent.conversation_loop as _cl
@@ -184,6 +206,12 @@ def record_response_usage(
     # The canonical buckets follow the same split, so engines reading them never see cache_read > prompt.
     _initial_cached = getattr(response.usage, "initial_cached_tokens", 0) if context_prompt_tokens else None
     context_cache_read = _initial_cached if isinstance(_initial_cached, int) else None
+    if context_prompt_tokens is None:
+        # Anthropic server tools (web search, fetch) sample several times in one response and sum every
+        # pass into the top-level counts; the last pass's prompt is the context the next request replays.
+        _last_pass = _last_sampling_iteration(response.usage)
+        if _last_pass is not None:
+            context_prompt_tokens, context_cache_read = _last_pass
     # Canonical token + cache buckets for context engines; legacy keys stay for back-compat.
     usage_dict = {
         "prompt_tokens": context_prompt_tokens or prompt_tokens,

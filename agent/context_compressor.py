@@ -3518,8 +3518,11 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
     # Above this many chunks, chunks grow past the summary input budget instead of adding calls.
     _SUMMARY_MAX_CHUNKS = 24
-    # Chunk digests in flight at once; the compaction's total ceiling covers every call of the attempt.
-    _SUMMARY_CHUNK_CONCURRENCY = 4
+    # Chunk digests in flight at once: a ~1M-token chat's middle fits in one round of digests, so a compaction
+    # waits for one digest and the merge; the compaction's total ceiling covers every call of the attempt.
+    _SUMMARY_CHUNK_CONCURRENCY = 8
+    # Largest digest asked of one chunk: output length is what a digest call waits on.
+    _SUMMARY_DIGEST_MAX_CHARS = 12_000
 
     @classmethod
     def _summary_chunk_limit(cls, records: Sequence[str], separator: str = "\n\n") -> int:
@@ -3546,6 +3549,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         if records:
             chunks.append((start, len(records)))
         return chunks
+
+    @classmethod
+    def _digest_target_chars(cls, cap: int, parts: int) -> int:
+        return max(2_000, min(cap // (parts + 1), cls._SUMMARY_DIGEST_MAX_CHARS))
 
     def _summary_digest_prompt(self, content: str, part: int, parts: int, span: str, target_chars: int,
                                of_digests: bool) -> str:
@@ -3575,7 +3582,7 @@ MATERIAL:
             prompt = self._summary_digest_prompt(parts[index], index + 1, len(parts), spans[index], target_chars,
                                                  of_digests)
             with pin_summary_route(route):
-                reply = self._call_summary_llm([{"role": "user", "content": prompt}], prompt_started_at)
+                reply = self._call_summary_llm([{"role": "user", "content": prompt}], prompt_started_at, digest=True)
             return _redact_compaction_text(strip_think_blocks(None, reply).strip() or reply.strip())
 
         workers = max(1, min(self._SUMMARY_CHUNK_CONCURRENCY, len(parts)))
@@ -3644,7 +3651,7 @@ MATERIAL:
 
         labeled = _label(self._digest_summary_parts(
             [separator.join(display[s:e]) for s, e in chunks], [_span(s, e) for s, e in chunks],
-            max(2_000, cap // (len(chunks) + 1)), False, prompt_started_at,
+            self._digest_target_chars(cap, len(chunks)), False, prompt_started_at,
         ))
         while sum(map(len, labeled)) + len(separator) * (len(labeled) - 1) > cap:
             groups = self._plan_summary_chunks(labeled, separator)
@@ -3655,7 +3662,7 @@ MATERIAL:
             ranges = [(ranges[s][0], ranges[e - 1][1]) for s, e in groups]
             labeled = _label(self._digest_summary_parts(
                 [separator.join(labeled[s:e]) for s, e in groups], [_span(s, e) for s, e in ranges],
-                max(2_000, cap // (len(groups) + 1)), True, prompt_started_at,
+                self._digest_target_chars(cap, len(groups)), True, prompt_started_at,
             ))
         merged = separator.join(labeled)
         return (
@@ -3688,7 +3695,7 @@ MATERIAL:
         self.summary_model = ""  # empty = use main model
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
-    def _call_summary_llm(self, messages: list[dict[str, str]], prompt_started_at: float) -> str:
+    def _call_summary_llm(self, messages: list[dict[str, str]], prompt_started_at: float, digest: bool = False) -> str:
         """Issue one aux summary call; return validated content text.
         ``messages`` is the ``[system, user]`` pair from ``_build_summary_prompt`` (or one chunk digest's prompt).
         Raises RuntimeError for empty content or a length-truncated (PARTIAL) summary so the failure
@@ -3706,7 +3713,7 @@ MATERIAL:
             # (thinking models burn it on reasoning). Timeout comes from call_llm config.
         }
         # Pinned route (stall fallback) replaces task routing so the retry leaves the stalled backend.
-        self._apply_summary_route(call_kwargs, _pinned_summary_call_kwargs())
+        self._apply_summary_route(call_kwargs, _pinned_summary_call_kwargs(), digest=digest)
         # Compression is atomic: protect the in-flight summary call from a mid-turn gateway interrupt.
         # Without this, an incoming user message aborts the summary and compression falls back to a degraded
         # static marker, losing the real handoff (#23975). Re-entrant: a main-model retry (_generate_summary
