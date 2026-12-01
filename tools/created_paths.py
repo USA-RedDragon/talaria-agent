@@ -523,6 +523,20 @@ _DELETE_SCRIPT = ('p=$1; if [ -f "$p/.git" ]; then git -C "$p" worktree remove -
                   'if [ -L "$p" ] || [ -e "$p" ]; then echo STILL; else echo GONE; fi')
 
 
+NOT_PROVEN = "not proven created by this chat: no record that one of its agents made it, so it is not deleted"
+
+
+def _keep_refused(e: dict, why: str, me: str, data: dict, now: float) -> None:
+    """A path the delete refused stays on the Leftovers page with the reason, unless someone already decided it
+    (the user's keep) or a subagent that made it still runs (that wait ends by itself)."""
+    if e.get("user") == "keep" or why.startswith("a subagent that made it still runs"):
+        return
+    if isinstance(e.get("decision"), dict) and e["decision"].get("handed_over"):
+        return
+    e["decision"] = {"action": "keep", "reason": f"the delete was refused: {why}"[:300], "by": me, "time": now,
+                     "handed_over": True}
+
+
 def delete(agent: Any, paths: list[str]) -> dict:
     """Delete ``paths`` of the agent's own lane (its chat's own and its subagents', recorded as made by an agent
     of the chat) and record them as gone, in one step and without an approval card. Never a path of another
@@ -538,6 +552,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
     deleted: list[str] = []
     refused: dict[str, str] = {}
     unknown: list[str] = []
+    changed = False
     with _LOCK:
         data = load(key)
         finished = set(data.get("finished") or [])
@@ -547,6 +562,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
             e = index.get(p)
             if e is None or not in_lane(data, e, me):
                 unknown.append(p)
+                refused[p] = NOT_PROVEN
                 continue
             chain = lineage(data, str(e.get("by") or ""))
             why = ""
@@ -567,6 +583,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     why = f"it holds {held[0]['path']}, which is not in your lane"
             if why:
                 refused[p] = why
+                _keep_refused(e, why, me, data, now=time.time())
+                changed = True
                 continue
             try:
                 if p.startswith(VOLUME_PREFIX):
@@ -577,13 +595,17 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     code, out = run(f"set -- {_q(p)}; " + _DELETE_SCRIPT)
             except Exception as exc:
                 refused[p] = f"the delete failed: {exc}"
+                _keep_refused(e, refused[p], me, data, now=time.time())
+                changed = True
                 continue
             if code != 0 or "GONE" not in out:
                 refused[p] = "it is still there after the delete"
+                _keep_refused(e, refused[p], me, data, now=time.time())
+                changed = True
                 continue
             e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
             deleted.append(p)
-        if deleted:
+        if deleted or changed:
             _save(key, data)
     return {"ok": bool(deleted) and not refused and not unknown, "deleted": deleted, "refused": refused,
             "unknown": unknown}
@@ -739,10 +761,56 @@ def _resolve(word: str, cwd: Optional[str]) -> Optional[tuple[str, str]]:
         return "abs", posixpath.normpath(word)
     if cwd and posixpath.isabs(cwd):
         return "abs", posixpath.normpath(posixpath.join(cwd, word))
+    if cwd and cwd.startswith("~/"):  # a folder under $HOME, as ``cd ~/x`` leaves it
+        rest = posixpath.normpath(posixpath.join(cwd[2:], word))
+        return ("home", rest) if rest and rest != "." and not rest.startswith("..") else None
     return None
 
 
 _OPTS_WITH_VALUE = {"git": {"-b", "-B", "--reason", "--orphan"}, "mkdir": {"-m", "--mode"}}
+
+
+_CLONE_VALUE_OPTS = {
+    "git": {"-b", "--branch", "--depth", "-o", "--origin", "--reference", "--reference-if-able",
+            "--separate-git-dir", "-c", "--config", "-j", "--jobs", "--filter", "--template", "-u",
+            "--upload-pack", "--server-option", "--shallow-since", "--shallow-exclude", "--revision",
+            "--bundle-uri", "--ref-format"},
+    "gh": {"-u", "--upstream-remote-name"},
+}
+
+
+def _positionals(words: list[str], with_value: set) -> list[str]:
+    """The words that are not options (nor an option's value); everything after ``--`` is not read."""
+    out, skip = [], False
+    for w in words:
+        if w == "--":
+            break
+        if skip:
+            skip = False
+        elif w in with_value:
+            skip = True
+        elif not w.startswith("-"):
+            out.append(w)
+    return out
+
+
+def _clone_target(prog: str, rest: list[str], cwd: Optional[str], out: dict) -> bool:
+    """``git clone`` and ``gh repo clone``: the folder they make is the one named, else the repository's name.
+    True when the command is a clone (the generic ``-o`` rule then does not apply: ``git clone -o`` names the remote)."""
+    if prog == "git" and rest[:1] == ["clone"]:
+        pos = _positionals(rest[1:], _CLONE_VALUE_OPTS["git"])
+    elif prog == "gh" and rest[:2] == ["repo", "clone"]:
+        pos = _positionals(rest[2:], _CLONE_VALUE_OPTS["gh"])
+    else:
+        return False
+    dest = pos[1] if len(pos) >= 2 else ""
+    if not dest and pos:
+        dest = re.split(r"[/:]", pos[0].rstrip("/"))[-1]
+        dest = dest[:-4] if dest.endswith(".git") else dest
+    r = _resolve(dest, cwd) if dest and dest not in (".", "..") else None
+    if r:
+        out["paths"].append(r)
+    return True
 
 
 def command_candidates(command: str, cwd: Optional[str]) -> dict:
@@ -762,8 +830,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
             continue
         prog = posixpath.basename(words[0])
         args = words[1:]
+        gcwd = cwd
         if prog == "git":
-            gcwd = cwd
             while len(args) >= 2 and args[0] in ("-C", "-c", "--git-dir", "--work-tree"):
                 if args[0] == "-C":
                     r = _resolve(args[1], gcwd)
@@ -777,7 +845,7 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                     elif w in _OPTS_WITH_VALUE["git"]:
                         skip = True
                     elif not w.startswith("-"):
-                        r = _resolve(w, gcwd if gcwd and posixpath.isabs(gcwd) else cwd)
+                        r = _resolve(w, gcwd or cwd)
                         if r:
                             out["paths"].append(r)
                             out["parents"].append(r)
@@ -802,7 +870,7 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
             i += 1
         if prog == "cd" and len(rest) == 1:
             r = _resolve(rest[0], cwd)
-            cwd = r[1] if r and r[0] == "abs" else None
+            cwd = (r[1] if r[0] == "abs" else "~/" + r[1]) if r else None
             continue
         if prog == "mkdir":
             skip = False
@@ -834,6 +902,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
             names = [w for w in rest[2:] if not w.startswith("-")]
             if names and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", names[0]):
                 out["volumes"].append(names[0])
+        elif _clone_target(prog, rest, gcwd, out):
+            pass
         else:
             for j, w in enumerate(rest):
                 if w in ("-o", "--output") and j + 1 < len(rest):

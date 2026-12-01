@@ -1427,6 +1427,8 @@ def check_tool_provenance(tool_name: str, args: dict, task_id: str = "default") 
     that are not instruction, config or credential files, skip the review."""
     if tool_name in ("terminal", "execute_code"):
         return None
+    if tool_name == "leftovers":  # it deletes only what this chat provably made and refuses the rest at once
+        return None
     if approval_context._get_approval_mode() != "smart" or _yolo_active() or not _provenance_on():
         return None
     if _automode.is_read_only_call(tool_name, args):
