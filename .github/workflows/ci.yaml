@@ -67,4 +67,6 @@ jobs:
       # The test files the Talaria commits add or change, and the upstream tests of the code they
       # touch (.github/talaria-tests.txt). Each file runs in its own pytest process.
       - name: Tests
+        env:
+          WORKERS: "4"
         run: scripts/ci/run_talaria_tests.sh ${{ matrix.shard }}
