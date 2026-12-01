@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from tests.tools.test_delegate_child_wait import (  # noqa: F401  (fixtures)
+from tests.tools.test_delegate_child_wait import (
     _clean_state, _completions, _sid, seams,
 )
 from tests.tools.test_delegate_wait_wake import _finish, _start

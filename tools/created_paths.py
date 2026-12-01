@@ -832,7 +832,7 @@ def _clone_target(prog: str, rest: list[str], cwd: Optional[str], out: dict) -> 
     dest = pos[1] if len(pos) >= 2 else ""
     if not dest and pos:
         dest = re.split(r"[/:]", pos[0].rstrip("/"))[-1]
-        dest = dest[:-4] if dest.endswith(".git") else dest
+        dest = dest.removesuffix(".git")
     r = _resolve(dest, cwd) if dest and dest not in (".", "..") else None
     if r:
         out["paths"].append(r)

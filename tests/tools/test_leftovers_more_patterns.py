@@ -33,7 +33,7 @@ def A(chat="chat-1", subagent_id=None, parent=None):
 
 def bash(home: Path):
     def run(script: str):
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
                            env={**os.environ, "HOME": str(home)}, cwd=str(home))
         return p.returncode, p.stdout
     return run

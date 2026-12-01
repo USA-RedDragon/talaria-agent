@@ -27,7 +27,7 @@ def A(chat="chat-1", subagent_id=None, parent=None, goal=""):
 
 def bash(home: Path):
     def run(script: str):
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "HOME": str(home)})
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, env={**os.environ, "HOME": str(home)})
         return p.returncode, p.stdout
     return run
 
@@ -84,7 +84,7 @@ def test_a_subagent_deletes_what_its_own_child_made(home):
 
 
 def test_a_sibling_cannot_list_or_delete(home):
-    root, one, two = A(), A(subagent_id="sa-1"), A(subagent_id="sa-2")
+    _root, one, two = A(), A(subagent_id="sa-1"), A(subagent_id="sa-2")
     d = made(home, one, "one")
     cp.decide(one, [str(d)], "keep", "the output")
     cp.mark_finished(one)
@@ -247,7 +247,7 @@ def test_a_git_worktree_is_removed_with_its_registration(home):
     cp.record(root, [{"path": str(wt), "dir": True}], "terminal")
     assert tool(root, "delete", [str(wt)])["deleted"] == [str(wt)] and not wt.exists()
     assert str(wt) not in subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True,
-                                         text=True).stdout
+                                         text=True, check=True).stdout
 
 
 def test_the_tidy_review_is_an_injected_kind_and_names_the_items(home):
