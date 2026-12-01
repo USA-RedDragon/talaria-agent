@@ -685,7 +685,11 @@ def watch_todos(authority):
     import weakref
     from types import SimpleNamespace
     from tools import todo_durable
-    owner = weakref.ref(authority)
+    try:
+        owner = weakref.ref(authority)
+    except TypeError:  # a stand-in object without weakref support (tests): hold it
+        def owner():
+            return authority
 
     def listener(session_id, snapshot, origin):
         current = owner()
