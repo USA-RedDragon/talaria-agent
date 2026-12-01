@@ -40,6 +40,7 @@ class JobTable:
     made_dirs: dict = field(default_factory=dict)    # created dir -> True when the command proves it was new
     made_files: dict = field(default_factory=dict)   # file the tree wrote (write_file, a heredoc) -> True
     env: dict = field(default_factory=dict)          # variables the session's own commands exported
+    traced: set = field(default_factory=set)         # own paths a device's trace proved (tools/created_paths.py)
 
     def pids(self) -> dict:
         """PID -> process id, for the processes whose PID the harness recorded."""
@@ -312,13 +313,14 @@ def _merge_ledger(table: JobTable, agent) -> None:
 
 def _merge_created(table: JobTable, agent) -> None:
     """The paths the chat's agents created and that are not known to be gone (tools/created_paths.py): any of
-    them, or anything inside one, is the tree's own to delete."""
+    them, or anything inside one, is the tree's own to delete; a traced one also with ``sudo rm``."""
     try:
         from tools import created_paths
         for path, is_dir in created_paths.own_paths(agent).items():
             table.made_dirs[path] = True
             if not is_dir:
                 table.made_files[path] = True
+        table.traced |= created_paths.own_traced(agent)
     except Exception as exc:
         logger.debug("own jobs: created paths unreadable: %s", exc)
 
@@ -726,8 +728,9 @@ def _tool_pids(prog: str, args: list[str]) -> list[int] | None:
     return pids or None
 
 
-def _rm_targets(command: str, table: JobTable, workdir) -> list[str] | None:
-    """The absolute paths of a command made only of ``rm -r[f]`` (no globs) and harmless steps, else None."""
+def _rm_targets(command: str, table: JobTable, workdir, sudo: set | None = None) -> list[str] | None:
+    """The absolute paths of a command made only of ``rm -r[f]`` (no globs) and harmless steps, else None. An
+    ``rm`` behind a bare ``sudo`` or ``sudo -n`` counts too; its paths are added to ``sudo``."""
     from tools.approval_automode import is_read_only_command
     if not isinstance(command, str) or not command.strip() or _SHELL_META.search(_HARMLESS_REDIRECT.sub(" ", command)):
         return None
@@ -741,6 +744,12 @@ def _rm_targets(command: str, table: JobTable, workdir) -> list[str] | None:
         if op == "|":
             return None
         words = list(seg)
+        as_root = False
+        if words[0] == "sudo":
+            words = words[2:] if words[1:2] == ["-n"] else words[1:]
+            as_root = True
+            if not words or os.path.basename(words[0]) != "rm":
+                return None
         if os.path.basename(words[0]) != "rm":
             if os.path.basename(words[0]) in ("true", ":") or is_read_only_command(shlex.join(words)):
                 continue
@@ -769,6 +778,8 @@ def _rm_targets(command: str, table: JobTable, workdir) -> list[str] | None:
             if path is None:
                 return None
             out.append(path)
+            if as_root and sudo is not None:
+                sudo.add(path)
     return out or None
 
 
@@ -781,6 +792,12 @@ def _protected(path: str, provable: bool) -> bool:
     if not provable and os.path.dirname(path) in ("/", home):
         return True
     return os.path.exists(os.path.join(path, ".git"))
+
+
+def _own_traced(path: str, table: JobTable) -> bool:
+    """True when ``path`` is one of the tree's own directories and lies in a path a device's trace proved it
+    created: the only paths the tree may delete with ``sudo rm`` without a card."""
+    return _own_dir(path, table) and any(path == t or path.startswith(t.rstrip("/") + "/") for t in table.traced)
 
 
 def _own_dir(path: str, table: JobTable) -> bool:
@@ -907,14 +924,19 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
                             + (" is" if len(missing) == 1 else " are")
                             + " not a process this agent or its subagents started in this session")
         probe = job_table(agent, messages)
-        targets = _rm_targets(command, probe, args.get("workdir"))
+        sudo: set = set()
+        targets = _rm_targets(command, probe, args.get("workdir"), sudo)
         if targets is None:
             return None
-        if not all(_own_dir(t, probe) for t in targets):
+
+        def own(t: str, table: JobTable) -> bool:
+            return _own_traced(t, table) if t in sudo else _own_dir(t, table)
+
+        if not all(own(t, probe) for t in targets):
             probe = job_table(agent, messages, root=True)
-        foreign = [t for t in targets if not _own_dir(t, probe)]
+        foreign = [t for t in targets if not own(t, probe)]
         if not foreign:
             return JobCheck(True, [{"path": t} for t in targets])
         return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
-                        "created in this session")
+                        "created in this session" + (" that a trace proved" if set(foreign) & sudo else ""))
     return None

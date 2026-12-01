@@ -4,14 +4,21 @@ A path is recorded for a chat only with evidence that one of its own agents made
 exist before:
 
 * the file tools (``write_file``, ``patch``): the top-most folder or file a write created, probed before it ran;
+* a trace (source ``trace``, the strongest): a Talaria device with the talaria-fstrack helper traces the files
+  the command's own processes created and puts the top-most ones in the result (``result["trace"]`` and the
+  ``created_paths`` items with source ``trace``). A traced path is recorded when its parent is $HOME, ~/.cache,
+  ~/Projects or the chat's folder, or when the command's words name it or a path inside it; deeper ones are
+  tools' caches. It keeps its ``uid`` and ``sudo`` (root-owned: the ``leftovers`` tool never deletes it, the
+  agent runs ``sudo rm -rf -- <path>`` itself, with no approval card);
 * known command patterns (``mkdir``, ``git worktree add``, ``-o``/``--output``, ``>`` redirects, ``mktemp``,
-  ``docker volume create``): a path the command's own words name, absent before it ran and present after it
-  succeeded. Only ``mkdir -p`` and ``git worktree add`` make parent folders, so only they record a new parent,
-  and only while it holds nothing but the way to the target.
+  ``docker volume create``), only for a command that was not traced (or whose trace lost events): a path the
+  command's own words name, absent before it ran and present after it succeeded. Only ``mkdir -p`` and ``git
+  worktree add`` make parent folders, so only they record a new parent, and only while it holds nothing but the
+  way to the target.
 
-Timing is never evidence: a Talaria device's report of the paths that appeared while a command ran
-(``created_paths``, devices v0.32.18 to v0.32.23) is ignored, because inotify names no process and the report held
-other chats', the user's and builds' files. Records from it are dropped when read (``purge_unproven``).
+Timing is never evidence: a Talaria device's report of the paths that appeared while a command ran (inotify,
+devices v0.32.18 to v0.32.23) is ignored, because inotify names no process and the report held other chats',
+the user's and builds' files. Records from it are dropped when read (``purge_unproven``).
 
 Each entry keeps the path, which chat or subagent created it, the tool or command, the time, the size and
 whether it still exists. Before an agent reports done it is shown what it created that still exists
@@ -234,13 +241,14 @@ def _valid_path(path: Any) -> bool:
 
 
 _FILE_TOOLS = ("write_file", "patch")
-SOURCES = ("file_tool", "command")
+SOURCES = ("file_tool", "command", "trace")
 
 
-def record(agent: Any, items: Iterable[dict], tool: str, command: str = "") -> list[dict]:
-    """Add the paths in ``items`` (``{"path", "dir", "size", "exact"}``) as created by ``agent``. A path the chat
-    already holds keeps its first creator; one recorded as gone is recorded again. Returns the new entries. Only
-    the file tools and ``record_command`` call it, each with its own evidence."""
+def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", source: str = "") -> list[dict]:
+    """Add the paths in ``items`` (``{"path", "dir", "size", "exact"}``, and ``uid`` and ``sudo`` for a trace) as
+    created by ``agent``. A path the chat already holds keeps its first creator; one recorded as gone is recorded
+    again. Returns the new entries. Only the file tools and ``record_command`` call it, each with its own
+    evidence; ``source`` is ``trace`` for a traced path."""
     key = chat_key(agent)
     if not key:
         return []
@@ -263,13 +271,17 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "") -> l
                 "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
                 "dir": item.get("dir") is True, "exists": True, "checked": now,
                 "exact": item.get("exact", True) is not False,
-                "source": "file_tool" if tool in _FILE_TOOLS else "command",
+                "source": source or ("file_tool" if tool in _FILE_TOOLS else "command"),
             }
+            if entry["source"] == "trace":
+                entry["uid"], entry["sudo"] = _trace_uid(item.get("uid")), item.get("sudo") is True
             old = index.get(path)
             if old is not None and old.get("exists", True):
                 if entry["exact"] and not old.get("exact", True):
                     old["exact"] = True
                 old["size"] = max(int(old.get("size") or 0), entry["size"])
+                if entry["source"] == "trace":
+                    old.update(source="trace", uid=entry["uid"], sudo=entry["sudo"] or old.get("sudo") is True)
                 continue
             for p in [p for p in index if _within(p, path) and p != path]:
                 del index[p]
@@ -289,6 +301,10 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "") -> l
         data["entries"] = entries
         _save(key, data)
     return added
+
+
+def _trace_uid(uid: Any) -> int:
+    return uid if isinstance(uid, int) and not isinstance(uid, bool) and uid >= 0 else -1
 
 
 def _within(path: str, parent: str) -> bool:
@@ -313,6 +329,13 @@ def own_paths(agent: Any) -> dict[str, bool]:
     return {e["path"]: bool(e.get("dir")) for e in data["entries"]
             if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
             and e.get("source") in SOURCES and e.get("exists", True)}
+
+
+def own_traced(agent: Any) -> set[str]:
+    """The chat's own paths that a device's trace proved its agents created (and may be root-owned)."""
+    data = load(chat_key(agent))
+    return {e["path"] for e in data["entries"] if isinstance(e, dict) and e.get("source") == "trace"
+            and _valid_path(e.get("path")) and e.get("exists", True)}
 
 
 def _running_subagents() -> set[str]:
@@ -567,7 +590,9 @@ def delete(agent: Any, paths: list[str]) -> dict:
     """Delete ``paths`` of the agent's own lane (its chat's own and its subagents', recorded as made by an agent
     of the chat) and record them as gone, in one step and without an approval card. Never a path of another
     lane or chat, one the user kept, one a live subagent still works in, one that was only reported along with
-    other paths, a path that holds another lane's item, nor $HOME and the folders above it."""
+    other paths, a path that holds another lane's item, nor $HOME and the folders above it. A root-owned traced
+    path (``sudo``, or uid 0 on a backend that is not root) is refused without a decision: the tool never runs
+    sudo; the agent runs ``sudo rm -rf -- <path>`` itself or hands it over."""
     key, me = chat_key(agent), creator_id(agent)
     run = agent_run(agent)
     if run is None:
@@ -575,6 +600,17 @@ def delete(agent: Any, paths: list[str]) -> dict:
     wanted = list(dict.fromkeys(posixpath.normpath(p) if p.startswith("/") else p
                                 for p in paths if isinstance(p, str) and p))
     home = _home(run)
+    uid: list = []
+
+    def backend_uid() -> Optional[int]:
+        if not uid:
+            try:
+                code, out = run("id -u")
+                uid.append(int(out.strip()) if code == 0 else None)
+            except Exception:
+                uid.append(None)
+        return uid[0]
+
     deleted: list[str] = []
     refused: dict[str, str] = {}
     unknown: list[str] = []
@@ -607,6 +643,11 @@ def delete(agent: Any, paths: list[str]) -> dict:
                         and not in_lane(data, o, me)]
                 if held:
                     why = f"it holds {held[0]['path']}, which is not in your lane"
+                elif e.get("sudo") is True or (e.get("uid") == 0 and backend_uid() != 0):
+                    # Never sudo here, and no keep: it stays undecided until the agent deletes or hands it over.
+                    refused[p] = (f"root-owned, needs sudo: run `sudo rm -rf -- {_q(p)}` yourself (your own path, "
+                                  "no approval card), or hand it over")
+                    continue
             if why:
                 refused[p] = why
                 _keep_refused(e, why, me, data, now=time.time())
@@ -970,6 +1011,8 @@ class CommandProbe:
 
     def __init__(self, command: str, cwd: Optional[str], run: Run, bound: Optional[str]):
         self.cands = command_candidates(command, cwd)
+        self.command = command
+        self.cwd = cwd
         self.run = run
         self.bound = bound
         self.home = ""
@@ -1041,11 +1084,79 @@ class CommandProbe:
         return items
 
 
+MAX_TRACE_ITEMS = 500
+
+
+def _trace_roots(home: str, bound: Optional[str]) -> set[str]:
+    """The folders whose new children a trace records without the command naming them."""
+    roots: set[str] = set()
+    home = posixpath.normpath(home) if home and posixpath.isabs(home) else ""
+    if home:
+        roots |= {home, posixpath.join(home, ".cache"), posixpath.join(home, "Projects")}
+    bound = posixpath.normpath(bound) if bound and posixpath.isabs(bound) else ""
+    if bound and bound not in _PROTECTED and bound != home and not (home and _within(home, bound)):
+        roots.add(bound)
+    return roots
+
+
+def _word_paths(command: str, cwd: Optional[str]) -> list[tuple[str, str]]:
+    """Every word of ``command`` that reads as a path (an option's ``=value`` too), resolved like
+    ``command_candidates`` resolves its targets."""
+    out = []
+    for words in _words(command or "") or []:
+        for w in words:
+            w = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+            if w and not w.startswith("-"):
+                r = _resolve(w, cwd)
+                if r:
+                    out.append(r)
+    return out
+
+
+def traced_items(result: dict, probe: CommandProbe) -> list[dict]:
+    """The traced top-most paths of ``result`` worth recording: the parent is $HOME, ~/.cache, ~/Projects or the
+    chat's folder, or the command's own words name the path or a path inside it. Anything deeper that nothing
+    names (a file in a tool's cache) is left out."""
+    raw = result.get("created_paths")
+    if not isinstance(raw, list):
+        return []
+    home = probe.home or _home(probe.run)
+    roots = _trace_roots(home, probe.bound)
+    named = [p if kind == "abs" else (posixpath.join(home, p) if home else "")
+             for kind, p in probe.cands["paths"] + _word_paths(probe.command, probe.cwd)]
+    named = [p for p in named if p]
+    out = []
+    for item in raw[:MAX_TRACE_ITEMS]:
+        if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
+            continue
+        path = posixpath.normpath(item["path"])
+        if posixpath.dirname(path) in roots or any(_within(n, path) for n in named):
+            size = item.get("size")
+            out.append({"path": path, "dir": item.get("dir") is True, "exact": True,
+                        "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
+                        "uid": _trace_uid(item.get("uid")), "sudo": item.get("sudo") is True})
+    return out
+
+
 def record_command(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
-    """After a foreground terminal command: what the command's own words proved it created. A device's report of
-    what appeared while it ran (``result["created_paths"]``) is never used: it names no process."""
+    """After a foreground terminal command: what a trace of it, or else its own words, proved it created. With a
+    trace (``result["trace"]``) only its items count, even for a command that failed; the command patterns are
+    the fallback for a command that was not traced, or whose trace may miss paths (lost or incomplete). A
+    device's inotify report of what appeared while it ran is never used: it names no process."""
     if agent is None or not isinstance(result, dict) or probe is None:
         return
+    trace = result.get("trace")
+    if isinstance(trace, dict):
+        found = traced_items(result, probe)
+        if found:
+            record(agent, found, "terminal", command, source="trace")
+        lost = trace.get("lost")
+        if trace.get("incomplete") is not True and not (isinstance(lost, int) and not isinstance(lost, bool)
+                                                        and lost > 0):
+            ok = result.get("returncode", result.get("exit_code")) == 0
+            if ok and probe.volumes:  # docker's daemon makes a volume, not the command's processes
+                _record_volumes(agent, [{"path": f"{VOLUME_PREFIX}{v}"} for v in probe.volumes], command)
+            return
     items = probe.after(result)
     volumes = [i for i in items if i["path"].startswith(VOLUME_PREFIX)]
     items = [i for i in items if not i["path"].startswith(VOLUME_PREFIX)]
@@ -1152,8 +1263,9 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
             dby = str(d.get("by") or "")
             who_kept = "you" if dby == me else ((names or {}).get(dby) or "a subagent")
             what += f'; kept by {who_kept[:60]} {_age(d.get("time"))} ago: "{str(d.get("reason") or "")[:120]}"'
+        root = "; root-owned: delete it with sudo rm -rf yourself" if e.get("sudo") is True else ""
         lines.append(f"- {e['path']}{'/' if e.get('dir') else ''} ({human_size(e.get('size') or 0)}, "
-                     f"{_age(e.get('time'))} ago{who}; {what})")
+                     f"{_age(e.get('time'))} ago{who}; {what}{root})")
     if len(items) > MAX_NOTICE_ITEMS:
         lines.append(f"- and {len(items) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
     return "\n".join(lines)
@@ -1214,6 +1326,8 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
             row["creator"] = "this chat" if row["by"] == key else row["by"]
             row["mine"] = row["by"] == me
             row["age"] = _age(e.get("time"))
+            if e.get("sudo") is True:
+                row["sudo"] = True
             rows.append(row)
         rows.sort(key=lambda r: -(r.get("size") or 0))
         return json.dumps({"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}, ensure_ascii=False)
@@ -1235,8 +1349,10 @@ LEFTOVERS_SCHEMA = {
     "description": (
         "List, decide and delete the files your lane created. That is yours and every subagent's below you, "
         "finished or not, never a sibling's, a parent's or another chat's. They come from write_file, patch, and the "
-        "paths a terminal command named and made (mkdir, git worktree add, -o, >, mktemp) under ~/.cache, "
-        "~/Projects, $HOME or the chat's folder. Before you "
+        "paths a terminal command named and made (mkdir, git worktree add, -o, >, mktemp) or that the device's "
+        "talaria-fstrack helper traced it creating, under ~/.cache, ~/Projects, $HOME or the chat's folder. An "
+        "item with sudo: true is root-owned: delete it yourself with sudo rm -rf -- <path> (no approval card) or "
+        "hand it over. Before you "
         "report done, delete what you no longer need (action delete: no approval card, one step), and decide the "
         "rest: keep (the work product; give a one-line reason) or hand_over (kept for the user to look at on their "
         "Leftovers page when they want; nothing is shown in the chat; say what it is). keep, hand_over and delete "

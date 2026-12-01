@@ -1000,6 +1000,7 @@ tests/tools/test_connectors_tool.py
 tests/tools/test_created_paths.py
 tests/tools/test_created_paths_approval.py
 tests/tools/test_created_paths_no_leak.py
+tests/tools/test_created_paths_trace.py
 tests/tools/test_cron_approval_mode.py
 tests/tools/test_cron_run_notice_own_output.py
 tests/tools/test_cron_run_notice_usage.py
