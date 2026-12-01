@@ -205,11 +205,12 @@ def test_released_wait_of_a_child_keeps_the_job_watched_and_tells_the_truth(seam
 def test_released_wait_of_a_top_level_agent_keeps_the_promise_of_a_notification(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     session = process_registry.spawn_local("sleep 30", task_id="top-task", owner_task_id="top-task")
+    session.notify_on_complete = True
     try:
         interrupt_mod.request_yield(threading.current_thread().ident)
         result = json.loads(_handle_process({"action": "wait", "session_id": session.id, "timeout": 5},
                                             task_id="top-task"))
-        assert result["status"] == "interrupted" and "you will be notified on exit" in result["note"]
+        assert result["status"] == "interrupted" and "you are notified when it exits" in result["note"]
     finally:
         process_registry.kill_process(session.id)
 

@@ -6,6 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import contextlib
 import logging
 import threading
+import time
 from typing import Optional
 
 from agent.interrupt_compat import request_hard_interrupt
@@ -95,18 +96,19 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 
 
 def _part(part) -> tuple:
-    """``(ticket, text, authorship)`` of a buffered part (a pair from an older writer has no authorship)."""
-    return (part[0], part[1], part[2] if len(part) > 2 else None)
+    """``(ticket, text, authorship, info)`` of a buffered part (a pair from an older writer has no authorship; ``info``
+    is ``{"at": epoch seconds it arrived, "submission_id": the client's id for it}``, each key optional)."""
+    return (part[0], part[1], part[2] if len(part) > 2 else None, dict(part[3]) if len(part) > 3 and part[3] else {})
 
 
 def _steer_parts(agent) -> list:
-    """The buffered steers as ``(ticket, text, authorship)`` triples; ``_pending_steer`` is their newline join.
+    """The buffered steers as ``(ticket, text, authorship, info)`` tuples; ``_pending_steer`` is their newline join.
     A ticket names one submission (a gateway transfer); authorship (agent/authorship.py) who wrote the text. A
     buffer another writer set directly is one ticketless part of unknown authorship."""
     pending = _ic_slot(agent, "_pending_steer_lock", "_pending_steer")
     parts = [_part(p) for p in vars(agent).get("_pending_steer_parts") or []]
     if "\n".join(p[1] for p in parts) != (pending or ""):
-        return [(None, pending, None)] if pending else []
+        return [(None, pending, None, {})] if pending else []
     return parts
 
 
@@ -124,7 +126,7 @@ def drained_steer_authorship(agent, steer_text: str) -> Optional[dict]:
     if drained != steer_text or not parts:
         return None
     typed_parts, kinds, unknown = [], set(), False
-    for _ticket, text, authorship in (_part(p) for p in parts):
+    for _ticket, text, authorship, _info in (_part(p) for p in parts):
         found = A.normalize(authorship)
         if found is None:
             unknown = True
@@ -139,6 +141,15 @@ def drained_steer_authorship(agent, steer_text: str) -> Optional[dict]:
     return A.injected(kinds.pop() if len(kinds) == 1 else A.NOTE)
 
 
+def drained_steer_parts(agent, steer_text: str) -> list:
+    """The ``(ticket, text, authorship, info)`` parts that make up *steer_text*, what the last drain returned
+    (empty when it was another text)."""
+    drained, parts = vars(agent).get("_steer_last_drain", (None, None)) if hasattr(agent, "__dict__") else (None, None)
+    if drained != steer_text or not parts:
+        return []
+    return [_part(p) for p in parts]
+
+
 def _steer_fates(agent) -> dict:
     """``{ticket: consumed}`` for ticketed steers that left the buffer: True when a drain handed the text
     to the turn, False when it was dropped unread. ``withdraw_steer`` reads each one once."""
@@ -151,7 +162,7 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).pop("_steer_last_drain", (None, None))
         if drained != steer_text or not parts:
-            parts = [(None, steer_text, None)]
+            parts = [(None, steer_text, None, {})]
         for ticket, *_ in parts:
             _steer_fates(agent).pop(ticket, None)
         _set_steer_parts(agent, _steer_parts(agent) + parts)
@@ -296,6 +307,8 @@ class InterruptControlMixin:
                 _fence(), when_in_flight=False, failure_log="Compression hard-cancel fence admission failed"
             )
             self._pending_redirect = None
+        if hard_cancel:
+            self._withdraw_steers_for_stop()
 
         # Codex watches a private interrupt event rather than Hermes' per-thread flag.
         _request_interrupt = _ic_codex_method(self, "request_interrupt")
@@ -339,6 +352,30 @@ class InterruptControlMixin:
             print("\n⚡ Interrupt requested" + (f": '{message[:40]}...'" if message and len(message) > 40 else f": '{message}'" if message else ""))
         return True
 
+    def _withdraw_steers_for_stop(self) -> None:
+        """A Stop takes back every steer no drain has read, in the same step that publishes it: none is delivered
+        later, and ``take_withdrawn_steers`` returns them to whoever sent them. A ticketed one reads unconsumed to
+        ``withdraw_steer``."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            parts = _steer_parts(self)
+            for ticket, *_ in parts:
+                if ticket is not None:
+                    _steer_fates(self)[ticket] = False
+            _set_steer_parts(self, [])
+            withdrawn = vars(self).get("_withdrawn_steers") or []
+            self._withdrawn_steers = withdrawn + [
+                {"ticket": ticket, "submission_id": info.get("submission_id"), "text": text, "at": info.get("at"),
+                 "authorship": authorship}
+                for ticket, text, authorship, info in parts
+            ]
+
+    def take_withdrawn_steers(self) -> list:
+        """The steers a Stop took back since the last call, oldest first (each ``{ticket, submission_id, text, at,
+        authorship}``)."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            withdrawn, self._withdrawn_steers = vars(self).get("_withdrawn_steers") or [], []
+        return withdrawn
+
     def hard_interrupt(self, message: Optional[str] = None, *, tool_reason: Optional[str] = None) -> None:
         """Explicit stop preserving the ``interrupt()`` ABI (frontends feature-detect this and fall back to
         legacy ``interrupt()`` for third-party agents). Bypasses dynamic dispatch: legacy subclasses may
@@ -378,18 +415,29 @@ class InterruptControlMixin:
                 _set_steer_parts(self, [])
         return True
 
-    def steer(self, text: str, *, ticket=None, authorship=None) -> bool:
+    def steer(self, text: str, *, ticket=None, authorship=None, submission_id=None, yield_tools: bool = True) -> bool:
         """Queue user text for delivery as its own user row after the current tool batch finishes (no
-        interrupt); multiple calls concatenate with newlines. Returns False for empty text. ``ticket``
-        names the submission, so ``withdraw_steer`` can settle exactly it, whatever text others carry.
-        ``authorship`` (agent/authorship.py): who wrote *text*; the row it becomes carries it."""
+        interrupt); steers that arrive before that batch ends are delivered together, in order, each with the
+        time it arrived. Returns False for empty text, or once a Stop is pending (the text then belongs to the
+        next turn). ``ticket`` names the submission, so ``withdraw_steer`` can settle exactly it, whatever text
+        others carry; ``submission_id`` is the client's own id for it. ``authorship`` (agent/authorship.py): who
+        wrote *text*; the row it becomes carries it. A tool that runs a long foreground wait is asked to yield
+        (``request_tool_yield``) so the text is read now, not when the wait ends; ``yield_tools=False`` is for
+        text that can wait for the tool."""
         if not text or not text.strip():
             return False
+        if getattr(self, "_hard_interrupt_requested", None) is not None and self._hard_interrupt_requested.is_set():
+            return False
         cleaned = text.strip()
+        info = {"at": time.time()}
+        if submission_id:
+            info["submission_id"] = submission_id
         with _ic_lock(self, "_pending_steer_lock"):
-            _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned, authorship)])
+            _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned, authorship, info)])
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
         self._turn_user_intervened = True
+        if yield_tools:
+            self.request_tool_yield()
         return True
 
     def request_tool_yield(self, tool_call_id: Optional[str] = None) -> int:
@@ -448,10 +496,7 @@ class InterruptControlMixin:
         # `sleep` poller, a build), so ask the tool workers to YIELD: terminal hands the live
         # process to the background registry and returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
-            accepted = self.steer(cleaned, authorship=typed())
-            if accepted:
-                self.request_tool_yield()
-            return accepted
+            return self.steer(cleaned, authorship=typed())
 
         _model_active = getattr(self, "_model_request_active", None)
         with _ic_lock(self, "_pending_redirect_lock"):

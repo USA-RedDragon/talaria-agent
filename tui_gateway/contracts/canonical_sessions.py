@@ -77,6 +77,17 @@ class CanonicalResumeParams(ProfileParams):
     display_projection: bool = False
 
 
+class CanonicalWithdrawnInput(Result):
+    """An input a Stop took back before the turn read it: it is never delivered; the client returns it to its
+    composer. ``steer`` was handed to the running turn, ``queued`` waited behind it."""
+
+    kind: Literal['steer', 'queued']
+    admission_id: str | None = None
+    submission_id: str | None = None
+    text: str
+    at: float | None = None
+
+
 class CanonicalSessionHandle(Result):
     ref: CanonicalSessionRef
     instance_id: str
@@ -84,6 +95,8 @@ class CanonicalSessionHandle(Result):
     revision: int
     execution_generation: int
     execution_state: Literal['idle', 'running', 'waiting', 'unknown', 'terminal']
+    # Only ``session.interrupt`` answers it: the inputs the Stop withdrew, oldest first.
+    withdrawn_inputs: list[CanonicalWithdrawnInput] | None = None
 
 
 class CanonicalAuthorship(Result):

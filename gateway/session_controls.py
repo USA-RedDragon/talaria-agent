@@ -1022,7 +1022,9 @@ class AuthorityConnection:
         from gateway.session_managed_worker import interrupt_managed
         if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
             return asdict(self.authority._handle(ref))
-        return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation')))
+        handle, withdrawn = await self.authority.interrupt_withdrawing(
+            self.actor, ref, params.get('execution_generation'), withdraw_queued=True)
+        return {**asdict(handle), 'withdrawn_inputs': withdrawn}
 
     def _resolve_response(self, frame):
         from gateway.session_presence import seen

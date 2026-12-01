@@ -14,7 +14,7 @@ import json
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
-from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input
+from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT, STEERING, WITHDRAWN, admission_fingerprint, retry_input
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, FenceStale, ProofRejected, StaleFenceKind, UnknownExecution
 from session_rules.results import compact_result
@@ -206,6 +206,10 @@ def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outc
     its text reached the claim's agent (``transfers[id]``) and the claim completed; a delivered text
     under any other ending is ``interrupted`` (never replayed); an undelivered one is queued again."""
     for admission_id, delivered in (transfers or {}).items():
+        if delivered == WITHDRAWN:
+            conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE admission_id=? AND status='terminal' "
+                         "AND outcome=? AND owner_epoch=? AND generation=?", (admission_id, STEERING, epoch, generation))
+            continue
         if not delivered:
             _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
             continue

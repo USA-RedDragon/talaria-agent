@@ -26,7 +26,7 @@ from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
-from persistence.authority.vocabulary import STEERING
+from persistence.authority.vocabulary import STEERING, WITHDRAWN
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
 
 logger = logging.getLogger(__name__)
@@ -994,6 +994,14 @@ class SessionAuthority:
         return self._receipt(row)
 
     async def interrupt(self, actor, ref, generation):
+        return (await self.interrupt_withdrawing(actor, ref, generation))[0]
+
+    async def interrupt_withdrawing(self, actor, ref, generation, *, withdraw_queued=False):
+        """Stop the running turn: ``(handle, withdrawn)``. Every steer the turn has not read is taken back in the
+        same step (``withdrawn``, each ``{kind: 'steer', admission_id, submission_id, text, at}``) and settles
+        cancelled, never queued again. With ``withdraw_queued`` each admission still queued for the session is
+        cancelled first and listed too (``kind: 'queued'``): the client returns them all to its composer, and
+        none runs later."""
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1001,7 +1009,10 @@ class SessionAuthority:
         from gateway import turn_carry
         if turn_carry.forward_interrupt(self, ref, generation):
             # gateway.restart_turn_handoff_per_turn: the previous gateway still runs this turn; the Stop goes there.
-            return handle
+            return handle, []
+        withdrawn = await self._withdraw_queued(actor, ref) if withdraw_queued and handle.execution_state == 'running' else []
+        if withdrawn and self._handle(ref).execution_generation != generation:
+            return self._handle(ref), withdrawn  # the turn ended on its own while the queue was withdrawn
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
@@ -1027,7 +1038,45 @@ class SessionAuthority:
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
-        return self._handle(ref)
+            withdrawn = self._mark_withdrawn_steers(ref, generation, agent) + withdrawn
+        else:
+            _, latched = self.pending_steers.pop(ref.session_id, (None, ()))
+            withdrawn = [{'kind': 'steer', 'admission_id': None, 'submission_id': None, 'text': text, 'at': None}
+                         for text in latched] + withdrawn
+        return self._handle(ref), withdrawn
+
+    def _mark_withdrawn_steers(self, ref, generation, agent):
+        """The steers the Stop took back from *agent* (no await since it was called: no settlement reads them
+        between): a transfer among them settles cancelled instead of going back to its queue."""
+        take = getattr(agent, 'take_withdrawn_steers', None)
+        taken = take() if callable(take) else []
+        live = self.sessions[ref.session_id]
+        with live.event_stream.lock:
+            entry = self.steer_transfers.get(ref.session_id)
+            transfers = entry[1] if entry is not None and entry[0] == generation else {}
+            for item in taken:
+                if item.get('ticket') in transfers:
+                    transfers[item['ticket']] = WITHDRAWN
+        return [{'kind': 'steer', 'admission_id': item.get('ticket'), 'submission_id': item.get('submission_id'),
+                 'text': item['text'], 'at': item.get('at')} for item in taken]
+
+    async def _withdraw_queued(self, actor, ref):
+        withdrawn = []
+        live = self.sessions[ref.session_id]
+        with live.event_stream.lock:
+            queued = [row for row in self._pending_rows(ref) if row['status'] == 'queued']
+        for row in queued:
+            try:
+                await self.cancel_queued(actor, ref, row['admission_id'])
+            except AuthorityRefusal:
+                continue
+            payload = row['payload']
+            text = payload.get('text')
+            if text is None:
+                text = payload.get('native_text_v1', {}).get('event', {}).get('text', '')
+            withdrawn.append({'kind': 'queued', 'admission_id': row['admission_id'], 'submission_id': row['request_id'],
+                              'text': text, 'at': None})
+        return withdrawn
 
     def _classic_turn_holds(self, route):
         """The route's running slot is held by a turn this FIFO did not claim (the drain is serial:

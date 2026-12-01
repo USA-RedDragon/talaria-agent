@@ -98,7 +98,7 @@ def steer_transfers(authority, session_id, generation):
     if adopted_generation != generation:
         agent = None
     for admission_id, delivered in entry[1].items():
-        if delivered and agent is not None and _withdraw(agent, admission_id):
+        if delivered is True and agent is not None and _withdraw(agent, admission_id):
             entry[1][admission_id] = False
     return dict(entry[1])
 
@@ -138,7 +138,7 @@ def _receiving_agent(authority, session_id, generation):
     return agent
 
 
-def _deliver(authority, session_id, generation, agent, admission_id, text, authorship=None):
+def _deliver(authority, session_id, generation, agent, admission_id, text, authorship=None, submission_id=None):
     """Hand the committed text to the claim's agent; the caller holds the stream lock. False once the
     claim stopped executing (its settlement then decides the row) or its agent refused the text."""
     entry = authority.steer_transfers.get(session_id)
@@ -150,8 +150,9 @@ def _deliver(authority, session_id, generation, agent, admission_id, text, autho
         ticketed = callable(getattr(agent, 'withdraw_steer', None))
         from agent.authorship import UNATTRIBUTED, call_steer, injected
         authorship = authorship or injected(UNATTRIBUTED)
-        entry[1][admission_id] = bool(call_steer(agent.steer, text, authorship, ticket=admission_id) if ticketed
-                                      else call_steer(agent.steer, text, authorship))
+        entry[1][admission_id] = bool(
+            call_steer(agent.steer, text, authorship, ticket=admission_id, submission_id=submission_id) if ticketed
+            else call_steer(agent.steer, text, authorship))
     return entry[1][admission_id]
 
 
@@ -167,7 +168,7 @@ async def steer_queued(connection, ref, params):
                 agent = _receiving_agent(authority, ref.session_id, row['generation'])
                 if agent is not None:
                     _deliver(authority, ref.session_id, row['generation'], agent, admission_id, row['payload']['text'],
-                             admission_authorship(row))
+                             admission_authorship(row), row['request_id'])
         return asdict(receipt)  # an exact retry replays the committed transfer
     if receipt.status != 'queued':
         raise AuthorityRefusal('admission_started')
@@ -201,7 +202,7 @@ async def steer_queued(connection, ref, params):
     if fresh:
         with live.event_stream.lock:
             delivered = _deliver(authority, session_id, generation, agent, admission_id, text,
-                                 admission_authorship(row))
+                                 admission_authorship(row), row['request_id'])
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,

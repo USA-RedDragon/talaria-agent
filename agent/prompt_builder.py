@@ -607,10 +607,44 @@ def steer_user_row(steer_text: str, authorship: Optional[dict[str, Any]] = None)
     return row
 
 
+def combined_steer_text(parts: list) -> str:
+    """One block for several steers that arrived before the same step: each message in arrival order, under its
+    own number and the time it arrived, with the words as they were sent."""
+    from datetime import datetime
+    blocks = []
+    for number, (_ticket, text, _authorship, info) in enumerate(parts, 1):
+        at = info.get("at") if isinstance(info, dict) else None
+        when = f" at {datetime.fromtimestamp(at).astimezone().strftime('%H:%M:%S %Z')}" if isinstance(at, (int, float)) else ""
+        blocks.append(f"Message {number} of {len(parts)}{when}:\n{text}")
+    return f"The user sent {len(parts)} messages since your last step, oldest first:\n\n" + "\n\n".join(blocks)
+
+
+def steer_parts_metadata(parts: list) -> list[dict[str, Any]]:
+    """What the stored row keeps of each message in a combined steer, so a client can show every one: its
+    ``submission_id`` (the client's id for it), ``text`` as sent, ``at`` (epoch seconds) and who wrote it."""
+    from agent.authorship import normalize
+    out = []
+    for ticket, text, authorship, info in parts:
+        entry: dict[str, Any] = {"text": text}
+        for key, value in (("submission_id", info.get("submission_id")), ("ticket", ticket), ("at", info.get("at")),
+                           ("authorship", normalize(authorship))):
+            if value is not None:
+                entry[key] = value
+        out.append(entry)
+    return out
+
+
 def steer_user_rows(agent: Any, steer_text: str) -> list[dict[str, Any]]:
-    """The row of the text the agent's last steer drain returned, with who wrote it."""
-    from agent.interrupt_control import drained_steer_authorship
-    return [steer_user_row(steer_text, drained_steer_authorship(agent, steer_text))]
+    """The one row for the text the agent's last steer drain returned, with who wrote it. Several steers become
+    one block (``combined_steer_text``) in one marker; the row's ``display_metadata.steer_parts`` keeps each."""
+    from agent.interrupt_control import drained_steer_authorship, drained_steer_parts
+    authorship = drained_steer_authorship(agent, steer_text)
+    parts = drained_steer_parts(agent, steer_text)
+    if len(parts) < 2:
+        return [steer_user_row(steer_text, authorship)]
+    row = steer_user_row(combined_steer_text(parts), authorship)
+    row["display_metadata"] = {**(row.get("display_metadata") or {}), "steer_parts": steer_parts_metadata(parts)}
+    return [row]
 
 
 STEER_CHANNEL_NOTE = (

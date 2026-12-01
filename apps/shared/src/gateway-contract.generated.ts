@@ -5477,6 +5477,15 @@ export interface CanonicalSessionHandle {
   revision: number
   execution_generation: number
   execution_state: 'idle' | 'running' | 'waiting' | 'unknown' | 'terminal'
+  withdrawn_inputs?: CanonicalWithdrawnInput[] | null
+}
+/** An input a Stop took back before the turn read it: it is never delivered; the client returns it to its composer. ``steer`` was handed to the running turn, ``queued`` waited behind it. */
+export interface CanonicalWithdrawnInput {
+  kind: 'steer' | 'queued'
+  admission_id?: string | null
+  submission_id?: string | null
+  text: string
+  at?: number | null
 }
 export interface CanonicalCorrectionParams {
   profile?: string | null

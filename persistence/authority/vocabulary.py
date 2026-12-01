@@ -32,6 +32,9 @@ ADMITTED_REQUEST_CONFLICT = {"field": "request_id", "detail": "this request id w
 #: The outcome of a queued admission handed to its FIFO's running claim, bound to that claim's ``(owner_epoch, generation)`` until it settles ``steered``, ``interrupted`` or back to ``queued``.
 STEERING = "steering"
 
+#: The ``steer_transfers`` value of a steer a Stop took back unread: it settles ``interrupted``, never back to its queue.
+WITHDRAWN = "withdrawn"
+
 #: The scheduler's principal and the prefix of its request ids (``cron:<job>:<execution>``).
 CRON_PRINCIPAL_ID = "cron-owner"
 CRON_REQUEST_PREFIX = "cron:"

@@ -10919,6 +10919,21 @@
             ],
             "title": "Execution State",
             "type": "string"
+          },
+          "withdrawn_inputs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CanonicalWithdrawnInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Withdrawn Inputs"
           }
         },
         "required": [
@@ -12726,6 +12741,66 @@
           "voice_stopped"
         ],
         "title": "CanonicalVoiceStopped",
+        "type": "object"
+      },
+      "CanonicalWithdrawnInput": {
+        "additionalProperties": false,
+        "description": "An input a Stop took back before the turn read it: it is never delivered; the client returns it to its\ncomposer. ``steer`` was handed to the running turn, ``queued`` waited behind it.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "steer",
+              "queued"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "At"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "title": "CanonicalWithdrawnInput",
         "type": "object"
       },
       "CapabilityEntry": {

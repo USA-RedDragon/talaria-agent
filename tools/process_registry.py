@@ -2168,7 +2168,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self.note_sync_wait(session_id, -1)
 
     def _wait_loop(self, session_id, session, effective_timeout, timeout_note, release) -> dict:
-        from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
+        from tools.interrupt import acting_for_tid, consume_yield as _consume_yield, is_interrupted as _is_interrupted
         deadline = time.monotonic() + effective_timeout
         while time.monotonic() < deadline:
             session = self._refresh_detached_session(session)
@@ -2187,16 +2187,19 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
                     "process_running": True, "released_by": why, "note": why}
-            elif _consume_yield(threading.current_thread().ident):
+            elif _consume_yield(threading.current_thread().ident) or _consume_yield(acting_for_tid.get()):
                 # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
                 # the user's message is delivered instead of parked behind this wait. The
                 # process is untouched and still notify-tracked; the model should read the
                 # steer text and respond, not re-issue the wait (kimi-code#3697 class).
+                watched = ("notify_on_complete is set: you are notified when it exits." if session.notify_on_complete
+                           else "it is not notify-tracked: poll it later, or end your turn and ask for a watch.")
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
                     "process_running": True,
-                    "note": ("User sent a new message -- wait released; the process is still "
-                             "running and you will be notified on exit. Respond to the user now.")}
+                    "note": ("The user sent you a new message, so this wait was released. The message follows this "
+                             "result: read and answer it now, before anything else. The process is untouched and "
+                             f"still running; {watched} Do not wait on it again unless the message needs it.")}
             if result is not None:
                 if timeout_note:
                     result["timeout_note"] = timeout_note
