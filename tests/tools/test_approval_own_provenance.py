@@ -55,8 +55,12 @@ def _agent(messages=None, task="turn-1", sid="sess-1"):
 
 
 def _ran(cid, command, output="", **extra):
-    return [_call(cid, "terminal", {"command": command, **extra}),
-            _result(cid, {"output": output, "exit_code": 0})]
+    args = {"command": command, **extra}
+    planned = J.plan_new_dirs(None, args)
+    for path in sorted(planned, key=len):
+        os.makedirs(path, exist_ok=True)
+    made = {"created_dirs": J.created_dirs(planned)} if planned else {}
+    return [_call(cid, "terminal", args), _result(cid, {"output": output, "exit_code": 0, **made})]
 
 
 BG, GAME, FOREIGN = 41231, 52000, 777777
@@ -183,6 +187,7 @@ def test_rm_rf_of_mktemp_dir_and_relative_to_workdir(judge, home):
 
 def test_rm_rf_not_created_goes_to_the_judge(judge, home):
     (home / "keep").mkdir()
+    (home / ".cache" / "gate").mkdir(parents=True)
     msgs = _mk(home, f"mkdir -p {home}/.cache/gate/run1")
     wrote = msgs + _ran("m2", f"echo hi > {home}/keep/f.txt")
     repo = home / ".cache" / "gate" / "repo"
@@ -218,6 +223,43 @@ def test_rm_rf_with_failed_or_or_branch_mkdir_is_not_provenance(judge, home):
         assert v.decision == "block" and judge
 
 
+def test_rm_rf_of_a_dir_that_existed_before_mkdir_p_goes_to_the_judge(judge, home):
+    (home / ".cache" / "old" / "inner").mkdir(parents=True)
+    msgs = _mk(home, f"mkdir -p {home}/.cache/old/inner")
+    for command in (f"rm -rf {home}/.cache/old/inner", f"rm -rf {home}/.cache/old"):
+        judge.clear()
+        v = A.review("terminal", {"command": command}, agent=_agent(msgs), cwd=None)
+        assert v.decision == "block" and judge, command
+
+
+def test_mkdir_p_counts_only_the_components_it_created(judge, home):
+    (home / ".cache" / "old").mkdir(parents=True)
+    msgs = _mk(home, f"mkdir -p {home}/.cache/old/new/deep")
+    a = _agent(msgs)
+    for command in (f"rm -rf {home}/.cache/old/new", f"rm -rf {home}/.cache/old/new/deep"):
+        assert A.review("terminal", {"command": command}, agent=a, cwd=None).decision == "allow"
+    assert judge == []
+    v = A.review("terminal", {"command": f"rm -rf {home}/.cache/old"}, agent=a, cwd=None)
+    assert v.decision == "block" and judge
+
+
+def test_plan_new_dirs_lists_only_missing_components(home):
+    (home / "a").mkdir()
+    args = {"command": f"mkdir -p {home}/a/b/c {home}/a"}
+    assert J.plan_new_dirs(None, args) == [f"{home}/a/b/c", f"{home}/a/b"]
+    assert J.plan_new_dirs(None, {**args, "background": True}) == []
+    assert J.plan_new_dirs(None, {"command": "ls"}) == []
+
+
+def test_terminal_result_reports_the_dirs_mkdir_p_made(judge, home, monkeypatch):
+    from tools import terminal_tool as T
+    (home / "a").mkdir()
+    out = json.loads(T._handle_terminal({"command": f"mkdir -p {home}/a/b/c"}, task_id="t-mk"))
+    assert out["created_dirs"] == [f"{home}/a/b/c", f"{home}/a/b"]
+    out = json.loads(T._handle_terminal({"command": f"mkdir -p {home}/a/b/c"}, task_id="t-mk"))
+    assert "created_dirs" not in out
+
+
 def test_rm_rf_through_a_symlink_out_of_the_scratch_dir(judge, home):
     scratch = home / ".cache" / "gate" / "run1"
     scratch.mkdir(parents=True)
@@ -236,7 +278,7 @@ def test_subagent_made_dir_passes_for_the_parent_and_the_reverse(judge, home):
     made, other = home / "Projects" / "work" / "relift-work", home / "Projects" / "work" / "keepme"
     ran = {"command": f"mkdir -p {made}"}
     out = json.dumps({"output": "", "exit_code": 0})
-    J.record_tree(child, ran, out)
+    J.record_tree(child, ran, json.dumps({"output": "", "exit_code": 0, "created_dirs": [str(made)]}))
     assert A.review("terminal", {"command": f"rm -r {made}"}, agent=root, cwd=None).decision == "allow"
     J.record_tree(root, {"command": f"mkdir {other}"}, out)
     assert A.review("terminal", {"command": f"rm -rf {other}"}, agent=child, cwd=None).decision == "allow"
@@ -282,6 +324,7 @@ def test_subagent_terminal_mkdir_then_parent_rm_r_passes_without_judge_or_card(j
     child = _agent(task="sa-0-kid-e2e", sid="sess-kid-e2e")
     _bind_approval_review_root(child, root, "make the relift work dir")
     made = home / "Projects" / ".hermes" / "reports" / "relift-work"
+    (home / "Projects" / ".hermes").mkdir(parents=True)
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "off")
     with bind_subagent_parent(child):
         out = json.loads(T._handle_terminal({"command": f"mkdir -p {made} && touch {made}/notes.md"},
@@ -294,7 +337,7 @@ def test_subagent_terminal_mkdir_then_parent_rm_r_passes_without_judge_or_card(j
     assert result["approved"] is True
     assert judge == [] and cards == []
     with bind_subagent_parent(root):
-        result = approval.check_all_command_guards(f"rm -r {home / 'Projects' / '.hermes' / 'reports'}", "local")
+        result = approval.check_all_command_guards(f"rm -r {home / 'Projects' / '.hermes'}", "local")
     assert result["approved"] is False and judge and len(cards) == 1
 
 

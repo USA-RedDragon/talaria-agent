@@ -232,6 +232,35 @@ def _owner_key(agent) -> str:
     return ""
 
 
+def plan_new_dirs(agent, args: dict) -> list[str]:
+    """Before a foreground ``terminal`` call runs: the directories its ``mkdir`` steps would make that do not
+    exist yet, each missing component of a ``mkdir -p`` path on its own. A directory that already exists is
+    never the agent's own, so it is never in the list."""
+    if not isinstance(args, dict) or args.get("background"):
+        return []
+    key = _tree_key(agent) if agent is not None else ""
+    with _LEDGER_LOCK:
+        env = dict((_LEDGERS[key].env.get(_owner_key(agent)) or {}) if key in _LEDGERS else {})
+    planned: list[str] = []
+    try:
+        _record_command(args, {"exit_code": 0}, JobTable(env=env), planned)
+    except Exception:
+        return []
+    missing: list[str] = []
+    for path in planned:
+        path = os.path.normpath(path)
+        while path not in ("/", "") and not os.path.lexists(path):
+            if path not in missing:
+                missing.append(path)
+            path = os.path.dirname(path)
+    return missing
+
+
+def created_dirs(planned: list[str]) -> list[str]:
+    """The planned directories that exist now, so the command made them."""
+    return [p for p in planned if os.path.isdir(p) and not os.path.islink(p)]
+
+
 def record_tree(agent, args: dict, raw_result: Any, tool: str = "terminal") -> None:
     """Called after a ``terminal`` or ``write_file`` call ran: what it proved (PIDs, directories made, files
     written) goes into the ledger of the chat's whole delegation tree, so the parent sees what a subagent made
@@ -428,12 +457,17 @@ def _record_write(args: dict, result: dict, table: JobTable) -> None:
         table.made_files[full] = True
 
 
-def _record_command(args: dict, result: dict, table: JobTable) -> None:
+def _record_command(args: dict, result: dict, table: JobTable, planned: list | None = None) -> None:
     """What a finished foreground ``terminal`` call proves: the PID ``echo $!`` printed, the directories
     ``mkdir`` and ``mktemp -d`` made. Only a call that exited 0 counts, and never a step after ``||``."""
     command = str(args.get("command") or "")
     if result.get("exit_code") != 0 or not command.strip():
         return
+    created = result.get("created_dirs")
+    if isinstance(created, list):
+        for made in created[:200]:
+            if isinstance(made, str) and os.path.isabs(made):
+                table.made_dirs[made] = True
     output = str(result.get("output") or "")
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
     if "$!" in command and lines and all(ln.isdigit() for ln in lines):
@@ -493,8 +527,12 @@ def _record_command(args: dict, result: dict, table: JobTable) -> None:
                     paths.append(w)
             for w in paths:
                 made = _expand(w, local, cwd)
-                if made:
-                    table.made_dirs[made] = table.made_dirs.get(made, False) or not parents
+                if not made:
+                    continue
+                if planned is not None:
+                    planned.append(made)
+                elif not parents:
+                    table.made_dirs[made] = True
     table.env.update(env)
 
 

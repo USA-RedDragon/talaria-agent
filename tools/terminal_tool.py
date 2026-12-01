@@ -1900,6 +1900,13 @@ def _handle_terminal(args, **kw):
             )
     if heartbeat:
         notify_on_complete = True  # the heartbeat rides the completion delivery path
+    planned: list = []
+    if not args.get("background", False):
+        try:
+            from tools import approval_automode, approval_own_jobs
+            planned = approval_own_jobs.plan_new_dirs(approval_automode._current_agent(), args)
+        except Exception:
+            logger.debug("own jobs: mkdir plan failed", exc_info=True)
     result = terminal_tool(
         command=args.get("command"),
         background=args.get("background", False),
@@ -1915,6 +1922,12 @@ def _handle_terminal(args, **kw):
     )
     try:
         from tools import approval_automode, approval_own_jobs
+        made = approval_own_jobs.created_dirs(planned) if planned else []
+        if made and isinstance(result, str):
+            parsed = json.loads(result)
+            if isinstance(parsed, dict) and parsed.get("exit_code") == 0:
+                parsed["created_dirs"] = made
+                result = json.dumps(parsed, ensure_ascii=False)
         approval_own_jobs.record_tree(approval_automode._current_agent(), args, result)
     except Exception:
         logger.debug("own jobs: tree record failed", exc_info=True)
