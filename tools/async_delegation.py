@@ -1312,6 +1312,8 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
 # A child that stopped for the handoff with one of these is resumed by the next gateway; any other
 # entry (completed, or a failure of its own) is the child's result and is kept.
 _RESUMABLE_STATUSES = frozenset({"interrupted", "stalled"})
+# What a child's stop records about its own work (``delegate_tool_handoff._handoff_fn``), written only when it has some.
+_CHILD_STOP_KEYS = ("waits", "units", "waiting")
 
 
 def hand_off_for_restart(grace_seconds: float, timeout_seconds: float, *, boundary_seconds: Optional[float] = None,
@@ -1502,6 +1504,8 @@ def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict, 
         children = spec.get("children") if isinstance(spec.get("children"), dict) else {}
         for key, extra in state.items():
             if isinstance(children.get(key), dict) and isinstance(extra, dict):
+                for stale in _CHILD_STOP_KEYS:  # what an earlier handoff recorded is gone if this stop found none
+                    children[key].pop(stale, None)
                 children[key].update(extra)
         task["handoff"] = {**spec, "children": children, "resume": list(resume), "handed_off_at": now,
                            "queued": bool(queued)}

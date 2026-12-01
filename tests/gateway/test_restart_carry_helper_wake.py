@@ -334,7 +334,7 @@ async def test_a_helper_still_running_at_the_subagents_stop_point_is_resumed_and
     event = (await asyncio.to_thread(wait_until, lambda: _completions(scene.run_id), timeout=30,
                                      what="the resumed subagent's result"))[0]
     assert event["results"][0]["status"] == "completed"
-    assert len(resumed_helper_calls) == 1
+    assert len(resumed_helper_calls) == 1  # v0.23.5 stores the failed-turn notice, not the late answer: it still runs
     assert len(resumed_calls) == 1 and _helper_results_read(resumed_calls) == 1
 
 

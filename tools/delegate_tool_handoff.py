@@ -452,6 +452,9 @@ class _ResumedUnit:
                 try:
                     if child_spec is None:
                         raise _NotResumable("the handoff record has no entry for it")
+                    if (answered := self._answered_entry(i, child_spec, db)) is not None:
+                        results[i] = answered
+                        continue
                     child = self._build(i, child_spec, parent, db)
                 except Exception as exc:
                     logger.warning("Async delegation %s: task %d cannot be resumed: %s", self.delegation_id, i, exc)
@@ -503,6 +506,34 @@ class _ResumedUnit:
         for _, _, child in built:
             _detach_child(parent, child)
         return combined
+
+    def _answered_entry(self, index: int, spec: dict, db: Any) -> Optional[dict[str, Any]]:
+        """The finished entry of a child whose stored turn already ended with its final answer, else None: a restart
+        that caught it between that answer and its unit's join must not wake it to repeat itself. A child with a job
+        it handed off, its own subagents, or a message to act on still resumes."""
+        if spec.get("waits") or spec.get("units") or spec.get("waiting"):
+            return None
+        from tools.delegate_tool_sessions import stored_child_session
+        subagent_id = spec.get("subagent_id")
+        session_id = (stored_child_session(db, subagent_id, [self.unit.get("parent_session_id") or ""])
+                      if subagent_id else None) or spec.get("session_id")
+        if not session_id or db.sessions.get(session_id) is None:
+            return None
+        from tools.delegate_tool_continue import _conversation
+        rows = _conversation(db, session_id)
+        tail = rows[-1] if rows else {}
+        if tail.get("role") != "assistant" or tail.get("tool_calls"):
+            return None
+        from session_rules.turns import flatten_message_text
+        text = flatten_message_text(tail.get("content")).strip()
+        from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, _STORED_BOUNDARY_NOTICES
+        if not text or text == "Operation interrupted." or text in _STORED_BOUNDARY_NOTICES | {
+                AUTOMATION_INTERRUPTED_NOTICE}:
+            return None
+        started = spec.get("started_at")
+        duration = round(time.time() - started, 2) if isinstance(started, (int, float)) and started > 0 else 0
+        return {"task_index": index, "status": "completed", "exit_reason": "completed", "summary": text,
+                "error": None, "api_calls": 0, "duration_seconds": duration}
 
     def _build(self, index: int, spec: dict, parent: _ResumeParent, db: Any) -> Any:
         from tools.delegate_tool import _configured_max_iterations, _normalize_role, _route_overrides
