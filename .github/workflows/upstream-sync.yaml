@@ -1,0 +1,132 @@
+name: Upstream sync
+
+# Rebases the Talaria commits onto the newest stable upstream release tag and opens a pull request
+# from sync/<tag>. A rebase rewrites history, so the branch is landed by a maintainer (FORK.md).
+# Needs the repo variable AUTO_COMMIT_APP_ID and the secret AUTO_COMMIT_APP_KEY of the
+# usa-reddragon-auto-commit GitHub App: the push carries workflow files, which GITHUB_TOKEN cannot do,
+# and the pull request is opened by the app so its CI runs.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to sync to. Empty is the newest stable release.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app
+        with:
+          app-id: ${{ vars.AUTO_COMMIT_APP_ID }}
+          private-key: ${{ secrets.AUTO_COMMIT_APP_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Find the release to sync to
+        id: plan
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          git remote add upstream https://github.com/NousResearch/hermes-agent
+          current=$(tr -d '[:space:]' < .github/upstream.txt)
+          if [ -n "$INPUT_TAG" ]; then
+            latest=$INPUT_TAG
+          else
+            latest=$(git ls-remote --tags --refs upstream 'v*' | sed 's|.*refs/tags/||' |
+              grep -E '^v[0-9]{1,2}\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          newest=$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)
+          if [ "$latest" = "$current" ] || [ "$newest" != "$latest" ]; then
+            echo "Upstream is at $latest, this fork is on $current: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --heads origin "sync/$latest" > /dev/null 2>&1; then
+            echo "sync/$latest already exists: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rebase onto the new release
+        id: rebase
+        if: steps.plan.outputs.sync == 'true'
+        env:
+          CURRENT: ${{ steps.plan.outputs.current }}
+          LATEST: ${{ steps.plan.outputs.latest }}
+        run: |
+          git config user.name "usa-reddragon-auto-commit[bot]"
+          git config user.email "2006392+usa-reddragon-auto-commit[bot]@users.noreply.github.com"
+          git config rerere.enabled true
+          git fetch --no-tags upstream "+refs/tags/$CURRENT:refs/tags/$CURRENT" "+refs/tags/$LATEST:refs/tags/$LATEST"
+          git checkout -b "sync/$LATEST"
+          git rebase --onto "$LATEST" "$CURRENT" || true
+          # A file this fork deleted (upstream's own CI workflows, the translated READMEs) that
+          # upstream changed again is a delete/modify conflict: the fork's delete wins. Anything else
+          # is a real conflict for a person.
+          while [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; do
+            conflicts=$(git diff --name-only --diff-filter=U)
+            [ -n "$conflicts" ] || { GIT_EDITOR=true git rebase --continue || true; continue; }
+            unresolved=
+            while read -r f; do
+              if git cat-file -e "REBASE_HEAD:$f" 2> /dev/null; then unresolved="$unresolved $f"; else git rm -q -- "$f"; fi
+            done <<< "$conflicts"
+            if [ -n "$unresolved" ]; then
+              echo "::error::Conflicts in:$unresolved"
+              echo "conflicts=$unresolved" >> "$GITHUB_OUTPUT"
+              git rebase --abort
+              exit 1
+            fi
+            GIT_EDITOR=true git rebase --continue || true
+          done
+          echo "$LATEST" > .github/upstream.txt
+          git add .github/upstream.txt
+          git commit -q -m "sync: upstream $LATEST"
+          echo "commits=$(git rev-list --count "$LATEST..HEAD")" >> "$GITHUB_OUTPUT"
+
+      - name: Push and open the pull request
+        if: steps.plan.outputs.sync == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CURRENT: ${{ steps.plan.outputs.current }}
+          LATEST: ${{ steps.plan.outputs.latest }}
+          COMMITS: ${{ steps.rebase.outputs.commits }}
+        run: |
+          git push origin "sync/$LATEST"
+          cat > "$RUNNER_TEMP/body.md" <<EOF
+          The $COMMITS Talaria commits, rebased from upstream $CURRENT onto $LATEST, with the new version in .github/upstream.txt.
+
+          Do not merge this with the button: a rebase rewrites main. When CI is green, land it as described in FORK.md ("Landing a sync").
+          EOF
+          gh pr create --base main --head "sync/$LATEST" --title "Sync to upstream $LATEST" --body-file "$RUNNER_TEMP/body.md"
+
+      - name: Report a conflict
+        if: failure() && steps.rebase.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          LATEST: ${{ steps.plan.outputs.latest }}
+          CONFLICTS: ${{ steps.rebase.outputs.conflicts }}
+        run: |
+          title="Upstream sync to $LATEST needs a manual rebase"
+          if [ -z "$(gh issue list --state open --search "$title in:title" --json number --jq '.[].number')" ]; then
+            gh issue create --title "$title" --body "The rebase onto $LATEST stopped on conflicts in:$CONFLICTS. Rebase by hand as FORK.md describes."
+          fi

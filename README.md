@@ -4,7 +4,7 @@ Talaria Agent is based on [Hermes Agent](https://github.com/NousResearch/hermes-
 [Nous Research](https://nousresearch.com) (MIT). It is a downstream of that project with the changes
 Talaria needs on top, and it is not affiliated with or endorsed by Nous Research.
 
-Why it is a fork, and which changes could go back upstream: [FORK.md](FORK.md).
+Why Talaria builds on Hermes Agent, and why it is a fork: [the Talaria docs](https://usa-reddragon.github.io/talaria/about/why-hermes.html). How the fork is kept in sync, and which changes could go back upstream: [FORK.md](FORK.md).
 
 - Command: `talaria-agent` (and `talaria-agent-acp`). The old `hermes` command still works as an alias.
 - Image: `ghcr.io/usa-reddragon/talaria-hermes`, tagged `v<upstream version>-t<n>`.

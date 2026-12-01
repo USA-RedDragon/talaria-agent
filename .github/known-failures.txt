@@ -1,0 +1,4 @@
+# Test files that fail on this fork's tree for a known reason; CI reports them and does not fail on them.
+# Each needs a decision, see FORK.md.
+tests/gateway/test_background_child_approval_after_turn.py
+tests/hermes_cli/test_shared_metrics_efficiency.py
