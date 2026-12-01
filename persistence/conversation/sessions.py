@@ -1342,6 +1342,10 @@ class SessionRepository(Protocol):
         """The cron job and execution of a run session, else ``None``."""
         ...
 
+    def cron_run_jobs(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, str]:
+        """``{session id: cron job id}`` of the cron run sessions among ``session_ids`` in one read, by the rule of ``cron_run_identity``; other ids are absent."""
+        ...
+
     def list_skill_scaffolded_sessions(self, *, limit: int = 200) -> tuple[SkillScaffoldedSession, ...]:
         """Titled sessions whose first user row with content starts with a skill scaffold, newest first."""
         ...

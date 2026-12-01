@@ -280,6 +280,9 @@ class CanonicalSessionListRow(Result):
     workspace: str | None = None
     last_active_at: float | None = None
     pinned: bool | None = None
+    # The cron job a scheduled run belongs to (``sessions.cron_run_jobs``), only on a ``source: 'cron'`` row
+    # with ``picker: true``. A run's id does not name it once the runtime mints it.
+    cron_job_id: str | None = None
 
 
 class CanonicalListResult(Result):

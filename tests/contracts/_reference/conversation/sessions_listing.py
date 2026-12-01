@@ -650,6 +650,14 @@ class SessionListingMixin:
         run = self._cron_admission_run(scope, {"session_id": str(session_id)})
         return None if run is None else CronRunIdentity(cron_job_id=run[0], cron_execution_id=run[1])
 
+    def cron_run_jobs(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, str]:
+        found = {}
+        for sid in dict.fromkeys(session_ids):
+            identity = self.cron_run_identity(sid)
+            if identity is not None:
+                found[sid] = identity.cron_job_id
+        return found
+
     # ── facets ────────────────────────────────────────────────────────────
 
     def list_skill_scaffolded_sessions(self, *, limit: int = 200) -> tuple[SkillScaffoldedSession, ...]:

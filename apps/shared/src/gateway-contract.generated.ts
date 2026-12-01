@@ -5464,6 +5464,7 @@ export interface CanonicalSessionListRow {
   workspace?: string | null
   last_active_at?: number | null
   pinned?: boolean | null
+  cron_job_id?: string | null
 }
 export interface CanonicalControlParams {
   profile?: string | null

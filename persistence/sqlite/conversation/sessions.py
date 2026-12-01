@@ -40,7 +40,7 @@ from ._store.local import POLICY_PREFIX
 from ._store.local_migration import LEGACY_PREFIX
 from ._store.model_config import session_ids_with_model_config_key, update_conversation_model_config_value
 from ._store.portability import (
-    cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
+    cron_run_identity, cron_run_jobs, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
 )
 from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_refresh_epoch, request_prompt_refresh
 from ._store.search import search_sessions_by_id
@@ -1055,6 +1055,11 @@ class SQLiteSessionRepository:
                          cron_execution_id=row.get("cron_execution_id"))
             for row in rows
         )
+
+    def cron_run_jobs(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, str]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return cron_run_jobs(holder, list(session_ids))
 
     def cron_run_identity(self, session_id: SessionId) -> Optional[CronRunIdentity]:
         holder = self._store.holder()

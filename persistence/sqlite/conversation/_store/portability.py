@@ -145,6 +145,33 @@ def cron_run_identity(holder: StoreHolder, session_id: str) -> Optional[dict[str
     return {"cron_job_id": run[0], "cron_execution_id": run[1]} if run else None
 
 
+def cron_run_jobs(holder: StoreHolder, session_ids) -> dict[str, str]:
+    """``{session id: cron job id}`` of the cron run sessions among *session_ids*, in one read: a
+    legacy id names its job, a unified-runtime run is the one its scheduler admission names (the
+    same rule as :func:`cron_run_identity`, for a page of ids). Ids that are no cron run are absent."""
+    ids = list(dict.fromkeys(sid for sid in session_ids if isinstance(sid, str)))
+    jobs = {sid: job for sid in ids if (job := legacy_cron_run_job(sid)) is not None}
+    rest = [sid for sid in ids if sid not in jobs]
+    if not rest:
+        return jobs
+    rows = []
+    with holder._read_ctx() as conn:
+        for at in range(0, len(rest), 400):
+            chunk = rest[at:at + 400]
+            rows += conn.execute(
+                "SELECT target_session_id, request_id, " + _CRON_POLICY_JOB_SQL + " AS policy_job"
+                " FROM session_admissions WHERE principal_id = ?"
+                f" AND target_session_id IN ({','.join('?' * len(chunk))}) ORDER BY seq DESC",
+                (CRON_PRINCIPAL_ID, *chunk)).fetchall()
+    for sid, request_id, policy_job in reversed(rows):  # the first admission (lowest seq) wins
+        run = cron_run_from_request(request_id)
+        if run is None and isinstance(policy_job, str):
+            run = cron_run_from_request(request_id, policy_job)
+        if run:
+            jobs[sid] = run[0]
+    return jobs
+
+
 def _get_session_rich_row(holder: StoreHolder, session_id: str, compact_rows: bool = False) -> Optional[dict[str, Any]]:
     """One session with the ``list_sessions_rich`` enriched columns, or None.
     ``compact_rows=True`` omits the ``system_prompt`` blob. Public alias:

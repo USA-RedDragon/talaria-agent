@@ -27,7 +27,12 @@ def fill_picker_fields(store, items):
     facts = store.sessions.picker_session_facts(
         [root for _, root, _, _ in items], [segment for _, _, segment, listed in items if listed is None],
         [segment for _, _, segment, _ in items])
+    # A scheduled run's id says nothing about its job once the runtime mints it (``local-<hash>``): the
+    # job is the one its scheduler admission names, which the hub's sidebar folds a job's runs by.
+    cron = store.sessions.cron_run_jobs([row['session_id'] for row, _, _, _ in items if row.get('source') == 'cron'])
     for row, root, segment, listed in items:
+        if row['session_id'] in cron:
+            row['cron_job_id'] = cron[row['session_id']]
         if listed is None:
             columns = facts.segments.get(segment)
             if columns is None:
