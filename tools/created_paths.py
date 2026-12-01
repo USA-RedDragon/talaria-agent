@@ -338,6 +338,18 @@ def pending_work(agent: Any) -> list[str]:
         logger.debug("created paths: no subagent registry", exc_info=True)
         return out
     try:
+        # A top-level chat's background delegations live in the async registry (queued, running, finalizing, or
+        # carried over a restart before the next gateway has registered the child again).
+        if not getattr(agent, "_subagent_id", None):
+            from tools.async_delegation import has_live_for_session
+            from tools.delegate_tool_dispatch import _resolve_async_session_key
+            session_key, _ = _resolve_async_session_key(agent, "")
+            if has_live_for_session(session_key=session_key,
+                                    parent_session_id=str(getattr(agent, "session_id", "") or "")):
+                out.append("a background delegation")
+    except Exception:
+        logger.debug("created paths: no async delegation registry", exc_info=True)
+    try:
         from tools.delegate_tool_wait import waits_of
         out += [f"watched process {w.get('session_id')}" for w in waits_of(agent)]
     except Exception:
@@ -397,6 +409,20 @@ def mark_finished(agent: Any) -> None:
         data = load(key)
         if by in data["tree"] and by not in data.setdefault("finished", []):
             data["finished"].append(by)
+            _save(key, data)
+
+
+def mark_running(agent: Any) -> None:
+    """A subagent runs (again): a finish recorded for it earlier is withdrawn, so a child resumed after a restart or
+    a resume of its context is not taken for a finished one while it works."""
+    by = creator_id(agent)
+    key = chat_key(agent)
+    if not key or by == key:
+        return
+    with _LOCK:
+        data = load(key)
+        if by in (data.get("finished") or []):
+            data["finished"] = [f for f in data["finished"] if f != by]
             _save(key, data)
 
 

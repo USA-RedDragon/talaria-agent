@@ -501,6 +501,9 @@ def _register_child(
     if record is None:
         return None
     _register_subagent(record)
+    with _quiet("created paths: could not mark the subagent running: %s"):
+        from tools import created_paths
+        created_paths.mark_running(child)
     return record["subagent_id"]
 
 def _resumed_number(child: Any, name: str, kind: type) -> Any:
@@ -779,8 +782,10 @@ def _build_result_entry(
         status = "completed" if usable_summary else "failed"
 
     try:
-        from tools import created_paths
-        created_paths.mark_finished(child)
+        # A child stopped for a restart (``handed_off``) is not finished: the next gateway resumes it.
+        if exit_reason != "handed_off":
+            from tools import created_paths
+            created_paths.mark_finished(child)
     except Exception:
         logger.debug("created paths: could not mark the subagent finished", exc_info=True)
     _cost = getattr(child, "session_estimated_cost_usd", 0.0)
