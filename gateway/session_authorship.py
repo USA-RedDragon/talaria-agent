@@ -20,6 +20,7 @@ _PRODUCER_KINDS = {
     'completion': A.PROCESS_NOTICE,
     'watch_match': A.PROCESS_NOTICE,
     'watch_disabled': A.PROCESS_NOTICE,
+    'watch_stalled': A.PROCESS_NOTICE,
     'heartbeat': A.PROCESS_NOTICE,
     'cron': A.CRON,
     'plugin': A.PLUGIN,

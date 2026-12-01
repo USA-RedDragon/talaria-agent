@@ -637,6 +637,9 @@ def format_process_notification(evt: dict) -> str | None:
     # phantom "process exited (exit code ?)".
     if evt_type in ("watch_disabled", "watch_overflow_tripped", "watch_overflow_released"):
         return f"[IMPORTANT: {evt.get('message', '')}]"
+    if evt_type == "watch_stalled":
+        note = f"\nHanded off to you by a subagent. Purpose: {evt['handoff_note']}" if evt.get("handoff_note") else ""
+        return f"[IMPORTANT: Background job looks stalled: {evt.get('message', '')}{note}]"
     if evt_type == "async_delegation":
         return _format_async_delegation(evt)
     _sid, _cmd = evt.get("session_id", "unknown"), evt.get("command", "unknown")

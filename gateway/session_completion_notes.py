@@ -26,7 +26,7 @@ from functools import partial
 
 # ``_completion_delivery_identity`` kinds: an async delegation's result, a background process's exit
 # and its watch-pattern notices.
-_NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled'})
+_NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled', 'watch_stalled'})
 # A cron result for a local chat (``session_cron.deliver_to_local_chat``) is finished text: a note
 # with or without a viewer (#143547 CRON-11), unless its job wakes the chat (``wake``): then it is the
 # chat's turn, so the agent reads the result and acts or reports without waiting for the user.

@@ -119,6 +119,15 @@ def _session(sid: str) -> Any:
     return process_registry.get(sid)
 
 
+def _stall_text(session: Any) -> Optional[str]:
+    """The wake text of a watched job that stalled, once per stall (tools/process_registry_stall.py)."""
+    from tools.process_registry_stall import claim
+    try:
+        return claim(session)
+    except Exception:
+        return None
+
+
 def _exited(session: Any) -> bool:
     return session is None or bool(getattr(session, "exited", False))
 
@@ -174,12 +183,15 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                 return None
             now = time.time()
             ready = []
+            stalled = []
             for entry in list(waits):
                 session = _session(entry["session_id"])
                 if _exited(session):
                     ready.append((entry, session, False))
                 elif now >= entry.get("deadline", now + 1):
                     ready.append((entry, session, True))
+                elif text := _stall_text(session):
+                    stalled.append(text)
             # Leave the wait and take the messages in one step under the registry lock, which a steer holds when it
             # decides the child is still waiting: no message is left behind between the two.
             with _active_subagents_lock:
@@ -188,12 +200,12 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     vars(child)[WAKE_ATTR] = []
                     event.clear()
                 finished = subunits.take_ready(child)
-                if ready or messages or finished:
+                if ready or messages or finished or stalled:
                     record = _active_subagents.get(subagent_id) if subagent_id else None
                     if record is not None:
                         record["status"] = "running"
                         record["waiting_on"] = None
-            if ready or messages or finished:
+            if ready or messages or finished or stalled:
                 for entry, _s, _t in ready:
                     waits.remove(entry)
                 parts = []
@@ -206,6 +218,8 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                             "result, or report that it was stopped." if all_stopped
                             else "A process you were waiting on finished. Continue your task with its result.")
                     parts.append(head + "\n\n" + "\n\n".join(_describe(*item) for item in ready))
+                if stalled:
+                    parts.append("A background job you are waiting on looks stalled: " + " ".join(stalled))
                 if messages:
                     body = "\n\n".join(messages)
                     parts.append(("Messages sent to you while you were waiting:\n\n" if ready or finished
@@ -213,7 +227,7 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                                        + (" on a background job" if waits else " on your subagents")
                                        + ". Read it and act on it.\n\n") + body)
                 if waits:
-                    parts.append(_still_running(waits, now) if messages and not ready
+                    parts.append(_still_running(waits, now) if (messages or stalled) and not ready
                                  else f"Still watching {len(waits)} other process(es); end your turn again to keep "
                                       "waiting.")
                 if children := subunits.still_running_text(child):

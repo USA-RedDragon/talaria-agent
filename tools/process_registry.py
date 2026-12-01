@@ -37,6 +37,7 @@ from hermes_cli.config import get_hermes_home
 from tools.process_registry_notifications import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, run_time,
     should_surface_notification)
+from tools import process_registry_stall as _stall
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
 from tools.process_registry_restart_handoff import ProcessHandoffMixin
@@ -612,6 +613,7 @@ class ProcessSession:
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
     _heartbeat_seq: int = field(default=0, repr=False)
+    _stall: Any = field(default=None, repr=False)            # process_registry_stall.StallState
     _watch_hits: int = field(default=0, repr=False)          # total matches delivered
     _watch_suppressed: int = field(default=0, repr=False)    # matches dropped by rate limit
     _watch_disabled: bool = field(default=False, repr=False) # permanently killed after strike limit
@@ -775,6 +777,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._stall_thread: Optional[threading.Thread] = None
         self._relay_init()
 
     # ── heartbeat ───────────────────────────────────────────────────────────
@@ -835,6 +838,32 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         }
         _redact_process_result(notification)
         self.completion_queue.put(notification)
+
+    # ── stall detection (tools/process_registry_stall.py) ───────────────────
+    def _ensure_stall_thread(self) -> None:
+        with self._lock:
+            if self._stall_thread is not None and self._stall_thread.is_alive():
+                return
+            self._stall_thread = threading.Thread(target=self._stall_loop, name="process-stall", daemon=True)
+            self._stall_thread.start()
+
+    def _stall_loop(self) -> None:
+        """One daemon thread samples every running job of this host; a job handed to its parent that stalls queues one
+        ``watch_stalled`` event (a watched subagent job is claimed by the subagent's own wait instead)."""
+        from tools import process_registry_stall as stall
+        while True:
+            time.sleep(stall.TICK_SECONDS)
+            with self._lock:
+                running = [s for s in self._running.values() if not s.exited and not s.handed_off and not s._carry_relay]
+            for session in running:
+                try:
+                    if session.handoff_note and (text := stall.claim(session)):
+                        self.completion_queue.put({**self._watch_event_base(session), "type": "watch_stalled",
+                                                   "handoff_note": session.handoff_note, "message": text})
+                    else:
+                        stall.sample(session)
+                except Exception:
+                    logger.debug("stall check of %s failed", session.id, exc_info=True)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -1205,6 +1234,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # ghost entry if the interpreter cannot start another thread.
             reader.start()
             self._running[session.id] = session
+        self._ensure_stall_thread()
         self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
@@ -2103,6 +2133,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                     self._completion_consumed.add(session.id)
         if session.detached and not session.output_log:
             result.update(detached=True, note="Process recovered after restart -- output history unavailable")
+        if not exited and (stalled := _stall.warning(session)):
+            result["stall_warning"] = stalled
         return result
 
     def read_log(self, session_id: str, offset: int | None = None, limit: int = 200) -> dict:
@@ -2543,6 +2575,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 entry["completion_reason"] = s.completion_reason
             if s.detached:
                 entry["detached"] = True
+            if not s.exited and (stalled := _stall.warning(s)):
+                entry["stall_warning"] = stalled
             result.append(entry)
         return result
 

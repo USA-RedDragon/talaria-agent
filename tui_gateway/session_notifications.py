@@ -123,6 +123,7 @@ _DEDUP_EXTRA_FIELDS = {
     "watch_match": ("command", "pattern", "output", "suppressed", "message_id"),
     "heartbeat": ("seq",),
     "watch_disabled": ("command", "message", "suppressed"),
+    "watch_stalled": ("command", "message"),
     "watch_overflow_": ("command", "message", "suppressed"),  # prefix match
 }
 
@@ -130,7 +131,7 @@ _DEDUP_EXTRA_FIELDS = {
 def _notification_event_dedup_key(evt: dict) -> tuple:
     """UI-emission identity for a process notification event."""
     evt_type = evt.get("type", "completion")
-    if evt_type in {"watch_match", "watch_disabled"} and evt.get("event_id"):
+    if evt_type in {"watch_match", "watch_disabled", "watch_stalled"} and evt.get("event_id"):
         return (evt.get("session_id", ""), evt_type, evt["event_id"])
     if evt_type == "async_delegation":
         # No process session_id: else every completion keys as ("", "async_delegation") and the second is suppressed forever.

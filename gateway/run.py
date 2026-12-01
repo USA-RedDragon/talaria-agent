@@ -2986,7 +2986,7 @@ def _format_gateway_process_notification(evt: dict) -> str | None:
     _cmd = evt.get("command", "unknown")
 
     # watch_disabled / overflow events carry their summary in `message` (process_registry formatter).
-    if evt_type in ("watch_disabled", "watch_overflow_tripped", "watch_overflow_released"):
+    if evt_type in ("watch_disabled", "watch_overflow_tripped", "watch_overflow_released", "watch_stalled"):
         return f"[IMPORTANT: {evt.get('message', '')}]"
 
     if evt_type == "watch_match":
@@ -3024,7 +3024,7 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
         if not event_visible(evt) or evt_type == "async_delegation":
             requeue.append(evt)  # hosted: only its own scope may deliver it; async_delegation: its own watcher does
         elif evt_type in {"watch_match", "watch_disabled", "watch_overflow_tripped", "watch_overflow_released",
-                          "heartbeat"}:
+                          "watch_stalled", "heartbeat"}:
             watch_events.append(evt)
         # else: process completion events are handled by the watcher task
     for evt in requeue:
