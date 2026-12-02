@@ -261,8 +261,8 @@ def apply_stop_gates(
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "leftovers interim flush failed"
         )
-        from agent.authorship import HIDDEN, injected, user_row
-        append_message(messages, user_row(_leftovers, injected(HIDDEN)))
+        from agent.authorship import LEFTOVERS_GATE, injected, user_row
+        append_message(messages, user_row(_leftovers, injected(LEFTOVERS_GATE)))
         agent._session_messages = messages
         return StopGateVerdict(
             continue_turn=True, final_response=None,

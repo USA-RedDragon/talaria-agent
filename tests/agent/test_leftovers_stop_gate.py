@@ -55,7 +55,7 @@ def test_notice_lists_what_still_exists_and_never_decides_for_the_agent(work):
     assert verdict.continue_turn and verdict.final_response is None
     notice = messages[-1]
     assert notice["role"] == "user" and notice["content"].startswith(cp.NOTICE_TITLE), notice
-    assert authorship_of(notice) == {"by": "hermes", "kind": "hidden"}
+    assert authorship_of(notice) == {"by": "hermes", "kind": "leftovers_gate"}
     assert f"{kept}/ (" in notice["content"] and str(gone) not in notice["content"]
     assert messages[-2]["content"] == "done"
 
@@ -71,6 +71,8 @@ def test_an_agent_that_ignores_the_list_is_asked_until_it_decides(work, caplog):
             assert verdict.continue_turn and verdict.final_response is None, attempt
             text = messages[-1]["content"]
             assert (f"request {attempt}" in text) == (attempt > 1), text
+            # the first request and every re-prompt are Hermes' words: a card, never the user's bubble
+            assert authorship_of(messages[-1]) == {"by": "hermes", "kind": "leftovers_gate"}, attempt
     assert sum("asking again" in r.message for r in caplog.records) == 3
     entry = cp.load("chat-1")["entries"][0]
     assert "decision" not in entry and cp.pending(agent)
