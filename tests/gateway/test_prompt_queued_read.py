@@ -183,8 +183,8 @@ async def test_each_kind_of_transfer_reads_only_after_its_own_consumption(tmp_pa
         await asyncio.to_thread(background_notices.attach_to_tool_message, agent,
                                 {'role': 'tool', 'tool_call_id': 'c1', 'content': 'out'})
         await async_wait_until(lambda: reads()['notice'], timeout=30, what='the notice read update')
-        for name in ids:
-            row = _row(frames, ids[name])
+        for admission_id in ids.values():
+            row = _row(frames, admission_id)
             assert (row['status'], row['steering'], row['read']) == ('started', True, True)
         turn.release.set()
         await _drained(authority)
