@@ -121,8 +121,8 @@ class GatewayTurnPersistenceMixin:
             response = ""
         # A turn that ended quietly on a wake or after agent_send (agent/quiet_end.py) is silence by
         # design: nothing is delivered, no retry hint, no "no response" text.
-        _quiet_end = (isinstance(agent_result, dict) and agent_result.get("turn_exit_reason") == "quiet_end"
-                      and not response.strip() and not agent_result.get("failed"))
+        from gateway.response_filters import is_quiet_empty_turn
+        _quiet_end = not response.strip() and is_quiet_empty_turn(agent_result)
         _intentional_silence = _quiet_end or self._is_intentional_silence(agent_result, response)
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
         # opened the chain: an internal follow-up, or a message not addressed to the bot, may go

@@ -45,3 +45,42 @@ def test_quiet_machinery_exit_reaches_delivery_empty():
 ])
 def test_other_empty_results_still_get_a_notice(result):
     assert _runner_reply(result).strip()
+
+
+def _user(by, kind=None, **extra):
+    from agent.authorship import injected, typed
+    return {"role": "user", "content": "hi", "display_metadata": {"authorship": injected(kind) if by == "hermes" else typed()}, **extra}
+
+
+_STOP = "text_response(finish_reason=stop)"
+
+
+def _empty(messages, **extra):
+    return {"final_response": "", "api_calls": 1, "completed": True, "turn_exit_reason": _STOP,
+            "messages": messages, **extra}
+
+
+@pytest.mark.parametrize("kind", ["agent_message", "process_notice", "subagent_result", "cron", "goal",
+                                  "leftovers_review"])
+def test_injected_turn_left_unanswered_shows_no_warning(kind):
+    assert _runner_reply(_empty([_user("hermes", kind)])) == ""
+
+
+def test_agent_message_turn_ending_quiet_shows_no_warning():
+    assert _runner_reply(_empty([_user("hermes", "agent_message")], turn_exit_reason="quiet_end")) == ""
+
+
+def test_turn_with_tool_calls_and_no_final_text_shows_no_warning():
+    rows = [_user("user"), {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": {"name": "x"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "ok"}]
+    assert _runner_reply(_empty(rows)) == ""
+
+
+def test_user_turn_with_empty_model_reply_still_warns():
+    assert "no response was generated" in _runner_reply(_empty([_user("user")]))
+
+
+def test_failed_or_partial_injected_turn_still_warns():
+    rows = [_user("hermes", "agent_message")]
+    assert _runner_reply(_empty(rows, failed=True, completed=False, error="boom")).strip()
+    assert _runner_reply(_empty(rows, partial=True, error="truncated")).strip()

@@ -297,6 +297,50 @@ def is_intentional_silence_agent_result(agent_result: dict | None, response: Any
     )
 
 
+def _current_turn_rows(messages: Any, start: Any) -> tuple[Optional[dict], list]:
+    """The user row that opened this turn and the rows after it (None, [] when there is none)."""
+    if not isinstance(messages, list):
+        return None, []
+    i = start if isinstance(start, int) and 0 <= start < len(messages) else len(messages) - 1
+    while i >= 0:
+        m = messages[i]
+        if (isinstance(m, dict) and m.get("role") == "user" and not m.get("_empty_recovery_synthetic")
+                and m.get("display_kind") != "steer"):
+            return m, messages[i + 1:]
+        i -= 1
+    return None, []
+
+
+def is_quiet_empty_turn(agent_result: dict | None) -> bool:
+    """A successful turn that ended with no text and nothing to warn about.
+
+    True when the model chose not to reply: the turn's input was injected (authorship ``by: hermes``,
+    or a machinery display kind: an agent message, process notice, subagent result, cron wake, goal
+    continuation), or the turn ran tools and ended without final text, or the loop stamped a quiet exit.
+    False for a failed, partial, interrupted or never-run turn, and for a user-started turn whose model
+    returned nothing and ran no tool: that is a real failure and keeps its warning.
+    """
+    from agent.authorship import BY_HERMES, authorship_of
+    r = agent_result
+    if not isinstance(r, dict) or any(r.get(k) for k in ("failed", "partial", "interrupted", "error")):
+        return False
+    if r.get("completed") is False or isinstance(r.get("final_response"), str) and r["final_response"].strip():
+        return False
+    if r.get("turn_exit_reason") in ("quiet_end", NOTIFICATION_NO_REPLY_EXIT):
+        return True
+    if int(r.get("api_calls", 0) or 0) <= 0:
+        return False
+    row, rows = _current_turn_rows(r.get("messages"), r.get("current_turn_user_idx"))
+    if row is None:
+        return False
+    if any(isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls") for m in rows):
+        return True
+    found = authorship_of(row)
+    if found is not None:
+        return found.get("by") == BY_HERMES
+    return is_machinery_display_kind(row.get("display_kind"))
+
+
 def display_kind_for_event(event: Any) -> str | None:
     """The persisted user-row kind for a gateway turn: only self-injected events are machinery.
 
