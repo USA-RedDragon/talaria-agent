@@ -2,14 +2,20 @@
 
 A job that prints nothing and uses next to no CPU for a set time is stalled: an ``until [ -f X ]`` loop whose producer
 died waits forever, and a subagent that handed it off with ``resume_on_exit`` showed "waiting" for hours. Each running
-job on this host is sampled for output growth (``total_output_chars``) and the CPU time of its process tree. After
-``terminal.stall_wake_minutes`` (default 20, 0 = off) without either, the owner of a handed-off or watched job is woken
-once with the job's command, how long it has been idle and has run, and the files its command waits on. Output or CPU
-resuming re-arms it, so the next stall wakes again. Nothing is ever killed. ``process_manage`` poll and list carry the
-same facts as a ``stall_warning`` line.
+job is sampled for output growth (``total_output_chars``) and, where it can be read, the CPU time of its process tree.
+After ``terminal.stall_wake_minutes`` (default 20, 0 = off) without either, the owner of a handed-off or watched job is
+woken once with the job's command, how long it has been idle and has run, and the files its command waits on. Output or
+CPU resuming re-arms it, so the next stall wakes again. Nothing is ever killed. ``process_manage`` poll and list carry
+the same facts as a ``stall_warning`` line.
 
-CPU time is read from ``/proc`` (Linux, processes this host spawned). Where it cannot be read (other platforms, sandbox
-and remote backends) the job is never called stalled: a compile with no output must not be woken for.
+CPU time is read from ``/proc`` for processes this host spawned. A job on a device or another non-local backend runs
+elsewhere, so its CPU cannot be read: it is judged by its output alone (no output for the same time), and the wake says
+so. Where ``/proc`` is missing (other platforms) a local job is not judged by idleness: a compile with no output must
+not be woken for.
+
+A second, CPU-blind limit catches a polling loop with no deadline: a job that prints nothing for
+``terminal.stall_quiet_wake_minutes`` (default 120, 0 = off) wakes its owner once however busy it is, with the command
+and how long it has run. Only output re-arms it.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 DEFAULT_STALL_MINUTES = 20.0
+DEFAULT_QUIET_MINUTES = 120.0
 SAMPLE_SECONDS = 5.0      # a job is sampled at most this often
 CPU_WINDOW_SECONDS = 5.0  # CPU use is judged over at least this much wall time (clock ticks are 10 ms)
 TICK_SECONDS = 10.0       # the registry's stall thread
@@ -40,6 +47,17 @@ def stall_threshold_seconds() -> float:
         minutes = DEFAULT_STALL_MINUTES if value is None else float(value)
     except Exception:
         minutes = DEFAULT_STALL_MINUTES
+    return max(minutes, 0.0) * 60.0
+
+
+def quiet_threshold_seconds() -> float:
+    """``terminal.stall_quiet_wake_minutes`` in seconds; 0 turns the long-quiet wake off."""
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+        value = cfg_get(read_raw_config(), "terminal", "stall_quiet_wake_minutes")
+        minutes = DEFAULT_QUIET_MINUTES if value is None else float(value)
+    except Exception:
+        minutes = DEFAULT_QUIET_MINUTES
     return max(minutes, 0.0) * 60.0
 
 
@@ -105,6 +123,9 @@ class StallState:
     window_cpu: Optional[float]
     progress_at: float
     notified: bool = False
+    output_at: float = 0.0          # when the output last grew (the job's start until it prints)
+    quiet_notified: bool = False    # the long-quiet wake went out; only output re-arms it
+    idle_judged: bool = True        # False: CPU unreadable on this host, so idleness proves nothing
 
 
 def _local(session: Any) -> bool:
@@ -113,28 +134,41 @@ def _local(session: Any) -> bool:
             and not getattr(session, "exited", False))
 
 
+def _judged(session: Any) -> bool:
+    """A running job whose output this registry sees: a local process, a sandbox or device job whose log a poller
+    reads, or a process handle a backend provided."""
+    if getattr(session, "exited", False) or getattr(session, "handed_off", False):
+        return False
+    if _local(session) or getattr(session, "env_ref", None) is not None:
+        return True
+    return getattr(session, "process", None) is not None and not getattr(session, "detached", False)
+
+
 def sample(session: Any, now: Optional[float] = None) -> Optional[StallState]:
     """Look at the job: output growth and CPU time since the last look move its progress mark. None when the job
-    cannot be judged (exited, not a process of this host, no ``/proc``)."""
-    if not _local(session):
+    cannot be judged (exited, output not seen here)."""
+    if not _judged(session):
         return None
     now = time.time() if now is None else now
+    local = bool(_local(session))
     with session._lock:
         state = session._stall
         if state is not None and now - state.sampled_at < SAMPLE_SECONDS:
             return state
         output = int(session.total_output_chars)
-        cpu = tree_cpu_seconds(session.pid)
-        if cpu is None:
-            return None
+        cpu = tree_cpu_seconds(session.pid) if local else None
+        # A remote job is judged by output alone; a local one only when /proc gave its CPU.
+        judged = cpu is not None or not local
         if state is None:
-            session._stall = StallState(now, output, cpu, now, cpu, now)
+            session._stall = StallState(now, output, cpu, now, cpu, now, output_at=now, idle_judged=judged)
             return session._stall
         state.sampled_at = now
+        state.idle_judged = judged
         if output != state.output:
             state.output = output
-            state.progress_at, state.window_at, state.window_cpu = now, now, cpu
-        elif now - state.window_at >= CPU_WINDOW_SECONDS:
+            state.progress_at, state.window_at, state.window_cpu, state.output_at = now, now, cpu, now
+            state.quiet_notified = False
+        elif cpu is not None and now - state.window_at >= CPU_WINDOW_SECONDS:
             busy = cpu - (state.window_cpu or 0.0) > BUSY_CPU_FRACTION * (now - state.window_at)
             state.window_at, state.window_cpu = now, cpu
             if busy:
@@ -145,17 +179,33 @@ def sample(session: Any, now: Optional[float] = None) -> Optional[StallState]:
         return state
 
 
-def idle_seconds(session: Any, now: Optional[float] = None) -> Optional[float]:
-    """Seconds without output or CPU once past the threshold, else None."""
-    threshold = stall_threshold_seconds()
-    if threshold <= 0:
-        return None
+@dataclass
+class Verdict:
+    kind: str       # "idle": no output and no CPU, or no output where CPU is unreadable; "quiet": no output for hours
+    seconds: float  # how long without what the kind names
+    cpu_blind: bool
+
+
+def verdict(session: Any, now: Optional[float] = None) -> Optional[Verdict]:
+    """Why the job counts as stalled now, or None."""
     now = time.time() if now is None else now
     state = sample(session, now)
     if state is None:
         return None
-    idle = now - state.progress_at
-    return idle if idle >= threshold else None
+    blind = state.cpu is None
+    threshold = stall_threshold_seconds()
+    if threshold > 0 and state.idle_judged and now - state.progress_at >= threshold:
+        return Verdict("idle", now - state.progress_at, blind)
+    quiet = quiet_threshold_seconds()
+    if quiet > 0 and now - state.output_at >= quiet:
+        return Verdict("quiet", now - state.output_at, blind)
+    return None
+
+
+def idle_seconds(session: Any, now: Optional[float] = None) -> Optional[float]:
+    """Seconds without output or CPU once past the threshold, else None."""
+    found = verdict(session, now)
+    return found.seconds if found is not None else None
 
 
 def _ago(seconds: float) -> str:
@@ -176,31 +226,45 @@ def _files_line(command: str) -> str:
     return "The command waits on: " + ", ".join(parts) + ". "
 
 
-def describe(session: Any, idle: float, now: Optional[float] = None) -> str:
+def describe(session: Any, found: Verdict, now: Optional[float] = None) -> str:
     now = time.time() if now is None else now
     ran = now - float(getattr(session, "started_at", 0) or now)
-    return (f"`{str(session.command)[:300]}` ({session.id}) has been idle for {_ago(idle)} (no output, next to no CPU) "
-            f"and has run for {_ago(ran)}. {_files_line(session.command)}")
+    command = str(session.command)[:300]
+    if found.kind == "quiet":
+        return (f"`{command}` ({session.id}) has printed nothing for {_ago(found.seconds)}, busy or not, and has run "
+                f"for {_ago(ran)}. A loop that polls with no deadline looks like this: give it one, or check that "
+                f"what it waits for can still happen. {_files_line(session.command)}")
+    why = ("no output; its CPU cannot be seen from here, as it runs on another machine"
+           if found.cpu_blind else "no output, next to no CPU")
+    return (f"`{command}` ({session.id}) has been idle for {_ago(found.seconds)} ({why}) and has run for "
+            f"{_ago(ran)}. {_files_line(session.command)}")
 
 
 def warning(session: Any, now: Optional[float] = None) -> Optional[str]:
     """The ``stall_warning`` line of a poll or list entry, or None."""
-    idle = idle_seconds(session, now)
-    if idle is None:
+    found = verdict(session, now)
+    if found is None:
         return None
-    return describe(session, idle, now) + "Check whether what it waits on is still running, or kill it."
+    return describe(session, found, now) + "Check whether what it waits on is still running, or kill it."
 
 
 def claim(session: Any, now: Optional[float] = None) -> Optional[str]:
     """The wake text for a stalled job, once per stall (None while it moves, is below the threshold, or was told)."""
     now = time.time() if now is None else now
-    idle = idle_seconds(session, now)
-    if idle is None:
+    found = verdict(session, now)
+    if found is None:
         return None
     with session._lock:
         state = session._stall
-        if state is None or state.notified:
+        if state is None:
             return None
-        state.notified = True
-    return (describe(session, idle, now) + "Check the process that should produce what it waits on, or kill the job "
+        if found.kind == "quiet":
+            if state.quiet_notified:
+                return None
+            state.quiet_notified = True
+        else:
+            if state.notified:
+                return None
+            state.notified = True
+    return (describe(session, found, now) + "Check the process that should produce what it waits on, or kill the job "
             "with process_manage(action='kill'). It is still running; Hermes did not stop it.")

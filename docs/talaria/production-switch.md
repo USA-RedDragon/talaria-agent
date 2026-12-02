@@ -89,4 +89,4 @@ Dry run on copies of both stores (2026-12-01, talaria-agent `a0285ae4f3`):
 3. Rollout tooling. `~/.cache/hx-allroll-carry.sh` matches only `v0.23.1-pN` tags, so it needs a
    `v0.23.5-tN` pattern before it can carry the new image.
 4. The talaria repository's `hermes/` build (Dockerfile, `apply-patches.sh`, the patch table) stays the
-   production source until the switch. Patches landed there after 0218 must be ported here first.
+   production source until the switch. Patches landed there after 0221 must be ported here first.

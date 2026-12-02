@@ -592,6 +592,7 @@ tests/gateway/test_tui_context_breakdown_scope.py
 tests/gateway/test_unknown_automation_settles.py
 tests/gateway/test_unviewed_completion_notes.py
 tests/gateway/test_viewer_close_lifecycle.py
+tests/gateway/test_waiting_job_activity.py
 tests/gateway/test_worker_compression_admission.py
 tests/gateway/test_ws_chat_lanes_authority.py
 tests/gateway/test_yolo_restart_revocation.py
@@ -1091,6 +1092,7 @@ tests/tools/test_process_registry_owner_chain.py
 tests/tools/test_process_registry_pty_kill.py
 tests/tools/test_process_run_time.py
 tests/tools/test_process_stall.py
+tests/tools/test_process_stall_device.py
 tests/tools/test_process_wait_clarity.py
 tests/tools/test_project_skills_scope.py
 tests/tools/test_registry.py
