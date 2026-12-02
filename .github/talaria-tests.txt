@@ -860,7 +860,9 @@ tests/hermes_cli/test_web_routers_tools_install_on_enable.py
 tests/hermes_cli/test_web_server.py
 tests/hermes_cli/test_web_server_file_ticket_generations.py
 tests/hermes_cli/test_web_server_messaging_profiles.py
+tests/hermes_cli/test_web_server_skill_bundle.py
 tests/hermes_cli/test_web_server_skill_editor.py
+tests/hermes_cli/test_web_server_skill_view.py
 tests/hermes_cli/test_web_server_skills_profiles.py
 tests/hermes_cli/test_web_toolset_profile_scope.py
 tests/hermes_cli/test_webapp_renderer_build.py

@@ -9,7 +9,7 @@ import zipfile
 
 import pytest
 
-from tests.hermes_cli.test_web_server_skill_view import (  # noqa: F401,F811  (fixtures)
+from tests.hermes_cli.test_web_server_skill_view import (
     SKILL_MD, _write_skill, client, home, project_dir, skills)
 
 

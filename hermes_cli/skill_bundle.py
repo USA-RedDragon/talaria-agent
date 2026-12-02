@@ -19,7 +19,7 @@ import time
 import uuid
 import zipfile
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Optional
 
@@ -361,7 +361,7 @@ def install_import(token: str, scope: Optional[str], project: Optional[str], sou
     shutil.rmtree(token_dir, ignore_errors=True)
     sv.record_imported(manifest_root, name, {
         "source": source, "source_kind": source_kind,
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")})
+        "at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")})
     if not enabled:
         config = load_config()
         disabled = get_disabled_skills(config)
@@ -384,7 +384,7 @@ DRAFT_PROMPT = (
 
 def _strip_fence(text: str) -> str:
     text = text.strip()
-    m = re.match(r"^```[A-Za-z]*\n(.*)\n```$", text, re.S)
+    m = re.match(r"^```[A-Za-z]*\n(.*)\n```$", text, re.DOTALL)
     return (m.group(1) if m else text).strip() + "\n"
 
 
@@ -401,7 +401,7 @@ def draft_skill(request: str) -> dict[str, str]:
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"No model could write the draft: {exc}") from exc
     content = _strip_fence(text or "")
-    fm, err, body = svio._split_frontmatter(content)
+    fm, _err, body = svio._split_frontmatter(content)
     if fm is None or not str(fm.get("name") or "").strip() or not str(fm.get("description") or "").strip() \
             or not body.strip():
         raise HTTPException(status_code=502, detail="The model did not answer with a skill file. Try again.")

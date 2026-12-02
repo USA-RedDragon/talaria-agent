@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import contextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -89,7 +89,7 @@ def last_changed(skill_dir: Path) -> str:
     if not newest:
         with suppress(OSError):
             newest = skill_dir.stat().st_mtime
-    return datetime.fromtimestamp(newest, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.fromtimestamp(newest, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _is_script(path: Path, rel: str) -> bool:

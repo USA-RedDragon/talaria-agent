@@ -6,7 +6,7 @@ GET /api/skills/file, POST /api/skills/validate, POST /api/skills/delete.
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 
 import pytest
 
@@ -77,7 +77,7 @@ class TestListExtras:
         os.utime(d / "references" / "format.md", (newest, newest))
         row = _row(client, "release-notes")
         assert row["path"] == "writing/release-notes"
-        assert row["last_changed"] == datetime.fromtimestamp(newest, timezone.utc).isoformat().replace("+00:00", "Z")
+        assert row["last_changed"] == datetime.fromtimestamp(newest, UTC).isoformat().replace("+00:00", "Z")
         assert row["category"] == "writing"
 
     def test_last_changed_ignores_dot_dirs(self, client, skills):
