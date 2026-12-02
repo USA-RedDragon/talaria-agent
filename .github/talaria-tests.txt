@@ -490,6 +490,7 @@ tests/gateway/test_retired_open_session_listing.py
 tests/gateway/test_retry_authority_refusal.py
 tests/gateway/test_retry_replacement.py
 tests/gateway/test_room_allow_silence.py
+tests/gateway/test_rpc_latency.py
 tests/gateway/test_runner_startup_failures.py
 tests/gateway/test_runtime_bootstrap_lifecycle.py
 tests/gateway/test_runtime_describe_skin.py
