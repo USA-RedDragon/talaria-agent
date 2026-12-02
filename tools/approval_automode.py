@@ -688,10 +688,32 @@ def trusted_sources() -> list[str]:
 
 
 def _trusted_source(url: str, prefixes: list[str]) -> bool:
-    if not url or any(c.isspace() for c in url) or ".." in url.split("/") or "\\" in url:
+    """Whether ``url`` (a clone URL, Go module path, package spec or image) is under one of the ``trusted_sources``
+    entries, both read through the one source normalizer (``normalize_source``): scheme, user, ``.git``, version,
+    case and spelling do not matter. A source equal to a host-and-owner entry is the owner's page, not its code."""
+    from tools.approval_chat_grants import normalize_source, source_matches
+    if not isinstance(url, str) or not url or any(c.isspace() for c in url) or "\\" in url:
         return False
-    low = url.lower()
-    return any(low.startswith(p.lower()) for p in prefixes)
+    norm = normalize_source(url)
+    if not norm:
+        return False
+    for prefix in prefixes:
+        base = normalize_source(prefix)
+        if base and (source_matches(base, norm, strict=True) or (base.count("/") >= 2 and source_matches(base, norm))):
+            return True
+    return False
+
+
+def trusted_grants() -> dict[str, dict]:
+    """``approvals.trusted_sources`` as grants (``normalized prefix -> event``): what the operator's own code is."""
+    from tools.approval_chat_grants import normalize_source
+    out: dict[str, dict] = {}
+    for prefix in trusted_sources():
+        base = normalize_source(prefix)
+        if base:
+            out.setdefault(base, {"kind": "grant", "source": base, "at": 0.0, "via": "config", "scope": "trusted",
+                                  "words": f"approvals.trusted_sources lists {base}", "key": "trusted:" + base})
+    return out
 
 
 def _inside(path: str, roots: list[str]) -> str | None:
@@ -1202,13 +1224,13 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
             command_sources = _command_sources(_without_comments(text))
             for ref, ident in command_sources:
                 if ident:
-                    display.setdefault(ident, url_source(ref, display=True) or ident)
+                    display.setdefault(ident, _display_source(ref) or ident)
             base = args.get("workdir") if tool_name == "terminal" and isinstance(args.get("workdir"), str) else None
             if tool_name == "terminal":  # what a sourced script's called functions download is not in the text
                 script_srcs = script_sources(text, base or cwd)
                 for ref, ident in script_srcs:
                     if ident:
-                        display.setdefault(ident, url_source(ref, display=True) or ident)
+                        display.setdefault(ident, _display_source(ref) or ident)
             own_paths = _fetched_paths(text, _abs_path(base, cwd) if base else cwd, sources, downloads) \
                 if tool_name == "terminal" else []
         for path in dict.fromkeys(all_paths + own_paths):  # what this action runs in or names, and where it came from
@@ -1228,6 +1250,13 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
                        fetch_urls=sorted({u for u in sources.values() if u}))
 
 
+def _display_source(ref: str) -> str | None:
+    """The source as the card shows it (owner and repo keep their case): a URL, or a scheme-less module path."""
+    from tools.approval_chat_grants import url_source
+    return url_source(ref, display=True) or (
+        url_source("https://" + ref.split("@", 1)[0], clone=True, display=True) if "://" not in ref and ":" not in ref else None)
+
+
 def _grant_lines(grants: dict, messages: list | None) -> list[str]:
     """The user's words behind each chat grant that the transcript no longer shows (compaction, the root
     chat's older part, a card choice), first, with their time: they are the user's own words."""
@@ -1235,7 +1264,7 @@ def _grant_lines(grants: dict, messages: list | None) -> list[str]:
     lines = []
     for ev in sorted(grants.values(), key=lambda e: e.get("at") or 0.0):
         words = (ev.get("words") or "").strip()
-        if not words or words in shown:
+        if not words or words in shown or ev.get("via") == "config":
             continue
         label = "User (approval card choice)" if ev.get("via") == "card" else "User (earlier in this chat)"
         lines.append(f"{_stamp(ev.get('at'))}{label}: " + _cut(words, _USER_MESSAGE_CHARS))
@@ -2072,18 +2101,37 @@ def pending_user_texts(root, db, sid: str | None) -> list[str]:
                     raw.append(text)
         except Exception as exc:
             logger.debug("Smart approval (provenance): queued messages of %s unreadable: %s", sid, exc)
+    from agent.skill_commands import skills_loaded_by_scaffold, typed_words_of_skill_turn
     out = []
     for text in raw:
         authored = user_authored_text_of(text)
+        if authored and skills_loaded_by_scaffold(authored):  # a skill load: only the words typed with it
+            authored = typed_words_of_skill_turn(authored)
         if authored and authored not in out:
             out.append(authored)
+    return out
+
+
+def _typed_words(message: Any) -> list[str]:
+    """What the user typed in *message*, for grants and withdrawals: nothing for a row Hermes wrote (a skill load, a
+    notice, an agent's message, a handoff's summary), only the instruction typed with a skill, never its text."""
+    from agent.conversation_compression_scaffolding import typed_user_words
+    from agent.skill_commands import skills_loaded_by_scaffold, typed_words_of_skill_turn
+    if handoff_parts(message) is None:
+        words = typed_user_words(message)
+        return [words] if words else []
+    out = []
+    for words in _real_words(message):  # the user's text a compaction kept
+        typed = typed_words_of_skill_turn(words) if skills_loaded_by_scaffold(words) else words
+        if typed:
+            out.append(typed)
     return out
 
 
 def _user_rows(chat_messages: list | None) -> list[tuple[float | None, str]]:
     rows = []
     for m in chat_messages or []:
-        for text in _real_words(m):
+        for text in _typed_words(m):
             rows.append((m.get("timestamp") if isinstance(m, dict) else None, text))
     return rows
 
@@ -2102,21 +2150,58 @@ def chat_grants(agent, messages: list | None, root_messages: list | None, pendin
         pending = pending_user_texts(root, db, sid)
     now = time.time()
     rows += [(now, t) for t in pending if t not in shown]
-    fresh = G.message_events(rows)
     stored = G.stored_events(db, sid) if sid else []
+    always, session = _card_scopes()
+    known = [e["source"] for e in stored if e.get("kind") == "grant" and e.get("source")] + list(always) + list(session)
+    fresh = G.message_events(rows, known=known)
     if fresh and sid and db is not None:
-        G.record_events(db, sid, fresh)
+        new = G.record_events(db, sid, fresh)
+        if new:  # a named withdrawal of a source the user allowed everywhere ends that entry in command_allowlist too
+            _revoke_always([e["source"] for e in fresh[-new:] if e["kind"] == "withdraw" and e.get("source")])
     merged = {e.get("key"): e for e in stored}
     merged.update({e["key"]: e for e in fresh if e["key"] not in merged})
+    for ident, scope in session.items():
+        ev = G.scope_grant_event(ident, scope)
+        merged.setdefault(ev["key"], ev)
+    state = G.active_grants(merged.values())
+    # An Always grant is not the chat's: a message of any chat cannot clear it (only a withdrawal that names it, which
+    # removed the entry above), so it applies after every event.
+    always, _session = _card_scopes()
+    for ident in always:
+        state[ident] = G.scope_grant_event(ident, "always")
+    for ident, ev in trusted_grants().items():  # the operator's own code (approvals.trusted_sources), any form
+        state.setdefault(ident, ev)
+    return state
+
+
+def _card_scopes() -> tuple[dict[str, str], dict[str, str]]:
+    """``(always, session)``: the code sources the user allowed on a card for every chat (``code_source:<source>`` in
+    command_allowlist, any spelling, read in the canonical form) and for this chat."""
+    from tools import approval_chat_grants as G
+    always: dict[str, str] = {}
+    session: dict[str, str] = {}
     try:
         from tools.approval import granted_code_sources
         from tools.approval_context import get_current_session_key
         for ident, scope in granted_code_sources(get_current_session_key(default="")).items():
-            ev = G.scope_grant_event(ident, scope)
-            merged.setdefault(ev["key"], ev)
+            ident = G.source_key(ident) or ident
+            (always if scope == "always" else session)[ident] = scope
     except Exception as exc:
         logger.warning("Smart approval (provenance): card grants unreadable (%s: %s)", type(exc).__name__, exc)
-    return G.active_grants(merged.values())
+    return always, session
+
+
+def _revoke_always(sources: list[str]) -> None:
+    from tools.approval import revoke_code_source
+    for src in sources:
+        try:
+            removed = revoke_code_source(src)
+        except Exception as exc:
+            logger.warning("Smart approval (provenance): could not withdraw %s from command_allowlist (%s: %s)",
+                           src, type(exc).__name__, exc)
+            continue
+        if removed:
+            logger.info("Smart approval (provenance): the user withdrew %s; removed %s", src, ", ".join(removed))
 
 
 _URL_IN_TEXT = re.compile(r"(?:https?|ssh|git)://[^\s'\"]+|[\w.-]+@[\w.-]+:[^\s'\"]+")
@@ -2411,6 +2496,8 @@ _INSTALL_VERBS = {"install", "i", "add", "get", "run", "exec", "dlx", "x", "tool
 _VALUE_FLAGS = frozenset({"-r", "-c", "-t", "-i", "--target", "--prefix", "--python", "--root", "--index-url",
                           "--extra-index-url", "--constraint", "--requirement", "--registry", "--cache",
                           "--tag", "--branch", "--rev", "--bin", "--version", "--features", "--profile"})
+_RUNNERS = frozenset({"npx", "bunx", "uvx", "pnpx"})
+_RUN_VERBS = frozenset({"run", "exec", "dlx", "x"})
 _QUIET_PROGS = frozenset({"cd", "mkdir", "ls", "echo", "true", "export", "pwd", "which", "command", "test", "printf"})
 
 
@@ -2430,22 +2517,29 @@ def _installs_only_from(command: str, refs: list[str]) -> bool:
             prog, args = "pip", args[2:]
         if prog in _QUIET_PROGS or prog in ("curl", "wget"):
             continue
-        if prog not in _INSTALLERS or not args or args[0] not in _INSTALL_VERBS:
+        runner = prog in _RUNNERS  # ``npx pkg ...``: no verb
+        if prog not in _INSTALLERS and not runner or not args or (not runner and args[0] not in _INSTALL_VERBS):
             return False
         if prog == "uv" and args[0] not in ("pip", "tool"):
             return False
         installs = True
         skip = False
         positional = False
-        for word in args[1:] if args[0] not in ("pip", "tool") else args[2:]:
+        # ``go run pkg@v check -diff``: what follows the package is the program's own arguments, not packages.
+        runs = runner or args[0] in _RUN_VERBS
+        for word in args if runner else args[1:] if args[0] not in ("pip", "tool") else args[2:]:
             if skip:
                 skip = False
             elif word.startswith("-"):
                 skip = word in _VALUE_FLAGS
-            elif word in ("install", "add", "run"):
+            elif word in ("install", "add", "run") and not positional:
                 continue
             elif word.strip("'\"").split("#")[0] in refs or word.strip("'\"") in refs:
                 positional = True
+                if runs:
+                    break
+            elif positional and runs:
+                break
             else:
                 return False
         if not positional:

@@ -80,6 +80,98 @@ def source_identity(ref: str) -> str | None:
     return f"{host}/{owner.lower()}/{repo.lower()}"
 
 
+# --- one normalizer --------------------------------------------------------------------------------------------
+# Every place that compares a source (a trusted_sources entry, a stored grant, an allowlist entry, the review
+# model's source, a card's text, a command's package argument) reads it through ``normalize_source``, so a spelling
+# can never decide whether two names are the same source.
+
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_SCP = re.compile(r"[\w.-]+@(?P<h>[\w.-]+\.[a-z]{2,}):/?(?P<p>[\w.~+-][\w.@~+/-]*)", re.IGNORECASE)
+_DEFAULT_PORTS = frozenset({"21", "22", "80", "443", "9418"})
+_NOT_A_SOURCE = re.compile(r"[\s*?\[\]{}<>$`|;&\\,\"'^]")
+_MIRRORS = {"raw.githubusercontent.com": "github.com", "codeload.github.com": "github.com",
+            "gist.githubusercontent.com": "gist.github.com"}
+
+
+def normalize_source(ref: Any) -> str | None:
+    """The canonical form of a source, or ``None`` when ``ref`` names none: lowercase ``host/path`` with the scheme
+    (``git+`` and ``docker://`` too), ``user@``, ssh ``host:`` form, default port, ``www.``, ``.git``, ``@version``,
+    ``:tag``, ``#ref``, ``?query`` and trailing slash removed; ``github:o/r`` and a bare ``o/r`` are GitHub; GitHub's
+    raw, codeload and API hosts are ``github.com``; Docker Hub's hosts are ``docker.io``. The path stays whole
+    (``github.com/o/r/cmd/x``): :func:`source_matches` compares by path prefix."""
+    if not isinstance(ref, str):
+        return None
+    text = ref.strip().strip("'\"").rstrip(".,;:)!?\"'").rstrip("/")
+    if not text or len(text) > 400:
+        return None
+    short = _NPM_SHORTHAND.fullmatch(text)
+    if short:
+        host = {"github": "github.com", "gist": "gist.github.com", "gitlab": "gitlab.com",
+                "bitbucket": "bitbucket.org"}[short.group(1).lower()]
+        text, scheme = f"{host}/{short.group(2)}", True
+    else:
+        if text.lower().startswith("git+"):
+            text = text[4:]
+        scheme = bool(_SCHEME.match(text))
+        text = _SCHEME.sub("", text, count=1)
+        scp = None if scheme else _SCP.fullmatch(text)
+        if scp:
+            text, scheme = f"{scp.group('h')}/{scp.group('p')}", True
+    text = re.split(r"[?#]", text, maxsplit=1)[0].rstrip("/")
+    if not text or _NOT_A_SOURCE.search(text):
+        return None
+    head, _, rest = text.partition("/")
+    head = head.rsplit("@", 1)[-1] if "@" in head else head
+    host, _, port = head.partition(":")
+    host = host.lower().rstrip(".")
+    segments = [unquote(s) for s in rest.split("/") if s]
+    if not scheme and "." not in host and segments:  # a bare ``owner/repo`` is GitHub's
+        host, port, segments = "github.com", "", [head] + segments
+    host = host.removeprefix("www.")
+    if not _HOST_RE.fullmatch(host) or "." not in host:
+        return None
+    segments = [s.split("@", 1)[0] if "@" in s and not s.startswith("@") else s for s in segments]
+    registry = _REGISTRIES.get(host)
+    if registry is not None and segments and ":" in segments[-1]:  # an image's ``:tag``
+        segments[-1] = segments[-1].split(":", 1)[0]
+    if any(s in (".", "..") or not _SEG_RE.fullmatch(s) for s in segments):
+        return None
+    if segments and segments[-1].lower().endswith(".git"):
+        segments[-1] = segments[-1][:-4]
+    host = _MIRRORS.get(host, host)
+    if host == "api.github.com" and segments[:1] == ["repos"]:
+        host, segments = "github.com", segments[1:]
+    if registry is not None:
+        host = registry
+        if host == "docker.io" and len(segments) == 1:
+            segments = ["library"] + segments
+    elif port and port not in _DEFAULT_PORTS and port.isdigit():
+        host = f"{host}:{port}"
+    return "/".join([host] + [s.lower() for s in segments])
+
+
+def _aliases(norm: str) -> set[str]:
+    """A GitHub repo and its ``ghcr.io`` image are one source."""
+    out = {norm}
+    if norm.startswith("ghcr.io/"):
+        out.add("github.com/" + norm[len("ghcr.io/"):])
+    elif norm.startswith("github.com/"):
+        out.add("ghcr.io/" + norm[len("github.com/"):])
+    return out
+
+
+def source_matches(prefix: str, norm: str, *, strict: bool = False) -> bool:
+    """Whether the normalized source ``norm`` is ``prefix`` or lies under it (on a path-segment boundary; GitHub
+    and ghcr.io names are alike). ``strict``: only a source under ``prefix``, never ``prefix`` itself."""
+    if not prefix or not norm:
+        return False
+    for p in _aliases(prefix):
+        for n in _aliases(norm):
+            if n.startswith(p + "/") or (n == p and not strict):
+                return True
+    return False
+
+
 # --- download sources ---------------------------------------------------------------------------------
 # A source is named the same way whether code is cloned from it or downloaded from it: GitHub (and its raw and
 # codeload hosts) and the other forges give ``host/owner/repo``, so a release asset of a repo and a clone of
@@ -312,11 +404,36 @@ def fetch_identity(ref: str) -> str | None:
     return url_source(ref)
 
 
+def source_key(ref: Any) -> str | None:
+    """The grant identity of a source: its canonical form (:func:`normalize_source`), cut to ``host/owner/repo``
+    on a forge (``github.com/o/r/cmd/x`` is the repo ``github.com/o/r``) and to the project on a package host."""
+    norm = normalize_source(ref)
+    if norm is None:
+        return None
+    host = norm.split("/", 1)[0]
+    if host in _GITHUB_HOSTS or host in _FORGE_HOSTS or host == "gist.github.com":
+        return url_source("https://" + norm, clone=True) or norm
+    if host in _PROJECT_HOSTS and isinstance(ref, str) and _SCHEME.match(ref.strip()):
+        return url_source(ref) or norm
+    return norm
+
+
 def covers(grants: Any, ref: str) -> bool:
-    """Whether a grant covers the source ``ref`` names: its identity, by either reading, is granted."""
+    """Whether a grant covers the source ``ref`` names: a grant (or trusted prefix) equal to the source or above it
+    on a path-segment boundary, by any reading of the reference (canonical form, forge identity, image)."""
     image = image_source(ref) if isinstance(ref, str) and ref.startswith("docker://") else None
     ids = {image[0]} if image else {i for i in (url_source(ref), source_identity(ref)) if i}
-    return bool(ids & set(grants))
+    norm = normalize_source(ref)
+    if norm:
+        ids.add(norm)
+    key = source_key(ref)
+    if key:
+        ids.add(key)
+    for grant in grants:
+        gn = normalize_source(grant) or (grant.lower() if isinstance(grant, str) else "")
+        if any(source_matches(gn, i) for i in ids):
+            return True
+    return False
 
 
 _CMD_URL = re.compile(
@@ -372,10 +489,31 @@ def _sentences(text: str) -> list[str]:
     return [s for s in _SENTENCE.split(text or "") if s.strip()]
 
 
-def events_of_text(text: str) -> list[tuple[str, str | None]]:
-    """``(kind, source)`` events one user message makes: ``("grant", src)`` or ``("withdraw", src|None)``
-    (``None`` withdraws every grant of the chat). A question grants nothing."""
+_REVOKE = re.compile(r"\b(stop\s+(?:allowing|approving|permitting|authori[sz]ing)|no\s+longer\s+(?:allow\w*|approv\w*|permit\w*)|"
+                    r"revok\w+|withdr(?:aw\w*|ew)|rescind\w*|disallow\w*|forbid\w*|"
+                    r"(?:do\s*n['\u2019]?t|do\s+not)\s+(?:allow|approve|permit))\b", re.IGNORECASE)
+_PERMISSION_NOUN = re.compile(r"\b(approv\w*|grants?|permission|allow\w*|permit\w*|consent|authori[sz]\w*)\b", re.IGNORECASE)
+
+
+def _named_in(sentence: str, known: Iterable[str]) -> list[str]:
+    """The granted sources whose repository name (the last path segment, at least 3 characters) the sentence says."""
+    out = []
+    for src in known:
+        name = src.rstrip("/").rsplit("/", 1)[-1]
+        if len(name) >= 3 and re.search(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])", sentence, re.IGNORECASE):
+            out.append(src)
+    return out
+
+
+def events_of_text(text: str, known: Iterable[str] = ()) -> list[tuple[str, str | None]]:
+    """``(kind, source)`` events one message the user typed makes: ``(\"grant\", src)`` or ``(\"withdraw\", src|None)``
+    (``None`` withdraws every grant of the chat). A question grants nothing. A withdrawal is an explicit revocation:
+    a negated run or permission that names a source, a revoking verb (``stop allowing``, ``revoke``, ``no longer
+    approve``) that names a granted source by its repository name (``known``: the granted sources), or one that
+    names a permission (``I revoke the approval``) and no source. ``never install anything`` and ``this no longer
+    needs to run`` withdraw nothing."""
     out: list[tuple[str, str | None]] = []
+    known = list(known)
     for sentence in _sentences(text):
         srcs = sources_in(sentence)
         negated = bool(_NEGATION.search(sentence))
@@ -388,7 +526,14 @@ def events_of_text(text: str) -> list[tuple[str, str | None]]:
                 continue
             if _RUN.search(sentence) and _PERMIT.search(sentence):
                 out.extend(("grant", s) for s in srcs)
-        elif _WITHDRAW.search(sentence) and re.search(r"\b(approv|grant|permission|allow|run|code)", sentence, re.IGNORECASE):
+                known.extend(s for s in srcs if s not in known)
+            continue
+        if sentence.rstrip().endswith("?") or not _REVOKE.search(sentence) and not _WITHDRAW.search(sentence):
+            continue
+        named = _named_in(sentence, known) if _REVOKE.search(sentence) else []
+        if named:
+            out.extend(("withdraw", s) for s in named)
+        elif _WITHDRAW.search(sentence) and _PERMISSION_NOUN.search(sentence):
             out.append(("withdraw", None))
     return out
 
@@ -397,15 +542,20 @@ def _key(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:16]
 
 
-def message_events(rows: Iterable[tuple[float | None, str]]) -> list[dict]:
-    """Events from user-authored texts ``(timestamp, text)`` in chat order. A row without a time takes the
-    time of the row before it, so order holds."""
+def message_events(rows: Iterable[tuple[float | None, str]], known: Iterable[str] = ()) -> list[dict]:
+    """Events from the texts the user typed ``(timestamp, text)`` in chat order. A row without a time takes the
+    time of the row before it, so order holds. ``known``: the sources already granted (a withdrawal may name one
+    by its repository name)."""
     out: list[dict] = []
     last = 0.0
+    seen = list(known)
     for ts, text in rows:
         ts = float(ts) if isinstance(ts, (int, float)) and ts > 0 else last
         last = ts
-        for kind, src in events_of_text(text):
+        for kind, src in events_of_text(text, seen):
+            src = (source_key(src) or src) if src else src
+            if kind == "grant" and src and src not in seen:
+                seen.append(src)
             out.append({"kind": kind, "source": src, "at": ts, "via": "message",
                         "words": text[:600], "key": _key(kind, src, ts, text)})
     return out
@@ -460,7 +610,10 @@ def stored_events(db, session_id: str) -> list[dict]:
         except Exception as exc:
             logger.debug("approval grants of %s unreadable: %s", sid, exc)
             continue
-        out.extend(e for e in items if isinstance(e, dict) and e.get("kind") in ("grant", "withdraw"))
+        for e in items:
+            if isinstance(e, dict) and e.get("kind") in ("grant", "withdraw"):
+                src = e.get("source")  # stored before the one normalizer: read in its canonical form
+                out.append({**e, "source": source_key(src) or src} if isinstance(src, str) and src else e)
     return out
 
 
@@ -488,7 +641,7 @@ def record_events(db, session_id: str, events: list[dict]) -> int:
 
 def card_identity(ref: str) -> str | None:
     """The identity a card's source names: an identity already (``github.com/o/r``, ``dl.example.com``,
-    ``docker.io/o/i``), or a URL or ``owner/repo`` reference."""
+    ``docker.io/o/i``), or a URL, ``owner/repo`` or Go module reference, in the one canonical form."""
     if not isinstance(ref, str):
         return None
     ref = ref.strip()
@@ -497,9 +650,7 @@ def card_identity(ref: str) -> str | None:
         return image[0]
     if not ref or any(c.isspace() for c in ref) or "," in ref:
         return None
-    if "://" not in ref and "@" not in ref and ":" not in ref.split("/", 1)[0] and "." in ref.split("/", 1)[0]:
-        return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.IGNORECASE) else None
-    return url_source(ref) or source_identity(ref)
+    return source_key(ref)
 
 
 def _card_words(src: str, where: str) -> str:

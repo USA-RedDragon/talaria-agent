@@ -1309,6 +1309,37 @@ def granted_code_sources(session_key: str) -> dict[str, str]:
     return {k: v for k, v in out.items() if k}
 
 
+def revoke_code_source(source: str) -> list[str]:
+    """Remove the Always entries (``code_source:<source>``, any spelling) that name ``source``, from this process and
+    from ``command_allowlist``. Returns the entries removed."""
+    from tools.approval_chat_grants import source_key
+    want = source_key(source)
+    if not want:
+        return []
+    with _lock:
+        removed = [k for k in _permanent_set() if isinstance(k, str) and k.startswith(CODE_SOURCE_PREFIX)
+                   and source_key(k[len(CODE_SOURCE_PREFIX):]) == want]
+    if not removed:
+        return []
+    try:
+        from hermes_cli import config as config_mod
+        path = config_mod.get_config_path()
+        with config_mod.config_write_lock(path):
+            on_disk = _allowlist_entries(config_mod.require_readable_config_before_write(path).get("command_allowlist"))
+            keep = sorted(on_disk - set(removed))
+            if keep != sorted(on_disk):
+                config_mod.write_user_config_key(path, "command_allowlist", keep)
+            with _lock:
+                _permanent_baseline_by_home[_baseline_key()] = set(keep)
+                governing = _permanent_set()
+                governing.difference_update(removed)
+    except Exception as e:
+        logger.warning("Could not remove %s from command_allowlist: %s", removed, e)
+        with _lock:
+            _permanent_set().difference_update(removed)
+    return removed
+
+
 def override_key(command: str) -> str:
     """The approval key of one exact action (a smart-DENY or provenance override): the hash of its text."""
     return "smart_override:" + hashlib.sha256(str(command or "").encode("utf-8")).hexdigest()[:16]
