@@ -255,6 +255,10 @@ class CanonicalListParams(ProfileParams):
     # Only conversations this audience may see, as ``filter_session_list`` plugin hooks judge it
     # (``gateway/session_listing.visible_to``), with every other param. Refused when no hook judges it.
     audience: str | None = None
+    # Stored scope only: just these conversations (1-100 ids), looked up by id with no walk of the history;
+    # one Hermes lacks or the picker does not offer is skipped. Takes no ``cursor``, ``query``, ``workspace``
+    # or ``title``.
+    session_ids: list[str] | None = None
 
 
 class CanonicalSessionListRow(Result):

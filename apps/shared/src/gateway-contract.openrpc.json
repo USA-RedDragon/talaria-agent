@@ -9771,6 +9771,21 @@
             ],
             "default": null,
             "title": "Audience"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Ids"
           }
         },
         "title": "CanonicalListParams",

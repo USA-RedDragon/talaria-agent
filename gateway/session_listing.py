@@ -18,10 +18,18 @@ _CURSOR_TAG = 'l1'
 _CURSOR_MAX_CHARS = 1024
 _QUERY_MAX_CHARS = 200
 _BATCH = 200
+MAX_SESSION_IDS = 100
 
 
 def check_page_params(params):
-    """``query`` and ``cursor`` filter and page the stored listing only; anything else is ``invalid_params``."""
+    """``query``, ``cursor`` and ``session_ids`` apply to the stored listing only; anything else is ``invalid_params``."""
+    ids = params.get('session_ids')
+    if ids is not None:
+        if (params.get('scope') != 'stored' or not isinstance(ids, list) or not 1 <= len(ids) <= MAX_SESSION_IDS
+                or not all(isinstance(sid, str) and sid for sid in ids)):
+            raise AuthorityRefusal('invalid_params', field='session_ids')
+        if any(key in params for key in ('cursor', 'query', 'workspace', 'title')):
+            raise AuthorityRefusal('invalid_params', field='session_ids')
     query, cursor = params.get('query'), params.get('cursor')
     if query is None and cursor is None:
         return
@@ -123,7 +131,7 @@ def visible_to(audience, session_ids):
 
 
 def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, workspace=None, picker=False,
-                           query=None, cursor=None, audience=None):
+                           query=None, cursor=None, audience=None, session_ids=None):
     """Offer legacy local rows only to the same native transport that may resume them.
 
     Canonical sessions are already in the live feed. Old local rows have no policy
@@ -133,6 +141,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     *query*: only titles or ids containing it (``list_sessions_rich(search_query=)``). *cursor*: continue after
     the page that returned it; ``next_cursor`` is None once the storage listing is exhausted.
     *audience*: only the rows ``visible_to`` keeps for it, judged before the page is cut to *limit*.
+    *session_ids*: only these rows, looked up by id with no walk of the storage listing (a pinned chat the
+    newest page lacks); an id the picker would not offer, or that is missing, is skipped, and there is no cursor.
     """
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
@@ -143,7 +153,10 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
     store = authority_persistence(authority)
-    candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query)
+    if session_ids is not None:
+        candidates = _asked_candidates(authority, actor, store, session_ids)
+    else:
+        candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
     while len(sessions) < limit:
         # A scoped page judges candidates in batches: one hook call per batch, not per row.
@@ -164,7 +177,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             exhausted = True
             break
         offset, exhausted = batch[-1][2], batch[-1][3]
-    if exhausted:
+    if exhausted or session_ids is not None:
         offset = None
     if picker and sessions:
         from gateway.session_picker_fields import fill_picker_fields
@@ -176,7 +189,6 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
 def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query):
     """Each stored row the picker may list, newest first, from storage *offset*, as
     ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``."""
-    from gateway.session_local_migration import legacy_row
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
     own_profile = _own_profile(store)
     rule = owner_rule()
@@ -190,35 +202,58 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
         for entry in rows:
             offset += 1
             last = short and offset == end
-            row = entry.session
-            local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
-            if not local and _messaging_platform(row.source) is None:
-                continue  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
-            sid = store.lineage.tip(row.session_id)
-            tip = store.sessions.get(sid)
-            if tip is None:
-                continue
-            if not local:
-                # A messaging conversation, under its lineage root (the cold mount; the listing
-                # projects a compressed lineage onto its tip): this profile's rows the mount opens.
-                root = entry.lineage_root_id or row.session_id
-                if (row.profile_name in (None, '', own_profile) and mountable(authority, root)
-                        and root not in seen):
-                    seen.add(root)
-                    yield _picker_row(root, row, tip, root), (root, sid, entry), offset, last
-                continue
-            closed = _closed_local_session(authority, actor, row, tip)
-            if closed is not None:
-                if closed['id'] not in seen:
-                    seen.add(closed['id'])
-                    yield closed, (closed['id'], sid, entry), offset, last
-                continue
-            if not legacy_readable(authority, actor, sid):
-                continue
-            yield (_picker_row(row.session_id, row, tip, sid), (entry.lineage_root_id or row.session_id, sid, entry),
-                   offset, last)
+            offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen)
+            if offered is not None:
+                yield *offered, offset, last
         if short:
             return
+
+
+def _asked_candidates(authority, actor, store, session_ids):
+    """The rows named by *session_ids* the picker offers, as ``_stored_candidates`` yields them, found by id.
+    Their storage offset says nothing (``0``) and the last one ends the listing."""
+    own_profile = _own_profile(store)
+    rule = owner_rule()
+    seen = set()
+    for sid in dict.fromkeys(session_ids):
+        row = store.sessions.get(sid)
+        if row is None:
+            continue
+        offered = _offered(authority, actor, store, row, None, own_profile, rule, seen)
+        if offered is not None:
+            yield *offered, 0, False
+
+
+def _offered(authority, actor, store, row, entry, own_profile, rule, seen):
+    """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
+    *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read."""
+    from gateway.session_local_migration import legacy_row
+    local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
+    if not local and _messaging_platform(row.source) is None:
+        return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
+    sid = store.lineage.tip(row.session_id)
+    tip = store.sessions.get(sid)
+    if tip is None:
+        return None
+    root_id = getattr(entry, 'lineage_root_id', None)
+    if not local:
+        # A messaging conversation, under its lineage root (the cold mount; the listing
+        # projects a compressed lineage onto its tip): this profile's rows the mount opens.
+        root = root_id or row.session_id
+        if (row.profile_name in (None, '', own_profile) and mountable(authority, root)
+                and root not in seen):
+            seen.add(root)
+            return _picker_row(root, row, tip, root), (root, sid, entry)
+        return None
+    closed = _closed_local_session(authority, actor, row, tip)
+    if closed is not None:
+        if closed['id'] in seen:
+            return None
+        seen.add(closed['id'])
+        return closed, (closed['id'], sid, entry)
+    if not legacy_readable(authority, actor, sid):
+        return None
+    return _picker_row(row.session_id, row, tip, sid), (root_id or row.session_id, sid, entry)
 
 
 def _closed_local_session(authority, actor, row, tip):

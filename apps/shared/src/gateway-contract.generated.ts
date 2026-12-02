@@ -5440,6 +5440,7 @@ export interface CanonicalListParams {
   query?: string | null
   cursor?: string | null
   audience?: string | null
+  session_ids?: string[] | null
 }
 export interface CanonicalListResult {
   sessions: CanonicalSessionListRow[]
