@@ -2,7 +2,7 @@
 
 Every request's wall time (from the frame's dispatch to its answer) is recorded. A request slower than ``SLOW_S``
 logs one INFO line with its method and time; every ``SUMMARY_EVERY_S`` one INFO line gives count, p50, p95 and max
-per method for the window. Only method names and durations are logged, never parameters or results.
+per method for the window. A slow line also names the request's shape (which parameters it carried, its scope, limit and id count), never a value.
 """
 
 from __future__ import annotations
@@ -46,7 +46,23 @@ def _summary(samples: dict[str, list[float]]) -> str:
     return "; ".join(parts)
 
 
-def record(method: str, seconds: float) -> None:
+_SHAPE_FLAGS = ("picker", "include_hidden", "workspace", "query", "cursor", "title", "audience", "source")
+
+
+def shape(params: object) -> str:
+    """The parameter shape of a request: its flags, ``scope``, ``limit`` and ``session_ids`` count; no other value."""
+    if not isinstance(params, dict):
+        return ""
+    parts = [flag for flag in _SHAPE_FLAGS if params.get(flag)]
+    for key in ("scope", "limit"):
+        if isinstance(params.get(key), (str, int)) and not isinstance(params.get(key), bool):
+            parts.append(f"{key}={str(params[key])[:12]}")
+    if isinstance(params.get("session_ids"), list):
+        parts.append(f"ids={len(params['session_ids'])}")
+    return ",".join(parts)
+
+
+def record(method: str, seconds: float, params: object = None) -> None:
     """Record one answered request; flushes the window's summary once it is ``SUMMARY_EVERY_S`` old."""
     global _window_start
     now = time.monotonic()
@@ -64,11 +80,12 @@ def record(method: str, seconds: float) -> None:
     if flushed:
         logger.info("rpc latency (last %.0fs): %s", elapsed, _summary(flushed))
     if seconds >= SLOW_S:
-        logger.info("slow rpc method=%s ms=%d", method, int(seconds * 1000))
+        detail = shape(params)
+        logger.info("slow rpc method=%s ms=%d%s", method, int(seconds * 1000), f" shape={detail}" if detail else "")
 
 
 @contextlib.contextmanager
-def observe(method: object) -> Iterator[None]:
+def observe(method: object, params: object = None) -> Iterator[None]:
     """Time one request and count it in flight for the stall watchdog's reports."""
     name = method if isinstance(method, str) and method else "?"
     from gateway import stall_watchdog
@@ -77,4 +94,4 @@ def observe(method: object) -> Iterator[None]:
         with stall_watchdog.track_request(name):
             yield
     finally:
-        record(name, time.monotonic() - started)
+        record(name, time.monotonic() - started, params)

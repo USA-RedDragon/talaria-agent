@@ -48,3 +48,13 @@ def test_observe_counts_the_request_in_flight(monkeypatch):
     with rpc_latency.observe("session.list"):
         assert stall_watchdog.inflight_counts().get("session.list") == 1
     assert "session.list" not in stall_watchdog.inflight_counts()
+
+
+def test_slow_line_names_the_request_shape_never_a_value(monkeypatch, caplog):
+    _fresh(monkeypatch, 1000.0)
+    params = {"scope": "stored", "limit": 200, "picker": True, "workspace": "/secret/path", "session_ids": ["a", "b"]}
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        rpc_latency.record("session.list", rpc_latency.SLOW_S + 0.5, params)
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc")][0]
+    assert line.endswith("shape=picker,workspace,scope=stored,limit=200,ids=2"), line
+    assert "/secret" not in line

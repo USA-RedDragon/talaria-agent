@@ -521,7 +521,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # path). Inline handlers return the response dict, written here from the loop.
         try:
             from gateway import rpc_latency
-            with rpc_latency.observe(req_method):
+            with rpc_latency.observe(req_method, req.get("params") if isinstance(req, dict) else None):
                 resp = await _dispatch_request(authority_connection, req, req_method, transport)
         # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
         except Exception:
