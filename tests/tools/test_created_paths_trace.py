@@ -218,3 +218,50 @@ def test_deleting_an_own_traced_path_needs_no_card(judge, home, monkeypatch):
     other = _review_agent("turn-x", "sess-x")
     other._inherited_conversation_id = "chat-2"
     assert A.review("terminal", {"command": f"sudo rm -rf -- {traced}"}, agent=other, cwd=None).decision == "block"
+
+
+# --- delete by ~ and twice -----------------------------------------------------------------------------------
+
+def test_a_traced_path_is_deleted_by_its_own_chat_named_with_a_tilde(home, monkeypatch):
+    agent = Agent()
+    monkeypatch.setattr(cp, "agent_run", lambda a: bash(home))
+    made = home / ".cache" / "hx-check"
+    (made).mkdir()
+    (made / "x").write_text("1")
+    cp.record_command(agent, "mkdir x", _traced({"path": str(made), "dir": True}), _probe(home, "mkdir x"))
+    out = json.loads(cp.leftovers_tool("delete", paths=["~/.cache/hx-check"], agent=agent))
+    assert out == {"ok": True, "deleted": [str(made)], "refused": {}, "unknown": []}
+    assert not made.exists()
+    # a second delete finds it gone and says so, instead of calling it unproven
+    again = json.loads(cp.leftovers_tool("delete", paths=["~/.cache/hx-check", str(made), "$HOME/.cache/hx-check"],
+                                         agent=agent))
+    assert again["ok"] is True and again["deleted"] == [] and again["refused"] == {}
+    assert again["already_gone"] == [str(made)]
+
+
+def test_another_chat_cannot_delete_a_traced_path_by_tilde(home, monkeypatch):
+    agent = Agent()
+    monkeypatch.setattr(cp, "agent_run", lambda a: bash(home))
+    made = home / ".cache" / "hx-check"
+    made.mkdir()
+    cp.record_command(agent, "mkdir x", _traced({"path": str(made), "dir": True}), _probe(home, "mkdir x"))
+    other = Agent(session_id="chat-2")
+    other._approval_review_root_session = other._inherited_conversation_id = "chat-2"
+    out = json.loads(cp.leftovers_tool("delete", paths=["~/.cache/hx-check", str(made)], agent=other))
+    assert out["ok"] is False and out["deleted"] == [] and made.exists()
+    assert set(out["refused"]) == {str(made)}
+
+
+def test_the_disk_matches_the_delete_result(home, monkeypatch):
+    agent = Agent()
+    monkeypatch.setattr(cp, "agent_run", lambda a: bash(home))
+    made = home / ".cache" / "hx-check"
+    made.mkdir()
+    cp.record_command(agent, "mkdir x", _traced({"path": str(made), "dir": True}), _probe(home, "mkdir x"))
+    made.rmdir()
+    made.mkdir()  # recreated by someone else after a delete would have run: still deletable, it is the same path
+    out = cp.delete(agent, ["~/.cache/hx-check"])
+    assert out["deleted"] == [str(made)] and not made.exists()
+    made.mkdir()  # a new folder at a path already deleted by this chat is not claimed as gone
+    out = cp.delete(agent, [str(made)])
+    assert out["ok"] is False and out["deleted"] == [] and made.exists()

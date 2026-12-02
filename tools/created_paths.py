@@ -530,7 +530,11 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
                                       "when you are done; otherwise hand it to the user with a reason"}
     key = chat_key(agent)
     me = creator_id(agent)
-    wanted = {posixpath.normpath(p) for p in paths if isinstance(p, str) and p}
+    home = ""
+    if _wants_home(paths):
+        run = agent_run(agent)
+        home = _home(run) if run is not None else ""
+    wanted = {posixpath.normpath(expand_home(p, home)) for p in paths if isinstance(p, str) and p}
     done, unknown = [], []
     with _LOCK:
         data = load(key)
@@ -557,6 +561,18 @@ def _remember_lane(agent: Any, data: dict) -> None:
         name = task_name(agent)
         if name:
             data.setdefault("names", {})[by] = name
+
+
+def expand_home(path: str, home: str) -> str:
+    """``~``, ``~/x``, ``$HOME`` and ``${HOME}/x`` as the backend's home folder; the records hold absolute paths."""
+    for head in ("~", "$HOME", "${HOME}"):
+        if home and (path == head or path.startswith(head + "/")):
+            return posixpath.normpath(home + path[len(head):])
+    return path
+
+
+def _wants_home(paths: Iterable[Any]) -> bool:
+    return any(isinstance(p, str) and p.startswith(("~", "$HOME", "${HOME}")) for p in paths)
 
 
 def _home(run: Run) -> str:
@@ -597,9 +613,9 @@ def delete(agent: Any, paths: list[str]) -> dict:
     run = agent_run(agent)
     if run is None:
         return {"ok": False, "error": "no backend to delete on", "deleted": [], "refused": {}, "unknown": []}
-    wanted = list(dict.fromkeys(posixpath.normpath(p) if p.startswith("/") else p
-                                for p in paths if isinstance(p, str) and p))
     home = _home(run)
+    wanted = list(dict.fromkeys(posixpath.normpath(expand_home(p, home)) if p.startswith(("/", "~", "$HOME", "${HOME}"))
+                                else p for p in paths if isinstance(p, str) and p))
     uid: list = []
 
     def backend_uid() -> Optional[int]:
@@ -612,6 +628,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
         return uid[0]
 
     deleted: list[str] = []
+    already_gone: list[str] = []
     refused: dict[str, str] = {}
     unknown: list[str] = []
     changed = False
@@ -620,7 +637,13 @@ def delete(agent: Any, paths: list[str]) -> dict:
         finished = set(data.get("finished") or [])
         live = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
         index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
+        gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
+                and e.get("deleted_by") and in_lane(data, e, me)}
         for p in wanted:
+            if p not in index and p in gone and _absent(run, p):
+                # Deleted by an earlier call of this lane and still gone: say so, do not call it unproven.
+                already_gone.append(p)
+                continue
             e = index.get(p)
             if e is None or not in_lane(data, e, me):
                 unknown.append(p)
@@ -674,8 +697,19 @@ def delete(agent: Any, paths: list[str]) -> dict:
             deleted.append(p)
         if deleted or changed:
             _save(key, data)
-    return {"ok": bool(deleted) and not refused and not unknown, "deleted": deleted, "refused": refused,
-            "unknown": unknown}
+    out = {"ok": bool(deleted or already_gone) and not refused and not unknown, "deleted": deleted,
+           "refused": refused, "unknown": unknown}
+    if already_gone:
+        out["already_gone"] = already_gone
+    return out
+
+
+def _absent(run: Run, path: str) -> bool:
+    try:
+        code, out = run(f"set -- {_q(path)}; " + 'if [ -L "$1" ] || [ -e "$1" ]; then echo THERE; else echo GONE; fi')
+    except Exception:
+        return False
+    return code == 0 and "GONE" in out
 
 
 def chats() -> list[str]:
