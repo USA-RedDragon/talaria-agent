@@ -4,6 +4,8 @@ name: Release
 # (v0.23.5-t1, v0.23.5-t2, then v0.24.0-t1 after a sync moves the base), with the git tag and GitHub
 # release of the same name. The upstream version is in .github/upstream.txt. The image is
 # ghcr.io/usa-reddragon/talaria-hermes, also tagged latest-stable.
+# After the release, the new tag is sent to talaria (a repository_dispatch of type deploy-bump), which pins it
+# in its install kit and publishes a new all-in-one image.
 # Run it by hand with publish off (the default) for a dry run: it checks and builds both platforms
 # without pushing. The optional ref input names the commit to release instead of the tip of main.
 
@@ -288,6 +290,38 @@ jobs:
             echo "Based on Hermes Agent by Nous Research (MIT). Not affiliated with or endorsed by Nous Research."
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --verify-tag --latest=false --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+
+  # The image is published: tell talaria, whose deploy-bump workflow pins it in the install kit on main and
+  # tags the next all-in-one image. The auto-commit app's token reaches only the talaria repository, with
+  # contents: write, which is what a repository_dispatch needs (a workflow_dispatch would need actions: write,
+  # which the app does not have).
+  deploy-bump:
+    name: Pin in the talaria install kit
+    needs: [version, manifest]
+    if: needs.version.outputs.push == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.AUTO_COMMIT_APP_ID }}
+          private-key: ${{ secrets.AUTO_COMMIT_APP_KEY }}
+          owner: USA-RedDragon
+          repositories: talaria
+          permission-contents: write
+
+      - name: Send the release to talaria
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+        run: |
+          gh api -X POST repos/USA-RedDragon/talaria/dispatches \
+            -f event_type=deploy-bump \
+            -f "client_payload[pins]=hermes=$TAG@$DIGEST"
+          echo "Sent hermes=$TAG@$DIGEST to USA-RedDragon/talaria (deploy-bump)" >> "$GITHUB_STEP_SUMMARY"
 
   # An image that failed leaves no tag behind, or the next run would skip its number.
   untag:
