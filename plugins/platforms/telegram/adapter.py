@@ -5727,9 +5727,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         try:
             event = event or self._build_message_event(message, msg_type, update_id=update_id)
             session_entry = store.get_or_create_session(self._telegram_group_observe_shared_source(event.source))
-            entry = {
-                "role": "user", "content": self._telegram_group_observe_attributed_text(event),
-                "timestamp": time.time(), "observed": True}
+            from agent.authorship import typed, user_row
+            # A group member typed it (the attributed text names who); it is not Hermes' own text.
+            entry = user_row(self._telegram_group_observe_attributed_text(event), typed(),
+                             timestamp=time.time(), observed=True)
             if event.message_id:
                 entry["message_id"] = str(event.message_id)
             self._accept_update()
