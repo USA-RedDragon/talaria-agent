@@ -43,7 +43,7 @@ from persistence.sqlite._state.guard import (
     _register_test_instance,
 )
 from persistence.sqlite._state.readpool import (
-    _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, note_read_pool_exhausted,
+    _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, note_read_pool_exhausted, reader_site,
 )
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
@@ -600,7 +600,7 @@ class StoreHolder:
                 return None
         # Permit BEFORE the open: openers race for permits, not descriptors.
         if not self._read_budget.acquire(self):
-            note_read_pool_exhausted(self.db_path)
+            note_read_pool_exhausted(self.db_path, self._read_budget.holders())
             return None
         conn = None  # bound before the try so the handlers can close a half-open one
         try:
@@ -665,9 +665,11 @@ class StoreHolder:
         self._log_reopen_notice("read")
         conn = self._checkout_read_conn()
         if conn is not None:
+            self._read_budget.note_checkout(conn, reader_site())
             try:
                 yield conn
             finally:
+                self._read_budget.note_return(conn)
                 returned = False
                 with self._read_conns_lock:
                     if not self._read_conns_closed:

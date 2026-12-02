@@ -3,9 +3,11 @@ process-wide permit ceilings plus a descriptor-headroom gate, so N handles on
 one state.db cannot walk the process into EMFILE. Idle pooled connections keep
 their permit and are reclaimable across peers on the same path."""
 
+import collections
 import errno
 import logging
 import os
+import sys
 import threading
 import time
 import weakref
@@ -32,7 +34,10 @@ logger = logging.getLogger("hermes_state")
 # number of short retries makes the open succeed instead of 500-ing the whole /api/sessions poll (or any
 # other read-only opener). Deliberately NOT attempted on writable opens: a writer owns the transition, so an
 # IOERR there means a real storage/fd problem.
-_READ_POOL_MAX = 8
+# 16: a gateway runs dozens of agent lanes that read at once (one measured at ~130 threads and 50+ lanes on a 4 GB
+# state.db); 8 sent its bursts to the locked writer connection. The descriptor-headroom gate below still guards a
+# small fd limit.
+_READ_POOL_MAX = 16
 
 # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
 # opens one per profile); three profiles' worth, then readers degrade likewise.
@@ -41,7 +46,7 @@ _READ_POOL_MAX = 8
 # the same shape as the per-instance bug, one level out (#98573). Past it, readers on the (N+1)th file
 # degrade to their writer connection instead of opening descriptors, which is the same trade _READ_POOL_MAX
 # makes and for the same reason: a slow read path is recoverable, a process-wide EMFILE is not.
-_READ_POOL_PROCESS_MAX = 24
+_READ_POOL_PROCESS_MAX = 48
 
 # Warn past this many store holders on one file in one process (diagnostic:
 # writer connections cannot be rationed the way read connections can).
@@ -155,6 +160,22 @@ class _PathReadBudget:
         # Weak: a holder dropped without close() must not pin peers' budget.
         self._members: weakref.WeakSet[StoreHolder] = weakref.WeakSet()
         self._duplicate_handles_warned = False
+        # id(conn) -> the call site reading with it, while it is checked out (diagnostic for the exhaustion warning).
+        self._checked_out: dict[int, str] = {}
+
+    def note_checkout(self, conn, site: str) -> None:
+        with self._lock:
+            self._checked_out[id(conn)] = site
+
+    def note_return(self, conn) -> None:
+        with self._lock:
+            self._checked_out.pop(id(conn), None)
+
+    def holders(self) -> str:
+        """``site xN`` for each call site holding a pooled reader now, most first."""
+        with self._lock:
+            counts = collections.Counter(self._checked_out.values())
+        return ", ".join(f"{site} x{n}" for site, n in counts.most_common(8))
 
     def register(self, db: "StoreHolder") -> None:
         with self._lock:
@@ -267,8 +288,25 @@ _pool_exhaustion_warned_at: dict[str, float] = {}
 _pool_exhaustion_suppressed: dict[str, int] = {}
 
 
-def note_read_pool_exhausted(db_path) -> None:
-    """Log (rate-limited) that a read degraded to the locked writer connection for ``db_path``."""
+_SITE_SKIP = ("contextlib.py", "/persistence/sqlite/_holder.py", "/persistence/sqlite/_state/readpool.py")
+
+
+def reader_site(depth: int = 2) -> str:
+    """``file:function`` of the first frame above the read helpers: who is reading. Names only, no arguments."""
+    frame = sys._getframe(depth)
+    while frame is not None and frame.f_code.co_filename.endswith(_SITE_SKIP):
+        frame = frame.f_back
+    if frame is None:
+        return "?"
+    code = frame.f_code
+    path = code.co_filename.replace(os.sep, "/")
+    parts = path.split("/")
+    return f"{'/'.join(parts[-2:])}:{getattr(code, 'co_qualname', code.co_name)}"
+
+
+def note_read_pool_exhausted(db_path, holders: str = "") -> None:
+    """Log (rate-limited) that a read degraded to the locked writer connection for ``db_path``; ``holders`` names
+    the call sites holding the pooled readers at that moment."""
     key = str(db_path)
     now = time.monotonic()
     with _pool_exhaustion_lock:
@@ -281,8 +319,9 @@ def note_read_pool_exhausted(db_path) -> None:
     logger.warning(
         "read pool at capacity (%d) for %s; serving this read from the locked writer connection, so it waits "
         "behind every in-flight write%s. Sustained, this means long writes or slow storage (a network "
-        "filesystem) are holding readers too. Logged at most once per %.0fs per database.",
+        "filesystem) are holding readers too. Logged at most once per %.0fs per database.%s",
         _READ_POOL_MAX, db_path,
         f" ({suppressed} more reads since the last warning)" if last is not None else "",
         _POOL_EXHAUSTION_WARN_INTERVAL_S,
+        f" Readers held by: {holders}." if holders else "",
     )

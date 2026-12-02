@@ -63,3 +63,40 @@ def test_pool_exhaustion_count_is_per_database(tmp_path, monkeypatch, caplog):
         b.close()
     warnings = [r for r in caplog.records if "read pool at capacity" in r.getMessage()]
     assert len(warnings) == 2  # one per database, the repeat on `a` suppressed
+
+
+def test_pool_exhaustion_names_what_holds_the_readers(tmp_path, caplog, monkeypatch):
+    """The warning says which call sites hold the pooled readers, so a burst can be traced to its readers."""
+    import sqlite_support
+    monkeypatch.setattr(sqlite_support, "is_sqlite_wal_reset_vulnerable", lambda version_info=None: False)
+    getattr(hermes_state_readpool, "_pool_exhaustion_warned_at", {}).clear()
+    handle = StoreHolder(tmp_path / "state.db")
+    create_session(handle, "s", "test")
+    if not handle._wal_active:
+        handle.close()
+        pytest.skip("pooled readers need WAL (this SQLite build falls back to DELETE)")
+    held = []
+
+    def hold_a_reader():
+        ctx = handle._read_ctx()
+        ctx.__enter__()
+        held.append(ctx)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            for _ in range(hermes_state_readpool._READ_POOL_MAX + 1):
+                hold_a_reader()
+    finally:
+        for ctx in held:
+            ctx.__exit__(None, None, None)
+        handle.close()
+    warnings = [r.getMessage() for r in caplog.records if "read pool at capacity" in r.getMessage()]
+    assert warnings, "the burst never exhausted the pool"
+    assert "held by" in warnings[0] and "hold_a_reader" in warnings[0], warnings[0]
+
+
+def test_pool_fits_a_busy_gateway():
+    """A gateway runs dozens of agent lanes reading at once (Jacob's: ~130 threads, 50+ lanes); 8 readers per file
+    sent bursts to the locked writer connection. The descriptor-headroom gate still guards small fd limits."""
+    assert hermes_state_readpool._READ_POOL_MAX >= 16
+    assert hermes_state_readpool._READ_POOL_PROCESS_MAX >= 3 * hermes_state_readpool._READ_POOL_MAX

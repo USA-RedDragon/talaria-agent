@@ -876,8 +876,10 @@ tests/persistence_sqlite/conversation_store/test_session_listing.py
 tests/persistence_sqlite/conversation_store/test_session_titles.py
 tests/persistence_sqlite/core/test_backend.py
 tests/persistence_sqlite/core/test_fts_runtime_rebuild.py
+tests/persistence_sqlite/core/test_holder_read_conn_pool.py
 tests/persistence_sqlite/core/test_holder_symlink_fail_closed.py
 tests/persistence_sqlite/core/test_orphaned_turn_lease.py
+tests/persistence_sqlite/core/test_read_pool_exhaustion_warning.py
 tests/persistence_sqlite/core/test_session_trash.py
 tests/persistence_sqlite/housekeeping/test_session_delete_hook.py
 tests/persistence_sqlite/housekeeping/test_session_delete_log.py
