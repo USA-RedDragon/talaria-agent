@@ -12,6 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
+from hermes_cli import skill_view as sv
 from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
@@ -360,7 +361,7 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 
 @router.get("/api/skills")
 async def get_skills(profile: Optional[str] = None):
-    from tools.skills_tool import find_all_skills
+    from tools.skills_tool import _skill_catalog, find_all_skills
     from hermes_cli.skills_config import get_disabled_skills
     from tools.skill_usage import (
         _external_skill_names, _read_bundled_names, _read_hub_installed_names, activity_count, load_usage)
@@ -382,6 +383,10 @@ async def get_skills(profile: Optional[str] = None):
             hub_names = _read_hub_installed_names()
             external_names = _external_skill_names() - bundled_names - hub_names
             locked_dirs, dir_by_name = _locked_index()
+            sets = sv.provenance_sets()
+            dirs_by_name = {
+                e["load_name"]: e["path"].parent
+                for e in _skill_catalog(skip_disabled=True) if e.get("load_name")}
         for s in skills:
             s["locked"] = dir_by_name.get(s["name"], s["name"]) in locked_dirs
             s["enabled"] = s["name"] not in disabled
@@ -390,7 +395,14 @@ async def get_skills(profile: Optional[str] = None):
                 "hub" if s["name"] in hub_names
                 else "bundled" if s["name"] in bundled_names
                 else "external" if s["name"] in external_names
+                else "imported" if s["name"] in sets[3]
                 else "agent")
+            if s["provenance"] == "imported":
+                s["source"] = str(sets[3][s["name"]].get("source", ""))
+                s["source_kind"] = str(sets[3][s["name"]].get("source_kind", ""))
+            if (sdir := dirs_by_name.get(s["name"])) is not None:
+                s["last_changed"] = sv.last_changed(sdir)
+                s["path"] = sv.relative_to_root(sdir)
         return skills
 
     return await asyncio.to_thread(_run)
@@ -499,3 +511,19 @@ async def update_skill_content(body: SkillContentUpdate, profile: Optional[str] 
         raise HTTPException(status_code=status, detail=err)
     _clear_skills_prompt_cache()
     return await live_answer(result, "prompt", body.profile or profile)
+
+
+@router.get("/api/skills/detail")
+async def get_skill_detail(name: str, project: Optional[str] = None, profile: Optional[str] = None):
+    """Everything the Skills view shows for one skill: meta, SKILL.md text, linked-file manifest."""
+    return await scoped_to_thread(profile, lambda: sv.skill_detail(name, project or None))
+
+
+@router.get("/api/skills/file")
+async def get_skill_file(name: str, path: str, project: Optional[str] = None, profile: Optional[str] = None):
+    """One linked file (references/, templates/, scripts/, assets/) of a skill, read-only."""
+
+    def _read():
+        return sv.read_file_view(sv.locate(name, project or None)["dir"], path)
+
+    return await scoped_to_thread(profile, _read)
