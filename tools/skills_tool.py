@@ -733,6 +733,8 @@ def skill_view(
             **readiness_extras}
         if deps_note:
             result["deps_note"] = deps_note
+        from hermes_cli.skill_view import last_changed
+        result["last_changed"] = last_changed(skill_dir or skill_md.parent)
         if {d: t for t, d in roots}.get(_owning_search_dir(skill_md, all_dirs)) == TIER_PROJECT:
             result["scope"] = "project"
             if is_session_project_path(skill_md):

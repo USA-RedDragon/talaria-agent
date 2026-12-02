@@ -263,3 +263,233 @@ class TestFile:
 
     def test_unknown_skill_404(self, client):
         assert client.get("/api/skills/file", params={"name": "z", "path": "a"}).status_code == 404
+
+
+def _validate(client, name, content, **extra):
+    r = client.post("/api/skills/validate", json={"name": name, "content": content, **extra})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _by_id(body):
+    return {c["id"]: c for c in body["checks"]}
+
+
+class TestValidate:
+    def test_all_ok(self, client, skills):
+        body = _validate(client, "fresh-one", SKILL_MD.format(name="fresh-one"))
+        assert body["ok"] is True
+        assert body["name"] == "fresh-one" and body["description"] == "a test skill"
+        assert [c["id"] for c in body["checks"]] == ["frontmatter", "name", "description", "body", "size"]
+        assert all(c["status"] == "ok" and c["message"] for c in body["checks"])
+
+    def test_missing_frontmatter(self, client, skills):
+        body = _validate(client, "x", "# no front matter\n\ntext\n")
+        assert body["ok"] is False
+        assert _by_id(body)["frontmatter"]["status"] == "error"
+        assert body["name"] == "" and body["description"] == ""
+
+    def test_bad_yaml(self, client, skills):
+        body = _validate(client, "x", "---\nname: [oops\n---\n\nbody\n")
+        assert _by_id(body)["frontmatter"]["status"] == "error"
+
+    def test_invalid_name_pattern(self, client, skills):
+        body = _validate(client, "Bad Name", SKILL_MD.format(name="Bad Name"))
+        assert _by_id(body)["name"]["status"] == "error"
+        assert body["ok"] is False
+
+    def test_name_mismatch(self, client, skills):
+        body = _validate(client, "one-name", SKILL_MD.format(name="other-name"))
+        c = _by_id(body)["name"]
+        assert c["status"] == "error" and "other-name" in c["message"]
+
+    def test_name_taken_and_editing(self, client, skills):
+        _write_skill(skills, "taken")
+        text = SKILL_MD.format(name="taken")
+        assert _by_id(_validate(client, "taken", text))["name"]["status"] == "error"
+        assert _by_id(_validate(client, "taken", text, editing="taken"))["name"]["status"] == "ok"
+
+    def test_empty_description(self, client, skills):
+        body = _validate(client, "d", "---\nname: d\ndescription: \"\"\n---\n\nbody\n")
+        assert _by_id(body)["description"]["status"] == "error"
+
+    def test_description_over_index_budget(self, client, skills):
+        from agent.skill_utils import get_skill_desc_limit
+        desc = "x" * (get_skill_desc_limit() + 1)
+        body = _validate(client, "d", f"---\nname: d\ndescription: {desc}\n---\n\nbody\n")
+        assert _by_id(body)["description"]["status"] == "error"
+        assert str(len(desc)) in _by_id(body)["description"]["message"]
+
+    def test_empty_body(self, client, skills):
+        body = _validate(client, "e", "---\nname: e\ndescription: d\n---\n\n   \n")
+        assert _by_id(body)["body"]["status"] == "error"
+
+    def test_too_big(self, client, skills):
+        from tools.skill_manager_tool import MAX_SKILL_CONTENT_CHARS
+        body = _validate(client, "big", SKILL_MD.format(name="big") + "a" * MAX_SKILL_CONTENT_CHARS)
+        assert _by_id(body)["size"]["status"] == "error"
+        assert body["ok"] is False
+
+    def test_never_writes(self, client, skills):
+        before = sorted(p.name for p in skills.rglob("*"))
+        _validate(client, "ghost", SKILL_MD.format(name="ghost"))
+        assert sorted(p.name for p in skills.rglob("*")) == before
+
+    def test_project_scope_checks_project_dir(self, client, skills, project_dir):
+        _write_skill(project_dir, "in-proj")
+        _write_skill(skills, "in-global")
+        text = SKILL_MD.format(name="in-proj")
+        assert _by_id(_validate(client, "in-proj", text, scope="project", project="proj"))["name"]["status"] == "error"
+        assert _by_id(_validate(client, "in-proj", text))["name"]["status"] == "ok"
+        gt = SKILL_MD.format(name="in-global")
+        assert _by_id(_validate(client, "in-global", gt, scope="project", project="proj"))["name"]["status"] == "ok"
+
+
+class TestCreateScope:
+    def test_user_skill_not_blocked_by_overlap(self, client, skills, home):
+        (home / "config.yaml").write_text("skills:\n  create_overlap_threshold: 0.1\n", encoding="utf-8")
+        _write_skill(skills, "release-notes")
+        text = "---\nname: release-notes-two\ndescription: a test skill\n---\n\nbody\n"
+        r = client.post("/api/skills", json={"name": "release-notes-two", "content": text})
+        assert r.status_code == 200, r.text
+        assert (skills / "release-notes-two" / "SKILL.md").exists()
+
+    def test_validation_still_applies(self, client, skills):
+        r = client.post("/api/skills", json={"name": "Bad Name", "content": "x"})
+        assert r.status_code == 400
+
+    def test_create_in_project(self, client, skills, project_dir):
+        r = client.post("/api/skills", json={
+            "name": "proj-skill", "content": SKILL_MD.format(name="proj-skill"),
+            "scope": "project", "project": "proj"})
+        assert r.status_code == 200, r.text
+        assert (project_dir / "proj-skill" / "SKILL.md").exists()
+        assert not (skills / "proj-skill").exists()
+
+    def test_project_scope_needs_project(self, client, skills, project_dir):
+        r = client.post("/api/skills", json={
+            "name": "p2", "content": SKILL_MD.format(name="p2"), "scope": "project"})
+        assert r.status_code == 400
+        assert "project" in r.json()["detail"].lower()
+
+    def test_unknown_project(self, client, skills, project_dir):
+        r = client.post("/api/skills", json={
+            "name": "p3", "content": SKILL_MD.format(name="p3"), "scope": "project", "project": "ghost"})
+        assert r.status_code == 404
+
+    def test_global_scope_ignores_project(self, client, skills, project_dir):
+        r = client.post("/api/skills", json={
+            "name": "g1", "content": SKILL_MD.format(name="g1"), "scope": "global"})
+        assert r.status_code == 200, r.text
+        assert (skills / "g1" / "SKILL.md").exists()
+
+    def test_bad_scope(self, client, skills):
+        r = client.post("/api/skills", json={
+            "name": "g2", "content": SKILL_MD.format(name="g2"), "scope": "galaxy"})
+        assert r.status_code in (400, 422)
+
+
+class TestUpdateProject:
+    def test_update_project_skill(self, client, skills, project_dir):
+        _write_skill(project_dir, "pp")
+        _write_skill(skills, "pp-global", text=SKILL_MD.format(name="pp"))
+        new = SKILL_MD.format(name="pp").replace("Do the thing.", "Changed.")
+        r = client.put("/api/skills/content", json={"name": "pp", "content": new, "project": "proj"})
+        assert r.status_code == 200, r.text
+        assert "Changed." in (project_dir / "pp" / "SKILL.md").read_text()
+        assert "Changed." not in (skills / "pp-global" / "SKILL.md").read_text()
+
+    def test_update_project_unknown_skill_404(self, client, skills, project_dir):
+        _write_skill(skills, "only-global")
+        r = client.put("/api/skills/content", json={
+            "name": "only-global", "content": SKILL_MD.format(name="only-global"), "project": "proj"})
+        assert r.status_code == 404
+
+    def test_update_unknown_project_404(self, client, skills, project_dir):
+        r = client.put("/api/skills/content", json={
+            "name": "x", "content": SKILL_MD.format(name="x"), "project": "ghost"})
+        assert r.status_code == 404
+
+
+class TestDelete:
+    def test_delete_agent_skill_and_empty_category(self, client, skills, home):
+        _write_skill(skills, "gone", category="writing", files={"references/a.md": "a"})
+        (home / "config.yaml").write_text("skills:\n  disabled: [gone]\n", encoding="utf-8")
+        r = client.post("/api/skills/delete", json={"name": "gone"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True and body["name"] == "gone" and "applied_live" in body
+        assert not (skills / "writing").exists()
+        assert "gone" not in (home / "config.yaml").read_text()
+        assert client.get("/api/skills/detail", params={"name": "gone"}).status_code == 404
+
+    def test_category_with_other_skill_stays(self, client, skills):
+        _write_skill(skills, "a1", category="cat")
+        _write_skill(skills, "a2", category="cat")
+        assert client.post("/api/skills/delete", json={"name": "a1"}).status_code == 200
+        assert (skills / "cat" / "a2" / "SKILL.md").exists()
+
+    def test_delete_imported_drops_manifest_entry(self, client, skills):
+        _write_skill(skills, "imp")
+        _write_skill(skills, "keep")
+        (skills / ".imported.json").write_text(json.dumps({
+            "imp": {"source": "a.zip", "source_kind": "file", "at": "x"},
+            "keep": {"source": "b.zip", "source_kind": "file", "at": "x"}}))
+        assert client.post("/api/skills/delete", json={"name": "imp"}).status_code == 200
+        data = json.loads((skills / ".imported.json").read_text())
+        assert list(data) == ["keep"]
+
+    def test_bundled_409(self, client, skills):
+        _write_skill(skills, "bund")
+        (skills / ".bundled_manifest").write_text("bund:abc\n")
+        r = client.post("/api/skills/delete", json={"name": "bund"})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "This skill came with Talaria. Turn it off instead."
+        assert (skills / "bund" / "SKILL.md").exists()
+
+    def test_external_409(self, client, skills, tmp_path, home):
+        ext = tmp_path / "ext-skills"
+        _write_skill(ext, "shared-one")
+        (home / "config.yaml").write_text(f"skills:\n  external_dirs: [{ext}]\n", encoding="utf-8")
+        r = client.post("/api/skills/delete", json={"name": "shared-one"})
+        assert r.status_code == 409
+        assert "shared folder" in r.json()["detail"]
+        assert (ext / "shared-one" / "SKILL.md").exists()
+
+    def test_unknown_404(self, client):
+        assert client.post("/api/skills/delete", json={"name": "nope"}).status_code == 404
+
+    def test_hub_skill_is_uninstalled(self, client, skills):
+        _write_skill(skills, "hubby", category="misc")
+        hub = skills / ".hub"
+        hub.mkdir()
+        (hub / "lock.json").write_text(json.dumps({"version": 1, "installed": {"hubby": {
+            "source": "github", "identifier": "o/r/hubby", "trust_level": "community",
+            "install_path": "misc/hubby"}}}))
+        (hub / "audit.log").write_text("")
+        r = client.post("/api/skills/delete", json={"name": "hubby"})
+        assert r.status_code == 200, r.text
+        assert not (skills / "misc" / "hubby").exists()
+        assert "hubby" not in json.loads((hub / "lock.json").read_text())["installed"]
+
+    def test_symlinked_dir_refused(self, client, skills, tmp_path):
+        real = _write_skill(tmp_path / "elsewhere", "linked")
+        (skills / "linked").symlink_to(real, target_is_directory=True)
+        r = client.post("/api/skills/delete", json={"name": "linked"})
+        assert r.status_code in (400, 404, 409)
+        assert (real / "SKILL.md").exists()
+
+    def test_project_skill_not_deleted(self, client, skills, project_dir):
+        _write_skill(project_dir, "projonly")
+        r = client.post("/api/skills/delete", json={"name": "projonly"})
+        assert r.status_code == 404
+        assert (project_dir / "projonly" / "SKILL.md").exists()
+
+
+class TestSkillViewTool:
+    def test_skill_view_has_last_changed(self, skills):
+        d = _write_skill(skills, "tool-skill")
+        os.utime(d / "SKILL.md", (1_700_000_000, 1_700_000_000))
+        from tools.skills_tool import skill_view
+        out = json.loads(skill_view("tool-skill"))
+        assert out["last_changed"] == "2023-11-14T22:13:20Z"

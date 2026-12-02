@@ -527,11 +527,27 @@ class SkillCreate(BaseModel):
     name: str
     content: str
     category: Optional[str] = None
+    scope: Optional[Literal["global", "project"]] = None
+    project: Optional[str] = None
     profile: Optional[str] = None
 
 class SkillContentUpdate(BaseModel):
     name: str
     content: str
+    project: Optional[str] = None
+    profile: Optional[str] = None
+
+
+class SkillValidate(BaseModel):
+    name: str = ""
+    content: str = ""
+    scope: Optional[Literal["global", "project"]] = None
+    project: Optional[str] = None
+    editing: Optional[str] = None
+
+
+class SkillDelete(BaseModel):
+    name: str
     profile: Optional[str] = None
 
 class ToolsetToggle(BaseModel):

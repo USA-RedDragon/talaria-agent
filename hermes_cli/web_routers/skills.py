@@ -12,12 +12,12 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
-from hermes_cli import skill_view as sv
+from hermes_cli import skill_view as sv, skill_view_io as svio
 from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
 from hermes_cli.web_models import (
-    SkillContentUpdate, SkillCreate, SkillInstallRequest, SkillLock, SkillToggle,
+    SkillContentUpdate, SkillCreate, SkillDelete, SkillValidate, SkillInstallRequest, SkillLock, SkillToggle,
     SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
     _profile_scope, config_write_scope, http_failure, log as _log, require, scoped_to_thread,
@@ -489,10 +489,9 @@ async def create_skill(body: SkillCreate, profile: Optional[str] = None):
     """Create a skill via the agent's ``skill_manage`` write path, minus the
     write-approval gate — an authenticated dashboard write IS the user.
     Profile from the body or ``?profile=``, like the rest of ``/api/skills``."""
-    from tools.skill_manager_tool import _create_skill
-
     result = await scoped_to_thread(
-        body.profile or profile, lambda: _create_skill(body.name, body.content, body.category or None))
+        body.profile or profile,
+        lambda: svio.create_skill(body.name, body.content, body.category, body.scope, body.project))
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to create skill."))
     _clear_skills_prompt_cache()
@@ -502,9 +501,8 @@ async def create_skill(body: SkillCreate, profile: Optional[str] = None):
 @router.put("/api/skills/content")
 async def update_skill_content(body: SkillContentUpdate, profile: Optional[str] = None):
     """Replace the SKILL.md of an existing skill (full rewrite) from the editor."""
-    from tools.skill_manager_tool import _edit_skill
-
-    result = await scoped_to_thread(body.profile or profile, lambda: _edit_skill(body.name, body.content))
+    result = await scoped_to_thread(
+        body.profile or profile, lambda: svio.edit_skill(body.name, body.content, body.project or None))
     if not result.get("success"):
         err = result.get("error", "Failed to update skill.")
         status = 404 if "not found" in str(err).lower() else 400
@@ -527,3 +525,24 @@ async def get_skill_file(name: str, path: str, project: Optional[str] = None, pr
         return sv.read_file_view(sv.locate(name, project or None)["dir"], path)
 
     return await scoped_to_thread(profile, _read)
+
+
+@router.post("/api/skills/validate")
+async def validate_skill(body: SkillValidate, profile: Optional[str] = None):
+    """Check a draft SKILL.md with the create-path validators; never writes."""
+    return await scoped_to_thread(profile, lambda: svio.validate_skill(
+        body.name, body.content, body.scope, body.project or None, body.editing or None))
+
+
+@router.post("/api/skills/delete")
+async def delete_skill(body: SkillDelete, profile: Optional[str] = None):
+    """Delete an agent-made, imported or hub skill; bundled and shared-folder skills answer 409."""
+
+    def _run():
+        with config_write_scope(body.profile or profile):
+            return svio.delete_skill(body.name)
+
+    result = await asyncio.to_thread(_run)
+    result.pop("_dir", None)
+    answer = await live_answer(result, "prompt", body.profile or profile)
+    return {**answer, "applied_live": bool(answer.get("applied_live", False))}
