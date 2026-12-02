@@ -249,7 +249,9 @@ class CLIChatTurnMixin:
             # ``@`` references are expanded once, by the gateway, against this session's cwd.
             # Lone surrogates (rich-text clipboard paste) crash the OpenAI SDK's JSON serialization.
             from agent.message_sanitization import _sanitize_surrogates
-            message = _sanitize_surrogates(message)
+            from hermes_cli.cli_injected_input import InjectedInput
+            message = (InjectedInput(_sanitize_surrogates(message), message.kind)
+                       if isinstance(message, InjectedInput) else _sanitize_surrogates(message))
 
         self._chat_stage_user_message(agent, message)
         if isinstance(message, TimelineNotification):
@@ -371,7 +373,9 @@ class CLIChatTurnMixin:
             agent._persist_user_message_override = None
             agent._persist_user_message_timestamp = None
             from agent.authorship import typed, user_row
-            staged_user_message = stamp_message_timestamp(user_row(message, typed()))
+            from hermes_cli.cli_injected_input import InjectedInput
+            staged_user_message = stamp_message_timestamp(user_row(
+                message, message.authorship if isinstance(message, InjectedInput) else typed()))
             from tools.process_registry_notifications import TimelineNotification
             if isinstance(message, TimelineNotification):
                 from agent.authorship import injected, kind_for_display_kind

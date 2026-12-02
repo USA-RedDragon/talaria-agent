@@ -107,6 +107,8 @@ class CLITuiRuntimeMixin:
         if not user_input:
             return
         notification_preview = user_input if isinstance(user_input, TimelineNotification) else None
+        from hermes_cli.cli_injected_input import InjectedInput
+        injected_input = user_input if isinstance(user_input, InjectedInput) else None
         self._status_bar_suppressed_after_resize = False  # input ends post-resize suppression
 
         submit_images = []
@@ -167,7 +169,11 @@ class CLITuiRuntimeMixin:
         self._turn_summary_begin()
         self._app.invalidate()
         try:
-            self.chat(notification_preview or user_input, images=submit_images or None, voice_input=is_voice_input)
+            turn_input = notification_preview or user_input
+            if (injected_input is not None and isinstance(turn_input, str) and not isinstance(turn_input, InjectedInput)
+                    and turn_input.strip() == str(injected_input).strip()):
+                turn_input = InjectedInput(turn_input, injected_input.kind)  # the cleanups above made it a plain str
+            self.chat(turn_input, images=submit_images or None, voice_input=is_voice_input)
         finally:
             self._tui_after_turn()
 
