@@ -55,6 +55,6 @@ def test_slow_line_names_the_request_shape_never_a_value(monkeypatch, caplog):
     params = {"scope": "stored", "limit": 200, "picker": True, "workspace": "/secret/path", "session_ids": ["a", "b"]}
     with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
         rpc_latency.record("session.list", rpc_latency.SLOW_S + 0.5, params)
-    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc")][0]
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc"))
     assert line.endswith("shape=picker,workspace,scope=stored,limit=200,ids=2"), line
     assert "/secret" not in line
