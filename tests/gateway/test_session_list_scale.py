@@ -1,0 +1,114 @@
+"""The stored session listing on a store shaped like a busy owner's: hundreds of local chats with large stored
+system prompts beside thousands of delegate rows. A page must not resolve prompt text per row, and its reads
+per row stay bounded (the hub polls it from every open page)."""
+import contextlib
+import time
+from types import SimpleNamespace
+
+import pytest
+from tests.fixtures.storage_holder import holder_type
+from tests.fixtures.storage_seed import seed_session
+
+from gateway.session_contract import SessionActor
+
+_CAPS = frozenset({'session:create', 'session:read', 'session:submit'})
+LOCAL = 120
+SUBAGENTS = 600
+PROMPT = 'You are an agent. ' * 2000  # ~34 KB, as a stored system prompt
+
+
+@pytest.fixture
+def busy(tmp_path, monkeypatch):
+    import asyncio
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_local import create_local_session
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = asyncio.run(initialize_session_authority(runner, profile_id=str(tmp_path / 'home'), instance_id='i'))
+    actor = SessionActor('owner', authority.profile_id, _CAPS, 'socket')
+    db = authority.persistence
+    ids = []
+    for i in range(LOCAL):
+        ref = create_local_session(authority, actor, {'request_id': f'chat-{i}', 'source': 'gui', 'cwd': str(tmp_path),
+                                                      'model': 'frozen', 'toolsets': []})
+        db.sessions.update_system_prompt(ref.session_id, PROMPT + str(i))
+        authority.sessions.pop(ref.session_id)
+        ids.append(ref.session_id)
+    for i in range(SUBAGENTS):
+        seed_session(db, f'sub-{i}', 'subagent', parent_session_id=ids[i % len(ids)],
+                     model_config={'_delegate_from': ids[i % len(ids)]})
+    peer = SessionActor('owner', authority.profile_id, _CAPS, 'peer')
+    authority._native_legacy_transports = {peer.transport_id: peer}
+    return authority, peer, ids
+
+
+@contextlib.contextmanager
+def _statements(monkeypatch):
+    """Every SQL statement the read connections run, in order."""
+    seen = []
+    original = holder_type()._read_ctx
+
+    @contextlib.contextmanager
+    def traced(self, *args, **kwargs):
+        with original(self, *args, **kwargs) as conn:
+            conn.set_trace_callback(seen.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+    monkeypatch.setattr(holder_type(), '_read_ctx', traced)
+    yield seen
+    monkeypatch.undo()
+
+
+def test_a_page_reads_no_prompt_text_and_few_statements_per_row(busy, monkeypatch):
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, _ids = busy
+    stored_picker_sessions(authority, peer, limit=100, picker=True)  # warm
+    with _statements(monkeypatch) as seen:
+        page = stored_picker_sessions(authority, peer, limit=100, picker=True)
+    assert len(page['sessions']) == 100
+    assert not [sql for sql in seen if 'system_prompts' in sql], 'a listing page resolved stored prompt text'
+    assert len(seen) <= 100 * 10 + 20, f'{len(seen)} statements for 100 rows'
+
+
+def test_a_page_by_ids_costs_a_few_statements_per_id(busy, monkeypatch):
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, ids = busy
+    asked = ids[:40]
+    stored_picker_sessions(authority, peer, limit=100, session_ids=asked, picker=True)
+    with _statements(monkeypatch) as seen:
+        page = stored_picker_sessions(authority, peer, limit=100, session_ids=asked, picker=True)
+    assert len(page['sessions']) == 40
+    assert not [sql for sql in seen if 'system_prompts' in sql]
+    assert len(seen) <= 40 * 10 + 20, f'{len(seen)} statements for 40 ids'
+
+
+def test_the_normal_page_stays_fast(busy):
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, ids = busy
+    stored_picker_sessions(authority, peer, limit=100, picker=True)
+    start = time.perf_counter()
+    stored_picker_sessions(authority, peer, limit=100, picker=True)
+    page_ms = (time.perf_counter() - start) * 1000
+    start = time.perf_counter()
+    stored_picker_sessions(authority, peer, limit=100, session_ids=ids[:20], picker=True)
+    ids_ms = (time.perf_counter() - start) * 1000
+    print(f'page={page_ms:.0f}ms ids={ids_ms:.0f}ms')
+    assert page_ms < 500 and ids_ms < 250  # CI headroom over the ~10x lower measured cost
+
+
+
+def test_a_compact_get_is_the_full_row_without_prompt_text(busy):
+    authority, _peer, ids = busy
+    db = authority.persistence
+    full, compact = db.sessions.get(ids[0]), db.sessions.get(ids[0], compact=True)
+    assert full.system_prompt.startswith(PROMPT) and not compact.system_prompt
+    assert (full.session_id, full.source, full.session_key, full.chat_id, full.user_id, full.title) == (
+        compact.session_id, compact.source, compact.session_key, compact.chat_id, compact.user_id, compact.title)

@@ -743,10 +743,10 @@ class SQLiteSessionRepository:
 
     # ── reads ──
 
-    def get(self, session_id: SessionId) -> Optional[SessionRecord]:
+    def get(self, session_id: SessionId, *, compact: bool = False) -> Optional[SessionRecord]:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            row = get_session(holder, session_id)
+            row = get_session(holder, session_id, compact=compact)
         return session_record(row) if row else None
 
     def owns_session(self, session_id: SessionId) -> bool:

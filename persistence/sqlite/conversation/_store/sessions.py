@@ -899,8 +899,14 @@ def session_yolo_enabled(session_meta: Optional[dict[str, Any]]) -> bool:
     return bool(_parse_model_config((session_meta or {}).get("model_config")).get("yolo_mode"))
 
 
-def get_session(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
-    """Get a session by ID (drains queued token deltas first so cost readers see exact totals)."""
+def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False) -> Optional[dict[str, Any]]:
+    """Get a session by ID (drains queued token deltas first so cost readers see exact totals).
+    ``compact``: the listing's read: no usage flush and no prompt join, so the row carries the prompt and
+    tool-pin hashes, not their text (a stored system prompt is tens of KB, and the join decoded it twice)."""
+    if compact:
+        row = holder._read_one(
+            f"SELECT s.* FROM sessions s WHERE s.id = ? AND {not_trashed_sql('s')}", (session_id,))
+        return _session_row_dict(row) if row else None
     holder.flush_for_read()
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "

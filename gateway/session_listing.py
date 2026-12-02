@@ -95,7 +95,7 @@ def legacy_readable(authority, actor, sid):
     read of it may show it without adopting it (``gateway/session_stored_reads.py``)."""
     from gateway.session_local_migration import legacy_row
     store = authority_persistence(authority)
-    row = store.sessions.get(sid)
+    row = store.sessions.get(sid, compact=True)
     if actor.profile_id != authority.profile_id or row is None or not _native_reader(authority, actor):
         return False
     rule = owner_rule()
@@ -216,7 +216,7 @@ def _asked_candidates(authority, actor, store, session_ids):
     rule = owner_rule()
     seen = set()
     for sid in dict.fromkeys(session_ids):
-        row = store.sessions.get(sid)
+        row = store.sessions.get(sid, compact=True)
         if row is None:
             continue
         offered = _offered(authority, actor, store, row, None, own_profile, rule, seen)
@@ -232,7 +232,7 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen):
     if not local and _messaging_platform(row.source) is None:
         return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
     sid = store.lineage.tip(row.session_id)
-    tip = store.sessions.get(sid)
+    tip = store.sessions.get(sid, compact=True)
     if tip is None:
         return None
     root_id = getattr(entry, 'lineage_root_id', None)
@@ -293,7 +293,7 @@ def _stored_closed(authority, actor, owner):
     store = authority_persistence(authority)
     try:
         receipt, entry = restorable_receipt(authority, owner)
-        row = store.sessions.get(entry.session_id)
+        row = store.sessions.get(entry.session_id, compact=True)
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
     return ((same_owner(receipt['principal_id'], actor.subject) or 'session:operator' in actor.capabilities)

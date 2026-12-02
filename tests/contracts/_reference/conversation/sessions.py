@@ -668,7 +668,7 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
 
     # ── reads ─────────────────────────────────────────────────────────────
 
-    def get(self, session_id: SessionId) -> Optional[SessionRecord]:
+    def get(self, session_id: SessionId, *, compact: bool = False) -> Optional[SessionRecord]:
         scope = self._backend.scope
         row = self._table(scope).get(session_id)
         return None if row is None else self._record(scope, row)
