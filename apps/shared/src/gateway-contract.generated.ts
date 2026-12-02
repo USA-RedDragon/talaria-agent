@@ -5326,6 +5326,7 @@ export interface CanonicalPendingAdmission {
   text: string
   controls?: ('steer' | 'replace')[] | null
   steering?: boolean | null
+  read?: boolean | null
   authorship?: CanonicalAuthorship | null
 }
 /** Who wrote a user-role row or an admitted input (agent/authorship.py). */

@@ -91,27 +91,36 @@ def withdraw(agent: Any, ticket: Any) -> Optional[bool]:
     return None if consumed is None else not consumed
 
 
-def _pop(agent: Any) -> str:
+def consumed(agent: Any, ticket: Any) -> bool:
+    """Whether a tool result carried the notice ``ticket`` (until its settlement withdraws it)."""
+    if not hasattr(agent, "__dict__"):
+        return False
+    return vars(agent).get(_FATES, {}).get(ticket) is True
+
+
+def _pop_with_tickets(agent: Any) -> tuple[str, list]:
     with _LOCK:
         queued = _queued(agent)
         if not queued:
-            return ""
+            return "", []
         setattr(agent, _QUEUED, [])
         fates = _fates(agent)
         for ticket, _ in queued:
             fates[ticket] = True
-    return "\n\n".join([NOTICE_LEAD, *(text for _, text in queued)])
+    return "\n\n".join([NOTICE_LEAD, *(text for _, text in queued)]), [ticket for ticket, _ in queued]
 
 
 def attach_to_tool_message(agent: Any, message: dict) -> None:
     """Append every queued notice to ``message``, the tool result about to be appended and flushed."""
-    notes = _pop(agent)
+    notes, tickets = _pop_with_tickets(agent)
     if not notes:
         return
     _append(message, notes)
     in_batch = vars(agent).get(_IN_BATCH)
     in_batch = in_batch if isinstance(in_batch, dict) else {}
     setattr(agent, _IN_BATCH, {**in_batch, message.get("tool_call_id"): notes})
+    from agent.interrupt_control import notify_steer_read
+    notify_steer_read(agent, tickets)
 
 
 def keep_after_turn_budget(agent: Any, batch: list[dict]) -> None:

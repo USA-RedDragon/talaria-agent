@@ -188,5 +188,7 @@ def _deliver_notice(authority, session_id, generation, agent, admission_id, text
             or _receiving_agent(authority, session_id, generation) is not agent):
         return False
     if not entry[1][admission_id]:
+        from gateway.session_queued_controls import arm_read_hook
+        arm_read_hook(authority, session_id, agent)
         entry[1][admission_id] = queue_notice(agent, admission_id, text)
     return entry[1][admission_id]

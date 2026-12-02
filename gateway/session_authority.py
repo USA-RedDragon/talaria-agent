@@ -497,6 +497,7 @@ class SessionAuthority:
         from gateway.session_authorship import admission_authorship
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
                                 controls=queued_controls(self, row), steering=row['outcome'] == STEERING,
+                                read=bool(row.get('read')),
                                 authorship=admission_authorship(row))
 
     def _publish_pending(self, ref):

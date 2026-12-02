@@ -11,9 +11,12 @@ under the session's ``event_stream.lock`` (the lock the drain clears ``executing
 write ever waits under that lock, which loop-side receipts, attaches and publication take.
 """
 import asyncio
+import contextlib
+import logging
 from dataclasses import asdict
 from functools import partial
 
+from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import QueuedReplacement, steer_replayed
 from persistence.authority.vocabulary import STEERING
@@ -21,6 +24,7 @@ from persistence.core.errors import AuthorityRefusal
 
 # A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
 # native envelopes and automation rows are whole turns: neither verb may drop what they carry.
+logger = logging.getLogger(__name__)
 _TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
@@ -73,10 +77,13 @@ def pending_rows(authority, ref):
     rows = {row['admission_id']: row for row in authority._pending_rows(ref)
             if not (row['status'] == 'queued' and is_resuming(row['admission_id']))}
     entry = authority.steer_transfers.get(ref.session_id)
+    agent = _adopted_agent(authority, ref.session_id, entry[0]) if entry is not None else None
     for admission_id in entry[1] if entry is not None else ():
         row = authority_persistence(authority).admissions.get(admission_id=admission_id)
         if row is not None and row.status == 'terminal' and row.outcome == STEERING:
             rows[admission_id] = admission_row(row)
+            if agent is not None and _read(agent, admission_id):
+                rows[admission_id]['read'] = True  # the running turn consumed it; settlement is still ahead
     return sorted(rows.values(), key=lambda row: row['seq'])
 
 
@@ -84,6 +91,43 @@ async def _queued(connection, ref, admission_id):
     from gateway.session_authority import admission_row
     receipt = await connection.authority.receipt(connection.actor, ref, admission_id)
     return receipt, admission_row(authority_persistence(connection.authority).admissions.get(admission_id=admission_id))
+
+
+def _adopted_agent(authority, session_id, generation):
+    adopted_generation, agent = authority.adopted.get(session_id, (None, None))
+    return agent if adopted_generation == generation else None
+
+
+def _read(agent, admission_id):
+    """True once a drain of the turn consumed the steer, or a tool result carried the background notice."""
+    from agent.background_notices import consumed
+    from agent.interrupt_control import steer_consumed
+    return steer_consumed(agent, admission_id) or consumed(agent, admission_id)
+
+
+def arm_read_hook(authority, session_id, agent):
+    """Called on the loop thread when a transfer is handed to ``agent``: the agent reports the tickets it
+    reads (``steer_read_callback``, from the turn's executor thread), and the owner publishes a fresh pending
+    list on its loop, so a viewer clears the transfer's label the moment the turn has read it."""
+    loop = asyncio.get_running_loop()
+    ref = SessionRef(authority.profile_id, session_id)
+
+    def publish():
+        try:
+            authority._publish_pending(ref)
+        except Exception:
+            logger.warning('Could not publish the read steers of %s', session_id, exc_info=True)
+
+    def read(tickets):
+        entry = authority.steer_transfers.get(session_id)
+        if entry is None or not any(ticket in entry[1] for ticket in tickets):
+            return  # not a transfer of the running claim
+        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile: nobody is left to tell
+            loop.call_soon_threadsafe(publish)
+    try:
+        agent.steer_read_callback = read
+    except AttributeError:
+        pass  # an agent without a __dict__ has no steer seam to hook
 
 
 def steer_transfers(authority, session_id, generation):
@@ -146,6 +190,7 @@ def _deliver(authority, session_id, generation, agent, admission_id, text, autho
             or _receiving_agent(authority, session_id, generation) is not agent):
         return False
     if not entry[1][admission_id]:
+        arm_read_hook(authority, session_id, agent)
         # Ticketed by its admission id: settlement withdraws exactly it if no drain of the turn consumed it.
         ticketed = callable(getattr(agent, 'withdraw_steer', None))
         from agent.authorship import UNATTRIBUTED, call_steer, injected

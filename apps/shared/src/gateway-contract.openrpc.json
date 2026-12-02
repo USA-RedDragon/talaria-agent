@@ -10078,6 +10078,18 @@
             "default": null,
             "title": "Steering"
           },
+          "read": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Read"
+          },
           "authorship": {
             "anyOf": [
               {

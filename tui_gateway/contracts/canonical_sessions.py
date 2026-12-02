@@ -117,6 +117,10 @@ class CanonicalPendingAdmission(AdmissionStatus):
     # until that turn settles it, but it returns to ``queued`` if its text never reached the turn, so a
     # client keeps it at its queued rank. Absent from an owner that predates it.
     steering: bool | None = None
+    # True on a ``steering`` row once the running turn has read the text (a drain took the steer, or a tool
+    # result carried the notice), published as a fresh ``session.info`` pending list at that moment; the row
+    # stays ``started``/``steering`` until the turn settles. Absent from an owner that predates it.
+    read: bool | None = None
     # Who wrote the input (agent/authorship.py): ``{"by": "user"}`` (with ``typed_text`` when the text the
     # person sent differs from ``text``) or ``{"by": "hermes", "kind": ...}``. Absent from an older owner.
     authorship: CanonicalAuthorship | None = None

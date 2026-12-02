@@ -69,6 +69,9 @@ class PendingAdmission(AdmissionReceipt):
     # A queued admission in transfer to the running turn (``prompt.steer_queued``): it reads ``started``
     # but goes back to its queue place if its text never reached that turn.
     steering: bool = False
+    # A transfer whose text the running turn has since read (a drain took the steer, or a tool result
+    # carried the notice). It stays ``started``/``steering`` until the turn settles.
+    read: bool = False
     # Who wrote the input (agent/authorship.py): the user, or Hermes and of what kind.
     authorship: dict = field(default_factory=dict)
 

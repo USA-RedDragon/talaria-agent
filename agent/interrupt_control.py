@@ -156,6 +156,25 @@ def _steer_fates(agent) -> dict:
     return vars(agent).setdefault("_steer_ticket_fates", {})
 
 
+def steer_consumed(agent, ticket) -> bool:
+    """True once a drain of the turn handed the ticketed steer to it (read-only, takes no lock)."""
+    return hasattr(agent, "__dict__") and vars(agent).get("_steer_ticket_fates", {}).get(ticket) is True
+
+
+def notify_steer_read(agent, tickets) -> None:
+    """Tell ``agent.steer_read_callback`` (the gateway's hook, set where it hands the turn a transfer) which
+    tickets the turn has now read. Call outside every agent lock; a no-op without tickets or a hook, and
+    a failing hook never reaches the turn."""
+    callback = vars(agent).get("steer_read_callback") if hasattr(agent, "__dict__") else None
+    tickets = [ticket for ticket in tickets if ticket is not None]
+    if not tickets or not callable(callback):
+        return
+    try:
+        callback(tickets)
+    except Exception:
+        logger.debug("steer_read_callback failed", exc_info=True)
+
+
 def requeue_drained_steer(agent, steer_text: str) -> None:
     """Put drained steer text back (nothing took it). When it is the last drain's text, its parts go back
     with their tickets, so a transfer in it reads unconsumed again."""
@@ -544,6 +563,7 @@ class InterruptControlMixin:
                 if ticket is not None:
                     _steer_fates(self)[ticket] = True
             self._steer_last_drain = (text, parts)  # requeue_drained_steer restores its tickets
+        notify_steer_read(self, [part[0] for part in parts])
         return text
 
     def _drain_leftover_steer(self) -> Optional[str]:
