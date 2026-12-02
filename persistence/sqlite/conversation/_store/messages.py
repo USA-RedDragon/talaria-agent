@@ -588,6 +588,33 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
 
+def _carry_stored_authorship(conn, session_id: str, msg: dict[str, Any]) -> None:
+    """A user row re-inserted as a copy of a stored one (a compaction's carried tail, a rotation handoff) that
+    arrives without authorship takes the stored original's ``display_kind`` and ``display_metadata`` (its keys
+    only fill gaps), found by ``message_uid`` in this session or its parent. The gateway's replay view of a
+    transcript drops both, and a copy without them shows Hermes' own text as the person's message. A typed
+    original whose content the copy changed keeps the original words as ``typed_text``. Best-effort."""
+    from session_rules.authorship import authorship_of, complete_typed_text
+    uid = message_uid_or_none(msg)
+    if uid is None or authorship_of(msg) is not None:
+        return
+    try:
+        row = conn.execute(
+            "SELECT display_kind, display_metadata, content FROM messages WHERE message_uid = ? AND role = 'user' "
+            "AND session_id IN (?, (SELECT parent_session_id FROM sessions WHERE id = ?)) "
+            "AND display_metadata IS NOT NULL ORDER BY id DESC LIMIT 1", (uid, session_id, session_id)).fetchone()
+        stored = _decode_display_metadata(row[1]) if row is not None else None
+        if not stored or authorship_of({"display_metadata": stored}) is None:
+            return
+        have = msg.get("display_metadata")
+        msg["display_metadata"] = {**stored, **(have if isinstance(have, dict) else {})}
+        if row[0] and not msg.get("display_kind"):
+            msg["display_kind"] = row[0]
+        complete_typed_text(msg, _decode_content(row[2]))
+    except Exception:  # health: allow BLE001 -- a failed carry stores the copy as before; the lenient store marks it Hermes'
+        logger.warning("Could not carry the stored authorship of a user row copy", exc_info=True)
+
+
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                          prune_checkpoints: bool = True, imported: bool = False) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
@@ -602,6 +629,8 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
         message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
+        if role == "user" and not imported:
+            _carry_stored_authorship(conn, session_id, msg)
         stored = settle_authorship(msg, fresh=not imported and message_uid_or_none(msg) is None
                                    and "_row_id" not in msg) if role == "user" else None
         # The durable per-message id: kept when the dict carries one (a copy of an already-stored
