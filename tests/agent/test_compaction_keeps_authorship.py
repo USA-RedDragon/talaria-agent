@@ -12,7 +12,7 @@ import pytest
 
 from agent import authorship as A
 from gateway.run import _build_gateway_agent_history
-from tests.agent.test_seamless_compaction import (  # noqa: F401  (fixtures)
+from tests.agent.test_seamless_compaction import (
     COMPRESSION, SID, _agent, _archive, db, summarizer, window,
 )
 from persistence.conversation.messages import ConversationRequest
