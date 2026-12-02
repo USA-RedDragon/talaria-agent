@@ -1157,3 +1157,50 @@ def test_a_single_append_drops_data_use_and_a_batch_folds_it(backend, scope_a):
     rows = store_a.messages.read_conversation(sid)
     # CONTRACT: the single append drops data_use; the batch folds it into display_metadata.
     assert [(m.display_metadata, m.data_use) for m in rows] == [({"m": 1}, ()), ({"m": 1, "data_use": ["d"]}, ("d",))]
+
+
+# ── latest_compression_handoff_id ────────────────────────────────────────────
+
+
+def test_latest_compression_handoff_id_names_the_newest_handoff_row_of_the_session(backend, scope_a):
+    """CONTRACT: the id of the newest row marked as a compaction handoff, whatever its visibility; ``None`` before any compaction, for an unknown session and for an empty id; another session's handoff never answers."""
+    store = backend.open(scope_a)
+    repo = store.messages
+    for sid in (SESSION, OTHER):
+        store.sessions.create(NewSession(session_id=sid, source="cli"))
+    assert repo.latest_compression_handoff_id(SESSION) is None
+    repo.append(SESSION, new("user", "u1", 0))
+    repo.append(SESSION, new("assistant", "a1", 1))
+    assert repo.latest_compression_handoff_id(SESSION) is None
+    repo.compact(SESSION, [new("user", "S1", 9, compressed_summary=True), new("user", "u2", 3)])
+    first = repo.latest_compression_handoff_id(SESSION)
+    assert first is not None and repo.message_role(SESSION, first) == "user"
+    repo.append(SESSION, new("assistant", "a2", 4))
+    repo.compact(SESSION, [new("user", "S2", 10, compressed_summary=True), new("user", "u3", 5)])
+    second = repo.latest_compression_handoff_id(SESSION)
+    # CONTRACT: the newest handoff wins; the older one stays stored but no longer answers.
+    assert second is not None and second > first
+    other = repo.append(OTHER, new("user", "elsewhere", 6, compressed_summary=True))
+    assert repo.latest_compression_handoff_id(SESSION) == second
+    assert repo.latest_compression_handoff_id(OTHER) == other
+    assert repo.latest_compression_handoff_id(SessionId("no-such-session")) is None
+    assert repo.latest_compression_handoff_id(SessionId("")) is None
+
+
+def test_the_rows_after_the_handoff_are_a_keyset_read_that_leaves_the_archive_unread(backend, scope_a):
+    """CONTRACT: ``read_transcript(view=ALL, after_id=handoff)`` returns the handoff's successors, rewound rows included, and none of the compaction archive before it."""
+    store = backend.open(scope_a)
+    repo = store.messages
+    store.sessions.create(NewSession(session_id=SESSION, source="cli"))
+    for i in range(6):
+        repo.append(SESSION, new(("user", "assistant")[i % 2], f"old{i}", i))
+    repo.compact(SESSION, [new("user", "SUMMARY", 20, compressed_summary=True), new("user", "u-live", 21)])
+    handoff = repo.latest_compression_handoff_id(SESSION)
+    repo.append(SESSION, new("assistant", "a-live", 22))
+    repo.append(SESSION, new("user", "u-undone", 23))
+    repo.append(SESSION, new("assistant", "a-undone", 24))
+    repo.rewind_user_turn(SESSION, -1)
+    after = repo.read_transcript(SESSION, TranscriptRead(view=TranscriptView.ALL, after_id=handoff))
+    assert [(r.content, r.visibility) for r in after] == [
+        ("u-live", RowVisibility.ACTIVE), ("a-live", RowVisibility.ACTIVE),
+        ("u-undone", RowVisibility.REWOUND), ("a-undone", RowVisibility.REWOUND)]

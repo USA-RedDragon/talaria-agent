@@ -39,7 +39,7 @@ from ._store.messages import (
     clear_messages, conversation_revision, deactivate_message, deactivate_messages_by_display_kind, display_message_count,
     find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
     get_messages_around, get_messages_as_conversation, get_resume_conversations, has_gateway_input_owner,
-    has_platform_message_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
+    has_platform_message_id, latest_compression_handoff_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
 )
@@ -641,6 +641,12 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             row_id = latest_message_row_id(holder, session_id, role=role, offset=offset, require_text=require_text)
+        return None if row_id is None else MessageId(row_id)
+
+    def latest_compression_handoff_id(self, session_id: SessionId) -> Optional[MessageId]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            row_id = latest_compression_handoff_id(holder, session_id)
         return None if row_id is None else MessageId(row_id)
 
     def message_role(self, session_id: SessionId, message_id: MessageId) -> Optional[str]:

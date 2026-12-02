@@ -282,6 +282,12 @@ class MessageReadsMixin(MessageBase):
         candidates = [row for row in reversed(transcript.active()) if row.message.role == role and (not require_text or _has_text(row.message.content))]
         return MessageId(candidates[offset].id) if offset < len(candidates) else None
 
+    def latest_compression_handoff_id(self, session_id: SessionId) -> Optional[MessageId]:
+        scope = self._backend.scope
+        transcript = self._transcript(scope, session_id) if session_id else None
+        ids = [row.id for row in transcript.rows if row.message.compressed_summary] if transcript is not None else []
+        return MessageId(max(ids)) if ids else None
+
     def message_role(self, session_id: SessionId, message_id: MessageId) -> Optional[str]:
         scope = self._backend.scope
         row = self._row_in_session(scope, session_id, message_id) if session_id else None

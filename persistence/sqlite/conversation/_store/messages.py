@@ -536,6 +536,16 @@ def latest_message_row_id(holder: StoreHolder, session_id: str, *, role: str = "
     return row[0] if row else None
 
 
+def latest_compression_handoff_id(holder: StoreHolder, session_id: str) -> Optional[int]:
+    """Id of the newest compaction handoff row of *session_id* in any visibility, or ``None``. One index range probe on
+    ``(session_id, id)`` walking back from the newest row, so it never reads the session's archive."""
+    if not session_id:
+        return None
+    row = holder._read_one("SELECT id FROM messages WHERE session_id = ? AND _compressed_summary = 1 "
+                           "ORDER BY id DESC LIMIT 1", (session_id,))
+    return row[0] if row else None
+
+
 def latest_conversation_role(holder: StoreHolder, session_id: str) -> Optional[str]:
     """Role of the newest active user/assistant/tool row, or ``None``. ``session_meta`` /
     ``system`` rows are transcript bookkeeping stripped before the model sees history, so

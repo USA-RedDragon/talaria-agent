@@ -1135,6 +1135,10 @@ class MessageRepository(Protocol):
         """The id of the newest active row of ``role``, ``offset`` rows back, skipping rows without text when ``require_text``; ``None`` when there is none or ``role`` is not ``user``/``assistant`` or ``offset`` is negative."""
         ...
 
+    def latest_compression_handoff_id(self, session_id: SessionId) -> Optional[MessageId]:
+        """The id of the newest row of the session marked as a compaction handoff, in any visibility; ``None`` when the session has none, is unknown or ``session_id`` is empty. Every row before it belongs to a compaction, so a read that wants only the rows since the last compaction pages ``read_transcript`` with ``after_id`` set to this id instead of walking the whole archive."""
+        ...
+
     def message_role(self, session_id: SessionId, message_id: MessageId) -> Optional[str]:
         """The role of the active row ``message_id`` in the session, or ``None``."""
         ...
