@@ -57,13 +57,19 @@ def completion_admission(runner, event):
     if entry is None:
         return None
     identity = producer_identity(runner, event)
-    rows = authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry), pending_only=False)
-    for row in rows:
-        descriptor = row.payload.get('local_automation_v1') or row.payload.get('native_text_v1', {}).get('automation', {})
-        if identity in descriptor.get('identities', [descriptor.get('identity')]):
-            from gateway.session_authority import admission_row
-            return admission_row(row)
-    return None
+    # Only the rows that carry this identity, never the chat's whole history decoded per completion.
+    row = authority_persistence(authority).admissions.automation_admission(
+        session_id=_route_owner(authority, entry), identity=identity)
+    if row is None:
+        return None
+    from gateway.session_authority import admission_row
+    return admission_row(row)
+
+
+async def completion_admission_async(runner, event):
+    """``completion_admission`` on a worker thread: it reads storage, and the gateway loop must not wait on that."""
+    import asyncio
+    return await asyncio.to_thread(completion_admission, runner, event)
 
 
 async def deliver_heartbeat(runner, event):

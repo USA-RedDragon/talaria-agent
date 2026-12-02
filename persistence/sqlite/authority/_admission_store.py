@@ -15,6 +15,7 @@ import uuid
 from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import raise_gate
+from persistence.core.canonical import canonical_dumps
 from persistence.core.errors import AuthorityRefusal
 
 from ._admission_owner import authorize_admission, close_discarded_turn
@@ -41,6 +42,7 @@ __all__ = [
     "_ANY_HEAD",
     "_canonical_chain",
     "admit_session_input",
+    "automation_session_admission",
     "cancel_session_input",
     "claim_session_input",
     "find_session_admission",
@@ -145,6 +147,27 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
         finally:
             for cursor in cursors:  # before the connection goes back to the pool
                 cursor.close()
+
+
+def _lists_identity(payload, identity: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation') or {}
+    if not isinstance(descriptor, dict):
+        return False
+    return identity in (descriptor.get('identities') or [descriptor.get('identity')])
+
+
+def automation_session_admission(holder, *, session_id: str, identity: str) -> dict | None:
+    """The oldest admission whose automation descriptor lists ``identity``. Payloads are stored in the canonical
+    encoding, so a row listing the identity holds its encoded string verbatim: ``instr`` keeps only those rows
+    inside SQLite, and only they are decoded. A busy chat's whole history (thousands of rows, megabytes of JSON)
+    used to be decoded for every process completion."""
+    needle = canonical_dumps(identity)
+    sql = ("SELECT * FROM session_admissions WHERE target_session_id=? AND instr(payload_json, ?) > 0 ORDER BY seq")
+    with holder._read_ctx() as conn:
+        rows = conn.execute(sql, (session_id, needle)).fetchall()
+    return next((found for found in map(_row, rows) if _lists_identity(found['payload'], identity)), None)
 
 
 _ANY_HEAD = object()

@@ -179,3 +179,34 @@ def test_compact_api_payloads_rewrites_the_settled_candidates(backend, scope_a):
     assert store.admissions.compact_api_payloads(admission_ids=ids) == 0
     # CONTRACT: the digest is untouched, so the exact retry still replays.
     assert store.admissions.admit(epoch=epoch, principal_id="api", session_id=SESSION, request_id="chat-2", payload=history)[1] is False
+
+
+def test_automation_admission_finds_the_row_carrying_the_identity(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store, SESSION, "other")
+    ident = '["completion","proc_a",1.5]'
+
+    def local(*identities):
+        return {"text": "done", "local_automation_v1": {"identity": identities[0], "identities": list(identities)}}
+
+    assert store.admissions.automation_admission(session_id=SESSION, identity=ident) is None
+    _admit(store, epoch, "plain", payload={"text": ident})
+    _admit(store, epoch, "nested", payload={"wrapper": local(ident)})
+    _admit(store, epoch, "elsewhere", session_id="other", payload=local(ident))
+    # CONTRACT: only a descriptor (local_automation_v1, or native_text_v1.automation) of this session counts; the
+    # identity merely appearing in the text or deeper in the payload does not.
+    assert store.admissions.automation_admission(session_id=SESSION, identity=ident) is None
+    first = _admit(store, epoch, "batch", payload=local('["completion","proc_b",2.0]', ident))
+    _admit(store, epoch, "again", payload=local(ident))
+    # CONTRACT: the oldest row by seq whose descriptor's identities (or its single identity) hold it, of any status.
+    _settle_next(store, epoch)
+    assert store.admissions.automation_admission(session_id=SESSION, identity=ident) == store.admissions.get(
+        admission_id=first.admission_id)
+    native = '["async_delegation","d-1",""]'
+    only = _admit(store, epoch, "native", payload={"native_text_v1": {"text": "x", "automation": {"identity": native}}})
+    assert store.admissions.automation_admission(session_id=SESSION, identity=native) == store.admissions.get(
+        admission_id=only.admission_id)
+    quoted = 'id "with" \\ quotes é'
+    odd = _admit(store, epoch, "odd", payload=local(quoted))
+    assert store.admissions.automation_admission(session_id=SESSION, identity=quoted).admission_id == odd.admission_id
+    assert store.admissions.automation_admission(session_id="absent", identity=ident) is None

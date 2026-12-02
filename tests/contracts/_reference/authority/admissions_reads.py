@@ -79,6 +79,15 @@ class AdmissionReadsMixin:
         row = next((r for r in reversed(selected) if isinstance(r["payload"], dict) and payload_marker in r["payload"]), None)
         return rows.record(row) if row is not None else None
 
+    def automation_admission(self, *, session_id: str, identity: str) -> AdmissionRecord | None:
+        def lists(payload) -> bool:
+            if not isinstance(payload, dict):
+                return False
+            descriptor = payload.get("local_automation_v1") or (payload.get("native_text_v1") or {}).get("automation") or {}
+            return isinstance(descriptor, dict) and identity in (descriptor.get("identities") or [descriptor.get("identity")])
+        row = next((r for r in rows.session_rows(self._committed(), session_id) if lists(r["payload"])), None)
+        return rows.record(row) if row is not None else None
+
     def settled_result(self, *, admission_id: str, epoch: int | None = None, generation: int | None = None) -> AdmissionResult | None:
         if (epoch is None) != (generation is None):
             raise ValueError("settled_result takes epoch and generation together or not at all")

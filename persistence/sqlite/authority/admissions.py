@@ -204,6 +204,11 @@ class SQLiteAdmissionRepository:
             return _record(store.latest_session_admission(self._store.holder(), session_id=session_id,
                                                           payload_marker=payload_marker))
 
+    def automation_admission(self, *, session_id: str, identity: str) -> AdmissionRecord | None:
+        with refused():
+            return _record(store.automation_session_admission(self._store.holder(), session_id=session_id,
+                                                              identity=identity))
+
     def settled_result(self, *, admission_id: str, epoch: int | None = None,
                        generation: int | None = None) -> AdmissionResult | None:
         if (epoch is None) != (generation is None):
