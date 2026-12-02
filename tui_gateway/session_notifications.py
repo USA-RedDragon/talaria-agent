@@ -226,10 +226,20 @@ def _notif_refusal_backoff(session: dict) -> None:
     time.sleep(delay)
 
 
+def _kanban_authorship() -> dict:
+    from agent.authorship import KANBAN, injected
+    return injected(KANBAN)
+
+
 def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwargs) -> bool:
     """Only the execution gate can acknowledge a claimed notification turn. Every caller claimed ``running`` just
     before, so the token read here is its own; nothing else can claim while ``running`` stays True."""
     claim = session.get("_notif_turn_claim")
+    # Every notification turn is Hermes' own text: a display kind names what it is, any other is a note.
+    if "user_authorship" not in kwargs:
+        from agent.authorship import NOTE, for_display_kind, injected
+        authorship = for_display_kind(kwargs.get("display_kind"))
+        kwargs["user_authorship"] = authorship if authorship.get("by") == "hermes" else injected(NOTE)
     try:
         accepted = _run_prompt_submit(rid, sid, session, text, **kwargs)
         if accepted:
@@ -267,7 +277,9 @@ def _notif_slash_loop_tick(rid: str, sid: str, session: dict, mgr, wakeup: str) 
                 _publish_session_control_snapshot(sid, session)  # back to the countdown, not "running now"
                 return
             # Releases the claim on failure: the swallow below would otherwise leave the session busy for good.
-            _notif_submit(rid, sid, session, payload["message"], "loop wakeup send failed")
+            from agent.authorship import GOAL, injected
+            _notif_submit(rid, sid, session, payload["message"], "loop wakeup send failed",
+                          user_authorship=injected(GOAL))
             return
     except Exception:
         pass
@@ -326,7 +338,9 @@ def _maybe_fire_tui_heartbeat_tick(sid: str, session: dict) -> None:
     started = False
     try:
         _emit("status.update", sid, {"kind": "heartbeat", "text": f"♥ heartbeat #{mgr.state.fire_count} firing…"})
-        started = bool(_run_prompt_submit(f"__heartbeat__{int(time.time() * 1000)}", sid, session, prompt))
+        from agent.authorship import HEARTBEAT, injected
+        started = bool(_run_prompt_submit(f"__heartbeat__{int(time.time() * 1000)}", sid, session, prompt,
+                                          user_authorship=injected(HEARTBEAT)))
     except Exception as exc:
         _notif_log_failure("heartbeat dispatch failed", exc)
     if not started:
@@ -414,7 +428,8 @@ def _maybe_fire_tui_loop_tick(sid: str, session: dict) -> None:
             _notif_slash_loop_tick(rid, sid, session, mgr, wakeup)
         else:
             _emit("message.start", sid)
-            if not _run_prompt_submit(rid, sid, session, wakeup):
+            from agent.authorship import GOAL, injected
+            if not _run_prompt_submit(rid, sid, session, wakeup, user_authorship=injected(GOAL)):
                 # Refused at admission (another surface owns the chat): no turn will settle this tick. Admission
                 # already released ``running``; only the loop state rolls back here.
                 _notif_abandon_loop_tick(sid, session, mgr)
@@ -626,7 +641,7 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         session["_kanban_pending"] = [text for text in pending if split and isinstance(text, DiagnosticText) != diagnostic]
     with contextlib.suppress(Exception):
         _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
-                      "kanban notification dispatch failed",
+                      "kanban notification dispatch failed", user_authorship=_kanban_authorship(),
                       **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
 
 

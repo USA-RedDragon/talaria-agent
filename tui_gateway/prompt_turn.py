@@ -425,13 +425,13 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
 
 
 def _dispatch_followup_turn(rid, sid: str, session: dict, prompt: Any, what: str, *,
-                            on_done=None, on_error=None) -> None:
+                            on_done=None, on_error=None, user_authorship: dict | None = None) -> None:
     """Chain one follow-up turn (caller set ``running``); on failure run ``on_error``, log,
     release ``running`` while it is still the caller's claim (``_notif_release_claim``)."""
     claim = session.get("_notif_turn_claim")
     try:
         _emit("message.start", sid)
-        _run_prompt_submit(rid, sid, session, prompt)
+        _run_prompt_submit(rid, sid, session, prompt, user_authorship=user_authorship)
         if on_done is not None:
             on_done()
     except Exception as exc:
@@ -461,7 +461,9 @@ def _run_post_turn_followups(
                 return  # the user pressed Stop; the goal resumes after their next prompt
             session["running"] = True
             session["_notif_turn_claim"] = object()  # _dispatch_followup_turn's failure release frees only this claim
-        _dispatch_followup_turn(rid, sid, session, goal_followup, "goal continuation dispatch")
+        from agent.authorship import GOAL, injected
+        _dispatch_followup_turn(rid, sid, session, goal_followup, "goal continuation dispatch",
+                                user_authorship=injected(GOAL))
     # Safety net for completion events that arrived mid-turn.  Ownership is positive-proof
     # and compression-chain aware (same fail-closed gate as the poller): session B must
     # not consume session A's event.  Unclaimable events are requeued for the poller.
@@ -815,7 +817,7 @@ def _invoke_agent(
         run_kwargs["persist_user_display_metadata"] = display_metadata
     if "user_authorship" in run_params:
         from agent.authorship import for_display_kind
-        run_kwargs["user_authorship"] = for_display_kind(display_kind)
+        run_kwargs["user_authorship"] = user_authorship or for_display_kind(display_kind)
     if turn_author and "turn_author" in run_params:
         run_kwargs["turn_author"] = turn_author
     if "prelude" in run_params:
@@ -1151,7 +1153,10 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True,
+    user_authorship: dict | None = None) -> bool:
+    # ``user_authorship``: who wrote the row this turn stores. A turn Hermes starts by itself (goal continuation,
+    # heartbeat, loop tick, notification) says so; the display kind decides when it is not given.
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by

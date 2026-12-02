@@ -131,7 +131,8 @@ def _maybe_start_requeued_turn(sid: str, session: dict, session_key: str) -> boo
                     session.pop("_submit_user_row", None)
             with _session_profile_runtime_scope(session):
                 _emit("message.start", sid)
-                _run_prompt_submit(rid, sid, session, text)
+                from agent.authorship import typed
+                _run_prompt_submit(rid, sid, session, text, user_authorship=typed())
         except Exception as exc:
             _notif_log_failure("requeued prompt dispatch failed", exc)
             _notif_release_turn(session)
