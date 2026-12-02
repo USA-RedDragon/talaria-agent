@@ -51,7 +51,11 @@ class Peer(BaseHTTPRequestHandler):
                 handoff = {'action': 'handoff', 'session_id': job, 'data': 'watch the job'}
                 if not self.server.to_parent:
                     handoff['resume_on_exit'] = True
-                reply = (None, ('process_manage', handoff))
+                names = {t.get('function', {}).get('name') for t in request.get('tools') or []}
+                if 'process_manage' in names:
+                    reply = (None, ('process_manage', handoff))
+                else:  # a Hermes that keeps it behind tool_search
+                    reply = (None, ('tool_call', {'calls': [{'name': 'process_manage', 'arguments': handoff}]}))
             else:
                 reply = ('CHILD_WAITING', None)
         else:

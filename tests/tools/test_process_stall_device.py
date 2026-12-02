@@ -16,7 +16,25 @@ import time
 
 import pytest
 
-from tests.tools.test_delegate_child_wait import _clean_state, _completions, _fake_child, _Parent, _call, _sid, seams
+try:
+    from tests.tools.test_delegate_child_wait import (
+        _clean_state, _completions, _fake_child, _Parent, _call, _sid, seams,
+    )
+
+    def _dispatch():
+        return _call(_Parent(), "go")["delegation_id"]
+except ImportError:  # the Hermes this patch also builds on keeps these seams in test_delegate_resume_action
+    from tests.tools.test_delegate_resume_action import (
+        SID, _Parent, _call, _clean_state, _completions, _db, _fake_child, _finished_child, seams,
+    )
+
+    def _sid():
+        return SID
+
+    def _dispatch():
+        db = _db()
+        _finished_child(db)
+        return _call(_Parent(db), subagent_id=SID, message="go")["run_id"]
 from tests.waiting import wait_until
 from tools import process_registry_stall as stall
 from tools.delegate_tool_registry import _active_subagents
@@ -84,9 +102,9 @@ def _waiting_child(start):
 def _start(seams, start):
     child = _waiting_child(start)
     seams(child)
-    handle = _call(_Parent(), "go")
+    run_id = _dispatch()
     wait_until(lambda: any(r.get("status") == "waiting" for r in _active_subagents.values()), what="waiting")
-    return child, handle["delegation_id"]
+    return child, run_id
 
 
 def _finish(child):
