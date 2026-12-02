@@ -277,7 +277,9 @@ def _project(authority, ref, params, kind):
     if kind == 'todos' and not params.get('subagent_id'):
         return todos_snapshot(authority, ref)
     _require_current_route(authority, ref)
-    agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind in ('subagents', 'tail'))
+    # Every kind reads the roster the chat lists (``subagents``): a process of a waiting subagent belongs to the
+    # chat as long as its subagent does, however the parent agent was rebuilt.
+    agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
     if kind == 'subagents':
         return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
     if kind == 'tail':
@@ -297,7 +299,8 @@ def _owned_targets(connection, ref, params, *, select):
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
         _require_current_route(authority, ref)
-        agent, records = _owner_objects(authority, ref)
+        # The roster ``subagent.list`` shows, so Stop and /stop reach what ``process.list`` shows.
+        agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
         module = sys.modules.get('tools.process_registry')
         if module is None:
             return None, []
