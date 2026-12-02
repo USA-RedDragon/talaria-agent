@@ -623,3 +623,25 @@ class _PluginVisibilityBody(BaseModel):
 class _PluginAutoUpdateBody(BaseModel):
     enabled: bool
 
+
+
+class SkillImportPreview(BaseModel):
+    filename: str
+    data: str
+
+
+class SkillImportInstall(BaseModel):
+    token: str
+    scope: Optional[Literal["global", "project"]] = None
+    project: Optional[str] = None
+    source: str = ""
+    source_kind: Literal["file", "user"] = "file"
+    enabled: bool = True
+
+
+class SkillImportDiscard(BaseModel):
+    token: str = ""
+
+
+class SkillDraft(BaseModel):
+    request: str = ""

@@ -12,12 +12,13 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
-from hermes_cli import skill_view as sv, skill_view_io as svio
+from hermes_cli import skill_view as sv, skill_view_io as svio, skill_bundle as sb
 from hermes_cli.dashboard_live import answer as live_answer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_profiles import _hub_action_name, _installed_hub_identifiers
 from hermes_cli.web_models import (
-    SkillContentUpdate, SkillCreate, SkillDelete, SkillValidate, SkillInstallRequest, SkillLock, SkillToggle,
+    SkillContentUpdate, SkillCreate, SkillDelete, SkillDraft, SkillImportDiscard, SkillImportInstall,
+    SkillImportPreview, SkillValidate, SkillInstallRequest, SkillLock, SkillToggle,
     SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
     _profile_scope, config_write_scope, http_failure, log as _log, require, scoped_to_thread,
@@ -546,3 +547,42 @@ async def delete_skill(body: SkillDelete, profile: Optional[str] = None):
     result.pop("_dir", None)
     answer = await live_answer(result, "prompt", body.profile or profile)
     return {**answer, "applied_live": bool(answer.get("applied_live", False))}
+
+
+@router.get("/api/skills/export")
+async def export_skill(name: str, format: str = "zip", project: Optional[str] = None,
+                       profile: Optional[str] = None):
+    """The skill as a .zip or a single .skill.md (linked files embedded), base64 in the answer."""
+    return await scoped_to_thread(profile, lambda: sb.export_skill(name, format, project or None))
+
+
+@router.post("/api/skills/import/preview")
+async def import_preview(body: SkillImportPreview, profile: Optional[str] = None):
+    """Unpack an uploaded skill into quarantine and scan it; nothing is installed or run."""
+    return await scoped_to_thread(profile, lambda: sb.preview_import(body.filename, body.data))
+
+
+@router.post("/api/skills/import/install")
+async def import_install(body: SkillImportInstall, profile: Optional[str] = None):
+    """Move a previewed skill out of quarantine into the skills dir."""
+
+    def _run():
+        with config_write_scope(profile):
+            return sb.install_import(
+                body.token, body.scope, body.project or None, body.source, body.source_kind, body.enabled)
+
+    result = await asyncio.to_thread(_run)
+    answer = await live_answer(result, "prompt", profile)
+    return {**answer, "applied_live": bool(answer.get("applied_live", False))}
+
+
+@router.post("/api/skills/import/discard")
+async def import_discard(body: SkillImportDiscard, profile: Optional[str] = None):
+    await scoped_to_thread(profile, lambda: sb.discard_import(body.token))
+    return {"ok": True}
+
+
+@router.post("/api/skills/draft")
+async def draft_skill(body: SkillDraft, profile: Optional[str] = None):
+    """Ask the auxiliary model for one SKILL.md draft; saves nothing."""
+    return await scoped_to_thread(profile, lambda: sb.draft_skill(body.request))

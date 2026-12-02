@@ -22,15 +22,17 @@ _LANGS = {
     "yaml": "yaml", "yml": "yaml", "toml": "toml", "txt": "txt"}
 
 
-def imported_manifest_path() -> Path:
-    from tools.skills_tool import _skills_dir
-    return _skills_dir() / ".imported.json"
+def imported_manifest_path(root: Optional[Path] = None) -> Path:
+    if root is None:
+        from tools.skills_tool import _skills_dir
+        root = _skills_dir()
+    return root / ".imported.json"
 
 
-def read_imported() -> dict[str, dict[str, Any]]:
+def read_imported(root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     """``{name: {source, source_kind, at}}``; a missing or damaged manifest reads as empty."""
     try:
-        data = json.loads(imported_manifest_path().read_text(encoding="utf-8-sig"))
+        data = json.loads(imported_manifest_path(root).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
@@ -38,8 +40,14 @@ def read_imported() -> dict[str, dict[str, Any]]:
     return {str(k): v for k, v in data.items() if isinstance(v, dict)}
 
 
-def write_imported(data: dict[str, dict[str, Any]]) -> None:
-    path = imported_manifest_path()
+def record_imported(root: Path, name: str, entry: dict[str, Any]) -> None:
+    data = read_imported(root)
+    data[name] = entry
+    write_imported(data, root)
+
+
+def write_imported(data: dict[str, dict[str, Any]], root: Optional[Path] = None) -> None:
+    path = imported_manifest_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -55,10 +63,8 @@ def provenance_sets() -> tuple[set[str], set[str], set[str], dict[str, dict[str,
     return hub, bundled, external, read_imported()
 
 
-def classify(name: str, sets, scope: str = "global") -> str:
+def classify(name: str, sets) -> str:
     hub, bundled, external, imported = sets
-    if scope == "project":
-        return "agent"
     return ("hub" if name in hub else "bundled" if name in bundled else "external" if name in external
             else "imported" if name in imported else "agent")
 
@@ -131,12 +137,16 @@ def resolve_linked_file(skill_dir: Path, rel: str) -> Optional[Path]:
     return cur
 
 
+def lang_of(rel: str) -> str:
+    base = rel.rsplit("/", 1)[-1]
+    return _LANGS.get(base.rsplit(".", 1)[-1].lower(), "") if "." in base else ""
+
+
 def read_file_view(skill_dir: Path, rel: str) -> dict[str, Any]:
     target = resolve_linked_file(skill_dir, rel)
     if target is None:
         raise HTTPException(status_code=404, detail=f"File '{rel}' is not part of this skill.")
     size = target.stat().st_size
-    ext = rel.rsplit(".", 1)[-1].lower() if "." in rel.rsplit("/", 1)[-1] else ""
     content, binary = "", False
     if size > MAX_FILE_VIEW_BYTES:
         binary = True
@@ -149,7 +159,7 @@ def read_file_view(skill_dir: Path, rel: str) -> dict[str, Any]:
         except UnicodeDecodeError:
             binary = True
     return {"path": rel, "content": content, "size": size, "binary": binary,
-            "script": _is_script(target, rel), "lang": _LANGS.get(ext, "")}
+            "script": _is_script(target, rel), "lang": lang_of(rel)}
 
 
 def project_skills_dir(slug: str) -> Optional[Path]:
@@ -219,7 +229,9 @@ def skill_detail(name: str, project: Optional[str] = None) -> dict[str, Any]:
     fm = _safe_frontmatter(content=content)
     shown = str(fm.get("name") or skill_dir.name)
     sets = provenance_sets()
-    prov = classify(shown, sets, loc["scope"])
+    if loc["scope"] == "project":
+        sets = (set(), set(), set(), read_imported(skill_dir.parent))
+    prov = classify(shown, sets)
     rel = relative_to_root(skill_dir)
     parts = rel.split("/")
     imported = sets[3].get(shown, {}) if prov == "imported" else {}
