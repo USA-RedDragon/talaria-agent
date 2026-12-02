@@ -26,7 +26,7 @@ _SKIP_DIRS = {"tests", "evals", "website", "optional-skills", "skills", "scripts
 def _sources():
     for path in sorted(ROOT.rglob("*.py")):
         rel = path.relative_to(ROOT)
-        if rel.parts[0] in _SKIP_DIRS or any(part.startswith(".") for part in rel.parts):
+        if rel.parts[0] in _SKIP_DIRS or "tests" in rel.parts or any(part.startswith(".") for part in rel.parts):
             continue
         yield rel, ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
 
@@ -61,10 +61,39 @@ def _is_admissions_verb(node):
 _INTROSPECTION = {"call_steer", "_accepts_keyword", "signature", "getattr", "callable", "hasattr", "isinstance"}
 
 
+def _unstamped_user_dict_names(tree):
+    """Names bound to a user-role dict literal with no display_metadata, per function: ``entry = {"role": "user",
+    ...}`` handed to a writer by name must have its metadata set before (a subscript assignment) or in the literal."""
+    bad = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        names = {}
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and _is_user_dict(node.value) and not _dict_has(node.value, "display_metadata"):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        names[target.id] = node.lineno
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                            and isinstance(target.slice, ast.Constant) and target.slice.value == "display_metadata"):
+                        names.pop(target.value.id, None)
+        for name, line in names.items():
+            bad.setdefault(fn, {})[name] = line
+    return bad
+
+
 def _offenders():
     """Call sites that write a user-role row (or hand text to a turn that becomes one) without authorship."""
     found = []
     for rel, tree in _sources():
+        for fn, names in _unstamped_user_dict_names(tree).items():
+            for node in ast.walk(fn):
+                if (isinstance(node, ast.Call) and _name(node.func) in {"append_to_transcript", "append_message"}
+                        and any(isinstance(a, ast.Name) and a.id in names for a in node.args)):
+                    found.append(f"{rel}:{node.lineno} user-row dict handed to {_name(node.func)}() without authorship")
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -81,6 +110,21 @@ def _offenders():
             elif name == "append_message" and len(node.args) > 1 and _is_user_dict(node.args[1]):
                 if not _dict_has(node.args[1], "display_metadata"):
                     found.append(f"{where} transcript append of a user row without authorship")
+            elif name == "NewMessage":
+                role = next((kw.value for kw in node.keywords if kw.arg == "role"), None)
+                if (isinstance(role, ast.Constant) and role.value == "user"
+                        and not kws & {"authorship", "display_metadata"}):
+                    found.append(f"{where} NewMessage of a user row without authorship")
+            elif name == "_run_prompt_submit":
+                # The TUI gateway's turn entry: a turn Hermes starts by itself (goal, heartbeat, loop tick) must say so.
+                if not kws & {"user_authorship", "display_kind"}:
+                    found.append(f"{where} _run_prompt_submit() without user_authorship or display_kind")
+            elif name == "_dispatch_followup_turn":
+                if "user_authorship" not in kws:
+                    found.append(f"{where} _dispatch_followup_turn() without user_authorship")
+            elif name == "append_to_transcript" and len(node.args) > 1 and _is_user_dict(node.args[1]):
+                if not _dict_has(node.args[1], "display_metadata"):
+                    found.append(f"{where} append_to_transcript of a user row without authorship")
             elif name == "steer" and isinstance(node.func, ast.Attribute) and node.args:
                 if "authorship" not in kws:
                     found.append(f"{where} steer() without authorship (use agent.authorship.call_steer)")
@@ -116,9 +160,25 @@ def test_the_scan_sees_a_bare_write(tmp_path, monkeypatch):
            "agent.steer('x')\n"
            "agent.run_conversation('x')\n"
            "pool.submit(ctx.run, agent.run_conversation, 'x')\n")
+    bad += ("NewMessage(role='user', content='x')\n"
+            "_run_prompt_submit(rid, sid, session, 'goal text')\n"
+            "_dispatch_followup_turn(rid, sid, session, 'goal text', 'goal')\n"
+            "store.append_to_transcript(sid, {'role': 'user', 'content': 'x'})\n"
+            "def observe(store):\n"
+            "    entry = {'role': 'user', 'content': 'x'}\n"
+            "    store.append_to_transcript(sid, entry)\n")
     (tmp_path / "bad.py").write_text(bad)
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
-    assert len(_offenders()) == 5
+    assert len(_offenders()) == 10
+    good = ("NewMessage(role='user', content='x', display_metadata={})\n"
+            "_run_prompt_submit(rid, sid, session, 'x', user_authorship=typed())\n"
+            "_dispatch_followup_turn(rid, sid, session, 'x', 'goal', user_authorship=injected(GOAL))\n"
+            "def observe(store):\n"
+            "    entry = {'role': 'user', 'content': 'x'}\n"
+            "    entry['display_metadata'] = {}\n"
+            "    store.append_to_transcript(sid, entry)\n")
+    (tmp_path / "bad.py").write_text(good)
+    assert _offenders() == []
 
 
 @pytest.fixture
