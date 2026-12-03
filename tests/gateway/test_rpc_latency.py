@@ -58,3 +58,53 @@ def test_slow_line_names_the_request_shape_never_a_value(monkeypatch, caplog):
     line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc"))
     assert line.endswith("shape=picker,workspace,scope=stored,limit=200,ids=2"), line
     assert "/secret" not in line
+
+
+def test_summary_splits_session_list_by_shape(monkeypatch, caplog):
+    """The hub's stored-picker call and the live feeds are different work: the summary reports each shape
+    beside the method's total, so the stored picker's own p95 is readable."""
+    clock = _fresh(monkeypatch, 1000.0)
+    stored = {"scope": "stored", "limit": 200, "picker": True}
+    live = {"scope": "live", "limit": 200, "picker": True}
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        for ms in range(1, 11):
+            rpc_latency.record("session.list", ms / 1000, stored)
+            rpc_latency.record("session.list", 0.001, live)
+        clock[0] += rpc_latency.SUMMARY_EVERY_S + 1
+        rpc_latency.record("prompt.submit", 0.001)
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("rpc latency"))
+    assert "session.list n=20 " in line, line
+    assert "session.list[picker,scope=stored,limit=200] n=10 p50=5ms p95=10ms max=10ms" in line, line
+    assert "session.list[picker,scope=live,limit=200] n=10 " in line, line
+
+
+def test_slow_line_carries_the_stages_the_handler_noted(monkeypatch, caplog):
+    """Where a slow request's time went: a handler notes its stages (pool wait, CPU, ...) and the slow line names them."""
+    clock = _fresh(monkeypatch, 1000.0)
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        with rpc_latency.observe("session.list", {"scope": "stored"}):
+            rpc_latency.note_stage("pool", 0.0123)
+            rpc_latency.note_stage("cpu", 0.2)
+            rpc_latency.note_stage("cpu", 0.05)  # a stage noted twice adds up
+            clock[0] += rpc_latency.STAGES_S + 0.1
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc"))
+    assert line.endswith("stages=pool:12,cpu:250"), line
+
+
+def test_stages_reach_a_worker_thread(monkeypatch):
+    """``asyncio.to_thread`` copies the request's context: a stage noted in the worker counts for the request."""
+    import asyncio
+    _fresh(monkeypatch, 1000.0)
+    seen = {}
+
+    async def run():
+        with rpc_latency.observe("session.list"):
+            await asyncio.to_thread(rpc_latency.note_stage, "scan", 0.5)
+            seen.update(rpc_latency.current_stages())
+    asyncio.run(run())
+    assert seen == {"scan": 0.5}
+
+
+def test_note_stage_outside_a_request_is_a_no_op():
+    rpc_latency.note_stage("cpu", 1.0)
+    assert rpc_latency.current_stages() == {}

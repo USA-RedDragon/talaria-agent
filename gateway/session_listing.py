@@ -4,11 +4,13 @@ import binascii
 import hashlib
 import itertools
 import json
+import time
 
 from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import client_history_row, validate_legacy_row
 
 from gateway.owner_identity import same_owner
+from gateway.rpc_latency import note_stage
 from gateway.session_persistence import authority_persistence, owner_rule
 from gateway.session_route_recovery import _messaging_platform, mountable
 
@@ -158,6 +160,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     else:
         candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
+    scan_started = time.perf_counter()
     while len(sessions) < limit:
         # A scoped page judges candidates in batches: one hook call per batch, not per row.
         wanted = limit - len(sessions) if audience is None else max(limit - len(sessions), _AUDIENCE_BATCH)
@@ -179,9 +182,12 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         offset, exhausted = batch[-1][2], batch[-1][3]
     if exhausted or session_ids is not None:
         offset = None
+    fill_started = time.perf_counter()
+    note_stage('scan', fill_started - scan_started)
     if picker and sessions:
         from gateway.session_picker_fields import fill_picker_fields
         fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)])
+    note_stage('fill', time.perf_counter() - fill_started)
     return {'sessions': sessions, 'scope': 'stored',
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
 

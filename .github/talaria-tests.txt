@@ -524,8 +524,10 @@ tests/gateway/test_session_kill_notifies_owner.py
 tests/gateway/test_session_list_allowed_sources.py
 tests/gateway/test_session_list_audience.py
 tests/gateway/test_session_list_cron_job.py
+tests/gateway/test_session_list_cursor.py
 tests/gateway/test_session_list_deep_limit.py
 tests/gateway/test_session_list_live_hidden.py
+tests/gateway/test_session_list_scale.py
 tests/gateway/test_session_mutation_compress.py
 tests/gateway/test_session_mutation_compress_managed.py
 tests/gateway/test_session_mutation_compress_plugin_engine.py

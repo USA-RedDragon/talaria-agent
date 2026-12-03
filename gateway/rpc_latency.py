@@ -8,6 +8,7 @@ per method for the window. A slow line also names the request's shape (which par
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import math
 import threading
@@ -17,12 +18,31 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 SLOW_S = 1.0
+# A request at least this slow that noted stages (``note_stage``) logs its slow line too, naming them.
+STAGES_S = 0.25
 SUMMARY_EVERY_S = 300.0
+# Methods whose summary also counts each request shape apart (the hub's stored picker vs the live feeds).
+_SPLIT_BY_SHAPE = frozenset({"session.list"})
 _MAX_PER_WINDOW = 20000  # per method; a window past it keeps its first samples
 
 _lock = threading.Lock()
 _window_start: float | None = None
 _samples: dict[str, list[float]] = {}
+# The stages the current request noted: {stage: seconds}. ``asyncio.to_thread`` copies the context, so a
+# worker thread adds to its request's dict.
+_stages: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar("rpc_stages", default=None)
+
+
+def note_stage(stage: str, seconds: float) -> None:
+    """Add *seconds* to the current request's *stage*; nothing outside a request."""
+    stages = _stages.get()
+    if stages is not None:
+        stages[stage] = stages.get(stage, 0.0) + seconds
+
+
+def current_stages() -> dict[str, float]:
+    stages = _stages.get()
+    return dict(stages) if stages else {}
 
 
 def reset() -> None:
@@ -62,8 +82,14 @@ def shape(params: object) -> str:
     return ",".join(parts)
 
 
-def record(method: str, seconds: float, params: object = None) -> None:
-    """Record one answered request; flushes the window's summary once it is ``SUMMARY_EVERY_S`` old."""
+def _summary_shape(params: object) -> str:
+    """``shape`` without the id count, so the summary keeps one entry per kind of request."""
+    return ",".join("ids" if part.startswith("ids=") else part for part in shape(params).split(",") if part)
+
+
+def record(method: str, seconds: float, params: object = None, stages: dict[str, float] | None = None) -> None:
+    """Record one answered request; flushes the window's summary once it is ``SUMMARY_EVERY_S`` old.
+    *stages*: where its time went (``note_stage``), named on its slow line."""
     global _window_start
     now = time.monotonic()
     flushed = None
@@ -74,14 +100,42 @@ def record(method: str, seconds: float, params: object = None) -> None:
             flushed, elapsed = dict(_samples), now - _window_start
             _samples.clear()
             _window_start = now
-        bucket = _samples.setdefault(method, [])
-        if len(bucket) < _MAX_PER_WINDOW:
-            bucket.append(seconds)
+        keys = [method]
+        if method in _SPLIT_BY_SHAPE:
+            keys.append(f"{method}[{_summary_shape(params)}]")
+        for key in keys:
+            bucket = _samples.setdefault(key, [])
+            if len(bucket) < _MAX_PER_WINDOW:
+                bucket.append(seconds)
     if flushed:
         logger.info("rpc latency (last %.0fs): %s", elapsed, _summary(flushed))
-    if seconds >= SLOW_S:
+    if seconds >= SLOW_S or (stages and seconds >= STAGES_S):
         detail = shape(params)
-        logger.info("slow rpc method=%s ms=%d%s", method, int(seconds * 1000), f" shape={detail}" if detail else "")
+        noted = ",".join(f"{stage}:{int(spent * 1000)}" for stage, spent in (stages or {}).items())
+        logger.info("slow rpc method=%s ms=%d%s%s", method, int(seconds * 1000), f" shape={detail}" if detail else "",
+                    f" stages={noted}" if noted else "")
+
+
+async def timed_in_worker(fn, *args, **kwargs):
+    """``asyncio.to_thread(fn, ...)``, noting its stages: ``pool`` (waiting for a worker), ``run`` and ``cpu``
+    (the worker's wall and CPU time: the gap is the GIL or I/O) and ``back`` (waiting for the loop afterwards)."""
+    import asyncio
+    submitted = time.perf_counter()
+    ended = [submitted]
+
+    def work():
+        began, cpu = time.perf_counter(), time.thread_time()
+        note_stage("pool", began - submitted)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            ended[0] = time.perf_counter()
+            note_stage("run", ended[0] - began)
+            note_stage("cpu", time.thread_time() - cpu)
+    try:
+        return await asyncio.to_thread(work)
+    finally:
+        note_stage("back", max(0.0, time.perf_counter() - ended[0]))
 
 
 @contextlib.contextmanager
@@ -90,8 +144,11 @@ def observe(method: object, params: object = None) -> Iterator[None]:
     name = method if isinstance(method, str) and method else "?"
     from gateway import stall_watchdog
     started = time.monotonic()
+    stages: dict[str, float] = {}
+    token = _stages.set(stages)
     try:
         with stall_watchdog.track_request(name):
             yield
     finally:
-        record(name, time.monotonic() - started, params)
+        _stages.reset(token)
+        record(name, time.monotonic() - started, params, stages)

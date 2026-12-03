@@ -651,7 +651,8 @@ class AuthorityConnection:
         from gateway.session_listing import check_page_params, stored_picker_sessions
         check_page_params(params)
         if params.get('scope') == 'stored':
-            return await asyncio.to_thread(stored_picker_sessions, self.authority, self.actor,
+            from gateway.rpc_latency import timed_in_worker
+            return await timed_in_worker(stored_picker_sessions, self.authority, self.actor,
                 limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace, picker=picker,
                 query=params.get('query'), cursor=params.get('cursor'), audience=audience,
                 session_ids=params.get('session_ids'))
