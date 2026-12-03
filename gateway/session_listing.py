@@ -2,8 +2,10 @@
 import base64
 import binascii
 import hashlib
+import collections
 import itertools
 import json
+import threading
 import time
 
 from persistence.core.errors import AuthorityRefusal
@@ -21,6 +23,9 @@ _CURSOR_MAX_CHARS = 1024
 _QUERY_MAX_CHARS = 200
 _BATCH = 200
 MAX_SESSION_IDS = 100
+# Closed-row verdicts a stored page reuses (``_judged_closed``): per authority, newest last.
+_VERDICTS_MAX = 8192
+_SLOW = object()  # the batch's marks cannot judge this row: the full checks run
 
 
 def check_page_params(params):
@@ -155,10 +160,20 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
     store = authority_persistence(authority)
+    with store.messages.read_snapshot() as check:
+        return _stored_page(authority, actor, store, check, limit=limit, include_hidden=include_hidden,
+                            workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
+                            audience=audience, session_ids=session_ids)
+
+
+def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,
+                 audience, session_ids):
+    """``stored_picker_sessions``' page, read inside one ``read_snapshot`` (*check*), so a verdict it keeps for
+    later pages (``_judged_closed``) is the one its reads judged."""
     if session_ids is not None:
         candidates = _asked_candidates(authority, actor, store, session_ids)
     else:
-        candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query)
+        candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
     scan_started = time.perf_counter()
     while len(sessions) < limit:
@@ -192,7 +207,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
 
 
-def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query):
+def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check=None):
     """Each stored row the picker may list, newest first, from storage *offset*, as
     ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``."""
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
@@ -201,14 +216,24 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
     listing = SessionQuery(exclude_sources=_excluded_sources(), order=SessionOrder.LAST_ACTIVE,
                            include_hidden=include_hidden, workspace_key=workspace, search_text=query)
     seen = set()
+    memo = _verdict_memo(authority) if check is not None else None
     while True:
+        started = time.perf_counter()
         rows = store.sessions.list_sessions(listing, SessionWindow(limit=_BATCH, offset=offset), compact_rows=True)
+        listed = time.perf_counter()
+        note_stage('list', listed - started)
         end = offset + len(rows)
         short = len(rows) < _BATCH
+        judge = None
+        if memo is not None and rows:
+            marks = store.bindings.listing_marks([entry.session.chat_id for entry in rows if entry.session.chat_id],
+                                                 [entry.session.session_id for entry in rows])
+            judge = (marks, memo, check, rule)
+            note_stage('marks', time.perf_counter() - listed)
         for entry in rows:
             offset += 1
             last = short and offset == end
-            offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen)
+            offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge)
             if offered is not None:
                 yield *offered, offset, last
         if short:
@@ -230,13 +255,31 @@ def _asked_candidates(authority, actor, store, session_ids):
             yield *offered, 0, False
 
 
-def _offered(authority, actor, store, row, entry, own_profile, rule, seen):
+def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None):
     """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
-    *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read."""
+    *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read.
+    *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``."""
     from gateway.session_local_migration import legacy_row
     local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
     if not local and _messaging_platform(row.source) is None:
         return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
+    if local and judge is not None:
+        closed = _judged_closed(authority, actor, store, row, judge)
+        if closed is not _SLOW:
+            # *row* is its own tip and owner: the closed branch below, from the batch's reads.
+            if closed:
+                closed = {'id': row.session_id, 'session_id': row.session_id, 'resolved_id': row.session_id,
+                          'title': row.title or '', 'source': row.source, 'started_at': row.started_at,
+                          'message_count': row.message_count, 'model': row.model, 'running': False}
+                if closed['id'] in seen:
+                    return None
+                seen.add(closed['id'])
+                return closed, (closed['id'], row.session_id, entry)
+            if not legacy_readable(authority, actor, row.session_id):
+                return None
+            root_id = getattr(entry, 'lineage_root_id', None)
+            return _picker_row(row.session_id, row, row, row.session_id), (root_id or row.session_id, row.session_id,
+                                                                           entry)
     sid = store.lineage.tip(row.session_id)
     tip = store.sessions.get(sid, compact=True)
     if tip is None:
@@ -260,6 +303,70 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen):
     if not legacy_readable(authority, actor, sid):
         return None
     return _picker_row(row.session_id, row, tip, sid), (root_id or row.session_id, sid, entry)
+
+
+class _Verdicts:
+    """Closed-row verdicts (``_stored_closed``) keyed by everything they read; least recently used go first."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held = collections.OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            verdict = self._held.get(key)
+            if verdict is not None:
+                self._held.move_to_end(key)
+            return verdict
+
+    def put(self, key, verdict):
+        with self._lock:
+            self._held[key] = verdict
+            self._held.move_to_end(key)
+            while len(self._held) > _VERDICTS_MAX:
+                self._held.popitem(last=False)
+
+
+_memo_lock = threading.Lock()
+
+
+def _verdict_memo(authority):
+    with _memo_lock:
+        return authority.__dict__.setdefault('_stored_listing_verdicts', _Verdicts())
+
+
+def _judged_closed(authority, actor, store, row, judge):
+    """Whether ``_stored_closed`` offers *row*'s chat, or ``_SLOW`` when the batch's reads cannot say.
+
+    Judged here only for a chat that is its own tip and owner (no compression step, not trashed, not live): its
+    verdict then reads only its receipt and legacy binding, this row's route columns and its pending admissions,
+    which the batch read at once (``bindings.listing_marks``). A verdict is kept under all of them and the asker,
+    once ``_stored_closed`` judged it in the page's read generation; any change to one is a new key."""
+    marks, memo, check, rule = judge
+    sid = row.session_id
+    if (row.chat_id != sid or sid in marks.stepped or sid in marks.trashed
+            or authority.sessions.get(sid) is not None):
+        return _SLOW
+    key = (actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, sid, row.session_key, row.user_id,
+           marks.receipts.get(sid), marks.legacy.get(sid), sid in marks.pending)
+    verdict = memo.get(key)
+    if verdict is None:
+        verdict = _stored_closed(authority, actor, sid)
+        if _judged_by_its_marks(store, sid, sid in marks.receipts) and check():
+            memo.put(key, verdict)
+    return verdict
+
+
+def _judged_by_its_marks(store, sid, has_receipt):
+    """Whether *sid*'s closed verdict read nothing the marks miss: its receipt targets *sid* itself with no
+    earlier segment (else the lineage's other rows were read too)."""
+    if not has_receipt:
+        return True
+    try:
+        receipt = store.bindings.receipt(sid)
+    except AuthorityRefusal:
+        return True  # an undecodable receipt is refused before any other read
+    return (receipt.entry or {}).get('session_id') == sid and tuple(receipt.lineage) == (sid,)
 
 
 def _closed_local_session(authority, actor, row, tip):

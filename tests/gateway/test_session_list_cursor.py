@@ -132,7 +132,8 @@ async def test_cursor_and_query_refusals(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_stored_page_notes_where_its_time_went(tmp_path, monkeypatch):
     """The stored picker notes its stages for the slow-rpc line: the worker pool's wait, the worker's wall and CPU
-    time, the walk of the listing, the picker fields and the wait for the loop once the worker is done."""
+    time, the walk of the listing (its storage reads and the batch's marks among it), the picker fields and the wait
+    for the loop once the worker is done."""
     from gateway import rpc_latency
     rows = [(f'old-{i}', f'chat {i}', True) for i in range(3)]
     async with _stored(tmp_path, monkeypatch, rows) as listing:
@@ -140,6 +141,6 @@ async def test_a_stored_page_notes_where_its_time_went(tmp_path, monkeypatch):
             reply = await listing(scope='stored', picker=True, limit=200)
             stages = rpc_latency.current_stages()
     assert len(reply['result']['sessions']) == 3
-    assert set(stages) == {'pool', 'run', 'cpu', 'back', 'scan', 'fill'}, stages
+    assert set(stages) == {'pool', 'run', 'cpu', 'back', 'scan', 'list', 'marks', 'fill'}, stages
     assert all(spent >= 0 for spent in stages.values())
     assert stages['scan'] + stages['fill'] <= stages['run']

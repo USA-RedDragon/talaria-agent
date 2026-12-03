@@ -2,6 +2,7 @@
 system prompts beside thousands of delegate rows. A page must not resolve prompt text per row, and its reads
 per row stay bounded (the hub polls it from every open page)."""
 import contextlib
+import json
 import time
 from types import SimpleNamespace
 
@@ -61,6 +62,9 @@ def _statements(monkeypatch):
     @contextlib.contextmanager
     def traced(self, *args, **kwargs):
         with original(self, *args, **kwargs) as conn:
+            if conn is None:  # ``pooled_only`` with no pooled reader free
+                yield conn
+                return
             conn.set_trace_callback(seen.append)
             try:
                 yield conn
@@ -133,3 +137,73 @@ def test_the_listing_scans_only_the_rows_it_admits(busy, monkeypatch):
                                             for i in range(marks)]).fetchall())
     assert plan.count('SCAN s USING INDEX idx_sessions_listable') == 2, plan  # the seed pass and the page pass
     assert 'SCAN s ' not in plan.replace('SCAN s USING INDEX idx_sessions_listable', ''), plan
+
+
+def test_a_warm_page_judges_its_rows_in_a_few_reads(busy, monkeypatch):
+    """A page judges each row from reads made for its whole batch: rows already judged under the same receipts, rows
+    and admissions cost no read of their own (each statement is a GIL hand-off on a busy gateway)."""
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, _ids = busy
+    stored_picker_sessions(authority, peer, limit=100)  # warm
+    with _statements(monkeypatch) as seen:
+        page = stored_picker_sessions(authority, peer, limit=100)
+    assert len(page['sessions']) == 100
+    assert len(seen) <= 12, '\n'.join(seen)
+
+
+def _rewrite_receipt(authority, sid, **changes):
+    from tests.fixtures.storage_holder import policy_key, raw_holder
+    holder = raw_holder(authority.persistence)
+    with holder._read_ctx() as conn:
+        receipt = json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (policy_key(sid),)).fetchone()[0])
+    before = {key: receipt.get(key) for key in changes}
+    receipt.update(changes)
+    holder._execute_write(lambda conn: conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                                                    (json.dumps(receipt), policy_key(sid))))
+    return before
+
+
+def _listed(authority, peer):
+    from gateway.session_listing import stored_picker_sessions
+    return {row['id'] for row in stored_picker_sessions(authority, peer, limit=200)['sessions']}
+
+
+def test_a_judged_row_is_judged_again_when_its_receipt_changes(busy):
+    authority, peer, ids = busy
+    assert ids[3] in _listed(authority, peer)
+    before = _rewrite_receipt(authority, ids[3], principal_id='someone-else')
+    assert ids[3] not in _listed(authority, peer)
+    _rewrite_receipt(authority, ids[3], **before)
+    assert ids[3] in _listed(authority, peer)
+
+
+def test_a_judged_row_is_judged_again_when_an_admission_waits_on_it(busy):
+    from tests.fixtures.storage_holder import raw_holder
+    authority, peer, ids = busy
+    assert ids[4] in _listed(authority, peer)
+    holder = raw_holder(authority.persistence)
+    holder._execute_write(lambda conn: conn.execute(
+        "INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, "
+        "payload_json, payload_digest, intent, status) VALUES ('a1', 'r1', 'owner', ?, '[]', '{}', 'd', 'queue', "
+        "'queued')", (ids[4],)))
+    assert ids[4] not in _listed(authority, peer)
+    holder._execute_write(lambda conn: conn.execute("UPDATE session_admissions SET status='terminal'"))
+    assert ids[4] in _listed(authority, peer)
+
+
+def test_a_judged_row_is_judged_again_once_it_goes_live(busy, monkeypatch):
+    """A row whose chat is live again is judged by its live session, never by the stored verdict."""
+    from gateway import session_listing
+    authority, peer, ids = busy
+    assert ids[5] in _listed(authority, peer)
+    judged = []
+    original = session_listing._closed_local_session
+
+    def spy(authority_, actor, row, tip):
+        judged.append(row.session_id)
+        return original(authority_, actor, row, tip)
+    monkeypatch.setattr(session_listing, '_closed_local_session', spy)
+    monkeypatch.setitem(authority.sessions, ids[5], object())  # a live handle: the live branch judges it
+    with contextlib.suppress(Exception):
+        session_listing.stored_picker_sessions(authority, peer, limit=200)
+    assert ids[5] in judged
