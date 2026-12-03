@@ -74,6 +74,31 @@ def test_prune_refuses_open_rows_and_negative_age(seeded):
         store.maintenance.list_prune_candidates(-1)
 
 
+def test_session_projection_digest_reads_no_session_rows(seeded):
+    """The change watcher asks for the digest on every commit of a streaming turn (twice a second): a store kept in
+    step by its triggers answers from one counter row instead of re-reading and hashing every session row."""
+    store = seeded(_seed_selection)
+    maintenance = store.maintenance
+    first = maintenance.session_projection_digest()
+    statements: list[str] = []
+    with store.holder()._read_ctx() as conn:
+        conn.set_trace_callback(statements.append)
+    try:
+        assert maintenance.session_projection_digest() == first
+        store.holder()._write_sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'old-a'", (NOW,))
+        assert maintenance.session_projection_digest() == first
+        store.holder()._write_sql("UPDATE sessions SET message_count = message_count + 1 WHERE id = 'old-a'")
+        moved = maintenance.session_projection_digest()
+        assert moved != first
+        create_session(store.holder(), "new-z", "cli")
+        assert maintenance.session_projection_digest() not in (first, moved)
+    finally:
+        with store.holder()._read_ctx() as conn:
+            conn.set_trace_callback(None)
+    reads = [s for s in statements if "from sessions" in " ".join(s.lower().split())]
+    assert statements and not reads, reads
+
+
 def test_session_projection_digest_matches_legacy_probe(seeded):
     from tui_gateway.change_watcher import _session_db_content_sig
 

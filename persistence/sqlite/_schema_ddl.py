@@ -660,6 +660,43 @@ BEGIN
 END;
 """
 
+#: The ``state_meta`` key counting writes to what ``session_projection_digest`` covers. The triggers below bump it
+#: for every inserted or deleted session row and every update that moves a ``SESSION_PROJECTION_FIELDS`` column, in
+#: any process and any build that has them, so the change watcher reads one row instead of hashing every session.
+SESSION_PROJECTION_REVISION_KEY = "sessions.projection_revision.v1"
+SESSION_PROJECTION_REVISION_TRIGGERS = (
+    "sessions_projection_revision_insert", "sessions_projection_revision_update", "sessions_projection_revision_delete")
+
+
+def _session_projection_revision_sql() -> str:
+    from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
+
+    key = _sql_literal(SESSION_PROJECTION_REVISION_KEY)
+    bump = (f"    INSERT INTO state_meta(key, value) VALUES ({key}, '1')\n"
+            "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n")
+
+    def stamp(row: str) -> str:
+        return (f"    INSERT INTO session_projection_revisions(session_id, revision)\n"
+                f"    SELECT {row}.id, CAST(value AS INTEGER) FROM state_meta WHERE key = {key}\n"
+                "    ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision;\n")
+
+    moved = "\n  OR ".join(f"new.{field} IS NOT old.{field}" for field in SESSION_PROJECTION_FIELDS)
+    insert, update, delete = SESSION_PROJECTION_REVISION_TRIGGERS
+    return ("CREATE TABLE IF NOT EXISTS session_projection_revisions (\n"
+            "    session_id TEXT PRIMARY KEY,\n    revision INTEGER NOT NULL\n) WITHOUT ROWID;\n"
+            "CREATE INDEX IF NOT EXISTS idx_session_projection_revisions_revision\n"
+            "    ON session_projection_revisions(revision);\n"
+            f"DROP TRIGGER IF EXISTS {insert};\n"
+            f"CREATE TRIGGER IF NOT EXISTS {insert} AFTER INSERT ON sessions\nBEGIN\n{bump}{stamp('new')}END;\n"
+            f"DROP TRIGGER IF EXISTS {update};\n"
+            f"CREATE TRIGGER IF NOT EXISTS {update} AFTER UPDATE ON sessions\nWHEN {moved}\n"
+            f"BEGIN\n{bump}{stamp('old')}{stamp('new')}END;\n"
+            f"DROP TRIGGER IF EXISTS {delete};\n"
+            f"CREATE TRIGGER IF NOT EXISTS {delete} AFTER DELETE ON sessions\nBEGIN\n{bump}{stamp('old')}END;\n")
+
+
+DEFERRED_INDEX_SQL += _session_projection_revision_sql()
+
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──
 # While a background index rebuild is pending, two state_meta keys define

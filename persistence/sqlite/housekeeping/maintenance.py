@@ -24,6 +24,7 @@ from persistence.housekeeping.maintenance import (
 )
 
 from .._backend import SQLiteStore, register_repository, translated
+from .._schema_ddl import SESSION_PROJECTION_REVISION_KEY, SESSION_PROJECTION_REVISION_TRIGGERS
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.retirement import retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_column_in_transaction
@@ -481,6 +482,18 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     def session_projection_digest(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[tuple[str, ...], bytes]]:
         with translated(), self._store.holder()._read_ctx_with_timeout(busy_timeout_s) as conn:
+            # A store kept in step by the projection triggers: the counter they bump moves exactly when a full
+            # digest would (a row added or removed, a projected column changed), so one row stands in for the scan.
+            installed = conn.execute(
+                f"SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+                f"({_placeholders(SESSION_PROJECTION_REVISION_TRIGGERS)})", SESSION_PROJECTION_REVISION_TRIGGERS).fetchone()[0]
+            if installed == len(SESSION_PROJECTION_REVISION_TRIGGERS):  # their bodies write state_meta: it exists
+                revision, instance = conn.execute(
+                    "SELECT (SELECT value FROM state_meta WHERE key = ?), "
+                    "(SELECT value FROM state_meta WHERE key = 'store_instance_id')",
+                    (SESSION_PROJECTION_REVISION_KEY,)).fetchone()
+                token = f"projection-revision\0{instance}\0{revision or 0}".encode("utf-8", "backslashreplace")
+                return SESSION_PROJECTION_FIELDS, hashlib.blake2b(token, digest_size=16).digest()
             available = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
             fields = tuple(field for field in SESSION_PROJECTION_FIELDS if field in available)
             if not fields:
@@ -492,6 +505,24 @@ class SQLiteSessionMaintenance(SessionPortability):
                 digest.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
                 digest.update(b"\0")
             return fields, digest.digest()
+
+    def session_projection_changes(self, since_revision: int) -> Optional[tuple[int, tuple[SessionId, ...]]]:
+        with translated(), self._store.holder()._read_ctx() as conn:
+            installed = conn.execute(
+                f"SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+                f"({_placeholders(SESSION_PROJECTION_REVISION_TRIGGERS)})", SESSION_PROJECTION_REVISION_TRIGGERS).fetchone()[0]
+            if installed != len(SESSION_PROJECTION_REVISION_TRIGGERS):
+                return None
+            # One snapshot: the counter and the rows it stamped agree.
+            conn.execute("BEGIN")
+            try:
+                row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (SESSION_PROJECTION_REVISION_KEY,)).fetchone()
+                ids = tuple(SessionId(sid) for (sid,) in conn.execute(
+                    "SELECT session_id FROM session_projection_revisions WHERE revision > ? ORDER BY revision",
+                    (int(since_revision),)))
+            finally:
+                conn.execute("COMMIT")
+        return int(row[0]) if row else 0, ids
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:
         inside = _inside_tree(worktree_path)

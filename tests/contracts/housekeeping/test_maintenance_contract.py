@@ -461,6 +461,30 @@ def test_session_projection_digest_tracks_the_listed_columns_only(backend, scope
     assert store_a.maintenance.session_projection_digest()[1] != first
 
 
+def test_session_projection_changes_names_the_rows_that_moved(backend, scope_a):
+    store_a = backend.open(scope_a)
+    one = _live(backend, scope_a, "pc-one")
+    two = _live(backend, scope_a, "pc-two")
+    start, _ids = store_a.maintenance.session_projection_changes(0)
+    # CONTRACT: nothing moved since the current revision; a heartbeat moves nothing.
+    assert store_a.maintenance.session_projection_changes(start) == (start, ())
+    store_a.sessions.touch_activity(one, time.time(), description="busy", provenance="agent")
+    assert store_a.maintenance.session_projection_changes(start) == (start, ())
+    # CONTRACT: a projected column change names its row once and advances the revision; older revisions see it too.
+    store_a.sessions.set_title(two, "renamed")
+    store_a.sessions.set_title(two, "renamed again")
+    after, ids = store_a.maintenance.session_projection_changes(start)
+    assert after > start and ids == (two,)
+    three = _live(backend, scope_a, "pc-three")
+    latest, ids = store_a.maintenance.session_projection_changes(start)
+    assert latest > after and set(ids) == {two, three}
+    assert store_a.maintenance.session_projection_changes(after) == (latest, (three,))
+    # CONTRACT: the digest moves exactly when the revision does.
+    digest = store_a.maintenance.session_projection_digest()
+    store_a.sessions.touch_activity(one, time.time(), description="busy", provenance="agent")
+    assert store_a.maintenance.session_projection_digest() == digest
+
+
 def test_retained_tree_is_live_reads_sessions_inside_the_tree(backend, scope_a, tmp_path):
     store_a = backend.open(scope_a)
     tree = tmp_path / "wt"

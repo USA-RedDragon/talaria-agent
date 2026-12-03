@@ -244,6 +244,8 @@ class TestReconcileColumnsErrorHandling:
         seed.close()
         conn = sqlite3.connect(str(db_path))
         try:
+            # The projection trigger names every projected column, as idx_sessions_effective_activity names it.
+            conn.execute("DROP TRIGGER IF EXISTS sessions_projection_revision_update")
             conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
             conn.commit()
         finally:

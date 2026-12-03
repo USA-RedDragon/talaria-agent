@@ -646,6 +646,20 @@ class InMemoryMaintenance:
             digest.update(b"\0")
         return SESSION_PROJECTION_FIELDS, digest.digest()
 
+    def session_projection_changes(self, since_revision: int) -> Optional[tuple[int, tuple[SessionId, ...]]]:
+        # The SQLite triggers stamp a row when it moves; here each call compares every row's projection with the one
+        # it saw last and stamps what moved since, which reads the same between calls.
+        state = self._backend.scope_store(self._scope).setdefault("projection_revisions", {"revision": 0, "rows": {}})
+        current = {sid: repr(tuple(_export_row(self._record(row)).as_dict()[field] for field in SESSION_PROJECTION_FIELDS))
+                   for sid, row in self._rows().items()}
+        for sid in sorted(current.keys() | state["rows"].keys()):
+            seen = state["rows"].get(sid)
+            if seen is None or seen[0] != current.get(sid):
+                state["revision"] += 1
+                state["rows"][sid] = (current.get(sid), state["revision"])
+        moved = sorted((revision, sid) for sid, (_projection, revision) in state["rows"].items() if revision > since_revision)
+        return state["revision"], tuple(SessionId(sid) for _revision, sid in moved)
+
     def _inside(self, worktree_path: str) -> list[Mapping[str, Any]]:
         inside = _inside_tree(worktree_path)
         return [row for row in self._rows().values() if inside(row.get("cwd"))]

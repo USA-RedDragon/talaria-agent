@@ -380,7 +380,11 @@ class SessionMaintenance(Protocol):
         ...
 
     def session_projection_digest(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[tuple[str, ...], bytes]]:
-        """The ``SESSION_PROJECTION_FIELDS`` the store has and a 16-byte digest over those columns of every row ordered by id (tui_gateway/change_watcher.py:205-262); None when the store has no sessions table. Contention past ``busy_timeout_s`` raises ``StoreContention``."""
+        """The ``SESSION_PROJECTION_FIELDS`` the store has and a 16-byte value that moves exactly when a row is added or removed or one of those columns changes (tui_gateway/change_watcher.py); None when the store has no sessions table. A store that keeps a projection revision answers from it without reading the rows. Contention past ``busy_timeout_s`` raises ``StoreContention``."""
+        ...
+
+    def session_projection_changes(self, since_revision: int) -> Optional[tuple[int, tuple[SessionId, ...]]]:
+        """``(revision, ids)``: the store's current projection revision and the sessions added, removed or with a ``SESSION_PROJECTION_FIELDS`` column changed after ``since_revision``, oldest change first, each once. ``0`` names every row stamped since the store started counting. None when the store keeps no projection revision."""
         ...
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:

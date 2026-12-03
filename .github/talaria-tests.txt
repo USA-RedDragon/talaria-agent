@@ -1271,3 +1271,9 @@ tests/tui_gateway/test_ws_concurrent_reads.py
 tests/tui_gateway/test_ws_send_timeout.py
 tests/utils/test_atomic_write_text_metadata.py
 tests/website/test_extract_plugins.py
+tests/persistence_sqlite/housekeeping/test_maintenance_parity.py
+tests/contracts/housekeeping/test_maintenance_contract.py
+tests/tui_gateway/test_change_watcher_sessions.py
+tests/persistence_sqlite/core/test_schema_init.py
+tests/persistence_sqlite/core/test_reader_check_drift.py
+tests/persistence_sqlite/core/test_raw_schema_catch_up.py
