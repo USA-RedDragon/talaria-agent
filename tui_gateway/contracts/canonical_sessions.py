@@ -276,6 +276,9 @@ class CanonicalSessionListRow(Result):
     model: str | None = None
     resolved_id: str | None = None
     root_title: str | None = None
+    # Live scope: the row's archived / hidden flags (both false unless ``include_hidden`` let it through).
+    archived: bool | None = None
+    hidden: bool | None = None
     # Picker fields, only with ``picker: true`` (``gateway/session_picker_fields.py``). From the
     # conversation's first row: ``cwd`` and ``workspace`` (its ``workspace_key``, the row the filter
     # reads). From its current segment (the compression tip, as the stored listing projects it): the

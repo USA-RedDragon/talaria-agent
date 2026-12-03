@@ -696,6 +696,8 @@ class AuthorityConnection:
             sessions.append({'session_id': entry.session_id, 'id': entry.session_id, 'title': row.get('title') or '',
                              'source': row.get('source'), 'started_at': row.get('started_at'),
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
+                             # The flags ride on every row, so one include_hidden call answers the whole picker.
+                             'archived': bool(row.get('archived')), 'hidden': bool(row.get('hidden')),
                              # A subagent's approval waits on the session: it is not idle, and a watcher that
                              # follows running sessions must follow it to see the approval.
                              'running': entry.handle.execution_state == 'running' or entry.live.controls.has_background(

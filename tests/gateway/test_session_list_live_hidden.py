@@ -24,6 +24,10 @@ async def test_live_list_hides_hidden_and_archived_unless_asked(tmp_path, monkey
         assert [row['id'] for row in listed['result']['sessions']] == [chat]
         every = await conn.dispatch({'id': 10, 'method': 'session.list', 'params': {'include_hidden': True}})
         assert {row['id'] for row in every['result']['sessions']} == {chat, hidden, archived}
+        # Each live row carries its flags, so one include_hidden call gives a client the whole picture.
+        flags = {row['id']: (row['archived'], row['hidden']) for row in every['result']['sessions']}
+        assert flags == {chat: (False, False), hidden: (False, True), archived: (True, False)}
+        assert {(row['archived'], row['hidden']) for row in listed['result']['sessions']} == {(False, False)}
     finally:
         await conn.close()
         close_stores_under(authority.persistence.scope.profile_dir)

@@ -5459,6 +5459,8 @@ export interface CanonicalSessionListRow {
   model?: string | null
   resolved_id?: string | null
   root_title?: string | null
+  archived?: boolean | null
+  hidden?: boolean | null
   preview?: string | null
   last_reply?: string | null
   cwd?: string | null
