@@ -801,7 +801,8 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
                            getattr(authority, 'profile_id', '?'))
     # Work settled above. ACP has no per-session destroy,
     # so the stop is the end of every ACP session nobody is viewing (#118216).
-    for authority in _authorities(runner):
+    from gateway import turn_carry
+    for authority in [] if turn_carry.released() else _authorities(runner):  # a carrier's sessions are the next gateway's
         try:
             from gateway.session_acp_lifecycle import end_idle_acp_sessions
             end_idle_acp_sessions(authority)

@@ -260,3 +260,25 @@ async def test_failed_hot_serve_with_a_live_writer_parks_without_aborting_or_re_
         await asyncio.gather(writer, return_exceptions=True)
         for home in homes.values():
             process_ownership.release(home)
+
+
+@pytest.mark.asyncio
+async def test_settle_gateway_runtime_of_a_carrier_leaves_acp_sessions_to_the_successor(monkeypatch):
+    """A carrier released the profile at the restart: the next gateway owns the sessions now, so the carrier's
+    stop must not try to end them (every write would be refused as a stale epoch)."""
+    from gateway import turn_carry
+    ended = []
+    authority = SimpleNamespace(sessions={}, _bot_receipt_tasks=set())
+    runner = SimpleNamespace(session_authority=authority,
+                             session_ticket_store=SimpleNamespace(revoke=lambda: None))
+    authority.runner = runner
+    monkeypatch.setattr("gateway.session_acp_lifecycle.end_idle_acp_sessions", lambda a: ended.append(a))
+
+    monkeypatch.setattr(turn_carry, "_released", False)
+    await asyncio.wait_for(run_runtime.settle_gateway_runtime(runner), 5)
+    assert ended == [authority]  # an ordinary stop still ends them
+
+    ended.clear()
+    monkeypatch.setattr(turn_carry, "_released", True)
+    await asyncio.wait_for(run_runtime.settle_gateway_runtime(runner), 5)
+    assert ended == []
