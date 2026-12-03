@@ -364,3 +364,30 @@ def test_legacy_arm_refusals(backend, scope_a):
     store_a.coordination.release_turn_lease(session_id=SessionId("old-2"), holder="live")
     assert store_a.sessions.get(SessionId("old-2")).session_key is None
     assert store_a.bindings.reserve(epoch=epoch, binding=_legacy("old-2"), owner=None).created is True
+
+
+def test_listing_marks_version_receipts_and_mark_rows(backend, scope_a):
+    # CONTRACT: ``listing_marks`` reads, in one read, an opaque version of each owner's stored receipt and legacy
+    # binding (equal exactly when the stored value is), the owners with a pending admission, the trashed ids and
+    # the ids with a compression chain step (``lineage.tip`` moves past them). Absent ids are absent.
+    store_a = backend.open(scope_a)
+    epoch = begin(store_a)
+    store_a.bindings.reserve(epoch=epoch, binding=make_binding("s-mark-1", route="r-mark-1"), owner=None)
+    # Text outside ASCII: versions are of the stored characters, however many bytes each takes.
+    store_a.bindings.reserve(epoch=epoch, binding=make_binding("s-mark-2", route="r-mark-2",
+                                                               request_json='{"n":"é漢🙂"}'), owner=None)
+    store_a.sessions.create(NewSession(session_id=SessionId("s-mark-parent"), source="cli"))
+    store_a.sessions.create(NewSession(session_id=SessionId("s-mark-child"), source="cli",
+                                       parent_session_id=SessionId("s-mark-parent")))
+    store_a.sessions.end(SessionId("s-mark-parent"), "compression")
+    owners = [SessionId("s-mark-1"), SessionId("s-mark-2"), SessionId("s-mark-none")]
+    ids = [SessionId("s-mark-1"), SessionId("s-mark-parent"), SessionId("s-mark-child"), SessionId("s-mark-none")]
+    marks = store_a.bindings.listing_marks(owners, ids)
+    assert set(marks.receipts) == {"s-mark-1", "s-mark-2"}
+    assert marks.receipts["s-mark-1"] != marks.receipts["s-mark-2"]
+    assert marks.legacy == {} and marks.pending == frozenset() and marks.trashed == frozenset()
+    assert marks.stepped == frozenset({"s-mark-parent"})
+    again = store_a.bindings.listing_marks(owners, ids)
+    assert again.receipts == marks.receipts
+    assert store_a.bindings.listing_marks([SessionId("s-mark-2")], []).receipts == {"s-mark-2": marks.receipts["s-mark-2"]}
+    assert store_a.bindings.listing_marks([], []).receipts == {}

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Protocol, runtime_checkable
@@ -25,6 +25,7 @@ __all__ = [
     "ApiBinding",
     "BindingMarks",
     "LegacyAdoptionScan",
+    "ListingMarks",
     "LocalLineage",
     "NewApiBinding",
     "NewSessionBinding",
@@ -193,6 +194,19 @@ class LocalLineage:
 
 
 @dataclass(frozen=True, slots=True)
+class ListingMarks:
+    """What a stored listing judges a batch of rows by, read at once (``listing_marks``): an opaque version of each
+    owner's stored receipt (``receipts``) and legacy binding (``legacy``), equal exactly when the stored value is;
+    the owners with a pending admission; the trashed ids; the ids with a compression chain step."""
+
+    receipts: Mapping[SessionId, str]
+    legacy: Mapping[SessionId, str]
+    pending: frozenset[SessionId]
+    trashed: frozenset[SessionId]
+    stepped: frozenset[SessionId]
+
+
+@dataclass(frozen=True, slots=True)
 class BindingMarks:
     """Whether a creation receipt (``policy``) and a legacy binding (``legacy``) exist for an id, and, when asked and either exists, the lineage owner of ``lineage_of``."""
 
@@ -303,6 +317,12 @@ class SessionBindingRepository(Protocol):
 
     def binding_marks(self, session_id: SessionId, *, lineage_of: SessionId | None = None) -> BindingMarks:
         """Whether a creation receipt and a legacy binding exist for ``session_id``; with ``lineage_of`` and either present, also ``lineage_owner(lineage_of)``, in one read."""
+        ...
+
+    def listing_marks(self, owner_ids: Sequence[SessionId], session_ids: Sequence[SessionId]) -> ListingMarks:
+        """In one read: a version of each of ``owner_ids``' stored receipt and legacy binding (absent when there is
+        none; equal exactly when the stored value is), which of them have a pending (queued, started or unknown)
+        admission, and which of ``session_ids`` are trashed or have a compression chain step."""
         ...
 
     def lineage_owner(self, session_id: SessionId) -> SessionId:

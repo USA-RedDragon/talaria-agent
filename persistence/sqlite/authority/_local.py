@@ -8,6 +8,7 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 ``hand_off_conversations``) are the gateway family's.
 """
 
+import hashlib
 import json
 import time
 
@@ -127,6 +128,76 @@ def local_receipt(holder, session_id):
         return value
     except (TypeError, ValueError) as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
+
+
+# hashlib lets go of the GIL for a buffer this long or longer; on a busy gateway each hand-off waits a switch interval.
+_HASH_CHUNK = 2047
+
+
+def _stored_version(text):
+    """An opaque version of a stored text: its 128-bit digest, so a page of 30 KB receipts is compared without
+    keeping them. Hashed in chunks that keep the GIL."""
+    data = memoryview(text.encode('utf-8', 'surrogatepass'))
+    digest = hashlib.blake2b(digest_size=16)
+    for start in range(0, len(data), _HASH_CHUNK):
+        digest.update(data[start:start + _HASH_CHUNK])
+    return digest.hexdigest()
+
+
+def _meta_values(conn, keys):
+    """``{key: value text}`` of the ``state_meta`` rows among *keys*, in one result row: every result row is a
+    GIL hand-off, and a page reads hundreds of receipts. Split by the lengths SQLite counts (characters before
+    any NUL; neither keys nor JSON text hold one)."""
+    lengths, joined = conn.execute(
+        "SELECT group_concat(length(key) || ',' || length(CAST(value AS TEXT)), ';'), "
+        "group_concat(key || CAST(value AS TEXT), '') FROM state_meta "
+        "WHERE key IN (SELECT value FROM json_each(?)) AND value IS NOT NULL", (json.dumps(keys),)).fetchone()
+    values, at = {}, 0
+    for pair in (lengths or '').split(';') if lengths else ():
+        key_len, value_len = (int(part) for part in pair.split(','))
+        key, at = joined[at:at + key_len], at + key_len
+        values[key], at = joined[at:at + value_len], at + value_len
+    if at != len(joined or ''):  # a NUL after all: read them row by row
+        return {key: str(value) for key, value in conn.execute(
+            'SELECT key, value FROM state_meta WHERE key IN (SELECT value FROM json_each(?)) AND value IS NOT NULL',
+            (json.dumps(keys),))}
+    return values
+
+
+def _listing_step_sql():
+    """``_CHAIN_STEP_SQL`` for many parents at once: the ids among a JSON list that have a chain step."""
+    from ..conversation._store.compression import _CHAIN_STEP_SQL
+    sql = _CHAIN_STEP_SQL.replace('SELECT child.id', 'SELECT DISTINCT parent.id', 1).replace(
+        'WHERE parent.id = ?', 'WHERE parent.id IN (SELECT value FROM json_each(?))', 1)
+    if sql.count('json_each') != 1 or 'DISTINCT parent.id' not in sql:
+        raise RuntimeError('the chain step query changed shape')
+    return sql
+
+
+def listing_marks(holder, owner_ids, session_ids):
+    """``(receipt versions, legacy versions, pending owners, trashed ids, stepped ids)`` in one read: three
+    statements whatever the batch size."""
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    from .._state.trash import TRASH_PREFIX
+    owners = list(dict.fromkeys(str(sid) for sid in owner_ids))
+    ids = list(dict.fromkeys(str(sid) for sid in session_ids))
+    keys = ([POLICY_PREFIX + sid for sid in owners] + [LEGACY_PREFIX + sid for sid in owners]
+            + [TRASH_PREFIX + sid for sid in ids])
+    receipts, legacy, trashed = {}, {}, set()
+    with holder._read_ctx() as conn:
+        for key, value in _meta_values(conn, keys).items():
+            if key.startswith(POLICY_PREFIX):
+                receipts[key[len(POLICY_PREFIX):]] = _stored_version(value)
+            elif key.startswith(LEGACY_PREFIX):
+                legacy[key[len(LEGACY_PREFIX):]] = _stored_version(value)
+            else:
+                trashed.add(key[len(TRASH_PREFIX):])
+        pending = {row[0] for row in conn.execute(
+            "SELECT DISTINCT target_session_id FROM session_admissions WHERE target_session_id IN "
+            "(SELECT value FROM json_each(?)) AND status IN ('queued','started','unknown')", (json.dumps(owners),))}
+        stepped = {row[0] for row in conn.execute(_listing_step_sql(), (json.dumps(ids),))} if ids else set()
+    return receipts, legacy, pending, trashed, stepped
 
 
 def binding_record(receipt):

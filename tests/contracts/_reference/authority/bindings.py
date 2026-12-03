@@ -19,6 +19,7 @@ from persistence import AuthorityRefusal, PermanentStoreError, ProfileScope, Pro
 from persistence.authority.bindings import (
     BindingMarks,
     LegacyAdoptionScan,
+    ListingMarks,
     LocalLineage,
     NewSessionBinding,
     ReservedBinding,
@@ -348,6 +349,25 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
         policy, legacy = RECEIPT_PREFIX + str(session_id) in meta, LEGACY_PREFIX + str(session_id) in meta
         owner = local_lineage_owner(meta, sessions, str(lineage_of)) if lineage_of and (policy or legacy) else None
         return BindingMarks(policy=policy, legacy=legacy, lineage_owner=None if owner is None else SessionId(owner))
+
+    def listing_marks(self, owner_ids, session_ids) -> ListingMarks:
+        from .bindings_lineage import _chain_step
+
+        authority, (meta, sessions) = self._state().snapshot, self._committed()
+        owners, ids = [str(sid) for sid in owner_ids], [str(sid) for sid in session_ids]
+
+        def version(value: Any) -> str:
+            return canonical_json(value) if not isinstance(value, str) else "text:" + value
+
+        pending = {row.get("target_session_id") for row in authority["admissions"].values()
+                   if row["status"] in ("queued", "started", "unknown")}
+        return ListingMarks(
+            receipts={SessionId(sid): version(meta[RECEIPT_PREFIX + sid]) for sid in owners if RECEIPT_PREFIX + sid in meta},
+            legacy={SessionId(sid): version(meta[LEGACY_PREFIX + sid]) for sid in owners if LEGACY_PREFIX + sid in meta},
+            pending=frozenset(SessionId(sid) for sid in owners if sid in pending),
+            trashed=frozenset(),  # the reference deletes at once: its trash is always empty
+            stepped=frozenset(SessionId(sid) for sid in ids
+                              if sid in sessions and _chain_step(self._backend, self._backend.scope, sessions, sid)))
 
     def lineage_owner(self, session_id: SessionId) -> SessionId:
         return SessionId(local_lineage_owner(*self._committed(), str(session_id)))

@@ -15,6 +15,7 @@ from persistence.authority.admissions import AdmissionGate
 from persistence.authority.bindings import (
     ApiBinding,
     BindingMarks,
+    ListingMarks,
     LegacyAdoptionScan,
     LocalLineage,
     NewApiBinding,
@@ -110,6 +111,15 @@ class SQLiteSessionBindingRepository:
         with refused():
             policy, legacy, owner = _local.binding_marks(self._store.holder(), session_id, lineage_of)
         return BindingMarks(policy=policy, legacy=legacy, lineage_owner=None if owner is None else SessionId(owner))
+
+    def listing_marks(self, owner_ids, session_ids) -> ListingMarks:
+        with refused():
+            receipts, legacy, pending, trashed, stepped = _local.listing_marks(self._store.holder(), owner_ids, session_ids)
+        return ListingMarks(receipts={SessionId(k): v for k, v in receipts.items()},
+                            legacy={SessionId(k): v for k, v in legacy.items()},
+                            pending=frozenset(SessionId(k) for k in pending),
+                            trashed=frozenset(SessionId(k) for k in trashed),
+                            stepped=frozenset(SessionId(k) for k in stepped))
 
     def lineage_owner(self, session_id: SessionId) -> SessionId:
         with refused():
