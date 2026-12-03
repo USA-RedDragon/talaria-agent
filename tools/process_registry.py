@@ -743,7 +743,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def __init__(self):
         self._running: dict[str, ProcessSession] = {}
         self._finished: dict[str, ProcessSession] = {}
+        # Held only for dict reads and writes: the event loop takes it. Nothing that can wait (I/O, a
+        # thread start, dropping a session whose finalizer may run) happens while it is held.
         self._lock = threading.Lock()
+        self._thread_start_lock = threading.Lock()
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: list[dict[str, Any]] = []
         # Unified queue for all background events (distinguished by "type"); the CLI
@@ -793,7 +796,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return seconds
 
     def _ensure_heartbeat_thread(self) -> None:
-        with self._lock:
+        # Its own lock, not ``_lock``: a thread start waits for the new thread to run.
+        with self._thread_start_lock:
             if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
                 return
             self._heartbeat_thread = threading.Thread(
@@ -841,7 +845,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     # ── stall detection (tools/process_registry_stall.py) ───────────────────
     def _ensure_stall_thread(self) -> None:
-        with self._lock:
+        with self._thread_start_lock:  # not ``_lock``: a thread start waits for the new thread to run
             if self._stall_thread is not None and self._stall_thread.is_alive():
                 return
             self._stall_thread = threading.Thread(target=self._stall_loop, name="process-stall", daemon=True)
@@ -1113,7 +1117,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             if session.id in self._running:
                 session.exited_at = time.time()
                 self._running.pop(session.id, None)
+            replaced = self._finished.get(session.id)  # dropped after the lock (a finalizer may run)
             self._finished[session.id] = session
+        del replaced
         self._write_checkpoint()
         session._completion_event.set()
 
@@ -1125,12 +1131,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """
         with session._lock:
             session.exited = True
-        with self._lock:
-            self._running.pop(session.id, None)
+        with self._lock:  # what it drops is released after the lock (a finalizer may run)
+            dropped = [self._running.pop(session.id, None)]
             if session.systemd_unit:
                 self._finished[session.id] = session
             else:
-                self._finished.pop(session.id, None)
+                dropped.append(self._finished.pop(session.id, None))
+        del dropped
         self._write_checkpoint()
         session._completion_event.set()
         return session if session.systemd_unit else None
@@ -1229,11 +1236,17 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                                   daemon=True, name=reader_name)
         session._reader_thread = reader
         with self._lock:
-            self._prune_if_needed()
-            # Completion takes this lock too. Starting here also leaves no
-            # ghost entry if the interpreter cannot start another thread.
-            reader.start()
+            pruned = self._prune_if_needed()
+            # Tracked before the reader starts, so its completion finds the session running.
             self._running[session.id] = session
+        self._release_pruned(pruned)
+        del pruned
+        try:
+            reader.start()
+        except BaseException:
+            with self._lock:  # no ghost entry if the interpreter cannot start another thread
+                self._running.pop(session.id, None)
+            raise
         self._ensure_stall_thread()
         self._write_checkpoint()
 
@@ -1651,15 +1664,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with self._lock:
             if session.handed_off:
                 return False
-            was_running = session.id in self._running
+            was_running = session.id in self._running and not session._finish_claimed
             if was_running:
                 session._finish_claimed = True
                 session.exited_at = time.time()
-                # Keep the session tracked until its result is durable. A finite
-                # parent must not observe completion and exit during this write.
+            elif not session._finish_claimed:
+                self._finished[session.id] = session
+        if was_running:
+            # Keep the session tracked until its result is durable: a finite parent must not
+            # observe completion and exit during this write. The write is outside ``_lock``.
+            try:
                 save_completed_result(session)
-                self._running.pop(session.id)
-            self._finished[session.id] = session
+            finally:
+                with self._lock:
+                    self._running.pop(session.id, None)
+                    self._finished[session.id] = session
         self._release_job_group(session)
         # Release the retained Popen/PTY handles now: otherwise every
         # finished-but-unpruned session keeps its stdout pipe (or PTY master)
@@ -2000,6 +2019,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is not None and not sandbox_visible(session.sandbox_key):
             return None
         return self._refresh_detached_session(session)
+
+    def peek(self, session_id: str) -> Optional[ProcessSession]:
+        """The tracked session with exactly this id, for event-loop callers: no lock, no disk, no
+        prefix match, no refresh. A dict read is atomic, so it never waits on a thread that holds
+        ``_lock``. Use ``get`` off the loop for everything else."""
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        return self._running.get(session_id) or self._finished.get(session_id)
 
     def _resolve_prefix(self, session_id: str) -> Optional[ProcessSession]:
         """Resolve a unique session-ID prefix (a bare hex tail is normalized to
@@ -2722,8 +2749,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     # ----- Cleanup / Pruning -----
 
-    def _prune_if_needed(self):
-        """Drop expired, then oldest-over-cap finished sessions (hold _lock); keep pending scope stops and unpublished notices."""
+    def _prune_if_needed(self) -> list[ProcessSession]:
+        """Drop expired, then oldest-over-cap finished sessions (hold _lock); keep pending scope stops and unpublished notices.
+        Returns the dropped sessions: the caller passes them to ``_release_pruned`` after releasing
+        ``_lock``, so neither their handle release nor the finalizers of what they hold run under it."""
         from tools.process_registry_awaiting import retained_for_delivery
         now = time.time()
         prunable = {sid: s for sid, s in self._finished.items()
@@ -2732,20 +2761,25 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         over_cap = len(self._running) + len(self._finished) - len(expired) >= MAX_PROCESSES
         if over_cap and (survivors := [sid for sid in prunable if sid not in expired]):
             expired.append(min(survivors, key=lambda sid: self._finished[sid].started_at))
-        for sid in expired:
+        dropped = [self._finished.pop(sid) for sid in expired]
+        # Belt-and-suspenders against module-lifetime growth: forget consumed /
+        # poll-observed marks for any session no longer tracked at all.
+        tracked = self._running.keys() | self._finished.keys()
+        self._completion_consumed &= tracked
+        self._poll_observed &= tracked
+        return dropped
+
+    def _release_pruned(self, dropped: list[ProcessSession]) -> None:
+        """Release what ``_prune_if_needed`` dropped; call without ``_lock``."""
+        for session in dropped:
             # Belt-and-suspenders handle release: sessions normally arrive in
             # _finished via _move_to_finished(), which already released their
             # Popen/PTY handles — but any session inserted into _finished
             # directly (defensive paths, historical checkpoints) would
             # otherwise carry its OS handles to the grave unreleased. The
             # release is idempotent, so double-closing is safe.
-            self._release_finished_handles(self._finished[sid])
-            del self._finished[sid]
-        # Belt-and-suspenders against module-lifetime growth: forget consumed /
-        # poll-observed marks for any session no longer tracked at all.
-        tracked = self._running.keys() | self._finished.keys()
-        self._completion_consumed &= tracked
-        self._poll_observed &= tracked
+            self._release_finished_handles(session)
+        dropped.clear()  # the last references: any finalizer runs here, outside the lock
 
 
 

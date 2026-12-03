@@ -860,9 +860,11 @@ class TestFinishedHandleRelease:
         registry._finished[session.id] = session
 
         with registry._lock:
-            registry._prune_if_needed()
-
+            dropped = registry._prune_if_needed()
         assert session.id not in registry._finished
+        assert not pty_closed["closed"], "handles are released after the registry lock, not under it"
+        registry._release_pruned(dropped)
+
         assert pty_closed["closed"], "pruned session must release its PTY handle"
 
 

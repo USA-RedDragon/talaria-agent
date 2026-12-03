@@ -11,6 +11,7 @@ import subprocess
 
 import pytest
 
+from agent.gc_cleanup import wait_for_gc_cleanups
 from tools.environments import docker as docker_env
 
 
@@ -21,6 +22,7 @@ def _teardowns_finish_under_the_fakes(monkeypatch):
     sandbox dir, and one still printing its traceback at exit aborts the interpreter."""
     yield
     gc.collect()
+    assert wait_for_gc_cleanups(timeout=10)  # the collector hands each cleanup to its worker
     assert docker_env.DockerEnvironment.wait_for_all_teardowns(timeout=10)
 
 

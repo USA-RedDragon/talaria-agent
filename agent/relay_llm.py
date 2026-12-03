@@ -13,7 +13,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
-from agent import relay_runtime
+from agent import gc_cleanup, relay_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +317,7 @@ class ManagedLlmStream(Iterator[Any]):
         completed_response_predicate: Callable[[Any], bool] | None = None,
         metadata: dict[str, Any] | None = None, defer_logical_completion: bool = False,
     ) -> None:
+        gc_cleanup.ensure_worker()  # here, not in __del__: a thread start waits
         self._defer_logical_completion = defer_logical_completion
         # Only auxiliary calls report model/provider on their logical scope.
         auxiliary = str((metadata or {}).get("call_role") or "").startswith("auxiliary:")
@@ -594,6 +595,12 @@ class ManagedLlmStream(Iterator[Any]):
             lease.release()
 
     def __del__(self) -> None:
+        # The close can wait on the network (aclose, provider close) and takes turn locks; the
+        # collector runs this on any thread under any lock, so the cleanup worker does it.
+        if not self._closed:
+            gc_cleanup.submit(self._close_after_gc)
+
+    def _close_after_gc(self) -> None:
         self._close(logical_outcome="cancelled")
 
 

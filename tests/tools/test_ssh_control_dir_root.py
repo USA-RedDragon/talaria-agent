@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import tools.environments.ssh as ssh_mod
+from agent.gc_cleanup import wait_for_gc_cleanups
 
 
 @pytest.fixture
@@ -132,6 +133,7 @@ def test_last_cleanup_of_a_cyclic_env_still_has_its_fallback_dir(shared_root, mo
     env._sync_manager = SyncBack(env._run_ssh)
     del env
     gc.collect()
+    assert wait_for_gc_cleanups(timeout=10)  # the collector hands the cleanup to its worker
 
     assert seen and all(seen)
     assert not fallback_dir.exists()

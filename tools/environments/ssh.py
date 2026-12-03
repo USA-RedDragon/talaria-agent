@@ -344,13 +344,15 @@ class SSHEnvironment(BaseEnvironment):
         client_env = client_env_with(values)
         return _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
 
-    def __del__(self):
+    def _finalize_after_gc(self) -> None:
         # The fallback dir goes only after the LAST cleanup() (a poller still reconnects through a
         # cleaned-up env), and after it, not before: a weakref finalizer runs ahead of __del__ in
         # cyclic GC and at exit, and sync_back() would then connect through a deleted ControlPath.
-        super().__del__()
-        if getattr(self, "_owns_control_dir", False):
-            shutil.rmtree(self.control_dir, ignore_errors=True)
+        try:
+            super()._finalize_after_gc()
+        finally:
+            if getattr(self, "_owns_control_dir", False):
+                shutil.rmtree(self.control_dir, ignore_errors=True)
 
     def cleanup(self):
         self.stop_all_processes()

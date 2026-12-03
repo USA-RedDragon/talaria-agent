@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable
 
+from agent import gc_cleanup
 from hermes_constants import get_hermes_home
 from tools.interrupt import consume_yield, is_interrupted, is_thread_interrupted
 from tools.environments.base_output import (
@@ -336,6 +337,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         return "/tmp"  # no-tmp: ok — sandbox-side (remote container) temp dir, not the host
 
     def __init__(self, cwd: str, timeout: int, env: dict | None = None, persist_env: bool = True):
+        gc_cleanup.ensure_worker()
         self.cwd = cwd
         self.timeout = timeout
         self.env = env or {}
@@ -910,10 +912,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
 
     # --- Shared helpers ---
     def __del__(self):
-        try:
-            self.cleanup()
-        except Exception:
-            pass
+        # Never cleanup() here: the collector runs this on any thread, under any lock that thread
+        # holds, and a cleanup can wait seconds on a remote host (agent/gc_cleanup.py).
+        gc_cleanup.submit(self._finalize_after_gc)
+
+    def _finalize_after_gc(self) -> None:
+        """Release what a garbage-collected environment holds; runs on the finalizer worker."""
+        self.cleanup()
 
     def _prepare_command(self, command: str) -> tuple[str, str | None]:
         """Rewrite sudo for an askpass helper or a piped password (untouched under NOPASSWD) and
