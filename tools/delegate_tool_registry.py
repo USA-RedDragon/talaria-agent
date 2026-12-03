@@ -244,6 +244,8 @@ def steer_record_locked(record: dict[str, Any], text: str, authorship: Optional[
     agent = record.get("agent")
     if agent is None:
         return ""
+    if record.get("carried"):  # the gateway that carries it across a restart delivers it (delegate_tool_carried)
+        return "queued" if agent.steer(text, authorship=authorship) else ""
     if record.get("status") == "queued":  # not started: the text joins its goal when it starts
         queued_steers = getattr(agent, "_queued_steers", None)
         agent._queued_steers = [*(queued_steers if isinstance(queued_steers, list) else []), text]
@@ -361,6 +363,8 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),
             **({"waiting_on": r["waiting_on"]} if r.get("waiting_on") else {}),
+            # The previous gateway still runs it to its next step boundary, then it resumes here.
+            **({"carried": True} if r.get("carried") else {}),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
             # The child's todo list: its current item and counts (todo_list subagent_id= reads it all).
             **({"todo": todo} if (todo := _todo_brief(r.get("agent"))) else {}),

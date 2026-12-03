@@ -62,6 +62,11 @@ ENDING_RELAY_S = 5.0
 # The frame the carrier writes once it handed its background processes over during the carry: the next gateway
 # reattaches them at once (``_reattach_processes``).
 PROCESSES_HANDED = "turn_carry.processes_handed"
+# The frame with the background subagents the carrier still runs (``_publish_subagents``): the next gateway lists them
+# for their parent chats and forwards a steer or stop of one here (``tools/delegate_tool_carried.py``).
+SUBAGENTS = "turn_carry.subagents"
+# How often the carrier looks for a change of that roster.
+ROSTER_CHECK_S = 0.5
 # Platforms whose running turns can be carried: their viewers reach the next gateway (LOCAL) or their run
 # finishes on its own HTTP connection here (API_SERVER). A turn of any other platform makes the restart fall back
 # to restart_turn_handoff_boundary's single handover.
@@ -212,6 +217,9 @@ class _Carry:
         self.relay_checked = 0.0
         # The background subagents carried to their own step boundaries (``_carry_subagents``), while they run.
         self.subagents = None
+        # Their roster as last published to the next gateway (``_publish_subagents``), and when it was last read.
+        self.roster = None
+        self.roster_checked = 0.0
 
 
 def _platform(turn) -> str:
@@ -877,6 +885,7 @@ async def _carry_turns(carry) -> None:
     last_log = 0.0
     while True:
         await _apply_controls(carry)
+        _publish_subagents(carry)
         await _hand_off_processes_when_idle(carry)
         for turn in turn_boundary._turns(runner):
             if turn.admission_id in carry.turns and turn_boundary._parked_prompts(turn):
@@ -919,6 +928,8 @@ async def _carry_turns(carry) -> None:
     carry.done.update(carry.turns)
     if not subagents_carried(carry):
         await _end_subagent_carry(carry)
+    carry.roster_checked = 0.0
+    _publish_subagents(carry)
     await _hand_off_processes_when_idle(carry)
     _end_kept_sockets(runner, now=True)
     # The listeners relay to the next gateway for their window (gateway.restart_listener_relay_seconds), so a
@@ -1012,7 +1023,24 @@ def _carried_turn(carry, session_id, generation=None):
     return None
 
 
+def _publish_subagents(carry) -> None:
+    """Tell the next gateway which background subagents still run here, with their status, whenever that changes:
+    their parent chats run there, and without it they listed no running subagent and spawned the work again."""
+    if getattr(carry, "events", None) is None or time.monotonic() - carry.roster_checked < ROSTER_CHECK_S:
+        return
+    carry.roster_checked = time.monotonic()
+    from tools.delegate_tool_carried import snapshot
+    rows = snapshot()
+    if rows != carry.roster:
+        carry.roster = rows
+        _write_frame(carry, {"type": SUBAGENTS, "session_id": "", "subagents": rows})
+
+
 def _apply(carry, op) -> None:
+    if op.get("op") in ("subagent_steer", "subagent_stop"):
+        from tools.delegate_tool_carried import apply
+        apply(op)  # a background subagent this gateway still carries
+        return
     turn = _carried_turn(carry, op.get("session_id"))
     if turn is None:
         return
@@ -1161,10 +1189,19 @@ def _relay_frames(remote: _Remote) -> None:
         if params.get("type") == PROCESSES_HANDED:
             remote.reattach = True  # _watch reattaches them now
             continue
+        if params.get("type") == SUBAGENTS:
+            _mirror_subagents(remote, params.get("subagents"))
+            continue
         try:
             _relay_one(remote, params)
         except Exception:
             logger.debug("Could not relay a carried frame", exc_info=True)
+
+
+def _mirror_subagents(remote: _Remote, rows) -> None:
+    from gateway.session_persistence import authority_persistence
+    from tools.delegate_tool_carried import sync
+    sync(str(remote.epoch), rows if isinstance(rows, list) else [], remote.send, authority_persistence(remote.authority))
 
 
 def _relay_one(remote: _Remote, params: dict) -> None:
@@ -1313,6 +1350,8 @@ async def _finish(remote: _Remote) -> None:
         except Exception:
             logger.debug("Schedule after the carrier left failed", exc_info=True)
     await _reattach_processes(runner)
+    from tools.delegate_tool_carried import clear
+    clear(str(remote.epoch))  # it runs no subagent any more; those it handed over resume here
     _adopt_delegations()
     with contextlib.suppress(OSError):
         relay_dir(remote.home, remote.epoch).rmdir()  # once its relayed processes were read (they remove their files)
