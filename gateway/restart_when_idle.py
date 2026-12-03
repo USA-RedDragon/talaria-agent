@@ -51,7 +51,7 @@ def process_units(runner, now: float) -> list[dict]:
     from tools.process_registry import process_registry
     units = []
     for proc_id in sorted(getattr(runner, "_live_process_watchers", ()) or ()):
-        session = process_registry.get(proc_id)
+        session = process_registry.peek(proc_id)  # on the event loop: never the registry lock
         unit = {"kind": "process", "process_id": proc_id}
         if session is not None:
             unit.update(pid=session.pid, command=str(session.command or "")[:80],

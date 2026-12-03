@@ -1891,7 +1891,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         retry_interval = interval
         while True:
             await asyncio.sleep(retry_interval)
-            session = process_registry.get(session_id)
+            # Off the loop: ``get`` takes the registry lock and may read results from disk.
+            session = await asyncio.to_thread(process_registry.get, session_id)
             if session is None or getattr(session, "_carry_relay", ""):
                 break  # gone, or relayed to the next gateway, which reports it (gateway.restart_turn_handoff_per_turn)
             surface = should_surface_notification({
