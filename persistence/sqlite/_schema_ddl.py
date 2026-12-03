@@ -597,6 +597,13 @@ CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
 CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
     ON sessions(created_source, started_at DESC)
     WHERE source = 'local';
+-- The session listing hides delegate (sub-agent) runs by their model_config marker, which made every page
+-- decode the JSON of every row (a busy owner has ~2x as many delegate rows as chats, scanned in each of the
+-- listing's passes). This partial index holds only the rows the listing admits; its WHERE is the listing's
+-- own predicate (persistence/sqlite/conversation/_store/sql_common._sql_json_extract), so the planner uses it.
+CREATE INDEX IF NOT EXISTS idx_sessions_listable
+    ON sessions(started_at DESC)
+    WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL;
 """
 
 

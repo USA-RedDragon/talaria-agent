@@ -45,7 +45,11 @@ def busy(tmp_path, monkeypatch):
                      model_config={'_delegate_from': ids[i % len(ids)]})
     peer = SessionActor('owner', authority.profile_id, _CAPS, 'peer')
     authority._native_legacy_transports = {peer.transport_id: peer}
-    return authority, peer, ids
+    yield authority, peer, ids
+    with contextlib.suppress(Exception):
+        db.close()
+    with contextlib.suppress(Exception):
+        store.persistence.close()
 
 
 @contextlib.contextmanager
@@ -112,3 +116,20 @@ def test_a_compact_get_is_the_full_row_without_prompt_text(busy):
     assert full.system_prompt.startswith(PROMPT) and not compact.system_prompt
     assert (full.session_id, full.source, full.session_key, full.chat_id, full.user_id, full.title) == (
         compact.session_id, compact.source, compact.session_key, compact.chat_id, compact.user_id, compact.title)
+
+
+def test_the_listing_scans_only_the_rows_it_admits(busy, monkeypatch):
+    """Delegate rows outnumber chats; the listing's passes must read the partial index, not every row."""
+    from tests.fixtures.storage_holder import raw_holder
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, _ids = busy
+    with _statements(monkeypatch) as seen:
+        stored_picker_sessions(authority, peer, limit=50, picker=True)
+    chain = next(sql for sql in seen if 'WITH RECURSIVE chain' in sql)
+    marks = chain.count('?')
+    with raw_holder(authority.persistence)._read_ctx() as conn:
+        plan = ' '.join(row[3] for row in conn.execute(
+            'EXPLAIN QUERY PLAN ' + chain, [('kanban', 'tool', 'oneshot', 'api_server')[i % 4] if i < marks - 2 else 50
+                                            for i in range(marks)]).fetchall())
+    assert plan.count('SCAN s USING INDEX idx_sessions_listable') == 2, plan  # the seed pass and the page pass
+    assert 'SCAN s ' not in plan.replace('SCAN s USING INDEX idx_sessions_listable', ''), plan
