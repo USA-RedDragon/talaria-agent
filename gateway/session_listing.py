@@ -217,13 +217,14 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
         offset = None
     if hint_key is not None:
         _walk_hints(authority).put(hint_key, walk['consumed'] + _WALK_SLACK)
-    fill_started = time.perf_counter()
+    fill_started, fill_cpu = time.perf_counter(), time.thread_time()
     note_stage('scan', fill_started - scan_started)
     if picker and sessions:
         from gateway.session_picker_fields import fill_picker_fields
         # The listing left previews out (``_stored_candidates``): read the page's own.
         fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)], listed_previews=False)
     note_stage('fill', time.perf_counter() - fill_started)
+    note_stage('fillcpu', time.thread_time() - fill_cpu)
     return {'sessions': sessions, 'scope': 'stored',
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
 

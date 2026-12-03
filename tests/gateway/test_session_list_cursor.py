@@ -141,6 +141,23 @@ async def test_a_stored_page_notes_where_its_time_went(tmp_path, monkeypatch):
             reply = await listing(scope='stored', picker=True, limit=200)
             stages = rpc_latency.current_stages()
     assert len(reply['result']['sessions']) == 3
-    assert set(stages) == {'pool', 'run', 'cpu', 'back', 'scan', 'list', 'marks', 'fill'}, stages
+    assert {'pool', 'run', 'cpu', 'back', 'scan', 'list', 'marks', 'fill'} <= set(stages), stages
     assert all(spent >= 0 for spent in stages.values())
     assert stages['scan'] + stages['fill'] <= stages['run']
+
+
+@pytest.mark.asyncio
+async def test_a_stored_page_splits_its_listing_time(tmp_path, monkeypatch):
+    """Where the listing's own time goes, to tell lock and GIL waits from work: the token flush it waits for, the
+    SQL statement's wall and CPU, the rows it listed, the CPU the whole process spent while the worker ran (other
+    threads hold the GIL then) and how many requests were in flight when it started."""
+    from gateway import rpc_latency
+    rows = [(f'old-{i}', f'chat {i}', True) for i in range(3)]
+    async with _stored(tmp_path, monkeypatch, rows) as listing:
+        with rpc_latency.observe('session.list'):
+            await listing(scope='stored', picker=True, limit=200)
+            stages = rpc_latency.current_stages()
+    assert {'flush', 'sql', 'sqlcpu', 'rows', 'proc', 'peers', 'fillcpu'} <= set(stages), stages
+    assert stages['rows'] >= 3 and isinstance(stages['rows'], int)
+    assert stages['peers'] >= 1 and isinstance(stages['peers'], int)
+    assert stages['sql'] <= stages['list']

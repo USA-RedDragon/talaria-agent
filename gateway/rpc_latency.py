@@ -28,6 +28,8 @@ _MAX_PER_WINDOW = 20000  # per method; a window past it keeps its first samples
 _lock = threading.Lock()
 _window_start: float | None = None
 _samples: dict[str, list[float]] = {}
+# Per split shape: [requests, {stage: summed value}], for the window's mean stages (``rpc stages`` line).
+_stage_sums: dict[str, list] = {}
 # The stages the current request noted: {stage: seconds}. ``asyncio.to_thread`` copies the context, so a
 # worker thread adds to its request's dict.
 _stages: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar("rpc_stages", default=None)
@@ -40,6 +42,19 @@ def note_stage(stage: str, seconds: float) -> None:
         stages[stage] = stages.get(stage, 0.0) + seconds
 
 
+def note_count(name: str, count: int) -> None:
+    """Add *count* to the current request's count *name* (rows listed, requests in flight); printed as is, not as
+    a time. Nothing outside a request."""
+    stages = _stages.get()
+    if stages is not None:
+        stages[name] = int(stages.get(name, 0)) + int(count)
+
+
+def _shown(value: float) -> int:
+    """A stage's value on a log line: a count as is, seconds as milliseconds."""
+    return value if isinstance(value, int) else int(value * 1000)
+
+
 def current_stages() -> dict[str, float]:
     stages = _stages.get()
     return dict(stages) if stages else {}
@@ -50,6 +65,7 @@ def reset() -> None:
     with _lock:
         _window_start = None
         _samples.clear()
+        _stage_sums.clear()
 
 
 def _pct(values: list[float], p: float) -> float:
@@ -87,44 +103,67 @@ def _summary_shape(params: object) -> str:
     return ",".join("ids" if part.startswith("ids=") else part for part in shape(params).split(",") if part)
 
 
+def _stage_summary(sums: dict[str, list]) -> str:
+    """Each shape's mean stages: ``key n=N stage:mean,...`` (counts as is, times in ms)."""
+    parts = []
+    for key, (count, summed) in sorted(sums.items(), key=lambda item: -item[1][0]):
+        means = ",".join(f"{stage}:{_shown(total // count if isinstance(total, int) else total / count)}"
+                         for stage, total in summed.items())
+        parts.append(f"{key} n={count} {means}")
+    return "; ".join(parts)
+
+
 def record(method: str, seconds: float, params: object = None, stages: dict[str, float] | None = None) -> None:
     """Record one answered request; flushes the window's summary once it is ``SUMMARY_EVERY_S`` old.
-    *stages*: where its time went (``note_stage``), named on its slow line."""
+    *stages*: where its time went (``note_stage``), named on its slow line and in the window's mean stages."""
     global _window_start
     now = time.monotonic()
-    flushed = None
+    flushed = stage_sums = None
     with _lock:
         if _window_start is None:
             _window_start = now
         elif now - _window_start >= SUMMARY_EVERY_S:
             flushed, elapsed = dict(_samples), now - _window_start
+            stage_sums = dict(_stage_sums)
             _samples.clear()
+            _stage_sums.clear()
             _window_start = now
         keys = [method]
         if method in _SPLIT_BY_SHAPE:
             keys.append(f"{method}[{_summary_shape(params)}]")
+            if stages:
+                held = _stage_sums.setdefault(keys[-1], [0, {}])
+                held[0] += 1
+                for stage, spent in stages.items():
+                    held[1][stage] = held[1].get(stage, 0) + spent
         for key in keys:
             bucket = _samples.setdefault(key, [])
             if len(bucket) < _MAX_PER_WINDOW:
                 bucket.append(seconds)
     if flushed:
         logger.info("rpc latency (last %.0fs): %s", elapsed, _summary(flushed))
+    if stage_sums:
+        logger.info("rpc stages (last %.0fs): %s", elapsed, _stage_summary(stage_sums))
     if seconds >= SLOW_S or (stages and seconds >= STAGES_S):
         detail = shape(params)
-        noted = ",".join(f"{stage}:{int(spent * 1000)}" for stage, spent in (stages or {}).items())
+        noted = ",".join(f"{stage}:{_shown(spent)}" for stage, spent in (stages or {}).items())
         logger.info("slow rpc method=%s ms=%d%s%s", method, int(seconds * 1000), f" shape={detail}" if detail else "",
                     f" stages={noted}" if noted else "")
 
 
 async def timed_in_worker(fn, *args, **kwargs):
     """``asyncio.to_thread(fn, ...)``, noting its stages: ``pool`` (waiting for a worker), ``run`` and ``cpu``
-    (the worker's wall and CPU time: the gap is the GIL or I/O) and ``back`` (waiting for the loop afterwards)."""
+    (the worker's wall and CPU time: the gap is the GIL or I/O), ``proc`` (the whole process's CPU meanwhile: other
+    threads' Python work there held the GIL), ``peers`` (requests in flight as it began, itself included) and
+    ``back`` (waiting for the loop afterwards)."""
     import asyncio
+    from gateway import stall_watchdog
     submitted = time.perf_counter()
     ended = [submitted]
+    note_count("peers", sum(stall_watchdog.inflight_counts().values()))
 
     def work():
-        began, cpu = time.perf_counter(), time.thread_time()
+        began, cpu, proc = time.perf_counter(), time.thread_time(), time.process_time()
         note_stage("pool", began - submitted)
         try:
             return fn(*args, **kwargs)
@@ -132,6 +171,7 @@ async def timed_in_worker(fn, *args, **kwargs):
             ended[0] = time.perf_counter()
             note_stage("run", ended[0] - began)
             note_stage("cpu", time.thread_time() - cpu)
+            note_stage("proc", time.process_time() - proc)
     try:
         return await asyncio.to_thread(work)
     finally:

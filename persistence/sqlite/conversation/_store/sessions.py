@@ -1407,7 +1407,10 @@ def list_sessions_rich(
     filters except archived: a pin is an explicit keep, so a pinned row stamped
     archived must still return. ``local_created_sources`` restricts ``source='local'``
     rows to those surfaces before LIMIT/OFFSET. ``workspace_key``: the ``hermes -c`` folder rule."""
+    from gateway.rpc_latency import note_count, note_stage  # a request's stages (the slow-rpc lines)
+    flush_started = time.perf_counter()
     holder.flush_for_read()  # rows carry token/cost totals
+    note_stage("flush", time.perf_counter() - flush_started)
     where_clauses, params = _session_filter_where(
         exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
@@ -1511,8 +1514,12 @@ def list_sessions_rich(
             """
         params.extend([limit, offset])
     # ``row_memo``: a ``_RowMemo`` that rebuilds only rows it has not seen with these exact values.
-    sessions = [_list_row(row) if row_memo is None else row_memo.row(row, _list_row)
-                for row in holder._read_all(query, params)]
+    sql_started, sql_cpu = time.perf_counter(), time.thread_time()
+    fetched = holder._read_all(query, params)
+    note_stage("sql", time.perf_counter() - sql_started)
+    note_stage("sqlcpu", time.thread_time() - sql_cpu)
+    note_count("rows", len(fetched))
+    sessions = [_list_row(row) if row_memo is None else row_memo.row(row, _list_row) for row in fetched]
     # Pinned back-fill runs BEFORE compression projection so a back-filled root
     # projects to its tip like any other row. Do not inherit the archived
     # constraint: the sidebar lists with include_archived=False, and a pin

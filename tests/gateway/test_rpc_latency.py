@@ -108,3 +108,31 @@ def test_stages_reach_a_worker_thread(monkeypatch):
 def test_note_stage_outside_a_request_is_a_no_op():
     rpc_latency.note_stage("cpu", 1.0)
     assert rpc_latency.current_stages() == {}
+
+
+def test_a_noted_count_shows_as_a_number_not_a_time(monkeypatch, caplog):
+    """A handler notes counts beside its stages (rows listed, requests in flight): the slow line prints them as is."""
+    clock = _fresh(monkeypatch, 1000.0)
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        with rpc_latency.observe("session.list", {"scope": "stored"}):
+            rpc_latency.note_stage("list", 0.012)
+            rpc_latency.note_count("rows", 800)
+            rpc_latency.note_count("rows", 28)  # a count noted twice adds up
+            clock[0] += rpc_latency.STAGES_S + 0.1
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("slow rpc"))
+    assert line.endswith("stages=list:12,rows:828"), line
+
+
+def test_summary_window_gives_each_shapes_mean_stages(monkeypatch, caplog):
+    """Slow lines show only the slow tail: each window also logs the mean of every stage per request shape, over
+    all its requests, so the fast ones are measured too."""
+    clock = _fresh(monkeypatch, 1000.0)
+    stored = {"scope": "stored", "limit": 200, "picker": True}
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        for ms in (10, 30):
+            rpc_latency.record("session.list", ms / 1000, stored, {"run": ms / 1000, "cpu": ms / 2000, "rows": 800})
+        rpc_latency.record("session.list", 0.001, {"scope": "live"})
+        clock[0] += rpc_latency.SUMMARY_EVERY_S + 1
+        rpc_latency.record("prompt.submit", 0.001)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("rpc stages")]
+    assert lines == ["rpc stages (last 301s): session.list[picker,scope=stored,limit=200] n=2 run:20,cpu:10,rows:800"], lines
