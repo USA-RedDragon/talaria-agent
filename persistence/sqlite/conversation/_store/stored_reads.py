@@ -7,6 +7,8 @@ and the segments a picker reads."""
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from typing import Any, Iterable, Optional
 
 from session_rules.turns import flatten_message_text, project_compaction_message_for_display
@@ -316,19 +318,95 @@ def picker_session_facts(holder: StoreHolder, root_ids: Iterable[str], unlisted_
     """``(roots, unlisted, last replies)`` in one store checkout. *roots*: ``{id: {id, cwd, git_repo_root}}``.
     *unlisted*: ``{id: {id, git_branch, pinned, _preview_raw, last_active}}``. *last replies*: ``{segment: the
     last reply text or None}`` from each segment's newest assistant rows with text (at most 8)."""
-    unlisted_ids = list(unlisted_ids)
+    unlisted_ids, segment_ids = list(unlisted_ids), set(segment_ids)
+    memo = _message_reads(holder)
     with holder._read_ctx() as conn:
         roots = {row["id"]: dict(row) for row in conn.execute(
             "SELECT id, cwd, git_repo_root FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
             (_ids(root_ids),)).fetchall()}
+        # Read before the messages, on the same connection: a revision vouches only for what it saw.
+        revisions = _listing_revisions(conn, set(unlisted_ids) | segment_ids)
         unlisted = {row["id"]: dict(row) for row in conn.execute(
-            f"SELECT s.id, s.git_branch, s.pinned, {_sql_preview_raw('s.id')}, {_sql_session_last_active('s')} "
+            f"SELECT s.id, s.git_branch, s.pinned, {_sql_session_last_active('s')} "
             "AS last_active FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))",
             (_ids(unlisted_ids),)).fetchall()} if unlisted_ids else {}
+        previews = {sid: memo.get(('preview', sid, revisions[sid])) if revisions is not None else None
+                    for sid in unlisted}
+        unread = [sid for sid, preview in previews.items() if preview is None]
+        if unread:
+            for row in conn.execute(f"SELECT s.id, {_sql_preview_raw('s.id')} FROM sessions s "
+                                    "WHERE s.id IN (SELECT value FROM json_each(?))", (_ids(unread),)).fetchall():
+                previews[row["id"]] = row["_preview_raw"]
+                if revisions is not None:
+                    memo.put(('preview', row["id"], revisions[row["id"]]), row["_preview_raw"])
+        for sid, row in unlisted.items():
+            row["_preview_raw"] = previews.get(sid) or ""
         sql = _LAST_REPLIES_SQL.format(visible=DISPLAY_VISIBLE_SQL)
-        replies = {segment: [(_decode_content(content), bool(summary)) for content, summary in conn.execute(sql, (segment,))]
-                   for segment in set(segment_ids)}
-    return roots, unlisted, {segment: _last_reply(candidates) for segment, candidates in replies.items()}
+        last = {}
+        for segment in segment_ids:
+            key = None if revisions is None else ('reply', segment, revisions[segment])
+            found = None if key is None else memo.get(key)
+            if found is None:
+                found = (_last_reply([(_decode_content(content), bool(summary))
+                                      for content, summary in conn.execute(sql, (segment,))]),)
+                if key is not None:
+                    memo.put(key, found)
+            last[segment] = found[0]
+    return roots, unlisted, last
+
+
+_LISTING_REVISION_TRIGGERS = ('messages_listing_revision_insert', 'messages_listing_revision_delete',
+                              'messages_listing_revision_update')
+
+
+def _listing_revisions(conn, session_ids) -> Optional[dict[str, tuple]]:
+    """``{id: (listing revision, transcript_revision)}``: together they move on every write to a session's messages
+    that a preview or last reply reads (``session_listing_revisions`` counts what ``transcript_revision`` does
+    not; 0 when absent, and a missing session row is ``None``). None when the triggers are missing, so nothing is
+    reused."""
+    ids = sorted(session_ids)
+    found = conn.execute(
+        "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+        "(SELECT json_group_object(j.value, json_array(COALESCE(r.revision, 0), s.transcript_revision)) "
+        "FROM json_each(?) j LEFT JOIN session_listing_revisions r ON r.session_id = j.value "
+        "LEFT JOIN sessions s ON s.id = j.value)",
+        (*_LISTING_REVISION_TRIGGERS, json.dumps(ids))).fetchone()
+    if found[0] != len(_LISTING_REVISION_TRIGGERS):
+        return None
+    held = json.loads(found[1] or '{}')
+    return {sid: tuple(held.get(sid) or (0, None)) for sid in ids}
+
+
+class _MessageReads:
+    """Each segment's preview and last reply under its listing revision; newest kept, oldest dropped."""
+
+    MAX = 8192
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            found = self._held.get(key)
+            if found is not None:
+                self._held.move_to_end(key)
+            return found
+
+    def put(self, key, value):
+        with self._lock:
+            self._held[key] = value
+            self._held.move_to_end(key)
+            while len(self._held) > self.MAX:
+                self._held.popitem(last=False)
+
+
+_message_reads_lock = threading.Lock()
+
+
+def _message_reads(holder) -> _MessageReads:
+    with _message_reads_lock:
+        return holder.__dict__.setdefault('_listing_message_reads', _MessageReads())
 
 
 def session_current_segments(holder: StoreHolder, session_ids: Iterable[str]) -> dict[str, str]:

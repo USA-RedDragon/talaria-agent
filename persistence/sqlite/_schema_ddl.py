@@ -604,6 +604,60 @@ CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
 CREATE INDEX IF NOT EXISTS idx_sessions_listable
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL;
+-- One counter per session, bumped by every write that can change what a session list shows from its messages
+-- (its first prompt, its last reply) and that does not already move sessions.transcript_revision (the triggers
+-- above cover role, content, display_kind and display_metadata): an insert, a delete, or an update of the other
+-- columns those reads use. The stored listing reuses each segment's preview and last reply while the pair holds
+-- (persistence/sqlite/conversation/_store/stored_reads.picker_session_facts). Absent: nothing written since.
+CREATE TABLE IF NOT EXISTS session_listing_revisions (
+    session_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS messages_listing_revision_insert AFTER INSERT ON messages
+BEGIN
+    INSERT INTO session_listing_revisions(session_id, revision) VALUES (new.session_id, 1)
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_listing_revision_delete AFTER DELETE ON messages
+BEGIN
+    INSERT INTO session_listing_revisions(session_id, revision) VALUES (old.session_id, 1)
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_listing_revision_update
+AFTER UPDATE OF session_id, active, compacted, _compressed_summary, timestamp ON messages
+BEGIN
+    INSERT INTO session_listing_revisions(session_id, revision) VALUES (old.session_id, 1)
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+    INSERT INTO session_listing_revisions(session_id, revision) SELECT new.session_id, 1
+    WHERE new.session_id IS NOT old.session_id
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
+-- Bumped by every write of a local receipt, legacy binding or trash mark (any process, any build that has
+-- these triggers): the stored session listing reuses what it read of those keys while it holds still, since
+-- running chats commit every second and these keys change only when a chat is created, reset, moved or
+-- trashed (persistence/sqlite/authority/_local.listing_meta_version).
+CREATE TRIGGER IF NOT EXISTS state_meta_listing_version_insert AFTER INSERT ON state_meta
+WHEN new.key GLOB 'gateway.local_policy.v1:*' OR new.key GLOB 'gateway.local_legacy.v1:*'
+  OR new.key GLOB 'gateway.trash.v1.*'
+BEGIN
+    INSERT INTO state_meta(key, value) VALUES ('gateway.listing_meta_version.v1', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS state_meta_listing_version_update AFTER UPDATE ON state_meta
+WHEN old.key GLOB 'gateway.local_policy.v1:*' OR old.key GLOB 'gateway.local_legacy.v1:*'
+  OR old.key GLOB 'gateway.trash.v1.*' OR new.key GLOB 'gateway.local_policy.v1:*'
+  OR new.key GLOB 'gateway.local_legacy.v1:*' OR new.key GLOB 'gateway.trash.v1.*'
+BEGIN
+    INSERT INTO state_meta(key, value) VALUES ('gateway.listing_meta_version.v1', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS state_meta_listing_version_delete AFTER DELETE ON state_meta
+WHEN old.key GLOB 'gateway.local_policy.v1:*' OR old.key GLOB 'gateway.local_legacy.v1:*'
+  OR old.key GLOB 'gateway.trash.v1.*'
+BEGIN
+    INSERT INTO state_meta(key, value) VALUES ('gateway.listing_meta_version.v1', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
 """
 
 

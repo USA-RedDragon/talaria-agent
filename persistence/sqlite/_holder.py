@@ -735,6 +735,20 @@ class StoreHolder:
                 return object()
             return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
 
+    def read_generation(self) -> Any:
+        """``_write_generation`` as a token callers may keep: equal to nothing while a write transaction is open on
+        the writer (its statements count in ``total_changes`` before they commit, so a token taken then would
+        vouch for reads that cannot see them). Never waits: a writer busy now gives a token equal to nothing."""
+        if not self._lock.acquire(blocking=False):
+            return object()
+        try:
+            conn = self._conn
+            if conn is None or conn.in_transaction:
+                return object()
+            return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
+        finally:
+            self._lock.release()
+
     @contextmanager
     def transcript_read_snapshot(self) -> Iterator[ReadCheck]:
         """Every read this thread makes through this holder inside the block sees ONE generation: one

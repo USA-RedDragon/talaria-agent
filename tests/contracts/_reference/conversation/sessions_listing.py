@@ -745,6 +745,9 @@ class SessionListingMixin:
         table = self._table(self._backend.scope)
         return frozenset(SessionId(sid) for sid in session_ids if sid in table and _in_workspace(table[sid], workspace))
 
+    def read_generation(self):
+        return object()  # the reference store does not track commits: equal to nothing
+
     def picker_session_facts(self, root_ids: Sequence[SessionId], segment_ids: Sequence[SessionId],
                              reply_ids: Sequence[SessionId]) -> PickerFacts:
         scope = self._backend.scope

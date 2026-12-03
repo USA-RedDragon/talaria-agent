@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
+from typing import Any, Callable, Hashable, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
 
 from ..authority.vocabulary import OwnerRule
 from ..core.errors import Conflict, TransientStoreError
@@ -522,6 +522,9 @@ class SessionQuery:
     #: False: each entry's ``preview`` is left empty, for a caller that reads the previews of the rows it keeps
     #: (the first-message scan is most of a listing's cost).
     previews: bool = True
+    #: True: an entry whose stored row is unchanged since an earlier listing of this store is that listing's
+    #: entry object, so the caller must treat entries as read-only (their ``model_config`` dict included).
+    reuse_rows: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1381,6 +1384,12 @@ class SessionRepository(Protocol):
 
     def picker_session_facts(self, root_ids: Sequence[SessionId], segment_ids: Sequence[SessionId], reply_ids: Sequence[SessionId]) -> PickerFacts:
         """The picker's facts in one read: the ``roots`` of ``root_ids``, the picker columns of ``segment_ids`` and the last reply of each of ``reply_ids``."""
+        ...
+
+    def read_generation(self) -> Hashable:
+        """An opaque token of the store's committed state: two tokens are equal only when nothing committed between
+        them, from this process or another, and no write was open when either was taken. A store that cannot tell
+        returns a token equal to nothing. Read it BEFORE the reads it vouches for."""
         ...
 
     def subagent_session_ids(self, subagent_id: str, marker_key: str) -> tuple[SessionId, ...]:

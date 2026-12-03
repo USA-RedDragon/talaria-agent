@@ -106,6 +106,163 @@ def test_a_mostly_rejected_listing_reads_in_few_batches(foreign, monkeypatch):
     assert len([sql for sql in seen if 'WITH RECURSIVE chain' in sql]) <= 2
 
 
+def test_a_page_with_nothing_written_since_reuses_the_last_reads(foreign, monkeypatch):
+    """The hub asks the same page every few seconds; with no commit since, the store is not read again."""
+    authority, peer, _own, _theirs = foreign
+    _page(authority, peer)  # learns how far the listing walks
+    first = _page(authority, peer)
+    with _statements(monkeypatch) as seen:
+        again = _page(authority, peer)
+    assert again == first
+    assert not [sql for sql in seen if 'WITH RECURSIVE chain' in sql or 'state_meta' in sql], '\n'.join(seen)
+
+
+def test_a_commit_from_another_connection_is_read_on_the_next_page(foreign):
+    import sqlite3
+    from tests.fixtures.storage_holder import raw_holder
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    other = sqlite3.connect(raw_holder(authority.persistence).db_path)
+    with other:
+        other.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', 'from elsewhere', ?)",
+                      (own[5], time.time()))
+        other.execute("UPDATE sessions SET title = 'renamed elsewhere' WHERE id = ?", (own[6],))
+    other.close()
+    rows = {row['id']: row for row in _page(authority, peer)['sessions']}
+    assert rows[own[5]]['preview'] == 'from elsewhere'
+    assert rows[own[6]]['title'] == 'renamed elsewhere'
+
+
+def test_a_reused_page_still_judges_the_asker(foreign):
+    """Only store reads are reused: another principal asking the same page gets its own verdicts."""
+    authority, peer, own, _theirs = foreign
+    assert {row['id'] for row in _page(authority, peer)['sessions']} == set(own)
+    stranger = SessionActor('stranger', authority.profile_id, _CAPS, 'peer2')
+    authority._native_legacy_transports[stranger.transport_id] = stranger
+    from gateway.session_listing import stored_picker_sessions
+    assert stored_picker_sessions(authority, stranger, limit=200, picker=True)['sessions'] == []
+
+
+def _chat_commit(authority, sid):
+    """A commit like a running chat's: a new message, no receipt touched."""
+    import sqlite3
+    from tests.fixtures.storage_holder import raw_holder
+    other = sqlite3.connect(raw_holder(authority.persistence).db_path)
+    with other:
+        other.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', 'hi', ?)",
+                      (sid, time.time()))
+    other.close()
+
+
+def test_a_page_after_a_chat_commit_reads_no_receipt_text(foreign, monkeypatch):
+    """Chats commit every second on a busy gateway; receipts (30 KB each) change only when a chat is created,
+    reset or moved. A page after a chat's commit must not read every receipt again."""
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    _chat_commit(authority, own[1])
+    with _statements(monkeypatch) as seen:
+        page = _page(authority, peer)
+    assert {row['id'] for row in page['sessions']} == set(own)
+    receipt_reads = [sql for sql in seen if 'CAST(value AS BLOB)' in sql or "GLOB 'gateway.local_policy" in sql
+                     or 'json_array_length' in sql]
+    assert not receipt_reads, '\n'.join(sql[:160] for sql in receipt_reads)
+
+
+def test_a_page_after_a_chat_commit_rebuilds_only_the_changed_rows(foreign, monkeypatch):
+    """Every listed row was built into a record on every poll; only the rows a commit changed need it."""
+    import persistence.sqlite.conversation.sessions as repo
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    _chat_commit(authority, own[1])
+    built = []
+    original = repo.session_record
+    monkeypatch.setattr(repo, 'session_record', lambda row: built.append(row['id']) or original(row))
+    rows = {row['id']: row for row in _page(authority, peer)['sessions']}
+    assert len(built) <= 3, built
+    assert rows[own[1]]['last_reply'] == 'hi'
+
+
+def _other(authority):
+    import sqlite3
+    from tests.fixtures.storage_holder import raw_holder
+    return sqlite3.connect(raw_holder(authority.persistence).db_path)
+
+
+def test_a_page_after_a_chat_commit_reads_only_that_chats_messages(foreign, monkeypatch):
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    _chat_commit(authority, own[2])
+    with _statements(monkeypatch) as seen:
+        _page(authority, peer)
+    replies = [sql for sql in seen if "role = 'assistant'" in sql]
+    assert len(replies) <= 1, '\n'.join(sql[:140] for sql in replies)
+    assert not [sql for sql in replies if own[2] not in sql]
+
+
+def test_a_reply_deactivated_elsewhere_leaves_the_next_page(foreign):
+    authority, peer, own, _theirs = foreign
+    _chat_commit(authority, own[9])
+    assert {row['id']: row for row in _page(authority, peer)['sessions']}[own[9]]['last_reply'] == 'hi'
+    other = _other(authority)
+    with other:
+        other.execute("UPDATE messages SET active = 0 WHERE session_id = ?", (own[9],))
+    other.close()
+    assert {row['id']: row for row in _page(authority, peer)['sessions']}[own[9]]['last_reply'] is None
+
+
+def test_a_first_prompt_deleted_elsewhere_leaves_the_next_page(foreign):
+    authority, peer, own, _theirs = foreign
+    other = _other(authority)
+    with other:
+        other.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', 'first', ?)",
+                      (own[10], time.time()))
+    other.close()
+    assert {row['id']: row for row in _page(authority, peer)['sessions']}[own[10]]['preview'] == 'first'
+    other = _other(authority)
+    with other:
+        other.execute("DELETE FROM messages WHERE session_id = ?", (own[10],))
+    other.close()
+    assert {row['id']: row for row in _page(authority, peer)['sessions']}[own[10]]['preview'] is None
+
+
+def test_a_receipt_rewritten_by_another_connection_is_judged_again(foreign):
+    import json
+    import sqlite3
+    from tests.fixtures.storage_holder import policy_key, raw_holder
+    authority, peer, own, _theirs = foreign
+    assert own[7] in {row['id'] for row in _page(authority, peer)['sessions']}
+    other = sqlite3.connect(raw_holder(authority.persistence).db_path)
+    with other:
+        receipt = json.loads(other.execute('SELECT value FROM state_meta WHERE key=?', (policy_key(own[7]),)).fetchone()[0])
+        receipt['principal_id'] = 'someone-else'
+        other.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(receipt), policy_key(own[7])))
+    other.close()
+    assert own[7] not in {row['id'] for row in _page(authority, peer)['sessions']}
+
+
+def test_a_trashed_row_leaves_the_next_page(foreign):
+    import sqlite3
+    from tests.fixtures.storage_holder import raw_holder
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    other = sqlite3.connect(raw_holder(authority.persistence).db_path)
+    with other:
+        other.execute("INSERT INTO state_meta (key, value) VALUES (?, '{}')", ('gateway.trash.v1.' + own[8],))
+    other.close()
+    assert own[8] not in {row['id'] for row in _page(authority, peer)['sessions']}
+
+
+def test_a_repeated_page_ranks_its_listing_once(foreign, monkeypatch):
+    """A page walks as far as the last one did: one ranking pass, not one per batch."""
+    authority, peer, own, _theirs = foreign
+    _page(authority, peer)
+    _chat_commit(authority, own[3])
+    with _statements(monkeypatch) as seen:
+        page = _page(authority, peer)
+    assert {row['id'] for row in page['sessions']} == set(own)
+    assert len([sql for sql in seen if 'WITH RECURSIVE chain' in sql]) == 1
+
+
 def test_previews_still_come_from_each_offered_rows_segment(foreign):
     from tests.fixtures.storage_holder import raw_holder
     authority, peer, own, _theirs = foreign

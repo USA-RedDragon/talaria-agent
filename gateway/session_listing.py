@@ -23,6 +23,8 @@ _CURSOR_MAX_CHARS = 1024
 _QUERY_MAX_CHARS = 200
 _BATCH = 200
 _BATCH_MAX = 3200
+# Rows past the last page's walk the next first batch reads too, so a few new rows keep it one pass.
+_WALK_SLACK = 64
 MAX_SESSION_IDS = 100
 # Closed-row verdicts a stored page reuses (``_judged_closed``): per authority, newest last.
 _VERDICTS_MAX = 8192
@@ -162,21 +164,34 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
     from persistence.sqlite.conversation._store.local import snapshot_lineage_index
     store = authority_persistence(authority)
+    # Taken before the snapshot: equal later only when nothing committed since, so reads kept under it still hold.
+    generation = store.sessions.read_generation()
+    reads = _CachedReads(store, _read_cache(authority), generation)
     # The snapshot fixes every receipt, so the page's batches share one local lineage index.
     with store.messages.read_snapshot() as check, snapshot_lineage_index():
-        return _stored_page(authority, actor, store, check, limit=limit, include_hidden=include_hidden,
+        page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                             workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
                             audience=audience, session_ids=session_ids)
+        if check():
+            reads.keep()
+        return page
 
 
 def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,
                  audience, session_ids):
     """``stored_picker_sessions``' page, read inside one ``read_snapshot`` (*check*), so a verdict it keeps for
     later pages (``_judged_closed``) is the one its reads judged."""
+    walk, hint_key = {'consumed': 0}, None
     if session_ids is not None:
         candidates = _asked_candidates(authority, actor, store, session_ids)
     else:
-        candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check)
+        first = _BATCH
+        if offset == 0:
+            # Start where the asker's last page of this listing stopped: one ranking pass, not one per batch.
+            hint_key = (actor.profile_id, actor.subject, binding)
+            first = min(max(_BATCH, _walk_hints(authority).get(hint_key, 0)), _BATCH_MAX)
+        candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check,
+                                        first_batch=first, walk=walk)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
     scan_started = time.perf_counter()
     while len(sessions) < limit:
@@ -200,6 +215,8 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
         offset, exhausted = batch[-1][2], batch[-1][3]
     if exhausted or session_ids is not None:
         offset = None
+    if hint_key is not None:
+        _walk_hints(authority).put(hint_key, walk['consumed'] + _WALK_SLACK)
     fill_started = time.perf_counter()
     note_stage('scan', fill_started - scan_started)
     if picker and sessions:
@@ -211,7 +228,8 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
 
 
-def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check=None):
+def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check=None, *,
+                       first_batch=_BATCH, walk=None):
     """Each stored row the picker may list, newest first, from storage *offset*, as
     ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``."""
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
@@ -220,10 +238,11 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
     # No previews: most listed rows are judged and dropped (another principal's runs outnumber a user's chats),
     # and the picker reads its page's previews itself (``fill_picker_fields``).
     listing = SessionQuery(exclude_sources=_excluded_sources(), order=SessionOrder.LAST_ACTIVE,
-                           include_hidden=include_hidden, workspace_key=workspace, search_text=query, previews=False)
+                           include_hidden=include_hidden, workspace_key=workspace, search_text=query, previews=False,
+                           reuse_rows=True)
     seen = set()
     memo = _verdict_memo(authority) if check is not None else None
-    batch = _BATCH
+    batch, start = first_batch, offset
     while True:
         started = time.perf_counter()
         rows = store.sessions.list_sessions(listing, SessionWindow(limit=batch, offset=offset), compact_rows=True)
@@ -242,6 +261,8 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
             note_stage('marks', time.perf_counter() - listed)
         for entry in rows:
             offset += 1
+            if walk is not None:
+                walk['consumed'] = offset - start
             last = short and offset == end
             offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge)
             if offered is not None:
@@ -310,6 +331,112 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
     if not legacy_readable(authority, actor, sid):
         return None
     return _picker_row(row.session_id, row, tip, sid), (root_id or row.session_id, sid, entry)
+
+
+class _WalkHints:
+    """How many listed rows each asker's last first page of each listing walked (``_stored_page``)."""
+
+    MAX = 256
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held = collections.OrderedDict()
+
+    def get(self, key, default=0):
+        with self._lock:
+            return self._held.get(key, default)
+
+    def put(self, key, rows):
+        with self._lock:
+            self._held[key] = rows
+            self._held.move_to_end(key)
+            while len(self._held) > self.MAX:
+                self._held.popitem(last=False)
+
+
+def _walk_hints(authority):
+    with _memo_lock:
+        return authority.__dict__.setdefault('_stored_listing_walks', _WalkHints())
+
+
+class _ReadCache:
+    """Store answers a stored page read, under the store generation they were read in (``read_generation``):
+    the hub asks the same page every few seconds, and the store rarely changes between. Store reads only, never
+    a verdict on the asker; a new generation drops them all."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._generation = None
+        self._held = {}
+
+    def get(self, generation, key):
+        with self._lock:
+            if self._generation is None or self._generation != generation:
+                return None
+            return self._held.get(key)
+
+    def put_all(self, generation, found):
+        with self._lock:
+            if self._generation is None or self._generation != generation:
+                self._generation, self._held = generation, {}
+            if len(self._held) + len(found) > _READS_MAX:
+                self._held = {}
+            self._held.update(found)
+
+
+_READS_MAX = 256
+
+
+def _read_cache(authority):
+    with _memo_lock:
+        return authority.__dict__.setdefault('_stored_listing_reads', _ReadCache())
+
+
+class _CachedReads:
+    """The page's store, answering its pure store reads from ``_ReadCache`` when the generation still holds. What
+    it reads anew is kept only by ``keep()``, once the page's snapshot proved consistent."""
+
+    def __init__(self, store, cache, generation):
+        self._store, self._cache, self._generation, self._found = store, cache, generation, {}
+        self.sessions = _CachedRepo(self, store.sessions, ('list_sessions', 'picker_session_facts', 'cron_run_jobs'))
+        self.bindings = _CachedRepo(self, store.bindings, ('listing_marks',))
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def read(self, key, call):
+        found = self._found.get(key)
+        if found is None:
+            found = self._cache.get(self._generation, key)
+        if found is None:
+            found = call()
+            self._found[key] = found
+        return found
+
+    def keep(self):
+        if self._found:
+            self._cache.put_all(self._generation, self._found)
+
+
+def _frozen(value):
+    if isinstance(value, (list, tuple)):
+        return tuple(_frozen(item) for item in value)
+    return value
+
+
+class _CachedRepo:
+    def __init__(self, reads, repo, cached):
+        self._reads, self._repo, self._cached = reads, repo, frozenset(cached)
+
+    def __getattr__(self, name):
+        method = getattr(self._repo, name)
+        if name not in self._cached:
+            return method
+
+        def cached(*args, **kwargs):
+            key = (name, _frozen(args), tuple(sorted((k, _frozen(v)) for k, v in kwargs.items())))
+            return self._reads.read(key, lambda: method(*args, **kwargs))
+        return cached
 
 
 class _Verdicts:

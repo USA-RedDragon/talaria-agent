@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Hashable, Iterator, Mapping, Optional, Sequence
 
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
@@ -259,6 +261,60 @@ def _sql_limit(window: SessionWindow) -> int:
 def _last_active(row: Mapping[str, Any]) -> Optional[float]:
     value = row.get("last_active")
     return None if value is None else float(value)
+
+
+class _RowMemo:
+    """What a listing built from each stored row, keyed by every value of the row: a poll lists hundreds of rows a
+    commit did not touch, and building each one's record is most of its Python time. Newest kept, oldest dropped."""
+
+    MAX = 8192
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held: OrderedDict = OrderedDict()
+
+    def _get(self, key):
+        with self._lock:
+            found = self._held.get(key)
+            if found is not None:
+                self._held.move_to_end(key)
+            return found
+
+    def _put(self, key, value):
+        with self._lock:
+            self._held[key] = value
+            while len(self._held) > self.MAX:
+                self._held.popitem(last=False)
+
+    def row(self, raw, build):
+        """A fresh copy of ``build()`` (a listing row dict) for the raw result row *raw*."""
+        key = ('row', tuple(raw.keys()), tuple(raw))
+        found = self._get(key)
+        if found is None:
+            found = build(raw)
+            self._put(key, found)
+        return dict(found)
+
+    def entry(self, row, build, compact):
+        """``build()`` (a ``SessionListEntry``) for the finished listing dict *row*, shared while it is unchanged."""
+        try:
+            key = ('entry', compact, tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in row.items()))
+            hash(key)
+        except TypeError:
+            return build()
+        found = self._get(key)
+        if found is None:
+            found = build()
+            self._put(key, found)
+        return found
+
+
+_row_memo_lock = threading.Lock()
+
+
+def _row_memo(holder: StoreHolder) -> _RowMemo:
+    with _row_memo_lock:
+        return holder.__dict__.setdefault('_listing_row_memo', _RowMemo())
 
 
 def _list_entry(holder: StoreHolder, row: Mapping[str, Any], *, compact: bool = False) -> SessionListEntry:
@@ -897,6 +953,9 @@ class SQLiteSessionRepository:
                       for sid, row in segments.items()},
             last_replies={SessionId(sid): reply for sid, reply in replies.items()})
 
+    def read_generation(self) -> Hashable:
+        return self._store.holder().read_generation()
+
     def subagent_session_ids(self, subagent_id: str, marker_key: str) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder):
@@ -934,9 +993,13 @@ class SQLiteSessionRepository:
                 compact_rows=compact_rows, include_pinned=query.include_pinned, session_key=query.session_key,
                 include_hidden=query.include_hidden, include_subagents=query.include_subagents,
                 local_created_sources=_optional_list(query.local_created_sources), workspace_key=query.workspace_key,
-                with_preview=query.previews,
+                with_preview=query.previews, row_memo=_row_memo(holder) if query.reuse_rows else None,
             )
-        return tuple(_list_entry(holder, row, compact=compact_rows) for row in rows)
+        if not query.reuse_rows:
+            return tuple(_list_entry(holder, row, compact=compact_rows) for row in rows)
+        memo = _row_memo(holder)
+        return tuple(memo.entry(row, lambda row=row: _list_entry(holder, row, compact=compact_rows), compact_rows)
+                     for row in rows)
 
     def search_sessions(
         self,

@@ -9,6 +9,7 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 """
 
 import json
+import threading
 import time
 
 from persistence.authority.bindings import SessionBinding
@@ -174,15 +175,35 @@ def listing_marks(holder, owner_ids, session_ids):
     from .._state.trash import TRASH_PREFIX
     owners = list(dict.fromkeys(str(sid) for sid in owner_ids))
     ids = list(dict.fromkeys(str(sid) for sid in session_ids))
+    from ..conversation._store.local import _UNTRACKED, listing_meta_version
     keys = ([POLICY_PREFIX + sid for sid in owners] + [LEGACY_PREFIX + sid for sid in owners]
             + [TRASH_PREFIX + sid for sid in ids])
     receipts, legacy, trashed = {}, {}, set()
+    held, lock = holder.__dict__.setdefault('_listing_marks_by_version', ([None, {}], threading.Lock()))
     with holder._read_ctx() as conn:
-        for key, value in _meta_values(conn, keys).items():
+        # Each key's version (or None: no such row), reused while no receipt, legacy binding or trash mark was
+        # written (``listing_meta_version``, read on this snapshot's connection with the rest).
+        version = listing_meta_version(conn)
+        with lock:
+            known = dict(held[1]) if held[0] is not None and held[0] == version else {}
+        missing = [key for key in keys if key not in known]
+        if missing:
+            found = _meta_values(conn, missing)
+            fresh = {key: (_stored_version(found[key]) if key in found else None) for key in missing}
+            known.update(fresh)
+            if version is not _UNTRACKED:
+                with lock:
+                    if held[0] is None or held[0] != version:
+                        held[0], held[1] = version, {}
+                    held[1].update(fresh)
+        for key in keys:
+            value = known[key]
+            if value is None:
+                continue
             if key.startswith(POLICY_PREFIX):
-                receipts[key[len(POLICY_PREFIX):]] = _stored_version(value)
+                receipts[key[len(POLICY_PREFIX):]] = value
             elif key.startswith(LEGACY_PREFIX):
-                legacy[key[len(LEGACY_PREFIX):]] = _stored_version(value)
+                legacy[key[len(LEGACY_PREFIX):]] = value
             else:
                 trashed.add(key[len(TRASH_PREFIX):])
         pending = {row[0] for row in conn.execute(

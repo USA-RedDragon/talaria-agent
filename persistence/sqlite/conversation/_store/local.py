@@ -87,6 +87,63 @@ def local_conversation_ids(conn, session_id):
     return list(dict.fromkeys([owner, *(sid for sid in lineage if isinstance(sid, str))]))
 
 
+LISTING_META_VERSION_KEY = 'gateway.listing_meta_version.v1'
+_LISTING_TRIGGERS = ('state_meta_listing_version_insert', 'state_meta_listing_version_update',
+                     'state_meta_listing_version_delete')
+_UNTRACKED = object()
+
+
+def listing_meta_version(conn):
+    """The version every write of a local receipt, legacy binding or trash mark moves (the ``state_meta`` triggers
+    in ``_schema_ddl``), read on *conn* so it matches *conn*'s other reads; ``_UNTRACKED`` (equal to nothing else)
+    when the triggers are missing."""
+    value, triggers = conn.execute(
+        "SELECT (SELECT value FROM state_meta WHERE key = ?), "
+        "(SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?))",
+        (LISTING_META_VERSION_KEY, *_LISTING_TRIGGERS)).fetchone()
+    return ('v', value) if triggers == len(_LISTING_TRIGGERS) else _UNTRACKED
+
+
+def _reset_lineages(conn):
+    """``[(owner, lineage)]`` of every receipt whose lineage has more than one segment."""
+    found = []
+    rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
+                        "AND json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
+    for (raw,) in rows:
+        receipt = json.loads(raw)
+        owner, lineage = receipt.get('session_id'), receipt.get('lineage')
+        if isinstance(owner, str) and all(isinstance(sid, str) for sid in lineage):
+            found.append((owner, tuple(lineage)))
+    return found
+
+
+def _index_of(conn, lineages):
+    """``local_lineage_index`` from the receipts' lineages: each segment's ``end_reason`` read in one statement."""
+    superseded, heads = set(), {}
+    members = sorted({sid for _owner, lineage in lineages for sid in lineage})
+    ended = dict(conn.execute('SELECT id, end_reason FROM sessions WHERE id IN (SELECT value FROM json_each(?))',
+                              (json.dumps(members),)).fetchall()) if members else {}
+    for owner, lineage in lineages:
+        starts = [sid for i, sid in enumerate(lineage) if i == 0 or ended.get(lineage[i - 1]) == 'session_reset']
+        superseded.update(starts[:-1])
+        heads[starts[-1]] = (owner, list(lineage))
+    return superseded, heads
+
+
+def _versioned_lineage_index(db, conn):
+    """``local_lineage_index`` reusing the receipts' lineages while ``listing_meta_version`` holds."""
+    version = listing_meta_version(conn)
+    held, lock = db.__dict__.setdefault('_reset_lineages_by_version', ([None, None], threading.Lock()))
+    with lock:
+        lineages = held[1] if held[0] is not None and held[0] == version else None
+    if lineages is None:
+        lineages = _reset_lineages(conn)
+        if version is not _UNTRACKED:
+            with lock:
+                held[0], held[1] = version, lineages
+    return _index_of(conn, lineages)
+
+
 def local_lineage_index(conn):
     """``(superseded, heads)`` for listing a local conversation as one row, as
     ``acp_adapter.catalog`` does: a canonical reset keeps the creation id as the owner and moves the
@@ -145,9 +202,9 @@ def _cached_local_lineage_index(db, conn):
             cache.pop(conn, None)
         held = _snapshot_index.get()
         if held is None:
-            return local_lineage_index(conn)
+            return _versioned_lineage_index(db, conn)
         if conn not in held:
-            held[conn] = local_lineage_index(conn)
+            held[conn] = _versioned_lineage_index(db, conn)
         return _copy_lineage_index(held[conn])
     version = _lineage_version(conn)
     with lock:
@@ -155,7 +212,7 @@ def _cached_local_lineage_index(db, conn):
         if saved is not None and saved[0] == version:
             cache.move_to_end(conn)
             return _copy_lineage_index(saved[1])
-    value = local_lineage_index(conn)
+    value = _versioned_lineage_index(db, conn)
     # A concurrent writer may commit between the receipt scan and the end_reason reads. Never
     # publish that in-flight projection as a stable cache entry; the next call must rebuild it.
     if not conn.in_transaction and _lineage_version(conn) == version:
