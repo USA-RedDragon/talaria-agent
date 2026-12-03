@@ -876,11 +876,11 @@ event("pet.hatch.progress", PetHatchProgressPayload, doc="Pet hatch (row drawing
 
 
 class ChangeSignalPayload(OpenPayload):
-    """``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet.changed."""
+    """``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet.changed, groups.changed and
+    sessions.changed."""
 
 
 event("cron.changed", ChangeSignalPayload, doc="cron/jobs.json moved; refetch the cron list.")
-event("sessions.changed", ChangeSignalPayload, doc="state.db moved; refetch the session list.")
 event("platforms.changed", ChangeSignalPayload, doc="gateway_state.json moved; refetch platform status.")
 event("projects.changed", ChangeSignalPayload, doc="projects.db moved; refetch the project list + tree.")
 event("pairing.changed", ChangeSignalPayload, doc="Pairing state moved; refetch pairing.")
@@ -905,6 +905,26 @@ event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
 
 
+# ── sessions.changed (names the sessions that moved and the running set) ──────────────────────────────
+
+
+class SessionsChangedPayload(OpenPayload):
+    """``change_watcher._sessions_changed_payload`` across every store this gateway watches (its profile and
+    the served sibling profiles). ``session_ids``: the sessions added, removed, or with a listed column
+    changed (title, message count, flags...) since the previous broadcast, sorted; rows the chat picker
+    never lists (kanban/tool/oneshot/api_server, and subagent children unless the store's
+    ``sessions.show_subagents`` is on) are left out. ``running``: every session with a started or unknown
+    admission now, sorted. Either key is absent when it cannot be known or would name more than 500 ids;
+    then re-read the list. Advertised by the ``sessions-changed-ids-v1`` capability of ``runtime.describe``."""
+
+    session_ids: list[str] | None = None
+    running: list[str] | None = None
+
+
+event("sessions.changed", SessionsChangedPayload,
+      doc="A listed session or the running set moved; patch the named rows, or refetch the list when a key is absent.")
+
+
 __all__ = [
     "BillingBlock", "BillingStepUpVerificationPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
     "ErrorSurface", "FreeTierChallengePayload", "GatewayReadyPayload", "GroupsChangedPayload",
@@ -914,7 +934,7 @@ __all__ = [
     "PetChangedPayload", "PetGenerateProgressPayload", "PetHatchProgressPayload", "PreviewClosePayload",
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ReactionPayload", "ResumePhaseStatus",
     "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
-    "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload", "SessionUsagePayload",
+    "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload", "SessionUsagePayload", "SessionsChangedPayload",
     "SetupReadyPayload", "SideAgentCompletePayload", "SkinPayload", "StatusUpdatePayload",
     "StreamDeltaPayload", "SubagentEventPayload", "SubagentOutputTailEntry", "TerminalClosePayload",
     "TerminalOutputPayload", "TipShowPayload", "TodoUpdatedPayload", "ToolCompletePayload",

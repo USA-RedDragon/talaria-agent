@@ -13021,7 +13021,7 @@
       },
       "ChangeSignalPayload": {
         "additionalProperties": true,
-        "description": "``change_watcher._CHANGE_WATCHES`` payload fn \u2014 ``{}`` for every watch except pet.changed.",
+        "description": "``change_watcher._CHANGE_WATCHES`` payload fn \u2014 ``{}`` for every watch except pet.changed, groups.changed and\nsessions.changed.",
         "properties": {},
         "title": "ChangeSignalPayload",
         "type": "object"
@@ -42835,6 +42835,44 @@
         "title": "SessionWorkspaceMoveResult",
         "type": "object"
       },
+      "SessionsChangedPayload": {
+        "additionalProperties": true,
+        "description": "``change_watcher._sessions_changed_payload`` across every store this gateway watches (its profile and\nthe served sibling profiles). ``session_ids``: the sessions added, removed, or with a listed column\nchanged (title, message count, flags...) since the previous broadcast, sorted; rows the chat picker\nnever lists (kanban/tool/oneshot/api_server, and subagent children unless the store's\n``sessions.show_subagents`` is on) are left out. ``running``: every session with a started or unknown\nadmission now, sorted. Either key is absent when it cannot be known or would name more than 500 ids;\nthen re-read the list. Advertised by the ``sessions-changed-ids-v1`` capability of ``runtime.describe``.",
+        "properties": {
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Ids"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
+          }
+        },
+        "title": "SessionsChangedPayload",
+        "type": "object"
+      },
       "SetupBeat": {
         "enum": [
           "name",
@@ -53631,12 +53669,12 @@
     },
     {
       "name": "sessions.changed",
-      "summary": "state.db moved; refetch the session list.",
+      "summary": "A listed session or the running set moved; patch the named rows, or refetch the list when a key is absent.",
       "params": [
         {
           "name": "payload",
           "schema": {
-            "$ref": "#/components/schemas/ChangeSignalPayload"
+            "$ref": "#/components/schemas/SessionsChangedPayload"
           }
         }
       ]

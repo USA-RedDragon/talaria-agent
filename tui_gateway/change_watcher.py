@@ -220,16 +220,100 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
     return signature
 
 
+#: The most ids one ``sessions.changed`` names in ``session_ids`` or ``running``; past it the key is left out
+#: and a client re-reads the list.
+_SESSIONS_CHANGED_ID_CAP = 500
+#: Admission statuses that make a session running for ``sessions.changed``'s ``running`` (an ``unknown`` turn
+#: has not settled either).
+_RUNNING_ADMISSION_STATUSES = frozenset({"started", "unknown"})
+#: A revision no store reaches: ``session_projection_changes`` above it reads only the counter.
+_NO_PROJECTION_CHANGES_ABOVE = 1 << 62
+#: Sources the human chat picker never lists, so ``session_ids`` never names them (``subagent`` only when the
+#: store's ``sessions.show_subagents`` is off).
+_UNLISTED_SESSION_SOURCES = frozenset({"api_server"})
+_SUBAGENT_SESSION_SOURCE = "subagent"
+
+
 def _session_rows_sig(db_path: Path, mtime):
+    """``("rows", digest, revision, running)``: the projection digest, the store's projection revision (None
+    without the revision triggers) and the frozenset of sessions with a started or unknown admission (empty for a
+    store without the admission ledger), read once per DB/WAL move. ``running`` is in the signature so an
+    admission that settles with no sessions-row change still broadcasts."""
     from persistence_assembly import open_persistence_reader
 
     with open_persistence_reader(db_path) as persistence:
         projection = persistence.maintenance.session_projection_digest(busy_timeout_s=0.05)
-    if projection is None:
-        # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
-        # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
-        return (_MTIME_FALLBACK, mtime), True
-    return projection, False
+        if projection is None:
+            # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
+            # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
+            return (_MTIME_FALLBACK, mtime), True
+        changes = persistence.maintenance.session_projection_changes(_NO_PROJECTION_CHANGES_ABOVE)
+        try:
+            running = frozenset(persistence.admissions.pending_targets(statuses=_RUNNING_ADMISSION_STATUSES))
+        except Exception:  # health: allow BLE001 -- a legacy/foreign store without the admission ledger runs nothing
+            running = frozenset()
+    return ("rows", projection, None if changes is None else changes[0], running), False
+
+
+def _listed_changed_ids(home: Path, db_path: Path, since_revision: int):
+    """The sessions of *db_path* whose projection moved after *since_revision*, without the rows the human
+    picker never lists (a removed row is named: its source is gone with it). None when the store cannot say."""
+    from hermes_cli.session_listing import show_subagent_sessions
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+    from persistence_assembly import open_persistence_reader
+
+    with open_persistence_reader(db_path) as persistence:
+        changes = persistence.maintenance.session_projection_changes(since_revision)
+        if changes is None:
+            return None
+        ids = changes[1]
+        if not ids or len(ids) > _SESSIONS_CHANGED_ID_CAP:
+            return set(ids)
+        rows = persistence.sessions.live_listing_facts(ids).rows
+    unlisted = _UNLISTED_SESSION_SOURCES | set(INTERNAL_LISTING_SOURCES)
+    if any(row.source == _SUBAGENT_SESSION_SOURCE for row in rows.values()) and not show_subagent_sessions(home):
+        unlisted |= {_SUBAGENT_SESSION_SOURCE}
+    return {sid for sid in ids if sid not in rows or rows[sid].source not in unlisted}
+
+
+def _sessions_changed_payload(before, after) -> dict:
+    """``sessions.changed``: ``running``, every session with a started or unknown admission across the watched
+    stores, and ``session_ids``, the listed sessions added, removed or with a projected column changed since
+    the previous broadcast. A key is left out when it cannot be known (a store without the projection revision
+    or read by mtime, the store set moved, a failed read) or names more than ``_SESSIONS_CHANGED_ID_CAP`` ids."""
+    payload: dict = {}
+    entries = [entry for entry in after if entry is not None]
+    if all(entry[2][0] == "rows" for entry in entries):
+        running = set().union(*(entry[2][3] for entry in entries))
+        if len(running) <= _SESSIONS_CHANGED_ID_CAP:
+            payload["running"] = sorted(running)
+    changed: set | None = set()
+    if len(before) != len(after):
+        changed = None
+    for old, new in zip(before, after):
+        if changed is None:
+            break
+        if old == new:
+            continue
+        if old is None or new is None or old[:2] != new[:2] or old[2][0] != "rows" or new[2][0] != "rows":
+            changed = None
+            break
+        old_revision, new_revision = old[2][2], new[2][2]
+        if old_revision is None or new_revision is None or new_revision < old_revision:
+            changed = None
+            break
+        if new_revision == old_revision:
+            continue  # only the running set moved
+        try:
+            ids = _listed_changed_ids(new[0], new[1], old_revision)
+        except Exception:  # health: allow BLE001 -- a failed read leaves the ids unknown; the client re-reads
+            ids = None
+        changed = None if ids is None else changed | ids
+        if changed is not None and len(changed) > _SESSIONS_CHANGED_ID_CAP:
+            changed = None
+    if changed is not None:
+        payload["session_ids"] = sorted(changed)
+    return payload
 
 
 def _session_db_content_sig(db_path: Path):
@@ -275,8 +359,13 @@ def _sessions_sig():
     unrelated state.db writes such as gateway heartbeats.
     """
     from persistence_assembly import profile_scope, store_location
-    locations = (store_location(profile_scope(home=root)) for root in _watched_homes())
-    return tuple(None if location is None else _session_db_content_sig(location) for location in locations)
+    entries = []
+    for root in _watched_homes():
+        location = store_location(profile_scope(home=root))
+        signature = None if location is None else _session_db_content_sig(location)
+        # (home, store, signature): the payload reads the moved ids from the store and the home's listing config.
+        entries.append(None if signature is None else (root, location, signature))
+    return tuple(entries)
 
 
 def _projects_sig():
@@ -465,7 +554,8 @@ def _skills_sig():
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict),
+    # Its payload names the sessions that moved and the running set (``_sessions_changed_payload``).
+    "sessions.changed": (0.5, _sessions_sig, dict, _sessions_changed_payload),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).

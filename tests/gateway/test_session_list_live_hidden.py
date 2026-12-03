@@ -34,6 +34,19 @@ async def test_live_list_hides_hidden_and_archived_unless_asked(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_describe_advertises_sessions_changed_ids(tmp_path, monkeypatch):
+    """A client learns before any change that every sessions.changed carries ``running`` and ``session_ids``."""
+    authority, _store = await _authority(tmp_path, monkeypatch)
+    conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})
+    try:
+        described = await conn.dispatch({'id': 1, 'method': 'runtime.describe', 'params': {}})
+        assert 'sessions-changed-ids-v1' in described['result']['capabilities']
+    finally:
+        await conn.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
 async def test_title_list_skips_deliberately_archived_bot_chat(tmp_path, monkeypatch):
     """Bots roster session.list title= must not reopen a retired hidden Bot Chat (#139779)."""
     authority, store = await _authority(tmp_path, monkeypatch)

@@ -6510,12 +6510,18 @@ export interface PetHatchProgressPayload {
   total?: string | null
   [key: string]: unknown
 }
-/** ``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet.changed. */
+/** ``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet.changed, groups.changed and sessions.changed. */
 export type ChangeSignalPayload = Record<string, unknown>
 /** ``change_watcher._groups_changed_payload``: the rooms whose log, tasks or live status moved; absent when something process-wide moved (every open room re-reads). ``broadcast_id`` names one broadcast: the same frame reaches a window once per open socket, and a copy needs no second read. */
 export interface GroupsChangedPayload {
   room_ids?: string[] | null
   broadcast_id?: string | null
+  [key: string]: unknown
+}
+/** ``change_watcher._sessions_changed_payload`` across every store this gateway watches (its profile and the served sibling profiles). ``session_ids``: the sessions added, removed, or with a listed column changed (title, message count, flags...) since the previous broadcast, sorted; rows the chat picker never lists (kanban/tool/oneshot/api_server, and subagent children unless the store's ``sessions.show_subagents`` is on) are left out. ``running``: every session with a started or unknown admission now, sorted. Either key is absent when it cannot be known or would name more than 500 ids; then re-read the list. Advertised by the ``sessions-changed-ids-v1`` capability of ``runtime.describe``. */
+export interface SessionsChangedPayload {
+  session_ids?: string[] | null
+  running?: string[] | null
   [key: string]: unknown
 }
 export type ConnectorErrorReason = 'INVALID_PARAMS' | 'NOT_OWNER' | 'UNSUPPORTED_RUNTIME' | 'CONNECTOR_REQUEST_FAILED' | 'INVALID_CONNECTOR_RESPONSE' | 'UNKNOWN_TARGET' | 'LINK_STILL_VALID' | 'REISSUE_REFUSED' | 'UNKNOWN_OPERATION' | 'INVALID_ANSWER' | 'NEEDS_NOUS_AUTH' | 'CONNECTOR_NOT_FOUND' | 'TOOLS_UNAVAILABLE' | 'CONNECTORS_UNAVAILABLE' | 'CATALOG_UNAVAILABLE' | 'ACCOUNTS_UNAVAILABLE' | 'CONNECTION_NOT_FOUND' | 'POLICY_UNAVAILABLE' | 'POLICY_CONFLICT' | 'FORBIDDEN_SCOPE' | 'ORG_REQUIRED' | 'ORG_ACCESS_DENIED' | 'INVALID_POLICY' | 'ALIAS_TAKEN'
@@ -7651,8 +7657,8 @@ export interface BackendGatewayEventMap {
   'session.title': SessionTitlePayload
   /** Mid-turn usage tick; message.complete carries the authoritative final usage. */
   'session.usage': SessionUsagePayload
-  /** state.db moved; refetch the session list. */
-  'sessions.changed': ChangeSignalPayload
+  /** A listed session or the running set moved; patch the named rows, or refetch the list when a key is absent. */
+  'sessions.changed': SessionsChangedPayload
   /** The free-tier bootstrap finished (broadcast); the desktop's setup gate reads the record. */
   'setup.ready': SetupReadyPayload
   /** A skill root moved (installed/removed elsewhere); refetch commands.catalog from the gateway. */

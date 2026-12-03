@@ -1277,3 +1277,4 @@ tests/tui_gateway/test_change_watcher_sessions.py
 tests/persistence_sqlite/core/test_schema_init.py
 tests/persistence_sqlite/core/test_reader_check_drift.py
 tests/persistence_sqlite/core/test_raw_schema_catch_up.py
+tests/tui_gateway/test_sessions_changed_ids.py

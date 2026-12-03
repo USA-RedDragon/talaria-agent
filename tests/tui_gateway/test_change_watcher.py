@@ -79,7 +79,7 @@ def test_state_db_move_broadcasts_sessions_changed(watcher_home):
     _write_session_change(home / "state.db", "created")
     server._broadcast_watched_changes(now=10.0)
 
-    assert ("sessions.changed", {}) in events
+    assert "sessions.changed" in [event for event, _payload in events]
 
 
 def _seed_store(db_path):
@@ -118,7 +118,7 @@ def test_activity_heartbeats_do_not_broadcast_sessions_changed(watcher_home):
                    "WHERE id = 's1'", tick * 60.0, f"tool {tick}")
         server._broadcast_watched_changes(now=tick * 10.0)
 
-    assert ("sessions.changed", {}) not in events
+    assert "sessions.changed" not in [event for event, _payload in events]
 
 
 @pytest.mark.parametrize("sql", [
@@ -137,7 +137,7 @@ def test_session_row_changes_broadcast_sessions_changed(watcher_home, sql):
     _write(db, sql)
     server._broadcast_watched_changes(now=10.0)
 
-    assert ("sessions.changed", {}) in events
+    assert "sessions.changed" in [event for event, _payload in events]
 
 
 def test_unreadable_store_keeps_last_digest(watcher_home):
@@ -151,7 +151,7 @@ def test_unreadable_store_keeps_last_digest(watcher_home):
     db.write_text("not-sqlite")
     server._broadcast_watched_changes(now=10.0)
 
-    assert ("sessions.changed", {}) not in events
+    assert "sessions.changed" not in [event for event, _payload in events]
 
 
 def test_projects_db_move_broadcasts_projects_changed(watcher_home):
@@ -211,7 +211,7 @@ def test_served_profile_store_move_broadcasts_sessions_changed(watcher_home, mon
     _write_session_change(bot_home / "state.db", "created")
     server._broadcast_watched_changes(now=10.0)
 
-    assert ("sessions.changed", {}) in events
+    assert "sessions.changed" in [event for event, _payload in events]
 
 
 def test_gateway_state_move_broadcasts_platforms_changed(watcher_home):
@@ -358,7 +358,7 @@ def test_sessions_floor_coalesces_burst_but_keeps_trailing_edge(watcher_home):
 
     # …but the change is not lost — it fires once the window opens.
     server._broadcast_watched_changes(now=13.0)
-    assert ("sessions.changed", {}) in events
+    assert "sessions.changed" in [event for event, _payload in events]
 
 
 def test_pet_sig_stays_off_without_a_renderable_pet(watcher_home):
@@ -481,7 +481,7 @@ def test_broken_probe_never_kills_the_pass(watcher_home, monkeypatch):
     server._broadcast_watched_changes(now=10.0)
 
     # The broken cron probe is skipped; sessions still broadcasts.
-    assert ("sessions.changed", {}) in events
+    assert "sessions.changed" in [event for event, _payload in events]
 
 
 def test_skill_installed_from_another_terminal_broadcasts_skills_changed(watcher_home, monkeypatch):
