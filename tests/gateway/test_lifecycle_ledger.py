@@ -381,3 +381,48 @@ def test_record_startup_ignores_a_watchdog_reason_without_an_exited_phase(tmp_pa
     record_startup(home=tmp_path)
     assert "prior_exit_reason" not in _read_sentinel(tmp_path)
     assert _exit_diag_records(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Rollout handover: the carrier keeps running after it released the profile
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _own_handover_flag(monkeypatch):
+    monkeypatch.setattr("gateway.lifecycle_ledger._handed_over", False)
+
+
+def test_a_carrier_that_handed_over_the_profile_is_not_an_unclean_death(tmp_path: Path, monkeypatch) -> None:
+    """The old gateway runs on as a carrier (often in another pod, so its pid means nothing here and the profile
+    lock is already free) while the next life boots: that boot must not report an unclean exit."""
+    from gateway.lifecycle_ledger import mark_handed_over
+    monkeypatch.setattr("process_identity.persistent_record_pidns_checkable", lambda ns: False)
+    monkeypatch.setattr("gateway.runtime_ownership.runtime_lock_held_elsewhere", lambda home: False)
+    record_startup(home=tmp_path)  # the carrier's own claim
+    assert detect_unclean_exit(home=tmp_path) is not None  # a running claim nobody holds: a real death
+
+    mark_handed_over(home=tmp_path)
+    assert _read_sentinel(tmp_path)["phase"] == "handed_over"
+    assert detect_unclean_exit(home=tmp_path) is None
+    assert record_startup(home=tmp_path) is None
+    assert _exit_diag_records(tmp_path) == []
+
+
+def test_a_carrier_records_its_own_exit_after_the_successor_claimed(tmp_path: Path) -> None:
+    from gateway.lifecycle_ledger import mark_handed_over
+    record_startup(home=tmp_path)
+    mark_handed_over(home=tmp_path)
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid() + 1, "start_time": 1.0})  # successor's claim
+
+    mark_exited(75, home=tmp_path)
+
+    assert _read_sentinel(tmp_path)["pid"] == os.getpid() + 1  # the successor's claim is untouched
+    diag = [r for r in _exit_diag_records(tmp_path) if r["tag"] == "gateway.exited_after_handover"]
+    assert len(diag) == 1 and diag[0]["pid"] == os.getpid() and diag[0]["exit_code"] == 75
+
+
+def test_an_exit_of_a_life_that_never_handed_over_leaves_the_successors_claim_silently(tmp_path: Path) -> None:
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid() + 1, "start_time": 1.0})
+    mark_exited(0, home=tmp_path)
+    assert _exit_diag_records(tmp_path) == []

@@ -288,7 +288,7 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
 
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
     if not sentinel or sentinel.get("phase") != "running":
-        return None
+        return None  # incl. ``handed_over``: the life gave the profile to this one on purpose (``mark_handed_over``)
     from process_identity import persistent_record_pidns_checkable
     if not persistent_record_pidns_checkable(sentinel.get("pidns")):
         # Written in another PID namespace, so its pid means nothing here (#123081). The home's
@@ -535,6 +535,29 @@ def run_deferred_integrity_check(
         return "check-failed: deferred scan raised"
 
 
+_handed_over = False
+
+
+def mark_handed_over(home: Optional[Path] = None) -> None:
+    """The restart carrier is about to release the profile to the next gateway and runs on to carry its turns.
+    Its ``running`` claim would read as a death to the next life (another pod's pid means nothing there, and the
+    profile lock is already free), so the claim becomes ``handed_over`` first. Never raises; a sentinel owned by
+    another process is left alone."""
+    global _handed_over
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path(home))
+        if sentinel is not None and sentinel.get("pid") != os.getpid():
+            return
+        handed: dict[str, Any] = {"phase": "handed_over", "pid": os.getpid(), "handed_over_at": _now_iso()}
+        for key in ("pidns", "start_time", "started_at", "create_time"):
+            if sentinel is not None and sentinel.get(key) is not None:
+                handed[key] = sentinel[key]
+        _write_sentinel(handed, home)
+        _handed_over = True
+    except Exception:
+        logger.debug("Failed to mark lifecycle sentinel handed over", exc_info=True)
+
+
 def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdown", home: Optional[Path] = None,
                 *, host_memory_pressure: Optional[str] = None) -> None:
     """Mark the current life as cleanly exited.  Idempotent, never raises.  ``host_memory_pressure``
@@ -547,6 +570,9 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
     try:
         sentinel = _read_json(get_lifecycle_sentinel_path(home))
         if sentinel is not None and sentinel.get("pid") != os.getpid():
+            if _handed_over:  # the successor claimed the sentinel: this carrier's own end is only in the diag log
+                _append_exit_diag({"ts": _now_iso(), "tag": "gateway.exited_after_handover", "pid": os.getpid(),
+                                   "exit_code": exit_code, "exit_reason": reason}, home)
             return
         exited: dict[str, Any] = {"phase": "exited", "pid": os.getpid(), "exit_code": exit_code, "exit_reason": reason,
                                   "exited_at": _now_iso()}

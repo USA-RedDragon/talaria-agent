@@ -585,6 +585,8 @@ async def _release(carry) -> None:
     _export_tickets_for_successor(runner)
     await _stop_api_listening(runner, carry)
     remove_pid_file()
+    from gateway.lifecycle_ledger import mark_handed_over
+    mark_handed_over()  # before the lock is free: the next life must not read this running claim as a death
     from gateway.runtime_ownership import process_ownership
     for home in process_ownership.homes:
         process_ownership.release(home)
