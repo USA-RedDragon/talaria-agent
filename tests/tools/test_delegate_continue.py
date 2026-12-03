@@ -9,6 +9,7 @@ import json
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import hermes_yaml as yaml
@@ -470,3 +471,23 @@ def test_timeout_continue_waits_for_worker_close_and_resource_cleanup(monkeypatc
             assert close_done.wait(10)
             if attempted and attempted.get("status") == "dispatched":
                 _completion(attempted["delegation_id"])
+
+
+def test_durable_record_without_a_route_request_re_routes_on_the_backend_default(monkeypatch):
+    """A record written by a child resumed after a restart (before the handoff kept the request) has no
+    ``route_request``: continue re-routes it by its stored model instead of refusing."""
+    from tools import delegate_tool_continue as cont
+    seen = []
+
+    def fake_resolve(tasks, config, parent):
+        seen.extend(tasks)
+        return [SimpleNamespace(error=None, creds={"model": "m"})], None
+
+    monkeypatch.setattr("tools.delegate_tool_routes.resolve_task_routes", fake_resolve)
+    monkeypatch.setattr(cont.delegate_tool_config, "_load_config", dict)
+    record = {"goal": "g", "session_id": "s-1", "model": "m", "endpoint": [], "route_request": None}
+    spec, err = cont._durable_spec("sa-1", record, object())
+    assert err is None and spec["route"].creds == {"model": "m"}
+    assert seen == [{"goal": "g"}]
+    spec, err = cont._durable_spec("sa-1", {**record, "session_id": None}, object())
+    assert spec is None and "cannot be rebuilt" in err

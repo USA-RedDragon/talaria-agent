@@ -113,9 +113,12 @@ def _durable_spec(sid: str, record: dict[str, Any], parent_agent: Any) -> tuple[
     """A resume spec from the durable record: its route re-resolved from the task's own routing request."""
     from tools.delegate_tool_routes import resolve_task_routes
     request = record.get("route_request")
-    if not isinstance(request, dict) or not record.get("session_id"):
+    if not record.get("session_id"):
         return None, (f"Subagent '{sid}' ran on a route that cannot be rebuilt after a restart. "
                       "Spawn a new task instead.")
+    # A record without a request (written by a child resumed after a restart, before the handoff kept it) is
+    # re-routed on the backend's default route; the child still runs on the record's own model.
+    request = request if isinstance(request, dict) else {}
     routes, err = resolve_task_routes([{"goal": record.get("goal"), **request}], delegate_tool_config._load_config(), parent_agent)
     if err or not routes or routes[0].error:
         return None, err or (routes[0].error if routes else "no route")

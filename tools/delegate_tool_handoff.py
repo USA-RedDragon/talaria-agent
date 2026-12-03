@@ -135,6 +135,8 @@ def _route_spec(route: Any) -> dict[str, Any]:
     carried one is asked of the provider again at resume (``reask``)."""
     from agent.delegation_provider import ROUTE_KEYS
     spec: dict[str, Any] = {"backend": route.backend, "label": route.label}
+    if isinstance(route.request, dict):  # what ``action='continue'`` re-routes with, after this restart too
+        spec["request"] = _jsonable(route.request)
     if route.profile_home is not None:
         return {**spec, "profile_home": str(route.profile_home)}
     clean, dropped = _strip_secrets(
@@ -620,8 +622,9 @@ class _ResumedUnit:
         from tools.delegate_tool_routes import _profile_route, _route_to_task_route
         saved = spec.get("route") or {}
         backend, label = saved.get("backend") or "default", saved.get("label")
+        request = saved.get("request") if isinstance(saved.get("request"), dict) else None
         if saved.get("profile_home"):
-            return replace(_profile_route(Path(saved["profile_home"])), backend=backend, label=label)
+            return replace(_profile_route(Path(saved["profile_home"])), backend=backend, label=label, request=request)
         route = dict(saved.get("route") or {})
         if saved.get("reask"):
             route = _ask_again(index, spec, route, backend, cfg)
@@ -635,7 +638,7 @@ class _ResumedUnit:
             parent.inherit_endpoint(required=not route.get("provider") and not route.get("base_url"))
         if label:
             route["label"] = label
-        return _route_to_task_route(route, parent, {}, cfg, backend)
+        return replace(_route_to_task_route(route, parent, {}, cfg, backend), request=request)
 
 
 def _ask_again(index: int, spec: dict, saved: dict, backend: str, cfg: dict) -> dict[str, Any]:

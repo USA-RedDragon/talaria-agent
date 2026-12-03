@@ -674,3 +674,26 @@ def test_resumed_child_without_a_recorded_start_uses_the_dispatch_time_and_store
     child = ru._build(1, ru.spec["children"]["1"], handoff._ResumeParent(ru.spec["parent"], db), db)
     assert child._delegate_started_at == unit["dispatched_at"]
     assert child._delegate_tool_count == 2  # call_a and the closed call_b
+
+
+def test_route_request_survives_the_handoff_so_continue_can_route_again(resume_seams):
+    """A restart must not strip the request a route was made from: the durable record of the resumed run is
+    written from it, and ``action='continue'`` re-routes with it."""
+    from tools.delegate_tool_routes import TaskRoute
+    request = {"option": "opus"}
+    route = TaskRoute({}, {"model": "qwen", "base_url": "http://ollama.example.com/v1", "label": "opus"},
+                      backend="model_map", label="opus", request=request)
+    saved = handoff._route_spec(route)
+    assert saved["request"] == request
+
+    unit = handoff._ResumedUnit(_resume_unit())
+    parent = handoff._ResumeParent(unit.spec["parent"], _session_db())
+    rebuilt = unit._route(1, {"route": json.loads(json.dumps(saved)), "goal": "g"}, parent, {})
+    assert rebuilt.request == request and rebuilt.label == "opus" and rebuilt.backend == "model_map"
+
+
+def test_handoff_record_from_before_the_request_was_kept_still_resumes(resume_seams):
+    unit = handoff._ResumedUnit(_resume_unit())
+    parent = handoff._ResumeParent(unit.spec["parent"], _session_db())
+    rebuilt = unit._route(1, unit.spec["children"]["1"], parent, {})
+    assert rebuilt.request is None  # the older record had none: continue falls back (test_delegate_continue)
