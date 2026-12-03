@@ -264,3 +264,55 @@ def test_the_tidy_review_is_an_injected_kind_and_names_the_items(home):
     cp.decide(root, [str(mine)], "keep", "fresh")
     # a keep decided a minute ago is still reviewed on the user's request
     assert str(mine) in cp.review_request("chat-1")["text"]
+
+
+def test_a_device_error_on_the_home_probe_is_reported_not_called_the_home_folder(home, monkeypatch):
+    """A full disk makes ``printf $HOME`` fail on the device: the refusal says so and decides nothing."""
+    root = A()
+    d = made(home, root, "scratch")
+    real = bash(home)
+
+    def run(script):
+        if script == 'printf %s "$HOME"':
+            return 1, "bash: cannot create temp file: No space left on device"
+        return real(script)
+
+    monkeypatch.setattr(cp, "agent_run", lambda _agent: run)
+    out = tool(root, "delete", [str(d)])
+    why = out["refused"][str(d)]
+    assert "No space left on device" in why and "is, or holds" not in why
+    assert d.exists()
+    assert "decision" not in next(e for e in cp.load("chat-1")["entries"] if e["path"] == str(d))
+
+
+def test_a_subagent_ended_by_a_restart_is_not_running_and_its_items_delete(home):
+    """The tree still lists a child that a restart ended with no final result; nothing live runs it."""
+    root, child = A(), A(subagent_id="sa-restarted")
+    d = made(home, child, "orphan")
+    assert "sa-restarted" not in (cp.load("chat-1").get("finished") or [])
+    assert tool(root, "delete", [str(d)])["deleted"] == [str(d)]
+
+
+def test_a_live_delegation_still_protects_a_subagent_carried_over_a_restart(home):
+    from tools import async_delegation as ad
+    root, child = A(), A(subagent_id="sa-carried")
+    d = made(home, child, "carried")
+    with ad._records_lock:
+        ad._records["deleg_leftover1"] = {"delegation_id": "deleg_leftover1", "status": "running",
+                                          "session_key": "chat-1", "parent_session_id": "S-chat-1"}
+    try:
+        assert str(d) in tool(root, "delete", [str(d)])["refused"] and d.exists()
+    finally:
+        with ad._records_lock:
+            ad._records.pop("deleg_leftover1", None)
+
+
+def test_every_item_the_tidy_prompt_lists_for_the_chat_can_be_decided_by_it(home):
+    """A subagent whose parent subagent made nothing (so is not in the tree) still made the chat's item."""
+    root, child = A(), A(subagent_id="sa-rebase", parent="sa-parent-never-recorded")
+    d = made(home, child, "hx-rebase")
+    request = cp.review_request("chat-1")
+    assert str(d) in request["text"]
+    assert any(e["path"] == str(d) for e in tool(root, "list")["entries"])
+    assert tool(root, "keep", [str(d)], "work product")["decided"] == [str(d)]
+    assert tool(root, "delete", [str(d)])["deleted"] == [str(d)]

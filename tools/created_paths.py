@@ -347,6 +347,26 @@ def _running_subagents() -> set[str]:
         return set()
 
 
+def _live_below(agent: Any, data: dict, finished: set) -> set[str]:
+    """Subagents of the chat that really run: those in the live registry, plus the ones its tree does not show as
+    finished while the chat still has a live background delegation (a child carried over a restart is resumed by
+    it). A tree entry with no final result and no live delegation is a child that a restart or a crash ended: it
+    is not running."""
+    live = set(_running_subagents())
+    unfinished = set(data.get("tree") or {}) - finished
+    if unfinished:
+        try:
+            from tools.async_delegation import has_live_for_session
+            from tools.delegate_tool_dispatch import _resolve_async_session_key
+            session_key, _ = _resolve_async_session_key(agent, "")
+            if has_live_for_session(session_key=session_key,
+                                    parent_session_id=str(getattr(agent, "session_id", "") or "")):
+                live |= unfinished
+        except Exception:
+            live |= unfinished
+    return live
+
+
 def pending_work(agent: Any) -> list[str]:
     """What ``agent`` still waits on: its own or its live subagents' running background processes, completions
     of theirs not yet delivered, and live subagents below it. Empty when its turn end is its real finish."""
@@ -451,7 +471,17 @@ def mark_running(agent: Any) -> None:
 
 def in_lane(data: dict, e: dict, me: str) -> bool:
     """The entry was created by ``me`` or by a subagent below it (live or finished)."""
-    return me in lineage(data, str(e.get("by") or ""))
+    return me in _chain(data, e, me)
+
+
+def _chain(data: dict, e: dict, me: str) -> list[str]:
+    """The creator of ``e`` and its ancestors. A parent subagent that made nothing itself is not in the tree, so
+    the walk can end short of the chat: whatever hangs below it still belongs to the chat, whose own agent is
+    the root of every lane."""
+    chain = lineage(data, str(e.get("by") or ""))
+    if chain and me == str(data.get("chat") or "") and me not in chain:
+        chain.append(me)
+    return chain
 
 
 def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
@@ -575,12 +605,21 @@ def _wants_home(paths: Iterable[Any]) -> bool:
     return any(isinstance(p, str) and p.startswith(("~", "$HOME", "${HOME}")) for p in paths)
 
 
-def _home(run: Run) -> str:
+def _home_probe(run: Run) -> tuple[str, str]:
+    """``(home, "")`` or ``("", why)``: the backend's home folder, or what the backend said when it could not tell
+    (a full disk, a dead connection), so a failed probe is never taken for a path."""
     try:
         code, out = run('printf %s "$HOME"')
-    except Exception:
-        return ""
-    return out.strip() if code == 0 and out.strip().startswith("/") else ""
+    except Exception as exc:
+        return "", f"{type(exc).__name__}: {exc}"[:200]
+    if code == 0 and out.strip().startswith("/"):
+        return out.strip(), ""
+    detail = " ".join((out or "").split())[:160]
+    return "", f"exit code {code}" + (f": {detail}" if detail else ", no home folder reported")
+
+
+def _home(run: Run) -> str:
+    return _home_probe(run)[0]
 
 
 _DELETE_SCRIPT = ('p=$1; if [ -f "$p/.git" ]; then git -C "$p" worktree remove --force "$p" >/dev/null 2>&1; fi; '
@@ -613,7 +652,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
     run = agent_run(agent)
     if run is None:
         return {"ok": False, "error": "no backend to delete on", "deleted": [], "refused": {}, "unknown": []}
-    home = _home(run)
+    home, home_error = _home_probe(run)
     wanted = list(dict.fromkeys(posixpath.normpath(expand_home(p, home)) if p.startswith(("/", "~", "$HOME", "${HOME}"))
                                 else p for p in paths if isinstance(p, str) and p))
     uid: list = []
@@ -635,7 +674,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
     with _LOCK:
         data = load(key)
         finished = set(data.get("finished") or [])
-        live = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
+        live = _live_below(agent, data, finished) - {me}
         index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
         gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
                 and e.get("deleted_by") and in_lane(data, e, me)}
@@ -649,7 +688,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 unknown.append(p)
                 refused[p] = NOT_PROVEN
                 continue
-            chain = lineage(data, str(e.get("by") or ""))
+            chain = _chain(data, e, me)
             why = ""
             if e.get("user") == "keep":
                 why = "the user kept it on the Leftovers page"
@@ -659,7 +698,13 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 why = "it was reported together with other paths, so it may hold more than the agents made"
             elif p.startswith(VOLUME_PREFIX):
                 why = ""
-            elif not _valid_path(p) or not home or p == home or _within(home, p):
+            elif not _valid_path(p):
+                why = "it is, or holds, the home folder"
+            elif not home:
+                # The device could not say where home is (a full disk, say): report that, decide nothing.
+                refused[p] = f"the device could not report its home folder ({home_error}), so nothing was deleted"
+                continue
+            elif p == home or _within(home, p):
                 why = "it is, or holds, the home folder"
             else:
                 held = [o for o in index.values() if o is not e and _within(str(o.get("path")), p)
