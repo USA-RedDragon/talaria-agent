@@ -664,8 +664,9 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """In one write, while the row is ``running`` or ``handed_off`` and stamped with ``owner_pid``: the task payload becomes ``update_task(stored task)``, the result ``{results: kept, partial: true}``, the state ``handed_off``. True when written, False when another owner holds the row, None when the row is missing."""
         ...
 
-    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
-        """In one write: every ``handed_off`` row (dispatch time then id) becomes ``running`` under ``owner``; returns the rows this call claimed, so two processes never both claim one."""
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float,
+                                     delegation_ids: Optional[Sequence[DelegationId]] = None) -> tuple[InflightDelegation, ...]:
+        """In one write: every ``handed_off`` row (dispatch time then id), or only those of ``delegation_ids`` when given, becomes ``running`` under ``owner``; returns the rows this call claimed, so two processes never both claim one."""
         ...
 
     def has_replayable_completions(self) -> bool:

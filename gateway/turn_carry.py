@@ -67,6 +67,9 @@ PROCESSES_HANDED = "turn_carry.processes_handed"
 SUBAGENTS = "turn_carry.subagents"
 # How often the carrier looks for a change of that roster.
 ROSTER_CHECK_S = 0.5
+# The frame naming the background units the carrier handed over since its last one (``_announce_handed_units``):
+# the next gateway reattaches their processes and resumes them at once, while the carrier still carries the others.
+UNITS_HANDED = "turn_carry.units_handed"
 # Platforms whose running turns can be carried: their viewers reach the next gateway (LOCAL) or their run
 # finishes on its own HTTP connection here (API_SERVER). A turn of any other platform makes the restart fall back
 # to restart_turn_handoff_boundary's single handover.
@@ -170,10 +173,11 @@ def defers_delegations(runner, home) -> bool:
     return configured(runner) and carrier_alive(home)
 
 
-def _adopt_delegations() -> None:
+def _adopt_delegations(only=None) -> None:
+    """Resume the background units the carrier handed off (only those of *only* when given)."""
     try:
         from tools.delegate_tool_handoff import resume_handed_off_delegations
-        resumed = resume_handed_off_delegations()
+        resumed = resume_handed_off_delegations() if only is None else resume_handed_off_delegations(only)
     except Exception:
         logger.warning("Could not resume the background delegations the carrier handed off", exc_info=True)
         return
@@ -220,6 +224,8 @@ class _Carry:
         # Their roster as last published to the next gateway (``_publish_subagents``), and when it was last read.
         self.roster = None
         self.roster_checked = 0.0
+        # The units already named to the next gateway as handed over (``_announce_handed_units``).
+        self.units_announced: set[str] = set()
 
 
 def _platform(turn) -> str:
@@ -885,6 +891,7 @@ async def _carry_turns(carry) -> None:
     last_log = 0.0
     while True:
         await _apply_controls(carry)
+        await _announce_handed_units(carry)
         _publish_subagents(carry)
         await _hand_off_processes_when_idle(carry)
         for turn in turn_boundary._turns(runner):
@@ -1023,6 +1030,23 @@ def _carried_turn(carry, session_id, generation=None):
     return None
 
 
+async def _announce_handed_units(carry) -> None:
+    """Name the background units that reached their step boundaries and were handed over since the last frame, once
+    the processes their subagents wait on were relayed to the next gateway: it resumes each of them at once. It
+    used to resume handed-over units only when the carrier had handed over every unit (``PROCESSES_HANDED``), so a
+    subagent that reached its boundary at once (one waiting on its process) sat in neither gateway for the carry."""
+    if getattr(carry, "events", None) is None:
+        return
+    from tools.async_delegation import handed_off_units
+    handed = handed_off_units() - carry.units_announced
+    if not handed:
+        return
+    carry.relay_checked = 0.0
+    await _relay_processes(carry)  # what the stopped subagents wait on is the next gateway's first
+    carry.units_announced |= handed
+    _write_frame(carry, {"type": UNITS_HANDED, "session_id": "", "delegation_ids": sorted(handed)})
+
+
 def _publish_subagents(carry) -> None:
     """Tell the next gateway which background subagents still run here, with their status, whenever that changes:
     their parent chats run there, and without it they listed no running subagent and spawned the work again."""
@@ -1082,6 +1106,8 @@ class _Remote:
         self.ending: dict[str, float] = {}
         self.prompts: dict[str, set] = {}
         self.reattach = False
+        # Units the carrier handed over during the carry, to resume here now (``UNITS_HANDED``).
+        self.units: set[str] = set()
 
     def session_turn(self, session_id, *, ending=False):
         for aid in (*self.open, *(self.ending if ending else ())):
@@ -1142,6 +1168,10 @@ async def _watch(remote: _Remote) -> None:
                 remote.reattach = False
                 await _reattach_processes(runner_of(remote))
                 _adopt_delegations()  # the processes they wait on are here now
+            if remote.units:
+                units, remote.units = remote.units, set()
+                await _reattach_processes(runner_of(remote))  # relayed before the frame was written
+                _adopt_delegations(units)
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 _relay_frames(remote)
@@ -1191,6 +1221,9 @@ def _relay_frames(remote: _Remote) -> None:
             continue
         if params.get("type") == SUBAGENTS:
             _mirror_subagents(remote, params.get("subagents"))
+            continue
+        if params.get("type") == UNITS_HANDED:
+            remote.units.update(i for i in params.get("delegation_ids") or () if isinstance(i, str))
             continue
         try:
             _relay_one(remote, params)

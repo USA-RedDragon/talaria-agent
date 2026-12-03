@@ -357,3 +357,17 @@ def test_delegation_ledger_two_profile_isolation(backend, scope_a, scope_b, cloc
     assert coord_a.claim_delivery(delegation_id=did, claim_id="a") is True
     assert (coord_a.get_delegation(delegation_id=did).state, coord_b.get_delegation(delegation_id=did).state) == ("completed", "error")
     assert coord_a.complete_delivery(delegation_id=did, claim_id="b") is False
+
+
+def test_claim_of_handed_off_units_can_be_limited_to_named_ones(backend, scope_a, clock):
+    """A carrying gateway hands its units over one by one: the next gateway claims those it was told of, and
+    the others (marked handed off while still carried) stay for the claim once the carry is over."""
+    coord = backend.open(scope_a).coordination
+    first, second = dispatch(coord, "d-first"), dispatch(coord, "d-second", at=NOW + 1)
+    coord.mark_delegations_handed_off(delegation_ids=[first, second], now=NOW)
+    later = OwnerStamp(pid=5151, started_at=888)
+    (claimed,) = coord.claim_handed_off_delegations(owner=later, now=NOW + 2,
+                                                    delegation_ids=[first, DelegationId("d-unknown")])
+    assert (claimed.delegation_id, claimed.owner_pid, claimed.state) == (first, 5151, "running")
+    assert coord.claim_handed_off_delegations(owner=later, now=NOW + 3, delegation_ids=[]) == ()
+    assert [r.delegation_id for r in coord.claim_handed_off_delegations(owner=later, now=NOW + 4)] == [second]

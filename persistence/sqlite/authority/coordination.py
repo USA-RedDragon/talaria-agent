@@ -750,13 +750,18 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         with translated():
             return self._ledger_write(_do)
 
-    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float,
+                                     delegation_ids: Optional[Sequence[DelegationId]] = None) -> tuple[InflightDelegation, ...]:
+        only = None if delegation_ids is None else {str(i) for i in delegation_ids}
+
         def _do(conn):
             rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id, parent_session_id,
                           dispatched_at, task_json, origin_session_id, result_json
                    FROM async_delegations WHERE state='handed_off' ORDER BY dispatched_at, delegation_id""").fetchall()
             claimed = []
             for row in rows:
+                if only is not None and row[0] not in only:
+                    continue
                 if conn.execute("""UPDATE async_delegations SET state='running', owner_pid=?, owner_started_at=?,
                        updated_at=? WHERE delegation_id=? AND state='handed_off'""",
                                 (owner.pid, owner.started_at, now, row[0])).rowcount:

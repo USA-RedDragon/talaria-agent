@@ -9,6 +9,7 @@ status, and forwards a steer or stop of one to the carrier.
 
 The two gateways share one process here, so each half registers its own side of the child in turn."""
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -127,7 +128,7 @@ def test_the_next_gateway_lists_a_carried_subagent_for_its_parent(tmp_path):
     from tui_gateway.methods_subagents import _live_work_owners
 
     _carry, _child, rows = _carried_rows(tmp_path)
-    remote, store = _relay_roster(tmp_path, rows)
+    _remote, store = _relay_roster(tmp_path, rows)
     parent = SimpleNamespace(session_id=PARENT_SID, persistence=None)
 
     # delegate_task(action='list') of the parent chat, running on the next gateway.
@@ -205,3 +206,47 @@ def test_the_carried_roster_is_dropped_once_the_carrier_exited(tmp_path):
     assert _list_payload(SimpleNamespace(session_id=PARENT_SID, persistence=None))["count"] == 1
     delegate_tool_carried.clear(str(remote.epoch))
     assert _list_payload(SimpleNamespace(session_id=PARENT_SID, persistence=None))["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_unit_the_carrier_handed_over_resumes_on_the_next_gateway_while_others_are_carried(tmp_path,
+                                                                                                  monkeypatch):
+    """A lane waiting on its process reaches its boundary at once; the slowest lane of the carry used to hold its
+    resume (and its process's wake) until every lane was handed over."""
+    import asyncio
+    import fcntl
+    from tools import async_delegation as ad
+
+    carry = _carrier(tmp_path)
+    monkeypatch.setattr(ad, "handed_off_units", lambda: {"deleg_fast"})
+    relays = []
+
+    async def relay(_carry):
+        relays.append(_carry)
+    monkeypatch.setattr(turn_carry, "_relay_processes", relay)
+    await turn_carry._announce_handed_units(carry)
+    await turn_carry._announce_handed_units(carry)
+    # Its processes went to the next gateway first; the frame names the unit once.
+    assert [f["delegation_ids"] for f in _frames(tmp_path, turn_carry.UNITS_HANDED)] == [["deleg_fast"]]
+    assert relays == [carry]
+
+    remote, _store = _next_gateway(tmp_path)
+    order = []
+
+    async def reattach(_runner):
+        order.append("reattach")
+    monkeypatch.setattr(turn_carry, "_reattach_processes", reattach)
+    monkeypatch.setattr(turn_carry, "_adopt_delegations", lambda only=None: order.append(sorted(only or ["*"])))
+    fd = os.open(turn_carry.lock_path(tmp_path), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # the carrier still runs the other units
+    try:
+        watch = asyncio.ensure_future(turn_carry._watch(remote))
+        for _ in range(200):
+            if order:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        assert order == ["reattach", ["deleg_fast"]]
+        watch.cancel()
+    finally:
+        os.close(fd)

@@ -346,12 +346,13 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
 
 
 # ── Next gateway: resume ────────────────────────────────────────────────────
-def resume_handed_off_delegations() -> int:
-    """Gateway start: run every unit the previous gateway handed off. With ``delegation.restart_handoff`` now off,
-    each unit is delivered at once with its unfinished children interrupted, as without a handoff."""
+def resume_handed_off_delegations(only=None) -> int:
+    """Gateway start: run every unit the previous gateway handed off (only those of ``only`` when given). With
+    ``delegation.restart_handoff`` now off, each unit is delivered at once with its unfinished children interrupted,
+    as without a handoff."""
     from tools.async_delegation import adopt_handed_off_delegations
     from tools.delegate_tool_config import _get_restart_handoff
-    return adopt_handed_off_delegations(_resume_unit if _get_restart_handoff() else _not_resumed)
+    return adopt_handed_off_delegations(_resume_unit if _get_restart_handoff() else _not_resumed, only=only)
 
 
 def _not_resumed(unit: dict) -> tuple:

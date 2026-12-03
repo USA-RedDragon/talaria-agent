@@ -44,7 +44,7 @@ def _next_gateway(monkeypatch, owner, tmp_path):
         log.append("reattach")
     monkeypatch.setattr(turn_carry, "_reattach_processes", reattach)
     import tools.delegate_tool_handoff as handoff
-    monkeypatch.setattr(handoff, "resume_handed_off_delegations", lambda: log.append("adopt") or 1)
+    monkeypatch.setattr(handoff, "resume_handed_off_delegations", lambda only=None: log.append("adopt") or 1)
     nxt = _NextAuthority(owner.persistence)
     remote = turn_carry._Remote(owner.runner, nxt, turn_carry_record(owner.persistence), tmp_path)
     nxt._turn_carrier = remote

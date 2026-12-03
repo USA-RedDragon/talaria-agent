@@ -233,8 +233,11 @@ class DelegationLedger:
         row.update(state="handed_off", updated_at=now, task=task, result={"results": _json_value(kept), "partial": True})
         return True
 
-    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float) -> tuple[InflightDelegation, ...]:
-        rows = sorted((row for row in self._ledger().values() if row["state"] == "handed_off"),
+    def claim_handed_off_delegations(self, *, owner: OwnerStamp, now: float,
+                                     delegation_ids=None) -> tuple[InflightDelegation, ...]:
+        only = None if delegation_ids is None else {str(i) for i in delegation_ids}
+        rows = sorted((row for row in self._ledger().values() if row["state"] == "handed_off"
+                       and (only is None or row["delegation_id"] in only)),
                       key=lambda row: (row["dispatched_at"], row["delegation_id"]))
         for row in rows:
             row.update(state="running", owner_pid=owner.pid, owner_birth=owner.started_at, updated_at=now)

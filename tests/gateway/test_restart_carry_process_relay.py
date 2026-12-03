@@ -79,7 +79,7 @@ def _watch(monkeypatch, owner, tmp_path, nxt):
         reattached.append(await asyncio.to_thread(nxt.recover_from_checkpoint))
     monkeypatch.setattr(turn_carry, "_reattach_processes", reattach)
     import tools.delegate_tool_handoff as dth
-    monkeypatch.setattr(dth, "resume_handed_off_delegations", lambda: 0)
+    monkeypatch.setattr(dth, "resume_handed_off_delegations", lambda only=None: 0)
     authority = _NextAuthority(owner.persistence)
     remote = turn_carry._Remote(owner.runner, authority, turn_carry_record(owner.persistence), tmp_path)
     authority._turn_carrier = remote

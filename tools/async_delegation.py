@@ -20,7 +20,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
 from persistence.authority.coordination import (
@@ -1530,8 +1530,17 @@ def _handoff_fallback_result(record: dict[str, Any], kept: dict, error: str) -> 
                                         "api_calls": 0, "duration_seconds": 0} for i in indexes]}
 
 
-def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple]) -> int:
-    """Gateway start: claim this home's ``handed_off`` units and run each as a live unit of this process.
+def handed_off_units() -> set[str]:
+    """The per-turn carry: the units this process carried to their step boundaries and handed over since (recorded as
+    handed off), while it may still carry others. The next gateway resumes each of these at once."""
+    with _records_lock:
+        return {i for i, r in _records.items() if r.get("_handoff") and r.get("_handoff_boundary")
+                and (r.get("status") == "handed_off" or r.get("_handed_unsettled"))}
+
+
+def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple], only: Optional[Iterable[str]] = None) -> int:
+    """Gateway start: claim this home's ``handed_off`` units (only those of ``only`` when given: what a carrying
+    gateway handed over so far, while it still carries the others) and run each as a live unit of this process.
 
     ``make_runner(unit)`` receives the unit's record fields plus ``kept`` (task_index -> entry of a child that
     already finished) and returns ``(runner, interrupt_fn, progress_fn, handoff_fn)``. The runner's combined result
@@ -1548,8 +1557,10 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple]) -> int:
     from persistence.authority.coordination import OwnerStamp
     now = time.time()
     with _DB_LOCK, _ledger() as store:
+        from persistence import DelegationId
         claimed = store.coordination.claim_handed_off_delegations(
-            owner=OwnerStamp(pid=os.getpid(), started_at=owner_started_at), now=now)
+            owner=OwnerStamp(pid=os.getpid(), started_at=owner_started_at), now=now,
+            delegation_ids=None if only is None else [DelegationId(i) for i in only])
     for row in claimed:
         delegation_id, session_key, origin_ui, parent_id = (row.delegation_id, row.origin_session,
                                                              row.origin_ui_session_id, row.parent_session_id)

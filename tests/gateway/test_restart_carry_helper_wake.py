@@ -388,7 +388,8 @@ def _watching_next_gateway(monkeypatch, owner, tmp_path):
     async def reattach(_runner):
         log.append(("reattach", time.monotonic()))
     monkeypatch.setattr(turn_carry, "_reattach_processes", reattach)
-    monkeypatch.setattr(handoff, "resume_handed_off_delegations", lambda: log.append(("adopt", time.monotonic())) or 1)
+    monkeypatch.setattr(handoff, "resume_handed_off_delegations",
+                        lambda only=None: log.append(("adopt", time.monotonic())) or 1)
     nxt = _NextAuthority(owner.persistence)
     remote = turn_carry._Remote(owner.runner, nxt, turn_carry_record(owner.persistence), tmp_path)
     nxt._turn_carrier = remote
