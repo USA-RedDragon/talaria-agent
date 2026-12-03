@@ -231,20 +231,43 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
 
 # ── In-tree catalog ──────────────────────────────────────────────────────────
 
+# Parsed in-tree catalogs by directory: ``(signature, entries)``. Parsing every entry costs seconds (thousands
+# of YAML files), and the gateway start's catalog platform recovery reads it after a standby took the profile.
+_catalog_parse_cache: dict[str, tuple[tuple, tuple[PluginCatalogEntry, ...]]] = {}
+_CATALOG_PARSE_CACHE_DIRS = 4
+
+
+def _catalog_signature(paths: list[Path]) -> Optional[tuple]:
+    """Name, size, mtime and inode of every entry file: any edit, addition or removal changes it."""
+    try:
+        return tuple((p.name, st.st_size, st.st_mtime_ns, st.st_ino) for p in paths for st in (p.stat(),))
+    except OSError:
+        return None
+
+
 def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
-    Malformed entries are skipped with a warning — never raises."""
+    Malformed entries are skipped with a warning — never raises. Parsed once per process while no entry
+    file changes (a standby gateway parses it before it takes the profile over)."""
     root = catalog_dir or get_catalog_dir()
     if not root.is_dir():
         return []
+    paths = [path for path in sorted(root.glob("*.yaml")) if path.name != "removed.yaml"]
+    key, signature = str(root), _catalog_signature(paths)
+    cached = _catalog_parse_cache.get(key)
+    if signature is not None and cached is not None and cached[0] == signature:
+        return list(cached[1])
     entries = []
-    for path in sorted(root.glob("*.yaml")):
-        if path.name == "removed.yaml":
-            continue
+    for path in paths:
         data = _read_yaml(path)
         entry = entry_from_mapping(data, str(path)) if data is not None else None
         if entry is not None:
             entries.append(entry)
+    if signature is not None:
+        _catalog_parse_cache.pop(key, None)
+        while len(_catalog_parse_cache) >= _CATALOG_PARSE_CACHE_DIRS:
+            _catalog_parse_cache.pop(next(iter(_catalog_parse_cache)))
+        _catalog_parse_cache[key] = (signature, tuple(entries))
     return entries
 
 

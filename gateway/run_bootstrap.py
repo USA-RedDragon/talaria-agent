@@ -792,9 +792,13 @@ def _prewarm_listener_server() -> None:
 
 
 def _prewarm_read_caches(config) -> None:
-    """Fill the caches of bundled files the boot after the lock fills anyway: the platform
+    """Fill the caches of bundled files the boot after the lock fills anyway: the in-tree plugin catalog
+    (the start's catalog platform recovery reads every entry, seconds of YAML) and the platform
     access-policy manifests (the startup policy check itself, which only reads). Nothing read from the
     profile is cached here: the gateway that owns it may still change it."""
+    from hermes_cli.plugin_catalog import in_tree_catalog_time, load_catalog
+    load_catalog()
+    in_tree_catalog_time()
     if config is not None:
         from gateway.run import _own_policy_open_startup_violation
         _own_policy_open_startup_violation(config)
