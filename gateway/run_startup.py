@@ -918,6 +918,8 @@ class GatewayStartupMixin:
             self._gateway_loop = asyncio.get_running_loop()
         except RuntimeError:
             self._gateway_loop = None
+        from gateway import switch_interval
+        switch_interval.apply()
         if self._gateway_loop is not None:
             self._start_loop_liveness_guards(self._gateway_loop)
             with _log_suppressed(logging.DEBUG, "Failed to start gateway stall watchdog", exc_info=True):
