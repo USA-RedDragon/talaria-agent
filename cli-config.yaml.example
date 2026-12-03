@@ -1516,6 +1516,13 @@ gateway:
   # (two containers on one volume, each with its own PID namespace).
   # 0 keeps the immediate exit.
   # runtime_lock_wait_seconds: 0
+  # With the wait: a name (or list) resolving to the addresses of the pods that
+  # are ready, such as a headless Kubernetes Service. A standby in its own
+  # network namespace then opens the listener and API ports once warm and
+  # relays every connection to the gateway that owns the profile, so its pod is
+  # ready while it waits (a rolling update with maxUnavailable 0). Empty opens
+  # no port until the takeover.
+  # standby_relay_peers: hermes-peers
 
   # Most events each chat keeps for clients that reconnect (session.events.since).
   # A long reply streams thousands of small deltas, so 512 hold only its last few

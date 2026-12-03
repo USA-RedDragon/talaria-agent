@@ -156,6 +156,12 @@ def coerce_systemd_watchdog_seconds(
     return parsed
 
 
+def _name_list(value: Any) -> list[str]:
+    """A name or a list of names, stripped, empty ones dropped."""
+    values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return [str(item).strip() for item in values if item is not None and str(item).strip()]
+
+
 def _coerce_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -661,6 +667,11 @@ class GatewayConfig:
     # A gateway that finds its profile owned by another gateway waits up to this long for it to exit,
     # after warming up, instead of exiting 1: a standby for rolling updates on a shared volume. 0 = off.
     runtime_lock_wait_seconds: float = 0.0
+    # With runtime_lock_wait_seconds: names (a headless Service of the pods that are ready) whose addresses include
+    # the active gateway's. A standby in its own network namespace then opens the listener's and the API server's
+    # ports once warm and relays every connection to the active gateway, so its pod is ready while it waits
+    # (gateway.standby_relay). Empty = the standby opens no port until it took over.
+    standby_relay_peers: list = field(default_factory=list)
     # SIGTERM from a supervisor takes the graceful restart path (as SIGUSR1 does) instead of the
     # stop drain: approvals and clarify stay answerable and new input is kept for the next owner.
     sigterm_restart_wait: bool = False
@@ -780,7 +791,8 @@ class GatewayConfig:
         "stt_echo_transcripts", "group_sessions_per_user", "thread_sessions_per_user",
         "max_concurrent_sessions", "multiplex_profiles",
         "on_all_adapters_down",
-        "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "sigterm_restart_wait",
+        "room_link_url", "systemd_watchdog_seconds", "runtime_lock_wait_seconds", "standby_relay_peers",
+        "sigterm_restart_wait",
         "restart_wait_plugin_sockets", "restart_agent_cleanup_seconds",
         "restart_wait_delegations", "restart_listener_handover", "listener_start_hold_seconds",
         "restart_listener_relay_seconds", "restart_listener_hold_seconds", "stop_trace",
@@ -922,6 +934,7 @@ class GatewayConfig:
             room_link_url=room_link_url if isinstance(room_link_url, str) else None,
             systemd_watchdog_seconds=systemd_watchdog_seconds,
             runtime_lock_wait_seconds=bounded_float("runtime_lock_wait_seconds", 0.0, 0.0, 86400.0),
+            standby_relay_peers=_name_list(pick("standby_relay_peers")),
             sigterm_restart_wait=_coerce_bool(pick("sigterm_restart_wait"), False),
             restart_agent_cleanup_seconds=bounded_float("restart_agent_cleanup_seconds", 0.0, 0.0, 3600.0),
             restart_wait_delegations=_coerce_bool(pick("restart_wait_delegations"), False),

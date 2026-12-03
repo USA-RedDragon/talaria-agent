@@ -848,8 +848,10 @@ def _prebind_api_listener(config) -> None:
     """``gateway.restart_turn_handoff_per_turn``: a standby in its own network namespace (the next pod) opens the API
     server's port now, so the gateway it replaces can relay API connections to it from the takeover on, and they
     wait in the backlog until the API server serves them instead of being refused or dropped meanwhile. In the
-    same namespace the port is taken and nothing is opened."""
-    if config is None or not getattr(config, "restart_turn_handoff_per_turn", False):
+    same namespace the port is taken and nothing is opened. ``gateway.standby_relay_peers`` opens it too: the
+    standby relays it to the active gateway until it took over (``gateway.standby_relay``)."""
+    if config is None or not (getattr(config, "restart_turn_handoff_per_turn", False)
+                              or getattr(config, "standby_relay_peers", None)):
         return
     try:
         from gateway.config import Platform
@@ -873,6 +875,48 @@ def _standby_api_record(listener) -> Optional[dict]:
     for (_host, port) in list(tcp_site._prebound):
         return {"host": listener["host"], "port": port, "netns": listener["netns"]}
     return None
+
+
+async def _start_standby_relay(config, home):
+    """``gateway.standby_relay_peers``: open the gateway listener's port and relay it, and the API port the
+    standby opened, to the active gateway while this one waits (``gateway.standby_relay``). None without the key,
+    or in the active gateway's own network namespace, where its listener holds the port."""
+    peers = list(getattr(config, "standby_relay_peers", None) or [])
+    if not peers:
+        return None
+    from gateway import standby_relay
+    from gateway.platforms import tcp_site
+    from gateway.runtime_ownership import canonical_home
+    from gateway.status import is_gateway_runtime_lock_active
+    from gateway.webapp_listener import listener_plan
+    try:
+        host, port, _webapp, _reason = listener_plan(home)
+    except Exception:
+        logger.debug("Standby relay: no listener address", exc_info=True)
+        return None
+    if not port:
+        return None
+    sock = standby_relay.open_listener_socket(host, port)
+    if sock is None:
+        logger.info("Standby relay: %s:%s is taken here; the standby opens no port", host, port)
+        return None
+    listeners = {int(port): sock}
+    for (_host, api_port), api_sock in list(tcp_site._prebound.items()):
+        listeners.setdefault(int(api_port), api_sock)
+    lock = canonical_home(home) / "gateway.lock"
+    relay = standby_relay.StandbyRelay(
+        standby_relay.dns_peers(peers), health_port=int(port),
+        peer_ports={own: standby_relay.peer_port(own) for own in listeners},
+        owner_gone=lambda: not is_gateway_runtime_lock_active(lock), local_host=standby_relay.dial_host(host))
+    try:
+        await relay.start(listeners)
+    except OSError:
+        logger.warning("Standby relay could not start", exc_info=True)
+        await relay.aclose()
+        standby_relay.close_listener_sockets()
+        return None
+    logger.info("Standby relays ports %s to the active gateway (peers %s)", sorted(listeners), ", ".join(peers))
+    return relay
 
 
 def _host_lock_held_by_predecessor(home) -> bool:
@@ -983,6 +1027,7 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, con
     marker = launch_home / STANDBY_MARKER
     waited = False
     touched = 0.0
+    relay = None
     try:
         while True:
             try:
@@ -995,6 +1040,9 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, con
                 return None
             if not waited:
                 logger.info("Another gateway owns %s; waiting up to %.0fs for it to exit", launch_home, wait_s)
+                # Warm: serve this pod's ports through the active gateway (ready from now on), then tell the
+                # gateway being replaced that its successor waits.
+                relay = await _start_standby_relay(config, launch_home)
                 _write_standby_marker(marker)
                 waited = True
                 touched = time.monotonic()
@@ -1003,6 +1051,10 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, con
                 touched = time.monotonic()
             kick_startup_watchdog()  # an idle wait, not a stalled boot
             await asyncio.sleep(RUNTIME_LOCK_POLL_S)
+        if relay is not None:
+            # The profile is ours: what arrives now waits for this gateway's own listener (the one being
+            # replaced relays to it from its release on, so relaying there would loop).
+            relay.take_over()
         while _host_lock_held_by_predecessor(launch_home) and time.monotonic() < deadline:
             waited = True
             if time.monotonic() - touched >= STANDBY_MARKER_REFRESH_S:
@@ -1012,6 +1064,13 @@ async def _start_gateway_wait_for_runtime_lock(profile_homes, wait_s: float, con
     finally:
         if waited:
             marker.unlink(missing_ok=True)
+        if relay is not None and not relay.taken_over:
+            # Gave up: the boot refuses; nobody will serve the ports this standby opened.
+            await relay.aclose()
+            from gateway import standby_relay
+            from gateway.platforms import tcp_site
+            standby_relay.close_listener_sockets()
+            tcp_site.close_prebound()
     if not waited:
         return None
     _remove_predecessor_pid_file()
@@ -1118,6 +1177,10 @@ async def _start_gateway_listener_and_runner(
     # A client's own idle-exit gateway (TUI, chat -q) has that client waiting on a hard start budget
     # (Ink's is 30 s), and the boot race the address wait covers is a supervised unit's.
     await start_gateway_runtime_api(runner, address_wait=0.0 if idle_exit else WEBAPP_ADDRESS_WAIT_SECONDS)
+    # A port a standby opened that the listener did not take (it fell back to another address) would hold
+    # its clients in the backlog forever: closed, they are refused and retry elsewhere.
+    from gateway.standby_relay import close_listener_sockets
+    close_listener_sockets()
     if startup_should_abort(runner):
         try:
             await abort_startup_if_shutdown_requested(runner, check=False)

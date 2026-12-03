@@ -785,6 +785,29 @@ When the wait runs out it exits as before. Set the wait above the old
 gateway's drain (`agent.restart_drain_timeout`) plus its shutdown. The default
 `0` keeps the immediate exit.
 
+A standby opens no port, so its pod is not ready while it waits, and a
+Kubernetes Deployment with `maxUnavailable: 0` (which stops the old pod only once
+the new one is ready) would wait forever. Name a headless Service of the ready
+pods to have the standby serve its pod's ports through the gateway that owns the
+profile:
+
+```yaml title="~/.hermes/config.yaml"
+gateway:
+  runtime_lock_wait_seconds: 700
+  standby_relay_peers: hermes-peers.hermes.svc.cluster.local
+```
+
+Once warm, the standby opens the listener's port (and the API server's) and
+relays every connection, byte for byte, to the active gateway: the address of
+the Service, other than its own, whose `/api/health` answers 200 to a probe
+that standbys refuse. Its `/api/health` is the active gateway's answer, and 503
+while it reaches none, so the pod is ready exactly while it is warm and the
+active gateway serves. A request that finds no active gateway waits up to 30
+seconds for one or for the takeover. At the takeover the standby stops
+accepting and its own listener serves the same sockets; connections relayed
+before then end as the old gateway ends its own. The active gateway needs no
+setting of its own for this.
+
 A supervisor stops the old gateway with `SIGTERM`, which drains: new work is
 refused and a pending approval can no longer be answered. To have `SIGTERM`
 restart gracefully instead, as `SIGUSR1` does, set:

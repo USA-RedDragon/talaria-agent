@@ -298,16 +298,23 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     # Lifespan off: the dashboard's own lifespan runs when it is mounted (GatewayDashboardMount).
     config, server = build_listener_server(mount, host, port, auth_required=state.auth_required,
                                            timeout_graceful_shutdown=5, lifespan="off")
-    family, kind, proto, _, address = socket.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM,
-    )[0]
-    listener = _listener_socket(family, kind, proto, port,
-                                dual_stack=family == socket.AF_INET6 and address[0] == "::")
+    from gateway.standby_relay import take_listener_socket
+    # A standby that relayed this port to the gateway it replaced (gateway.standby_relay) opened it already;
+    # what arrived since the takeover waits in its backlog.
+    listener = take_listener_socket(host, port) if port else None
+    prebound = listener is not None
+    if listener is None:
+        family, kind, proto, _, address = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM,
+        )[0]
+        listener = _listener_socket(family, kind, proto, port,
+                                    dual_stack=family == socket.AF_INET6 and address[0] == "::")
     _ACTIVE_RUNNER = runner
     companion = None
     try:
-        _bind_primary(listener, address, state.loopback_companion)
-        if port:
+        if not prebound:
+            _bind_primary(listener, address, state.loopback_companion)
+        if port and not prebound:
             # Under SO_REUSEADDR another socket may bind a fixed port too, and the first to listen
             # owns it. Listening now settles that before the dashboard mounts, so a lost race falls
             # back at once instead of after the mount is up.
