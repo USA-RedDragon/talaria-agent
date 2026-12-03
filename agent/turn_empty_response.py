@@ -34,10 +34,6 @@ _MACHINERY_DISPLAY_KINDS = frozenset({"internal_notification", "process_complete
 # Loop exit stamped when a machinery turn ends with the model adding nothing.
 NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
 
-# Assistant row persisted for that exit: the same marker a deliberate no-reply on a human
-# turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
-MACHINERY_NO_REPLY_ROW = "[SILENT]"
-
 
 def _latest_user_display_kind(messages: list[dict[str, Any]]) -> str | None:
     for msg in reversed(messages):
@@ -260,10 +256,11 @@ def _machinery_quiet_exit(agent: Any, assistant_message: Any, finish_reason: str
     # Close the turn in the transcript. The finalizer appends an assistant row only for a
     # non-empty final, and a user row left unanswered makes the next pre-call repair merge
     # the following human prompt into the notice (text and display_kind both lost). The
-    # row carries the marker a deliberate no-reply already persists on human turns, so the
-    # gateway keeps treating it as silence and the wire keeps alternating.
+    # row is empty (flagged ``_quiet_end``, as a wake's quiet end is) so no client has text to
+    # paint and the wire keeps alternating; a marker string here showed as a bubble.
     assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
-    assistant_msg["content"] = MACHINERY_NO_REPLY_ROW
+    assistant_msg["content"] = ""
+    assistant_msg["_quiet_end"] = True
     append_message(messages, assistant_msg)
     return True
 

@@ -277,10 +277,11 @@ class TestNotificationQuietExit:
         verdict = _recover(agent, messages)
         assert verdict.action == "break"
         assert verdict.turn_exit_reason == ter.NOTIFICATION_NO_REPLY_EXIT
-        # One closing assistant row, the same marker a deliberate no-reply leaves on a human
-        # turn; never the "(empty)" failure sentinel.
+        # One closing assistant row with no text (the hub renders stored text, so a marker here
+        # showed as a bubble); never the "(empty)" failure sentinel.
         assert [m["role"] for m in messages] == ["user", "assistant"]
-        assert messages[-1]["content"] == ter.MACHINERY_NO_REPLY_ROW == "[SILENT]"
+        assert messages[-1]["content"] == ""
+        assert messages[-1]["_quiet_end"] is True
         assert not messages[-1].get("_empty_terminal_sentinel")
         assert not messages[-1].get("_empty_recovery_synthetic")
 

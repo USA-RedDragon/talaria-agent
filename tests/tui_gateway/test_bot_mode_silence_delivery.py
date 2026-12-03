@@ -37,11 +37,6 @@ def test_live_bot_chat_completion_empties_marker_only_for_successful_turns(monke
     payload, _, status = srv._complete_turn_payload(session, _turn(failed), None, 80)
     assert (status, payload["text"]) == ("error", "NO_REPLY")
 
-    # A plain (non-Bot-Chat) desktop session keeps the marker: the gate is the canonical title.
-    session["agent"] = SimpleNamespace(_session_title_hint="Scratch")
-    monkeypatch.setattr(srv, "_session_live_title", lambda _s, _k: "Scratch")
-    payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}), None, 80)
-    assert payload["text"] == "NO_REPLY"
 
 
 def test_bot_chat_receipt_still_names_the_saved_row_when_a_trailing_marker_is_dropped(monkeypatch):

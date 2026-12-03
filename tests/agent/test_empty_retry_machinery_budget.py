@@ -113,4 +113,3 @@ class TestMachineryKindsMirrorGateway:
         # The gateway recognizes the exit by this string and the persisted row by this
         # marker; both are mirrored on the agent side because agent/ cannot import gateway/.
         assert ter.NOTIFICATION_NO_REPLY_EXIT == gateway_filters.NOTIFICATION_NO_REPLY_EXIT
-        assert ter.MACHINERY_NO_REPLY_ROW in gateway_filters.LIVE_GATEWAY_SILENT_MARKERS
