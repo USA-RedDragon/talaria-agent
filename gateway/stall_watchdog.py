@@ -9,14 +9,13 @@ in flight per method. No local variables, arguments, message text or environment
 recovers, the report gets one last line with the stall's length.
 
 At most one report per 60 s is written and the newest 50 are kept. SIGUSR2 also dumps all thread stacks
-(faulthandler) to ``stalls/sigusr2.txt``; that file is appended to and never pruned.
+(gateway/stack_dump.py) to ``stalls/sigusr2.txt``; that file is appended to and never pruned.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import faulthandler
 import logging
 import os
 import re
@@ -41,7 +40,6 @@ _NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 _inflight_lock = threading.Lock()
 _inflight: dict[str, int] = {}
-_sigusr2_file: Any = None
 
 
 @contextlib.contextmanager
@@ -261,21 +259,14 @@ class StallWatchdog:
 
 
 def _register_sigusr2(directory: Path) -> None:
-    global _sigusr2_file
-    sig = getattr(signal, "SIGUSR2", None)
-    if sig is None or not hasattr(faulthandler, "register"):
+    """SIGUSR2 dumps go to ``<directory>/sigusr2.txt``, rendered by gateway/stack_dump.py."""
+    if getattr(signal, "SIGUSR2", None) is None:
         return
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        new = open(directory / "sigusr2.txt", "a", encoding="utf-8")  # windows-footgun: ok (append dump target)
-        faulthandler.register(sig, file=new, all_threads=True, chain=False)
+        from gateway import stack_dump
+        stack_dump.install(directory / "sigusr2.txt")
     except Exception:
         logger.debug("stall watchdog could not register SIGUSR2", exc_info=True)
-        return
-    old, _sigusr2_file = _sigusr2_file, new
-    if old is not None:
-        with contextlib.suppress(Exception):
-            old.close()
 
 
 def _setting(name: str, default: Any) -> Any:

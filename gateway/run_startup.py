@@ -882,12 +882,16 @@ class GatewayStartupMixin:
             if _bg is not None:
                 self._track_task_in(_bg, task)
 
-    def _open_faulthandler_log(self):
-        """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""
+    def _faulthandler_log_path(self) -> str:
+        """``<log_dir>/gateway_faulthandler.log``, creating the directory."""
         from gateway.run import get_hermes_home
         log_dir = getattr(self.config, "log_dir", None) or os.path.join(str(get_hermes_home()), "logs")
         os.makedirs(log_dir, exist_ok=True)
-        return open(os.path.join(log_dir, "gateway_faulthandler.log"), "a", encoding="utf-8")  # windows-footgun: ok (append log writer, not a read)
+        return os.path.join(log_dir, "gateway_faulthandler.log")
+
+    def _open_faulthandler_log(self):
+        """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""
+        return open(self._faulthandler_log_path(), "a", encoding="utf-8")  # windows-footgun: ok (append log writer, not a read)
 
     def _start_install_faulthandler(self) -> None:
         """Enable faulthandler (stderr or a log file) plus the SIGUSR2 stack-dump hook."""
@@ -900,15 +904,13 @@ class GatewayStartupMixin:
         except (RuntimeError, ValueError, OSError):
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
                 faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
-        # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
-        # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
-        # dumps the stacks and then kills the gateway the operator was trying to inspect.
-        _sigusr2 = getattr(signal, "SIGUSR2", None)
-        if _sigusr2 is not None and hasattr(faulthandler, "register"):
-            with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
-                faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
-                )
+        # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only. Rendered in
+        # Python on a dumper thread (gateway/stack_dump.py), not faulthandler.register: its dump walks
+        # thread states in signal context and segfaulted the gateway when a thread exited mid-walk.
+        if getattr(signal, "SIGUSR2", None) is not None:
+            with _log_suppressed(logging.DEBUG, "Could not set up the SIGUSR2 stack dump", exc_info=True):
+                from gateway import stack_dump
+                stack_dump.install(self._faulthandler_log_path())
 
     async def _start_log_startup_environment(self) -> None:
         """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""

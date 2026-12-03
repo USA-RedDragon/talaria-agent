@@ -362,6 +362,7 @@ tests/gateway/test_exec_approval_source_choice.py
 tests/gateway/test_exec_approval_template.py
 tests/gateway/test_execute_claimed_cancel_stamp.py
 tests/gateway/test_failure_writer_ownership.py
+tests/gateway/test_faulthandler_no_stderr.py
 tests/gateway/test_feishu_approval_buttons.py
 tests/gateway/test_follow_profile_followups.py
 tests/gateway/test_gateway_command_line_matcher.py
@@ -561,6 +562,7 @@ tests/gateway/test_shutdown_kill_off_loop.py
 tests/gateway/test_sibling_attach_while_profile_starting.py
 tests/gateway/test_sibling_server_request_response.py
 tests/gateway/test_sigterm_restart_wait.py
+tests/gateway/test_sigusr2_dump_thread_churn.py
 tests/gateway/test_simplex_plugin.py
 tests/gateway/test_skip_context_files_wiring.py
 tests/gateway/test_slack_approval_buttons.py

@@ -274,8 +274,8 @@ def test_sigusr2_dumps_all_threads_into_the_stalls_folder(tmp_path):
     dump = tmp_path / "logs" / "stalls" / "sigusr2.txt"
     assert dump.exists()
     assert "most recent call first" in dump.read_text(encoding="utf-8")
-    faulthandler_off = __import__("faulthandler")
-    faulthandler_off.unregister(signal.SIGUSR2)
+    from gateway import stack_dump
+    stack_dump.uninstall()
 
 
 def test_stopped_watchdog_thread_exits(tmp_path):
