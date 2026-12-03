@@ -14,6 +14,14 @@ GATEWAY_SWITCH_INTERVAL_S = 0.001
 
 
 def apply() -> None:
-    """Shorten the interpreter's switch interval to ``GATEWAY_SWITCH_INTERVAL_S``; a shorter one stays."""
-    if sys.getswitchinterval() > GATEWAY_SWITCH_INTERVAL_S:
-        sys.setswitchinterval(GATEWAY_SWITCH_INTERVAL_S)
+    """Shorten the interpreter's switch interval to ``GATEWAY_SWITCH_INTERVAL_S``; a shorter one stays. A background
+    MCP discovery running now (which lowers it while it runs) restores this one when it ends, not its own."""
+    from hermes_cli.mcp_startup import set_baseline_switch_interval
+    if sys.getswitchinterval() < GATEWAY_SWITCH_INTERVAL_S and not _discovery_active():
+        return
+    set_baseline_switch_interval(GATEWAY_SWITCH_INTERVAL_S)
+
+
+def _discovery_active() -> bool:
+    from hermes_cli.mcp_startup import _DISCOVERY_SWITCH_INTERVAL_S
+    return sys.getswitchinterval() == _DISCOVERY_SWITCH_INTERVAL_S

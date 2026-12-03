@@ -2,6 +2,7 @@
 operator can read how long session.list and friends take on a busy gateway from gateway.log alone."""
 import inspect
 import logging
+import sys
 
 from gateway import rpc_latency
 
@@ -135,4 +136,4 @@ def test_summary_window_gives_each_shapes_mean_stages(monkeypatch, caplog):
         clock[0] += rpc_latency.SUMMARY_EVERY_S + 1
         rpc_latency.record("prompt.submit", 0.001)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("rpc stages")]
-    assert lines == ["rpc stages (last 301s): session.list[picker,scope=stored,limit=200] n=2 run:20,cpu:10,rows:800"], lines
+    assert lines == [f"rpc stages (last 301s, switch {sys.getswitchinterval() * 1000:g}ms): session.list[picker,scope=stored,limit=200] n=2 run:20,cpu:10,rows:800"], lines

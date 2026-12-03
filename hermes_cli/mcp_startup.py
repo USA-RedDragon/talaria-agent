@@ -183,6 +183,20 @@ def _resolve_discovery_timeout(explicit: float | None, *, single_query: bool = F
 _DISCOVERY_SWITCH_INTERVAL_S = 0.0005
 
 
+# The interval the process keeps outside discovery when one was set while discovery ran
+# (``set_baseline_switch_interval``); None: the one discovery found on entry.
+_baseline_switch_interval: float | None = None
+
+
+def set_baseline_switch_interval(seconds: float) -> None:
+    """Make *seconds* the process's switch interval, now and after a discovery running meanwhile ends (which
+    would otherwise restore the interval it found on entry)."""
+    global _baseline_switch_interval
+    _baseline_switch_interval = seconds
+    if sys.getswitchinterval() > seconds:
+        sys.setswitchinterval(seconds)
+
+
 @contextmanager
 def _discovery_gil_budget() -> Iterator[None]:
     """Temporarily lower the interpreter switch interval so discovery's CPU work can't
@@ -192,7 +206,7 @@ def _discovery_gil_budget() -> Iterator[None]:
     try:
         yield
     finally:
-        sys.setswitchinterval(prev)
+        sys.setswitchinterval(prev if _baseline_switch_interval is None else _baseline_switch_interval)
 
 
 def _discover_mcp_tools_without_interactive_oauth() -> None:

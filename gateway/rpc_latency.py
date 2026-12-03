@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import logging
 import math
+import sys
 import threading
 import time
 from typing import Iterator
@@ -143,7 +144,9 @@ def record(method: str, seconds: float, params: object = None, stages: dict[str,
     if flushed:
         logger.info("rpc latency (last %.0fs): %s", elapsed, _summary(flushed))
     if stage_sums:
-        logger.info("rpc stages (last %.0fs): %s", elapsed, _stage_summary(stage_sums))
+        # The GIL switch interval bounds each wait for the GIL back (gateway/switch_interval.py).
+        logger.info("rpc stages (last %.0fs, switch %gms): %s", elapsed, sys.getswitchinterval() * 1000,
+                    _stage_summary(stage_sums))
     if seconds >= SLOW_S or (stages and seconds >= STAGES_S):
         detail = shape(params)
         noted = ",".join(f"{stage}:{_shown(spent)}" for stage, spent in (stages or {}).items())
