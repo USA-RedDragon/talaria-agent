@@ -519,6 +519,9 @@ class SessionQuery:
     local_created_sources: Optional[tuple[str, ...]] = None
     #: Only rows in this workspace (``hermes -c``'s rule): the git repo root equals it, or a row without one has its cwd at or under it.
     workspace_key: Optional[str] = None
+    #: False: each entry's ``preview`` is left empty, for a caller that reads the previews of the rows it keeps
+    #: (the first-message scan is most of a listing's cost).
+    previews: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Protocol, runtime_checkable
@@ -196,11 +196,12 @@ class LocalLineage:
 @dataclass(frozen=True, slots=True)
 class ListingMarks:
     """What a stored listing judges a batch of rows by, read at once (``listing_marks``): an opaque version of each
-    owner's stored receipt (``receipts``) and legacy binding (``legacy``), equal exactly when the stored value is;
+    owner's stored receipt (``receipts``) and legacy binding (``legacy``): its length and keyed 64-bit hash, equal when
+    the stored value is (a collision is a 2**-64 chance);
     the owners with a pending admission; the trashed ids; the ids with a compression chain step."""
 
-    receipts: Mapping[SessionId, str]
-    legacy: Mapping[SessionId, str]
+    receipts: Mapping[SessionId, Hashable]
+    legacy: Mapping[SessionId, Hashable]
     pending: frozenset[SessionId]
     trashed: frozenset[SessionId]
     stepped: frozenset[SessionId]

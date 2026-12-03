@@ -8,7 +8,6 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 ``hand_off_conversations``) are the gateway family's.
 """
 
-import hashlib
 import json
 import time
 
@@ -130,35 +129,28 @@ def local_receipt(holder, session_id):
         raise AuthorityRefusal('storage_unavailable') from exc
 
 
-# hashlib lets go of the GIL for a buffer this long or longer; on a busy gateway each hand-off waits a switch interval.
-_HASH_CHUNK = 2047
-
-
-def _stored_version(text):
-    """An opaque version of a stored text: its 128-bit digest, so a page of 30 KB receipts is compared without
-    keeping them. Hashed in chunks that keep the GIL."""
-    data = memoryview(text.encode('utf-8', 'surrogatepass'))
-    digest = hashlib.blake2b(digest_size=16)
-    for start in range(0, len(data), _HASH_CHUNK):
-        digest.update(data[start:start + _HASH_CHUNK])
-    return digest.hexdigest()
+def _stored_version(data):
+    """An opaque version of a stored value (its UTF-8 bytes): length and hash, so a page of 30 KB receipts is
+    compared without keeping them. The builtin hash keeps the GIL and is keyed per process, as the verdicts
+    these versions key are."""
+    return len(data), hash(data)
 
 
 def _meta_values(conn, keys):
-    """``{key: value text}`` of the ``state_meta`` rows among *keys*, in one result row: every result row is a
-    GIL hand-off, and a page reads hundreds of receipts. Split by the lengths SQLite counts (characters before
-    any NUL; neither keys nor JSON text hold one)."""
+    """``{key: value bytes}`` of the ``state_meta`` rows among *keys*, in one result row: every result row is a
+    GIL hand-off, and a page reads hundreds of receipts. Split by byte lengths, which SQLite reads without
+    scanning (a character count walks every receipt)."""
     lengths, joined = conn.execute(
-        "SELECT group_concat(length(key) || ',' || length(CAST(value AS TEXT)), ';'), "
-        "group_concat(key || CAST(value AS TEXT), '') FROM state_meta "
+        "SELECT group_concat(length(CAST(key AS BLOB)) || ',' || length(CAST(value AS BLOB)), ';'), "
+        "CAST(group_concat(CAST(key AS BLOB) || CAST(value AS BLOB), '') AS BLOB) FROM state_meta "
         "WHERE key IN (SELECT value FROM json_each(?)) AND value IS NOT NULL", (json.dumps(keys),)).fetchone()
-    values, at = {}, 0
-    for pair in (lengths or '').split(';') if lengths else ():
+    values, at, data = {}, 0, memoryview(joined or b'')
+    for pair in lengths.split(';') if lengths else ():
         key_len, value_len = (int(part) for part in pair.split(','))
-        key, at = joined[at:at + key_len], at + key_len
-        values[key], at = joined[at:at + value_len], at + value_len
-    if at != len(joined or ''):  # a NUL after all: read them row by row
-        return {key: str(value) for key, value in conn.execute(
+        key, at = bytes(data[at:at + key_len]).decode('utf-8', 'surrogatepass'), at + key_len
+        values[key], at = data[at:at + value_len], at + value_len
+    if at != len(data):  # the lengths did not add up: read them row by row
+        return {key: memoryview(str(value).encode('utf-8', 'surrogatepass')) for key, value in conn.execute(
             'SELECT key, value FROM state_meta WHERE key IN (SELECT value FROM json_each(?)) AND value IS NOT NULL',
             (json.dumps(keys),))}
     return values

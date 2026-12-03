@@ -4,6 +4,9 @@
 import json
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Optional
 
 
 POLICY_PREFIX = 'gateway.local_policy.v1:'
@@ -117,6 +120,21 @@ def _copy_lineage_index(value):
     return set(superseded), {key: (owner, list(lineage)) for key, (owner, lineage) in heads.items()}
 
 
+# One read snapshot's lineage index, by connection, while ``snapshot_lineage_index`` holds it: a listing that
+# reads several batches in one snapshot scans the receipts once.
+_snapshot_index: ContextVar[Optional[dict]] = ContextVar('snapshot_lineage_index', default=None)
+
+
+@contextmanager
+def snapshot_lineage_index():
+    """Reuse the lineage index within the caller's read snapshot (every read inside must share it)."""
+    token = _snapshot_index.set({})
+    try:
+        yield
+    finally:
+        _snapshot_index.reset(token)
+
+
 def _cached_local_lineage_index(db, conn):
     # Owned by this SessionDB, not a process-global path/id cache. Bound retained connections
     # across read-pool churn and close/reopen; a closed/replaced connection cannot match a new one.
@@ -125,7 +143,12 @@ def _cached_local_lineage_index(db, conn):
         # A snapshot or uncommitted answer must never outlive its transaction (including rollback).
         with lock:
             cache.pop(conn, None)
-        return local_lineage_index(conn)
+        held = _snapshot_index.get()
+        if held is None:
+            return local_lineage_index(conn)
+        if conn not in held:
+            held[conn] = local_lineage_index(conn)
+        return _copy_lineage_index(held[conn])
     version = _lineage_version(conn)
     with lock:
         saved = cache.get(conn)

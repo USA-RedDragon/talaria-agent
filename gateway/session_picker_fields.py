@@ -21,11 +21,14 @@ def workspace_members(store, session_ids, workspace):
     return store.sessions.sessions_in_workspace(session_ids, workspace)
 
 
-def fill_picker_fields(store, items):
+def fill_picker_fields(store, items, *, listed_previews=True):
     """Set the picker fields on each ``(row, root, segment, listed)``: *listed* is the segment's listing entry
-    (``SessionListEntry``: its ``preview`` / ``last_active`` / branch / pin), None to read them."""
+    (``SessionListEntry``: its ``preview`` / ``last_active`` / branch / pin), None to read them.
+    *listed_previews* False: the listing read no previews (``SessionQuery.previews``); each listed segment's
+    preview is read here with the rest."""
     facts = store.sessions.picker_session_facts(
-        [root for _, root, _, _ in items], [segment for _, _, segment, listed in items if listed is None],
+        [root for _, root, _, _ in items],
+        [segment for _, _, segment, listed in items if listed is None or not listed_previews],
         [segment for _, _, segment, _ in items])
     # A scheduled run's id says nothing about its job once the runtime mints it (``local-<hash>``): the
     # job is the one its scheduler admission names, which the hub's sidebar folds a job's runs by.
@@ -41,6 +44,9 @@ def fill_picker_fields(store, items):
         else:
             preview, branch, last_active, pinned = (listed.preview, listed.session.git_branch, listed.last_active,
                                                     listed.session.pinned)
+            if not listed_previews:
+                columns = facts.segments.get(segment)
+                preview = columns.preview if columns is not None else None
         first = facts.roots.get(root)
         location = {'cwd': first.cwd, 'git_repo_root': first.git_repo_root} if first is not None else {}
         row.update(preview=preview or None, cwd=location.get('cwd') or None, workspace=workspace_key(location),

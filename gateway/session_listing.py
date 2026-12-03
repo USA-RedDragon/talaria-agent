@@ -22,6 +22,7 @@ _CURSOR_TAG = 'l1'
 _CURSOR_MAX_CHARS = 1024
 _QUERY_MAX_CHARS = 200
 _BATCH = 200
+_BATCH_MAX = 3200
 MAX_SESSION_IDS = 100
 # Closed-row verdicts a stored page reuses (``_judged_closed``): per authority, newest last.
 _VERDICTS_MAX = 8192
@@ -159,8 +160,10 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         if audience is not None:
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
+    from persistence.sqlite.conversation._store.local import snapshot_lineage_index
     store = authority_persistence(authority)
-    with store.messages.read_snapshot() as check:
+    # The snapshot fixes every receipt, so the page's batches share one local lineage index.
+    with store.messages.read_snapshot() as check, snapshot_lineage_index():
         return _stored_page(authority, actor, store, check, limit=limit, include_hidden=include_hidden,
                             workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
                             audience=audience, session_ids=session_ids)
@@ -201,7 +204,8 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
     note_stage('scan', fill_started - scan_started)
     if picker and sessions:
         from gateway.session_picker_fields import fill_picker_fields
-        fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)])
+        # The listing left previews out (``_stored_candidates``): read the page's own.
+        fill_picker_fields(store, [(row, *source) for row, source in zip(sessions, sources)], listed_previews=False)
     note_stage('fill', time.perf_counter() - fill_started)
     return {'sessions': sessions, 'scope': 'stored',
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
@@ -213,17 +217,23 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
     own_profile = _own_profile(store)
     rule = owner_rule()
+    # No previews: most listed rows are judged and dropped (another principal's runs outnumber a user's chats),
+    # and the picker reads its page's previews itself (``fill_picker_fields``).
     listing = SessionQuery(exclude_sources=_excluded_sources(), order=SessionOrder.LAST_ACTIVE,
-                           include_hidden=include_hidden, workspace_key=workspace, search_text=query)
+                           include_hidden=include_hidden, workspace_key=workspace, search_text=query, previews=False)
     seen = set()
     memo = _verdict_memo(authority) if check is not None else None
+    batch = _BATCH
     while True:
         started = time.perf_counter()
-        rows = store.sessions.list_sessions(listing, SessionWindow(limit=_BATCH, offset=offset), compact_rows=True)
+        rows = store.sessions.list_sessions(listing, SessionWindow(limit=batch, offset=offset), compact_rows=True)
         listed = time.perf_counter()
         note_stage('list', listed - started)
         end = offset + len(rows)
-        short = len(rows) < _BATCH
+        short = len(rows) < batch
+        # A page still short after a batch is mostly rows it drops: each further batch is larger, so a long
+        # listing costs a few ranking passes, not one per 200 rows.
+        batch = min(batch * 4, _BATCH_MAX)
         judge = None
         if memo is not None and rows:
             marks = store.bindings.listing_marks([entry.session.chat_id for entry in rows if entry.session.chat_id],
@@ -275,11 +285,8 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
                     return None
                 seen.add(closed['id'])
                 return closed, (closed['id'], row.session_id, entry)
-            if not legacy_readable(authority, actor, row.session_id):
-                return None
-            root_id = getattr(entry, 'lineage_root_id', None)
-            return _picker_row(row.session_id, row, row, row.session_id), (root_id or row.session_id, row.session_id,
-                                                                           entry)
+            # Not ``legacy_readable``: a row that is its own owner has a ``chat_id``, which no legacy row has.
+            return None
     sid = store.lineage.tip(row.session_id)
     tip = store.sessions.get(sid, compact=True)
     if tip is None:
