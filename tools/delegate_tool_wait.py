@@ -5,6 +5,8 @@ started as a watch instead of giving it to the parent. When the subagent ends it
 does not finish: the processes keep running, the subagent shows as ``waiting`` (``delegate_task(action='list')``,
 ``subagent.list``), and when a watched process exits (or ``delegation.max_wait_hours`` pass) the subagent continues its
 conversation with the exit code and output tail as the next user message. Only its real final result reaches the parent.
+A subagent that ends its turn while a job of its own still runs, without a handoff, gets the same watch
+(``_ChildRun.watch_running_jobs``): it never finishes while it waits on its own work.
 
 A watch is recorded on the subagent's resume state, so a gateway restart hands the waiting subagent to the next gateway,
 which reattaches the processes (checkpoint recovery) and goes on waiting.
@@ -19,6 +21,7 @@ from typing import Any, Callable, Optional
 WAITS_ATTR = "_child_waits"
 WAKE_ATTR = "_wake_messages"
 WAKE_EVENT_ATTR = "_wake_event"
+EXPIRED_ATTR = "_wait_expired"  # session ids whose wait limit passed: a turn end does not watch them again
 _WAKE_LOCK = threading.Lock()
 MAX_WAITS = 8
 _POLL_SECONDS = 0.5
@@ -57,6 +60,11 @@ def watch(child: Any, session: Any, note: str, max_hours: float) -> dict[str, An
 def state_waits(child: Any) -> list[dict[str, Any]]:
     """The watches a restart handoff carries to the next gateway."""
     return [dict(w) for w in vars(child).get(WAITS_ATTR) or []]
+
+
+def expired_ids(child: Any) -> set[str]:
+    """The processes whose wait limit passed: the child was told they are no longer watched."""
+    return set(vars(child).get(EXPIRED_ATTR) or ())
 
 
 def restore(child: Any, waits: Any) -> None:
@@ -148,6 +156,10 @@ def _describe(entry: dict[str, Any], session: Any, timed_out: bool) -> str:
                 "result is unknown; re-run it or report that.")
     process_registry.poll(session.id)  # marks the result read, so it is not reported again as unread
     tail = _output_tail(session, _TAIL_CHARS).strip()
+    if getattr(session, "completion_reason", None) == "lost":
+        return (f"`{command}` ({entry['session_id']}): Hermes lost contact with the machine that runs it, so "
+                "whether it is still running and its result are unknown. Check it there (its log or output files), "
+                f"re-run it, or report that.\nOutput so far:\n{tail or '(no output)'}")
     from tools.process_registry_notifications import is_hub_stop, stopped_text
     if is_hub_stop(_stop_fields(session)):
         ran = (float(getattr(session, "exited_at", 0) or 0) or time.time()) - float(getattr(session, "started_at", 0) or 0)
@@ -206,8 +218,10 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                         record["status"] = "running"
                         record["waiting_on"] = None
             if ready or messages or finished or stalled:
-                for entry, _s, _t in ready:
+                for entry, _s, timed_out in ready:
                     waits.remove(entry)
+                    if timed_out:
+                        vars(child).setdefault(EXPIRED_ATTR, set()).add(entry["session_id"])
                 parts = []
                 if finished:
                     parts.append(subunits.completion_text(finished))

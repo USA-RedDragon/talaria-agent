@@ -1074,8 +1074,13 @@ class _ChildRun:
             return (getattr(child, "_interrupt_requested", False) is True
                     or getattr(child, "_delegate_restart_handoff", False) is True)
 
-        if failure_entry is None and not stopped() and isinstance(result, dict) and result.get("interrupted"):
-            self.watch_running_jobs()
+        def watch_on_turn_end() -> None:
+            # Every turn end, not only a cut-short one: a child that ends its turn while a job of its own runs is
+            # waiting on it, whether or not it handed the job off with resume_on_exit.
+            if failure_entry is None and not stopped() and isinstance(result, dict):
+                self.watch_running_jobs()
+
+        watch_on_turn_end()
         while failure_entry is None and (waits_of(child) or pending(child)):
             message = await_exit(child, self.subagent_id, stopped)
             if message is None:
@@ -1086,6 +1091,7 @@ class _ChildRun:
                 return None, self.finish_failed(entry, self.close_steering(), preview="Stopped while waiting"), close_deferred
             result, failure_entry, close_deferred = self.await_child(
                 message=message, history=(result or {}).get("messages"))
+            watch_on_turn_end()
         if failure_entry is not None:
             stop_all(child, failure_entry)
         return result, failure_entry, close_deferred
@@ -1113,20 +1119,25 @@ class _ChildRun:
         return result, failure_entry, close_deferred
 
     def watch_running_jobs(self) -> None:
-        """A child whose turn was cut short (an interrupted model call) while a background job of its own still runs
-        would end with nobody watching the job, and its result would be lost. Watch each such job as a
-        ``resume_on_exit`` handoff does, so the child is woken with the exit. A job it chose to keep past its
-        own lifecycle (``persist_on_release``) is left alone."""
+        """A child whose turn ends while a background job of its own still runs is waiting on that job (a cut-short
+        turn, or a child that says "I'm waiting on the run" and ends its turn without a handoff). Finishing it would
+        hand its parent a result that is not one, and the job's exit would reach nobody who asked for it. Watch each
+        such job as a ``resume_on_exit`` handoff does, so the child shows as waiting and is woken with the exit. A job
+        it chose to keep past its own lifecycle (``persist_on_release``), one it gave its parent (handoff without
+        resume_on_exit) and one whose wait limit already passed are left alone."""
         from tools.delegate_tool_config import _get_max_wait_hours
-        from tools.delegate_tool_wait import watch
+        from tools.delegate_tool_wait import expired_ids, watch
         from tools.process_registry import process_registry
         if not self.subagent_id:
             return
-        for session in process_registry.running_owned_by(self.subagent_id):
-            if session.persist_on_release or session.handed_off:
-                continue
-            with _quiet("Failed to watch a running job of a child: %s"):
-                watch(self.child, session, "turn ended while the job was running", _get_max_wait_hours())
+        owners = {self.subagent_id, *(getattr(self.child, "_process_owner_task_ids", None) or ())} - {"", None}
+        expired = expired_ids(self.child)
+        for owner in sorted(owners):
+            for session in process_registry.running_owned_by(owner):
+                if session.persist_on_release or session.handed_off or session.id in expired:
+                    continue
+                with _quiet("Failed to watch a running job of a child: %s"):
+                    watch(self.child, session, "turn ended while the job was running", _get_max_wait_hours())
 
     def close_steering(self) -> Optional[str]:
         """Close steer acceptance (see ``_merge_late_steer``); returns late steer text, if any."""
