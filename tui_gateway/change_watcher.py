@@ -234,14 +234,27 @@ _UNLISTED_SESSION_SOURCES = frozenset({"api_server"})
 _SUBAGENT_SESSION_SOURCE = "subagent"
 
 
+def _read_watched(db_path: Path, read):
+    """``read(store)`` on ``db_path``: through the store this process already holds open on that file (the gateway's
+    own profiles), else a fresh read-only handle. Streaming turns commit about once a second; a fresh reader per
+    commit paid a connection, its pragmas, FTS probes and a schema parse each time, which the held store's pooled
+    readers do not. A file this process does not hold is never opened writable here."""
+    from persistence_assembly import live_stores, open_persistence_reader
+    target = db_path.resolve()
+    with live_stores() as stores:
+        for store in stores:
+            if Path(store.scope.hermes_home_key, "state.db").resolve() == target:
+                return read(store)
+    with open_persistence_reader(db_path) as reader:
+        return read(reader)
+
+
 def _session_rows_sig(db_path: Path, mtime):
     """``("rows", digest, revision, running)``: the projection digest, the store's projection revision (None
     without the revision triggers) and the frozenset of sessions with a started or unknown admission (empty for a
     store without the admission ledger), read once per DB/WAL move. ``running`` is in the signature so an
     admission that settles with no sessions-row change still broadcasts."""
-    from persistence_assembly import open_persistence_reader
-
-    with open_persistence_reader(db_path) as persistence:
+    def read(persistence):
         projection = persistence.maintenance.session_projection_digest(busy_timeout_s=0.05)
         if projection is None:
             # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
@@ -252,7 +265,9 @@ def _session_rows_sig(db_path: Path, mtime):
             running = frozenset(persistence.admissions.pending_targets(statuses=_RUNNING_ADMISSION_STATUSES))
         except Exception:  # health: allow BLE001 -- a legacy/foreign store without the admission ledger runs nothing
             running = frozenset()
-    return ("rows", projection, None if changes is None else changes[0], running), False
+        return ("rows", projection, None if changes is None else changes[0], running), False
+
+    return _read_watched(db_path, read)
 
 
 def _listed_changed_ids(home: Path, db_path: Path, since_revision: int):
@@ -260,16 +275,21 @@ def _listed_changed_ids(home: Path, db_path: Path, since_revision: int):
     picker never lists (a removed row is named: its source is gone with it). None when the store cannot say."""
     from hermes_cli.session_listing import show_subagent_sessions
     from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
-    from persistence_assembly import open_persistence_reader
 
-    with open_persistence_reader(db_path) as persistence:
+    def read(persistence):
         changes = persistence.maintenance.session_projection_changes(since_revision)
         if changes is None:
-            return None
+            return None, None
         ids = changes[1]
         if not ids or len(ids) > _SESSIONS_CHANGED_ID_CAP:
-            return set(ids)
-        rows = persistence.sessions.live_listing_facts(ids).rows
+            return ids, None
+        return ids, persistence.sessions.live_listing_facts(ids).rows
+
+    ids, rows = _read_watched(db_path, read)
+    if ids is None:
+        return None
+    if rows is None:
+        return set(ids)
     unlisted = _UNLISTED_SESSION_SOURCES | set(INTERNAL_LISTING_SOURCES)
     if any(row.source == _SUBAGENT_SESSION_SOURCE for row in rows.values()) and not show_subagent_sessions(home):
         unlisted |= {_SUBAGENT_SESSION_SOURCE}
@@ -446,10 +466,7 @@ def _room_rows_sig(target, placement, _path, _mtime) -> dict:
     from gateway.hosted_room_driver import room_change_rows
     if not isinstance(target, Path):
         return room_change_rows(target, placement=placement), False
-    from persistence_assembly import open_persistence_reader
-
-    with open_persistence_reader(target) as persistence:
-        return room_change_rows(persistence, placement=placement), False
+    return _read_watched(target, lambda persistence: room_change_rows(persistence, placement=placement)), False
 
 
 _room_store_sig_cache: dict[str, tuple[object, dict | None, bool]] = {}
