@@ -304,3 +304,75 @@ async def test_reraised_approval_is_handed_over_at_once_at_every_restart(home, m
     assert gw.result and gw.result[0]["approved"] is True
     assert controls.respond(SID, gw.row["generation"], request_id, {"choice": "once"})["status"] == "already_resolved"
     assert gw.prompts() == [] and gw.requests("approval") == [request_id]
+
+
+def _relay(gw, carry_record):
+    """The next gateway's watch of the carrier (``turn_carry._watch``): it relays the frames the carrier mirrored,
+    which name the prompts the carrier still listed when it released the profile, the handed-over one too."""
+    remote = turn_carry._Remote(gw.runner, gw.authority, carry_record, gw.home.path)
+    gw.authority._turn_carrier = remote
+    turn_carry._relay_frames(remote)
+    return remote
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["relay-after-claim", "relay-before-claim"])
+async def test_reraised_approval_stays_answerable_when_the_carrier_relays_it(home, monkeypatch, gateway_approvals,
+                                                                             order):
+    """The carrier hands the parked turn over at once, then mirrors its open prompts (the handed-over card among
+    them) to the next gateway's relay. The next gateway resumes the turn and its call re-raises the card under the
+    same id; the relay of the carrier's copy must not take the card over (answers forwarded to a carrier that no
+    longer runs the turn) nor drop it (``_clear_remote``): it stays listed where ``approval.pending``,
+    ``session.resume`` and ``approval.respond`` look, and the user's answer reaches the waiting call."""
+    from tests.fixtures.legacy_seed import turn_carry_record
+    A = gateway_approvals
+    gw = _Gateway(home, "g1")
+    admit_session_input(home.db, epoch=gw.authority.epoch, principal_id="p", session_id=SID, request_id="r1",
+                        payload={"text": "clean up"})
+    gw.run(claim_session_input(home.db, epoch=gw.authority.epoch, session_id=SID))
+
+    def first_card(data, gw=gw):
+        gw.authority.register_approval(SID, gw.row["generation"], ROUTE, data, timeout_s=1800)
+    with A._lock:
+        A._gateway_notify_cbs[ROUTE] = first_card
+    gw.start(lambda: _guard(A))
+    await _until(lambda: gw.prompts())
+    request_id = gw.prompts()[0]
+    await _restart(gw)
+    carry_record = turn_carry_record(home.db)
+    assert carry_record and carry_record["turns"]  # the parked turn is among the carried ones
+
+    _process_state(monkeypatch)
+    nxt = _Gateway(home, "g2")
+    monkeypatch.setattr(nxt.authority, "_schedule", lambda ref: None)
+    assert turn_boundary.restore_prompts(nxt.runner) == 1
+    turn_boundary.show_prompts(nxt.runner)
+    remote = _relay(nxt, carry_record) if order == "relay-before-claim" else None
+    row = claim_session_input(home.db, epoch=nxt.authority.epoch, session_id=SID)
+    turn_boundary.claimed(nxt.authority, SID, row)
+    nxt.run(row)
+    turn = SimpleNamespace(_ctx=SimpleNamespace(_status_adapter=object(), session_key=ROUTE),
+                           _approval_owner=(nxt.authority, SID, row["generation"]))
+    prompt_handoff.on_adopt(ROUTE, partial(TurnRunner._bind_handed_prompt, turn))
+    with A._lock:
+        A._gateway_notify_cbs[ROUTE] = lambda data: pytest.fail("a second card was raised")
+    nxt.start(lambda: _guard(A))
+    await _until(_taken("approval"))
+    if remote is None:
+        remote = _relay(nxt, carry_record)
+    await turn_carry._pick_up(remote)
+
+    controls = nxt.live.controls
+    assert request_id not in controls.remote_responders  # answered here, not forwarded to the carrier
+    assert nxt.prompts() == [request_id]  # session.resume's prompts
+    assert [p["request_id"] for p in A.list_gateway_approvals(ROUTE)] == [request_id]
+    from gateway.session_ancillary import approvals
+    connection = SimpleNamespace(authority=nxt.authority)
+    monkeypatch.setattr("gateway.session_ancillary.authorize", lambda *a, **k: None)
+    from gateway.session_contract import SessionRef
+    listed = await approvals(connection, SessionRef("default", SID), {"session_id": SID})
+    assert [a["request_id"] for a in listed["approvals"]] == [request_id]  # approval.pending
+    assert controls.respond(SID, nxt.row["generation"], request_id, {"choice": "once"})["status"] == "resolved"
+    nxt.thread.join(5.0)
+    assert nxt.result and nxt.result[0]["approved"] is True
+    assert nxt.prompts() == []

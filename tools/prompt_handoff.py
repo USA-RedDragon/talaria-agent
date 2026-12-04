@@ -164,6 +164,15 @@ def adopted(prompt_id) -> bool:
         return str(prompt_id) in _adopted
 
 
+def handed_here(prompt_id) -> bool:
+    """Whether *prompt_id* is a prompt a restart handed to this process: still waiting for its call, or adopted."""
+    pid = str(prompt_id)
+    with _lock:
+        if pid in _adopted or any(pid in ids for ids in _clarify.values()):
+            return True
+        return any(e.data.get("request_id") == pid for entries in _approvals.values() for e in entries)
+
+
 def release(prompt_id) -> None:
     """The adopted prompt's wait ended."""
     with _lock:

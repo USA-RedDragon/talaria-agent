@@ -1303,6 +1303,12 @@ def _relay_one(remote: _Remote, params: dict) -> None:
                 pid = payload.get("prompt_id")
                 if not pid:
                     return
+                if _listed_here(controls, remote, session_id, pid):
+                    # A prompt the carrier handed over with its turn (0131's withdraw) and mirrored before the
+                    # release: this gateway lists it itself (``turn_boundary.show_record``) and the resumed call
+                    # waits on it here. Taking it over would forward answers to a carrier that no longer runs the
+                    # turn, and the turn's pick-up (``_clear_remote``) would then drop the card altogether.
+                    return
                 controls.pending[pid] = (None, dict(payload))
                 controls.background.add(pid)  # answerable whatever generation this gateway reads as running
                 controls.remote_responders[pid] = _forward_answer(remote, session_id, generation)
@@ -1314,6 +1320,8 @@ def _relay_one(remote: _Remote, params: dict) -> None:
                 return
             if event_type in ("approval.settled", "clarify.settled"):
                 pid = payload.get("prompt_id")
+                if _listed_here(controls, remote, session_id, pid):
+                    return  # the carrier's copy of a prompt this gateway answers: its card stays
                 if pid in controls.pending and pid in controls.remote_responders:
                     controls.pending.pop(pid, None)
                     controls.background.discard(pid)
@@ -1336,6 +1344,18 @@ def _relay_one(remote: _Remote, params: dict) -> None:
                 stream.publish(session_id, payload, event_type=event_type, execution=execution or None)
         finally:
             stream.origin = None
+
+
+def _listed_here(controls, remote, session_id, prompt_id) -> bool:
+    """Whether this gateway answers *prompt_id* itself: it lists the prompt with its own waiter (not a relayed copy),
+    or the prompt is one a restart handed over to this process (``tools.prompt_handoff``)."""
+    entry = controls.pending.get(prompt_id)
+    if entry is not None and prompt_id not in controls.remote_responders:
+        return True  # a waiter here lists it (a resumed call re-raised it), whatever the carrier relayed before
+    if prompt_id in remote.prompts.get(session_id, ()):
+        return False  # the carrier's own prompt, relayed
+    from tools import prompt_handoff
+    return prompt_handoff.handed_here(prompt_id)
 
 
 def _forward_answer(remote, session_id, generation):
