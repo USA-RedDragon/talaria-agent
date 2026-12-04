@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 import time
+import types
 
 import pytest
 
@@ -234,10 +235,11 @@ async def test_takeover_keeps_the_socket_for_the_gateways_own_listener():
     try:
         assert (await _get(port, b"/a"))[1] == b"active saw /a"
         relay.take_over()
-        # Now it queues in the backlog: neither refused nor relayed to the old gateway.
+        # Now it waits for this gateway's own listener: neither refused nor relayed to the old gateway.
         pending = asyncio.ensure_future(_get(port, b"/b"))
         await asyncio.sleep(0.3)
         assert not pending.done()
+        relay.serving(port)
         own = FakeActive()
         own.server = await asyncio.start_server(
             lambda r, w: _answer(r, w, b"own"), sock=sock)
@@ -270,6 +272,7 @@ async def test_once_the_owner_let_go_a_connection_goes_to_this_gateway_not_back_
         pending = asyncio.ensure_future(_get(port, b"/c"))
         await asyncio.sleep(0.3)
         assert not pending.done()
+        relay.serving(port)
         assert relay.accepting is False
         own_server = await asyncio.start_server(lambda r, w: _answer(r, w, b"own"), sock=sock)
         assert await asyncio.wait_for(pending, 5) == (200, b"own")
@@ -278,6 +281,80 @@ async def test_once_the_owner_let_go_a_connection_goes_to_this_gateway_not_back_
     finally:
         await relay.aclose()
         await active.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [b"/api/health", b"/health"])
+async def test_between_the_takeover_and_its_own_listener_health_answers_at_once(path):
+    """The gateway that took the profile over needs a second or two before its listener serves; a health probe
+    with a 1 s timeout must not fail meanwhile. Health answers 200 at once; every other request waits for the
+    listener and is served by it."""
+    active = await FakeActive().start()
+    sock, port = _listening()
+    relay = _relay(["127.0.0.1"], port, active.port, local_host="127.0.0.1")
+    await relay.start({port: sock})
+    try:
+        relay.take_over()
+        started = time.monotonic()
+        status, body = await _get(port, path, timeout=1.0)
+        assert status == 200 and json.loads(body)["status"] == "taking_over"
+        assert time.monotonic() - started < 0.5
+        pending = asyncio.ensure_future(_get(port, b"/d"))
+        await asyncio.sleep(0.3)
+        assert not pending.done()
+        relay.serving(port)
+        own = await asyncio.start_server(lambda r, w: _answer(r, w, b"own"), sock=sock)
+        assert await asyncio.wait_for(pending, 5) == (200, b"own")
+        assert all(b"/d" not in r for r in active.requests)
+        own.close()
+    finally:
+        await relay.aclose()
+        await active.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_whose_listener_never_comes_stops_answering_health(monkeypatch):
+    monkeypatch.setattr(standby_relay, "TAKEOVER_HEALTH_S", 0.2)
+    sock, port = _listening()
+    relay = _relay([], port, 1, local_host="127.0.0.1")
+    await relay.start({port: sock})
+    try:
+        relay.take_over()
+        await asyncio.sleep(0.3)
+        status, _body = await _get(port, b"/api/health", timeout=2.0)
+        assert status == 503
+    finally:
+        await relay.aclose()
+        sock.close()
+
+
+def test_the_listener_taking_its_socket_ends_the_relay_on_that_port():
+    seen = []
+    fake = types.SimpleNamespace(serving=seen.append)
+    standby_relay._relays.append(fake)
+    sock, port = _listening()
+    standby_relay._listeners[("127.0.0.1", port)] = sock
+    try:
+        assert standby_relay.take_listener_socket("127.0.0.1", port) is sock
+        assert seen == [port]
+    finally:
+        standby_relay._relays.remove(fake)
+        sock.close()
+
+
+def test_the_api_server_taking_its_socket_ends_the_relay_on_that_port():
+    from gateway.platforms import tcp_site
+    seen = []
+    fake = types.SimpleNamespace(serving=seen.append)
+    standby_relay._relays.append(fake)
+    sock, port = _listening()
+    tcp_site._prebound[("127.0.0.1", port)] = sock
+    try:
+        assert tcp_site.take_prebound("127.0.0.1", port) is sock
+        assert seen == [port]
+    finally:
+        standby_relay._relays.remove(fake)
+        sock.close()
 
 
 def test_local_addresses_are_never_peers():

@@ -22,6 +22,7 @@ import functools
 import json
 import logging
 import socket
+import time
 from typing import Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,12 @@ PROBE_HEADER = b"x-hermes-standby-probe"
 HEALTH_PATH = b"/api/health"
 # A request that finds no active gateway waits this long for one (or for the takeover) before it gets 503.
 HOLD_S = 30.0
+# After the takeover, health answers 200 at once for at most this long while this gateway's own listener comes
+# up (a second or two; a probe with a 1 s timeout must not fail meanwhile). Past it, a listener that never came
+# is reported: 503.
+TAKEOVER_HEALTH_S = 30.0
+_HEALTH_PATHS = (HEALTH_PATH, b"/health")
+_TAKING_OVER_BODY = json.dumps({"status": "taking_over", "detail": "this gateway owns the profile; its listener is starting"})
 # The active gateway's address is probed again after this long, so a stop or a move is noticed.
 TARGET_TTL_S = 5.0
 PROBE_TIMEOUT_S = 2.0
@@ -74,8 +81,18 @@ def open_listener_socket(host: str, port: int) -> Optional[socket.socket]:
 
 
 def take_listener_socket(host: Optional[str], port: int) -> Optional[socket.socket]:
-    """The listening socket a standby opened on ``host:port``, for the listener to serve; None without one."""
-    return _listeners.pop((host or "", int(port)), None)
+    """The listening socket a standby opened on ``host:port``, for the listener to serve; None without one. The
+    relay stops accepting on it here: the listener answers what arrives from now on."""
+    sock = _listeners.pop((host or "", int(port)), None)
+    if sock is not None:
+        listener_serving(port)
+    return sock
+
+
+def listener_serving(port: int) -> None:
+    """This gateway's own server now serves *port*: every relay of this process stops accepting on it."""
+    for relay in _relays:
+        relay.serving(int(port))
 
 
 def close_listener_sockets() -> None:
@@ -197,7 +214,10 @@ class StandbyRelay:
         self._owner_gone = owner_gone
         self._hold = hold_seconds
         self._local_host = local_host
-        self._servers: list[asyncio.AbstractServer] = []
+        self._servers: dict[int, asyncio.AbstractServer] = {}
+        # Ports this gateway's own server serves now (``serving``), and when the takeover began.
+        self._served: dict[int, asyncio.Event] = {}
+        self._released_at: Optional[float] = None
         self._tasks: set[asyncio.Task] = set()
         self._target_ip: Optional[str] = None
         self._target_at = 0.0
@@ -212,22 +232,40 @@ class StandbyRelay:
             # Serve a duplicate: stopping the server closes it, and the original keeps listening.
             dup = sock.dup()
             dup.setblocking(False)
-            self._servers.append(await asyncio.start_server(functools.partial(self._handle, port), sock=dup))
+            self._served[int(port)] = asyncio.Event()
+            self._servers[int(port)] = await asyncio.start_server(functools.partial(self._handle, port), sock=dup)
         self.accepting = True
         _relays.append(self)
 
     def stop_accepting(self) -> None:
         """New connections wait in the sockets' backlog, for the gateway's own listener."""
         self.accepting = False
-        for server in self._servers:
+        for server in self._servers.values():
             server.close()
         self._servers.clear()
+        for event in self._served.values():
+            event.set()
+
+    def serving(self, port: int) -> None:
+        """This gateway's own server serves *port* now: stop accepting on it. What waits for it connects there."""
+        server = self._servers.pop(int(port), None)
+        if server is not None:
+            server.close()
+        if (event := self._served.get(int(port))) is not None:
+            event.set()
+        self.accepting = bool(self._servers)
 
     def take_over(self) -> None:
-        """This gateway owns the profile now: stop accepting; a connection already accepted and not yet relayed
-        goes to this gateway's own socket. Connections relayed to the old gateway run on until they end."""
+        """This gateway owns the profile now. Until its own server serves a port (``serving``) the relay keeps
+        accepting there: health answers at once that this gateway is taking over, and every other connection
+        waits, then goes to this gateway's own server. Connections relayed to the old gateway run on until they
+        end."""
         self.taken_over = True
-        self.stop_accepting()
+        self._mark_released()
+
+    def _mark_released(self) -> None:
+        if self._released_at is None:
+            self._released_at = time.monotonic()
 
     async def aclose(self) -> None:
         """The standby gave up: stop accepting and end every connection."""
@@ -251,7 +289,7 @@ class StandbyRelay:
             logger.debug("Standby relay could not check the profile lock", exc_info=True)
             return False
         if gone:
-            self.stop_accepting()
+            self._mark_released()
         return gone
 
     async def _active_ip(self) -> Optional[str]:
@@ -292,6 +330,14 @@ class StandbyRelay:
         while True:
             ip = None
             if self._released():
+                # This gateway's own server serves the port soon: wait for it (the relay accepts there until
+                # then, so connecting earlier would reach the relay itself).
+                served = self._served.get(port)
+                if served is not None and not served.is_set():
+                    try:
+                        await asyncio.wait_for(served.wait(), max(0.0, deadline - loop.time()))
+                    except TimeoutError:
+                        return None
                 target = (self._local_host, port)
             else:
                 ip = await self._active_ip()
@@ -320,6 +366,9 @@ class StandbyRelay:
             if PROBE_HEADER in names:
                 await self._answer_standby(writer)
                 return
+            if port == self._health_port and path in _HEALTH_PATHS and self._released():
+                await self._answer_taking_over(writer)
+                return
             health = port == self._health_port and path == HEALTH_PATH
             # Health is the active gateway's answer, now: without one the pod is not ready. Anything else
             # waits for an active gateway or the takeover instead of failing.
@@ -339,6 +388,20 @@ class StandbyRelay:
                 upstream_writer.close()
             writer.close()
             self._tasks.discard(task)
+
+    async def _answer_taking_over(self, writer: asyncio.StreamWriter) -> None:
+        """Health between the takeover and this gateway's own listener: 200 while it comes up, 503 once it is
+        overdue."""
+        if self._released_at is None or time.monotonic() - self._released_at > TAKEOVER_HEALTH_S:
+            await self._answer_standby(writer)
+            return
+        body = _TAKING_OVER_BODY.encode()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body)
+        try:
+            await writer.drain()
+        except OSError:
+            pass
 
     @staticmethod
     async def _answer_standby(writer: asyncio.StreamWriter) -> None:

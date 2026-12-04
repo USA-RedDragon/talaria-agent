@@ -52,6 +52,16 @@ def prebound(host: Optional[str], port: int) -> bool:
     return (host or "", int(port)) in _prebound
 
 
+def take_prebound(host: Optional[str], port: int):
+    """The socket the standby opened on ``host:port`` for this server to serve, or None. A standby relay that
+    accepted on it stops here: from now on this gateway's own server answers what arrives."""
+    sock = _prebound.pop((host or "", int(port)), None)
+    if sock is not None:
+        from gateway.standby_relay import listener_serving
+        listener_serving(port)
+    return sock
+
+
 def close_prebound() -> None:
     """Close the sockets :func:`prebind` opened and no adapter took (a standby that never took over)."""
     while _prebound:
@@ -92,7 +102,7 @@ async def start_tcp_site(runner: web.BaseRunner, host: Optional[str], port: int,
     foreign listener on a non-loopback interface could not be probed, so it must keep winning."""
     from aiohttp import web
 
-    sock = _prebound.pop((host or "", int(port)), None)
+    sock = take_prebound(host, port)
     if sock is not None:
         site = web.SockSite(runner, sock)
         try:
