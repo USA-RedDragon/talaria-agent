@@ -16,7 +16,17 @@ import pytest
 from gateway import turn_boundary, turn_carry, turn_handoff
 
 from tests.gateway.test_restart_turn_carry import (_NextAuthority, _claimed_turn, _old_runner, _reserve_profile,
+
                                                    _until)
+
+
+@pytest.fixture(autouse=True)
+def _adopt_without_settle(monkeypatch):
+    """These tests are about what is adopted and in what order; the settle window has its own test
+    (test_carry_adoption_settle.py)."""
+    from gateway import turn_carry
+    monkeypatch.setattr(turn_carry, "ADOPT_SETTLE_S", 0.0)
+
 
 
 @pytest.fixture(autouse=True)

@@ -18,6 +18,16 @@ from gateway import turn_carry
 from tools import delegate_tool_registry as registry
 from tools.delegate_tool_registry import _register_subagent, _unregister_subagent
 
+
+@pytest.fixture(autouse=True)
+def _adopt_without_settle(monkeypatch):
+    """These tests are about what is adopted and in what order; the settle window has its own test
+    (test_carry_adoption_settle.py)."""
+    from gateway import turn_carry
+    monkeypatch.setattr(turn_carry, "ADOPT_SETTLE_S", 0.0)
+
+
+
 EPOCH = 7
 PARENT_SID = "parent-chat"
 

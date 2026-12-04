@@ -173,6 +173,17 @@ def defers_delegations(runner, home) -> bool:
     return configured(runner) and carrier_alive(home)
 
 
+# The successor resumes the carrier's subagents this long after its watch began (it serves by then): every hub
+# client reconnects and re-reads its sessions in the first seconds, and resuming a dozen subagents in the same
+# second doubled the new gateway's CPU. What the carrier hands over earlier is adopted together then.
+ADOPT_SETTLE_S = 8.0
+
+
+def _adoption_due(remote, now: float) -> bool:
+    started = getattr(remote, "watch_started", None)
+    return started is None or now - started >= ADOPT_SETTLE_S
+
+
 def _adopt_delegations(only=None) -> None:
     """Resume the background units the carrier handed off (only those of *only* when given)."""
     try:
@@ -1161,6 +1172,9 @@ def start_watch(runner) -> bool:
 
 
 async def _watch(remote: _Remote) -> None:
+    loop = asyncio.get_running_loop()
+    remote.watch_started = loop.time()
+    adopt_all, pending = False, set()
     try:
         for aid in list(remote.open):
             _live(remote.authority, remote.turns[aid]["session_id"])
@@ -1169,11 +1183,18 @@ async def _watch(remote: _Remote) -> None:
             if remote.reattach:
                 remote.reattach = False
                 await _reattach_processes(runner_of(remote))
-                _adopt_delegations()  # the processes they wait on are here now
+                adopt_all = True  # the processes they wait on are here now
             if remote.units:
-                units, remote.units = remote.units, set()
+                pending |= remote.units
+                remote.units = set()
                 await _reattach_processes(runner_of(remote))  # relayed before the frame was written
-                _adopt_delegations(units)
+            if (adopt_all or pending) and _adoption_due(remote, loop.time()):
+                if adopt_all:
+                    adopt_all, pending = False, set()
+                    _adopt_delegations()
+                else:
+                    units, pending = pending, set()
+                    _adopt_delegations(units)
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 _relay_frames(remote)

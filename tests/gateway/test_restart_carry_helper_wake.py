@@ -41,6 +41,16 @@ from tools import delegate_tool_handoff as handoff
 from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
 from tests.fixtures.legacy_seed import append_message, create_session, end_session
 
+
+@pytest.fixture(autouse=True)
+def _adopt_without_settle(monkeypatch):
+    """These tests are about what is adopted and in what order; the settle window has its own test
+    (test_carry_adoption_settle.py)."""
+    from gateway import turn_carry
+    monkeypatch.setattr(turn_carry, "ADOPT_SETTLE_S", 0.0)
+
+
+
 pytestmark = pytest.mark.platforms("linux")
 
 
