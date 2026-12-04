@@ -63,6 +63,11 @@ MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
 # reported lost only after this long; until then a probe that is not an exit status is retried.
 ENV_UNREACHABLE_LOST_SECONDS = 1800
 ENV_POLL_INTERVAL_SECONDS = 2
+# A quiet env process nobody is told about and nobody waits on is polled less often: after
+# ENV_POLL_QUIET_TICKS ticks without output the gap doubles per quiet tick up to this cap, and
+# output, a waiter or a poll/log read puts it back to ENV_POLL_INTERVAL_SECONDS at once.
+ENV_POLL_MAX_INTERVAL_SECONDS = 12
+ENV_POLL_QUIET_TICKS = 3
 # Tail of the output a completion notification carries. Right for a build log; a spawner whose
 # output IS the payload (a bot DM's reply) asks for more per process (completion_output_chars).
 COMPLETION_OUTPUT_CHARS = 2000
@@ -545,6 +550,38 @@ def _completion_output(session: "ProcessSession") -> dict:
     return {"output": _output_tail(session, limit), **({"output_cut": cut} if cut > 0 else {})}
 
 
+class _CompletionEvent(threading.Event):
+    """``threading.Event`` that knows when someone waits on it: a waiter kicks a backed-off env
+    poller (``kick``, set by ``_env_poller_loop``) so exit detection never waits out a long gap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = 0          # threads inside wait() now
+        self.last_active = 0.0    # monotonic time a wait() last started or ended
+        self.kick: Optional[Callable[[], None]] = None
+        self._count_lock = threading.Lock()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        if self.is_set():
+            return True
+        with self._count_lock:
+            self.waiting += 1
+            self.last_active = time.monotonic()
+        kick = self.kick
+        if kick is not None:
+            kick()
+        try:
+            return super().wait(timeout)
+        finally:
+            with self._count_lock:
+                self.waiting -= 1
+                self.last_active = time.monotonic()
+
+    def waited_lately(self, window: float) -> bool:
+        """Someone waits now, or did within *window* seconds (a wait loop between two waits)."""
+        return self.waiting > 0 or time.monotonic() - self.last_active < window
+
+
 @dataclass
 class ProcessSession:
     """A tracked background process with output buffering."""
@@ -621,7 +658,19 @@ class ProcessSession:
     _watch_cooldown_until: float = field(default=0.0, repr=False)
     _watch_strike_candidate: bool = field(default=False, repr=False)
     _watch_consecutive_strikes: int = field(default=0, repr=False)
-    _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _completion_event: threading.Event = field(default_factory=_CompletionEvent, repr=False)
+    # Env poller backoff (``_env_poller_loop``): set by a waiter or a poll/log read to run the next
+    # poll now; True while the poller sits in a gap longer than ENV_POLL_INTERVAL_SECONDS.
+    _poll_kick: bool = field(default=False, repr=False)
+    _poll_backed_off: bool = field(default=False, repr=False)
+    _poll_interest_at: float = field(default=0.0, repr=False)  # monotonic time of the last registry read
+
+    def _note_interest(self) -> None:
+        """Someone read this session (poll, log, wait, a watch loop): poll at the base interval for a
+        while, and run the next poll now if the poller sits in a backed-off gap."""
+        self._poll_interest_at = time.monotonic()
+        if self._poll_backed_off:
+            self._poll_kick = True
     # Set by the _move_to_finished call that moved the session out of _running; only that call
     # publishes the completion, so a duplicate finisher must not release waiters early.
     _finish_claimed: bool = field(default=False, repr=False)
@@ -1515,6 +1564,29 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._finish_exited(session, exit_code())
 
 
+    @staticmethod
+    def _env_poll_slices(session: ProcessSession, quiet_ticks: int) -> int:
+        """Sleep slices (tenths of ENV_POLL_INTERVAL_SECONDS) before the next env poll.
+
+        The base interval, except for a process that has been quiet for ENV_POLL_QUIET_TICKS polls,
+        whose exit nobody is told about (no completion notice, watch patterns, heartbeat or gateway
+        watcher) and that nobody waited on or read lately: its gap doubles per quiet poll up to
+        ENV_POLL_MAX_INTERVAL_SECONDS. A waiter or reader that arrives in a long gap kicks the poller."""
+        base = 10
+        window = 2 * ENV_POLL_INTERVAL_SECONDS
+        event = session._completion_event
+        slices = base
+        if (quiet_ticks >= ENV_POLL_QUIET_TICKS
+                and not (session.notify_on_complete or session.watch_patterns
+                         or session.heartbeat_seconds or session.watcher_interval)
+                and time.monotonic() - session._poll_interest_at >= window
+                and not (isinstance(event, _CompletionEvent) and event.waited_lately(window))):
+            doublings = min(quiet_ticks - ENV_POLL_QUIET_TICKS + 1, 8)
+            interval = min(ENV_POLL_MAX_INTERVAL_SECONDS, ENV_POLL_INTERVAL_SECONDS * 2 ** doublings)
+            slices = max(base, round(interval * base / ENV_POLL_INTERVAL_SECONDS))
+        session._poll_backed_off = slices > base
+        return slices
+
     def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
         """Background thread: poll a sandbox log file for non-local backends.
 
@@ -1523,11 +1595,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         Reads from ``session.env_offset``, so a reattached session resumes where the last gateway stopped."""
         q = shlex.quote
         unreachable_since = None
+        quiet_ticks = 0
+        event = session._completion_event
+        if isinstance(event, _CompletionEvent):
+            # A waiter arriving while the poller sits in a long gap runs the next poll now.
+            event.kick = session._note_interest
         while not session.exited and not session.handed_off:
-            for _ in range(10):  # a handoff stops the poller within a tenth of the interval
-                if session.handed_off:
+            # A handoff stops the poller, and a kick runs the next poll, within a tenth of the base interval.
+            for _ in range(self._env_poll_slices(session, quiet_ticks)):
+                if session.handed_off or session._poll_kick:
                     break
                 time.sleep(ENV_POLL_INTERVAL_SECONDS / 10)
+            session._poll_kick = False
             if session.handed_off:
                 return
             try:
@@ -1541,6 +1620,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 if reply is None and self._retries_unreachable(session):
                     # A handoff backend that did not answer (a device that is reconnecting): not an exit.
                     unreachable_since = unreachable_since or time.monotonic()
+                    quiet_ticks = 0  # retry a backend that did not answer at the base interval
                     if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
                         continue
                     self._finish_exited(session, -1, reason="lost", source="backend_lost")
@@ -1549,6 +1629,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 # the wrong place (its device has not reconnected yet), not at a rotated log.
                 if reply is not None and reply.offset < session.env_offset and session._reattached:
                     unreachable_since = unreachable_since or time.monotonic()
+                    quiet_ticks = 0  # retry a backend that did not answer at the base interval
                     if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
                         continue
                     self._finish_exited(session, -1, reason="lost", source="backend_lost")
@@ -1571,6 +1652,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 if delta:
                     self._check_watch_patterns(session, delta)
                     self._emit_output(session, delta)
+                quiet_ticks = 0 if delta or reply is None else quiet_ticks + 1
 
                 # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
                 exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
@@ -2020,6 +2102,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = session if session is not None else self._resolve_prefix(session_id)
         if session is not None and not sandbox_visible(session.sandbox_key):
             return None
+        if session is not None:
+            session._note_interest()  # an env poller in a backed-off gap polls now
         return self._refresh_detached_session(session)
 
     def peek(self, session_id: str) -> Optional[ProcessSession]:
