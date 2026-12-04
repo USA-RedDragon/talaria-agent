@@ -1923,6 +1923,8 @@ Each entry supports the same three knobs as any auxiliary task config:
 
 `fallback_chain` is available on any auxiliary task — `compression`, `vision`, `approval`, `mcp`, etc.
 
+Set `main_model_fallback: false` on a task to drop that final safety net: the task then uses only its own route and its `fallback_chain`, and a failure reaches the caller. For example, a local smart-approval judge with `auxiliary.approval.main_model_fallback: false` never sends review transcripts to the chat's hosted model; a review the local judge cannot answer asks the user.
+
 ### Native vision embed budgets (top-level `vision:`)
 
 Separate from `auxiliary.vision` (which picks the describer model): when the *main* model is vision-capable, `vision_analyze` and browser screenshots embed real pixels into tool results that are re-sent every later turn. `vision.embed_target_bytes` (default `262144`, clamped 64 KiB..4 MiB) sizes one embed; `vision.max_calls_per_image` caps how often the same image may be embedded per session (unset = 3 inside delegated subagents, unlimited for the main agent; `0` = unlimited); `vision.replay_recent_images` (default `3`, `0` = off) re-sends the newest user images on turns rebuilt from the session database (API server, `--resume`). See [Vision → Native embeds ride the session](./features/vision.md#native-embeds-ride-the-session-visionembed_target_bytes-and-visionmax_calls_per_image).

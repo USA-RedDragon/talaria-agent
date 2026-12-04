@@ -30,6 +30,7 @@ tests/agent/test_auxiliary_auto_never_guesses_provider.py
 tests/agent/test_auxiliary_client.py
 tests/agent/test_auxiliary_error_policy.py
 tests/agent/test_auxiliary_main_first.py
+tests/agent/test_auxiliary_main_model_fallback_switch.py
 tests/agent/test_auxiliary_transient_retry.py
 tests/agent/test_auxiliary_unavailable_nous_reason.py
 tests/agent/test_background_notices_delivery.py

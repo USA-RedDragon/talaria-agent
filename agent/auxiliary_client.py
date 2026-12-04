@@ -4118,6 +4118,18 @@ def _failed_backend_skip(
     return _skip
 
 
+def _main_model_fallback_allowed(task: str | None) -> bool:
+    """False when ``auxiliary.<task>.main_model_fallback`` is off: the task stays on its own route (and its own
+    ``fallback_chain``) and never falls back to the main agent's model. A local smart-approval judge uses this so a
+    busy GPU does not send review transcripts to the chat's hosted model."""
+    if not task:
+        return True
+    value = _get_auxiliary_task_config(task).get("main_model_fallback")
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "no", "off", "0")
+    return value is not False
+
+
 def _try_main_agent_model_fallback(
     failed_provider: str, task: str | None = None, reason: str = "error",
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
@@ -7762,7 +7774,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
             fb_client, fb_model, fb_label = _try_payment_fallback(
                 resolved_provider, task, reason=reason, failed_base_url=route.base_info,
                 failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
-    elif fb_client is None and not explicit_auth_with_task_chain:
+    elif fb_client is None and not explicit_auth_with_task_chain and _main_model_fallback_allowed(task):
         fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
             failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
