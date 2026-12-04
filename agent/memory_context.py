@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from agent.think_scrubber import _longest_tag_prefix_suffix
 from session_rules.turns import sanitize_context
 
 logger = logging.getLogger(__name__)
@@ -88,10 +89,12 @@ class StreamingContextScrubber:
 
     @staticmethod
     def _max_partial_suffix(buf: str, tag: str) -> int:
-        """Length of the longest buf-suffix that is a (case-insensitive) prefix of ``tag``, else 0."""
-        tag_lower, buf_lower = tag.lower(), buf.lower()
-        span = range(min(len(buf_lower), len(tag_lower) - 1), 0, -1)
-        return next((i for i in span if tag_lower.startswith(buf_lower[-i:])), 0)
+        """Length of the longest buf-suffix that is a (case-insensitive) prefix of ``tag``, else 0.
+        Per delta, so only suffixes starting with the tag's first character are tried."""
+        tag_lower = tag.lower()
+        if len(tag_lower) < 2:
+            return 0
+        return _longest_tag_prefix_suffix(buf.lower()[-(len(tag_lower) - 1):], (tag_lower,))
 
     def _find_boundary_open_tag(self, buf: str) -> int:
         """Find an opening fence only when it starts a block-like span (own line, newline after)."""

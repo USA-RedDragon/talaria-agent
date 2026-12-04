@@ -10,6 +10,7 @@ boundary (stream start / after a newline / whitespace-only line so far), so pros
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Tuple
 
@@ -174,15 +175,45 @@ class StreamingThinkScrubber:
 
     @classmethod
     def _max_partial_suffix(cls, buf: str, tags: tuple[str, ...]) -> int:
-        """Longest buf-suffix that is a strict prefix of any tag (full matches are real tags, handled elsewhere)."""
-        buf_lower = buf.lower()
-        for i in range(min(len(buf_lower), cls._MAX_TAG_LEN - 1), 0, -1):
-            suffix = buf_lower[-i:]
-            if any(len(tag) > i and tag.startswith(suffix) for tag in tags):
-                return i
-        return 0
+        """Longest buf-suffix that is a strict prefix of any tag (full matches are real tags, handled elsewhere).
+
+        Runs on every streamed delta, so only suffixes that start with a tag's first character
+        (``<``) are tried: a delta without one costs a ``find``, not a prefix test per length per tag."""
+        window = buf.lower()[-(cls._MAX_TAG_LEN - 1):]
+        return _longest_tag_prefix_suffix(window, tags)
 
     @classmethod
     def _strip_orphan_close_tags(cls, text: str) -> str:
         """Remove close tags with no matching open (always noise) plus trailing whitespace."""
         return cls._ORPHAN_CLOSE_RE.sub("", text) if "</" in text else text
+
+
+def _longest_tag_prefix_suffix(window: str, tags) -> int:
+    """Length of the longest suffix of *window* that is a strict prefix of one of *tags*, else 0.
+
+    *window* is already lowercased and cut to the longest suffix worth testing. A matching suffix
+    starts with some tag's first character, so only those positions are tried, longest first."""
+    firsts = _first_chars(tuple(tags))
+    if len(firsts) == 1:  # every caller's tags start with "<": one find, usually a miss
+        first = firsts[0]
+        pos = window.find(first)
+        while pos != -1:
+            suffix = window[pos:]
+            i = len(suffix)
+            if any(len(tag) > i and tag.startswith(suffix) for tag in tags):
+                return i
+            pos = window.find(first, pos + 1)
+        return 0
+    for pos in range(len(window)):
+        if window[pos] in firsts:
+            suffix = window[pos:]
+            i = len(suffix)
+            if any(len(tag) > i and tag.startswith(suffix) for tag in tags):
+                return i
+    return 0
+
+
+@functools.lru_cache(maxsize=64)
+def _first_chars(tags: tuple[str, ...]) -> str:
+    """The distinct first characters of *tags*, in one string."""
+    return "".join(sorted({tag[:1] for tag in tags if tag}))
