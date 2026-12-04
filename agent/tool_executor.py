@@ -1009,7 +1009,7 @@ def _run_sequential_tool_execution_middleware(
     if ref.trace is None:
         ref.trace = []
     if prepared is None:
-        executor = DaemonThreadPoolExecutor(max_workers=1)
+        executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-call")
         future = executor.submit(propagate_context_to_thread(_run))
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     started = time.monotonic()
@@ -1585,7 +1585,7 @@ class _ConcurrentBatch:
         max_workers = _max_workers_for_tool_batch([(i, None, self.parsed_calls[i].name) for i in runnable])
         # Daemon workers: the stdlib pool's atexit join would let one wedged tool block exit.
         from tools.daemon_pool import DaemonThreadPoolExecutor
-        executor = DaemonThreadPoolExecutor(max_workers=max_workers)
+        executor = DaemonThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tool-call")
         abandon_executor = False
         try:
             futures, future_to_index = self.submit_all(executor, runnable)
