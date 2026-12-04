@@ -648,6 +648,16 @@ async def await_successor_ready(target, deadline: float) -> bool:
     return False
 
 
+_HEALTH_PATHS = frozenset({'/api/health', '/health'})
+
+
+def _start_hold_health(runner, scope) -> bool:
+    """A health read while ``gateway.listener_start_hold_seconds`` holds a starting gateway's requests."""
+    hold = float(getattr(getattr(runner, 'config', None), 'listener_start_hold_seconds', 0) or 0)
+    return (hold > 0 and scope['type'] == 'http' and scope.get('method') in ('GET', 'HEAD')
+            and scope.get('path') in _HEALTH_PATHS and not getattr(runner, '_draining', False))
+
+
 async def _hold_while_starting(runner, descriptor) -> None:
     """``gateway.listener_start_hold_seconds``: a request that reaches a starting gateway waits for
     READY, up to that bound, instead of the not-ready answer. A stop that begins meanwhile ends the
@@ -1006,6 +1016,10 @@ class GatewayRuntimeAPI:
         if scope['type'] not in {'http', 'websocket'} or descriptor is None:
             return await self.app(scope, receive, send)
         if descriptor['state'] == 'starting':
+            if _start_hold_health(self.runner, scope):
+                # A held start can take seconds (the subagents and processes a predecessor handed over): health
+                # answers now, or the readiness probe fails and the pod leaves the Service meanwhile.
+                return await self.app(scope, receive, send)
             await _hold_while_starting(self.runner, descriptor)
         draining_socket = (descriptor['state'] in {'ready', 'draining'}
             and (self.runner._draining or descriptor['state'] == 'draining')

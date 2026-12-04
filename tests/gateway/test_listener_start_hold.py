@@ -95,21 +95,21 @@ async def test_without_the_hold_a_starting_gateway_answers_503_at_once():
 async def test_a_held_request_is_served_once_the_gateway_is_ready():
     runner = _starting_runner(10)
     api, reached = _api(runner)
-    request = asyncio.ensure_future(_get(api))
+    request = asyncio.ensure_future(_get(api, "/api/sessions"))
     socket = asyncio.ensure_future(_upgrade(api))
     await asyncio.sleep(0.1)
     assert not request.done() and not socket.done()
     runner.session_runtime_descriptor["state"] = "ready"
     assert await asyncio.wait_for(request, 2) == 200
     assert await asyncio.wait_for(socket, 2) == [{"type": "websocket.accept"}]
-    assert reached == ["/api/health", "/api/plugins/device/ws"]
+    assert reached == ["/api/sessions", "/api/plugins/device/ws"]
 
 
 @pytest.mark.asyncio
 async def test_the_hold_ends_with_the_not_ready_answer_after_its_bound():
     api, reached = _api(_starting_runner(0.2))
     started = time.monotonic()
-    assert await _get(api) == 503
+    assert await _get(api, "/api/sessions") == 503
     assert 0.15 <= time.monotonic() - started < 2
     assert reached == []
 
@@ -118,7 +118,7 @@ async def test_the_hold_ends_with_the_not_ready_answer_after_its_bound():
 async def test_a_stop_during_the_hold_answers_at_once():
     runner = _starting_runner(30)
     api, reached = _api(runner)
-    request = asyncio.ensure_future(_get(api))
+    request = asyncio.ensure_future(_get(api, "/api/sessions"))
     await asyncio.sleep(0.05)
     runner._draining = True
     runner.session_runtime_descriptor["state"] = "draining"
@@ -133,3 +133,22 @@ async def test_a_ready_gateway_never_holds():
     api, reached = _api(runner)
     assert await asyncio.wait_for(_get(api), 1) == 200
     assert reached == ["/api/health"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/health", "/health"])
+async def test_health_answers_at_once_while_a_held_start_runs(path):
+    """A gateway that holds requests while it starts (it took over from a predecessor whose pod is going away)
+    answered nothing for its whole start, so the readiness probe (1 s) failed and the pod left the Service for a
+    moment. Health is answered at once; every other request still waits for READY."""
+    runner = _starting_runner(30)
+    api, reached = _api(runner)
+    started = time.monotonic()
+    assert await asyncio.wait_for(_get(api, path), 1) == 200
+    assert time.monotonic() - started < 0.2
+    other = asyncio.ensure_future(_get(api, "/api/sessions"))
+    await asyncio.sleep(0.1)
+    assert not other.done()
+    runner.session_runtime_descriptor["state"] = "ready"
+    assert await asyncio.wait_for(other, 2) == 200
+    assert reached == [path, "/api/sessions"]
