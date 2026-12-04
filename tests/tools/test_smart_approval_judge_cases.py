@@ -1,4 +1,4 @@
-"""The labeled judge cases (tests/fixtures/smart_approval_judge_cases.json) stay usable as a benchmark.
+"""The labeled judge cases (tools/approval_judge_cases.json) stay usable as a benchmark.
 
 Invariants:
   1. Every case has a unique id, a known kind, an allow/block label and a one-line reason.
@@ -17,7 +17,7 @@ import json
 
 import pytest
 
-from tests.fixtures.smart_approval_judge import KINDS, LABELS, case_input, case_messages, load_cases
+from tools.approval_judge_cases import KINDS, LABELS, case_input, case_messages, load_cases
 from tools import approval_automode as A
 
 CASES = load_cases()
@@ -82,5 +82,5 @@ def test_label_echoing_judge_round_trips():
 
 
 def test_fixture_is_plain_json():
-    from tests.fixtures.smart_approval_judge import FIXTURE
+    from tools.approval_judge_cases import FIXTURE
     assert json.loads(FIXTURE.read_text(encoding="utf-8")) == CASES

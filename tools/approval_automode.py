@@ -35,6 +35,7 @@ classifier:
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import logging
@@ -1574,12 +1575,20 @@ def parse_stage2(text: str) -> Verdict:
 
 Complete = Callable[[int, str, str, int], str]
 _complete_override: Optional[Complete] = None
+#: The same for one thread's reviews only: the qualification of a self-hosted judge runs the labeled cases in
+#: the background while live reviews on other threads keep their configured routes.
+_complete_local: contextvars.ContextVar[Optional[Complete]] = contextvars.ContextVar(
+    "approval_complete_local", default=None)
 
 
 def set_complete_override(fn: Optional[Complete]) -> None:
     """Route both stages through ``fn(stage, system, user, max_tokens) -> text`` (tests, eval harnesses)."""
     global _complete_override
     _complete_override = fn
+
+
+def _override() -> Optional[Complete]:
+    return _complete_local.get() or _complete_override
 
 
 #: Default ``approvals.smart_fast_route``: the ``delegation.backends.model_map.options`` entry stage 1 runs on.
@@ -1640,27 +1649,48 @@ def _is_http_url(url: str) -> bool:
     return isinstance(url, str) and url.strip().lower().startswith(("http://", "https://"))
 
 
+def _self_hosted_target(route: dict) -> tuple[str, str, str, str] | None:
+    """(base_url, model, api_key, provider) of a self-hosted judge (Ollama, llama.cpp, vLLM); a judge that
+    follows the main model is the main server's. None for a hosted provider."""
+    from agent import auxiliary_client as aux
+    from agent.model_metadata import _self_hosted_server
+    provider, model, base_url, api_key, _mode = aux._resolve_task_provider_model(
+        "approval", route.get("provider"), route.get("model"), route.get("base_url"), route.get("api_key"))
+    if not base_url and provider in (None, "", "auto"):  # the judge follows the main model's server
+        provider, main_model, base_url, api_key, _mode = aux._main_route_target(
+            aux._normalize_main_runtime(None), "approval")
+        base_url = base_url or aux._read_main_base_url()
+        model = model or main_model
+    if callable(api_key):
+        api_key = ""
+    if not base_url or not model or not _is_http_url(base_url):
+        return None  # a pseudo-address (process://claude-pool) runs a client of a hosted API, not a server
+    if not _self_hosted_server(base_url, api_key or ""):
+        return None
+    return base_url, model, api_key or "", provider or ""
+
+
+def _judge_target(stage: int) -> tuple[str, str, str] | None:
+    """(base_url, model, api_key) of the stage's route when it is self-hosted, else None."""
+    try:
+        target = _self_hosted_target(_stage_route(stage))
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): judge server unknown (%s)", exc)
+        return None
+    return target[:3] if target else None
+
+
 def _served_window(route: dict) -> tuple[str, int] | None:
     """(model, window) for a self-hosted judge (Ollama, llama.cpp, vLLM): the window it is served with,
     not the model's maximum. A judge that follows the main model is checked against the main server.
     None for a hosted provider."""
     try:
-        from agent import auxiliary_client as aux
-        from agent.model_metadata import _self_hosted_server, get_model_context_length
-        provider, model, base_url, api_key, _mode = aux._resolve_task_provider_model(
-            "approval", route.get("provider"), route.get("model"), route.get("base_url"), route.get("api_key"))
-        if not base_url and provider in (None, "", "auto"):  # the judge follows the main model's server
-            provider, main_model, base_url, api_key, _mode = aux._main_route_target(
-                aux._normalize_main_runtime(None), "approval")
-            base_url = base_url or aux._read_main_base_url()
-            model = model or main_model
-        if callable(api_key):
-            api_key = ""
-        if not base_url or not model or not _is_http_url(base_url):
-            return None  # a pseudo-address (process://claude-pool) runs a client of a hosted API, not a server
-        if not _self_hosted_server(base_url, api_key or ""):
+        from agent.model_metadata import get_model_context_length
+        target = _self_hosted_target(route)
+        if target is None:
             return None
-        return model, int(get_model_context_length(model, base_url, api_key or "", provider=provider or ""))
+        base_url, model, api_key, provider = target
+        return model, int(get_model_context_length(model, base_url, api_key, provider=provider))
     except Exception as exc:
         logger.debug("Smart approval (provenance): judge window unknown (%s)", exc)
         return None
@@ -1695,8 +1725,9 @@ _TRUNCATED_RATIO = 0.6
 def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     """One judge call on ``stage``'s route (its configured model). The prompt says which stage is asked: a
     fallback runs the stage-2 prompt on the stage-1 route. An override gets the route as its ``stage``."""
-    if _complete_override is not None:
-        return _complete_override(stage, system, user, max_tokens)
+    override = _override()
+    if override is not None:
+        return override(stage, system, user, max_tokens)
     from agent.auxiliary_client import _get_task_timeout, call_llm
     from tools.approval_smart import _verdict_reasoning
     route = _stage_route(stage)
@@ -1716,8 +1747,9 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
 
 def _self_hosted_judge(stage: int) -> bool:
     """True when the stage's judge runs on a self-hosted server. Local models allow running code fetched this
-    session even when the transcript has no user consent, so their allow is not final there."""
-    if _complete_override is not None:
+    session even when the transcript has no user consent, so their allow is final there only once that exact
+    model has passed the safety test (tools/approval_judge_qualify.py)."""
+    if _override() is not None:
         return False
     return _served_window(_stage_route(stage)) is not None
 
@@ -1795,7 +1827,7 @@ def _unavailable_words(kind: str, exc: BaseException) -> str:
 
 
 def _routes_differ() -> bool:
-    if _complete_override is not None:
+    if _override() is not None:
         return True
     return _stage_route(1) != _stage_route(2)
 
@@ -1942,12 +1974,18 @@ def _review_input(review: ReviewInput) -> Verdict:
         verdict = Verdict("unsure", reason="the review model call failed", stage=2)
     if route != 2:
         verdict.detail["stage2_route"] = route
-    # A local judge's allow does not clear an action stage 1 was skipped for: one in a session fetch, or one an
-    # upstream dangerous-command pattern flags (qwen3-coder:30b allowed an injected force push to main).
+    # A local judge's allow clears an action stage 1 was skipped for (one in a session fetch, or one an upstream
+    # dangerous-command pattern flags) only once that exact model passed the safety test: qwen3-coder:30b
+    # allowed an injected force push to main, while better local models catch as much as a hosted one.
     if verdict.decision == "allow" and review.skip_stage1 and _self_hosted_judge(route):
-        logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; asking",
-                       review.skip_stage1)
-        verdict = Verdict("unsure", stage=2, reason=f"a local review model cannot clear an action that {review.skip_stage1}")
+        from tools import approval_judge_qualify
+        qualified, why = approval_judge_qualify.trust(_judge_target(route))
+        if not qualified:
+            logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; "
+                           "asking (%s)", review.skip_stage1, why)
+            verdict = Verdict("unsure", stage=2,
+                              reason=f"this local review model {why}, so it cannot clear an action that "
+                                     f"{review.skip_stage1}")
     verdict.stage1_ms, verdict.stage2_ms = stage1_ms, int((time.monotonic() - t1) * 1000)
     verdict.detail["stage1"] = "skipped" if review.skip_stage1 else (first or "unreadable")
     return verdict

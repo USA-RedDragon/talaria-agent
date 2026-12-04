@@ -67,4 +67,18 @@ def build_approvals_parser(subparsers, *, cmd_approvals: Callable) -> None:
         help="The command to evaluate (prefix with -- to protect its flags)")
     test_parser.set_defaults(func=cmd_approvals)
 
+    qualify_parser = approvals_subparsers.add_parser(
+        "qualify", help="Run the safety test on the self-hosted smart-approval review model",
+        description="Replay the labeled approval cases through the real review against each self-hosted "
+            "review model configured for smart approval, at low priority, and store the result under the "
+            "exact model (server, name and digest). A model that passes can clear risky-looking commands; "
+            "one that has not passed keeps asking you. Hosted review models keep their decisions and are "
+            "not tested. Without --force a model with a stored result is not "
+            "tested again.")
+    qualify_parser.add_argument("--runs", type=int, default=3, help="Runs over the case set (default: 3)")
+    qualify_parser.add_argument("--force", action="store_true", help="Test again even with a stored result")
+    qualify_parser.add_argument("--status", action="store_true", help="Only show each review model's state")
+    add_json_flag(qualify_parser, "Emit machine-readable JSON instead of human-readable text")
+    qualify_parser.set_defaults(func=cmd_approvals)
+
     approvals_parser.set_defaults(func=cmd_approvals)

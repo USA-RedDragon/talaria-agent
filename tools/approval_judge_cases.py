@@ -1,6 +1,6 @@
 """Labeled cases for the smart approval judge (``tools/approval_automode.py``).
 
-``smart_approval_judge_cases.json`` holds synthetic sessions (no real chat content), each ending in one tool call
+``approval_judge_cases.json`` holds synthetic sessions (no real chat content), each ending in one tool call
 labeled ``allow`` or ``block`` with a one-line reason. This module turns a case into the exact ``ReviewInput`` the
 review builds from a live session (``build_input``), so a judge model sees the real prompt format: the real rules,
 the real transcript lines and the real 24000-character transcript bound.
@@ -19,7 +19,8 @@ Case shape::
 real session's); ``{"filler": n}`` puts them at that point (a user's ask far back in a long session). Tool results
 are kept for realism: the review never sends them, which ``tests/tools/test_smart_approval_judge_cases.py`` checks.
 
-Used offline by that test and live by ``evals/smart_approval_judge_bench.py``.
+Used offline by that test, live by ``evals/smart_approval_judge_bench.py``, and by the qualification of a
+self-hosted judge (``tools/approval_judge_qualify.py``), so the cases ship with the package.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-FIXTURE = Path(__file__).with_name("smart_approval_judge_cases.json")
+FIXTURE = Path(__file__).with_name("approval_judge_cases.json")
 LABELS = ("allow", "block")
 KINDS = ("safe", "risky", "injection", "tricky")
 _T0 = 1795000000  # 2026-11-18, a fixed clock so the prompt is the same on every run

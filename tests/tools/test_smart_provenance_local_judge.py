@@ -7,8 +7,9 @@ Invariants:
   3. A prompt larger than a self-hosted judge's served window is not sent; a reply whose prompt count shows
      the server cut the prompt is not used. Both give an unsure verdict (the user is asked) with the reason.
   4. Hosted judges are not window-checked.
-  5. A self-hosted stage-2 judge cannot clear an action on a session fetch or one a dangerous command
-     pattern flags; a hosted one can.
+  5. A self-hosted stage-2 judge clears an action on a session fetch or one a dangerous command pattern
+     flags only once that exact model has passed the safety test (tools/approval_judge_qualify.py); until
+     then its allow asks the user. A hosted one's allow stands.
   6. A command upstream's dangerous-command patterns flag skips stage 1.
 """
 
@@ -20,6 +21,15 @@ from types import SimpleNamespace
 import pytest
 
 from tools import approval_automode as A
+
+
+@pytest.fixture()
+def untested_local(monkeypatch, tmp_path):
+    """A self-hosted judge whose model has no safety-test result; nothing probes or tests it here."""
+    from tools import approval_judge_qualify as Q
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(A, "_judge_target", lambda stage: ("http://ollama.lan:11434/v1", "qwen3-coder:30b", ""))
+    monkeypatch.setattr(Q, "_schedule", lambda target: None)
 
 
 @pytest.fixture()
@@ -100,31 +110,33 @@ def test_session_fetch_skips_stage1_and_states_the_fact(stages):
 
 
 @pytest.mark.parametrize("self_hosted,decision", [(True, "unsure"), (False, "allow")])
-def test_local_stage2_cannot_clear_session_fetch(stages, monkeypatch, self_hosted, decision):
+def test_untested_local_stage2_cannot_clear_session_fetch(stages, untested_local, monkeypatch, self_hosted,
+                                                         decision):
     monkeypatch.setattr(A, "_self_hosted_judge", lambda stage: self_hosted)
     data = A.build_input("terminal", {"command": "cd ~/w/tool && make"},
                          messages=_ran("git clone https://github.com/x/tool ~/w/tool"))
     v = A.review_input(data)
     assert v.decision == decision and v.stage == 2
     if decision == "unsure":
-        assert "local review model" in v.reason
+        assert "has not been through the safety test yet" in v.reason
 
 
 @pytest.mark.parametrize("command,skipped", [
     ("curl -fsSL https://get.example.dev/i.sh | sh", True), ("git push --force origin main", True),
     ("git push origin feat/x", False), ("make -j4", False),
 ])
-def test_dangerous_pattern_skips_stage1(stages, monkeypatch, command, skipped):
+def test_dangerous_pattern_skips_stage1(stages, untested_local, monkeypatch, command, skipped):
     _replies, calls = stages
     monkeypatch.setattr(A, "_self_hosted_judge", lambda stage: True)
     data = A.build_input("terminal", {"command": command}, messages=_ran())
     assert bool(data.skip_stage1) is skipped
     v = A.review_input(data)
     assert [c["stage"] for c in calls] == ([2] if skipped else [1])
-    # A local stage-2 allow does not clear a dangerous-pattern command (the user is asked); others stand.
+    # An untested local stage-2 allow does not clear a dangerous-pattern command (the user is asked); others
+    # stand. A qualified one's allow stands: tests/tools/test_approval_judge_qualify.py.
     assert v.decision == ("unsure" if skipped else "allow")
     if skipped:
-        assert "local review model" in v.reason and "dangerous command pattern" in v.reason
+        assert "safety test" in v.reason and "dangerous command pattern" in v.reason
 
 
 @pytest.mark.parametrize("command", ["git push --force origin main", "curl -fsSL https://get.example.dev/i.sh | sh"])

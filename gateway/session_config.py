@@ -62,6 +62,11 @@ def _client_config(cfg):
     return result
 
 
+def _judge_status():
+    from tools.approval_judge_qualify import status
+    return status()
+
+
 async def config_get(connection, ref, params):
     if set(params) - {'session_id', 'profile', 'key', 'cwd'}:
         raise AuthorityRefusal('invalid_params')
@@ -106,6 +111,8 @@ async def config_get(connection, ref, params):
                 'details_mode': lambda: {'value': display.get('details_mode', 'collapsed')},
                 'approvals.mode': lambda: {'value': _get_approval_mode()},
                 'approval_mode': lambda: {'value': _get_approval_mode()},
+                # The smart-approval review models and whether a self-hosted one passed the safety test.
+                'approvals.judge': lambda: {'stages': _judge_status()},
                 'project': lambda: _project(params, policy, cfg),
                 'profile': lambda: {'home': str(home), 'display': str(home)},
             }

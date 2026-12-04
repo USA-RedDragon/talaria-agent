@@ -982,6 +982,9 @@ def _warm_turn_machinery_sync() -> int:
         logger.info("Model context warmed: %s -> %d tokens (%s)", ctx.model, ctx.context_length, ctx.context_source)
     except Exception:
         logger.debug("model-context warm-up failed (non-fatal)", exc_info=True)
+    # A self-hosted smart-approval judge is tested in the background when it is new or re-pulled.
+    from tools.approval_judge_qualify import start_background
+    start_background()
     return len(tool_defs)
 
 
