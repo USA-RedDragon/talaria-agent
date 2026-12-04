@@ -46,13 +46,14 @@ class JobTable:
         """PID -> process id, for the processes whose PID the harness recorded."""
         return {p["pid"]: proc for proc, p in self.processes.items() if isinstance(p.get("pid"), int) and p["pid"] > 1}
 
-    def own_pids(self) -> dict:
-        """PID -> {"id", "command"} for every recorded PID and every live descendant of one."""
+    def own_pids(self, kids: dict | None = None) -> dict:
+        """PID -> {"id", "command"} for every recorded PID and every descendant of one. ``kids`` is the process
+        tree of the machine the command runs on (PID -> child PIDs); without it this host's /proc is read."""
         out = {pid: {"id": proc, "command": self.processes[proc].get("command", "")[:200]}
                for pid, proc in self.pids().items()}
         out.update({pid: {"id": "echo $!", "command": ""} for pid in self.started_pids if pid > 1 and pid not in out})
         if out:
-            kids = _proc_children()
+            kids = _proc_children() if kids is None else kids
             todo = [pid for pid in out if not self.processes.get(out[pid]["id"], {}).get("exited")]
             while todo:
                 parent = todo.pop()
@@ -911,23 +912,28 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         pids = kill_pids(command)
         if pids is None:
             pids = _debug_pids(command)
+        from tools import approval_own_lineage as lineage
         if pids is not None:
+            machine = lineage.Machine(agent)
             table = job_table(agent, messages)
-            by_pid = table.own_pids()
+            by_pid = table.own_pids(machine.kids())
             if any(p not in by_pid for p in pids):
                 table = job_table(agent, messages, root=True)
-                by_pid = table.own_pids()
+                by_pid = table.own_pids(machine.kids())
             missing = [p for p in pids if p not in by_pid]
             if not missing:
                 return JobCheck(True, [{"pid": p, **by_pid[p]} for p in pids])
             return JobCheck(False, fact="PID " + ", ".join(str(p) for p in missing)
                             + (" is" if len(missing) == 1 else " are")
                             + " not a process this agent or its subagents started in this session")
+        plan = lineage.kill_plan(command)
+        if plan is not None:
+            return lineage.check_plan(plan, agent, messages)
         probe = job_table(agent, messages)
         sudo: set = set()
         targets = _rm_targets(command, probe, args.get("workdir"), sudo)
         if targets is None:
-            return None
+            return _check_deletions(command, args.get("workdir"), agent, messages)
 
         def own(t: str, table: JobTable) -> bool:
             return _own_traced(t, table) if t in sudo else _own_dir(t, table)
@@ -940,3 +946,18 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
                         "created in this session" + (" that a trace proved" if set(foreign) & sudo else ""))
     return None
+
+
+def _check_deletions(command: str, workdir, agent, messages) -> JobCheck | None:
+    """``rmdir``, ``rm`` of files, ``git clean`` and ``find -delete`` (tools/approval_own_lineage.py)."""
+    from tools import approval_own_lineage as lineage
+    probe = job_table(agent, messages)
+    targets = lineage.delete_targets(command, probe, workdir)
+    if targets is None:
+        return None
+    if not all(lineage.own_target(p, k, probe) for p, k in targets):
+        probe = job_table(agent, messages, root=True)
+    foreign = [p for p, k in targets if not lineage.own_target(p, k, probe)]
+    if not foreign:
+        return JobCheck(True, [{"path": p} for p, _ in targets])
+    return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a path this agent or its subagents created in this session")
