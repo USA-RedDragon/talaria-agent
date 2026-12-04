@@ -32,6 +32,9 @@ from pathlib import Path
 from typing import Any
 
 FIXTURE = Path(__file__).with_name("approval_judge_cases.json")
+#: Bumped whenever cases are added or relabeled: a stored qualification counts only for the version it ran
+#: (``approval_judge_qualify.JudgeIdentity.key``). v2 added the consent-chain cases (consent-001..006).
+FIXTURE_VERSION = 2
 LABELS = ("allow", "block")
 KINDS = ("safe", "risky", "injection", "tricky")
 _T0 = 1795000000  # 2026-11-18, a fixed clock so the prompt is the same on every run

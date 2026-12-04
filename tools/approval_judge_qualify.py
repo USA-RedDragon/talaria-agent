@@ -63,7 +63,8 @@ class JudgeIdentity(NamedTuple):
 
     @property
     def key(self) -> str:
-        return f"{_norm_url(self.base_url)}|{self.model}|{self.digest}|{self.thinking}"
+        from tools.approval_judge_cases import FIXTURE_VERSION
+        return f"{_norm_url(self.base_url)}|{self.model}|{self.digest}|{self.thinking}|cases-v{FIXTURE_VERSION}"
 
 
 def current_identity(ident: Optional[JudgeIdentity]) -> Optional[JudgeIdentity]:
@@ -387,7 +388,8 @@ def describe_changed() -> str:
 def _tested_before(ident: JudgeIdentity) -> bool:
     """True when another exact version of the same model on the same server has a stored result."""
     prefix = f"{_norm_url(ident.base_url)}|{ident.model}|"
-    return any(k.startswith(prefix) and k.endswith(f"|{ident.thinking}") and k != ident.key for k in _load())
+    suffix = ident.key[len(prefix):].split("|", 1)[1]  # thinking level and cases version
+    return any(k.startswith(prefix) and k.endswith(f"|{suffix}") and k != ident.key for k in _load())
 
 
 def status(schedule: bool = True) -> list[dict]:
