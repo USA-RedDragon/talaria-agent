@@ -202,6 +202,9 @@ class SessionListingMixin:
             return False
         if row["source"] in query.exclude_sources:
             return False
+        if (row["source"] in getattr(query, "exclude_ownerless_sources", ()) and not row.get("chat_id")
+                and row.get("end_reason") != "compression"):
+            return False
         if query.cwd_prefix and not _under(row["cwd"], query.cwd_prefix):
             return False
         workspace = getattr(query, "workspace_key", None)

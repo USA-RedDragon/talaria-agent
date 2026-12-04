@@ -130,7 +130,7 @@ def _session_filter_where(
     session_key: str | None = None, exclude_sources: list[str] | None = None, cwd_prefix: str | None = None,
     min_message_count: int = 0, archived_only: bool = False, include_archived: bool = False,
     include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
-    workspace_key: str | None = None,
+    workspace_key: str | None = None, exclude_ownerless_sources: list[str] | None = None,
 ) -> tuple[list[str], list[Any]]:
     """Shared ``sessions s`` WHERE builder so counts line up with listed rows. ``exclude_children``
     hides sub-agent runs and compression continuations but keeps branch/reset children
@@ -156,6 +156,10 @@ def _session_filter_where(
         (source_clause, source_params),
         ("s.session_key = ?", [session_key] if session_key else []),
         (f"s.source NOT IN ({_session_ids_placeholders(exclude_sources or ())})", exclude_sources or []),
+        # ``SessionQuery.exclude_ownerless_sources``: no owning chat and no compression continuation.
+        (f"NOT (COALESCE(s.source, '') IN ({_session_ids_placeholders(exclude_ownerless_sources or ())}) "
+         "AND COALESCE(s.chat_id, '') = '' AND COALESCE(s.end_reason, '') != 'compression')",
+         exclude_ownerless_sources or []),
         (_cwd_prefix_clause(cwd_prefix) if cwd_prefix else ("", [])),
         (_workspace_key_clause(workspace_key) if workspace_key else ("", [])),
         (_LINEAGE_MESSAGE_FLOOR_SQL, [min_message_count] * 2 if min_message_count > 0 else []),
@@ -1400,6 +1404,7 @@ def list_sessions_rich(
     include_pinned: bool = False, session_key: str | None = None, include_hidden: bool = False,
     include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
     workspace_key: str | None = None, with_preview: bool = True, row_memo: Any = None,
+    exclude_ownerless_sources: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """List sessions with preview (``with_preview=False``: empty) and ``last_active`` in one query. ``order_by_last_active`` sorts
     by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
@@ -1416,6 +1421,7 @@ def list_sessions_rich(
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
         archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
         local_created_sources=local_created_sources, workspace_key=workspace_key,
+        exclude_ownerless_sources=exclude_ownerless_sources,
     )
     # The archived-only view is the recovery surface for rows that dropped out of every
     # default list: a session that is archived AND hidden (Bot Mode marks its sessions
@@ -1531,7 +1537,7 @@ def list_sessions_rich(
             session_key=session_key, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
             min_message_count=min_message_count, archived_only=False, include_archived=True,
             include_subagents=include_subagents, local_created_sources=local_created_sources,
-            workspace_key=workspace_key,
+            workspace_key=workspace_key, exclude_ownerless_sources=exclude_ownerless_sources,
         )
         if not include_hidden and not archived_only:
             pinned_clauses.append("s.hidden = 0")

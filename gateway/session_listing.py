@@ -83,6 +83,21 @@ def _excluded_sources():
     return (*INTERNAL_LISTING_SOURCES, 'api_server')
 
 
+def _dropped_labels(rule):
+    """``(never, ownerless)``: the ``source`` labels whose rows ``_offered`` drops whatever else they hold, so the
+    listing leaves them out in SQL instead of returning them to be judged one by one.
+    *never*: neither a local label, a client app's label nor a messaging platform's (delegate runs, ``acp``, ...).
+    *ownerless*: local labels no legacy history row carries (``cron``, ``local``): such a row is offered only as a
+    closed canonical chat, so one with no ``chat_id`` that does not continue by compression is never offered."""
+    from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+    from session_rules.legacy_local import client_label, not_client_labels
+    never = tuple(sorted(label for label in not_client_labels(rule) | LEGACY_LOCAL_SOURCES
+                         if label not in _LOCAL_SOURCES and _messaging_platform(label) is None))
+    ownerless = tuple(sorted(label for label in _LOCAL_SOURCES
+                             if label not in LEGACY_LOCAL_SOURCES and not client_label(label, rule)))
+    return never, ownerless
+
+
 def _picker_row(row_id, row, tip, sid):
     return {'id': row_id, 'session_id': sid, 'resolved_id': sid, 'title': row.title or '',
             'source': tip.source, 'started_at': row.started_at,
@@ -100,17 +115,21 @@ def _native_reader(authority, actor):
             and {'session:read', 'session:create'} <= actor.capabilities)
 
 
-def legacy_readable(authority, actor, sid):
+def legacy_readable(authority, actor, sid, *, row=None, own_profile=None, rule=None):
     """Whether this picker lists old local row *sid* (unadopted: no receipt, no route) to *actor*, so a
-    read of it may show it without adopting it (``gateway/session_stored_reads.py``)."""
+    read of it may show it without adopting it (``gateway/session_stored_reads.py``).
+    A listing passes what it already holds: *row*, *sid*'s compact row as read in its snapshot, and the store's
+    *own_profile* and owner *rule*; each one left None is read here."""
     from gateway.session_local_migration import legacy_row
     store = authority_persistence(authority)
-    row = store.sessions.get(sid, compact=True)
+    if row is None:
+        row = store.sessions.get(sid, compact=True)
     if actor.profile_id != authority.profile_id or row is None or not _native_reader(authority, actor):
         return False
-    rule = owner_rule()
+    rule = owner_rule() if rule is None else rule
     try:
-        validate_legacy_row(_own_profile(store), legacy_row(row), subject=actor.subject, rule=rule)
+        validate_legacy_row(_own_profile(store) if own_profile is None else own_profile, legacy_row(row),
+                            subject=actor.subject, rule=rule)
         return store.bindings.authorize_history(session_id=sid, profile_id=actor.profile_id, subject=actor.subject,
                                                 may_create='session:create' in actor.capabilities, owner=rule)
     except AuthorityRefusal as exc:
@@ -156,7 +175,11 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     """
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
+    rule = owner_rule()
+    drops = _dropped_labels(rule)
     binding = (workspace, query, include_hidden) if audience is None else (workspace, query, include_hidden, audience)
+    # Offsets count the rows the listing returns, so a cursor holds only under the drop rule that minted it.
+    binding = (*binding, drops)
     offset = _decode_cursor(cursor, binding) if cursor is not None else 0
     if not _native_reader(authority, actor):
         if audience is not None:
@@ -171,19 +194,19 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     with store.messages.read_snapshot() as check, snapshot_lineage_index():
         page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                             workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
-                            audience=audience, session_ids=session_ids)
+                            audience=audience, session_ids=session_ids, rule=rule, drops=drops)
         if check():
             reads.keep()
         return page
 
 
 def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,
-                 audience, session_ids):
+                 audience, session_ids, rule, drops):
     """``stored_picker_sessions``' page, read inside one ``read_snapshot`` (*check*), so a verdict it keeps for
     later pages (``_judged_closed``) is the one its reads judged."""
     walk, hint_key = {'consumed': 0}, None
     if session_ids is not None:
-        candidates = _asked_candidates(authority, actor, store, session_ids)
+        candidates = _asked_candidates(authority, actor, store, session_ids, rule)
     else:
         first = _BATCH
         if offset == 0:
@@ -191,7 +214,7 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
             hint_key = (actor.profile_id, actor.subject, binding)
             first = min(max(_BATCH, _walk_hints(authority).get(hint_key, 0)), _BATCH_MAX)
         candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check,
-                                        first_batch=first, walk=walk)
+                                        first_batch=first, walk=walk, rule=rule, drops=drops)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
     scan_started = time.perf_counter()
     while len(sessions) < limit:
@@ -230,18 +253,20 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
 
 
 def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check=None, *,
-                       first_batch=_BATCH, walk=None):
+                       first_batch=_BATCH, walk=None, rule=None, drops=None):
     """Each stored row the picker may list, newest first, from storage *offset*, as
-    ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``."""
+    ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``.
+    *drops*: ``_dropped_labels(rule)``, the rows left out in SQL; offsets count the rows the listing returns."""
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
     own_profile = _own_profile(store)
-    rule = owner_rule()
+    rule = owner_rule() if rule is None else rule
+    never, ownerless = _dropped_labels(rule) if drops is None else drops
     # No previews: most listed rows are judged and dropped (another principal's runs outnumber a user's chats),
     # and the picker reads its page's previews itself (``fill_picker_fields``).
-    listing = SessionQuery(exclude_sources=_excluded_sources(), order=SessionOrder.LAST_ACTIVE,
-                           include_hidden=include_hidden, workspace_key=workspace, search_text=query, previews=False,
-                           reuse_rows=True)
-    seen = set()
+    listing = SessionQuery(exclude_sources=(*_excluded_sources(), *never), exclude_ownerless_sources=ownerless,
+                           order=SessionOrder.LAST_ACTIVE, include_hidden=include_hidden, workspace_key=workspace,
+                           search_text=query, previews=False, reuse_rows=True)
+    seen, platforms = set(), {}
     memo = _verdict_memo(authority) if check is not None else None
     batch, start = first_batch, offset
     while True:
@@ -265,18 +290,19 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
             if walk is not None:
                 walk['consumed'] = offset - start
             last = short and offset == end
-            offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge)
+            offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge,
+                               platforms)
             if offered is not None:
                 yield *offered, offset, last
         if short:
             return
 
 
-def _asked_candidates(authority, actor, store, session_ids):
+def _asked_candidates(authority, actor, store, session_ids, rule=None):
     """The rows named by *session_ids* the picker offers, as ``_stored_candidates`` yields them, found by id.
     Their storage offset says nothing (``0``) and the last one ends the listing."""
     own_profile = _own_profile(store)
-    rule = owner_rule()
+    rule = owner_rule() if rule is None else rule
     seen = set()
     for sid in dict.fromkeys(session_ids):
         row = store.sessions.get(sid, compact=True)
@@ -287,14 +313,21 @@ def _asked_candidates(authority, actor, store, session_ids):
             yield *offered, 0, False
 
 
-def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None):
+def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None):
     """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
     *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read.
-    *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``."""
+    *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``.
+    *platforms*: the listing's ``{label: messaging label?}`` memo."""
     from gateway.session_local_migration import legacy_row
     local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
-    if not local and _messaging_platform(row.source) is None:
-        return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
+    if not local:
+        messaging = None if platforms is None else platforms.get(row.source)
+        if messaging is None:
+            messaging = _messaging_platform(row.source) is not None
+            if platforms is not None:
+                platforms[row.source] = messaging
+        if not messaging:
+            return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
     if local and judge is not None:
         closed = _judged_closed(authority, actor, store, row, judge)
         if closed is not _SLOW:
@@ -309,11 +342,16 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
                 return closed, (closed['id'], row.session_id, entry)
             # Not ``legacy_readable``: a row that is its own owner has a ``chat_id``, which no legacy row has.
             return None
-    sid = store.lineage.tip(row.session_id)
-    tip = store.sessions.get(sid, compact=True)
-    if tip is None:
-        return None
     root_id = getattr(entry, 'lineage_root_id', None)
+    if root_id is None and row.end_reason != 'compression':
+        # Its own tip (``lineage.tip`` follows only compression-ended parents), and not a projected root: the row
+        # as the listing (or the lookup) read it is what reading it again by id would answer.
+        sid, tip = row.session_id, row
+    else:
+        sid = store.lineage.tip(row.session_id)
+        tip = store.sessions.get(sid, compact=True)
+        if tip is None:
+            return None
     if not local:
         # A messaging conversation, under its lineage root (the cold mount; the listing
         # projects a compressed lineage onto its tip): this profile's rows the mount opens.
@@ -329,7 +367,7 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             return None
         seen.add(closed['id'])
         return closed, (closed['id'], sid, entry)
-    if not legacy_readable(authority, actor, sid):
+    if not legacy_readable(authority, actor, sid, row=tip, own_profile=own_profile, rule=rule):
         return None
     return _picker_row(row.session_id, row, tip, sid), (root_id or row.session_id, sid, entry)
 

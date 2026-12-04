@@ -503,6 +503,9 @@ class SessionQuery:
 
     sources: Optional[tuple[str, ...]] = None
     exclude_sources: tuple[str, ...] = ()
+    #: Rows of these sources are left out when no chat owns them (``chat_id`` unset) and they do not continue by
+    #: compression (``end_reason`` other than ``compression``): a stored picker never offers such a row.
+    exclude_ownerless_sources: tuple[str, ...] = ()
     cwd_prefix: Optional[str] = None
     include_children: bool = False
     min_message_count: int = 0

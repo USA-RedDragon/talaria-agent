@@ -985,6 +985,7 @@ class SQLiteSessionRepository:
         with refusals(holder):
             rows = list_sessions_rich(holder,
                 sources=_listed(query.sources), exclude_sources=_listed(query.exclude_sources),
+                exclude_ownerless_sources=_listed(query.exclude_ownerless_sources),
                 cwd_prefix=query.cwd_prefix, limit=_sql_limit(window), offset=window.offset,
                 include_children=query.include_children, min_message_count=query.min_message_count,
                 project_compression_tips=query.project_compression_tips,
