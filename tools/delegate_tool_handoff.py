@@ -348,6 +348,18 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
 
 
 # ── Next gateway: resume ────────────────────────────────────────────────────
+# Rebuilding a handed-off child reads its whole stored transcript and builds an agent: a takeover that adopted a
+# dozen units did them all in the same second, held the new gateway near a core and kept the store's writer busy
+# while its listener came up. This many rebuilds run together; the others wait their turn.
+RESUME_BUILDS_AT_ONCE = 2
+_resume_builds = threading.BoundedSemaphore(RESUME_BUILDS_AT_ONCE)
+
+
+def resume_build_slot():
+    """Held while a resumed unit rebuilds its children (not while they run)."""
+    return _resume_builds
+
+
 def resume_handed_off_delegations(only=None) -> int:
     """Gateway start: run every unit the previous gateway handed off (only those of ``only`` when given). With
     ``delegation.restart_handoff`` now off, each unit is delivered at once with its unfinished children interrupted,
@@ -448,24 +460,25 @@ class _ResumedUnit:
         with open_persistence(profile_scope()) as db:
             parent = _ResumeParent(self.spec.get("parent") or {}, db)
             built = []
-            for i in (i for i in indexes if i not in results):
-                if self._stopped:
-                    break
-                child_spec = (self.spec.get("children") or {}).get(str(i))
-                try:
-                    if child_spec is None:
-                        raise _NotResumable("the handoff record has no entry for it")
-                    if (answered := self._answered_entry(i, child_spec, db)) is not None:
-                        results[i] = answered
+            with resume_build_slot():  # the rebuilds only: the children run outside it
+                for i in (i for i in indexes if i not in results):
+                    if self._stopped:
+                        break
+                    child_spec = (self.spec.get("children") or {}).get(str(i))
+                    try:
+                        if child_spec is None:
+                            raise _NotResumable("the handoff record has no entry for it")
+                        if (answered := self._answered_entry(i, child_spec, db)) is not None:
+                            results[i] = answered
+                            continue
+                        child = self._build(i, child_spec, parent, db)
+                    except Exception as exc:
+                        logger.warning("Async delegation %s: task %d cannot be resumed: %s", self.delegation_id, i, exc)
+                        results[i] = _fabricated_entry(
+                            i, "interrupted", f"Interrupted by a gateway restart and could not be resumed: {exc}", None)
                         continue
-                    child = self._build(i, child_spec, parent, db)
-                except Exception as exc:
-                    logger.warning("Async delegation %s: task %d cannot be resumed: %s", self.delegation_id, i, exc)
-                    results[i] = _fabricated_entry(
-                        i, "interrupted", f"Interrupted by a gateway restart and could not be resumed: {exc}", None)
-                    continue
-                self.children[i] = child
-                built.append((i, {"goal": child_spec["goal"]}, child))
+                    self.children[i] = child
+                    built.append((i, {"goal": child_spec["goal"]}, child))
             if self._stopped:  # stopped while building: nothing runs here
                 for _, _, child in built:
                     _detach_child(parent, child)
