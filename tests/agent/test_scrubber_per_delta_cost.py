@@ -20,11 +20,11 @@ from agent.think_scrubber import THINK_CLOSE_TAGS, THINK_OPEN_TAGS, StreamingThi
 class _CountingStr(str):
     calls = 0
 
-    def startswith(self, *args, **kwargs):  # noqa: D102
+    def startswith(self, *args, **kwargs):
         type(self).calls += 1
         return super().startswith(*args, **kwargs)
 
-    def lower(self):  # noqa: D102 - keep counting through the scrubbers' own lowercasing
+    def lower(self):
         return type(self)(super().lower())
 
 

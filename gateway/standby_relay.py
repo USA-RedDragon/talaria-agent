@@ -45,7 +45,7 @@ _STANDBY_BODY = json.dumps({"status": "standby", "detail": "this gateway is a st
 # once it took over (``gateway.run_api.start_gateway_api``).
 _listeners: dict[tuple[str, int], socket.socket] = {}
 # The relays of this process: their connections run on after the takeover, until each ends.
-_relays: list["StandbyRelay"] = []
+_relays: list[StandbyRelay] = []
 
 
 def open_listener_socket(host: str, port: int) -> Optional[socket.socket]:

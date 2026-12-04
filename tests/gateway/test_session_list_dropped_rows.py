@@ -104,7 +104,7 @@ def test_rows_the_picker_never_offers_leave_the_listing_in_sql(legacy, monkeypat
 
 def test_a_listed_row_is_not_read_again_by_id(legacy, monkeypatch):
     """The listing already read each row: judging it (its tip, its legacy checks) reads it by id no more."""
-    authority, peer, own = legacy
+    authority, peer, _own = legacy
     _page(authority, peer)  # warm
     store = authority.persistence
     gets = []

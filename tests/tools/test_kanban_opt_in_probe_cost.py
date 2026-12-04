@@ -10,8 +10,8 @@ import pytest
 @pytest.fixture
 def counted(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    import hermes_cli.auth_xai as auth_xai
-    import hermes_cli.tools_config as tools_config
+    from hermes_cli import auth_xai
+    from hermes_cli import tools_config
 
     calls = {"platform_tools": 0, "xai_reads": 0}
     real_platform_tools = tools_config._get_platform_tools
@@ -27,7 +27,7 @@ def counted(monkeypatch):
 
     monkeypatch.setattr(tools_config, "_get_platform_tools", platform_tools)
     monkeypatch.setattr(auth_xai, "_read_xai_oauth_tokens", xai)
-    import hermes_cli.auth as auth
+    from hermes_cli import auth
     monkeypatch.setattr(auth, "_read_xai_oauth_tokens", xai, raising=False)
     return calls
 
