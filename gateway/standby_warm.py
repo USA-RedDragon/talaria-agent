@@ -80,13 +80,35 @@ def recorded_warm_modules(home) -> list[str]:
             if isinstance(n, str) and _NAME.match(n) and n.split(".", 1)[0] not in _SKIP_TOP]
 
 
-def import_modules(names: Iterable[str]) -> tuple[int, int]:
+# The warm-up runs beside the gateway it replaces, on the same node, and only has to finish before that one lets
+# go: it takes at most this share of a core on average (it ran at full speed and starved the active gateway).
+STANDBY_WARM_CPU_SHARE = 0.25
+
+
+class CpuPacer:
+    """Sleeps between pieces of work so the calling thread's CPU time stays within *share* of the wall time."""
+
+    def __init__(self, share: float = STANDBY_WARM_CPU_SHARE):
+        self.share = share
+        self.cpu0, self.wall0 = time.thread_time(), time.monotonic()
+
+    def pace(self) -> None:
+        if self.share <= 0 or self.share >= 1:
+            return
+        ahead = (time.thread_time() - self.cpu0) / self.share - (time.monotonic() - self.wall0)
+        if ahead > 0:
+            time.sleep(ahead)
+
+
+def import_modules(names: Iterable[str], pacer: Optional[CpuPacer] = None) -> tuple[int, int]:
     """Import each module not imported yet; (imported, failed). A module that fails or exits at
     import is left for the boot or the turn that needs it to report."""
     imported = failed = 0
     for name in names:
         if name in sys.modules:
             continue
+        if pacer is not None:
+            pacer.pace()
         try:
             importlib.import_module(name)
             imported += 1
@@ -155,10 +177,11 @@ def warm_standby(home, config=None) -> dict:
     machinery is left to the boot, which warms it in the launch profile's scope."""
     started = time.monotonic()
     result = {"recorded": 0, "imported": 0, "failed": 0}
+    pacer = CpuPacer()
     try:
         recorded = recorded_warm_modules(home)
         result["recorded"] = len(recorded)
-        imported, failed = import_modules([*FIRST_TURN_MODULES, *recorded])
+        imported, failed = import_modules([*FIRST_TURN_MODULES, *recorded], pacer)
         result.update(imported=imported, failed=failed)
     except Exception:
         logger.debug("Standby warm imports failed", exc_info=True)
@@ -166,6 +189,7 @@ def warm_standby(home, config=None) -> dict:
     if not getattr(config, "multiplex_profiles", False):
         steps.append(_warm_turn_machinery)
     for step in steps:
+        pacer.pace()
         try:
             step()
         except (Exception, SystemExit):
