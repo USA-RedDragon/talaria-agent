@@ -90,3 +90,33 @@ def test_a_failed_export_never_stops_the_release(monkeypatch):
         raise OSError("disk full")
     monkeypatch.setattr(L, "export_listing_memo", boom)
     turn_carry._carry_listing_verdicts(type("R", (), {"session_authority": "A"})())
+
+
+def test_a_plain_restart_also_leaves_the_verdicts(monkeypatch):
+    """A gateway with no turn to carry stops on the plain path, not through the carrier's release."""
+    from gateway import run_bootstrap, turn_carry
+    seen = []
+    monkeypatch.setattr(turn_carry, "_carry_listing_verdicts", lambda runner: seen.append(runner))
+    monkeypatch.setattr(turn_carry, "released", lambda: False)
+    runner = type("R", (), {"_restart_requested": True})()
+    run_bootstrap._export_listing_for_successor(runner)
+    assert seen == [runner]
+
+
+def test_a_stop_that_is_no_restart_leaves_nothing(monkeypatch):
+    from gateway import run_bootstrap, turn_carry
+    seen = []
+    monkeypatch.setattr(turn_carry, "_carry_listing_verdicts", lambda runner: seen.append(runner))
+    monkeypatch.setattr(turn_carry, "released", lambda: False)
+    run_bootstrap._export_listing_for_successor(type("R", (), {"_restart_requested": False})())
+    run_bootstrap._export_listing_for_successor(None)
+    assert seen == []
+
+
+def test_a_carrier_that_already_left_them_does_not_write_again(monkeypatch):
+    from gateway import run_bootstrap, turn_carry
+    seen = []
+    monkeypatch.setattr(turn_carry, "_carry_listing_verdicts", lambda runner: seen.append(runner))
+    monkeypatch.setattr(turn_carry, "released", lambda: True)
+    run_bootstrap._export_listing_for_successor(type("R", (), {"_restart_requested": True})())
+    assert seen == []

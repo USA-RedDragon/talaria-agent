@@ -1302,6 +1302,15 @@ def _export_tickets_for_successor(runner) -> None:
         logger.warning("Could not hand the socket tickets to the next gateway", exc_info=True)
 
 
+def _export_listing_for_successor(runner) -> None:
+    """Just before a restart releases the profile, leave the stored listing's row verdicts for the next gateway
+    (``turn_carry._carry_listing_verdicts``), unless a carrier already did when it released the profile."""
+    from gateway import turn_carry
+    if runner is None or not getattr(runner, "_restart_requested", False) or turn_carry.released():
+        return
+    turn_carry._carry_listing_verdicts(runner)
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
@@ -1565,6 +1574,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             remove_pid_file()
             relay_to = _listener_relay_target(runner)
             _export_tickets_for_successor(runner)
+            _export_listing_for_successor(runner)
             release_gateway_runtime_lock()
             stop_trace.finish("bootstrap: lock released")
             # gateway.restart_memory_shutdown_after_release_seconds: alongside the listener's relay.
