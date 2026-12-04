@@ -1532,9 +1532,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 return
             try:
                 # Read only the bytes written since the last poll, plus the process status.
+                # Hermes's own read command, shell-safe as written: the user-command background
+                # rewrite re-scanned all ~850 characters of it every tick and never changes it.
                 raw = env.execute(  # absolute paths only: "/" survives the job deleting its cwd
                     log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
-                    cwd="/", timeout=10).get("output", "")
+                    cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
                 reply = parse_log_delta_reply(raw)
                 if reply is None and self._retries_unreachable(session):
                     # A handoff backend that did not answer (a device that is reconnecting): not an exit.

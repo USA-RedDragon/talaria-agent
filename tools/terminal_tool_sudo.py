@@ -361,7 +361,14 @@ def _all_sudo_noninteractive(command: str) -> bool:
     return count > 0 and noninteractive == count
 
 
+# A command word that ``shlex`` reads as ``sudo`` spells s, u, d, o with only quotes or backslashes
+# between them (``su"do"``, ``s\udo``). Text without that cannot name sudo; skip the scan.
+_MAYBE_SUDO_WORD = re.compile(r"""s[\\'"]*u[\\'"]*d[\\'"]*o""")
+
+
 def _scan_real_sudo(command: str, askpass: bool = False) -> tuple[str, int, int]:
+    if _MAYBE_SUDO_WORD.search(command) is None:
+        return command, 0, 0
     out: list[str] = []
     sudo_count = noninteractive = 0
     sudo_opts = sudo_value = False

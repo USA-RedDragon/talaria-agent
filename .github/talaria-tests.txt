@@ -1285,3 +1285,4 @@ tests/tools/test_kanban_opt_in_probe_cost.py
 tests/pm/test_paths_resolved_once.py
 tests/agent/test_scrubber_per_delta_cost.py
 tests/agent/test_strip_think_blocks_prefilter.py
+tests/tools/test_process_registry_poll_cost.py
