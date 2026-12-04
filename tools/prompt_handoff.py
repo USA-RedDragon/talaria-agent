@@ -164,6 +164,23 @@ def adopted(prompt_id) -> bool:
         return str(prompt_id) in _adopted
 
 
+def drop_unadopted(session_key: str, request_id) -> bool:
+    """Withdraw a handed-over approval whose call never ran again here (the turn or subagent that owned it ended
+    first): it leaves the waiting list and the gateway queue, so no card stays listed with nobody waiting on it. True
+    when it dropped one."""
+    from tools import approval as _approval
+    with _lock:
+        waiting = _approvals.get(session_key) or []
+        entry = next((e for e in waiting if e.data.get("request_id") == request_id), None)
+        if entry is None:
+            return False
+        waiting.remove(entry)
+        if not waiting:
+            _approvals.pop(session_key, None)
+    _approval.withdraw_gateway_approval(session_key, request_id, "the subagent ended before it asked again")
+    return True
+
+
 def handed_here(prompt_id) -> bool:
     """Whether *prompt_id* is a prompt a restart handed to this process: still waiting for its call, or adopted."""
     pid = str(prompt_id)

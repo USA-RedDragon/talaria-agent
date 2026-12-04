@@ -230,6 +230,8 @@ def _child_state(child: Any) -> dict[str, Any]:
     state: dict[str, Any] = {"session_id": getattr(child, "session_id", None), **_registry_progress(child)}
     if waits := state_waits(child):
         state["waits"] = waits  # the next gateway goes on waiting for these processes
+    if prompts := getattr(child, "_handoff_prompts", None):
+        state["prompts"] = list(prompts)  # the next gateway re-raises them under the same id (``_restore_prompts``)
     try:
         from tools.delegate_tool_routes import child_profile_scope
         from tools.terminal_tool import get_session_cwd
@@ -238,6 +240,60 @@ def _child_state(child: Any) -> dict[str, Any]:
     except Exception:
         pass
     return state
+
+
+def _child_threads(child: Any) -> set:
+    tids = set()
+    tracker = getattr(child, "_tool_worker_threads", None)
+    lock = getattr(child, "_tool_worker_threads_lock", None)
+    if tracker is not None and lock is not None:
+        with lock:
+            tids.update(tracker)
+    if (tid := getattr(child, "_execution_thread_id", None)) is not None:
+        tids.add(tid)
+    return tids
+
+
+def withdraw_parked(child: Any) -> bool:
+    """The per-turn carry: a child parked on its own approval card is handed over now, as a chat turn parked on its
+    prompt is (``gateway.turn_boundary._withdraw``). Only the next gateway can show and answer the card once the
+    profile is released, so holding the child here kept the card unanswerable until the carry ceiling stopped it with
+    a deny. The card's record goes with the child's state (``prompts``), its wait ends without a durable result
+    (``turn_boundary_handoff.withdraw``), the child stops at that boundary, and the resumed child runs the call again
+    and adopts the same card. True when it withdrew one."""
+    if getattr(child, "_handoff_prompts", None):
+        return False
+    from tools.approval_gateway_wait import parked_on
+    parked = parked_on(_child_threads(child))
+    if not parked:
+        return False
+    child._handoff_prompts = [
+        {"kind": "approval", "prompt_id": entry.data.get("request_id"), "session_key": session_key,
+         "data": _jsonable(dict(entry.data)) or {}, "authority": _jsonable(dict(getattr(entry, "authority", None) or {}))}
+        for session_key, entry in parked]
+    from agent import turn_boundary_handoff as boundary
+    boundary.withdraw(child)
+    logger.info("Restart carry: subagent %s parked on approval %s; handed to the next gateway at once",
+                getattr(child, "_subagent_id", None) or getattr(child, "session_id", None),
+                ", ".join(str(p["prompt_id"]) for p in child._handoff_prompts))
+    return True
+
+
+def _restore_prompts(spec: dict) -> list:
+    """Next gateway: register the approval cards a carried child was parked on under their old ids
+    (``prompt_handoff.add_approval``), before it runs the call again; returns their ids."""
+    from tools import prompt_handoff
+    ids = []
+    for prompt in spec.get("prompts") or []:
+        if not isinstance(prompt, dict) or prompt.get("kind") != "approval" or not isinstance(prompt.get("data"), dict):
+            continue
+        try:
+            prompt_handoff.add_approval(prompt["session_key"], prompt["data"], authority=prompt.get("authority"))
+            ids.append((prompt["session_key"], prompt["data"].get("request_id")))
+        except Exception:
+            logger.warning("Could not restore a subagent's handed-off approval %s", prompt.get("prompt_id"),
+                           exc_info=True)
+    return ids
 
 
 # After ``deadline`` a child still inside a tool call is asked to yield it (a foreground terminal command moves to
@@ -323,12 +379,30 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
                 if index not in reached:
                     stop(index, child)
                     del pending[index]
+            carried = [pending[i] for i in reached] + [getattr(r, "child", None) for i in reached
+                                                     for r in helpers.get(i, ()) if getattr(r, "child", None)]
+            done = threading.Event()
+
+            def watch_parked() -> None:
+                # A carried child (or one of its own subagents) parked on its own approval now, or later in the carry,
+                # is handed over at once instead of at the end of the boundary window.
+                while not done.wait(0.1):
+                    for c in carried:
+                        try:
+                            withdraw_parked(c)
+                        except Exception:
+                            logger.debug("Could not hand over a parked subagent", exc_info=True)
+            watcher = threading.Thread(target=watch_parked, daemon=True, name="restart-carry-parked-approvals")
+            watcher.start()
             from tools.delegate_tool_subunits import wait_while_carried
-            for index, event in reached.items():
-                # Only while the child is still in its turn: one that left it without reaching its boundary is
-                # stopped below at once instead of holding the whole carry for the boundary window.
-                if wait_while_carried(event, pending[index], max(0.0, boundary_until - time.monotonic())):
-                    del pending[index]
+            try:
+                for index, event in reached.items():
+                    # Only while the child is still in its turn: one that left it without reaching its boundary is
+                    # stopped below at once instead of holding the whole carry for the boundary window.
+                    if wait_while_carried(event, pending[index], max(0.0, boundary_until - time.monotonic())):
+                        del pending[index]
+            finally:
+                done.set()
             deadline = max(deadline, boundary_until)
         yielded = False
         while pending:
@@ -483,6 +557,8 @@ class _ResumedUnit:
         self.delegation_id = unit["delegation_id"]
         self.children: dict[int, Any] = {}
         self._stopped = self._handing_off = False
+        # ``(session_key, request_id)`` of the approval cards its children were handed over parked on.
+        self.parked: list = []
 
     def interrupt(self) -> None:
         self._stopped = True
@@ -540,7 +616,14 @@ class _ResumedUnit:
                     else:
                         _close_child(child, "Failed to close a resumed subagent that was stopped")
                 built = []
-            combined = self._execute(built, goals, parent) if built else {}
+            try:
+                combined = self._execute(built, goals, parent) if built else {}
+            finally:
+                if self.parked:
+                    # A card whose call never ran again (the child stopped first) leaves the chat with its unit.
+                    from tools import prompt_handoff
+                    for session_key, request_id in self.parked:
+                        prompt_handoff.drop_unadopted(session_key, request_id)
         for entry in combined.get("results") or []:
             results[entry["task_index"]] = entry
         for i in indexes:
@@ -619,10 +702,16 @@ class _ResumedUnit:
             raise _NotResumable("its stored session is missing")
         if row.ended_at and row.end_reason != "compression":
             db.sessions.reopen(session_id)
-        cut = _close_cut_tool_calls(db, session_id)
-        if cut:
-            logger.info("Async delegation %s: task %d had %d tool call(s) cut by the restart", self.delegation_id,
-                        index, cut)
+        # A child handed over while parked on an approval card: the call it waited in runs again here and adopts the
+        # same card (registered now under its old id), instead of reading as cut.
+        parked = _restore_prompts(spec)
+        if parked:
+            self.parked.extend(parked)
+        else:
+            cut = _close_cut_tool_calls(db, session_id)
+            if cut:
+                logger.info("Async delegation %s: task %d had %d tool call(s) cut by the restart", self.delegation_id,
+                            index, cut)
         history = _conversation(db, session_id)
         cfg = _load_config()
         route = self._route(index, spec, parent, cfg)
@@ -651,6 +740,8 @@ class _ResumedUnit:
         # No stored turn means the child never started its conversation: it starts on its goal.
         child._delegate_resume = {"cwd": spec.get("cwd"), **({"history": history, "message": RESUME_MESSAGE}
                                                               if history else {})}
+        if parked and history:
+            child._delegate_resume["pending_calls"] = True  # its last step's calls run again (``resume_turn_args``)
         from tools.delegate_tool_wait import restore
         restore(child, spec.get("waits"))
         from tools.delegate_tool_subunits import restore as restore_children

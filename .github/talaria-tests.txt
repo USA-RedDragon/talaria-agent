@@ -1113,6 +1113,7 @@ tests/tools/test_process_wait_clarity.py
 tests/tools/test_project_skills_scope.py
 tests/tools/test_registry.py
 tests/tools/test_request_tool_approval.py
+tests/tools/test_restart_carry_parked_approval.py
 tests/tools/test_restart_carry_subagent_boundary.py
 tests/tools/test_restart_carry_subagent_helpers.py
 tests/tools/test_restart_carry_subagent_relay.py

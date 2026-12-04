@@ -1313,7 +1313,7 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
 # entry (completed, or a failure of its own) is the child's result and is kept.
 _RESUMABLE_STATUSES = frozenset({"interrupted", "stalled"})
 # What a child's stop records about its own work (``delegate_tool_handoff._handoff_fn``), written only when it has some.
-_CHILD_STOP_KEYS = ("waits", "units", "waiting")
+_CHILD_STOP_KEYS = ("waits", "units", "waiting", "prompts")
 
 
 def hand_off_for_restart(grace_seconds: float, timeout_seconds: float, *, boundary_seconds: Optional[float] = None,

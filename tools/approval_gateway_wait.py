@@ -71,6 +71,33 @@ class _ApprovalEntry:
         self.expired = False
 
 
+_parked_lock = threading.Lock()
+# Thread ident -> (session key, entry) of the gateway approval that thread waits on now. A restart's carry reads it to
+# hand a background subagent parked on its own approval over at once (``delegate_tool_handoff``) instead of holding it
+# on the old gateway, where nobody can answer it, until the carry ceiling.
+_parked: dict = {}
+
+
+def parked_on(thread_ids) -> list:
+    """``(session_key, entry)`` of each gateway approval one of *thread_ids* waits on now (its own wait, not a
+    coalesced follower's)."""
+    with _parked_lock:
+        return [_parked[t] for t in thread_ids if t in _parked]
+
+
+@contextlib.contextmanager
+def _parked_wait(session_key: str, entry):
+    tid = threading.get_ident()
+    with _parked_lock:
+        _parked[tid] = (session_key, entry)
+    try:
+        yield
+    finally:
+        with _parked_lock:
+            if _parked.get(tid, (None, None))[1] is entry:
+                _parked.pop(tid, None)
+
+
 def _identity_digest(text) -> str:
     return hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -317,7 +344,9 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         _ctx._fire_approval_hook("pre_approval_request", **payload)
         # Bridges sync agent thread → async gateway.
         try:
-            if adopted is None:
+            if adopted is None or entry.data.get("subagent"):
+                # A subagent's handed-over card is listed again by its own transport (the restart lists only the
+                # chat turn's prompts, ``turn_boundary.show_record``); same request id, so the viewer keeps one card.
                 notify_cb(dict(entry.data))
             approval_published()
             # Bounded delivery trace (#138133): the notifier completed without raising, which is
@@ -341,8 +370,9 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
                 _approval.resolve_gateway_approval(session_key, "once", request_id=entry.data.get("request_id"))
 
         poll_kw = {"tick": _tick} if watch is not None else {}
-        state = _poll_event(entry.event, session_key, timeout_s=timeout_s, **poll_kw,
-                            interrupt_log="Approval wait interrupted — returning deny for session %s")
+        with _parked_wait(session_key, entry):
+            state = _poll_event(entry.event, session_key, timeout_s=timeout_s, **poll_kw,
+                                interrupt_log="Approval wait interrupted — returning deny for session %s")
         cancelled = _cancel_cause(state, entry)
         if state == "interrupted":
             # Coalesced followers wake with the cause instead of a deny nobody issued.

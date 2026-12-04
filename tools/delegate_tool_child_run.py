@@ -1220,6 +1220,13 @@ class _ChildRun:
         if handoff.get("history"):
             resume = {"conversation_history": handoff["history"]}
             user_message = handoff["message"]
+            if handoff.pop("pending_calls", False):
+                # Handed over parked on an approval card: the turn goes on from the step it stopped in, and the call
+                # it waited in runs again and adopts the same card (``agent.turn_boundary_handoff.play_resume``).
+                from agent.turn_boundary_handoff import adopt_turn
+                staged = list(handoff["history"])
+                if (anchor := adopt_turn(staged, child)) is not None:
+                    resume, user_message = {"conversation_history": staged}, anchor
         if message is not None:  # woken from a wait: continue this conversation with the process result
             user_message, resume = message, {"conversation_history": history} if history else {}
 
