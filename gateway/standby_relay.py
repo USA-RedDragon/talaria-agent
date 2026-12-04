@@ -38,6 +38,8 @@ HOLD_S = 30.0
 # is reported: 503.
 TAKEOVER_HEALTH_S = 30.0
 _HEALTH_PATHS = (HEALTH_PATH, b"/health")
+# In one network namespace every client and the active gateway reach a standby from this address: it tells nothing.
+_SHARED_LOOPBACK = ("127.0.0.1", "::1")
 _TAKING_OVER_BODY = json.dumps({"status": "taking_over", "detail": "this gateway owns the profile; its listener is starting"})
 # The active gateway's address is probed again after this long, so a stop or a move is noticed.
 TARGET_TTL_S = 5.0
@@ -218,6 +220,8 @@ class StandbyRelay:
         # Ports this gateway's own server serves now (``serving``), and when the takeover began.
         self._served: dict[int, asyncio.Event] = {}
         self._released_at: Optional[float] = None
+        # Set once the active gateway relayed a connection here: it stopped serving and hands over to this one.
+        self._active_stopped = False
         self._tasks: set[asyncio.Task] = set()
         self._target_ip: Optional[str] = None
         self._target_at = 0.0
@@ -279,7 +283,7 @@ class StandbyRelay:
             _relays.remove(self)
 
     def _released(self) -> bool:
-        if self.taken_over:
+        if self.taken_over or self._active_stopped:
             return True
         if self._owner_gone is None:
             return False
@@ -366,6 +370,14 @@ class StandbyRelay:
             if PROBE_HEADER in names:
                 await self._answer_standby(writer)
                 return
+            peer = writer.get_extra_info("peername")
+            if (not self._active_stopped and self._target_ip is not None and isinstance(peer, tuple) and peer
+                    and peer[0] == self._target_ip and peer[0] not in _SHARED_LOOPBACK):
+                # The active gateway relays its own listener here once it stopped serving (it is about to let go of
+                # the profile): relaying back to it would loop until the client gives up.
+                self._active_stopped = True
+                self._mark_released()
+                logger.info("Standby: the active gateway at %s relays here; it stopped serving", peer[0])
             if port == self._health_port and path in _HEALTH_PATHS and self._released():
                 await self._answer_taking_over(writer)
                 return

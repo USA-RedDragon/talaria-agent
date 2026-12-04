@@ -313,6 +313,43 @@ async def test_between_the_takeover_and_its_own_listener_health_answers_at_once(
 
 
 @pytest.mark.asyncio
+async def test_a_connection_the_active_gateway_relays_here_is_never_relayed_back():
+    """The gateway being replaced stops serving and relays its listener here before it lets go of the profile. A
+    standby that relayed such a connection back to it made a loop until the client's timeout (a failed health
+    probe at every restart). A connection from the active gateway's own address means it stopped serving: health
+    answers at once, anything else waits for this gateway's own listener."""
+    active = FakeActive()
+    active.server = await asyncio.start_server(active._handle, "127.0.0.2", 0)
+    active.port = active.server.sockets[0].getsockname()[1]
+    sock, port = _listening()
+    relay = _relay(["127.0.0.2"], port, active.port, local_host="127.0.0.1")
+    relay._target_ip, relay._target_at = "127.0.0.2", time.monotonic()
+    await relay.start({port: sock})
+    try:
+        # The active gateway's listener relays a probe here: it arrives from the active gateway's address.
+        started = time.monotonic()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, local_addr=("127.0.0.2", 0))
+        writer.write(b"GET /api/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(), 1.0)
+        writer.close()
+        status, body = int(data.split(b" ", 2)[1]), data.split(b"\r\n\r\n", 1)[-1]
+        assert status == 200 and json.loads(body)["status"] == "taking_over"
+        assert time.monotonic() - started < 0.5
+        assert all(PROBE_HEADER in r.lower() for r in active.requests)
+        pending = asyncio.ensure_future(_get(port, b"/e"))
+        await asyncio.sleep(0.3)
+        assert not pending.done()
+        relay.serving(port)
+        own = await asyncio.start_server(lambda r, w: _answer(r, w, b"own"), sock=sock)
+        assert await asyncio.wait_for(pending, 5) == (200, b"own")
+        own.close()
+    finally:
+        await relay.aclose()
+        await active.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_takeover_whose_listener_never_comes_stops_answering_health(monkeypatch):
     monkeypatch.setattr(standby_relay, "TAKEOVER_HEALTH_S", 0.2)
     sock, port = _listening()
