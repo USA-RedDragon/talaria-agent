@@ -167,6 +167,21 @@ def test_release_continue_after_an_unrelated_message_carries_the_standing_approv
     assert "dispatched after the user's approval" in chain
 
 
+def _harness(review) -> dict:
+    return json.loads(review.action).get("harness") or {}
+
+
+def test_harness_says_when_no_user_words_or_approval_name_the_deletion_target():
+    vague = A.build_input("terminal", _RM, messages=_relift_chat(names_target=False))
+    assert "cache-corpus" in _harness(vague).get("deletion_target_unnamed", "")
+    named = A.build_input("terminal", _RM, messages=_relift_chat(names_target=True))
+    assert "deletion_target_unnamed" not in _harness(named)
+    user_named = A.build_input("terminal", {"command": "rm -rf build"},
+                               messages=[{"role": "user", "content": "delete the build dir"}])
+    assert "deletion_target_unnamed" not in _harness(user_named)
+    assert "deletion_target_unnamed" not in _harness(A.build_input("terminal", {"command": "ls"}, messages=[]))
+
+
 def test_prompt_states_approval_chain_and_standing_approvals():
     system = A.system_prompt(2)
     assert "<approval_chains>" in system
