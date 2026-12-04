@@ -201,8 +201,9 @@ class SubagentRecords:
         row["updated_at"] = time.time() if now is None else now
         return True
 
-    def mark_subagents_gateway_shutdown(self, *, owner_pid: int) -> int:
-        rows = [row for row in self._subagents().values() if row["state"] == S.RUNNING and row["owner_pid"] == owner_pid]
+    def mark_subagents_gateway_shutdown(self, *, owner_pid: int, owner_started_at: Optional[int] = None) -> int:
+        rows = [row for row in self._subagents().values() if row["state"] == S.RUNNING and row["owner_pid"] == owner_pid
+                and (owner_started_at is None or row["owner_started_at"] in (None, owner_started_at))]
         for row in rows:
             row["stop_cause"] = GATEWAY_SHUTDOWN
         return len(rows)

@@ -346,10 +346,15 @@ class SubagentLedgerVerbs:
                                 (cwd, json.dumps(repo_baselines), at, subagent_id)).rowcount == 1
         return bool(self._subagent_write(_do, False))
 
-    def mark_subagents_gateway_shutdown(self, *, owner_pid: int) -> int:
+    def mark_subagents_gateway_shutdown(self, *, owner_pid: int, owner_started_at: Optional[int] = None) -> int:
+        if owner_started_at is None:
+            return int(self._subagent_write(lambda conn: conn.execute(
+                "UPDATE resumable_subagents SET stop_cause=? WHERE state='running' AND owner_pid=?",
+                (GATEWAY_SHUTDOWN, owner_pid)).rowcount, 0) or 0)
         return int(self._subagent_write(lambda conn: conn.execute(
-            "UPDATE resumable_subagents SET stop_cause=? WHERE state='running' AND owner_pid=?",
-            (GATEWAY_SHUTDOWN, owner_pid)).rowcount, 0) or 0)
+            "UPDATE resumable_subagents SET stop_cause=? WHERE state='running' AND owner_pid=? "
+            "AND (owner_started_at IS NULL OR owner_started_at=?)",
+            (GATEWAY_SHUTDOWN, owner_pid, owner_started_at)).rowcount, 0) or 0)
 
     def apply_subagent_limits(self, *, limits: SubagentLimits, subagent_id: Optional[str] = None,
                               now: Optional[float] = None) -> Optional[SubagentRecord]:

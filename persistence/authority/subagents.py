@@ -239,8 +239,9 @@ class SubagentLedger(Protocol):
         """A ``running`` row's document takes ``cwd`` and ``repo_baselines``, ``updated_at`` stamped; True when it changed."""
         ...
 
-    def mark_subagents_gateway_shutdown(self, *, owner_pid: int) -> int:
-        """Every ``running`` row of ``owner_pid`` takes stop cause :data:`GATEWAY_SHUTDOWN` (nothing else moves); returns how many."""
+    def mark_subagents_gateway_shutdown(self, *, owner_pid: int, owner_started_at: Optional[int] = None) -> int:
+        """Every ``running`` row of ``owner_pid`` (and, when given, ``owner_started_at``: two pods' gateways can share a
+        pid) takes stop cause :data:`GATEWAY_SHUTDOWN` (nothing else moves); returns how many."""
         ...
 
     def apply_subagent_limits(self, *, limits: SubagentLimits, subagent_id: Optional[str] = None, now: Optional[float] = None) -> Optional[SubagentRecord]:

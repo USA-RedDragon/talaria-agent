@@ -515,7 +515,9 @@ def note_gateway_shutdown() -> int:
             agent._delegate_stop_cause = GATEWAY_SHUTDOWN
     marked = 0
     for db in _profile_dbs():
-        marked += _write(db, lambda ledger: ledger.mark_subagents_gateway_shutdown(owner_pid=os.getpid())) or 0
+        # By pid and start time: the successor in another pod can have the same pid in its own pid namespace.
+        owner = _owner_identity()
+        marked += _write(db, lambda ledger: ledger.mark_subagents_gateway_shutdown(**owner)) or 0
     return marked
 
 

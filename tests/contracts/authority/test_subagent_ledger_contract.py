@@ -196,6 +196,17 @@ def test_gateway_shutdown_marks_this_owners_running_rows(coord):
     assert coord.get_subagent(subagent_id="other").stop_cause is None and coord.get_subagent(subagent_id="res").stop_cause is None
 
 
+def test_gateway_shutdown_leaves_another_process_with_the_same_pid_alone(coord):
+    """Two pods' gateways share one state.db and can both be pid 301 in their own pid namespaces: a gateway that
+    retires after the takeover must not mark the successor's running subagents as stopped by its shutdown."""
+    seed(coord, "mine", S.RUNNING, now=T0)
+    seed(coord, "successor", S.RUNNING, now=T0, owner=(PID, BIRTH + 800))
+    # CONTRACT: with owner_started_at, only rows of that very process take the cause.
+    assert coord.mark_subagents_gateway_shutdown(owner_pid=PID, owner_started_at=BIRTH) == 1
+    assert coord.get_subagent(subagent_id="mine").stop_cause == GATEWAY_SHUTDOWN
+    assert coord.get_subagent(subagent_id="successor").stop_cause is None
+
+
 def test_limits_expire_delete_and_cap(coord):
     ttl = LIMITS.ttl_hours * 3600
     now = T0 + SUBAGENT_EXPIRED_RETENTION_SECONDS + ttl + 100
