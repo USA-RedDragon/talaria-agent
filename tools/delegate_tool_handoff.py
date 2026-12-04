@@ -350,9 +350,14 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
 # ── Next gateway: resume ────────────────────────────────────────────────────
 # Rebuilding a handed-off child reads its whole stored transcript and builds an agent: a takeover that adopted a
 # dozen units did them all in the same second, held the new gateway near a core and kept the store's writer busy
-# while its listener came up. This many rebuilds run together; the others wait their turn.
-RESUME_BUILDS_AT_ONCE = 2
+# while its listener came up. This many rebuilds run together, each paced to a quarter core; the others wait.
+RESUME_BUILDS_AT_ONCE = 1
 _resume_builds = threading.BoundedSemaphore(RESUME_BUILDS_AT_ONCE)
+
+
+def _resume_pacer():
+    from gateway.standby_warm import CpuPacer
+    return CpuPacer()
 
 
 def resume_build_slot():
@@ -461,9 +466,11 @@ class _ResumedUnit:
             parent = _ResumeParent(self.spec.get("parent") or {}, db)
             built = []
             with resume_build_slot():  # the rebuilds only: the children run outside it
+                pacer = _resume_pacer()
                 for i in (i for i in indexes if i not in results):
                     if self._stopped:
                         break
+                    pacer.pace()
                     child_spec = (self.spec.get("children") or {}).get(str(i))
                     try:
                         if child_spec is None:

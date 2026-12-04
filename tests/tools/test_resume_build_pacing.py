@@ -11,7 +11,7 @@ import time
 from tools import delegate_tool_handoff as H
 
 
-def test_at_most_two_rebuilds_run_together(monkeypatch):
+def test_one_rebuild_runs_at_a_time(monkeypatch):
     running, peak, lock = [0], [0], threading.Lock()
 
     def build():
@@ -28,7 +28,19 @@ def test_at_most_two_rebuilds_run_together(monkeypatch):
         t.start()
     for t in threads:
         t.join(5)
-    assert peak[0] == H.RESUME_BUILDS_AT_ONCE == 2
+    assert peak[0] == H.RESUME_BUILDS_AT_ONCE == 1
+
+
+def test_the_rebuilds_are_paced(monkeypatch):
+    paced = []
+    monkeypatch.setattr(H, "_resume_pacer", lambda: type("P", (), {"pace": lambda self: paced.append(1)})())
+    unit = H._ResumedUnit({"delegation_id": "d2", "goals": ["a", "b"], "kept": {},
+                           "handoff": {"version": H._SPEC_VERSION,
+                                       "children": {"0": {"goal": "a"}, "1": {"goal": "b"}}}})
+    monkeypatch.setattr(unit, "_answered_entry", lambda i, spec, db: None)
+    monkeypatch.setattr(unit, "_build", lambda i, spec, parent, db: (_ for _ in ()).throw(H._NotResumable("x")))
+    unit.run()
+    assert len(paced) == 2
 
 
 def test_a_unit_rebuilds_its_children_inside_a_slot(monkeypatch):
