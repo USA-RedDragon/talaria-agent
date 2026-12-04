@@ -1654,9 +1654,38 @@ def _named_route(name: str) -> dict:
             if isinstance(opt.get(k), str) and opt[k].strip()}
 
 
+#: The route id of the hosted fallback judge (``_hosted_route``), next to the stage routes 1 and 2.
+HOSTED_ROUTE = 3
+
+
+def _hosted_route() -> dict:
+    """The first hosted entry of ``auxiliary.approval.fallback_chain``, as a route; {} when there is none. A
+    self-hosted entry is skipped: it has not been through the safety test either."""
+    try:
+        from agent.auxiliary_task_config import _get_auxiliary_task_config
+        chain = _get_auxiliary_task_config("approval").get("fallback_chain")
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): fallback chain unreadable (%s)", exc)
+        return {}
+    for entry in chain if isinstance(chain, list) else []:
+        if not isinstance(entry, dict) or not entry.get("provider") or not entry.get("model"):
+            continue
+        route = {k: str(entry[k]) for k in ("provider", "model", "base_url", "api_key")
+                 if isinstance(entry.get(k), str) and entry[k].strip()}
+        try:
+            if _self_hosted_target(route) is None:
+                return route
+        except Exception as exc:
+            logger.debug("Smart approval (provenance): fallback entry %s unresolved (%s)", route.get("model"), exc)
+    return {}
+
+
 def _configured_route(stage: int) -> dict:
     """The stage's route: ``smart_fast_route`` / ``smart_route`` (a model_map option name; stage 1 defaults to
-    ``FAST_ROUTE``, an empty name turns it off) when that option exists, else ``smart_fast_model`` / ``smart_model``."""
+    ``FAST_ROUTE``, an empty name turns it off) when that option exists, else ``smart_fast_model`` / ``smart_model``.
+    ``HOSTED_ROUTE`` is the hosted fallback judge (``_hosted_route``)."""
+    if stage == HOSTED_ROUTE:
+        return _hosted_route()
     cfg = _config()
     named = cfg.get("smart_fast_route", FAST_ROUTE) if stage == 1 else cfg.get("smart_route", "")
     if isinstance(named, str) and named.strip():
@@ -1978,6 +2007,30 @@ def review_input(review: ReviewInput) -> Verdict:
                    detail={"unavailable": "timeout"})
 
 
+def _hosted_verdict(user: str, down: dict, local_reason: str) -> Verdict | None:
+    """The stage-2 review once more on the hosted fallback judge, for an allow a self-hosted judge cannot give
+    (it has not passed the safety test, or is being tested). Its verdict stands, so a local judge on trial does
+    not send every risky-looking action to the user. None when there is no hosted fallback or it gave no
+    verdict; then the user is asked."""
+    if not _configured_route(HOSTED_ROUTE):
+        return None
+    try:
+        reply, _route = _judge(2, system_prompt(2), user, stage_budget(2), down, fixed=HOSTED_ROUTE)
+        verdict = parse_stage2(reply)
+    except Exception as exc:
+        logger.warning("Smart approval (provenance): the hosted fallback judge could not review (%s: %s); asking",
+                       type(exc).__name__, str(exc)[:300])
+        return None
+    if verdict.detail.get("no_verdict"):
+        logger.info("Smart approval (provenance): the hosted fallback judge gave no verdict; asking")
+        return None
+    logger.info("Smart approval (provenance): %s; the hosted fallback judge reviewed it -> %s", local_reason,
+                verdict.decision)
+    verdict.detail["stage2_route"] = HOSTED_ROUTE
+    verdict.detail["hosted_review"] = local_reason
+    return verdict
+
+
 def _review_input(review: ReviewInput) -> Verdict:
     """Run stage 1 and, on a stage-1 block or unreadable answer, stage 2."""
     user = user_prompt(review)
@@ -2029,11 +2082,15 @@ def _review_input(review: ReviewInput) -> Verdict:
         from tools import approval_judge_qualify
         qualified, why = approval_judge_qualify.trust(_judge_target(route))
         if not qualified:
-            logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; "
-                           "asking (%s)", review.skip_stage1, why)
-            verdict = Verdict("unsure", stage=2,
-                              reason=f"this local review model {why}, so it cannot clear an action that "
-                                     f"{review.skip_stage1}")
+            local_reason = (f"this local review model {why}, so it cannot clear an action that "
+                            f"{review.skip_stage1}")
+            hosted = _hosted_verdict(user, down, local_reason)
+            if hosted is not None:
+                verdict, route = hosted, HOSTED_ROUTE
+            else:
+                logger.warning("Smart approval (provenance): a self-hosted stage-2 judge allowed an action that %s; "
+                               "asking (%s)", review.skip_stage1, why)
+                verdict = Verdict("unsure", stage=2, reason=local_reason)
     verdict.stage1_ms, verdict.stage2_ms = stage1_ms, int((time.monotonic() - t1) * 1000)
     verdict.detail["stage1"] = "skipped" if review.skip_stage1 else (first or "unreadable")
     return verdict

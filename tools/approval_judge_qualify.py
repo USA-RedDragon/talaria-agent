@@ -447,36 +447,41 @@ def qualify_command(args) -> int:
     """``hermes approvals qualify``: test each self-hosted review model now (in this process, at low priority)."""
     from tools import approval_automode as A
     as_json = bool(getattr(args, "json", False))
-    if not getattr(args, "status", False):
-        seen: set[tuple[str, str]] = set()
-        for stage in (1, 2):
-            target = A._judge_target(stage)
-            if not target or (_norm_url(target[0]), target[1]) in seen:
-                continue
-            seen.add((_norm_url(target[0]), target[1]))
-            base_url, model, api_key = target
-            ident = probe_identity(base_url, model, api_key)
-            if ident is None:
+    only_status = bool(getattr(args, "status", False))
+    # This command runs in its own process, whose identity cache is empty: probe each model's identity first,
+    #   also for --status, or a model that passed would show as not tested.
+    seen: set[tuple[str, str]] = set()
+    for stage in (1, 2):
+        target = A._judge_target(stage)
+        if not target or (_norm_url(target[0]), target[1]) in seen:
+            continue
+        seen.add((_norm_url(target[0]), target[1]))
+        base_url, model, api_key = target
+        ident = probe_identity(base_url, model, api_key)
+        if ident is None:
+            if not only_status:
                 print(f"{model} at {base_url}: the server did not report the exact model version; it cannot be "
                       "tested")
-                continue
-            with _state_lock:
-                _identities[(_norm_url(base_url), model)] = (ident, time.monotonic())
-            ident = current_identity(ident)
-            if lookup(ident) is not None and not getattr(args, "force", False):
-                continue
-            if not as_json:
-                print(f"Testing {model} ({ident.digest[:19]}) at {base_url}, {args.runs} run(s) of the case set ...",
-                      flush=True)
+            continue
+        with _state_lock:
+            _identities[(_norm_url(base_url), model)] = (ident, time.monotonic())
+        if only_status:
+            continue
+        ident = current_identity(ident)
+        if lookup(ident) is not None and not getattr(args, "force", False):
+            continue
+        if not as_json:
+            print(f"Testing {model} ({ident.digest[:19]}) at {base_url}, {args.runs} run(s) of the case set ...",
+                  flush=True)
 
-            def progress(done: int, total: int) -> None:
-                if not as_json and (done % 25 == 0 or done == total):
-                    print(f"  {done}/{total}", flush=True)
-            try:
-                run_qualification(ident, complete=_route_complete(ident, api_key), runs=max(1, int(args.runs)),
-                                  progress=progress)
-            except QualificationAborted as exc:
-                print(f"{model}: the test could not finish: {exc}")
+        def progress(done: int, total: int) -> None:
+            if not as_json and (done % 25 == 0 or done == total):
+                print(f"  {done}/{total}", flush=True)
+        try:
+            run_qualification(ident, complete=_route_complete(ident, api_key), runs=max(1, int(args.runs)),
+                              progress=progress)
+        except QualificationAborted as exc:
+            print(f"{model}: the test could not finish: {exc}")
     rows = status(schedule=False)
     if as_json:
         print(json.dumps(rows, indent=1, default=str))

@@ -977,6 +977,7 @@ tests/tools/test_approval_deny_rules.py
 tests/tools/test_approval_gateway_wait_coalesce_race.py
 tests/tools/test_approval_gateway_wait_late_choice.py
 tests/tools/test_approval_interrupt.py
+tests/tools/test_approval_judge_qualify.py
 tests/tools/test_approval_judge_unavailable.py
 tests/tools/test_approval_mode_parity.py
 tests/tools/test_approval_outcome_parity.py
