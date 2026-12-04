@@ -355,9 +355,50 @@ RESUME_BUILDS_AT_ONCE = 1
 _resume_builds = threading.BoundedSemaphore(RESUME_BUILDS_AT_ONCE)
 
 
-def _resume_pacer():
-    from gateway.standby_warm import CpuPacer
-    return CpuPacer()
+class _BuildBudget:
+    """The CPU the resume rebuilds of this process used, whichever thread ran them, held to *share* of a core over
+    the wall time since the first. A rebuild of each unit runs on that unit's own thread, so a pacer per unit let
+    every unit's first rebuild run unpaced and a dozen units rebuilt back to back. A quiet spell starts it over."""
+    QUIET_S = 30.0
+
+    def __init__(self, share: float):
+        self.share = share
+        self._lock = threading.Lock()
+        self._cpu = 0.0
+        self._start: Optional[float] = None
+        self._last = time.monotonic()
+
+    def pace(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if self._start is None or now - self._last > self.QUIET_S:
+                self._start, self._cpu, self._last = now, 0.0, now
+                return
+            ahead = self._cpu / self.share - (now - self._start)
+        if ahead > 0:
+            time.sleep(min(ahead, 10.0))
+        with self._lock:
+            self._last = time.monotonic()
+
+    def charge(self, seconds: float) -> None:
+        with self._lock:
+            self._cpu += max(0.0, seconds)
+            self._last = time.monotonic()
+
+
+def _resume_budget_share() -> float:
+    from gateway.standby_warm import STANDBY_WARM_CPU_SHARE
+    return STANDBY_WARM_CPU_SHARE
+
+
+_build_budget: Optional[_BuildBudget] = None
+
+
+def _resume_pacer() -> _BuildBudget:
+    global _build_budget
+    if _build_budget is None:
+        _build_budget = _BuildBudget(_resume_budget_share())
+    return _build_budget
 
 
 def resume_build_slot():
@@ -478,7 +519,11 @@ class _ResumedUnit:
                         if (answered := self._answered_entry(i, child_spec, db)) is not None:
                             results[i] = answered
                             continue
-                        child = self._build(i, child_spec, parent, db)
+                        used = time.thread_time()
+                        try:
+                            child = self._build(i, child_spec, parent, db)
+                        finally:
+                            pacer.charge(time.thread_time() - used)
                     except Exception as exc:
                         logger.warning("Async delegation %s: task %d cannot be resumed: %s", self.delegation_id, i, exc)
                         results[i] = _fabricated_entry(

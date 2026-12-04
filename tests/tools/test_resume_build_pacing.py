@@ -33,7 +33,8 @@ def test_one_rebuild_runs_at_a_time(monkeypatch):
 
 def test_the_rebuilds_are_paced(monkeypatch):
     paced = []
-    monkeypatch.setattr(H, "_resume_pacer", lambda: type("P", (), {"pace": lambda self: paced.append(1)})())
+    monkeypatch.setattr(H, "_resume_pacer", lambda: type("P", (), {"pace": lambda self: paced.append(1),
+                                                                    "charge": lambda self, s: None})())
     unit = H._ResumedUnit({"delegation_id": "d2", "goals": ["a", "b"], "kept": {},
                            "handoff": {"version": H._SPEC_VERSION,
                                        "children": {"0": {"goal": "a"}, "1": {"goal": "b"}}}})
@@ -60,3 +61,30 @@ def test_a_unit_rebuilds_its_children_inside_a_slot(monkeypatch):
     monkeypatch.setattr(unit, "_build", lambda i, spec, parent, db: (_ for _ in ()).throw(H._NotResumable("x")))
     unit.run()
     assert entered == [1]
+
+
+def test_the_build_budget_spans_units_and_threads():
+    """Each resumed unit ran its first rebuild unpaced (a pacer per unit, on the unit's own thread), so a dozen units
+    rebuilt back to back at full speed. One budget per process charges every rebuild's CPU, whichever thread ran it."""
+    budget = H._BuildBudget(0.25)
+    budget.pace()                     # the first rebuild starts at once
+    other = threading.Thread(target=lambda: budget.charge(0.05))
+    other.start()
+    other.join()
+    started = time.monotonic()
+    budget.pace()                     # 0.05 CPU s at a quarter core: the next waits about 0.2 s
+    assert time.monotonic() - started >= 0.15
+
+
+def test_the_budget_starts_over_after_a_quiet_spell():
+    budget = H._BuildBudget(0.25)
+    budget.pace()
+    budget.charge(10.0)
+    budget._last -= H._BuildBudget.QUIET_S + 1
+    started = time.monotonic()
+    budget.pace()
+    assert time.monotonic() - started < 0.05
+
+
+def test_every_unit_shares_one_budget():
+    assert H._resume_pacer() is H._resume_pacer()
