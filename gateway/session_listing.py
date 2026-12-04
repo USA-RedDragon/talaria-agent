@@ -5,6 +5,7 @@ import hashlib
 import collections
 import itertools
 import json
+import os
 import threading
 import time
 
@@ -505,7 +506,99 @@ _memo_lock = threading.Lock()
 
 def _verdict_memo(authority):
     with _memo_lock:
-        return authority.__dict__.setdefault('_stored_listing_verdicts', _Verdicts())
+        memo = authority.__dict__.get('_stored_listing_verdicts')
+        if memo is None:
+            memo = authority.__dict__['_stored_listing_verdicts'] = _Verdicts()
+            _import_carried(memo, authority.profile_id)
+        return memo
+
+
+# ── Verdicts carried to the next gateway ─────────────────────────────────────────────────────────────────────
+# A verdict is keyed by everything it read (``_judged_closed``), so it holds in any process. A restarting gateway
+# writes its verdicts when it releases the profile (``export_listing_memo``); the next one reads them when it
+# first judges a row. Without them the hub's first listing after a takeover judged every row again (about 1.3 CPU s
+# on a busy profile, the takeover's peak).
+_CARRY_VERSION = 1
+
+
+def _carried_path():
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / 'cache' / 'listing-verdicts.json'
+
+
+def _encode(value):
+    from persistence.authority.vocabulary import OwnerRule
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, tuple):
+        return {'t': [_encode(v) for v in value]}
+    if isinstance(value, frozenset):
+        return {'f': sorted((_encode(v) for v in value), key=repr)}
+    if isinstance(value, OwnerRule):
+        return {'r': [value.host_subject, sorted(value.login_providers), sorted(value.messaging_labels)]}
+    raise TypeError(type(value).__name__)
+
+
+def _decode(value):
+    from persistence.authority.vocabulary import OwnerRule
+    if isinstance(value, dict):
+        if 't' in value:
+            return tuple(_decode(v) for v in value['t'])
+        if 'f' in value:
+            return frozenset(_decode(v) for v in value['f'])
+        if 'r' in value:
+            subject, logins, labels = value['r']
+            return OwnerRule(host_subject=subject, login_providers=frozenset(logins), messaging_labels=frozenset(labels))
+        raise ValueError('unknown tag')
+    if isinstance(value, list):
+        raise ValueError('bare list')
+    return value
+
+
+def export_listing_memo(authorities) -> int:
+    """Write the verdicts of *authorities* for the gateway that takes the profile over; returns how many."""
+    rows = []
+    for authority in authorities:
+        memo = authority.__dict__.get('_stored_listing_verdicts')
+        if memo is None:
+            continue
+        with memo._lock:
+            held = list(memo._held.items())
+        for key, verdict in held:
+            try:
+                rows.append([_encode(key), bool(verdict)])
+            except TypeError:
+                continue
+    if not rows:
+        return 0
+    path = _carried_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps({'version': _CARRY_VERSION, 'verdicts': rows[-_VERDICTS_MAX:]}), encoding='utf-8')
+    os.replace(tmp, path)
+    return len(rows)
+
+
+def _import_carried(memo, profile_id) -> int:
+    """Take the carried verdicts of *profile_id* (the first part of every key) into *memo*."""
+    try:
+        data = json.loads(_carried_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict) or data.get('version') != _CARRY_VERSION:
+        return 0
+    count = 0
+    for item in data.get('verdicts') or ():
+        try:
+            key, verdict = item
+            key = _decode(key)
+            if key[0] != profile_id:
+                continue
+            memo.put(key, bool(verdict))
+            count += 1
+        except (TypeError, ValueError, KeyError, IndexError):
+            continue
+    return count
 
 
 def _judged_closed(authority, actor, store, row, judge):

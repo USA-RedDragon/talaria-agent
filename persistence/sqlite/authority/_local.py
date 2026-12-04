@@ -8,6 +8,7 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 ``hand_off_conversations``) are the gateway family's.
 """
 
+import hashlib
 import json
 import threading
 import time
@@ -131,10 +132,12 @@ def local_receipt(holder, session_id):
 
 
 def _stored_version(data):
-    """An opaque version of a stored value (its UTF-8 bytes): length and hash, so a page of 30 KB receipts is
-    compared without keeping them. The builtin hash keeps the GIL and is keyed per process, as the verdicts
-    these versions key are."""
-    return len(data), hash(data)
+    """An opaque version of a stored value (its UTF-8 bytes): length and a 64-bit BLAKE2b digest, so a page of
+    30 KB receipts is compared without keeping them. The same in every process: the verdicts these versions key
+    are carried to the gateway that takes the profile over (``gateway.session_listing.export_listing_memo``)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return len(data), int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "big")
 
 
 def _meta_values(conn, keys):

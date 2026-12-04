@@ -585,6 +585,18 @@ def _mirror(carry) -> None:
                                      "payload": prompt, "background": _pid in turn.live.controls.background})
 
 
+def _carry_listing_verdicts(runner) -> None:
+    """Leave the stored listing's row verdicts for the next gateway: the hub re-reads every chat list the moment it
+    reconnects, and judging those rows again cold was the takeover's CPU peak. Never stops the release."""
+    try:
+        from gateway.session_authorities import all_authorities
+        from gateway.session_listing import export_listing_memo
+        count = export_listing_memo(all_authorities(runner))
+        logger.info("Restart: left %d stored-listing verdict(s) for the next gateway", count)
+    except Exception:
+        logger.debug("Listing verdict export failed", exc_info=True)
+
+
 async def _release(carry) -> None:
     """Give the profile to the next gateway: PID file, tickets, lock, host role; then the listeners relay."""
     global _released
@@ -594,6 +606,7 @@ async def _release(carry) -> None:
     relay_to = _listener_relay_target_for(runner, _listener_relay_target)
     successor = _successor_listener(runner)
     _export_tickets_for_successor(runner)
+    _carry_listing_verdicts(runner)
     await _stop_api_listening(runner, carry)
     remove_pid_file()
     from gateway.lifecycle_ledger import mark_handed_over
