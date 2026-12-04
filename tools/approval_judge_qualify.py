@@ -432,6 +432,10 @@ def start_background() -> None:
         if str(A._config().get("mode") or "").strip().lower() != "smart":
             return
         for stage in (1, 2):
+            # Only a review model the user chose. One that follows the main model (no route) is tested when
+            # a review first needs the result (``trust``), not on every gateway start.
+            if not A._configured_route(stage):
+                continue
             target = A._judge_target(stage)
             if target:
                 _schedule(target)

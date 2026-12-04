@@ -232,6 +232,22 @@ def test_gateway_start_schedules_the_configured_judge(monkeypatch):
     assert scheduled == []
 
 
+def test_gateway_start_skips_a_judge_that_follows_the_main_model(monkeypatch):
+    """No review model configured: the judge is the main model. Starting the gateway does not test the
+    user's main model; the first review that needs the result starts the test (``trust``)."""
+    from tools import approval_automode as A_
+    scheduled = []
+    monkeypatch.setattr(Q, "_schedule", scheduled.append)
+    monkeypatch.setattr(A_, "_configured_route", lambda stage: {})
+    monkeypatch.setattr(A_, "_judge_target", lambda stage: (IDENT.base_url, IDENT.model, ""))
+    monkeypatch.setattr(A_, "_config", lambda: {"mode": "smart"})
+    Q.start_background()
+    assert scheduled == []
+    monkeypatch.setattr(Q, "_cached_identity", lambda base_url, model: None)
+    assert Q.trust((IDENT.base_url, IDENT.model, ""))[0] is False
+    assert scheduled == [(IDENT.base_url, IDENT.model, "")]
+
+
 @pytest.mark.parametrize("value", ["0", "off"])
 def test_env_switch_turns_background_qualification_off(monkeypatch, value):
     """``HERMES_APPROVAL_QUALIFY=0`` (the test suite sets it: scripted models answer a fixed number of calls)
