@@ -75,6 +75,9 @@ def _escape(text: str) -> str:
 def main(root: Path = Path("/opt/hermes")) -> None:
     assemble_image(root)
     bake_image_bytecode(root, root / ".venv/bin/python")
+    # Every gateway start reads the in-tree plugin catalog; parsing its YAML cost seconds of CPU each time.
+    from hermes_cli.plugin_catalog import write_catalog_index
+    write_catalog_index(root / "plugin-catalog")
 
 
 if __name__ == "__main__":

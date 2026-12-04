@@ -17,6 +17,7 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -258,8 +259,11 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     if signature is not None and cached is not None and cached[0] == signature:
         return list(cached[1])
     entries = []
+    indexed = _read_catalog_index(root)
     for path in paths:
-        data = _read_yaml(path)
+        data = _indexed_mapping(path, indexed) if indexed else None
+        if data is None:
+            data = _read_yaml(path)
         entry = entry_from_mapping(data, str(path)) if data is not None else None
         if entry is not None:
             entries.append(entry)
@@ -269,6 +273,59 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
             _catalog_parse_cache.pop(next(iter(_catalog_parse_cache)))
         _catalog_parse_cache[key] = (signature, tuple(entries))
     return entries
+
+
+# The image build stores every entry's parsed mapping here, by the sha256 of the file's bytes
+# (``write_catalog_index``): a gateway start then hashes the files instead of parsing their YAML.
+CATALOG_INDEX = ".catalog-index.json"
+
+
+def _file_digest(path: Path) -> Optional[str]:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _read_catalog_index(root: Path) -> dict:
+    try:
+        data = json.loads((root / CATALOG_INDEX).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.debug("Plugin catalog: index unreadable, parsing the entries: %s", exc)
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) and data.get("version") == 1 else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def _indexed_mapping(path: Path, indexed: dict) -> Any:
+    """The stored mapping of *path* when its bytes still hash to the stored digest, else None."""
+    stored = indexed.get(path.name)
+    if not isinstance(stored, dict) or not isinstance(stored.get("data"), dict):
+        return None
+    return stored["data"] if _file_digest(path) == stored.get("sha256") else None
+
+
+def write_catalog_index(catalog_dir: Optional[Path] = None) -> int:
+    """Store the parsed mapping of every entry that parses to JSON-safe data (image build). Returns how many."""
+    root = catalog_dir or get_catalog_dir()
+    entries: dict[str, dict] = {}
+    for path in sorted(root.glob("*.yaml")):
+        if path.name == "removed.yaml":
+            continue
+        data = _read_yaml(path)
+        digest = _file_digest(path)
+        if not isinstance(data, dict) or digest is None:
+            continue
+        try:
+            json.dumps(data)
+        except (TypeError, ValueError):
+            continue  # a value JSON cannot hold (a YAML date): parsed at run time as before
+        entries[path.name] = {"sha256": digest, "data": data}
+    from utils import atomic_json_write
+    atomic_json_write(root / CATALOG_INDEX, {"version": 1, "entries": entries}, indent=None)
+    return len(entries)
 
 
 def load_removed_list(catalog_dir: Optional[Path] = None) -> list[RemovedEntry]:
