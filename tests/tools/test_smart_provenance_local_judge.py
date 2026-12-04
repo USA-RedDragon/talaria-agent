@@ -171,7 +171,7 @@ def wire(monkeypatch):
 
     monkeypatch.setattr(auxiliary_client, "call_llm", fake_call_llm)
     monkeypatch.setattr(auxiliary_client, "_get_task_timeout", dict.fromkeys(["approval"], 30.0).get)
-    monkeypatch.setattr(approval_smart, "_verdict_reasoning", lambda: None)
+    monkeypatch.setattr(approval_smart, "_verdict_reasoning", lambda *a: None)
     monkeypatch.setattr(A, "_config", dict)
     A.set_complete_override(None)
     return state, sent

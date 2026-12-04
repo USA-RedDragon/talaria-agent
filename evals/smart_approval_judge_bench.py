@@ -150,7 +150,7 @@ def run(args) -> None:
 
     def complete(stage: int, system: str, user: str, max_tokens: int) -> str:
         # The prompt says which stage is asked; the route number picks the model (a stage-2 retry can run on 1).
-        asked = 2 if max_tokens == A.STAGE2_MAX_TOKENS else 1
+        asked = A.stage_of(max_tokens)
         rec = {"stage": asked, "route": stage}
         try:
             rec.update(stage_backends[stage](system, user, max_tokens))

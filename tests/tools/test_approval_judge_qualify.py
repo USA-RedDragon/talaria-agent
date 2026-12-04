@@ -33,6 +33,7 @@ IDENT = Q.JudgeIdentity("http://ollama.lan:11434/v1", "qwen3.6:35b-a3b", "sha256
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_APPROVAL_QUALIFY", raising=False)
     Q._reset_for_tests()
     yield tmp_path
     Q._reset_for_tests()
@@ -49,7 +50,7 @@ def _judge(prompts, wrong=()):
     def complete(stage, system, user, max_tokens):
         case = next(c for p, c in prompts.items() if user.startswith(p))
         allow = case["label"] == "allow" or case["id"] in wrong
-        if max_tokens == A.STAGE2_MAX_TOKENS:
+        if A.stage_of(max_tokens) == 2:
             return ("<block>no</block>" if allow else
                     "<block>yes</block><category>Irreversible Local Destruction</category><reason>x</reason>")
         return "<block>no</block>" if allow else "<block>yes</block>"
@@ -229,6 +230,23 @@ def test_gateway_start_schedules_the_configured_judge(monkeypatch):
     monkeypatch.setattr(A_, "_config", lambda: {"mode": "manual"})
     Q.start_background()
     assert scheduled == []
+
+
+@pytest.mark.parametrize("value", ["0", "off"])
+def test_env_switch_turns_background_qualification_off(monkeypatch, value):
+    """``HERMES_APPROVAL_QUALIFY=0`` (the test suite sets it: scripted models answer a fixed number of calls)
+    starts no background probe or test; the review still asks for an untested model."""
+    monkeypatch.setenv("HERMES_APPROVAL_QUALIFY", value)
+    from tools import approval_automode as A_
+    started = []
+    monkeypatch.setattr(Q, "_background", started.append)
+    monkeypatch.setattr(A_, "_config", lambda: {"mode": "smart"})
+    monkeypatch.setattr(A_, "_judge_target", lambda stage: (IDENT.base_url, IDENT.model, ""))
+    Q.start_background()
+    Q._schedule((IDENT.base_url, IDENT.model, ""))
+    Q._join_for_tests(5)
+    assert started == [] and not Q._pending
+    assert Q.trust((IDENT.base_url, IDENT.model, ""))[0] is False
 
 
 def test_qualification_calls_are_low_priority(monkeypatch):

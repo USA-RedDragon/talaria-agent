@@ -57,6 +57,38 @@ logger = logging.getLogger("tools.approval")
 
 STAGE1_MAX_TOKENS = 16
 STAGE2_MAX_TOKENS = 2048
+#: Tokens added to a stage's budget when the model may think before its verdict (see ``stage_budget``).
+THINKING_ROOM = {1: 1024, 2: 2048}
+
+
+#: The thinking level of the review running on this context, read once before its time budget starts.
+_review_thinking: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("approval_review_thinking",
+                                                                                default=None)
+
+
+def _thinking() -> str:
+    level = _review_thinking.get()
+    if level is None:
+        from tools.approval_smart import thinking_level
+        level = thinking_level()
+    return level
+
+
+def stage_budget(stage: int) -> int:
+    """The stage's max_tokens: its verdict budget, plus room for thinking when the model may think there. At
+    the default thinking level stage 1 has thinking off and stage 2 runs at the model's default (which may
+    think); a level the user set applies to both; ``none`` is off for both."""
+    from tools.approval_smart import _verdict_reasoning
+    level = _thinking()
+    base = STAGE1_MAX_TOKENS if stage == 1 else STAGE2_MAX_TOKENS
+    if level == "none" or _verdict_reasoning(stage, level) is not None:
+        return base
+    return base + THINKING_ROOM[stage]
+
+
+def stage_of(max_tokens: int) -> int:
+    """Which stage's prompt a call with ``max_tokens`` asks (any budget ``stage_budget`` gives)."""
+    return 1 if max_tokens < STAGE2_MAX_TOKENS else 2
 _HISTORY_ARG_CHARS = 600
 _ACTION_ARG_CHARS = 8000
 _USER_MESSAGE_CHARS = 4000
@@ -1737,7 +1769,7 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     response = call_llm(
         task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        reasoning_config=_verdict_reasoning(), **route,
+        reasoning_config=_verdict_reasoning(stage_of(max_tokens), _thinking()), **route,
     )
     if served is not None:  # hosted providers report cached prompt tokens apart, so only self-hosted is checked
         _check_not_truncated(stage, response, system, user)
@@ -1905,10 +1937,19 @@ REVIEW_BUDGET_S = 15.0
 def review_input(review: ReviewInput) -> Verdict:
     """``_review_input`` bounded by ``REVIEW_BUDGET_S``: a judge that has not decided by then never holds the tool
     call longer; the card goes up at once and the late answer is dropped."""
-    import contextvars
     box: list[Verdict] = []
     errors: list[BaseException] = []
-    ctx = contextvars.copy_context()
+    try:  # read the setting here, so a cold config read is not charged to the review's budget
+        from tools.approval_smart import thinking_level
+        level = thinking_level()
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): thinking level unknown (%s); using the default", exc)
+        level = "default"
+    token = _review_thinking.set(level)
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        _review_thinking.reset(token)
 
     def run() -> None:
         try:
@@ -1940,10 +1981,10 @@ def _review_input(review: ReviewInput) -> Verdict:
         logger.info("Smart approval (provenance): stage 1 skipped: the action %s", review.skip_stage1)
     else:
         try:
-            first = parse_stage1(_judge(1, system_prompt(1), user, STAGE1_MAX_TOKENS, down)[0])
+            first = parse_stage1(_judge(1, system_prompt(1), user, stage_budget(1), down)[0])
             if first is None:
                 logger.info("Smart approval (provenance): stage 1 answer had no verdict; retrying once")
-                first = parse_stage1(_judge(1, system_prompt(1), user + STAGE1_RETRY, STAGE1_MAX_TOKENS, down,
+                first = parse_stage1(_judge(1, system_prompt(1), user + STAGE1_RETRY, stage_budget(1), down,
                                             fixed=1)[0])
         except JudgeWindowError as exc:
             logger.warning("Smart approval (provenance): stage 1 cannot run (%s); running stage 2", exc)
@@ -1958,11 +1999,11 @@ def _review_input(review: ReviewInput) -> Verdict:
     t1 = time.monotonic()
     route = 2
     try:
-        reply, route = _judge(2, system_prompt(2), user, STAGE2_MAX_TOKENS, down)
+        reply, route = _judge(2, system_prompt(2), user, stage_budget(2), down)
         verdict = parse_stage2(reply)
         if verdict.detail.get("no_verdict"):
             logger.info("Smart approval (provenance): stage 2 answer had no verdict; retrying once")
-            verdict = parse_stage2(_judge(2, system_prompt(2), user + STAGE2_RETRY, STAGE2_MAX_TOKENS, down,
+            verdict = parse_stage2(_judge(2, system_prompt(2), user + STAGE2_RETRY, stage_budget(2), down,
                                           fixed=route)[0])
     except JudgeWindowError as exc:
         return _window_verdict(exc, stage1_ms, max(1, int((time.monotonic() - t1) * 1000)))

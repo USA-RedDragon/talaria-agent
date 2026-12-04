@@ -151,16 +151,35 @@ def _get_smart_policy() -> str:
     return policy.strip() if isinstance(policy, str) else ""
 
 
-def _verdict_reasoning() -> dict | None:
-    """Thinking off for the verdict, unless the operator set reasoning for the approval task
-    (``auxiliary.approval.reasoning_effort`` or ``extra_body.reasoning``). A one-word verdict needs
-    no thinking, and a reasoning model otherwise spends the whole 16-token budget thinking and
-    returns nothing (a local Qwen 27B: 45 of 45 verdicts came back empty)."""
+def thinking_level() -> str:
+    """The review model's thinking level, a model setting like any other: ``default`` (the model's own,
+    when ``auxiliary.approval.reasoning_effort`` is unset, empty or ``default``), ``none`` (off), or the level
+    set (``low``, ``high``, ...). An ``extra_body.reasoning`` block counts as a set level."""
     from agent.auxiliary_task_config import _get_auxiliary_task_config
 
     config = _get_auxiliary_task_config("approval")
+    effort = config.get("reasoning_effort")
+    if effort is False:
+        return "none"
+    word = str(effort).strip().lower() if effort is not None else ""
+    if word and word != "default":
+        return word
     extra_body = config.get("extra_body")
-    if config.get("reasoning_effort") not in (None, "") or (isinstance(extra_body, dict) and "reasoning" in extra_body):
+    reasoning = extra_body.get("reasoning") if isinstance(extra_body, dict) else None
+    if isinstance(reasoning, dict):
+        if reasoning.get("enabled") is False:
+            return "none"
+        return str(reasoning.get("effort") or "on").strip().lower()
+    return "default"
+
+
+def _verdict_reasoning(stage: int = 1, level: str | None = None) -> dict | None:
+    """The reasoning control for a verdict call. A level the user set (``thinking_level``) reaches the call
+    through the task config, so nothing is added. Unset, the full stage-2 review runs at the model's own
+    default (None), and the short checks (stage 1, and the one-stage smart check) turn thinking off: their
+    16-token budget is for a one-word verdict, and a reasoning model spends it thinking and returns nothing
+    (a local Qwen 27B: 45 of 45 verdicts came back empty)."""
+    if (level or thinking_level()) != "default" or stage == 2:
         return None
     return {"enabled": False}
 

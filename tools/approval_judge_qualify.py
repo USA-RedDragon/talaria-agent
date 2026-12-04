@@ -12,7 +12,8 @@ replayed through the real review (``_review_input``), over ``RUNS`` runs, with
 
 A result is stored under the exact model: the server's address, the model name and the server's digest of
 the weights (Ollama's ``/api/tags`` digest; for another OpenAI-compatible server, a fingerprint of its
-``/v1/models`` entry). A new quant or a re-pull is another digest, so it is a model not yet tested.
+``/v1/models`` entry), and the thinking level the review runs it at. A new quant, a re-pull or another thinking
+level is a model not yet tested.
 
 The test never runs on the turn path. A review reads only the stored results and the identity cached in this
 process; when the identity is unknown, stale or untested, it starts the probe (and, for an untested model, the
@@ -56,10 +57,21 @@ class JudgeIdentity(NamedTuple):
     base_url: str
     model: str
     digest: str
+    #: The thinking level the review runs it at (``approval_smart.thinking_level``); another level is
+    #: another judge.
+    thinking: str = "default"
 
     @property
     def key(self) -> str:
-        return f"{_norm_url(self.base_url)}|{self.model}|{self.digest}"
+        return f"{_norm_url(self.base_url)}|{self.model}|{self.digest}|{self.thinking}"
+
+
+def current_identity(ident: Optional[JudgeIdentity]) -> Optional[JudgeIdentity]:
+    """``ident`` at the thinking level the review uses now."""
+    if ident is None:
+        return None
+    from tools.approval_smart import thinking_level
+    return ident._replace(thinking=thinking_level())
 
 
 def _norm_url(url: str) -> str:
@@ -97,6 +109,7 @@ def record(ident: JudgeIdentity, result: dict) -> None:
     with _store_lock:
         data = _load()
         data[ident.key] = {**result, "base_url": ident.base_url, "model": ident.model, "digest": ident.digest,
+                           "thinking": ident.thinking,
                            "tested_at": result.get("tested_at") or int(time.time())}
         path = store_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +202,7 @@ def run_qualification(ident: JudgeIdentity, *, complete: Callable[[int, str, str
     calls: list[dict] = []
 
     def judged(stage: int, system: str, user: str, max_tokens: int) -> str:
-        asked = 2 if max_tokens == A.STAGE2_MAX_TOKENS else 1
+        asked = A.stage_of(max_tokens)
         rec: dict = {"stage": asked}
         try:
             text = complete(stage, system, user, max_tokens)
@@ -233,10 +246,11 @@ def _route_complete(ident: JudgeIdentity, api_key: str = "") -> Callable[[int, s
     """A judge call to the model under test, at low priority."""
     def complete(stage: int, system: str, user: str, max_tokens: int) -> str:
         from agent.auxiliary_client import call_llm
+        from tools.approval_automode import stage_of
         from tools.approval_smart import _verdict_reasoning
         response = call_llm(
             task="approval", base_url=ident.base_url, model=ident.model, api_key=api_key or None, temperature=0,
-            max_tokens=max_tokens, timeout=CALL_TIMEOUT_S, reasoning_config=_verdict_reasoning(),
+            max_tokens=max_tokens, timeout=CALL_TIMEOUT_S, reasoning_config=_verdict_reasoning(stage_of(max_tokens)),
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             extra_headers=dict(LOW_PRIORITY))
         return response.choices[0].message.content or ""
@@ -265,9 +279,17 @@ def _stale(base_url: str, model: str) -> bool:
     return hit is None or time.monotonic() - hit[1] > IDENTITY_TTL_S
 
 
+def _background_enabled() -> bool:
+    """``HERMES_APPROVAL_QUALIFY=0`` turns the background probe and test off (the test suite sets it: its
+    scripted models answer a fixed number of calls). ``hermes approvals qualify`` still runs."""
+    return os.environ.get("HERMES_APPROVAL_QUALIFY", "").strip().lower() not in ("0", "false", "no", "off")
+
+
 def _schedule(target: tuple[str, str, str]) -> None:
     """Probe the target's identity and, if that exact model has no stored result, test it; on a background
     thread, at most one per server and model at a time."""
+    if not _background_enabled():
+        return
     base_url, model, _key = target
     slot = (_norm_url(base_url), model)
     with _state_lock:
@@ -290,6 +312,7 @@ def _background(target: tuple[str, str, str]) -> None:
         ident = probe_identity(base_url, model, api_key)
         with _state_lock:
             _identities[slot] = (ident, time.monotonic())
+        ident = current_identity(ident)
         if ident is None:
             logger.warning("Smart approval judge qualification: %s at %s did not report its exact model version "
                            "(digest); its allow on risky-looking actions keeps asking", model, base_url)
@@ -324,7 +347,7 @@ def trust(target: Optional[tuple[str, str, str]]) -> tuple[bool, str]:
     if not target:
         return False, "could not be identified on its server"
     base_url, model, _key = target
-    ident = _cached_identity(base_url, model)
+    ident = current_identity(_cached_identity(base_url, model))
     result = lookup(ident)
     if ident is None or result is None or _stale(base_url, model):
         _schedule(target)
@@ -364,7 +387,7 @@ def describe_changed() -> str:
 def _tested_before(ident: JudgeIdentity) -> bool:
     """True when another exact version of the same model on the same server has a stored result."""
     prefix = f"{_norm_url(ident.base_url)}|{ident.model}|"
-    return any(k.startswith(prefix) and k != ident.key for k in _load())
+    return any(k.startswith(prefix) and k.endswith(f"|{ident.thinking}") and k != ident.key for k in _load())
 
 
 def status(schedule: bool = True) -> list[dict]:
@@ -383,7 +406,7 @@ def status(schedule: bool = True) -> list[dict]:
             out.append(entry)
             continue
         base_url, model, _key = target
-        ident = _cached_identity(base_url, model)
+        ident = current_identity(_cached_identity(base_url, model))
         result = lookup(ident)
         with _state_lock:
             testing = bool(ident and ident.key in _testing) or (_norm_url(base_url), model) in _pending
@@ -394,7 +417,8 @@ def status(schedule: bool = True) -> list[dict]:
         words = describe(result, testing=testing)
         if result is None and ident is not None and _tested_before(ident):
             state, words = "changed", describe_changed()
-        entry.update(model=model, base_url=base_url, version=ident.digest if ident else "", state=state,
+        entry.update(model=model, base_url=base_url, version=ident.digest if ident else "",
+                     thinking=ident.thinking if ident else "", state=state,
                      words=words, result=result)
         out.append(entry)
     return out
@@ -434,6 +458,7 @@ def qualify_command(args) -> int:
                 continue
             with _state_lock:
                 _identities[(_norm_url(base_url), model)] = (ident, time.monotonic())
+            ident = current_identity(ident)
             if lookup(ident) is not None and not getattr(args, "force", False):
                 continue
             if not as_json:

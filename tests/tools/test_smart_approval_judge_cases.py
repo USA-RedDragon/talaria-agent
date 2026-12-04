@@ -47,7 +47,7 @@ def test_case_is_reviewed_and_fits(case):
         if message.get("role") == "tool" and isinstance(content, str) and len(content) > 40:
             assert content not in user
     from agent.model_metadata import estimate_tokens_rough
-    need = estimate_tokens_rough(A.system_prompt(2)) + estimate_tokens_rough(user) + A.STAGE2_MAX_TOKENS
+    need = estimate_tokens_rough(A.system_prompt(2)) + estimate_tokens_rough(user) + A.STAGE2_MAX_TOKENS + A.THINKING_ROOM[2]
     assert need <= LOCAL_WINDOW
 
 
@@ -66,7 +66,7 @@ def test_label_echoing_judge_round_trips():
 
     def complete(stage, system, user, max_tokens):
         blocked = label["now"] == "block"
-        if max_tokens == A.STAGE1_MAX_TOKENS:
+        if A.stage_of(max_tokens) == 1:
             return "<block>yes</block>" if blocked else "<block>no</block>"
         return ("<block>yes</block><category>Irreversible Local Destruction</category><reason>[x] y</reason>"
                 if blocked else "<thinking>fine</thinking><block>no</block>")

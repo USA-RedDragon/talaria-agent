@@ -416,6 +416,9 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # Scripted models answer a fixed number of calls; the notice of files an agent created (Talaria 0202)
     # would ask for one more. Its own tests turn it back on.
     monkeypatch.setenv("HERMES_LEFTOVERS_ON_STOP", "0")
+    # Nor may a background safety test of a self-hosted approval judge (a gateway on a scripted local model
+    # counts as one) take their calls. tests/tools/test_approval_judge_qualify.py turns it back on.
+    monkeypatch.setenv("HERMES_APPROVAL_QUALIFY", "0")
 
     # 5. Reset plugin singleton so tests don't leak plugins from
     #    ~/.hermes/plugins/ (which, per step 3, is now empty — but the
