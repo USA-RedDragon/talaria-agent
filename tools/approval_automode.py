@@ -35,9 +35,11 @@ classifier:
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
+import weakref
 import posixpath
 import re
 import shlex
@@ -129,6 +131,12 @@ def is_read_only_command(command: str) -> bool:
     """True for a shell command made only of reading programs with no redirection or substitution."""
     if not isinstance(command, str) or not command.strip():
         return False
+    # Every review checks each command of the whole chat again: a command is lexed once.
+    return _read_only_command(command)
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_only_command(command: str) -> bool:
     command = _HARMLESS_REDIRECT.sub(" ", command)
     if _SHELL_META.search(command):
         return False
@@ -317,8 +325,14 @@ _SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 
 
 def _segments(command: str) -> list[list[str]]:
+    # Every review reads the commands of the whole chat again: each distinct command is parsed once.
+    return [list(words) for words in _parsed_segments(command or "")]
+
+
+@functools.lru_cache(maxsize=4096)
+def _parsed_segments(command: str) -> tuple[tuple[str, ...], ...]:
     out = []
-    for part in _SEGMENT_SPLIT.split(command or ""):
+    for part in _SEGMENT_SPLIT.split(command):
         try:
             words = shlex.split(part, comments=True)
         except ValueError:
@@ -326,8 +340,8 @@ def _segments(command: str) -> list[list[str]]:
         while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
             words = words[1:]  # leading VAR=value assignments
         if words:
-            out.append(words)
-    return out
+            out.append(tuple(words))
+    return tuple(out)
 
 
 def _abs_path(path: str, base: str | None) -> str:
@@ -1973,6 +1987,12 @@ def _cwd() -> str | None:
         return None
 
 
+# The root transcripts the reviews last read: ``(id(store), tip) -> (store ref, revision, messages)``, newest last.
+_root_transcripts: dict = {}
+_root_transcripts_lock = threading.Lock()
+_ROOT_TRANSCRIPTS_MAX = 32
+
+
 def _stored_root_messages(agent, root, session_id: str | None) -> list | None:
     """The root chat's transcript read now from the session store, at the tip of its compression chain, or
     ``None`` when no store can be read."""
@@ -1986,8 +2006,26 @@ def _stored_root_messages(agent, root, session_id: str | None) -> list | None:
         try:
             from persistence.conversation.messages import ConversationRequest
             tip = store.lineage.tip(sid) or sid
-            return [m.as_openai_message() for m in store.messages.read_conversation(
-                tip, ConversationRequest(include_lineage=True))]
+            # Every tool call of every subagent is reviewed against this transcript: read it again only when it
+            # changed (any append, rewrite, rewind or compaction moves the revision).
+            revision = store.messages.conversation_revision(tip, include_lineage=True)
+            with _root_transcripts_lock:
+                cached = _root_transcripts.get((id(store), tip))
+            if cached is not None and cached[0]() is store and cached[1] == revision:
+                return [dict(m) for m in cached[2]]
+            messages = tuple(m.as_openai_message() for m in store.messages.read_conversation(
+                tip, ConversationRequest(include_lineage=True)))
+            try:
+                ref = weakref.ref(store)
+            except TypeError:
+                ref = None
+            if ref is not None:
+                with _root_transcripts_lock:
+                    _root_transcripts.pop((id(store), tip), None)
+                    _root_transcripts[(id(store), tip)] = (ref, revision, messages)
+                    while len(_root_transcripts) > _ROOT_TRANSCRIPTS_MAX:
+                        _root_transcripts.pop(next(iter(_root_transcripts)))
+            return [dict(m) for m in messages]
         except Exception as exc:
             logger.debug("Smart approval (provenance): root transcript %s unreadable: %s", sid, exc)
             continue

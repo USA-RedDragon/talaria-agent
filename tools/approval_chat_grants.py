@@ -20,6 +20,7 @@ review.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -375,6 +376,12 @@ def _sentences(text: str) -> list[str]:
 def events_of_text(text: str) -> list[tuple[str, str | None]]:
     """``(kind, source)`` events one user message makes: ``("grant", src)`` or ``("withdraw", src|None)``
     (``None`` withdraws every grant of the chat). A question grants nothing."""
+    # Every review scans each user message of the whole chat again: a text is scanned once.
+    return list(_events_of_text(text or ""))
+
+
+@functools.lru_cache(maxsize=4096)
+def _events_of_text(text: str) -> tuple[tuple[str, str | None], ...]:
     out: list[tuple[str, str | None]] = []
     for sentence in _sentences(text):
         srcs = sources_in(sentence)
@@ -390,7 +397,7 @@ def events_of_text(text: str) -> list[tuple[str, str | None]]:
                 out.extend(("grant", s) for s in srcs)
         elif _WITHDRAW.search(sentence) and re.search(r"\b(approv|grant|permission|allow|run|code)", sentence, re.IGNORECASE):
             out.append(("withdraw", None))
-    return out
+    return tuple(out)
 
 
 def _key(*parts: Any) -> str:
