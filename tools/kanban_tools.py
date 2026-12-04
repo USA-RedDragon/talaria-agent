@@ -7,10 +7,12 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 """
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
@@ -19,7 +21,7 @@ from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
-from hermes_cli.config import cfg_get, load_config
+from hermes_cli.config import cfg_get, load_config, load_config_readonly
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
@@ -42,7 +44,7 @@ def _profile_has_kanban_toolset() -> bool:
     if requested:
         return True
     try:
-        config = load_config()
+        config = load_config_readonly()  # only read here; a miss below hands out a copy
         # Preserve the legacy profile-wide opt-in for callers using bundles.
         if "kanban" in (config.get("toolsets") or []):
             return True
@@ -51,15 +53,58 @@ def _profile_has_kanban_toolset() -> bool:
             return False
         # Offer-time skill discovery has no platform selection. A saved opt-in
         # makes the playbook relevant; actual schemas still use the scope above.
-        from hermes_cli.tools_config import _get_platform_tools
-
-        platforms = config.get("platform_toolsets") or {}
-        return any(
-            "kanban" in _get_platform_tools(config, platform, include_default_mcp_servers=False)
-            for platform, names in platforms.items() if isinstance(names, list)
-        )
+        return _saved_platform_opt_in(config)
     except Exception:
         return False
+
+
+# Scope key -> (config, inputs, answer) of the last ``_saved_platform_opt_in`` derivation.
+_PLATFORM_OPT_IN: dict[str, tuple[dict, tuple, bool]] = {}
+_PLATFORM_OPT_IN_LOCK = threading.Lock()
+
+
+def _saved_platform_opt_in(config: dict) -> bool:
+    """Whether any saved platform list resolves to the ``kanban`` toolset.
+
+    Both kanban check_fns ask this on every tool-definition build and every ``session.info``, and
+    the derivation resolves every platform's composites and reads the auth stores (xAI credentials
+    gate ``x_search``) each time. The answer is a function of the config and of the registry and
+    plugin toolsets the names resolve against, so it is derived again only when one of those
+    changes: *config* is ``load_config_readonly()``'s object, which is replaced whenever the file,
+    the managed overlay or an expanded ``${VAR}`` changes; the registry generation and plugin keys
+    are the inputs ``toolsets.resolve_toolset`` and ``_get_platform_tools`` read. xAI credentials
+    only ever add ``x_search``, never ``kanban``, so they are not an input to this answer.
+    """
+    from hermes_cli.tools_config import _get_platform_tools, _get_plugin_toolset_keys
+
+    def current_inputs() -> tuple:
+        return id(registry), registry._generation, frozenset(_get_plugin_toolset_keys())
+
+    scope = registry.current_scope_key()
+    inputs = current_inputs()
+    with _PLATFORM_OPT_IN_LOCK:
+        held = _PLATFORM_OPT_IN.get(scope)
+    if held is not None and held[0] is config and held[1] == inputs:
+        return held[2]
+    for _attempt in range(2):
+        own = copy.deepcopy(config)
+        platforms = own.get("platform_toolsets") or {}
+        answer = any(
+            "kanban" in _get_platform_tools(own, platform, include_default_mcp_servers=False)
+            for platform, names in platforms.items() if isinstance(names, list)
+        )
+        # The first derivation in a process can itself load plugin toolsets (a registry change):
+        # derive once more against what it loaded, so the stored answer matches its inputs.
+        after = current_inputs()
+        if after == inputs:
+            break
+        inputs = after
+    else:
+        return answer  # the inputs keep moving: answer this call, store nothing
+    with _PLATFORM_OPT_IN_LOCK:
+        # Holding *config* keeps its id from being reused by a later, different config object.
+        _PLATFORM_OPT_IN[scope] = (config, inputs, answer)
+    return answer
 
 
 def _delegation_ctx(predicate: str, default: bool) -> bool:

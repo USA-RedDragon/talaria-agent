@@ -1280,3 +1280,4 @@ tests/persistence_sqlite/core/test_raw_schema_catch_up.py
 tests/tui_gateway/test_sessions_changed_ids.py
 tests/tui_gateway/test_change_watcher_store_reader.py
 tests/gateway/test_standby_relay.py
+tests/tools/test_kanban_opt_in_probe_cost.py
