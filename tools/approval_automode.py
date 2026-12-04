@@ -1917,6 +1917,57 @@ def _complete_or_move(stage: int, system: str, user: str, max_tokens: int) -> st
     return _complete(stage, system, user, max_tokens)
 
 
+#: How long into a review the self-hosted judge may still answer when a hosted fallback is configured; the rest
+#:   of ``REVIEW_BUDGET_S`` is left for the hosted fallback judge. A busy GPU (long prompts on every slot) must
+#:   not turn a review into a card.
+LOCAL_DEADLINE_S = 8.0
+#: The shortest a local call is given, so a review that started late still tries the local judge.
+_LOCAL_MIN_S = 1.0
+#: When the current review started (``time.monotonic``), for the local deadline.
+_review_started: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "approval_review_started", default=None)
+
+
+class LocalJudgeTimeout(TimeoutError):
+    """The self-hosted judge did not answer before its deadline in the review."""
+
+
+def _local_falls_back() -> bool:
+    """A hosted fallback judge is configured, so a self-hosted judge gets its own deadline and its failures
+    (deadline, connection, 5xx) move the call there."""
+    try:
+        return bool(_configured_route(HOSTED_ROUTE))
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): hosted fallback unknown (%s)", exc)
+        return False
+
+
+def _local_call(route: int, system: str, user: str, max_tokens: int) -> str:
+    """``_complete_or_move`` on a self-hosted route, given only what is left of ``LOCAL_DEADLINE_S`` in this
+    review. A late call is abandoned (its thread ends on its own) and raises ``LocalJudgeTimeout``."""
+    started = _review_started.get()
+    left = LOCAL_DEADLINE_S - (time.monotonic() - started) if started is not None else LOCAL_DEADLINE_S
+    left = max(_LOCAL_MIN_S, left)
+    box: list[str] = []
+    errors: list[BaseException] = []
+    ctx = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            box.append(ctx.run(_complete_or_move, route, system, user, max_tokens))
+        except BaseException as exc:  # re-raised on the review's thread
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, name="approval-local-judge", daemon=True)
+    worker.start()
+    worker.join(left)
+    if box:
+        return box[0]
+    if errors:
+        raise errors[0]
+    raise LocalJudgeTimeout(f"the local review model did not answer within {left:.1f} s")
+
+
 def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
            fixed: int | None = None) -> tuple[str, int]:
     """(reply, route) of one judge call that the provider failing does not end at once: the same route once more
@@ -1926,9 +1977,12 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
     ``down`` records failed routes across the review. Raises JudgeUnavailable when every route failed; any other
     error propagates untried (the review asks)."""
     failures: list[tuple[str, BaseException]] = []
+    hosted = _local_falls_back()
 
     def attempt(route: int) -> str | None:
         try:
+            if hosted and route != HOSTED_ROUTE and _self_hosted_judge(route):
+                return _local_call(route, system, user, max_tokens)
             return _complete_or_move(route, system, user, max_tokens)
         except Exception as exc:
             kind = _unavailable_kind(exc)
@@ -1941,15 +1995,29 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
             return None
 
     own = stage if fixed is None else fixed
-    reply = attempt(own)
-    if reply is None and fixed is None and down[own] not in ("pool", "timeout"):
+    # The local server already missed its deadline or failed this review: this call goes to the hosted fallback
+    #   at once, so the review is not spent waiting on it again.
+    local_down = hosted and own != HOSTED_ROUTE and _self_hosted_judge(own) \
+        and any(r != HOSTED_ROUTE and _self_hosted_judge(r) for r in down)
+    reply = None if local_down else attempt(own)
+    local_failed = local_down or (reply is None and hosted and own != HOSTED_ROUTE and _self_hosted_judge(own))
+    if reply is None and not local_failed and fixed is None and down[own] not in ("pool", "timeout"):
         reply = attempt(own)  # the same model again; the pool picks its next account
-    if reply is None and fixed is None and stage == 2 and 1 not in down and _routes_differ() \
-            and not (_self_hosted_judge(1) and not _self_hosted_judge(2)):
+    if reply is None and not local_failed and fixed is None and stage == 2 and 1 not in down \
+            and _routes_differ() and not (_self_hosted_judge(1) and not _self_hosted_judge(2)):
         own = 1
         reply = attempt(1)
+    if reply is None and local_failed and HOSTED_ROUTE not in down:
+        own = HOSTED_ROUTE
+        reply = attempt(HOSTED_ROUTE)
+        if reply is not None:
+            logger.info("Smart approval (provenance): the local review model could not answer stage %d in time; "
+                        "the hosted fallback judge did", stage)
     if reply is not None:
         return reply, own
+    if not failures:  # every route this call could use already failed earlier in the review
+        kind = min(down.values(), key=_UNAVAILABLE_RANK.index)
+        raise JudgeUnavailable(kind, _UNAVAILABLE_WORDS[kind])
     kind, exc = min(failures, key=lambda f: _UNAVAILABLE_RANK.index(f[0]))
     words = _unavailable_words(kind, exc)
     chat = approval_judge_route.current()
@@ -2035,6 +2103,7 @@ def _review_input(review: ReviewInput) -> Verdict:
     """Run stage 1 and, on a stage-1 block or unreadable answer, stage 2."""
     user = user_prompt(review)
     t0 = time.monotonic()
+    _review_started.set(t0)
     first: str | None = None
     down: dict[int, str] = {}  # routes the provider could not serve this review (a limit or a transient error)
     if review.skip_stage1:
