@@ -7,6 +7,7 @@ only through it. At the takeover it stops accepting and its own listener serves 
 """
 import asyncio
 import json
+import logging
 import socket
 import time
 
@@ -304,6 +305,28 @@ def test_peers_key_reads_a_name_or_a_list():
     assert GatewayConfig.from_dict({"standby_relay_peers": ["a", " b ", ""]}).standby_relay_peers == ["a", "b"]
 
 
+# The shape in a deployed config.yaml: one name, fully qualified (trailing dot), nested under gateway:.
+_DEPLOYED_PEERS = "hermes-kittykat-peers.hermes-kittykat.svc.cluster.local."
+
+
+def test_config_yaml_peers_reach_the_runner_config(tmp_path, monkeypatch):
+    from gateway.config import load_gateway_config
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"gateway:\n  runtime_lock_wait_seconds: 840\n  standby_relay_peers: {_DEPLOYED_PEERS}\n", encoding="utf-8")
+    assert load_gateway_config().standby_relay_peers == [_DEPLOYED_PEERS]
+
+
+def test_every_restart_and_standby_key_is_bridged_from_config_yaml():
+    """The loader builds the runner config flat; a nested gateway.<key> it does not bridge is silently dropped."""
+    from gateway.config import GatewayConfig
+    from gateway.config_loader import _TOPLEVEL_BRIDGE
+    bridged = {entry[0] for entry in _TOPLEVEL_BRIDGE}
+    prefixes = ("restart_", "standby_", "runtime_lock_", "listener_", "sigterm_")
+    assert [name for name in GatewayConfig._SCALAR_DICT_FIELDS
+            if name.startswith(prefixes) and name not in bridged] == []
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     from gateway import run_bootstrap
@@ -364,6 +387,82 @@ async def test_waiting_standby_relays_its_listener_and_hands_the_socket_to_its_o
         await asyncio.gather(waiter, return_exceptions=True)
         owner.close()
         await active.stop()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+async def test_a_standby_booted_from_config_yaml_is_ready_through_the_relay(home, monkeypatch):
+    """The deployed path: the runner config comes from config.yaml, not from a GatewayConfig built in code."""
+    from gateway import run_bootstrap
+    from gateway.config import load_gateway_config
+    from gateway.runtime_ownership import ProfileOwnership
+    active = await FakeActive().start()
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    monkeypatch.setattr("gateway.webapp_listener.listener_plan", lambda _home: ("127.0.0.1", port, None, None))
+    seen = []
+
+    def peers(names):
+        seen.append(list(names))
+
+        async def resolve():
+            return ["127.0.0.1"]
+        return resolve
+    monkeypatch.setattr(standby_relay, "dns_peers", peers)
+    monkeypatch.setattr(standby_relay, "peer_port", lambda own_port: active.port if own_port == port else own_port)
+    (home / "config.yaml").write_text(
+        f"gateway:\n  runtime_lock_wait_seconds: 30\n  standby_relay_peers: {_DEPLOYED_PEERS}\n", encoding="utf-8")
+    config = load_gateway_config()
+    owner = ProfileOwnership()
+    owner.reserve([home])
+    waiter = asyncio.create_task(run_bootstrap._start_gateway_wait_for_runtime_lock([], 30, config))
+    try:
+        for _ in range(100):
+            if (home / "gateway.standby").exists():
+                break
+            await asyncio.sleep(0.02)
+        assert seen == [[_DEPLOYED_PEERS]]
+        assert (await _get(port, b"/api/health"))[0] == 200
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        owner.close()
+        await active.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_relay_says_why_it_is_off_without_peers(home, caplog):
+    from gateway import run_bootstrap
+    from gateway.config import GatewayConfig
+    with caplog.at_level(logging.INFO, logger=run_bootstrap.logger.name):
+        assert await run_bootstrap._start_standby_relay(GatewayConfig(runtime_lock_wait_seconds=30), home) is None
+    assert any(r.levelno >= logging.INFO and "standby_relay_peers" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_the_relay_says_why_without_a_listener_address(home, monkeypatch, caplog):
+    from gateway import run_bootstrap
+    from gateway.config import GatewayConfig
+
+    def broken(_home):
+        raise RuntimeError("no plan")
+    monkeypatch.setattr("gateway.webapp_listener.listener_plan", broken)
+    with caplog.at_level(logging.INFO, logger=run_bootstrap.logger.name):
+        assert await run_bootstrap._start_standby_relay(GatewayConfig(standby_relay_peers=["p"]), home) is None
+    assert any(r.levelno >= logging.WARNING and "no plan" in (r.getMessage() + str(r.exc_info)) for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_the_relay_says_why_without_a_listener_port(home, monkeypatch, caplog):
+    from gateway import run_bootstrap
+    from gateway.config import GatewayConfig
+    monkeypatch.setattr("gateway.webapp_listener.listener_plan", lambda _home: ("127.0.0.1", 0, None, "off"))
+    with caplog.at_level(logging.INFO, logger=run_bootstrap.logger.name):
+        assert await run_bootstrap._start_standby_relay(GatewayConfig(standby_relay_peers=["p"]), home) is None
+    assert any(r.levelno >= logging.INFO and "Standby relay" in r.getMessage() and "off" in r.getMessage()
+               for r in caplog.records)
 
 
 @pytest.mark.platforms("linux")

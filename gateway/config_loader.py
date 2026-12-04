@@ -100,6 +100,7 @@ _TOPLEVEL_BRIDGE: tuple = (
     *_presence("max_concurrent_sessions"),
     ("systemd_watchdog_seconds", "systemd_watchdog_seconds", "nested", None, None),
     ("runtime_lock_wait_seconds", "runtime_lock_wait_seconds", "nested", None, None),
+    ("standby_relay_peers", "standby_relay_peers", "nested", None, None),
     ("sigterm_restart_wait", "sigterm_restart_wait", "nested", None, None),
     ("restart_wait_plugin_sockets", "restart_wait_plugin_sockets", "nested", None, None),
     ("restart_agent_cleanup_seconds", "restart_agent_cleanup_seconds", "nested", None, None),

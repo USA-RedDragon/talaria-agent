@@ -881,8 +881,10 @@ async def _start_standby_relay(config, home):
     """``gateway.standby_relay_peers``: open the gateway listener's port and relay it, and the API port the
     standby opened, to the active gateway while this one waits (``gateway.standby_relay``). None without the key,
     or in the active gateway's own network namespace, where its listener holds the port."""
+    # Every way out says why at INFO or above: a standby that relays nothing is not ready until it took over.
     peers = list(getattr(config, "standby_relay_peers", None) or [])
     if not peers:
+        logger.info("Standby relay off: gateway.standby_relay_peers is not set; this pod is ready once it took over")
         return None
     from gateway import standby_relay
     from gateway.platforms import tcp_site
@@ -890,11 +892,12 @@ async def _start_standby_relay(config, home):
     from gateway.status import is_gateway_runtime_lock_active
     from gateway.webapp_listener import listener_plan
     try:
-        host, port, _webapp, _reason = listener_plan(home)
+        host, port, _webapp, reason = listener_plan(home)
     except Exception:
-        logger.debug("Standby relay: no listener address", exc_info=True)
+        logger.warning("Standby relay off: the gateway listener's address is unknown", exc_info=True)
         return None
     if not port:
+        logger.info("Standby relay off: the gateway listener has no port (%s)", reason or "none configured")
         return None
     sock = standby_relay.open_listener_socket(host, port)
     if sock is None:
