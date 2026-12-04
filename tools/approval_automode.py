@@ -471,12 +471,19 @@ def _unzip_args(args: list[str]) -> tuple[str | None, str | None]:
     return archive, directory
 
 
+# The programs ``_fetched_paths`` reads (by base name). A command none of them appears in has nothing to find, and
+# almost no command of a chat clones or downloads: skipping the parse of the rest halves a review's CPU.
+_FETCH_WORDS_RE = re.compile(r"docker|podman|nerdctl|crane|skopeo|tar|unzip|git|gh|curl|wget")
+
+
 def _fetched_paths(command: str, base: str | None, sources: dict[str, str] | None = None,
                    downloads: set[str] | None = None) -> list[str]:
     """Directories and files a shell command clones, unpacks or downloads from outside the machine.
     ``sources``, when given, receives path -> URL for each clone whose command has no option that runs code and
     for each curl or wget download; ``downloads`` receives the paths of the downloads."""
     found: list[str] = []
+    if not _FETCH_WORDS_RE.search(command or ""):
+        return found  # runs no program that clones, unpacks or downloads: nothing to parse
     cwd = base
     streamed = ""  # the URL the last curl or wget wrote to standard output, for a tar that reads it
     anchor = base  # the folder the command starts working in: its first cd, else where it runs
