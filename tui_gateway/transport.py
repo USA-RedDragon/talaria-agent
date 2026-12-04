@@ -80,10 +80,35 @@ def _raise_unless_peer_gone(exc: Exception, what: str) -> None:
     logger.debug("StdioTransport %s peer gone: %s", what, exc)
 
 
+class EncodedFrame(dict):
+    """A frame :class:`FanoutTransport` admitted: the frozen dict every peer gets, plus the JSON
+    text it was decoded from, so each peer's :func:`serialize_frame` returns that text instead of
+    encoding the same frame once per socket. Encoding the decoded dict again gives the same text.
+    Peers share one frame and must not change it (they never could without changing the others')."""
+
+    __slots__ = ("text",)
+
+    # A copy is a new frame its holder may change: a plain dict, so it is encoded afresh.
+    def copy(self) -> dict:
+        return dict(self)
+
+    __copy__ = copy
+
+    def __deepcopy__(self, memo: dict) -> dict:
+        import copy
+        return copy.deepcopy(dict(self), memo)
+
+    def __reduce_ex__(self, protocol):
+        return dict, (dict(self),)
+
+
 def serialize_frame(obj: dict, peer: str, log: logging.Logger) -> str:
     """``json.dumps`` the frame; an unserializable payload becomes a JSON-RPC error frame carrying
     the original id. Shared by every transport: without it the TypeError escaped from a pool
-    worker (the executor swallows it), so the client waited forever with no log line (#92506)."""
+    worker (the executor swallows it), so the client waited forever with no log line (#92506).
+    A fanout frame (``EncodedFrame``) was encoded once on admission and returns that text."""
+    if type(obj) is EncodedFrame:
+        return obj.text
     try:
         return json.dumps(obj, ensure_ascii=False)
     except (TypeError, ValueError) as exc:
@@ -289,9 +314,13 @@ class FanoutTransport:
         transport is closed so the client notices, reconnects and replays."""
         # Freeze the queued frame so a caller cannot mutate it after admission. Same serialization
         # guard as the single-peer transports: an unserializable frame reaches every peer as -32603.
+        # Every peer's serialize_frame reuses this text (``EncodedFrame``): one encode per event.
         encoded = serialize_frame(obj, "fanout", logger)
         size = len(encoded.encode("utf-8", errors="surrogatepass"))
         frame = json.loads(encoded)
+        if type(frame) is dict:
+            frame = EncodedFrame(frame)
+            frame.text = encoded
         overflowed: list[Transport] = []
         with self._lock:
             for peer in list(self._peers):
