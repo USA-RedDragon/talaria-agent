@@ -267,7 +267,7 @@ def test_deletions_that_reach_beyond_own_paths_are_reviewed(judge, home, cmd, wo
 
 
 def test_git_clean_without_a_workdir_is_not_own(judge, home):
-    d, msgs = _made(home)
+    _d, msgs = _made(home)
     assert A.review("terminal", {"command": "git clean -fdx"}, agent=_agent(msgs), messages=msgs, cwd=None).decision == "block"
 
 

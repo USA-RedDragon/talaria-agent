@@ -106,7 +106,8 @@ class Machine:
             return None
         if self.local:
             try:
-                done = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=LIST_TIMEOUT)
+                done = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=LIST_TIMEOUT,
+                                      check=False)
             except (OSError, subprocess.SubprocessError, ValueError):
                 return None
             return done.stdout if done.returncode == 0 else None
@@ -283,7 +284,7 @@ def _matches(pattern: Pattern, machine: Machine) -> list[int] | None:
     return [pid for pid, (_ppid, args) in rows.items() if hit(args)]
 
 
-def check_plan(plan: list, agent, messages) -> "J.JobCheck":
+def check_plan(plan: list, agent, messages) -> J.JobCheck:
     machine = Machine(agent)
     table = J.job_table(agent, messages)
     by_pid = table.own_pids(machine.kids())

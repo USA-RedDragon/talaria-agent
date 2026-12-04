@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from tools import approval as approval_module
-from tests.tools.test_smart_provenance import _cfg, _gateway, stages  # noqa: F401  (fixture)
+from tests.tools.test_smart_provenance import _cfg, _gateway, stages
 
 
 def _block(replies, rule, reason):

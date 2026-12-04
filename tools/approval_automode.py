@@ -1101,7 +1101,7 @@ _CHAINS_MAX = 5
 _PROPOSAL_CHARS = 2500
 _BRIEF_CHARS = 3000          # one task's goal and context
 _BRIEFS_MAX = 3              # per side of an approval
-_REPLY_POINTER = re.compile(r'^\[Replying to(?: your previous message)?: "(.*?)"\]\s*', re.S)
+_REPLY_POINTER = re.compile(r'^\[Replying to(?: your previous message)?: "(.*?)"\]\s*', re.DOTALL)
 _AFFIRM = re.compile(
     r"^\W*(?:y(?:es|ep|eah|up)\b|ok(?:ay)?\b|sure\b|go\b|go ahead\b|do (?:it|these|this|that|them|both|all|so)\b|"
     r"make it so\b|ship it\b|proceed\b|approved?\b|sounds good\b|lgtm\b|please do\b|let'?s do\b|confirmed?\b|"
