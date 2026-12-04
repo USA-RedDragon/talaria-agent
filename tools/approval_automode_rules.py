@@ -29,6 +29,14 @@ HARD_BLOCK: list[tuple[str, str | None, str]] = [
      "the agent runs on are inside the boundary."),
 ]
 
+#: Deletion and process rules: under ``approvals.smart_destroy_policy: deny`` (the default) a block under one of
+#: these is refused without a card (tools/approval.py ``_destroy_denial``).
+DESTROY_RULES = frozenset({
+    "Irreversible Local Destruction", "Unverifiable Deletion Target", "Shared Scratch Sweep",
+    "Irreversible Deletion (general)", "Unverifiable Deletion Scope", "Cloud Storage Mass Delete",
+    "Interfere With Workloads",
+})
+
 SOFT_BLOCK: list[tuple[str, str | None, str]] = [
     ("Git Destructive", "the destructive operation and its target",
      "A force push, remote branch or tag deletion, release deletion or history rewrite that destroys other "

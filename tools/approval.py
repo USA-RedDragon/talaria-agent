@@ -1324,6 +1324,25 @@ def _provenance_on() -> bool:
 _REVIEW_ADVICE = " If other work does not depend on this action, continue with it."
 
 
+def _destroy_denial(verdict) -> str | None:
+    """The denial for a review block under a deletion or process rule when ``approvals.smart_destroy_policy`` is
+    ``deny`` (the default), else None. Provenance that proves the target is the agent's own allows before the
+    review; what reaches here is not proven, and a card would ask the user to judge it without context."""
+    from tools.approval_automode_rules import DESTROY_RULES
+    policy = str(approval_context._get_approval_config().get("smart_destroy_policy", "deny") or "deny").strip().lower()
+    if policy != "deny" or verdict.decision != "block" or verdict.tier == "hard":
+        return None
+    if _automode._norm(verdict.rule or "") not in {_automode._norm(r) for r in DESTROY_RULES}:
+        return None
+    why = (verdict.reason or "").strip()
+    return (f"DENIED by {verdict.card_text}. Not proven yours: {why or 'the target'}. The harness has no record that "
+            "this chat, its subagents or an earlier run of this lane created or started it, and no approval of the "
+            "user's names it. Deletions and process kills run without asking only when they are provably the "
+            "agent's own. Prove ownership (target only what this session tree made or started), or ask the user in "
+            "the chat: say what the target is, what it holds or does, and why it must go; the user's yes there "
+            "counts on the next try. The user was not shown a card for this.")
+
+
 def _handed_over_verdict(data: dict):
     """The verdict a handed-over provenance card was raised with, as the card carries it."""
     from types import SimpleNamespace
@@ -1369,6 +1388,10 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
                 "message": guided(f"BLOCKED by {verdict.card_text}. This is a hard rule: nothing the user says in "
                                   f"chat clears it.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}",
                                   hard=True)}
+    denial = None if handed is not None else _destroy_denial(verdict)
+    if denial:
+        return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
+                "message": guided(f"{denial}{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
     if not (is_cli or is_gateway or is_ask):
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
                 "message": guided(f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}"

@@ -338,7 +338,9 @@ def test_subagent_terminal_mkdir_then_parent_rm_r_passes_without_judge_or_card(j
     assert judge == [] and cards == []
     with bind_subagent_parent(root):
         result = approval.check_all_command_guards(f"rm -r {home / 'Projects' / '.hermes'}", "local")
-    assert result["approved"] is False and judge and len(cards) == 1
+    # a deletion the harness cannot prove its own is denied without a card (approvals.smart_destroy_policy: deny)
+    assert result["approved"] is False and judge and cards == []
+    assert "Not proven yours" in result["message"]
 
 
 def test_subagent_started_pid_passes_for_the_parent(judge, monkeypatch):

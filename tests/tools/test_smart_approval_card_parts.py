@@ -74,28 +74,28 @@ def _finish(worker, card):
 
 
 def test_the_card_event_carries_rule_and_reason_as_fields(gateway, monkeypatch):
-    verdict = A.Verdict("block", rule="Interfere With Workloads", reason=REASON, tier="soft", stage=2)
+    verdict = A.Verdict("block", rule="Modify Shared Resources", reason=REASON, tier="soft", stage=2)
     worker, _ = _ask(monkeypatch, verdict)
     card = _card(gateway)
     try:
-        assert card["rule"] == "Interfere With Workloads"
+        assert card["rule"] == "Modify Shared Resources"
         assert card["reason"].startswith("The kill call names no session_id")
         assert card["reason"].endswith("an earlier similar kill call was blocked.")
         assert not re.search(r"\bc\d+\b", card["reason"] + card["description"])
         # older clients read the one string
-        assert card["description"].startswith('Smart approval rule "Interfere With Workloads": ')
+        assert card["description"].startswith('Smart approval rule "Modify Shared Resources": ')
         assert "subagent" not in card
     finally:
         _finish(worker, card)
 
 
 def test_a_subagent_card_names_the_goal_once_as_a_field(gateway, monkeypatch):
-    verdict = A.Verdict("block", rule="Interfere With Workloads", reason=REASON, tier="soft", stage=2)
+    verdict = A.Verdict("block", rule="Modify Shared Resources", reason=REASON, tier="soft", stage=2)
     worker, _ = _ask(monkeypatch, verdict, goal="Analyze the chat-view jump and fix it")
     card = _card(gateway)
     try:
         assert card["subagent"] == "Analyze the chat-view jump and fix it"
-        assert card["rule"] == "Interfere With Workloads" and "c56" not in card["reason"]
+        assert card["rule"] == "Modify Shared Resources" and "c56" not in card["reason"]
         assert card["description"].startswith('Subagent "Analyze the chat-view jump and fix it" asks: ')
     finally:
         _finish(worker, card)

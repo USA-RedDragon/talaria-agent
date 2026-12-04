@@ -1746,6 +1746,10 @@ DEFAULT_CONFIG = {
         "smart_route": "",
         # The most transcript text one review sends the judge, whatever the chat's length.
         "smart_transcript_chars": 24000,
+        # A review block under a deletion or process rule (DESTROY_RULES in tools/approval_automode_rules.py):
+        # "deny" refuses it without a card and tells the agent to prove the target is its own or ask the user
+        # in the chat with the context; "ask" raises the card like any soft rule.
+        "smart_destroy_policy": "deny",
         # Extra rules: {hard_block: [...], soft_block: [...], allow: [...], environment: [...]}; each rule
         # is {name, must_name, text} or "Name: text".
         "smart_rules": {},
