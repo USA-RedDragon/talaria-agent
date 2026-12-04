@@ -926,6 +926,11 @@ class GatewayStartupMixin:
                 if getattr(self, "_stall_watchdog", None) is None:
                     from gateway import stall_watchdog
                     self._stall_watchdog = stall_watchdog.start(self._gateway_loop)
+            with _log_suppressed(logging.DEBUG, "Failed to start the gateway CPU sampler", exc_info=True):
+                from gateway import cpu_sampler, stall_watchdog
+                if stall_watchdog._setting("cpu_sampler", True) is not False:
+                    from gateway.run import get_hermes_home
+                    cpu_sampler.start(get_hermes_home() / "logs")
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):
