@@ -24,7 +24,13 @@ WAKE_EVENT_ATTR = "_wake_event"
 EXPIRED_ATTR = "_wait_expired"  # session ids whose wait limit passed: a turn end does not watch them again
 _WAKE_LOCK = threading.Lock()
 MAX_WAITS = 8
-_POLL_SECONDS = 0.5
+# A watched process's completion and a message both wake the wait at once (``_listen``); this pass only checks the
+# wait limits and stall notices, which are minutes apart.
+_POLL_SECONDS = 5.0
+# A stop is a flag read, checked this often between passes.
+_STOP_CHECK_SECONDS = 0.5
+# Events that come together (a job's exit and a message about it) are taken in one wake.
+_COALESCE_SECONDS = 0.25
 _TOUCH_SECONDS = 30.0
 _TAIL_CHARS = 2000
 
@@ -127,6 +133,17 @@ def _session(sid: str) -> Any:
     return process_registry.get(sid)
 
 
+def _listen(waits: list, event: threading.Event) -> set:
+    """Have each watched process's completion set *event*; returns the completion events listened to."""
+    out = set()
+    for entry in waits:
+        done = getattr(_session(entry["session_id"]), "_completion_event", None)
+        if done is not None and hasattr(done, "add_listener"):
+            done.add_listener(event)
+            out.add(done)
+    return out
+
+
 def _stall_text(session: Any) -> Optional[str]:
     """The wake text of a watched job that stalled, once per stall (tools/process_registry_stall.py)."""
     from tools.process_registry_stall import claim
@@ -177,6 +194,7 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
     from tools import delegate_tool_subunits as subunits
     waits = waits_of(child)
     event = _wake_event(child)
+    listened = _listen(waits, event)
     _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits] + subunits.waiting_on(child))
     shown_units = len(subunits.running(child))
     last_touch = 0.0
@@ -258,6 +276,14 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                         touch("waiting on a background process")
                     except Exception:
                         pass
-            event.wait(_POLL_SECONDS)
+            listened |= _listen(waits, event)
+            slept = 0.0
+            while slept < _POLL_SECONDS and not stopped():
+                if event.wait(_STOP_CHECK_SECONDS):
+                    time.sleep(_COALESCE_SECONDS)
+                    break
+                slept += _STOP_CHECK_SECONDS
     finally:
+        for done in listened:
+            done.remove_listener(event)
         _set_status(subagent_id, "running", [])

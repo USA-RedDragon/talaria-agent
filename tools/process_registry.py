@@ -560,6 +560,28 @@ class _CompletionEvent(threading.Event):
         self.last_active = 0.0    # monotonic time a wait() last started or ended
         self.kick: Optional[Callable[[], None]] = None
         self._count_lock = threading.Lock()
+        # Events of waiters that sleep on several things at once (a subagent waiting on its processes and its
+        # messages): set together with this one, so they need not poll it.
+        self._listeners: list[threading.Event] = []
+
+    def add_listener(self, event: threading.Event) -> None:
+        with self._count_lock:
+            if event not in self._listeners:
+                self._listeners.append(event)
+        if self.is_set():
+            event.set()
+
+    def remove_listener(self, event: threading.Event) -> None:
+        with self._count_lock:
+            if event in self._listeners:
+                self._listeners.remove(event)
+
+    def set(self) -> None:
+        super().set()
+        with self._count_lock:
+            listeners = list(self._listeners)
+        for event in listeners:
+            event.set()
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         if self.is_set():
