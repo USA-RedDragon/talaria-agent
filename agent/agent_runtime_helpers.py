@@ -430,15 +430,27 @@ _THINK_STRIP_PATTERNS = (
     _UNTERMINATED_REASONING_BLOCK_PATTERN, _ORPHAN_REASONING_TAG_PATTERN,
     _STRAY_TOOL_CALL_CLOSER_PATTERN, _UNTERMINATED_TOOL_CALL_PATTERN,
 )
+# Every pattern above needs a "<" or "</", an optional namespace, then one of these names (same
+# flags, so the same case folding). Text with no such spot cannot change, and a pass only changes
+# text that has one, so one scan of the input decides whether any of them is run.
+_THINK_STRIP_PREFILTER = re.compile(
+    r"</?(?:[\w.-]+:)?(?:"
+    + "|".join(re.escape(name) for name in (*THINK_TAG_NAMES, *_TOOL_CALL_TAG_NAMES, "function", "arg_"))
+    + ")",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def strip_think_blocks(agent, content: str) -> str:
     """Remove reasoning/thinking blocks from content, returning only visible text: closed tag
     pairs, unterminated open tags at a block boundary (mirrors ``gateway/stream_consumer.py``),
     stray orphan tags (all case-insensitive variants), and standalone tool-call XML blocks some
-    open models emit; ``<function>`` is boundary- and ``name=``-gated so prose mentions survive."""
+    open models emit; ``<function>`` is boundary- and ``name=``-gated so prose mentions survive.
+    A tool round strips one reply several times: text with no tag runs one scan, not ~20 passes."""
     content = _flatten_content_text(content) if content else ""
-    for pattern in _THINK_STRIP_PATTERNS if content else ():
+    if not content or _THINK_STRIP_PREFILTER.search(content) is None:
+        return content
+    for pattern in _THINK_STRIP_PATTERNS:
         content = pattern.sub('', content)
     return content
 
