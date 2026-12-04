@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sysconfig
 
 from scripts.build.agent import assemble
 from scripts.build.inputs import AgentInputs, RESOURCE_ENV
 from pm.store import current_target
+
+# Trees no image process imports from /opt/hermes: test and eval suites, docs and frontend sources, the venv
+# (its installer already wrote its pycs) and node packages.
+_SKIP_TOP = ("tests", "tests-js", "evals", "website", "docs", "web", "ui-tui", "apps", "node_modules", ".venv")
 
 
 def assemble_image(root: Path) -> None:
@@ -27,5 +32,50 @@ def assemble_image(root: Path) -> None:
         link.symlink_to(f"../../{command}")
 
 
+def bake_image_bytecode(root: Path, python: Path) -> dict:
+    """Compile Hermes' own modules in the image with its interpreter. /opt/hermes is read-only at run time and
+    the image sets PYTHONDONTWRITEBYTECODE, so without these every gateway start (and every Python process
+    Hermes spawns) compiled each module it imports from source: about 1100 files and 4 CPU seconds for the
+    gateway's own imports alone, more for a standby that warms what its predecessor had loaded.
+
+    ``unchecked-hash``: the pyc is trusted without looking at the source's mtime, which the image layers do not
+    keep stable. A file that does not parse (a deliberately broken test fixture) gets no pyc and fails nothing."""
+    root = Path(root)
+    skip = "|".join(f"/{name}(/|$)" for name in _SKIP_TOP)
+    pattern = rf"^{_escape(str(root))}({skip})|/node_modules/"
+    # compileall exits non-zero when a file does not parse; that is reported, not fatal: coverage is checked below.
+    subprocess.run([str(python), "-I", "-m", "compileall", "-q", "-f", "-j", "0", "-x", pattern,
+                    "--invalidation-mode", "unchecked-hash", str(root)],
+                   check=False, timeout=30 * 60, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    from importlib.util import cache_from_source
+    import re
+    excluded = re.compile(pattern)
+    baked, missing = 0, []
+    for path in root.rglob("*.py"):
+        if "__pycache__" in path.parts or excluded.search(str(path)):
+            continue
+        if Path(cache_from_source(path)).exists():
+            baked += 1
+            continue
+        try:
+            compile(path.read_bytes(), str(path), "exec")
+        except (SyntaxError, ValueError):
+            continue
+        missing.append(path)
+    if missing:
+        raise ValueError(f"{len(missing)} modules have no baked pyc, e.g. {missing[0]}")
+    return {"modules": baked}
+
+
+def _escape(text: str) -> str:
+    import re
+    return re.escape(text)
+
+
+def main(root: Path = Path("/opt/hermes")) -> None:
+    assemble_image(root)
+    bake_image_bytecode(root, root / ".venv/bin/python")
+
+
 if __name__ == "__main__":
-    assemble_image(Path("/opt/hermes"))
+    main()
