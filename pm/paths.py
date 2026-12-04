@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 
 
+@functools.cache
+def _package_dir() -> Path:
+    """This package's resolved directory: the tree the process imported its code from, which does
+    not move under a running process. Resolved once; every store lookup asks for it many times."""
+    return Path(__file__).resolve().parent
+
+
 def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return _package_dir().parent
 
 
 def install_root() -> Path:
@@ -35,7 +43,7 @@ def install_stamp_path(project_root: Path) -> Path:
 
 
 def lockfile_path() -> Path:
-    return Path(__file__).resolve().parent / "lock.json"
+    return _package_dir() / "lock.json"
 
 
 def store_root() -> Path:
