@@ -526,6 +526,10 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
     from cron.jobs import job_wakes
     if job.get("origin") or isinstance(job.get("wake"), bool):
         result["wake"] = job_wakes(job)
+    if isinstance(job.get("retry_transient"), bool):
+        result["retry_transient"] = job["retry_transient"]
+    from cron.transient_catchup import list_view
+    result.update(list_view(job))
     return result
 
 

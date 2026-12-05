@@ -142,7 +142,8 @@ def test_quota_hold_parks_past_window_survives_stale_rearm_and_clears_on_model_r
     # A real (non-local) lane: the alert rides the durable delivery queue, whose enqueue is the seam.
     (tmp_cron_home / "config.yaml").write_text(
         "platforms:\n  slack:\n    enabled: true\n    token: xoxb-test\n", encoding="utf-8")
-    job = create_job("portfolio triage", "every 30m", deliver="slack:alerts")
+    # Opted out of the transient catch-up (cron/transient_catchup.py), which holds this alert.
+    job = create_job("portfolio triage", "every 30m", deliver="slack:alerts", retry_transient=False)
     job_id = job["id"]
     now = datetime.now(UTC)
     deliveries: list = []
@@ -179,3 +180,24 @@ def test_quota_hold_parks_past_window_survives_stale_rearm_and_clears_on_model_r
     j = update_job(job_id, {"schedule": "every 15m"})
     assert qh.STATE_KEY not in j
     assert datetime.fromisoformat(j["next_run_at"]) - now < timedelta(hours=1)
+
+
+
+def test_quota_window_with_catchup_on_parks_holds_the_alert_and_catches_up(tmp_cron_home, cron_owner, monkeypatch):
+    """Default on: the same quota failure parks the job past the window AND keeps one catch-up whose
+    first check is the provider's reset time; no failure alert goes out while it is pending."""
+    from cron import transient_catchup as tc
+
+    (tmp_cron_home / "config.yaml").write_text(
+        "platforms:\n  slack:\n    enabled: true\n    token: xoxb-test\n", encoding="utf-8")
+    job = create_job("portfolio triage", "every 30m", deliver="slack:alerts")
+    now = datetime.now(UTC)
+    deliveries: list = []
+    _tick(get_job(job["id"]), tmp_cron_home, deliveries, _raise_quota)
+    j = get_job(job["id"])
+    assert j.get(tc.STATE_KEY), j
+    assert deliveries == []
+    assert j[tc.STATE_KEY]["reason"] == "usage_limit"
+    assert datetime.fromisoformat(j[tc.STATE_KEY]["next_check_at"]) - now >= timedelta(seconds=123518)
+    assert datetime.fromisoformat(j["next_run_at"]) - now >= timedelta(seconds=123518)
+    assert all(d["id"] != job["id"] for d in get_due_jobs())

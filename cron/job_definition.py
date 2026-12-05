@@ -16,7 +16,7 @@ JOB_DEFINITION_FIELDS = frozenset({
     "script", "no_agent", "monitor_script", "monitor_url", "context_from",
     "schedule", "schedule_display", "deliver", "origin", "enabled_toolsets",
     "workdir", "attach_to_session", "reasoning_effort", "failure_deliver",
-    "timezone", "grace_minutes", "catch_up", "wrap_response", "wake",
+    "timezone", "grace_minutes", "catch_up", "wrap_response", "wake", "retry_transient",
 })
 
 
@@ -46,6 +46,7 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
             or local.get("timezone") != merged.get("timezone")):
         merged.pop("pending_slot", None)
         _clear_quota_hold(merged)
+        merged.pop("catch_up_pending", None)
         if is_job_runnable(merged):
             updates = {"schedule": merged["schedule"]}
             if "schedule_display" in authored:

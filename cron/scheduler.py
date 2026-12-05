@@ -2029,7 +2029,10 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
     final_response_text = (result.get("final_response") or "").strip()
     max_iteration_summary = is_max_iteration_handoff(result)
     if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
-        raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
+        # Carries the result so a usage-limit / outage / network failure can be told from the
+        # job's own (cron/transient_catchup.py); still a RuntimeError for every other reader.
+        from cron.transient_catchup import CronAgentFailure
+        raise CronAgentFailure(result.get("error") or final_response_text or "agent reported failure", result)
     if max_iteration_summary:
         logger.warning(
             "Job '%s' reached the iteration limit but produced a final fallback response; "
@@ -2613,8 +2616,18 @@ def run_job(
         # the model was never reached (transient network/DNS, zero API calls) so the bookkeeping
         # tail can schedule a bounded automatic re-run instead of waiting a full period.
         try:
+            # Lost to a usage limit, a provider outage or the network: keep ONE catch-up that runs
+            # once the cause clears (cron/transient_catchup.py). Jobs that opted out keep the older
+            # bounded re-run and quota hold below.
+            from cron import transient_catchup
+            _transient = transient_catchup.classify_failure(e, agent=agent)
+            if _transient is not None and transient_catchup.applies_to_run(job):
+                _transient["scheduled_for"] = job.get("_scheduled_instant")
+                _transient["provider"] = _transient.get("provider") or job.get("provider")
+                _transient["model"] = _transient.get("model") or model or job.get("model")
+                job["_transient_failure"] = _transient
             from cron.unreachable_retry import is_model_unreachable_failure
-            if is_model_unreachable_failure(e, agent):
+            if "_transient_failure" not in job and is_model_unreachable_failure(e, agent):
                 job["_model_unreachable"] = True
             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
             # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
@@ -2902,6 +2915,10 @@ def _compose_run_delivery(
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
         deliver_content = final_response
+        from cron.transient_catchup import delivery_note
+        if (late := delivery_note(job)) and final_response.strip():
+            # A catch-up run says it ran late and why (cron/transient_catchup.py).
+            deliver_content = f"{late}\n\n{final_response}"
         _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
@@ -2926,8 +2943,21 @@ def _compose_run_delivery(
                 _summarize_cron_failure_for_delivery(job, error) + _failure_streak_nudge(job)
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
+                + _catchup_gave_up_line(job)
             )
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
+
+
+def _catchup_gave_up_line(job: dict) -> str:
+    """A transient failure whose catch-up is past the job's horizon: say it is dropped."""
+    failure = job.get("_transient_failure")
+    if not failure:
+        return ""
+    from cron.transient_catchup import REASONS, will_retry
+    if will_retry(job, failure):
+        return ""
+    return (f"\nThis run was lost because {REASONS.get(failure.get('reason'), failure.get('reason'))}; "
+            "it is older than the job's catch-up horizon, so no catch-up runs for it.")
 
 
 class _FireClaimLostDuringSideEffect(Exception):
@@ -3048,6 +3078,14 @@ def _save_compose_deliver(
         output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
+    if d.should_deliver and not d.success and job.get("_transient_failure"):
+        # A catch-up is kept for this run (cron/transient_catchup.py): hold the notice. The catch-up
+        # delivers the real result, saying it ran late; a dropped one says so.
+        from cron.transient_catchup import will_retry as _catchup_will_retry
+        if _catchup_will_retry(job, job["_transient_failure"]):
+            d.should_deliver = False
+            logger.info("Job '%s': holding the failure notice — catch-up pending (%s)",
+                        job["id"], job["_transient_failure"].get("reason"))
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
         # The model was never reached and a bounded automatic re-run will be scheduled
         # (cron/unreachable_retry.py): hold the failure notice — the re-run either
@@ -4200,6 +4238,8 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     claimed_job = dict(claimed) if isinstance(claimed, dict) else dict(job)
     claimed_job["execution_id"] = job["execution_id"]
     claimed_job["_scheduled_instant"] = job.get("_scheduled_instant")
+    if job.get("_catchup_fire"):
+        claimed_job["_catchup_fire"] = True  # the due scan's verdict; the claim moved next_run_at
     return run_one_job(claimed_job, adapters=adapters, loop=loop, verbose=verbose)
 
 

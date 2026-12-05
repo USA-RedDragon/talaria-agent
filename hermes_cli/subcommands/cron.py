@@ -26,6 +26,14 @@ def _add_catch_up(parser) -> None:
              "cron.catch_up_missed for recurring jobs; one-shots skip.")
 
 
+def _add_retry_transient(parser) -> None:
+    parser.add_argument(
+        "--retry-transient", dest="retry_transient", type=_catch_up_flag, metavar="{on,off}",
+        help="Runs lost to a usage limit, a provider outage or a network outage: 'on' runs once as "
+             "soon as the cause clears, 'off' waits for the next scheduled time. Default: "
+             "cron.retry_transient (on).")
+
+
 def _add_wrap_response(parser, *, allow_inherit: bool = False) -> None:
     parser.add_argument(
         "--wrap-response", dest="wrap_response", action="store_const", const=True, default=None,
@@ -67,6 +75,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "follow --deliver.")
     cron_create.add_argument("--repeat", type=int, help="Optional repeat count")
     _add_catch_up(cron_create)
+    _add_retry_transient(cron_create)
     _add_wrap_response(cron_create)
     cron_create.add_argument("--skill", dest="skills", action="append",
         help="Attach a skill. Repeat to add multiple skills.")
@@ -143,6 +152,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "'local' suppresses; '' clears the override)")
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
+    _add_retry_transient(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)
     cron_edit.add_argument("--skill", dest="skills", action="append",
         help="Replace the job's skills with this set. Repeat to attach multiple skills.")

@@ -97,6 +97,24 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _service_transient_catchups(_sched, adapters, loop) -> None:
+    """Make catch-ups whose cause cleared due before the scan, and tell the user about any dropped
+    past their horizon (cron/transient_catchup.py). Never stops the tick."""
+    try:
+        from cron.transient_catchup import pending_notice, service_pending
+        dropped = service_pending()
+    except Exception as exc:
+        _sched.logger.warning("Transient catch-up service failed: %s", exc, exc_info=True)
+        return
+    for job in dropped:
+        try:
+            _sched._deliver_result(
+                job, f"Cron job '{job.get('name') or job['id']}' did not run.{pending_notice(job)}",
+                adapters=adapters, loop=loop, for_failure=True)
+        except Exception as exc:
+            _sched.logger.warning("Job '%s': dropped catch-up notice not delivered: %s", job.get("id"), exc)
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
     headless: bool = False):
@@ -131,6 +149,7 @@ def _tick_admitted(
             return 0
 
         _pre_dispatch_housekeeping(_sched, headless)
+        _service_transient_catchups(_sched, adapters, loop)
         # Periodic worktree GC (6h, threaded) — the only sweep gateway-only boxes get.
         try:
             _sched._maybe_run_worktree_maintenance()

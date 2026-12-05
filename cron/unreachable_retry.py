@@ -129,6 +129,8 @@ def is_retry_run(job: dict[str, Any]) -> bool:
     Manual runs carry no ``_scheduled_instant`` and always count."""
     from cron.occurrences import scheduled_instant
 
+    if job.get("_catchup_fire"):
+        return True  # a transient-failure catch-up (cron/transient_catchup.py) re-runs a counted slot
     instant = job.get("_scheduled_instant")
     return instant is not None and scheduled_instant((job.get(STATE_KEY) or {}).get("at")) == instant
 

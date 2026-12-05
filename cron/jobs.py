@@ -36,6 +36,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECOND
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
+from cron.jobs_tristate import normalize_retry_transient as _normalize_retry_transient
 from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
@@ -1006,6 +1007,9 @@ def _job_is_stale_error_recurring(
     from cron.quota_hold import hold_active
     if hold_active(job, now):
         return False  # deliberately parked past a provider usage window, not wedged (#89376)
+    from cron.transient_catchup import STATE_KEY as _CATCHUP_KEY
+    if job.get(_CATCHUP_KEY):
+        return False  # waiting on a catch-up for a transient failure (cron/transient_catchup.py)
     if _job_running_in_this_process(str(job.get("id") or "")):
         return False
     # A fresh fire_claim means the job is running in ANOTHER process sharing this
@@ -1752,6 +1756,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "retry_transient": _normalize_retry_transient,
     "wrap_response": normalize_wrap_response,
     "wake": _normalize_wake,
 }
@@ -1768,6 +1773,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "retry_transient": _normalize_retry_transient,
     "wrap_response": normalize_wrap_response,
     "wake": _normalize_wake,
 }
@@ -1826,6 +1832,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    retry_transient: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1930,6 +1937,7 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]), ("wake", f["wake"]),
+        ("retry_transient", f["retry_transient"]),
     ):
         if value is not None:
             job[key] = value
@@ -2141,6 +2149,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
             from cron.quota_hold import clear_state as _clear_quota_hold
             _clear_quota_hold(updated)
+            from cron.transient_catchup import clear as _clear_catchup
+            _clear_catchup(updated)
         elif "timezone" in updates and updated.get("state") != "paused":
             # The instant on file was computed in the OLD zone; leaving it would make the new
             # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
@@ -2485,6 +2495,8 @@ def mark_job_run(
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
+    transient_failure: Optional[dict[str, Any]] = None,
+    catchup_run: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2507,6 +2519,11 @@ def mark_job_run(
     it on every tick. ``recover_consumed_fire`` lets a scheduled sparse cron recover its
     consumed fire when the provider reopens; manual runs retain the natural schedule
     (cron/quota_hold.py, #89376).
+
+    ``transient_failure``: this failed run was lost to a usage limit, a provider outage or the
+    network (``cron.transient_catchup.classify_failure``); the job keeps ONE pending catch-up that
+    runs once the cause clears. ``catchup_run``: this run WAS that catch-up (its occurrence already
+    counted). Any other outcome clears a pending catch-up (cron/transient_catchup.py).
     """
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
@@ -2542,6 +2559,16 @@ def mark_job_run(
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        from cron import transient_catchup
+        if not success and transient_failure and (
+                not is_terminal_job(job) or (job.get("schedule") or {}).get("kind") == "once"):
+            transient_catchup.plan(job, transient_failure, catchup_run=catchup_run)
+        elif not extra or success:
+            # The run happened (or failed for a real reason): nothing is left to catch up. A failed
+            # manual run leaves a pending catch-up for the scheduled one in place.
+            transient_catchup.clear(job)
+            if success:
+                job.pop(transient_catchup.DROPPED_KEY, None)
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
@@ -3076,8 +3103,10 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     stale_class = _classify_stale_cron_next_run(d.schedule, d.raw_next_run_dt, d.next_run_dt)
     if stale_class == STALE_CRON_EXPR_EDIT:
         from cron.quota_hold import is_recovery_fire
+        from cron.transient_catchup import is_catchup_fire
         from cron.unreachable_retry import is_retry_fire
-        if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
+        if (is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run)
+                or is_catchup_fire(d.job, d.next_run)):
             logger.info(
                 "cron.off_lattice_fire job='%s' id=%s expr=%r at=%s",
                 d.label, d.job.get("id"), d.schedule.get("expr"), d.next_run)
@@ -3199,6 +3228,12 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # invalidate the marker. Do not "fix" this with _ensure_aware normalization.
     manual_run = job.get("manual_run_at") == next_run
     from cron.occurrences import completed_occurrence, scheduled_instant
+    from cron import transient_catchup
+
+    if not manual_run and transient_catchup.holds_fire(job, next_run):
+        return False  # a one-shot waits for its catch-up (cron/transient_catchup.py)
+    if transient_catchup.is_catchup_fire(job, next_run):
+        job["_catchup_fire"] = True
 
     if not manual_run and completed_occurrence(job, next_run):
         new_next = d.recompute_next() if recurring else None

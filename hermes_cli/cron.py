@@ -228,6 +228,22 @@ def _last_run_display(job: dict[str, Any]) -> str:
     return display
 
 
+def _catchup_display(job: dict[str, Any]) -> str:
+    """The pending catch-up for a run lost to a usage limit / outage / network, or the last
+    dropped one (cron/transient_catchup.py); "" when none."""
+    from cron.transient_catchup import REASONS, list_view
+    view = list_view(job)
+    if pending := view.get("catch_up_pending"):
+        why = REASONS.get(pending.get("reason"), pending.get("reason"))
+        when = "runs now" if pending.get("ready") else f"next check {pending.get('next_check_at')}"
+        return (f"pending for {pending.get('scheduled_for') or '?'} ({pending.get('missed', 1)} run(s)): "
+                f"{why}; {when}")
+    if dropped := view.get("catch_up_dropped"):
+        return (f"dropped {dropped.get('at')}: run for {dropped.get('scheduled_for')} lost, "
+                f"{REASONS.get(dropped.get('reason'), dropped.get('reason'))}")
+    return ""
+
+
 def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
     """``(label, value)`` detail rows for one job in ``cron list``."""
     # `repeat` / `deliver` may be present-but-null (dict-default only covers a missing key).
@@ -256,6 +272,7 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
          if job.get("last_status") else ""),
         ("Dispatch", _dispatch_display(job.get("last_dispatch"))),
+        ("Catch-up", _catchup_display(job)),
         ("Execution", f"{latest_execution.get('status', '?')}  {latest_execution.get('id', '?')}"
          if latest_execution else "")]
     return [
@@ -783,7 +800,7 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
                    ("interpreter", "interpreter"), ("timezone", "timezone"),
                    ("grace_minutes", "grace_minutes"), ("catch_up", "catch_up"),
-                   ("wrap_response", "wrap_response"))
+                   ("retry_transient", "retry_transient"), ("wrap_response", "wrap_response"))
 
 
 def _job_api_kwargs(args) -> dict[str, Any]:

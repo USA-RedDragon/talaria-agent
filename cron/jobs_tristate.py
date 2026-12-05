@@ -13,6 +13,14 @@ def normalize_catch_up(value: Any) -> Optional[bool]:
     raise ValueError("catch_up must be true, false, or null (use the default).")
 
 
+def normalize_retry_transient(value: Any) -> Optional[bool]:
+    """``retry_transient``: True re-runs a fire lost to a usage limit, provider outage or network
+    outage once the cause clears, False does not, None = ``cron.retry_transient`` (default on)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError("retry_transient must be true, false, or null (use the default).")
+
+
 def normalize_wrap_response(value: Any) -> Optional[bool]:
     """``wrap_response``: True wraps delivered output, False delivers it raw, None inherits the
     global ``cron.wrap_response``."""

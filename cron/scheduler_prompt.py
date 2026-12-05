@@ -360,6 +360,12 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
+    # A run that carries a catch-up says so: when it was due, why it is late, what was already sent.
+    from cron.transient_catchup import prompt_note
+    catchup_note = prompt_note(job)
+    if catchup_note:
+        prompt = f"[{catchup_note}]\n\n{prompt}"
+        has_injected_data = True
     prompt = _CRON_HINT + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:

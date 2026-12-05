@@ -1292,3 +1292,6 @@ tests/agent/test_strip_think_blocks_prefilter.py
 tests/tools/test_process_registry_poll_cost.py
 tests/tui_gateway/test_fanout_serialize_once.py
 tests/tools/test_process_registry_poll_backoff.py
+tests/cron/test_transient_catchup.py
+tests/cron/test_quota_hold.py
+tests/cron/test_unreachable_retry.py

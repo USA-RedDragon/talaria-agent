@@ -1874,6 +1874,15 @@ DEFAULT_CONFIG = {
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
+        # A run lost to a Claude usage limit, a provider outage or a network outage runs ONCE as soon
+        # as the cause clears (cron/transient_catchup.py); a job opts out with retry_transient: false.
+        # Catch-ups older than the job's period x retry_transient_horizon_periods (at least 1 h, at
+        # most retry_transient_max_horizon_hours), or retry_transient_oneshot_horizon_hours for
+        # one-shots, are dropped with a notice.
+        "retry_transient": True,
+        "retry_transient_horizon_periods": 2,
+        "retry_transient_max_horizon_hours": 168,
+        "retry_transient_oneshot_horizon_hours": 24,
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by
         # default: policy-denied in cron context to prevent unattended scheduling loops. Jobs
         # created this way are user-owned in the same flat jobs table. Interactive toolsets
