@@ -1919,6 +1919,8 @@ def create_job(
         "last_status": None,
         "last_error": None,
         "last_delivery_error": None,
+        # The last run delivered nothing: [SILENT] answer or a skipped gate.
+        "last_run_silent": False,
         # Targets acked without message_id/raw_response (accepted but UNVERIFIED).
         "last_delivery_unverified": None,
         # Most recent failed run ({at, detail}); NOT cleared by a later success (#118354).
@@ -2497,10 +2499,14 @@ def mark_job_run(
     recover_consumed_fire: bool = False,
     transient_failure: Optional[dict[str, Any]] = None,
     catchup_run: bool = False,
+    silent: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
     (an extra fire, ``cron/extra_fire.py``) bumps nothing and keeps the pending occurrence.
+
+    ``silent``: the run delivered nothing (the model answered [SILENT], or a script gate skipped
+    it); it is kept as ``last_run_silent`` so a watcher of the job list does not announce it.
 
     ``delivery_error`` is separate from the agent error: agent succeeded but delivery failed records
     ``last_status = "delivery_failed"`` (never "ok") while ``failure_streak`` is left alone. An
@@ -2539,6 +2545,7 @@ def mark_job_run(
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
         _record_run_outcome(job, success, error, delivery_error, status, now)
+        job["last_run_silent"] = bool(silent)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
             from cron.scheduler_authority import replayable_completions as live
