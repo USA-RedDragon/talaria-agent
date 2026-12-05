@@ -2082,7 +2082,7 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
 
 
 def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_session_id: str,
-                           workdir: Optional[str] = None) -> None:
+                           workdir: Optional[str] = None, hide: bool = False) -> None:
     """Title, classify, end and release the cron session after the agent turn has returned. ``session_db`` is
     the run's storage interface handle; the row writes go through its repositories."""
     # Bound every DB op so storage failure cannot hold the dispatch guard.
@@ -2163,6 +2163,10 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
             logger.debug("Job '%s': failed to stamp workdir on session row: %s", job_id, e, exc_info=True)
     try:
         _sessions.end(_final_cron_session_id, _end_reason)
+        if hide:
+            # A run that answered [SILENT] delivered nothing: its chat only clutters the chat list
+            # and leaves an empty Telegram topic. Hidden is not deleted; the row stays.
+            _sessions.set_hidden(_final_cron_session_id, True)
         # The scheduler owns cron-session finalization. AIAgent.close() also finalizes owned session rows by
         # default; once the run's handle is closed, that second end would reach the just-closed
         # store (#94736). The reason is durably booked, so disarm only the agent's
@@ -2603,6 +2607,8 @@ def run_job(
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
         logger.info("Job '%s' completed successfully", job_name)
+        if _is_cron_silence_response(final_response or ""):
+            job["_silent_response"] = True
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
         return True, output, final_response, None
 

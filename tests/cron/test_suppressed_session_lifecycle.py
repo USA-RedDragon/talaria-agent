@@ -219,3 +219,35 @@ def test_refused_run_keeps_its_session_visible(admitted, monkeypatch):
     with _owner_execution(db, job):
         assert sched.run_job(job)[0] is False
     db.sessions.set_hidden.assert_not_called()
+
+
+def _agent_run(db, job, monkeypatch, answer):
+    """Run an agent job whose model answers ``answer``; return the finalized session's mock."""
+    agent, run_db = MagicMock(), MagicMock()
+    run_db.lineage.tip.return_value = None
+    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (None, "hello"))
+    monkeypatch.setattr(sched, "_open_cron_session_db", lambda job: run_db)
+    monkeypatch.setattr(sched, "_construct_cron_agent", lambda *a, **kw: agent)
+    monkeypatch.setattr(sched, "_run_agent_with_watchdog", lambda *a, **kw: {"final_response": answer})
+    monkeypatch.setattr(sched, "_final_response_from_result", lambda result, *a: result["final_response"])
+    monkeypatch.setattr(sched, "_teardown_cron_agent", lambda *a, **kw: None)
+    with _owner_execution(db, job):
+        result = sched.run_job(job)
+    return result, run_db
+
+
+def test_silent_answer_hides_its_session(admitted, monkeypatch):
+    """A check run that answers [SILENT] delivers nothing; its chat would only clutter the list
+    and leave an empty Telegram topic."""
+    db, job = admitted
+    result, run_db = _agent_run(db, job, monkeypatch, "[SILENT]")
+    assert result[0] is True
+    run_db.sessions.set_hidden.assert_called_once_with("cleanup-session", True)
+
+
+def test_real_answer_keeps_its_session_visible(admitted, monkeypatch):
+    db, job = admitted
+    result, run_db = _agent_run(db, job, monkeypatch, "Your ticket is due tomorrow.\nWhy: due soon")
+    assert result[0] is True
+    run_db.sessions.end.assert_called_once()
+    run_db.sessions.set_hidden.assert_not_called()
