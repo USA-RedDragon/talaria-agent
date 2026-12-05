@@ -1,0 +1,483 @@
+"""Proactive companion, phase 1: items discovered from the user's chats, a no-model gate for the
+daytime check job, and a record of what was sent.
+
+The store is one JSON file (``store.json``) in the companion directory on the Hermes data volume.
+Two cron jobs use it through ``cron/scripts/companion.py``: a nightly ``no_agent`` discovery job
+and a daytime check job whose pre-run script is :func:`gate` (prints ``{"wakeAgent": false}``
+unless a message may be sent now).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+from zoneinfo import ZoneInfo
+
+STORE_NAME = "store.json"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "timezone": "America/Chicago",
+    "active_start_hour": 8,
+    "active_end_hour": 22,
+    "daily_cap": 3,
+    "min_gap_hours": 2,
+    "review_cooldown_hours": 24,
+    "due_soon_days": 2,
+    "max_review_items": 8,
+    "default_ttl_days": 14,
+    "lookback_days": 7,
+}
+
+OPEN = "open"
+OFFER_FIELDS = ("id", "kind", "description", "title", "session_id", "first_seen", "last_seen",
+                "due", "end_date")
+
+
+def _empty_store() -> dict[str, Any]:
+    return {"version": 1, "settings": dict(DEFAULT_SETTINGS), "items": {}, "sends": [],
+            "scanned": {}}
+
+
+def load_store(store_dir: Path) -> dict[str, Any]:
+    path = Path(store_dir) / STORE_NAME
+    store = _empty_store()
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        store.update({k: v for k, v in data.items() if k != "settings"})
+        store["settings"].update(data.get("settings") or {})
+    return store
+
+
+def save_store(store_dir: Path, store: dict[str, Any]) -> None:
+    store_dir = Path(store_dir)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    tmp = store_dir / (STORE_NAME + ".tmp")
+    tmp.write_text(json.dumps(store, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, store_dir / STORE_NAME)
+
+
+@contextlib.contextmanager
+def locked(store_dir: Path) -> Iterator[None]:
+    """Serialize the discovery and gate writers on one lock file (POSIX; no lock elsewhere)."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: the two jobs never overlap closely enough to matter
+        yield
+        return
+    store_dir = Path(store_dir)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    with open(store_dir / "store.lock", "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _tz(store: dict[str, Any]) -> ZoneInfo:
+    return ZoneInfo(store["settings"]["timezone"])
+
+
+def _verdict(wake: bool, lines: Optional[list[str]] = None) -> str:
+    return "\n".join([*(lines or []), json.dumps({"wakeAgent": wake})]) + "\n"
+
+
+def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optional[Path] = None,
+         last_user_at: Optional[Callable[[str], Optional[datetime]]] = None,
+         since_in_chat: Optional[Callable[[str, datetime], list[dict[str, Any]]]] = None) -> str:
+    """The daytime check's pre-run script: stdout whose last line is the wake verdict.
+
+    ``output_dir`` is the cron output directory (sends are read from the check job's runs);
+    ``last_user_at(session_id)`` is when the user last wrote in a chat (for auto-mute);
+    ``since_in_chat(session_id, since)`` lists his messages there since the item was last seen,
+    so the check can tell whether he already dealt with it."""
+    with locked(store_dir):
+        store = load_store(store_dir)
+        settings = store["settings"]
+        now = (now or datetime.now(_tz(store))).astimezone(_tz(store))
+        if output_dir is not None:
+            record_sends(store, output_dir)
+        if last_user_at is not None:
+            apply_auto_mute(store, last_user_at)
+        if not settings["active_start_hour"] <= now.hour < settings["active_end_hour"]:
+            return _verdict(False, ["outside active hours"])
+        expire_items(store, now)
+        sent = sorted(_parse(s["at"]) for s in store["sends"])
+        today = [at for at in sent if at.astimezone(now.tzinfo).date() == now.date()]
+        if len(today) >= int(settings["daily_cap"]):
+            save_store(store_dir, store)
+            return _verdict(False, [f"daily cap reached ({len(today)})"])
+        if sent and now - sent[-1] < timedelta(hours=float(settings["min_gap_hours"])):
+            save_store(store_dir, store)
+            return _verdict(False, ["last message too recent"])
+        offer = reviewable_items(store, now)
+        if not offer:
+            save_store(store_dir, store)
+            return _verdict(False, ["no open item to review"])
+        for item in offer:
+            item["reviewed_at"] = now.isoformat()
+        save_store(store_dir, store)
+        rows = []
+        for item in offer:
+            row = {k: item.get(k) for k in OFFER_FIELDS if item.get(k)}
+            row["times_sent"] = sum(1 for s in store["sends"] if s.get("item") == item["id"])
+            if since_in_chat is not None:
+                row["his_messages_in_that_chat_since"] = since_in_chat(
+                    item.get("session_id") or "", _parse(item["last_seen"]))[-5:]
+            rows.append(row)
+        return _verdict(True, ["Open items to review (JSON):",
+                               json.dumps(rows, ensure_ascii=False, indent=1)])
+
+
+def _parse(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp)
+
+
+def _due_soon(item: dict[str, Any], today: date, days: int) -> bool:
+    due = item.get("due")
+    try:
+        return bool(due) and date.fromisoformat(due) <= today + timedelta(days=days)
+    except ValueError:
+        return False
+
+
+def expire_items(store: dict[str, Any], now: datetime) -> None:
+    """Open items past their end date stop being offered."""
+    today = now.date()
+    for item in store["items"].values():
+        if item.get("status") == OPEN and date.fromisoformat(item["end_date"]) < today:
+            item["status"] = "expired"
+
+
+def reviewable_items(store: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """Open items the check may look at now: not reviewed within the cooldown, except items due
+    soon; due-soon first, then most recently seen, at most ``max_review_items``."""
+    settings = store["settings"]
+    cooldown = timedelta(hours=float(settings["review_cooldown_hours"]))
+    soon = int(settings["due_soon_days"])
+    out = []
+    for item in store["items"].values():
+        if item.get("status") != OPEN:
+            continue
+        reviewed = item.get("reviewed_at")
+        if reviewed and now - _parse(reviewed) < cooldown and not _due_soon(item, now.date(), soon):
+            continue
+        out.append(item)
+    out.sort(key=lambda i: (not _due_soon(i, now.date(), soon), i.get("due") or "9999",
+                            "" if not i.get("last_seen") else _neg(i["last_seen"])))
+    return out[: int(settings["max_review_items"])]
+
+
+def _neg(stamp: str) -> float:
+    return -_parse(stamp).timestamp()
+
+
+_REF_RE = re.compile(r"\[ref ([A-Za-z0-9_-]+)\]")
+_RUN_NAME_FORMAT = "%Y-%m-%d_%H-%M-%S"
+
+
+def record_sends(store: dict[str, Any], output_dir: Path) -> None:
+    """Add a send record for each delivered (non-silent) run of the check job not yet recorded.
+    A message names its items with ``[ref <id>]`` on its Why line."""
+    job_id = store["settings"].get("check_job_id")
+    if not job_id:
+        return
+    from cron.scheduler_prompt import _archive_answer
+    tz = _tz(store)
+    seen = {s.get("run") for s in store["sends"]}
+    for path in sorted((Path(output_dir) / job_id).glob("*.md")):
+        if path.stem in seen:
+            continue
+        try:
+            at = datetime.strptime(path.stem, _RUN_NAME_FORMAT).replace(tzinfo=tz)
+            answer = _archive_answer(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not answer:
+            continue
+        refs = [r for r in dict.fromkeys(_REF_RE.findall(answer)) if r in store["items"]]
+        for ref in refs or ["?"]:
+            store["sends"].append({"item": ref, "at": at.isoformat(), "run": path.stem})
+            if ref in store["items"]:
+                store["items"][ref]["last_sent"] = at.isoformat()
+
+
+def apply_auto_mute(store: dict[str, Any],
+                    last_user_at: Callable[[str], Optional[datetime]]) -> None:
+    """Mute an open item messaged twice when the user wrote nothing in its source chat after the
+    first of those messages (phase 1's only negative feedback)."""
+    for item in store["items"].values():
+        if item.get("status") != OPEN:
+            continue
+        sends = sorted(_parse(s["at"]) for s in store["sends"] if s.get("item") == item["id"])
+        if len(sends) < 2:
+            continue
+        last = last_user_at(item.get("session_id") or "")
+        if last is None or last <= sends[-2]:
+            item["status"] = "muted"
+            item["muted_reason"] = "messaged twice with no follow-up in its chat"
+
+
+# Session sources that are the user's own chats (not job runs, subagents or tool sessions).
+USER_SOURCES = ("local", "cli", "gui", "tui", "desktop", "acp")
+
+
+def _user_words(content: Any, kind: Any, metadata: Any) -> bool:
+    """Whether a user-role row is the user's own words: authorship says so, or an old row with no
+    authorship and no display kind that is not a bracketed system notice."""
+    try:
+        meta = json.loads(metadata) if metadata else {}
+    except (TypeError, ValueError):
+        meta = {}
+    authorship = meta.get("authorship") if isinstance(meta, dict) else None
+    if isinstance(authorship, dict):
+        return authorship.get("by") == "user"
+    text = (content or "").lstrip() if isinstance(content, str) else ""
+    return not kind and bool(text) and text[0] not in "[<"
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+class ChatReader:
+    """Read-only view of the session store (state.db) for the companion jobs."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+
+    def _connect(self):
+        import sqlite3
+        return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
+
+    def recent_chats(self, since: datetime, *, after: dict[str, int], per_chat: int = 15,
+                     clip: int = 300, reply_clip: int = 500) -> list[dict[str, Any]]:
+        """The user's chats active since ``since`` that have user messages newer than their
+        cursor in ``after``: title, the newest ``per_chat`` user messages (clipped) and the
+        last assistant reply, oldest chat first."""
+        marks = ",".join("?" * len(USER_SOURCES))
+        out = []
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT id, title FROM sessions WHERE source IN ({marks}) AND archived = 0 "
+                "AND hidden = 0 AND last_activity_at >= ? ORDER BY last_activity_at",
+                (*USER_SOURCES, since.timestamp())).fetchall()
+            for session_id, title in rows:
+                msgs = [
+                    {"id": mid, "text": _clip(content, clip),
+                     "at": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes")}
+                    for mid, content, ts, kind, meta in conn.execute(
+                        "SELECT id, content, timestamp, display_kind, display_metadata FROM "
+                        "messages WHERE session_id = ? AND role = 'user' AND id > ? "
+                        "AND timestamp >= ? ORDER BY id",
+                        (session_id, int(after.get(session_id) or 0), since.timestamp()))
+                    if _user_words(content, kind, meta)]
+                if not msgs:
+                    continue
+                reply = conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' "
+                    "AND content IS NOT NULL AND content != '' ORDER BY id DESC LIMIT 1",
+                    (session_id,)).fetchone()
+                out.append({"session_id": session_id, "title": title or session_id,
+                            "user_messages": msgs[-per_chat:], "cursor": msgs[-1]["id"],
+                            "last_reply": _clip(reply[0], reply_clip) if reply else ""})
+        return out
+
+    def user_messages_since(self, session_id: str, since: datetime, *,
+                            clip: int = 300) -> list[dict[str, Any]]:
+        """The user's own messages in ``session_id`` after ``since``, oldest first, clipped."""
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT content, timestamp, display_kind, display_metadata FROM messages "
+                "WHERE session_id = ? AND role = 'user' AND timestamp > ? ORDER BY id",
+                (session_id, since.timestamp())).fetchall()
+        return [{"at": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes"),
+                 "text": _clip(content, clip)}
+                for content, ts, kind, meta in rows if _user_words(content, kind, meta)]
+
+    def last_user_at(self, session_id: str) -> Optional[datetime]:
+        """When the user last wrote in ``session_id``, or None."""
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT content, timestamp, display_kind, display_metadata FROM messages "
+                "WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 200",
+                (session_id,)).fetchall()
+        for content, ts, kind, meta in rows:
+            if _user_words(content, kind, meta):
+                return datetime.fromtimestamp(ts).astimezone()
+        return None
+
+
+DISCOVERY_INSTRUCTIONS = """You read short excerpts of one person's recent chats with his AI agents \
+and keep a list of what he cares about, so a quiet assistant can later tell him something useful \
+without being asked. For each chat you get its id, title, his own recent messages (clipped) and the \
+agent's last reply. You also get the items already known for these chats.
+
+Report two kinds of item:
+- "thread": something still open that HE owns or waits on outside the chat's own work: a thing he \
+said he would do, a deadline or date, an order, delivery, appointment or reply he is waiting for, \
+a question he asked that was never answered, a decision he put off.
+- "interest": a topic he keeps coming back to or plainly wants news about (a release, a product, \
+a game, weather, hardware he wants to buy, a project's upstream).
+Skip: the routine work the agent in that chat is already doing for him, one-off debugging steps, \
+his complaints about the agent, secrets, credentials and anything about other people's private \
+lives. At most 5 items per chat; most chats have none. Each description is one plain sentence of \
+at most 120 characters that makes sense on its own.
+
+For a known item that a chat touches again, report it with "ref" set to its id (no need to \
+repeat its description). Use status "handled" for an item the excerpt shows is done, answered or \
+no longer wanted, otherwise "open". A new item that is already done in the excerpt is "handled".
+
+Answer with JSON only, no prose:
+{"items": [{"ref": "<known id or empty>", "session_id": "<chat id>", "kind": "thread|interest", \
+"description": "...", "due": "<YYYY-MM-DD or empty>", "status": "open|handled", \
+"evidence_at": "<time of his latest message about it>"}]}"""
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _similar(a: str, b: str) -> bool:
+    from difflib import SequenceMatcher
+    a, b = _norm(a), _norm(b)
+    return bool(a) and (a == b or SequenceMatcher(None, a, b).ratio() >= 0.85)
+
+
+def _when(value: Any, fallback: datetime, now: datetime) -> datetime:
+    try:
+        at = datetime.fromisoformat(str(value))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=now.tzinfo)
+        return at if at <= now else fallback
+    except ValueError:
+        return fallback
+
+
+def _end_date(last_seen: datetime, store: dict[str, Any]) -> str:
+    return (last_seen.date() + timedelta(days=int(store["settings"]["default_ttl_days"]))).isoformat()
+
+
+def _due(value: Any) -> str:
+    try:
+        return date.fromisoformat(str(value)).isoformat() if value else ""
+    except ValueError:
+        return ""
+
+
+def merge_found(store: dict[str, Any], chats: list[dict[str, Any]], found: list[dict[str, Any]],
+                now: datetime) -> dict[str, int]:
+    """Fold the model's items for ``chats`` into the store: renew referenced or restated items
+    (last seen, end date, handled), add new ones. Items for chats it was not shown are dropped."""
+    by_chat = {c["session_id"]: c for c in chats}
+    counts = {"new": 0, "updated": 0}
+    for raw in found:
+        if not isinstance(raw, dict) or raw.get("session_id") not in by_chat:
+            continue
+        chat = by_chat[raw["session_id"]]
+        newest = datetime.fromisoformat(chat["user_messages"][-1]["at"])
+        seen = _when(raw.get("evidence_at"), newest, now)
+        handled = raw.get("status") == "handled"
+        item = store["items"].get(str(raw.get("ref") or ""))
+        if item is None or item.get("session_id") != chat["session_id"]:
+            item = next((i for i in store["items"].values()
+                         if i.get("session_id") == chat["session_id"]
+                         and _similar(i.get("description", ""), raw.get("description", ""))), None)
+        if item is not None:
+            if _parse(item["last_seen"]) < seen:
+                item["last_seen"] = seen.isoformat()
+            item["end_date"] = max(item["end_date"], _end_date(seen, store))
+            item["title"] = chat["title"]
+            if raw.get("due") and _due(raw["due"]):
+                item["due"] = _due(raw["due"])
+            if handled and item["status"] in (OPEN, "expired"):
+                item["status"], item["handled_at"] = "handled", now.isoformat()
+            elif not handled and item["status"] == "expired":
+                item["status"] = OPEN
+            counts["updated"] += 1
+            continue
+        description = _clip(str(raw.get("description") or ""), 160)
+        if not description:
+            continue
+        import hashlib
+        item_id = hashlib.sha1(f"{chat['session_id']}|{_norm(description)}".encode()).hexdigest()[:10]
+        store["items"][item_id] = {
+            "id": item_id, "kind": "interest" if raw.get("kind") == "interest" else "thread",
+            "description": description, "session_id": chat["session_id"], "title": chat["title"],
+            "first_seen": seen.isoformat(), "last_seen": seen.isoformat(),
+            "end_date": _end_date(seen, store), "due": _due(raw.get("due")),
+            "status": "handled" if handled else OPEN, "found_at": now.isoformat()}
+        counts["new"] += 1
+    return counts
+
+
+def _parse_items(reply: str) -> list[dict[str, Any]]:
+    text = reply or ""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError(f"discovery reply is not JSON: {text[:200]!r}")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("discovery reply has no items list")
+    return data["items"]
+
+
+def _batches(chats: list[dict[str, Any]], budget: int) -> Iterator[list[dict[str, Any]]]:
+    batch, size = [], 0
+    for chat in chats:
+        cost = len(json.dumps(chat, ensure_ascii=False))
+        if batch and size + cost > budget:
+            yield batch
+            batch, size = [], 0
+        batch.append(chat)
+        size += cost
+    if batch:
+        yield batch
+
+
+def discovery_prompt(store: dict[str, Any], batch: list[dict[str, Any]]) -> str:
+    ids = {c["session_id"] for c in batch}
+    known = [{k: i.get(k) for k in ("id", "session_id", "kind", "description", "status", "due")}
+             for i in store["items"].values()
+             if i.get("session_id") in ids and i.get("status") in (OPEN, "expired")]
+    chats = [{"session_id": c["session_id"], "title": c["title"], "last_reply": c["last_reply"],
+              "his_messages": [{"at": m["at"], "text": m["text"]} for m in c["user_messages"]]}
+             for c in batch]
+    return (f"{DISCOVERY_INSTRUCTIONS}\n\nKnown items:\n{json.dumps(known, ensure_ascii=False)}"
+            f"\n\nChats:\n{json.dumps(chats, ensure_ascii=False, indent=1)}")
+
+
+def discover(store_dir: Path, reader: ChatReader, llm: Callable[[str], str],
+             now: Optional[datetime] = None) -> dict[str, int]:
+    """The nightly pass: read the user's chats with new messages, ask ``llm`` for items per batch,
+    merge them and move each chat's cursor. A bad reply raises before that batch is saved."""
+    store = load_store(store_dir)
+    now = (now or datetime.now(_tz(store))).astimezone(_tz(store))
+    settings = store["settings"]
+    since = now - timedelta(days=int(settings["lookback_days"]))
+    chats = reader.recent_chats(since, after=store["scanned"])
+    stats = {"chats": len(chats), "new": 0, "updated": 0, "calls": 0}
+    for batch in _batches(chats, int(settings.get("discovery_batch_chars") or 40000)):
+        found = _parse_items(llm(discovery_prompt(store, batch)))
+        stats["calls"] += 1
+        with locked(store_dir):
+            store = load_store(store_dir)
+            counts = merge_found(store, batch, found, now)
+            for chat in batch:
+                store["scanned"][chat["session_id"]] = chat["cursor"]
+            expire_items(store, now)
+            store["last_discovery"] = {"at": now.isoformat(), **stats}
+            save_store(store_dir, store)
+        stats["new"] += counts["new"]
+        stats["updated"] += counts["updated"]
+    with locked(store_dir):
+        store = load_store(store_dir)
+        store["last_discovery"] = {"at": now.isoformat(), **stats}
+        save_store(store_dir, store)
+    return stats
