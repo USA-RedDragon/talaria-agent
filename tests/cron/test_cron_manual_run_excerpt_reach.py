@@ -35,7 +35,7 @@ def _run_and_complete(deliver):
         error = _deliver_result(job, "THE REPORT")
     refreshed = {**stored, "last_delivery_error": error}
     with patch("tools.cronjob_tools.get_job", return_value=refreshed), \
-         patch("tools.cronjob_tools._latest_job_output_excerpt", return_value="THE REPORT"):
+         patch("tools.cronjob_tools._run_output_excerpt", return_value="THE REPORT"):
         return error, _manual_run_completion({"success": True}, "j1", "nightly", deliver, 0.0)["summary"]
 
 
@@ -82,7 +82,7 @@ def test_a_partial_standalone_split_send_counts_as_reached(monkeypatch):
         error = _deliver_result(job, "status line ok\n" * 700)
     assert error and bot.send_message.await_count == 3
     with patch("tools.cronjob_tools.get_job", return_value={**stored, "last_delivery_error": error}), \
-         patch("tools.cronjob_tools._latest_job_output_excerpt", return_value="THE REPORT"):
+         patch("tools.cronjob_tools._run_output_excerpt", return_value="THE REPORT"):
         summary = _manual_run_completion({"success": True}, "j1", "nightly", deliver, 0.0)["summary"]
     assert "THE REPORT" not in summary
 
@@ -125,6 +125,6 @@ def test_a_report_whose_delivery_answer_was_lost_is_not_echoed(monkeypatch, lost
     if lost == "ack":
         assert results[0].get("delivery") == "uncertain"
     with patch("tools.cronjob_tools.get_job", return_value={**stored, "last_delivery_error": error}), \
-         patch("tools.cronjob_tools._latest_job_output_excerpt", return_value="THE REPORT"):
+         patch("tools.cronjob_tools._run_output_excerpt", return_value="THE REPORT"):
         summary = _manual_run_completion({"success": True}, "j1", "nightly", deliver, 0.0)["summary"]
     assert "THE REPORT" not in summary
