@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "daily_cap": 3,
     "min_gap_hours": 2,
     "review_cooldown_hours": 24,
+    "due_soon_cooldown_hours": 6,
     "due_soon_days": 2,
     "max_review_items": 8,
     "default_ttl_days": 14,
@@ -155,17 +156,19 @@ def expire_items(store: dict[str, Any], now: datetime) -> None:
 
 
 def reviewable_items(store: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
-    """Open items the check may look at now: not reviewed within the cooldown, except items due
-    soon; due-soon first, then most recently seen, at most ``max_review_items``."""
+    """Open items the check may look at now: not reviewed within the cooldown (a shorter one for
+    items due soon); due-soon first, then most recently seen, at most ``max_review_items``."""
     settings = store["settings"]
     cooldown = timedelta(hours=float(settings["review_cooldown_hours"]))
+    due_cooldown = timedelta(hours=float(settings["due_soon_cooldown_hours"]))
     soon = int(settings["due_soon_days"])
     out = []
     for item in store["items"].values():
         if item.get("status") != OPEN:
             continue
         reviewed = item.get("reviewed_at")
-        if reviewed and now - _parse(reviewed) < cooldown and not _due_soon(item, now.date(), soon):
+        wait = due_cooldown if _due_soon(item, now.date(), soon) else cooldown
+        if reviewed and now - _parse(reviewed) < wait:
             continue
         out.append(item)
     out.sort(key=lambda i: (not _due_soon(i, now.date(), soon), i.get("due") or "9999",

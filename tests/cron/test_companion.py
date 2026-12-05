@@ -89,12 +89,13 @@ def test_gate_offers_each_item_once_per_review_cooldown(store_dir):
     assert _gate_wakes(companion.gate(store_dir, now=_at(6, 10, 1))) is True
 
 
-def test_gate_reoffers_an_item_due_within_two_days(store_dir):
+def test_gate_reoffers_an_item_due_within_two_days_after_six_hours(store_dir):
     store = companion.load_store(store_dir)
     _open_item(store, due="2026-12-06")
     companion.save_store(store_dir, store)
     assert _gate_wakes(companion.gate(store_dir, now=_at(5, 10))) is True
-    assert _gate_wakes(companion.gate(store_dir, now=_at(5, 14))) is True
+    assert _gate_wakes(companion.gate(store_dir, now=_at(5, 14))) is False
+    assert _gate_wakes(companion.gate(store_dir, now=_at(5, 16, 1))) is True
 
 
 def _run_doc(response: str) -> str:
