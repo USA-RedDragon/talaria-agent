@@ -70,3 +70,59 @@ def test_the_report_is_written(tmp_path):
     text = path.read_text()
     assert "burner-thread" in text and "hot_function_for_the_sampler" in text
     assert "% of a core" in text
+
+
+def test_a_sample_never_asks_glibc_for_another_threads_clock(monkeypatch):
+    """A thread can exit between ``threading.enumerate()`` and ``pthread_getcpuclockid(ident)``; glibc then reads a
+    released ``pthread_t`` and the gateway segfaulted (v0.23.5-t44, 2026-12-05). The sampler must not call it."""
+    def forbidden(_ident):
+        raise AssertionError("pthread_getcpuclockid on another thread's ident")
+    monkeypatch.setattr(cpu_sampler.time, "pthread_getcpuclockid", forbidden, raising=False)
+    stop = threading.Event()
+    _burner(stop)
+    sampler = cpu_sampler.CpuSampler()
+    try:
+        for _ in range(3):
+            time.sleep(0.02)
+            sampler.sample()
+    finally:
+        stop.set()
+    assert any(thread == "burner-thread" for (thread, _stack), _s in sampler.top(50))
+
+
+def test_a_thread_that_is_gone_has_no_clock():
+    t = threading.Thread(target=lambda: None)
+    t.start()
+    t.join()
+    assert cpu_sampler._thread_clock(t.native_id) is None
+    assert cpu_sampler._thread_clock(None) is None
+
+
+_CHURN = r"""
+import sys, threading, time
+from gateway import cpu_sampler
+threading.stack_size(64 * 1024 * 1024)  # over glibc's stack cache: released stacks are unmapped at once
+def churn():
+    while True:
+        ts = [threading.Thread(target=lambda: None, name="approval-review", daemon=True) for _ in range(8)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+for _ in range(4):
+    threading.Thread(target=churn, daemon=True).start()
+threading.stack_size(0)
+sampler = cpu_sampler.CpuSampler()
+deadline = time.monotonic() + float(sys.argv[1])
+while time.monotonic() < deadline:
+    sampler.sample()
+print("ok")
+"""
+
+
+def test_sampling_threads_that_come_and_go_does_not_crash():
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(cpu_sampler.__file__).resolve().parent.parent
+    proc = subprocess.run([sys.executable, "-X", "faulthandler", "-c", _CHURN, "4"], cwd=root,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and "ok" in proc.stdout, (proc.returncode, proc.stderr[-2000:])

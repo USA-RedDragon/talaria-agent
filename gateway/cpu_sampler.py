@@ -1,11 +1,15 @@
 """``logging.cpu_sampler`` (default on): which code the gateway's threads spend their CPU in, from inside the process.
 
-A daemon thread wakes every ``SAMPLE_S``, reads each thread's CPU clock (``pthread_getcpuclockid``) and charges the
+A daemon thread wakes every ``SAMPLE_S``, reads each thread's CPU time (``/proc/self/task/<tid>/schedstat``) and charges the
 CPU a thread used since the last wake to the stack it is in at that moment (file:line and function, innermost
 first; no locals, arguments or text). Over minutes the charges add up to where the CPU goes, by thread group and
 stack. Every ``REPORT_S`` the top stacks of the last window go to ``$HERMES_HOME/logs/cpu-profile.txt``
 (overwritten) and one summary line per window to ``cpu-profile-history.txt`` (kept to its last 2000 lines).
 Only threads whose clock moved are walked, so a quiet gateway pays almost nothing.
+
+Never ``time.pthread_getcpuclockid(thread.ident)``: a thread can exit between ``threading.enumerate()`` and the
+call, and glibc then reads a released ``pthread_t`` (its stack may be unmapped), which segfaulted the gateway.
+A tid that is gone just makes the ``/proc`` read fail.
 """
 from __future__ import annotations
 
@@ -35,10 +39,17 @@ def thread_group(name: str) -> str:
     return _NUM.sub("", name or "?").strip()
 
 
-def _thread_clock(ident: int) -> Optional[float]:
+_TASKS = "/proc/self/task"
+
+
+def _thread_clock(native_id: Optional[int]) -> Optional[float]:
+    """CPU seconds the kernel thread ``native_id`` has run, or None when it is gone (or there is no /proc)."""
+    if not native_id:
+        return None
     try:
-        return time.clock_gettime(time.pthread_getcpuclockid(ident))
-    except (OSError, OverflowError, ValueError, AttributeError):
+        with open(f"{_TASKS}/{int(native_id)}/schedstat", "rb") as fh:
+            return int(fh.read().split(None, 1)[0]) / 1e9
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -68,13 +79,15 @@ class CpuSampler:
 
     def sample(self) -> None:
         t0 = time.thread_time()
-        names = {t.ident: t.name for t in threading.enumerate()}
+        threads = threading.enumerate()
+        names = {t.ident: t.name for t in threads}
         moved: dict[int, float] = {}
         seen = set()
-        for ident in list(names):
+        for thread in threads:
+            ident = thread.ident
             if ident is None or ident == self._me:
                 continue
-            clock = _thread_clock(ident)
+            clock = _thread_clock(thread.native_id)
             if clock is None:
                 continue
             seen.add(ident)
@@ -141,7 +154,7 @@ def start(logs_dir: Path, *, sample_s: float = SAMPLE_S, report_s: float = REPOR
     global _thread
     if _thread is not None and _thread.is_alive():
         return False
-    if not hasattr(time, "pthread_getcpuclockid"):
+    if _thread_clock(threading.get_native_id()) is None:
         return False
     logs_dir = Path(logs_dir)
 
