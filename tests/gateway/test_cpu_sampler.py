@@ -124,5 +124,5 @@ def test_sampling_threads_that_come_and_go_does_not_crash():
     from pathlib import Path
     root = Path(cpu_sampler.__file__).resolve().parent.parent
     proc = subprocess.run([sys.executable, "-X", "faulthandler", "-c", _CHURN, "4"], cwd=root,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0 and "ok" in proc.stdout, (proc.returncode, proc.stderr[-2000:])
