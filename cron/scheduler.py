@@ -2247,6 +2247,8 @@ def _prepare_job_prompt(
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             note_cron_skipped(job)
+            # Its admitted session stays empty: cleanup hides it (scheduler_session_cleanup).
+            job["_wake_gate_skipped"] = True
             silent_doc = (
                 f"# Cron Job: {job_name}\n\n"
                 f"**Job ID:** {job_id}\n"

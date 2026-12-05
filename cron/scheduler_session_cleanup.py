@@ -20,6 +20,10 @@ def _end_suppressed_cron_session(db, job: dict, job_id: str, job_name: str, cron
     bounded = _BoundedCronSessionDB(db.sessions, job_id)
     try:
         bounded.end(cron_session_id, "cron_suppressed")
+        if job.get("_wake_gate_skipped"):
+            # The script gate skipped the agent: an empty chat on every gated tick only clutters
+            # the chat list and the Telegram topics. Hidden is not deleted; the row stays.
+            bounded.set_hidden(cron_session_id, True)
         title = " ".join(job_name.split())[:60].strip() or f"cron {job_id}"
         _set_cron_session_title(bounded, cron_session_id,
                                f"{title} · {safe_strftime(_hermes_now(), '%b %d %H:%M')}")
