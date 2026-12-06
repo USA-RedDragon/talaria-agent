@@ -1972,14 +1972,120 @@ def _served_window(route: dict) -> tuple[str, int] | None:
         return None
 
 
-def _check_window(stage: int, served: tuple[str, int], system: str, user: str, max_tokens: int) -> None:
-    from agent.model_metadata import estimate_tokens_rough
-    model, window = served
-    need = estimate_tokens_rough(system) + estimate_tokens_rough(user) + max_tokens
-    if need > window:
+_SECTION = re.compile(r"(<approval_chains>\n.*?\n</approval_chains>|<transcript>\n.*?\n</transcript>|"
+                      r"<action>\n.*?\n</action>)", re.DOTALL)
+_BRIEF_HEAD = re.compile(r"^- [^\n]*\(delegate_task written by the agent, outcome [^)]*\), task \d+"
+                         r"( \[this subagent's own brief\])?:\n", re.MULTILINE)
+_BRIEF_END = re.compile(r"\n(?=- (?:User \(|Agent |Earlier agent|The text the user|[^\n]*delegate_task written)|"
+                        r"\n(?:Approval \d+ )|</approval_chains>)")
+_OWN_BRIEF_FLOOR = 1200
+_OTHER_BRIEF_FLOOR = 200
+
+
+def _shrink_briefs(block: str, cap: int) -> str:
+    """``block`` (the approval chains) with each delegate_task brief body cut to ``cap`` characters; the
+    subagent's own brief keeps at least ``_OWN_BRIEF_FLOOR``. User words and agent proposals are not touched."""
+    out, at = [], 0
+    for head in _BRIEF_HEAD.finditer(block):
+        if head.start() < at:
+            continue
+        end = _BRIEF_END.search(block, head.end())
+        stop = end.start() if end else len(block)
+        body = block[head.end():stop]
+        limit = max(cap, _OWN_BRIEF_FLOOR) if head.group(1) else max(cap, _OTHER_BRIEF_FLOOR)
+        out.append(block[at:head.end()])
+        out.append(body if len(body) <= limit else body[:limit].rstrip() + " … (brief cut to fit)")
+        at = stop
+    out.append(block[at:])
+    return "".join(out)
+
+
+def _transcript_units(lines: list[str]) -> list[list[str]]:
+    units: list[list[str]] = []
+    for line in lines:
+        if units and line.startswith('{"outcome"') and not units[-1][-1].startswith('{"outcome"') \
+                and not _USER_LINE.match(units[-1][-1]) and not units[-1][-1].startswith("Assistant: "):
+            units[-1].append(line)
+        else:
+            units.append([line])
+    return units
+
+
+def _render_transcript(units: list[list[str]], dropped: set[int]) -> str:
+    out: list[str] = []
+    gap = 0
+    for i, unit in enumerate(units):
+        if i in dropped:
+            gap += 1
+            continue
+        if gap:
+            out.append(f"({gap} earlier transcript entries not shown)")
+            gap = 0
+        out.extend(unit)
+    if gap:
+        out.append(f"({gap} earlier transcript entries not shown)")
+    return "\n".join(out) if out else "(no earlier entries)"
+
+
+def fit_prompt(stage: int, window: int, system: str, user: str, max_tokens: int) -> str:
+    """``user`` cut to fit ``window`` tokens with ``system`` and the ``max_tokens`` reply room; ``user`` itself when
+    it fits. Cut in this order: older transcript turns (never the user's own lines or the delegated goal), the
+    other transcript entries (tool calls and their outcomes), then the bodies of long delegate_task briefs. The
+    rules (``system``), the action, the user's lines and each approval chain's user words, proposal and the
+    subagent's own brief head are never cut. Raises ``JudgeWindowError`` when it cannot fit even so."""
+    from agent.model_metadata import estimate_tokens_rough as est
+    room = window - est(system) - max_tokens
+
+    def need(text: str) -> int:
+        return est(text)
+
+    if need(user) <= room:
+        return user
+    before = need(user)
+    parts = _SECTION.split(user)
+    t_at = next((i for i, p in enumerate(parts) if p.startswith("<transcript>\n")), None)
+    c_at = next((i for i, p in enumerate(parts) if p.startswith("<approval_chains>\n")), None)
+    units: list[list[str]] = []
+    dropped: set[int] = set()
+    if t_at is not None:
+        inner = parts[t_at][len("<transcript>\n"):-len("\n</transcript>")]
+        existing = [ln for ln in inner.split("\n") if not re.fullmatch(r"\(\d+ earlier transcript entries not shown\)", ln)]
+        units = _transcript_units(existing) if inner != "(no earlier entries)" else []
+
+    def build() -> str:
+        if t_at is not None:
+            parts[t_at] = "<transcript>\n" + _render_transcript(units, dropped) + "\n</transcript>"
+        return "".join(parts)
+
+    def keep(unit: list[str]) -> bool:
+        return bool(_USER_LINE.match(unit[0])) or unit[0].startswith(_GOAL_LINE)
+
+    droppable = [i for i, u in enumerate(units) if not keep(u)]
+    prose = [i for i in droppable if units[i][0].startswith("Assistant: ")]
+    calls = [i for i in droppable if i not in prose]
+    current = user
+    for order in (prose, calls):  # oldest first: older turns, then the non-consent tool output
+        for i in order:
+            if need(current) <= room:
+                break
+            dropped.add(i)
+            current = build()
+    if need(current) > room and c_at is not None:
+        original = parts[c_at]
+        for cap in (1500, 800, 400, 200):
+            parts[c_at] = _shrink_briefs(original, cap)
+            current = build()
+            if need(current) <= room:
+                break
+    if need(current) > room:
         raise JudgeWindowError(
-            f"the stage-{stage} review prompt needs about {need:,} tokens but {model} is served with a "
-            f"{window:,}-token window, so the server would cut the rules")
+            f"the stage-{stage} review prompt needs about {need(current) + est(system) + max_tokens:,} tokens "
+            f"after trimming but the judge is served with a {window:,}-token window, so the server would cut "
+            "the rules")
+    logger.info("Smart approval (provenance): trimmed the stage-%d review prompt from about %s to %s tokens to fit "
+                "the %s-token window (%d transcript entries left out)", stage, f"{before:,}", f"{need(current):,}",
+                f"{window:,}", len(dropped))
+    return current
 
 
 def _check_not_truncated(stage: int, response: Any, system: str, user: str) -> None:
@@ -2024,7 +2130,7 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     route = _stage_route(stage)
     served = _served_window(route)
     if served is not None:
-        _check_window(stage, served, system, user, max_tokens)
+        user = fit_prompt(stage, served[1], system, user, max_tokens)
     response = call_llm(
         task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
