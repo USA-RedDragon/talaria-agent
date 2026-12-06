@@ -219,7 +219,7 @@ class TestKernelLifecycle(unittest.TestCase):
             self.assertIn("state was lost", slow["error"])
         self.assertEqual(len(_KERNELS), 0)
         with _kernel_config():
-            fresh = _run("print('alive')")
+            fresh = _run("word = 'alive'\nprint(word)")
         self.assertEqual(fresh["status"], "success", fresh)
         self.assertEqual(fresh["kernel"]["reused"], False)
         self.assertIn("alive", fresh["output"])
@@ -229,7 +229,7 @@ class TestKernelLifecycle(unittest.TestCase):
             done = _run("import sys\nsys.exit(0)")
             self.assertEqual(done["kernel"].get("ended"), True, done)
             self.assertEqual(len(_KERNELS), 0)
-            fresh = _run("print('respawned')")
+            fresh = _run("word = 'respawned'\nprint(word)")
         self.assertEqual(fresh["kernel"]["reused"], False)
         self.assertIn("respawned", fresh["output"])
 
