@@ -249,3 +249,15 @@ def test_no_notice_while_a_subagent_of_the_agent_is_live(work):
     assert not _stop(root, messages).continue_turn and messages == []
     unit.delivered = True
     assert _stop(root, messages).continue_turn and messages[-1]["content"].startswith(cp.NOTICE_TITLE)
+
+
+def test_the_notice_never_asks_for_the_answer_the_user_already_got(work):
+    """The answer that triggered the gate is already shown (interim); asking for 'your final answer again' made
+    the model restate the whole reply, so the user saw it twice (weather chat, 2026-12-06)."""
+    agent = _agent()
+    (work / "x").mkdir()
+    cp.record(agent, [{"path": str(work / "x"), "dir": True}], "terminal")
+    for attempt in (1, 2):
+        text = cp.notice_text(cp.pending(agent), "S-1", attempt=attempt)
+        assert "final answer again" not in text and "answer again" not in text, text
+        assert "already" in text and "do not repeat" in text.lower(), text

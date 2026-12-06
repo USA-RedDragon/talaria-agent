@@ -1445,8 +1445,9 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
              "kept and listed on the user's Leftovers page; nobody is asked in the chat.",
              "Keep what is the work product (files the user asked for, repos, commits). Delete scratch, "
              "worktrees and build output you no longer need. An item marked kept was decided earlier, by a "
-             "subagent or a day or more ago: delete it, or keep it again with a fresh reason. Then give your final "
-             "answer again.", ""]
+             "subagent or a day or more ago: delete it, or keep it again with a fresh reason. Your answer above is "
+             "already shown to the user: do not repeat or restate it. When every item is decided, end with one "
+             "short line saying what you deleted, kept or handed over.", ""]
     for e in items[:MAX_NOTICE_ITEMS]:
         by = e.get("by") or "?"
         name = (names or {}).get(by) or ""
