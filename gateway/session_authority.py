@@ -757,6 +757,9 @@ class SessionAuthority:
 
         ``replaces``, ``supersedes``, ``api_target`` and ``hosted`` are the admission's typed write
         checks (``AdmissionRepository.admit``)."""
+        from cron.companion_chat import REFUSAL, SESSION_ID
+        if request.ref.session_id == SESSION_ID:  # the Companion chat only holds its notes
+            raise AuthorityRefusal(REFUSAL)
         self.authorize(actor, request.ref, 'session:submit')
         async with self.sessions[request.ref.session_id].mutation_lock:
             # Deletion can retire this session while the caller waits on its writer.

@@ -852,6 +852,14 @@ def _claim_submit_turn(
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
 
 
+def _companion_chat_refusal(rid, session: dict):
+    """The Companion chat only holds the notes it was sent; a prompt there is refused."""
+    from cron.companion_chat import REFUSAL, SESSION_ID
+    if session.get("session_key") == SESSION_ID:
+        return _err(rid, 4401, REFUSAL, data={"reason": REFUSAL})
+    return None
+
+
 @method("prompt.submit")
 def _(rid, params: dict) -> dict:
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
@@ -874,6 +882,7 @@ def _(rid, params: dict) -> dict:
         from tools.tts_streaming import mark_speech_interrupted
         mark_speech_interrupted()
     session, err = _sess_nowait(params, rid)
+    err = err or _companion_chat_refusal(rid, session)
     if err:
         return err
     from tools.bot_relay import DeliveryAuthor

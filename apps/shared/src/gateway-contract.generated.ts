@@ -485,6 +485,66 @@ export interface ProjectFacts {
   verifyCommands: string[]
   contextFiles: string[]
 }
+export interface CompanionStateResult {
+  notes: Record<string, CompanionNoteState>
+  threads: CompanionThread[]
+  interests: string[]
+  quiet: string[]
+  settings: CompanionSettings
+  sent_today: number
+  watching: number
+}
+export interface CompanionNoteState {
+  state: 'open' | 'done' | 'snoozed' | 'muted'
+  state_text: string
+  chat_id?: string | null
+  chat_title?: string | null
+}
+export interface CompanionThread {
+  id: string
+  title: string
+  sub: string
+  muted: boolean
+}
+export interface CompanionSettings {
+  daily_cap: number
+  active_start_hour: number
+  active_end_hour: number
+  timezone: string
+}
+export interface CompanionActParams {
+  profile?: string | null
+  note_id: string
+  action: 'done' | 'snooze' | 'mute' | 'undo'
+  until?: string | null
+}
+export interface CompanionNoteParams {
+  profile?: string | null
+  note_id: string
+}
+export interface CompanionChatResult {
+  session_id: string
+  title: string
+  created: boolean
+}
+export interface CompanionFreshResult {
+  session_id: string
+  title: string
+}
+export interface CompanionSettingsParams {
+  profile?: string | null
+  daily_cap?: number | null
+  active_start_hour?: number | null
+  active_end_hour?: number | null
+  quiet_add?: string[] | null
+  quiet_remove?: string[] | null
+  interest_remove?: string | string[] | null
+  thread_mute?: CompanionThreadMute | null
+}
+export interface CompanionThreadMute {
+  id: string
+  muted: boolean
+}
 /** ``key`` selects one getter from ``_CONFIG_GETTERS``; ``cwd`` feeds the ``project`` getter, ``session_id`` lets ``reasoning`` / ``fast`` answer with the session's live pin. */
 export interface ConfigGetParams {
   profile?: string | null
@@ -6576,6 +6636,16 @@ export interface RpcMethods {
   'command.resolve': { params: CommandResolveParams; result: CommandResolveResult }
   /** Categorized slash metadata (registry, quick, plugin, skill) for completion menus. */
   'commands.catalog': { params: CommandsCatalogParams; result: CommandsCatalogResult }
+  /** Mark a note done, snooze it, mute its topic or undo that; writes the status of the items it names. */
+  'companion.act': { params: CompanionActParams; result: CompanionNoteState }
+  /** A new chat seeded with the Companion's context; starts no turn. */
+  'companion.fresh': { params: ProfileParams; result: CompanionFreshResult }
+  /** The chat forked from a note (made on the first call, the same chat afterwards); starts no turn. */
+  'companion.reply': { params: CompanionNoteParams; result: CompanionChatResult }
+  /** Change the Companion's settings, quiet topics, interests and muted threads; answers companion.state. */
+  'companion.settings': { params: CompanionSettingsParams; result: CompanionStateResult }
+  /** The Companion's notes with their state, its open threads, interests, quiet topics and settings. */
+  'companion.state': { params: ProfileParams; result: CompanionStateResult }
   /** Path / @-reference completions for the composer (files, folders, profiles, plugin providers). */
   'complete.path': { params: CompletePathParams; result: CompletionItemsResult }
   /** Ranked slash-command / skill completions for a ``/`` token. */
@@ -7085,6 +7155,11 @@ export const RPC_METHODS = [
   'command.dispatch',
   'command.resolve',
   'commands.catalog',
+  'companion.act',
+  'companion.fresh',
+  'companion.reply',
+  'companion.settings',
+  'companion.state',
   'complete.path',
   'complete.slash',
   'config.get',

@@ -439,6 +439,96 @@
       }
     },
     {
+      "name": "companion.act",
+      "summary": "Mark a note done, snooze it, mute its topic or undo that; writes the status of the items it names.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CompanionActParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompanionNoteState"
+        }
+      }
+    },
+    {
+      "name": "companion.fresh",
+      "summary": "A new chat seeded with the Companion's context; starts no turn.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProfileParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompanionFreshResult"
+        }
+      }
+    },
+    {
+      "name": "companion.reply",
+      "summary": "The chat forked from a note (made on the first call, the same chat afterwards); starts no turn.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CompanionNoteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompanionChatResult"
+        }
+      }
+    },
+    {
+      "name": "companion.settings",
+      "summary": "Change the Companion's settings, quiet topics, interests and muted threads; answers companion.state.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CompanionSettingsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompanionStateResult"
+        }
+      }
+    },
+    {
+      "name": "companion.state",
+      "summary": "The Companion's notes with their state, its open threads, interests, quiet topics and settings.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProfileParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompanionStateResult"
+        }
+      }
+    },
+    {
       "name": "complete.path",
       "summary": "Path / @-reference completions for the composer (files, folders, profiles, plugin providers).",
       "params": [
@@ -13913,6 +14003,419 @@
           }
         },
         "title": "CommandsCatalogResult",
+        "type": "object"
+      },
+      "CompanionActParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "note_id": {
+            "title": "Note Id",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "done",
+              "snooze",
+              "mute",
+              "undo"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Until"
+          }
+        },
+        "required": [
+          "note_id",
+          "action"
+        ],
+        "title": "CompanionActParams",
+        "type": "object"
+      },
+      "CompanionChatResult": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "created": {
+            "title": "Created",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "title",
+          "created"
+        ],
+        "title": "CompanionChatResult",
+        "type": "object"
+      },
+      "CompanionFreshResult": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "title"
+        ],
+        "title": "CompanionFreshResult",
+        "type": "object"
+      },
+      "CompanionNoteParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "note_id": {
+            "title": "Note Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note_id"
+        ],
+        "title": "CompanionNoteParams",
+        "type": "object"
+      },
+      "CompanionNoteState": {
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "enum": [
+              "open",
+              "done",
+              "snoozed",
+              "muted"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "state_text": {
+            "title": "State Text",
+            "type": "string"
+          },
+          "chat_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Chat Id"
+          },
+          "chat_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Chat Title"
+          }
+        },
+        "required": [
+          "state",
+          "state_text"
+        ],
+        "title": "CompanionNoteState",
+        "type": "object"
+      },
+      "CompanionSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "daily_cap": {
+            "title": "Daily Cap",
+            "type": "integer"
+          },
+          "active_start_hour": {
+            "title": "Active Start Hour",
+            "type": "integer"
+          },
+          "active_end_hour": {
+            "title": "Active End Hour",
+            "type": "integer"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "daily_cap",
+          "active_start_hour",
+          "active_end_hour",
+          "timezone"
+        ],
+        "title": "CompanionSettings",
+        "type": "object"
+      },
+      "CompanionSettingsParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "daily_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Daily Cap"
+          },
+          "active_start_hour": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Active Start Hour"
+          },
+          "active_end_hour": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Active End Hour"
+          },
+          "quiet_add": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Quiet Add"
+          },
+          "quiet_remove": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Quiet Remove"
+          },
+          "interest_remove": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Interest Remove"
+          },
+          "thread_mute": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CompanionThreadMute"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "CompanionSettingsParams",
+        "type": "object"
+      },
+      "CompanionStateResult": {
+        "additionalProperties": false,
+        "properties": {
+          "notes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CompanionNoteState"
+            },
+            "title": "Notes",
+            "type": "object"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/components/schemas/CompanionThread"
+            },
+            "title": "Threads",
+            "type": "array"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Interests",
+            "type": "array"
+          },
+          "quiet": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Quiet",
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/CompanionSettings"
+          },
+          "sent_today": {
+            "title": "Sent Today",
+            "type": "integer"
+          },
+          "watching": {
+            "title": "Watching",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "notes",
+          "threads",
+          "interests",
+          "quiet",
+          "settings",
+          "sent_today",
+          "watching"
+        ],
+        "title": "CompanionStateResult",
+        "type": "object"
+      },
+      "CompanionThread": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "muted": {
+            "title": "Muted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "sub",
+          "muted"
+        ],
+        "title": "CompanionThread",
+        "type": "object"
+      },
+      "CompanionThreadMute": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "muted": {
+            "title": "Muted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "muted"
+        ],
+        "title": "CompanionThreadMute",
         "type": "object"
       },
       "CompletePathParams": {
