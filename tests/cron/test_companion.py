@@ -123,6 +123,21 @@ def test_sent_messages_are_recorded_once_from_the_check_jobs_runs(store_dir, tmp
     assert [(s["item"], s["at"][:16]) for s in store["sends"]] == [("a1", "2026-12-05T12:00")]
 
 
+def test_a_gate_skipped_run_is_not_a_send(store_dir, tmp_path):
+    out = tmp_path / "output" / "chk"
+    out.mkdir(parents=True)
+    (out / "2026-12-06_10-00-34.md").write_text(
+        "# Cron Job: companion-check\n\n**Job ID:** chk\n**Run Time:** 2026-12-06 10:00:33\n\n"
+        "Script gate returned `wakeAgent=false` — agent skipped.\n", encoding="utf-8")
+    (out / "2026-12-06_12-00-38.md").write_text(
+        "# Cron Job: companion-check\n\nScript failed: boom\n", encoding="utf-8")
+    store = companion.load_store(store_dir)
+    store["settings"]["check_job_id"] = "chk"
+    _open_item(store)
+    companion.record_sends(store, tmp_path / "output")
+    assert store["sends"] == []
+
+
 def test_sends_count_toward_the_gap_in_the_same_gate_call(store_dir, tmp_path):
     out = tmp_path / "output"
     _write_run(out / "chk", "2026-12-05_12-00-07", "Ping.\n\nWhy: x [ref a1]")

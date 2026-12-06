@@ -185,8 +185,9 @@ _RUN_NAME_FORMAT = "%Y-%m-%d_%H-%M-%S"
 
 
 def record_sends(store: dict[str, Any], output_dir: Path) -> None:
-    """Add a send record for each delivered (non-silent) run of the check job not yet recorded.
-    A message names its items with ``[ref <id>]`` on its Why line."""
+    """Add a send record for each run of the check job not yet recorded that delivered a message.
+    A message names its items with ``[ref <id>]`` on its Why line; a run with no such tag
+    (silent, gate-skipped, failed) records nothing."""
     job_id = store["settings"].get("check_job_id")
     if not job_id:
         return
@@ -204,10 +205,11 @@ def record_sends(store: dict[str, Any], output_dir: Path) -> None:
         if not answer:
             continue
         refs = [r for r in dict.fromkeys(_REF_RE.findall(answer)) if r in store["items"]]
-        for ref in refs or ["?"]:
+        # A run's file also holds gate-skipped and failed runs (a notice, no message); only an
+        # answer carrying a known [ref id] is a message.
+        for ref in refs:
             store["sends"].append({"item": ref, "at": at.isoformat(), "run": path.stem})
-            if ref in store["items"]:
-                store["items"][ref]["last_sent"] = at.isoformat()
+            store["items"][ref]["last_sent"] = at.isoformat()
 
 
 def apply_auto_mute(store: dict[str, Any],
