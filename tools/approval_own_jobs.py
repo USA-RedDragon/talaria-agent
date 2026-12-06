@@ -304,12 +304,24 @@ def _merge_ledger(table: JobTable, agent) -> None:
         if ledger is None:
             return
         table.started_pids |= ledger.started_pids
+        home = table.env.get("HOME")
         for path, provable in ledger.made_dirs.items():
             table.made_dirs[path] = table.made_dirs.get(path, False) or provable
         table.made_files.update(ledger.made_files)
         env = ledger.env.get(_owner_key(agent)) or {}
     for k, v in env.items():
         table.env.setdefault(k, v)
+    if home:
+        table.env["HOME"] = home
+
+
+def _device_home(agent) -> str:
+    try:
+        from tools import created_paths
+        return created_paths.device_home(agent)
+    except Exception as exc:
+        logger.debug("own jobs: no device home: %s", exc)
+        return ""
 
 
 def _merge_created(table: JobTable, agent) -> None:
@@ -332,6 +344,11 @@ def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     processes of finished sibling lanes the root dispatched do."""
     table = JobTable()
     if agent is not None:
+        home = _device_home(agent)
+        if home:
+            # ``~`` and $HOME in the agent's commands are the backend's, not this process's (a gateway runs
+            # with its own HOME): every expansion below uses it.
+            table.env["HOME"] = home
         owners = owner_ids(agent)
         child_owners, child_ids = _descendant_owners(agent)
         table.processes.update(_registry_processes(owners | child_owners))
@@ -741,6 +758,7 @@ def _rm_targets(command: str, table: JobTable, workdir, sudo: set | None = None)
     env = _base_env(table)
     cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
     out: list[str] = []
+    after_cd = False
     for op, seg in segs:
         if op == "|":
             return None
@@ -751,6 +769,14 @@ def _rm_targets(command: str, table: JobTable, workdir, sudo: set | None = None)
             as_root = True
             if not words or os.path.basename(words[0]) != "rm":
                 return None
+        if after_cd and op != "&&":
+            return None  # a failed cd would leave the rm in another folder
+        after_cd = words[0] == "cd"
+        if after_cd:
+            if len(words) != 2 or op == "||":
+                return None
+            cwd = _expand(words[1], env, cwd)
+            continue
         if os.path.basename(words[0]) != "rm":
             if os.path.basename(words[0]) in ("true", ":") or is_read_only_command(shlex.join(words)):
                 continue
@@ -784,8 +810,8 @@ def _rm_targets(command: str, table: JobTable, workdir, sudo: set | None = None)
     return out or None
 
 
-def _protected(path: str, provable: bool) -> bool:
-    home = _base_env().get("HOME") or ""
+def _protected(path: str, provable: bool, home: str | None = None) -> bool:
+    home = home if home is not None else (_base_env().get("HOME") or "")
     home = os.path.realpath(home) if home else ""
     path = os.path.realpath(path)
     if path == "/" or (home and (path == home or home.startswith(path.rstrip("/") + "/"))):
@@ -804,13 +830,14 @@ def _own_traced(path: str, table: JobTable) -> bool:
 def _own_dir(path: str, table: JobTable) -> bool:
     """True when ``path`` is a directory this session tree made, or lies inside one."""
     real = os.path.realpath(path)
-    if _protected(real, True):
+    home = _base_env(table).get("HOME") or ""
+    if _protected(real, True, home):
         return False
     for made, provable in table.made_dirs.items():
         if path != made and not path.startswith(made.rstrip("/") + "/"):
             continue
         real_made = os.path.realpath(made)
-        if (real == real_made or real.startswith(real_made + "/")) and not _protected(real_made, provable):
+        if (real == real_made or real.startswith(real_made + "/")) and not _protected(real_made, provable, home):
             return True
     return False
 

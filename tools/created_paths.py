@@ -331,6 +331,26 @@ def own_paths(agent: Any) -> dict[str, bool]:
             and e.get("source") in SOURCES and e.get("exists", True)}
 
 
+def remember_home(key: str, home: str) -> None:
+    """Keep the backend's home folder with the chat's record: the approval review expands ``~`` with it. Every
+    probe refreshes it, so a chat moved to another device follows."""
+    if not key or not isinstance(home, str) or not posixpath.isabs(home):
+        return
+    with _LOCK:
+        data = load(key)
+        if data.get("home") != home:
+            data["home"] = home
+            _save(key, data)
+
+
+def device_home(agent: Any) -> str:
+    """The home folder of the backend the chat's agents run commands on, as the chat's last command probe or
+    leftovers call recorded it; \"\" when none did. The review never runs a command to find it."""
+    key = chat_key(agent)
+    home = load(key).get("home") if key else None
+    return home if isinstance(home, str) and posixpath.isabs(home) else ""
+
+
 def own_traced(agent: Any) -> set[str]:
     """The chat's own paths that a device's trace proved its agents created (and may be root-owned)."""
     data = load(chat_key(agent))
@@ -653,6 +673,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
     if run is None:
         return {"ok": False, "error": "no backend to delete on", "deleted": [], "refused": {}, "unknown": []}
     home, home_error = _home_probe(run)
+    if home:
+        remember_home(key, home)
     wanted = list(dict.fromkeys(posixpath.normpath(expand_home(p, home)) if p.startswith(("/", "~", "$HOME", "${HOME}"))
                                 else p for p in paths if isinstance(p, str) and p))
     uid: list = []
@@ -684,6 +706,14 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 already_gone.append(p)
                 continue
             e = index.get(p)
+            inside = False
+            if e is None and _valid_path(p):
+                # Ownership flows down: a path inside a folder of the lane is the lane's, the same rule
+                # ``record`` uses when it skips a new path inside an existing entry as covered.
+                above = [o for q, o in index.items() if isinstance(q, str) and q != p and _within(p, q)
+                         and in_lane(data, o, me)]
+                if above:
+                    e, inside = max(above, key=lambda o: len(o["path"])), True
             if e is None or not in_lane(data, e, me):
                 unknown.append(p)
                 refused[p] = NOT_PROVEN
@@ -718,7 +748,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     continue
             if why:
                 refused[p] = why
-                _keep_refused(e, why, me, data, now=time.time())
+                None if inside else _keep_refused(e, why, me, data, now=time.time())
                 changed = True
                 continue
             try:
@@ -730,15 +760,16 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     code, out = run(f"set -- {_q(p)}; " + _DELETE_SCRIPT)
             except Exception as exc:
                 refused[p] = f"the delete failed: {exc}"
-                _keep_refused(e, refused[p], me, data, now=time.time())
+                None if inside else _keep_refused(e, refused[p], me, data, now=time.time())
                 changed = True
                 continue
             if code != 0 or "GONE" not in out:
                 refused[p] = "it is still there after the delete"
-                _keep_refused(e, refused[p], me, data, now=time.time())
+                None if inside else _keep_refused(e, refused[p], me, data, now=time.time())
                 changed = True
                 continue
-            e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
+            if not inside:  # the folder above stays recorded; it may hold more of the lane's work
+                e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
             deleted.append(p)
         if deleted or changed:
             _save(key, data)
@@ -893,6 +924,33 @@ def _words(command: str) -> Optional[list[list[str]]]:
     return [s for s in segs if s]
 
 
+_REDIRECT_OP = re.compile(r"^(?:\d*|&)(?:>>?|>\|)$")
+_REDIRECT_GLUED = re.compile(r"^(?:\d*|&)(?:>>?|>\|)([^&].*)$")
+
+
+def _split_redirects(words: list[str]) -> tuple[list[str], list[str]]:
+    """``words`` without their output redirects, and the files those redirects name (``>``, ``>>``, ``>|``,
+    ``2>``, ``&>``, ``&>>``, written apart from the file or glued to it). ``>&2`` and ``2>&1`` name no file."""
+    rest: list[str] = []
+    targets: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if _REDIRECT_OP.match(w):
+            if i + 1 < len(words):
+                targets.append(words[i + 1])
+            i += 2
+            continue
+        m = _REDIRECT_GLUED.match(w)
+        if m:
+            targets.append(m.group(1))
+            i += 1
+            continue
+        rest.append(w)
+        i += 1
+    return rest, targets
+
+
 def _resolve(word: str, cwd: Optional[str]) -> Optional[tuple[str, str]]:
     """``("home", rest)`` for a path under $HOME, ``("abs", path)`` otherwise; None when it is not a plain path."""
     if not word or word in ("-", "/dev/null") or word.startswith("/dev/") or word.startswith("/proc/"):
@@ -970,13 +1028,29 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
     if not segs:
         return out
     for words in segs:
+        # Redirects can stand anywhere in a simple command, before its program too (``2>log cmd``), and alone
+        # after a subshell or a group (``( cmd ) 2> log``): take them out first, then read the program.
+        words, redirected = _split_redirects(words)
+        for t in redirected:
+            r = _resolve(t, cwd)
+            if r:
+                out["paths"].append(r)
         while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]
+        if words and posixpath.basename(words[0]) == "sudo" and len(words) > 1 and \
+                posixpath.basename(words[1]) == "tee":
             words = words[1:]
         if not words:
             continue
         prog = posixpath.basename(words[0])
         args = words[1:]
         gcwd = cwd
+        if prog == "tee":
+            for t in _positionals(args, set()):
+                r = _resolve(t, cwd)
+                if r:
+                    out["paths"].append(r)
+            continue
         if prog == "git":
             while len(args) >= 2 and args[0] in ("-C", "-c", "--git-dir", "--work-tree"):
                 if args[0] == "-C":
@@ -1224,6 +1298,8 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
     device's inotify report of what appeared while it ran is never used: it names no process."""
     if agent is None or not isinstance(result, dict) or probe is None:
         return
+    if probe.home:
+        remember_home(chat_key(agent), probe.home)
     trace = result.get("trace")
     if isinstance(trace, dict):
         found = traced_items(result, probe)

@@ -382,10 +382,19 @@ def delete_targets(command: str, table, workdir) -> list | None:
     env = J._base_env(table)
     cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
     out: list = []
+    after_cd = False
     for op, words in segs:
         if op == "|":
             return None
         prog = os.path.basename(words[0])
+        if after_cd and op != "&&":
+            return None  # a failed cd would leave the delete in another folder
+        after_cd = prog == "cd"
+        if after_cd:
+            if len(words) != 2 or op == "||":
+                return None
+            cwd = J._expand(words[1], env, cwd)
+            continue
         if prog == "rmdir":
             paths = [w for w in words[1:] if w != "-v"]
             if not paths or any(w.startswith("-") or not _no_glob(w) for w in paths):
@@ -427,8 +436,8 @@ def delete_targets(command: str, table, workdir) -> list | None:
     return out or None
 
 
-def _protected_but_git(path: str, provable: bool) -> bool:
-    home = J._base_env().get("HOME") or ""
+def _protected_but_git(path: str, provable: bool, home: str | None = None) -> bool:
+    home = home if home is not None else (J._base_env().get("HOME") or "")
     home = os.path.realpath(home) if home else ""
     path = os.path.realpath(path)
     if path == "/" or (home and (path == home or home.startswith(path.rstrip("/") + "/"))):
@@ -442,12 +451,13 @@ def own_target(path: str, kind: str, table) -> bool:
     if kind == "file":
         return path in table.made_files or J._own_dir(path, table)
     real = os.path.realpath(path)
-    if _protected_but_git(real, True):
+    home = J._base_env(table).get("HOME") or ""
+    if _protected_but_git(real, True, home):
         return False
     for made, provable in table.made_dirs.items():
         if path != made and not path.startswith(made.rstrip("/") + "/"):
             continue
         real_made = os.path.realpath(made)
-        if (real == real_made or real.startswith(real_made + "/")) and not _protected_but_git(real_made, provable):
+        if (real == real_made or real.startswith(real_made + "/")) and not _protected_but_git(real_made, provable, home):
             return True
     return False
