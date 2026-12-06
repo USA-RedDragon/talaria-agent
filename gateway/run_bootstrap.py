@@ -302,6 +302,17 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     return shutdown_signal_handler
 
 
+def _release_lock_after_handover(release) -> None:
+    """Free the profile lock with the lifecycle claim already ``handed_over``. This process runs on after the
+    lock goes (listener relay, deferred memory shutdown, os._exit teardown), so the next gateway, which boots
+    the moment the lock is free, must not read the old ``running`` claim as a death: a pid of another pod means
+    nothing to it and the lock is its only liveness signal. The final exit still stamps ``exited``, or
+    ``gateway.exited_after_handover`` once the successor has claimed."""
+    from gateway.lifecycle_ledger import mark_handed_over
+    mark_handed_over()  # never raises
+    release()
+
+
 def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     """Claim the runtime lock + PID file (O_EXCL winner is the authoritative gateway). False = lost."""
     from gateway.run import (_claim_host_gateway_role, logger, os)
@@ -1575,7 +1586,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             relay_to = _listener_relay_target(runner)
             _export_tickets_for_successor(runner)
             _export_listing_for_successor(runner)
-            release_gateway_runtime_lock()
+            _release_lock_after_handover(release_gateway_runtime_lock)
             stop_trace.finish("bootstrap: lock released")
             # gateway.restart_memory_shutdown_after_release_seconds: alongside the listener's relay.
             deferred_memory = None

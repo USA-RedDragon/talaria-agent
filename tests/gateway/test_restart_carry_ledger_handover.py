@@ -34,3 +34,20 @@ async def test_the_ledger_reads_handed_over_before_the_profile_lock_is_free(owne
     assert detect_unclean_exit(home=tmp_path) is None  # the next gateway's boot while the carrier still runs
     agent._executing_tools = False
     await _end(owner, row, carry, runner)
+
+
+def test_a_plain_restart_stop_hands_the_ledger_over_before_the_profile_lock_is_free(tmp_path, monkeypatch):
+    """The stopped gateway frees the lock, then runs on (listener relay, os._exit teardown) and stamps its exit
+    last: the successor boots in between, in another pod, and must not read ``running`` as an unclean death."""
+    from gateway import run_bootstrap
+
+    monkeypatch.setattr("gateway.lifecycle_ledger._handed_over", False)
+    record_startup(home=tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    seen = []
+    run_bootstrap._release_lock_after_handover(lambda: seen.append(get_lifecycle_sentinel_path(tmp_path).read_text()))
+
+    assert seen and '"handed_over"' in seen[0]
+    monkeypatch.setattr("process_identity.persistent_record_pidns_checkable", lambda ns: False)
+    monkeypatch.setattr("gateway.runtime_ownership.runtime_lock_held_elsewhere", lambda home: False)
+    assert detect_unclean_exit(home=tmp_path) is None
