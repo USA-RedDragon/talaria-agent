@@ -125,8 +125,10 @@ def _leftovers_notice(agent) -> Optional[str]:
         if count > 1:
             logger.warning("leftovers: %s answered without deciding %d item(s); asking again (%d)",
                            created_paths.creator_id(agent), len(items), count)
-        names = created_paths.load(created_paths.chat_key(agent)).get("names") or {}
-        return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count)
+        record = created_paths.load(created_paths.chat_key(agent))
+        names = record.get("names") or {}
+        inner = created_paths.inner_items(agent, record, items, created_paths.agent_run(agent))
+        return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count, inner=inner)
     except Exception:
         logger.debug("leftovers check failed", exc_info=True)
         return None

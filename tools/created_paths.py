@@ -770,6 +770,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 continue
             if not inside:  # the folder above stays recorded; it may hold more of the lane's work
                 e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
+            _forget_inner(data, p)
+            changed = True
             deleted.append(p)
         if deleted or changed:
             _save(key, data)
@@ -1387,7 +1389,8 @@ def _age(t: Any) -> str:
 NOTICE_TITLE = "Files this agent created that still exist"
 
 
-def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attempt: int = 1) -> str:
+def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attempt: int = 1,
+                inner: Optional[list[dict]] = None) -> str:
     lines = [NOTICE_TITLE, ""]
     if attempt > 1:
         lines += [f"You have not decided these yet (request {attempt}). You cannot finish until every item below "
@@ -1423,6 +1426,7 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
                      f"{_age(e.get('time'))} ago{who}; {what}{root})")
     if len(items) > MAX_NOTICE_ITEMS:
         lines.append(f"- and {len(items) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
+    lines += _inner_lines(inner or [])
     return "\n".join(lines)
 
 
@@ -1459,7 +1463,138 @@ def review_request(chat: str) -> Optional[dict]:
                      f"{_age(e.get('time'))} ago{who}{note})")
     if len(items) > MAX_NOTICE_ITEMS:
         lines.append(f"- and {len(items) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
+    lines += _inner_lines(inner_items(None, data, items))
     return {"kind": LEFTOVERS_REVIEW, "text": "\n".join(lines)}
+
+
+def _inner_lines(inner: list[dict]) -> list[str]:
+    """The prompt lines for build output inside kept folders: each with its size and what it is."""
+    if not inner:
+        return []
+    lines = ["", "Regenerable build output inside the folders above is listed on its own (largest first). Delete the "
+                 "output you no longer need: leftovers(action=\"delete\", paths=[...]). Keep the folder, its source, "
+                 "its commits and anything you still need. leftovers(action=\"list\") shows the current sizes."]
+    for i in inner[:MAX_NOTICE_ITEMS]:
+        lines.append(f"- {i['path']}/ ({human_size(i['size'])}; {i.get('label') or 'regenerable build output'})")
+    if len(inner) > MAX_NOTICE_ITEMS:
+        lines.append(f"- and {len(inner) - MAX_NOTICE_ITEMS} more: leftovers(action=\"list\")")
+    return lines
+
+
+# --- build output inside a recorded folder --------------------------------------------------------------------
+
+MIN_INNER_BYTES = 100 * 1024 * 1024
+INNER_TTL_S = 3600
+MAX_INNER_ITEMS = 60
+_INNER_NAMES = ("target", "target-*", "ci-target-*", "build", "runs", "bins", "tmp", ".cache", "node_modules",
+                "CMakeFiles")
+_INNER_SCRIPT = (
+    'd=$1; '
+    'find "$d" -mindepth 1 -maxdepth 6 \\( -name .git -prune \\) -o -type d \\( '
+    + " -o ".join(f"-name {shlex.quote(n)}" for n in _INNER_NAMES) +
+    ' \\) -prune -print 2>/dev/null | head -200 | while IFS= read -r p; do '
+    '  if [ -n "$(git -C "$(dirname -- "$p")" ls-files -- "$(basename -- "$p")" 2>/dev/null | head -1)" ]; then continue; fi; '
+    '  printf \'C\\t%s\\n\' "$p"; done; '
+    'if [ -e "$d/.git" ]; then git -C "$d" ls-files -o --directory 2>/dev/null | head -200 | '
+    '  while IFS= read -r p; do case $p in */) printf \'U\\t%s\\n\' "$d/${p%/}";; esac; done; fi; '
+    'echo DONE')
+
+
+_SIZE_SCRIPT = (
+    'p=$1; o=$(timeout 15 du -k -x -d1 -- "$p" 2>/dev/null); rc=$?; '
+    'if [ $rc -eq 124 ]; then printf \'L\\t%s\\n\' "$(printf %s "$o" | awk -v p="$p" \'$2 != p {s += $1} END {print s + 0}\')"; '
+    'else printf \'S\\t%s\\n\' "$(printf %s "$o" | tail -n 1 | cut -f1)"; fi')
+INNER_BUDGET_S = 40.0
+
+
+def _walk_size(run: Run, path: str) -> Optional[int]:
+    """Bytes under ``path``; a walk that hits its 15 s cap reports what it had counted (a lower bound, which is
+    enough to tell a huge folder from a small one). ``None`` when the folder is gone or the probe failed."""
+    try:
+        code, out = run(f"set -- {_q(path)}; " + _SIZE_SCRIPT)
+    except Exception:
+        return None
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[0] in ("S", "L"):
+            try:
+                return int(parts[1]) * 1024
+            except ValueError:
+                return None
+    return None
+
+
+def _scan_inner(run: Run, folder: str, budget_s: float = INNER_BUDGET_S) -> Optional[list[dict]]:
+    """The regenerable subfolders of ``folder`` (build output by name, or untracked/git-ignored folders of a
+    worktree, never one that holds a tracked file), with their sizes, largest first; ``None`` when the probe
+    failed. Each folder is sized with a capped walk and the whole scan stops sizing at ``budget_s``; the ones
+    left unsized are not listed this time (the next scan, an hour on, starts with them)."""
+    try:
+        code, out = run(f"set -- {_q(folder)}; " + _INNER_SCRIPT)
+    except Exception:
+        logger.debug("created paths: inner scan failed", exc_info=True)
+        return None
+    if code != 0 or "DONE" not in out:
+        return None
+    named, loose = [], []
+    for line in out.splitlines():
+        if line[:2] in ("C\t", "U\t"):
+            p = posixpath.normpath(line[2:])
+            if _valid_path(p) and p != folder and _within(p, folder):
+                (named if line[0] == "C" else loose).append(p)
+    # An untracked folder that holds a build folder is listed by that build folder, the more precise item.
+    loose = [p for p in loose if not any(_within(q, p) for q in named)]
+    found = list(dict.fromkeys(named + loose))
+    found = [p for p in found if not any(q != p and _within(p, q) for q in found)]
+    start = time.monotonic()
+    items = []
+    for p in found:
+        if time.monotonic() - start >= budget_s:
+            break
+        size = _walk_size(run, p)
+        if size is not None:
+            items.append({"path": p, "size": size})
+    items.sort(key=lambda i: -i["size"])
+    return items[:MAX_INNER_ITEMS]
+
+
+def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] = None) -> list[dict]:
+    """Build output inside the existing recorded folders of ``entries``, as rows of their own (``inside`` names
+    the folder). Re-scanned on the backend at most once an hour per folder; cached in the record."""
+    cache = data.setdefault("inner", {})
+    now = time.time()
+    changed = False
+    rows: list[dict] = []
+    for e in entries:
+        if not (isinstance(e, dict) and e.get("dir") and e.get("exists", True) and _valid_path(e.get("path"))):
+            continue
+        folder = e["path"]
+        got = cache.get(folder)
+        if run is not None and (not isinstance(got, dict) or now - float(got.get("checked") or 0) >= INNER_TTL_S):
+            items = _scan_inner(run, folder)
+            if items is not None:
+                got = cache[folder] = {"checked": now, "items": items}
+                changed = True
+        for i in (got or {}).get("items") or []:
+            if int(i.get("size") or 0) >= MIN_INNER_BYTES:
+                rows.append({"path": i["path"], "size": int(i["size"]), "dir": True, "inside": folder,
+                             "by": e.get("by"), "kind": "build output",
+                             "label": f"regenerable build output inside {folder}"})
+    if changed:
+        with _LOCK:
+            fresh = load(data.get("chat") or chat_key(agent))
+            fresh["inner"] = {**(fresh.get("inner") or {}), **cache}
+            _save(fresh["chat"], fresh)
+    rows.sort(key=lambda r: -r["size"])
+    return rows
+
+
+def _forget_inner(data: dict, path: str) -> None:
+    for got in (data.get("inner") or {}).values():
+        if isinstance(got, dict) and isinstance(got.get("items"), list):
+            got["items"] = [i for i in got["items"] if not _within(str(i.get("path")), path)]
 
 
 def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: str = "", agent: Any = None) -> str:
@@ -1484,6 +1619,15 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
             if e.get("sudo") is True:
                 row["sudo"] = True
             rows.append(row)
+        listed = {r["path"] for r in rows}
+        for i in inner_items(agent, data, [e for e in lane_entries(agent, data) if e.get("exists", True)],
+                             agent_run(agent)):
+            if i["path"] in listed:
+                continue
+            rows.append({"path": i["path"], "by": i["by"], "size": i["size"], "dir": True, "exists": True,
+                         "inside": i["inside"], "kind": i["kind"], "mine": i["by"] == me,
+                         "creator": "this chat" if i["by"] == key else i["by"],
+                         "note": f"{i['label']}: delete it to free space; the folder, its source and commits stay"})
         rows.sort(key=lambda r: -(r.get("size") or 0))
         return json.dumps({"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}, ensure_ascii=False)
     if action == "delete":
