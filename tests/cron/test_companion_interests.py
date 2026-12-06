@@ -1,0 +1,350 @@
+"""Proactive companion interests (cron/companion_interests.py): long-window topics he keeps coming
+back to, kept apart from the 14-day open loops in store.json."""
+import json
+import sqlite3
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from cron import companion
+from cron import companion_interests as interests
+
+CHI = ZoneInfo("America/Chicago")
+NOW = datetime(2026, 12, 6, 3, 30, tzinfo=CHI)
+_BY_USER = json.dumps({"authorship": {"by": "user"}})
+_BY_AGENT = json.dumps({"authorship": {"by": "hermes", "kind": "agent_message"}})
+
+
+def _days_ago(days, hour=12):
+    return (NOW - timedelta(days=days)).replace(hour=hour).timestamp()
+
+
+def _state_db(path, sessions, messages):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, "
+                 "started_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0, "
+                 "hidden INTEGER DEFAULT 0, cwd TEXT, git_repo_root TEXT)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
+                 "role TEXT, content TEXT, timestamp REAL, display_kind TEXT, "
+                 "display_metadata TEXT)")
+    conn.executemany("INSERT INTO sessions (id, source, title, started_at, last_activity_at, "
+                     "archived, hidden, cwd, git_repo_root) VALUES (?,?,?,?,?,?,?,?,?)", sessions)
+    conn.executemany("INSERT INTO messages (session_id, role, content, timestamp, display_kind, "
+                     "display_metadata) VALUES (?,?,?,?,?,?)", messages)
+    conn.commit()
+    conn.close()
+    return path
+
+
+@pytest.fixture
+def home(tmp_path):
+    home = tmp_path / "home"
+    (home / "device").mkdir(parents=True)
+    (home / "device" / "bindings.json").write_text(json.dumps({"version": 2, "bindings": {
+        "radio": {"device_id": "d1", "dir": "/home/j/Projects/dmrgo"}}}), encoding="utf-8")
+    _state_db(home / "state.db", [
+        ("radio", "local", "dmrgo", _days_ago(60), _days_ago(1), 0, 0, None, None),
+        ("radio2", "cli", "AREDN node", _days_ago(30), _days_ago(30), 1, 0, None, None),
+        ("chore", "local", "gamestop", _days_ago(3), _days_ago(2), 0, 0, None, None),
+        ("job", "cron", "a job run", _days_ago(3), _days_ago(2), 0, 0, None, None),
+        ("ancient", "local", "old", _days_ago(200), _days_ago(200), 0, 0, None, None),
+    ], [
+        ("radio", "user", "the IPSC bridge drops calls on slot 2", _days_ago(60), None, _BY_USER),
+        ("radio", "user", "ok", _days_ago(59), None, _BY_USER),
+        ("radio", "assistant", "I fixed the bridge.", _days_ago(59), None, None),
+        ("radio", "user", "[Agent message am_1 from subagent]", _days_ago(58), None, _BY_AGENT),
+        ("radio", "user", "add talkgroup routing for DMR", _days_ago(1), None, _BY_USER),
+        ("radio2", "user", "AREDN mesh node firmware update", _days_ago(30), None, _BY_USER),
+        ("chore", "user", "did my GameStop order arrive", _days_ago(3), None, _BY_USER),
+        ("job", "user", "run the job", _days_ago(3), None, _BY_USER),
+        ("ancient", "user", "something from long ago", _days_ago(200), None, _BY_USER),
+    ])
+    return home
+
+
+def test_corpus_samples_his_own_words_per_chat_and_week_with_bound_folders(home):
+    reader = companion.ChatReader(home / "state.db")
+    corpus = interests.read_corpus(reader, home, NOW - timedelta(days=90), per_week=2, clip=40)
+    by_chat = {c["session_id"]: c for c in corpus}
+    assert sorted(by_chat) == ["chore", "radio", "radio2"]
+    radio = by_chat["radio"]
+    assert radio["title"] == "dmrgo" and radio["folder"] == "/home/j/Projects/dmrgo"
+    weeks = radio["weeks"]
+    assert len(weeks) == 2
+    assert [w["messages"] for w in weeks] == [2, 1]
+    assert weeks[0]["sample"] == ["the IPSC bridge drops calls on slot 2"]
+    assert weeks[1]["sample"] == ["add talkgroup routing for DMR"]
+    assert all(w["week"].startswith("2026-W") and w["last_id"] for w in weeks)
+
+
+def _fake_llm(tags=None, groups=None):
+    """A stand-in model: tags each chat-week from a keyword table, groups labels as told."""
+    calls = []
+    table = tags or {"IPSC": ["dmr radio software"], "talkgroup": ["dmr radio software"],
+                     "AREDN": ["aredn mesh networking"], "GameStop": ["gamestop order"]}
+
+    def llm(prompt):
+        calls.append(prompt)
+        if prompt.startswith(interests.TAG_INSTRUCTIONS):
+            chats = json.loads(prompt.split("Chat-weeks:\n", 1)[1])
+            out = {}
+            for row in chats:
+                text = " ".join(row["his_messages"])
+                out[row["key"]] = sorted({lab for kw, labs in table.items() if kw in text
+                                          for lab in labs})
+            return json.dumps({"tags": out})
+        return json.dumps({"interests": groups if groups is not None else [
+            {"name": "DMR and ham radio software", "labels": ["dmr radio software",
+             "aredn mesh networking"], "news": "DMR firmware and AREDN releases",
+             "folders": ["/home/j/Projects/dmrgo"]},
+            {"name": "GameStop order", "labels": ["gamestop order"], "news": "order status"}]})
+    llm.calls = calls
+    return llm
+
+
+def _tag_calls(llm):
+    return [p for p in llm.calls if p.startswith(interests.TAG_INSTRUCTIONS)]
+
+
+def test_discovery_tags_each_chat_week_once_and_reuses_the_cache(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    llm = _fake_llm()
+    interests.discover_interests(store_dir, reader, home, llm, now=NOW)
+    [first] = _tag_calls(llm)
+    assert "the IPSC bridge drops calls on slot 2" in first and "dmrgo" in first
+    assert "I fixed the bridge." not in first and "run the job" not in first
+    state = interests.load_interests(store_dir)
+    assert state["tags"]["radio"]["2026-W41"]["labels"] == ["dmr radio software"]
+    interests.discover_interests(store_dir, reader, home, llm, now=NOW + timedelta(days=1))
+    assert len(_tag_calls(llm)) == 1
+
+
+def _by_name(store_dir):
+    return {i["name"]: i for i in interests.load_interests(store_dir)["interests"].values()}
+
+
+def test_interests_are_weighted_by_weeks_and_chats_and_one_week_chores_stay_candidates(home):
+    store_dir = home / "companion"
+    llm = _fake_llm()
+    priors = {"skills": [{"name": "rf-design", "uses": 4}], "notes": "Jacob is a ham (DMR)."}
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home, llm,
+                                 now=NOW, priors=priors)
+    group_prompt = llm.calls[-1]
+    assert "dmr radio software" in group_prompt and "/home/j/Projects/dmrgo" in group_prompt
+    assert "rf-design" in group_prompt and "Jacob is a ham" in group_prompt
+    found = _by_name(store_dir)
+    radio, chore = found["DMR and ham radio software"], found["GameStop order"]
+    assert (radio["weeks"], radio["chats"], radio["status"]) == (3, 2, "active")
+    assert radio["news"] == "DMR firmware and AREDN releases"
+    assert radio["last_mentioned"] == "2026-12-05"
+    assert (chore["weeks"], chore["status"]) == (1, "candidate")
+    assert radio["weight"] > chore["weight"] > 0
+
+
+def test_labels_the_model_invents_carry_no_weight(home):
+    store_dir = home / "companion"
+    llm = _fake_llm(groups=[{"name": "Astrophotography", "labels": ["astrophotography"],
+                             "news": "new telescopes"}])
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home, llm,
+                                 now=NOW)
+    astro = _by_name(store_dir)["Astrophotography"]
+    assert (astro["weeks"], astro["status"]) == (0, "candidate")
+
+
+def test_a_regrouped_interest_keeps_its_id(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    interests.discover_interests(store_dir, reader, home, _fake_llm(), now=NOW)
+    first = _by_name(store_dir)["DMR and ham radio software"]["id"]
+    regrouped = _fake_llm(groups=[{"ref": first, "name": "Ham radio (DMR, AREDN)",
+                                   "labels": ["dmr radio software"], "news": "DMR releases"}])
+    interests.discover_interests(store_dir, reader, home, regrouped, now=NOW + timedelta(days=8))
+    assert regrouped.calls[-1].count(first) >= 1
+    assert _by_name(store_dir)["Ham radio (DMR, AREDN)"]["id"] == first
+
+
+def test_a_night_with_no_new_labels_reweighs_without_calling_the_model(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    interests.discover_interests(store_dir, reader, home, _fake_llm(), now=NOW)
+    before = _by_name(store_dir)["DMR and ham radio software"]["weight"]
+    quiet = _fake_llm()
+    stats = interests.discover_interests(store_dir, reader, home, quiet,
+                                         now=NOW + timedelta(days=6))
+    assert quiet.calls == [] and stats["group_calls"] == 0
+    radio = _by_name(store_dir)["DMR and ham radio software"]
+    assert radio["status"] == "active" and radio["weight"] < before
+    weekly = _fake_llm()
+    interests.discover_interests(store_dir, reader, home, weekly, now=NOW + timedelta(days=8))
+    assert len(weekly.calls) == 1
+
+
+def test_a_muted_interest_stays_muted_through_the_nightly_regroup(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    interests.discover_interests(store_dir, reader, home, _fake_llm(), now=NOW)
+    state = interests.load_interests(store_dir)
+    radio = next(i for i in state["interests"].values() if i["name"].startswith("DMR"))
+    radio.update(status="muted", muted_at=NOW.isoformat())
+    interests.save_interests(store_dir, state)
+    interests.discover_interests(store_dir, reader, home, _fake_llm(), now=NOW + timedelta(days=1))
+    assert _by_name(store_dir)["DMR and ham radio software"]["status"] == "muted"
+
+
+def test_old_items_migrate_to_the_open_loop_kind_without_losing_any(tmp_path):
+    store_dir = tmp_path / "companion"
+    store_dir.mkdir()
+    (store_dir / "store.json").write_text(json.dumps({"version": 1, "items": {
+        "a1": {"id": "a1", "kind": "thread", "status": "open", "description": "x"},
+        "b2": {"id": "b2", "kind": "interest", "status": "handled", "description": "y"}}}))
+    store = companion.load_store(store_dir)
+    assert store["version"] == 2
+    assert {i: (v["kind"], v["was_kind"], v["status"]) for i, v in store["items"].items()} == {
+        "a1": ("open_loop", "thread", "open"), "b2": ("open_loop", "interest", "handled")}
+
+
+def test_open_loop_discovery_no_longer_asks_for_interests():
+    assert '"interest"' not in companion.DISCOVERY_INSTRUCTIONS
+    assert "open_loop" in companion.DISCOVERY_INSTRUCTIONS
+
+
+def _active(store_dir, **extra):
+    state = interests.load_interests(store_dir)
+    item = {"id": "i1", "name": "DMR radio", "news": "DMRHub and MMDVM releases",
+            "status": "active", "weight": 9.0, "labels": ["dmr"], "weeks": 6}
+    item.update(extra)
+    state["interests"]["i1"] = item
+    interests.save_interests(store_dir, state)
+
+
+def _at(day, hour, minute=0):
+    return datetime(2026, 12, day, hour, minute, tzinfo=CHI)
+
+
+def _gate_json(out):
+    return json.loads(out.strip().splitlines()[-1])["wakeAgent"]
+
+
+def test_gate_offers_active_interests_for_a_news_check_once_per_cooldown(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir)
+    state = interests.load_interests(store_dir)
+    state["interests"]["c1"] = {"id": "c1", "name": "GameStop order", "status": "candidate",
+                                "weight": 2.0, "news": "order status"}
+    interests.save_interests(store_dir, state)
+    out = companion.gate(store_dir, now=_at(6, 10))
+    assert _gate_json(out) is True
+    assert "DMRHub and MMDVM releases" in out and "GameStop order" not in out
+    assert _gate_json(companion.gate(store_dir, now=_at(7, 10))) is False
+    assert _gate_json(companion.gate(store_dir, now=_at(9, 10, 1))) is True
+
+
+def test_gate_tells_the_check_what_was_already_sent_and_when_it_last_looked(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir, checked_at=_at(1, 9).isoformat(),
+            seen_urls=["https://github.com/x/dmrhub/releases/v1"])
+    out = companion.gate(store_dir, now=_at(6, 10))
+    assert "https://github.com/x/dmrhub/releases/v1" in out
+    assert "2026-12-01" in out
+
+
+def test_a_sent_interest_message_records_the_send_and_its_urls(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir)
+    out = tmp_path / "output" / "chk"
+    out.mkdir(parents=True)
+    body = ("DMRHub v1.4 is out: https://github.com/x/dmrhub/releases/v1.4.\n\n"
+            "Why: DMR radio, an interest from 6 weeks of chats [ref i1]")
+    (out / "2026-12-06_12-00-07.md").write_text(
+        f"# Cron Job: c\n\n## Prompt\n\np\n\n**Response Characters:** {len(body)}\n"
+        f"## Response\n\n{body}\n", encoding="utf-8")
+    store = companion.load_store(store_dir)
+    store["settings"]["check_job_id"] = "chk"
+    companion.save_store(store_dir, store)
+    companion.gate(store_dir, now=_at(6, 13), output_dir=tmp_path / "output")
+    saved = companion.load_store(store_dir)
+    assert [(s["item"], s.get("kind")) for s in saved["sends"]] == [("i1", "interest")]
+    item = interests.load_interests(store_dir)["interests"]["i1"]
+    assert item["seen_urls"] == ["https://github.com/x/dmrhub/releases/v1.4"]
+    assert item["last_sent"].startswith("2026-12-06T12:00")
+
+
+def test_nightly_cli_runs_both_passes_with_priors_and_records_tokens(home, monkeypatch, capsys):
+    from cron.scripts import companion as cli
+    (home / "memories").mkdir()
+    (home / "memories" / "USER.md").write_text("Jacob is a ham radio operator.", encoding="utf-8")
+    (home / "skills").mkdir()
+    (home / "skills" / ".usage.json").write_text(json.dumps({
+        "rf-design": {"use_count": 9, "last_used_at": "2026-12-01T00:00:00+00:00"},
+        "never-used": {"use_count": 0}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    fake = _fake_llm()
+
+    def make(settings):
+        def ask(prompt):
+            ask.usage["calls"] += 1
+            ask.usage["input_tokens"] += 100
+            ask.usage["output_tokens"] += 10
+            if prompt.startswith(companion.DISCOVERY_INSTRUCTIONS):
+                return json.dumps({"items": []})
+            return fake(prompt)
+        ask.usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+        return ask
+    monkeypatch.setattr(cli, "_haiku", make)
+    assert cli.main(["discover"]) == 0
+    assert capsys.readouterr().out == ""
+    group_prompt = fake.calls[-1]
+    assert "rf-design" in group_prompt and "never-used" not in group_prompt
+    assert "Jacob is a ham radio operator." in group_prompt
+    store = companion.load_store(home / "companion")
+    run = store["last_discovery"]
+    assert run["tokens"]["input_tokens"] == 100 * run["tokens"]["calls"]
+    assert run["tokens"]["calls"] == run["calls"] + run["interests"]["tag_calls"] + 1
+    assert interests.load_interests(home / "companion")["interests"]
+
+
+def test_tag_prompt_uses_short_keys_not_session_ids(home):
+    llm = _fake_llm()
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, llm, now=NOW)
+    [prompt] = _tag_calls(llm)
+    keys = [row["key"] for row in json.loads(prompt.split("Chat-weeks:\n", 1)[1])]
+    assert keys == [f"k{n}" for n in range(1, len(keys) + 1)]
+    assert "radio|" not in prompt
+
+
+def test_an_interest_without_outside_news_is_never_offered_to_the_check(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir, news="")
+    assert _gate_json(companion.gate(store_dir, now=_at(6, 10))) is False
+
+
+def test_discovery_model_calls_turn_thinking_off_and_count_tokens(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent import auxiliary_client
+    from cron.scripts import companion as cli
+    seen = {}
+
+    def fake_call_llm(**kwargs):
+        seen.update(kwargs)
+        msg = SimpleNamespace(content='{"tags": {}}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)],
+                               usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3))
+    monkeypatch.setattr(auxiliary_client, "call_llm", fake_call_llm)
+    ask = cli._haiku({})
+    assert ask("hi") == '{"tags": {}}'
+    assert seen["reasoning_config"] == {"enabled": False}
+    assert ask.usage == {"calls": 1, "input_tokens": 7, "output_tokens": 3}
+
+
+def test_the_daily_cap_counts_interest_and_open_loop_sends_together(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir)
+    store = companion.load_store(store_dir)
+    store["sends"] = [{"item": "i1", "kind": "interest", "at": _at(6, h).isoformat()}
+                      for h in (8, 10, 12)]
+    companion.save_store(store_dir, store)
+    assert _gate_json(companion.gate(store_dir, now=_at(6, 18))) is False

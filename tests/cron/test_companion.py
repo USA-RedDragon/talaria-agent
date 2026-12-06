@@ -338,9 +338,13 @@ def test_cli_gate_and_discover_use_the_profile_home(tmp_path, monkeypatch, chats
     import shutil
     shutil.copy(chats, home / "state.db")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(cli, "_haiku", lambda settings: lambda prompt: json.dumps({"items": [
-        {"session_id": "c1", "kind": "thread", "description": "Order the RF boards",
-         "status": "open"}]}))
+    def ask(prompt):
+        if not prompt.startswith(companion.DISCOVERY_INSTRUCTIONS):
+            return json.dumps({"tags": {}, "interests": []})
+        return json.dumps({"items": [{"session_id": "c1", "kind": "open_loop",
+                                      "description": "Order the RF boards", "status": "open"}]})
+    ask.usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+    monkeypatch.setattr(cli, "_haiku", lambda settings: ask)
     assert cli.main(["discover"]) == 0
     assert capsys.readouterr().out == ""
     store = companion.load_store(home / "companion")

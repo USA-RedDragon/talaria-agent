@@ -39,8 +39,11 @@ OFFER_FIELDS = ("id", "kind", "description", "title", "session_id", "first_seen"
                 "due", "end_date")
 
 
+OPEN_LOOP = "open_loop"
+
+
 def _empty_store() -> dict[str, Any]:
-    return {"version": 1, "settings": dict(DEFAULT_SETTINGS), "items": {}, "sends": [],
+    return {"version": 2, "settings": dict(DEFAULT_SETTINGS), "items": {}, "sends": [],
             "scanned": {}}
 
 
@@ -51,7 +54,20 @@ def load_store(store_dir: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         store.update({k: v for k, v in data.items() if k != "settings"})
         store["settings"].update(data.get("settings") or {})
+    if int(store.get("version") or 1) < 2:
+        _migrate_to_open_loops(store)
     return store
+
+
+def _migrate_to_open_loops(store: dict[str, Any]) -> None:
+    """Version 1 mixed open threads and interests from the 7-day scan; interests now come from
+    the long-window pass (cron/companion_interests.py), so every old item is an open loop. The
+    old kind stays in ``was_kind``; no item is dropped."""
+    for item in store["items"].values():
+        if item.get("kind") != OPEN_LOOP:
+            item["was_kind"] = item.get("kind") or "thread"
+            item["kind"] = OPEN_LOOP
+    store["version"] = 2
 
 
 def save_store(store_dir: Path, store: dict[str, Any]) -> None:
@@ -102,7 +118,7 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
         settings = store["settings"]
         now = (now or datetime.now(_tz(store))).astimezone(_tz(store))
         if output_dir is not None:
-            record_sends(store, output_dir)
+            record_sends(store, output_dir, store_dir)
         if last_user_at is not None:
             apply_auto_mute(store, last_user_at)
         if not settings["active_start_hour"] <= now.hour < settings["active_end_hour"]:
@@ -117,9 +133,11 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
             save_store(store_dir, store)
             return _verdict(False, ["last message too recent"])
         offer = reviewable_items(store, now)
-        if not offer:
+        from cron import companion_interests
+        topics = companion_interests.take_due_for_check(store_dir, store, now)
+        if not offer and not topics:
             save_store(store_dir, store)
-            return _verdict(False, ["no open item to review"])
+            return _verdict(False, ["no open loop or interest to review"])
         for item in offer:
             item["reviewed_at"] = now.isoformat()
         save_store(store_dir, store)
@@ -131,8 +149,13 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
                 row["his_messages_in_that_chat_since"] = since_in_chat(
                     item.get("session_id") or "", _parse(item["last_seen"]))[-5:]
             rows.append(row)
-        return _verdict(True, ["Open items to review (JSON):",
-                               json.dumps(rows, ensure_ascii=False, indent=1)])
+        lines = []
+        if rows:
+            lines += ["Open loops to review (JSON):", json.dumps(rows, ensure_ascii=False, indent=1)]
+        if topics:
+            lines += ["Interests to check for news (JSON):",
+                      json.dumps(topics, ensure_ascii=False, indent=1)]
+        return _verdict(True, lines)
 
 
 def _parse(stamp: str) -> datetime:
@@ -184,15 +207,18 @@ _REF_RE = re.compile(r"\[ref ([A-Za-z0-9_-]+)\]")
 _RUN_NAME_FORMAT = "%Y-%m-%d_%H-%M-%S"
 
 
-def record_sends(store: dict[str, Any], output_dir: Path) -> None:
+def record_sends(store: dict[str, Any], output_dir: Path,
+                 store_dir: Optional[Path] = None) -> None:
     """Add a send record for each run of the check job not yet recorded that delivered a message.
     A message names its items with ``[ref <id>]`` on its Why line; a run with no such tag
     (silent, gate-skipped, failed) records nothing."""
     job_id = store["settings"].get("check_job_id")
     if not job_id:
         return
+    from cron import companion_interests
     from cron.scheduler_prompt import _archive_answer
     tz = _tz(store)
+    touched = False
     seen = {s.get("run") for s in store["sends"]}
     for path in sorted((Path(output_dir) / job_id).glob("*.md")):
         if path.stem in seen:
@@ -204,12 +230,24 @@ def record_sends(store: dict[str, Any], output_dir: Path) -> None:
             continue
         if not answer:
             continue
-        refs = [r for r in dict.fromkeys(_REF_RE.findall(answer)) if r in store["items"]]
+        topics = companion_interests.load_interests(store_dir)["interests"] if store_dir else {}
+        refs = [r for r in dict.fromkeys(_REF_RE.findall(answer))
+                if r in store["items"] or r in topics]
         # A run's file also holds gate-skipped and failed runs (a notice, no message); only an
         # answer carrying a known [ref id] is a message.
         for ref in refs:
-            store["sends"].append({"item": ref, "at": at.isoformat(), "run": path.stem})
-            store["items"][ref]["last_sent"] = at.isoformat()
+            if ref in store["items"]:
+                store["sends"].append({"item": ref, "at": at.isoformat(), "run": path.stem})
+                store["items"][ref]["last_sent"] = at.isoformat()
+                continue
+            store["sends"].append({"item": ref, "kind": "interest", "at": at.isoformat(),
+                                   "run": path.stem})
+            companion_interests.note_sent(topics[ref], at, answer)
+            touched = True
+    if touched:
+        state = companion_interests.load_interests(store_dir)
+        state["interests"].update(topics)
+        companion_interests.save_interests(store_dir, state)
 
 
 def apply_auto_mute(store: dict[str, Any],
@@ -306,6 +344,24 @@ class ChatReader:
                  "text": _clip(content, clip)}
                 for content, ts, kind, meta in rows if _user_words(content, kind, meta)]
 
+    def user_history(self, since: datetime) -> list[dict[str, Any]]:
+        """Every message in the user's own words since ``since`` in his chats (archived ones too,
+        hidden ones not), oldest first: session id, chat title, folder, message id, text, time."""
+        marks = ",".join("?" * len(USER_SOURCES))
+        with contextlib.closing(self._connect()) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+            folder = ("COALESCE(s.git_repo_root, s.cwd)" if {"cwd", "git_repo_root"} <= cols
+                      else "NULL")
+            rows = conn.execute(
+                f"SELECT s.id, s.title, {folder}, m.id, m.content, m.timestamp, m.display_kind, "
+                "m.display_metadata FROM messages m JOIN sessions s ON s.id = m.session_id "
+                f"WHERE s.source IN ({marks}) AND s.hidden = 0 AND m.role = 'user' "
+                "AND m.timestamp >= ? ORDER BY m.id", (*USER_SOURCES, since.timestamp())).fetchall()
+        return [{"session_id": sid, "title": title or sid, "folder": path or "", "id": mid,
+                 "text": content, "at": datetime.fromtimestamp(ts).astimezone()}
+                for sid, title, path, mid, content, ts, kind, meta in rows
+                if _user_words(content, kind, meta)]
+
     def last_user_at(self, session_id: str) -> Optional[datetime]:
         """When the user last wrote in ``session_id``, or None."""
         with contextlib.closing(self._connect()) as conn:
@@ -324,12 +380,10 @@ and keep a list of what he cares about, so a quiet assistant can later tell him 
 without being asked. For each chat you get its id, title, his own recent messages (clipped) and the \
 agent's last reply. You also get the items already known for these chats.
 
-Report two kinds of item:
-- "thread": something still open that HE owns or waits on outside the chat's own work: a thing he \
-said he would do, a deadline or date, an order, delivery, appointment or reply he is waiting for, \
-a question he asked that was never answered, a decision he put off.
-- "interest": a topic he keeps coming back to or plainly wants news about (a release, a product, \
-a game, weather, hardware he wants to buy, a project's upstream).
+Report open loops only ("open_loop"): something still open that HE owns or waits on outside the \
+chat's own work: a thing he said he would do, a deadline or date, an order, delivery, appointment \
+or reply he is waiting for, a question he asked that was never answered, a decision he put off. \
+His lasting interests are found by a separate pass; do not report topics he merely likes.
 Skip: the routine work the agent in that chat is already doing for him, one-off debugging steps, \
 his complaints about the agent, secrets, credentials and anything about other people's private \
 lives. At most 5 items per chat; most chats have none. Each description is one plain sentence of \
@@ -340,7 +394,7 @@ repeat its description). Use status "handled" for an item the excerpt shows is d
 no longer wanted, otherwise "open". A new item that is already done in the excerpt is "handled".
 
 Answer with JSON only, no prose:
-{"items": [{"ref": "<known id or empty>", "session_id": "<chat id>", "kind": "thread|interest", \
+{"items": [{"ref": "<known id or empty>", "session_id": "<chat id>", "kind": "open_loop", \
 "description": "...", "due": "<YYYY-MM-DD or empty>", "status": "open|handled", \
 "evidence_at": "<time of his latest message about it>"}]}"""
 
@@ -413,7 +467,7 @@ def merge_found(store: dict[str, Any], chats: list[dict[str, Any]], found: list[
         import hashlib
         item_id = hashlib.sha1(f"{chat['session_id']}|{_norm(description)}".encode()).hexdigest()[:10]
         store["items"][item_id] = {
-            "id": item_id, "kind": "interest" if raw.get("kind") == "interest" else "thread",
+            "id": item_id, "kind": OPEN_LOOP,
             "description": description, "session_id": chat["session_id"], "title": chat["title"],
             "first_seen": seen.isoformat(), "last_seen": seen.isoformat(),
             "end_date": _end_date(seen, store), "due": _due(raw.get("due")),

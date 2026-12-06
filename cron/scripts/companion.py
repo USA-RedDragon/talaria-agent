@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Entry point of the proactive companion's cron jobs (cron/companion.py).
 
-``discover`` is the nightly ``no_agent`` job: it reads the user's recent chats read-only from
-state.db, asks the discovery model (claude-pool Haiku unless the store's settings name another)
-for discovered items and merges them into ``$HERMES_HOME/companion/store.json``. It prints nothing
-on success, so the run is silent; a failure exits non-zero and alerts.
+``discover`` is the nightly ``no_agent`` job. It runs two passes over the user's chats, read-only
+from state.db, with the discovery model (claude-pool Haiku unless the store's settings name
+another): the 7-day open-loop scan into ``$HERMES_HOME/companion/store.json`` and the long-window
+interests pass (cron/companion_interests.py) into ``interests.json``. Each run's token use is kept
+in the store's ``last_discovery``. It prints nothing on success, so the run is silent; a failure
+exits non-zero and alerts.
 
 ``gate`` is the pre-run script of the daytime check job: it prints ``{"wakeAgent": false}`` unless
 a message may be sent now, else the open items to review. ``show`` prints the store summary.
@@ -34,10 +36,37 @@ def _haiku(settings: dict[str, Any]) -> Callable[[str], str]:
         resp = call_llm(
             provider=settings.get("discovery_provider") or "claude-pool",
             model=settings.get("discovery_model") or "claude-haiku-5-5",
-            messages=[{"role": "user", "content": prompt}], max_tokens=4000, temperature=0)
+            messages=[{"role": "user", "content": prompt}], max_tokens=8000, temperature=0,
+            reasoning_config={"enabled": False})  # JSON extraction: thinking only costs tokens
+        usage = getattr(resp, "usage", None)
+        ask.usage["calls"] += 1
+        ask.usage["input_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+        ask.usage["output_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
         content = resp.choices[0].message.content
         return content if isinstance(content, str) else str(content or "")
+    ask.usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}  # type: ignore[attr-defined]
     return ask
+
+
+def _priors(home) -> dict[str, Any]:
+    """The weak prior of the interests pass: skills the agents used for him and his memory notes."""
+    skills = []
+    try:
+        usage = json.loads((home / "skills" / ".usage.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        usage = {}
+    for name, row in usage.items() if isinstance(usage, dict) else ():
+        uses = int((row or {}).get("use_count") or 0) if isinstance(row, dict) else 0
+        if uses > 0 and row.get("state", "active") == "active":
+            skills.append({"name": name, "uses": uses})
+    skills.sort(key=lambda s: -s["uses"])
+    notes = []
+    for name in ("USER.md", "MEMORY.md"):
+        try:
+            notes.append((home / "memories" / name).read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    return {"skills": skills[:60], "notes": "\n\n".join(notes)}
 
 
 def main(argv: list[str]) -> int:
@@ -46,8 +75,17 @@ def main(argv: list[str]) -> int:
     store_dir = home / "companion"
     reader = companion.ChatReader(home / "state.db")
     if command == "discover":
+        from cron import companion_interests
         settings = companion.load_store(store_dir)["settings"]
-        companion.discover(store_dir, reader, _haiku(settings))
+        ask = _haiku(settings)
+        stats = companion.discover(store_dir, reader, ask)
+        found = companion_interests.discover_interests(
+            store_dir, reader, home, ask, settings=settings, priors=_priors(home))
+        with companion.locked(store_dir):
+            store = companion.load_store(store_dir)
+            store["last_discovery"] = {**(store.get("last_discovery") or {}), **stats,
+                                       "interests": found, "tokens": dict(ask.usage)}
+            companion.save_store(store_dir, store)
         return 0
     if command == "gate":
         from cron.jobs import get_cron_output_dir
@@ -60,7 +98,14 @@ def main(argv: list[str]) -> int:
         counts: dict[str, int] = {}
         for item in store["items"].values():
             counts[item["status"]] = counts.get(item["status"], 0) + 1
-        print(json.dumps({"items": counts, "sends": len(store["sends"]),
+        from cron import companion_interests
+        topics = sorted((i for i in companion_interests.load_interests(store_dir)["interests"]
+                         .values() if i.get("status") != "merged"),
+                        key=lambda i: -float(i.get("weight") or 0))
+        print(json.dumps({"open_loops": counts,
+                          "interests": [{k: i.get(k) for k in (
+                              "id", "name", "status", "weight", "weeks", "chats",
+                              "last_mentioned", "news")} for i in topics], "sends": len(store["sends"]),
                           "last_discovery": store.get("last_discovery"),
                           "settings": store["settings"]}, indent=1))
         return 0

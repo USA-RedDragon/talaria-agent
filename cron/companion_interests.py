@@ -1,0 +1,432 @@
+"""Proactive companion, interests: the topics the user keeps coming back to over weeks, found from
+a long window of his own chat messages (a sample per chat per week), the folders his chats are
+bound to, the skills his agents use and his memory notes (a weak prior).
+
+They live in ``interests.json`` next to the open loops' ``store.json``; they decay slowly (weeks
+without a mention) instead of expiring after 14 days. The daytime check gets the strongest ones
+that are due for a news check (see :func:`due_for_check`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+
+from cron.companion import ChatReader, _clip, locked
+
+MIN_SAMPLE_CHARS = 12
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "interest_window_days": 90,
+    "interest_sample_per_week": 2,
+    "interest_sample_chars": 160,
+    "interest_batch_chars": 30000,
+    "interest_min_weeks": 2,
+    "interest_half_life_days": 30,
+    "interest_stale_days": 45,
+    "interest_regroup_days": 7,
+    "interest_check_hours": 72,
+    "interest_check_max": 3,
+    "interest_seen_urls": 40,
+}
+
+
+def _week(at: datetime) -> str:
+    year, week, _ = at.isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def _bindings(home: Path) -> dict[str, str]:
+    """Session id -> the device folder the chat is bound to."""
+    try:
+        data = json.loads((Path(home) / "device" / "bindings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = data.get("bindings") if isinstance(data, dict) else None
+    return {sid: b["dir"] for sid, b in (rows or {}).items()
+            if isinstance(b, dict) and isinstance(b.get("dir"), str)}
+
+
+def _spread(texts: list[str], count: int) -> list[str]:
+    if len(texts) <= count:
+        return texts
+    step = (len(texts) - 1) / max(count - 1, 1)
+    return [texts[round(i * step)] for i in range(count)]
+
+
+def read_corpus(reader: ChatReader, home: Path, since: datetime, *, per_week: int = 2,
+                clip: int = 160) -> list[dict[str, Any]]:
+    """His chats since ``since``: title, bound folder and, per ISO week, how many messages he
+    wrote, the newest message id and a sample of at most ``per_week`` of them (clipped, spread
+    over the week, skipping one-word replies)."""
+    bound = _bindings(home)
+    chats: dict[str, dict[str, Any]] = {}
+    for msg in reader.user_history(since):
+        chat = chats.setdefault(msg["session_id"], {
+            "session_id": msg["session_id"], "title": msg["title"],
+            "folder": bound.get(msg["session_id"]) or msg["folder"], "weeks": {}})
+        week = chat["weeks"].setdefault(_week(msg["at"]), {
+            "week": _week(msg["at"]), "messages": 0, "last_id": 0, "texts": []})
+        week["messages"] += 1
+        week["last_id"] = msg["id"]
+        week["last_at"] = msg["at"].isoformat(timespec="minutes")
+        text = _clip(msg["text"] or "", clip)
+        if len(text) >= MIN_SAMPLE_CHARS:
+            week["texts"].append(text)
+    out = []
+    for chat in chats.values():
+        weeks = []
+        for week in sorted(chat["weeks"].values(), key=lambda w: w["week"]):
+            texts = week.pop("texts")
+            weeks.append({**week, "sample": _spread(texts, per_week)})
+        out.append({**chat, "weeks": weeks})
+    return out
+
+
+INTERESTS_NAME = "interests.json"
+
+
+def _empty() -> dict[str, Any]:
+    return {"version": 1, "interests": {}, "tags": {}}
+
+
+def load_interests(store_dir: Path) -> dict[str, Any]:
+    path = Path(store_dir) / INTERESTS_NAME
+    state = _empty()
+    if path.is_file():
+        state.update(json.loads(path.read_text(encoding="utf-8-sig")))
+    return state
+
+
+def save_interests(store_dir: Path, state: dict[str, Any]) -> None:
+    store_dir = Path(store_dir)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    tmp = store_dir / (INTERESTS_NAME + ".tmp")
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, store_dir / INTERESTS_NAME)
+
+
+TAG_INSTRUCTIONS = """You label what one person's chats with his AI agents are about, so an \
+assistant can learn his lasting interests. Each entry is one chat in one week: its key, the chat \
+title, the folder the chat works in (if any) and a few of his own messages from that week.
+
+For each key give 0 to 3 short topic labels (2 to 5 words, lowercase) naming the lasting SUBJECT \
+behind the messages: the hobby, field, product, project, game, book series or technology. Name the \
+subject, not the chore: "dmr radio software", not "fix bridge bug"; "home kubernetes cluster", not \
+"restart a pod". A one-off errand (an order, a bill, a support call, an appointment) gets a label \
+for that errand, like "gamestop order". Reuse a label from the known labels list whenever it fits, \
+so the same subject always gets the same words. Skip his health, other people's private lives, \
+credentials and complaints about the agent itself; give an empty list when nothing fits.
+
+Answer with JSON only: {"tags": {"<key>": ["label", ...]}}"""
+
+
+def _json_reply(reply: str, key: str) -> Any:
+    text = reply or ""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError(f"interests reply is not JSON: {text[:200]!r}")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict) or key not in data:
+        raise ValueError(f"interests reply has no {key!r}")
+    return data[key]
+
+
+def _label(text: Any) -> str:
+    return " ".join(str(text or "").lower().split())[:60]
+
+
+def _known_labels(state: dict[str, Any]) -> list[str]:
+    counts: dict[str, int] = {}
+    for weeks in state["tags"].values():
+        for row in weeks.values():
+            for lab in row.get("labels") or []:
+                counts[lab] = counts.get(lab, 0) + 1
+    return sorted(counts, key=lambda lab: (-counts[lab], lab))[:200]
+
+
+def _untagged(state: dict[str, Any], corpus: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for chat in corpus:
+        cached = state["tags"].get(chat["session_id"], {})
+        for week in chat["weeks"]:
+            if not week["sample"] or cached.get(week["week"], {}).get("last_id") == week["last_id"]:
+                continue
+            rows.append({"key": "", "title": chat["title"],
+                         "folder": chat["folder"], "his_messages": week["sample"],
+                         "_chat": chat, "_week": week})
+    return rows
+
+
+def _tag(state: dict[str, Any], corpus: list[dict[str, Any]], llm: Callable[[str], str],
+         budget: int) -> int:
+    """Label every chat-week whose newest message changed since it was last labeled."""
+    rows = _untagged(state, corpus)
+    calls = 0
+    for batch in _chunks(rows, budget):
+        for n, row in enumerate(batch, 1):
+            row["key"] = f"k{n}"  # short keys: session ids would cost output tokens per row
+        public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in batch]
+        prompt = (f"{TAG_INSTRUCTIONS}\n\nKnown labels: {json.dumps(_known_labels(state))}"
+                  f"\n\nChat-weeks:\n{json.dumps(public, ensure_ascii=False, indent=1)}")
+        found = _json_reply(llm(prompt), "tags")
+        calls += 1
+        for row in batch:
+            labels = found.get(row["key"]) if isinstance(found, dict) else None
+            labels = [_label(lab) for lab in (labels or []) if _label(lab)][:3]
+            week = row["_week"]
+            state["tags"].setdefault(row["_chat"]["session_id"], {})[week["week"]] = {
+                "labels": labels, "last_id": week["last_id"], "messages": week["messages"],
+                "last_at": week["last_at"], "title": row["_chat"]["title"],
+                "folder": row["_chat"]["folder"]}
+    return calls
+
+
+GROUP_INSTRUCTIONS = """You keep the list of one person's lasting interests, so a quiet assistant \
+can tell him concrete news about them (a release, a new paper, firmware, an event, a new chapter). \
+You get:
+- labels: topic labels from his chats over the last months, each with how many different weeks \
+and chats it came up in, how many messages he wrote, and when he last mentioned it;
+- folders: the project folders his chats work in, with how many chats;
+- skills: the procedures his agents use most for him;
+- notes: his saved profile and memory notes. They are a weak hint only: never make an interest \
+from the notes alone;
+- known: the interests already on the list, with their ids.
+
+Group labels that are the same subject into one interest (a hobby, field, product, project he \
+builds or uses, game, book series or technology). Prefer subjects that recur over several weeks or \
+chats; a one-off errand (an order, a bill, an appointment, a single support case) is still \
+reported, with its labels, so its low weight shows, but never merge it into a real interest. For \
+each interest give: "ref" (the known id when it is the same subject, else empty), "name" (at most \
+6 words), "labels" (the exact labels it covers, from the list), "folders" and "skills" (the exact \
+entries from those lists that belong to it, may be empty), "in_notes" (true when the notes mention \
+it) and "news": one line saying what kind of news would matter to him, concrete enough to search \
+for (for example "new DMRHub, MMDVM or AREDN firmware releases" or "new Re:Zero web novel \
+chapters"). Leave "news" empty for an errand or private work with no outside news to look for (an \
+order, a case, an internal review). Keep every known interest that still fits, with its ref. Skip his health, other \
+people's private lives and credentials.
+
+Answer with JSON only: {"interests": [{"ref": "", "name": "", "labels": [], "folders": [], \
+"skills": [], "in_notes": false, "news": ""}]}"""
+
+
+def _label_stats(state: dict[str, Any], since_week: str) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for sid, weeks in state["tags"].items():
+        for week, row in weeks.items():
+            if week < since_week:
+                continue
+            for lab in row.get("labels") or []:
+                s = stats.setdefault(lab, {"weeks": set(), "chats": set(), "messages": 0,
+                                           "last_at": ""})
+                s["weeks"].add(week)
+                s["chats"].add(sid)
+                s["messages"] += int(row.get("messages") or 0)
+                s["last_at"] = max(s["last_at"], row.get("last_at") or "")
+    return stats
+
+
+def _folders(state: dict[str, Any], since_week: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for weeks in state["tags"].values():
+        folders = {row.get("folder") for week, row in weeks.items() if week >= since_week}
+        for folder in folders:
+            if folder and not folder.startswith("/opt/data/"):
+                counts[folder] = counts.get(folder, 0) + 1
+    return counts
+
+
+def _group_prompt(state: dict[str, Any], stats: dict[str, dict[str, Any]],
+                  folders: dict[str, int], priors: dict[str, Any]) -> str:
+    labels = sorted(({"label": lab, "weeks": len(s["weeks"]), "chats": len(s["chats"]),
+                      "messages": s["messages"], "last": s["last_at"][:10]}
+                     for lab, s in stats.items()),
+                    key=lambda r: (-r["weeks"], -r["chats"], r["label"]))
+    known = [{"id": i["id"], "name": i["name"], "labels": i.get("labels") or [],
+              "news": i.get("news") or ""}
+             for i in state["interests"].values() if i.get("status") != "merged"]
+    parts = {"labels": labels,
+             "folders": [{"folder": f, "chats": n} for f, n in
+                         sorted(folders.items(), key=lambda kv: -kv[1])],
+             "skills": priors.get("skills") or [],
+             "notes": _clip(str(priors.get("notes") or ""), 6000),
+             "known": known}
+    return f"{GROUP_INSTRUCTIONS}\n\n" + "\n\n".join(
+        f"{name}:\n{json.dumps(value, ensure_ascii=False)}" for name, value in parts.items())
+
+
+def _iso_week_start(now: datetime, days: int) -> str:
+    return _week(now - timedelta(days=days))
+
+
+def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
+           settings: dict[str, Any]) -> None:
+    """Weight from the chat evidence of its labels: distinct weeks count most, then chats, then
+    (log) messages; a project folder, skill or note adds a little; the sum halves for every
+    ``interest_half_life_days`` without a mention."""
+    weeks: set[str] = set()
+    chats: set[str] = set()
+    messages, last_at = 0, ""
+    for lab in item.get("labels") or []:
+        s = stats.get(lab)
+        if s:
+            weeks |= s["weeks"]
+            chats |= s["chats"]
+            messages += s["messages"]
+            last_at = max(last_at, s["last_at"])
+    base = len(weeks) + 0.5 * min(len(chats), 10) + 0.5 * math.log2(1 + messages)
+    if weeks:
+        base += (1.0 if item.get("folders") else 0) + (0.5 if item.get("skills") else 0) \
+            + (0.5 if item.get("in_notes") else 0)
+    idle = (now - datetime.fromisoformat(last_at)).days if last_at else 999
+    decay = 0.5 ** (max(idle, 0) / float(settings["interest_half_life_days"]))
+    item.update(weeks=len(weeks), chats=len(chats), messages=messages,
+                last_mentioned=last_at[:10], weight=round(base * decay, 2))
+    if item.get("muted_at"):
+        item["status"] = "muted"  # the user's mute is sticky; only he lifts it
+    elif len(weeks) < int(settings["interest_min_weeks"]):
+        item["status"] = "candidate"
+    elif idle > int(settings["interest_stale_days"]):
+        item["status"] = "dormant"
+    else:
+        item["status"] = "active"
+
+
+def _reweigh(state: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
+             settings: dict[str, Any]) -> None:
+    for item in state["interests"].values():
+        if item.get("status") != "merged":
+            _weigh(item, stats, now, settings)
+
+
+def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
+           settings: dict[str, Any], priors: dict[str, Any]) -> int:
+    """Group the labels into interests with one model call, then weigh them. With no new label
+    since the last grouping (and one within ``interest_regroup_days``) only re-weigh: weights,
+    decay and status are pure arithmetic. Returns the number of model calls."""
+    since_week = _iso_week_start(now, int(settings["interest_window_days"]))
+    stats = _label_stats(state, since_week)
+    # Labels the model already saw (grouped or left out on purpose), so an unplaced label does
+    # not force a regroup every night.
+    grouped = set(state.get("grouped_labels") or [])
+    last = state.get("grouped_at")
+    fresh = bool(last) and now - datetime.fromisoformat(last) < timedelta(
+        days=float(settings["interest_regroup_days"]))
+    if fresh and set(stats) <= grouped:
+        _reweigh(state, stats, now, settings)
+        return 0
+    folders = _folders(state, since_week)
+    found = _json_reply(llm(_group_prompt(state, stats, folders, priors)), "interests")
+    skills = {s.get("name") for s in priors.get("skills") or [] if isinstance(s, dict)}
+    claimed: set[str] = set()
+    returned: set[str] = set()
+    for raw in found if isinstance(found, list) else []:
+        if not isinstance(raw, dict) or not _clip(str(raw.get("name") or ""), 80):
+            continue
+        name = _clip(str(raw["name"]), 80)
+        item = state["interests"].get(str(raw.get("ref") or ""))
+        if item is None:
+            item_id = hashlib.sha1(_label(name).encode()).hexdigest()[:10]
+            item = state["interests"].setdefault(item_id, {"id": item_id,
+                                                           "first_found": now.isoformat()})
+        labels = [lab for lab in dict.fromkeys(_label(x) for x in raw.get("labels") or []) if lab]
+        item.update(
+            name=name, labels=labels,
+            news=_clip(str(raw.get("news") or ""), 200),
+            folders=[f for f in raw.get("folders") or [] if f in folders],
+            skills=[s for s in raw.get("skills") or [] if s in skills],
+            in_notes=bool(raw.get("in_notes")), grouped_at=now.isoformat())
+        claimed |= set(labels)
+        returned.add(item["id"])
+    for item in state["interests"].values():
+        if item["id"] in returned:
+            continue
+        item["labels"] = [lab for lab in item.get("labels") or [] if lab not in claimed]
+        if not item["labels"]:
+            item["status"] = "merged"
+    state["grouped_at"] = now.isoformat()
+    state["grouped_labels"] = sorted(stats)
+    _reweigh(state, stats, now, settings)
+    return 1
+
+
+def _chunks(rows: list[dict[str, Any]], budget: int) -> Iterator[list[dict[str, Any]]]:
+    batch: list[dict[str, Any]] = []
+    size = 0
+    for row in rows:
+        cost = len(json.dumps(row["his_messages"], ensure_ascii=False)) + 120
+        if batch and size + cost > budget:
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += cost
+    if batch:
+        yield batch
+
+
+def discover_interests(store_dir: Path, reader: ChatReader, home: Path,
+                       llm: Callable[[str], str], now: Optional[datetime] = None,
+                       settings: Optional[dict[str, Any]] = None,
+                       priors: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """The long-window pass: label new chat-weeks, then group the labels into interests."""
+    settings = {**DEFAULT_SETTINGS, **(settings or {})}
+    now = now or datetime.now().astimezone()
+    since = now - timedelta(days=int(settings["interest_window_days"]))
+    corpus = read_corpus(reader, home, since, per_week=int(settings["interest_sample_per_week"]),
+                         clip=int(settings["interest_sample_chars"]))
+    with locked(store_dir):
+        state = load_interests(store_dir)
+    stats = {"chats": len(corpus), "tag_calls": 0, "group_calls": 0}
+    stats["tag_calls"] = _tag(state, corpus, llm, int(settings["interest_batch_chars"]))
+    stats["group_calls"] = _group(state, llm, now, settings, priors or {})
+    with locked(store_dir):
+        save_interests(store_dir, state)
+    return stats
+
+
+_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"']+")
+
+
+def _urls(text: str) -> list[str]:
+    return list(dict.fromkeys(u.rstrip(".,;:!?") for u in _URL_RE.findall(text or "")))
+
+
+def take_due_for_check(store_dir: Path, store: dict[str, Any],
+                       now: datetime) -> list[dict[str, Any]]:
+    """The strongest active interests not checked for news within ``interest_check_hours``, at most
+    ``interest_check_max``; marks them checked now. The caller holds the store lock."""
+    settings = {**DEFAULT_SETTINGS, **store["settings"]}
+    state = load_interests(store_dir)
+    wait = timedelta(hours=float(settings["interest_check_hours"]))
+    due = [i for i in state["interests"].values() if i.get("status") == "active" and i.get("news")
+           and not (i.get("checked_at") and now - datetime.fromisoformat(i["checked_at"]) < wait)]
+    due.sort(key=lambda i: -float(i.get("weight") or 0))
+    rows = []
+    for item in due[: int(settings["interest_check_max"])]:
+        row = {"id": item["id"], "interest": item["name"], "news_that_matters": item.get("news"),
+               "weight": item.get("weight"), "weeks_mentioned": item.get("weeks"),
+               "last_mentioned": item.get("last_mentioned"),
+               "last_checked": (item.get("checked_at") or "")[:10] or None,
+               "last_sent": (item.get("last_sent") or "")[:10] or None,
+               "already_sent_urls": item.get("seen_urls") or []}
+        rows.append({k: v for k, v in row.items() if v not in (None, "", [])})
+        item["checked_at"] = now.isoformat()
+    if rows:
+        save_interests(store_dir, state)
+    return rows
+
+
+def note_sent(item: dict[str, Any], at: datetime, answer: str) -> None:
+    """Record a message about ``item``: when, and its links so the check never repeats them."""
+    item["last_sent"] = at.isoformat()
+    seen = [u for u in item.get("seen_urls") or []]
+    for url in _urls(answer):
+        if url not in seen:
+            seen.append(url)
+    item["seen_urls"] = seen[-int(DEFAULT_SETTINGS["interest_seen_urls"]):]
