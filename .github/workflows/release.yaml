@@ -100,8 +100,10 @@ jobs:
         run: |
           upstream=$(tr -d '[:space:]' < .github/upstream.txt)
           last=$(git tag -l "$upstream-t*" | grep -E "^$upstream-t[0-9]+$" | sort -V | tail -n1 || true)
-          n=$(( ${last##*-t} + 0 ))
-          tag=$upstream-t$(( n + 1 ))
+          # The number is free in git tags AND the registry: a run that failed after pushing its image
+          # leaves an image tag with no git tag, which must be skipped, not collide with forever.
+          tag=$(python3 scripts/ci/next_release_tag.py "$upstream" "$IMAGE" | tee /dev/stderr | sed -n 's/^tag=//p')
+          [ -n "$tag" ] || { echo "::error::no release tag chosen"; exit 1; }
           {
             echo "upstream=$upstream"
             echo "tag=$tag"
@@ -247,13 +249,26 @@ jobs:
             --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "index:org.opencontainers.image.licenses=MIT" \
             --annotation "index:org.opencontainers.image.vendor=USA-RedDragon" \
-            -t "$IMAGE:$TAG" -t "$IMAGE:latest-stable" \
+            -t "$IMAGE:$TAG" \
             $(printf "$IMAGE@sha256:%s " *)
 
+      # The registry can answer "not found" for a tag a moment after the push, so read it with retries
+      # and never continue with an empty digest (cosign signs by digest).
       - name: Digest
         id: digest
         run: |
-          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          digest=
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"') || digest=
+            case "$digest" in sha256:????????????????????????????????????????????????????????????????) break ;; esac
+            digest=
+            echo "digest of $IMAGE:$TAG not readable yet (attempt $attempt)"
+            sleep 6
+          done
+          if [ -z "$digest" ]; then
+            echo "::error::could not read the digest of $IMAGE:$TAG"
+            exit 1
+          fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$IMAGE:$TAG@$digest" >> "$GITHUB_STEP_SUMMARY"
           docker buildx imagetools inspect "$IMAGE:$TAG"
@@ -265,6 +280,12 @@ jobs:
         env:
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      # latest-stable moves only once the image is signed, so a failed run never moves it.
+      - name: Move latest-stable
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: docker buildx imagetools create -t "$IMAGE:latest-stable" "$IMAGE@$DIGEST"
 
   release:
     name: GitHub release
