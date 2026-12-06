@@ -5045,9 +5045,15 @@ def main():
     # same one-pass record-gated maintenance registry the CLI dispatch path runs (hermes_cli/main.py) —
     # this entrypoint bypasses that dispatch, so run it here too. Never raises.
     try:
-        from hermes_cli.venv_sync import check_runtime
+        from hermes_cli.venv_sync import check_runtime, refresh_docker_selection
         from pm.paths import install_root
 
+        try:
+            refreshed = refresh_docker_selection(install_root())
+            if refreshed:
+                logger.info("dependency environment refreshed: %s", refreshed)
+        except Exception:
+            logger.warning("dependency refresh failed", exc_info=True)
         problem = check_runtime(install_root())
         if problem:
             logger.warning(problem)

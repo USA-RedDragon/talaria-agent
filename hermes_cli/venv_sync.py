@@ -52,6 +52,27 @@ def _is_sealed(project_root: Path) -> bool:
 DOCKER_BUILD_ONLY_TOOLS = frozenset({"pnpm"})
 
 
+def refresh_docker_selection(project_root: Path) -> str | None:
+    """Re-resolve the data volume's recorded venv selection against this image's lock.
+
+    ``docker/stage2-hook.sh`` does this at s6 boot, but a container that starts the gateway
+    directly (a Kubernetes command, no s6) never runs it, so a selection recorded under an older
+    image's lock stays selected and every command reports the venv out of sync. Does nothing
+    unless the sealed docker tree's venv is reported stale; returns what the refresh did.
+    """
+    from hermes_cli.steward import sealed_steward
+
+    if sealed_steward(Path(project_root)) != "docker":
+        return None
+    import pm
+
+    if "venv" not in pm.drift():
+        return None
+    from pm.recovery import refresh_dependencies
+
+    return refresh_dependencies(Path(project_root))
+
+
 def check_runtime(project_root: Path) -> str | None:
     """One passive startup verdict; callers only choose stderr or logging."""
     import pm
