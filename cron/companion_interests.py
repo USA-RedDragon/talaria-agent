@@ -9,6 +9,7 @@ that are due for a news check (see :func:`due_for_check`).
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import math
@@ -34,6 +35,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "interest_check_hours": 72,
     "interest_check_max": 3,
     "interest_seen_urls": 40,
+    # Work interests (his job, not his hobbies) weigh this much of their evidence, so his
+    # personal interests lead; the daytime check looks them up only for major news.
+    "interest_work_weight": 0.25,
+    "interest_work_folders": ["/work/"],  # a chat bound under a folder containing one is work
+    "interest_work_titles": ["ticket", "askswsupport", "ibm account", "sev-1", "sev1", "ts0"],
+    "interest_work_skills": ["ticket-handling", "sev1-tracker", "askswsupport-*",
+                             "time-entry-review"],
+    "interest_work_skill_categories": ["tfe-support"],
 }
 
 
@@ -194,6 +203,7 @@ You get:
 - labels: topic labels from his chats over the last months, each with how many different weeks \
 and chats it came up in, how many messages he wrote, and when he last mentioned it;
 - folders: the project folders his chats work in, with how many chats;
+- chat_titles: what his chats are called, with their folder;
 - skills: the procedures his agents use most for him;
 - notes: his saved profile and memory notes. They are a weak hint only: never make an interest \
 from the notes alone;
@@ -212,8 +222,19 @@ chapters"). Leave "news" empty for an errand or private work with no outside new
 order, a case, an internal review). Keep every known interest that still fits, with its ref. Skip his health, other \
 people's private lives and credentials.
 
+Name and describe a project from its whole description: all of its labels, the chat titles and \
+the folder it lives in, not from one sample or the most frequent label. A project that spans \
+many platforms or targets is named for the whole project, never for one target. A known interest \
+with a "pinned" entry has been corrected by the user: keep its ref, and do not rename it or \
+rewrite its news or kind; its pinned name, news and kind win.
+
+Give each interest a "kind": "work" when it is his job (his employer's product support, \
+tickets, customer cases, account reviews, internal tooling for them) and "personal" otherwise \
+(hobbies, his own projects, games, books). Chat titles and folders under a work directory are \
+the strongest hint; the code also checks them.
+
 Answer with JSON only: {"interests": [{"ref": "", "name": "", "labels": [], "folders": [], \
-"skills": [], "in_notes": false, "news": ""}]}"""
+"skills": [], "in_notes": false, "news": "", "kind": "personal"}]}"""
 
 
 def _label_stats(state: dict[str, Any], since_week: str) -> dict[str, dict[str, Any]]:
@@ -242,18 +263,34 @@ def _folders(state: dict[str, Any], since_week: str) -> dict[str, int]:
     return counts
 
 
+def _titles(state: dict[str, Any], since_week: str) -> list[dict[str, Any]]:
+    """Chat titles (with their folder) of the window, most active first, so a project is named
+    from what its chats are called and not from one message."""
+    seen: dict[tuple[str, str], int] = {}
+    for weeks in state["tags"].values():
+        for week, row in weeks.items():
+            if week >= since_week and row.get("title"):
+                key = (str(row["title"]), str(row.get("folder") or ""))
+                seen[key] = seen.get(key, 0) + int(row.get("messages") or 0)
+    top = sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))[:150]
+    return [{"title": t, "folder": f, "messages": n} for (t, f), n in top]
+
+
 def _group_prompt(state: dict[str, Any], stats: dict[str, dict[str, Any]],
-                  folders: dict[str, int], priors: dict[str, Any]) -> str:
+                  folders: dict[str, int], priors: dict[str, Any],
+                  since_week: str = "") -> str:
     labels = sorted(({"label": lab, "weeks": len(s["weeks"]), "chats": len(s["chats"]),
                       "messages": s["messages"], "last": s["last_at"][:10]}
                      for lab, s in stats.items()),
                     key=lambda r: (-r["weeks"], -r["chats"], r["label"]))
     known = [{"id": i["id"], "name": i["name"], "labels": i.get("labels") or [],
-              "news": i.get("news") or ""}
+              "news": i.get("news") or "", "kind": i.get("kind") or "personal",
+              **({"pinned": i["pinned"]} if i.get("pinned") else {})}
              for i in state["interests"].values() if i.get("status") != "merged"]
     parts = {"labels": labels,
              "folders": [{"folder": f, "chats": n} for f, n in
                          sorted(folders.items(), key=lambda kv: -kv[1])],
+             "chat_titles": _titles(state, since_week),
              "skills": priors.get("skills") or [],
              "notes": _clip(str(priors.get("notes") or ""), 6000),
              "known": known}
@@ -286,8 +323,10 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
             + (0.5 if item.get("in_notes") else 0)
     idle = (now - datetime.fromisoformat(last_at)).days if last_at else 999
     decay = 0.5 ** (max(idle, 0) / float(settings["interest_half_life_days"]))
+    raw = round(base * decay, 2)
+    factor = float(settings["interest_work_weight"]) if item.get("kind") == "work" else 1.0
     item.update(weeks=len(weeks), chats=len(chats), messages=messages,
-                last_mentioned=last_at[:10], weight=round(base * decay, 2))
+                last_mentioned=last_at[:10], raw_weight=raw, weight=round(raw * factor, 2))
     if item.get("muted_at"):
         item["status"] = "muted"  # the user's mute is sticky; only he lifts it
     elif len(weeks) < int(settings["interest_min_weeks"]):
@@ -298,10 +337,48 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
         item["status"] = "active"
 
 
+def _work_chat(row: dict[str, Any], settings: dict[str, Any]) -> bool:
+    folder = str(row.get("folder") or "").lower()
+    title = str(row.get("title") or "").lower()
+    return (any(m.lower() in folder + "/" for m in settings["interest_work_folders"])
+            or any(t.lower() in title for t in settings["interest_work_titles"]))
+
+
+def _work_skills(priors: dict[str, Any], settings: dict[str, Any]) -> set[str]:
+    out = set()
+    for skill in priors.get("skills") or []:
+        name = skill.get("name") if isinstance(skill, dict) else None
+        if name and (any(fnmatch.fnmatch(name, pat) for pat in settings["interest_work_skills"])
+                     or skill.get("category") in settings["interest_work_skill_categories"]):
+            out.add(name)
+    return out
+
+
+def classify(item: dict[str, Any], state: dict[str, Any], stats: dict[str, dict[str, Any]],
+             priors: dict[str, Any], settings: dict[str, Any]) -> str:
+    """``work`` or ``personal``. The user's pin wins; then a work signal: half or more of the
+    item's chats are bound under a work folder or titled like a ticket or account review, or one of
+    its skills is a work skill; then the model's own ``model_kind``."""
+    pinned = (item.get("pinned") or {}).get("kind")
+    if pinned in ("work", "personal"):
+        return pinned
+    chats: set[str] = set()
+    for lab in item.get("labels") or []:
+        chats |= (stats.get(lab) or {}).get("chats") or set()
+    work = sum(1 for sid in chats
+               if any(_work_chat(row, settings) for row in state["tags"].get(sid, {}).values()))
+    if chats and work * 2 >= len(chats):
+        return "work"
+    if set(item.get("skills") or []) & _work_skills(priors, settings):
+        return "work"
+    return "work" if item.get("model_kind") == "work" else "personal"
+
+
 def _reweigh(state: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
-             settings: dict[str, Any]) -> None:
+             settings: dict[str, Any], priors: Optional[dict[str, Any]] = None) -> None:
     for item in state["interests"].values():
         if item.get("status") != "merged":
+            item["kind"] = classify(item, state, stats, priors or {}, settings)
             _weigh(item, stats, now, settings)
 
 
@@ -319,10 +396,10 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
     fresh = bool(last) and now - datetime.fromisoformat(last) < timedelta(
         days=float(settings["interest_regroup_days"]))
     if fresh and set(stats) <= grouped:
-        _reweigh(state, stats, now, settings)
+        _reweigh(state, stats, now, settings, priors)
         return 0
     folders = _folders(state, since_week)
-    found = _json_reply(llm(_group_prompt(state, stats, folders, priors)), "interests")
+    found = _json_reply(llm(_group_prompt(state, stats, folders, priors, since_week)), "interests")
     skills = {s.get("name") for s in priors.get("skills") or [] if isinstance(s, dict)}
     claimed: set[str] = set()
     returned: set[str] = set()
@@ -331,6 +408,13 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             continue
         name = _clip(str(raw["name"]), 80)
         item = state["interests"].get(str(raw.get("ref") or ""))
+        if item is None:
+            # A pinned interest keeps its place when the model forgets the ref and re-invents
+            # it under a new name: fold in a new interest whose labels it already covers.
+            asked = {lab for lab in (_label(x) for x in raw.get("labels") or []) if lab}
+            item = next((i for i in state["interests"].values()
+                         if i.get("pinned") and i.get("status") != "merged" and asked
+                         and asked <= set(i.get("labels") or [])), None)
         if item is None:
             item_id = hashlib.sha1(_label(name).encode()).hexdigest()[:10]
             item = state["interests"].setdefault(item_id, {"id": item_id,
@@ -341,7 +425,9 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             news=_clip(str(raw.get("news") or ""), 200),
             folders=[f for f in raw.get("folders") or [] if f in folders],
             skills=[s for s in raw.get("skills") or [] if s in skills],
-            in_notes=bool(raw.get("in_notes")), grouped_at=now.isoformat())
+            in_notes=bool(raw.get("in_notes")), grouped_at=now.isoformat(),
+            model_kind="work" if raw.get("kind") == "work" else "personal")
+        _apply_pin(item)
         claimed |= set(labels)
         returned.add(item["id"])
     for item in state["interests"].values():
@@ -352,8 +438,36 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             item["status"] = "merged"
     state["grouped_at"] = now.isoformat()
     state["grouped_labels"] = sorted(stats)
-    _reweigh(state, stats, now, settings)
+    _reweigh(state, stats, now, settings, priors)
     return 1
+
+
+def _apply_pin(item: dict[str, Any]) -> None:
+    """The user's correction (``pinned``: name, news, kind) wins over what the model said."""
+    pin = item.get("pinned") or {}
+    if pin.get("name"):
+        item["name"] = _clip(str(pin["name"]), 80)
+    if "news" in pin:
+        item["news"] = _clip(str(pin["news"] or ""), 200)
+    if pin.get("kind") in ("work", "personal"):
+        item["kind"] = pin["kind"]
+
+
+def pin_interest(store_dir: Path, item_id: str, *, name: Optional[str] = None,
+                 news: Optional[str] = None, kind: Optional[str] = None) -> dict[str, Any]:
+    """Record the user's correction of an interest under the store lock. It is kept across every
+    regrouping (the model sees it and may not rewrite it)."""
+    with locked(store_dir):
+        state = load_interests(store_dir)
+        item = state["interests"][item_id]
+        pin = dict(item.get("pinned") or {})
+        for key, value in (("name", name), ("news", news), ("kind", kind)):
+            if value is not None:
+                pin[key] = value
+        item["pinned"] = pin
+        _apply_pin(item)
+        save_interests(store_dir, state)
+    return item
 
 
 def _chunks(rows: list[dict[str, Any]], budget: int) -> Iterator[list[dict[str, Any]]]:
@@ -415,6 +529,12 @@ def take_due_for_check(store_dir: Path, store: dict[str, Any],
                "last_checked": (item.get("checked_at") or "")[:10] or None,
                "last_sent": (item.get("last_sent") or "")[:10] or None,
                "already_sent_urls": item.get("seen_urls") or []}
+        if item.get("kind") == "work":
+            row["work"] = True
+            row["news_that_matters"] = (
+                f"WORK topic: only a major release or a security advisory for it ({item.get('news')}). "
+                "Never routine news, minor releases, docs changes or blog posts; if there is "
+                "nothing major, stay silent about it.")
         rows.append({k: v for k, v in row.items() if v not in (None, "", [])})
         item["checked_at"] = now.isoformat()
     if rows:

@@ -348,3 +348,170 @@ def test_the_daily_cap_counts_interest_and_open_loop_sends_together(tmp_path):
                       for h in (8, 10, 12)]
     companion.save_store(store_dir, store)
     assert _gate_json(companion.gate(store_dir, now=_at(6, 18))) is False
+
+
+# --- work vs personal -------------------------------------------------------------------------
+
+def _work_home(tmp_path):
+    home = tmp_path / "home"
+    (home / "device").mkdir(parents=True)
+    (home / "device" / "bindings.json").write_text(json.dumps({"version": 2, "bindings": {
+        "tfe": {"device_id": "d1", "dir": "/home/j/work/terraform-enterprise"},
+        "radio": {"device_id": "d1", "dir": "/home/j/Projects/dmrgo"}}}), encoding="utf-8")
+    _state_db(home / "state.db", [
+        ("tfe", "local", "ticket 4412", _days_ago(40), _days_ago(1), 0, 0, None, None),
+        ("radio", "local", "dmrgo", _days_ago(40), _days_ago(1), 0, 0, None, None),
+    ], [
+        ("tfe", "user", "customer's TFE agent fails to register", _days_ago(30), None, _BY_USER),
+        ("tfe", "user", "check the TFE run task logs again", _days_ago(2), None, _BY_USER),
+        ("radio", "user", "the IPSC bridge drops calls on slot 2", _days_ago(30), None, _BY_USER),
+        ("radio", "user", "add talkgroup routing for DMR", _days_ago(2), None, _BY_USER),
+    ])
+    return home
+
+
+_WORK_TABLE = {"TFE": ["terraform enterprise support"], "IPSC": ["dmr radio software"],
+               "talkgroup": ["dmr radio software"]}
+_WORK_GROUPS = [
+    {"name": "Terraform Enterprise support", "labels": ["terraform enterprise support"],
+     "news": "new TFE releases", "folders": [], "skills": []},
+    {"name": "DMR radio", "labels": ["dmr radio software"], "news": "DMR firmware",
+     "folders": [], "skills": []}]
+
+
+def _run_work(tmp_path, **kw):
+    home = _work_home(tmp_path)
+    store_dir = home / "companion"
+    llm = _fake_llm(tags=_WORK_TABLE, groups=_WORK_GROUPS)
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home, llm,
+                                 now=NOW, **kw)
+    return home, store_dir, llm
+
+
+def test_work_interests_are_found_from_folder_and_title_and_weigh_a_quarter(tmp_path):
+    _, store_dir, _ = _run_work(tmp_path)
+    found = _by_name(store_dir)
+    tfe, dmr = found["Terraform Enterprise support"], found["DMR radio"]
+    assert (tfe["kind"], dmr["kind"]) == ("work", "personal")
+    assert tfe["raw_weight"] == dmr["raw_weight"]  # same evidence
+    assert tfe["weight"] == round(tfe["raw_weight"] * 0.25, 2) < dmr["weight"]
+    assert tfe["status"] == "active"  # demoted, not dropped
+
+
+def test_the_work_weight_is_a_setting(tmp_path):
+    _, store_dir, _ = _run_work(tmp_path, settings={"interest_work_weight": 0.5})
+    tfe = _by_name(store_dir)["Terraform Enterprise support"]
+    assert tfe["weight"] == round(tfe["raw_weight"] * 0.5, 2)
+
+
+def test_work_skills_mark_an_interest_as_work(tmp_path):
+    home = _work_home(tmp_path)
+    groups = [{"name": "DMR radio", "labels": ["dmr radio software"], "news": "x",
+               "skills": ["ticket-handling"]}]
+    llm = _fake_llm(tags=_WORK_TABLE, groups=groups)
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, llm, now=NOW,
+                                 priors={"skills": [{"name": "ticket-handling", "uses": 3}]})
+    assert _by_name(home / "companion")["DMR radio"]["kind"] == "work"
+
+
+def test_the_model_can_call_an_interest_work_when_no_signal_says_otherwise(tmp_path):
+    home = _work_home(tmp_path)
+    groups = [{"name": "DMR radio", "labels": ["dmr radio software"], "news": "x",
+               "kind": "work"}]
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(tags=_WORK_TABLE, groups=groups), now=NOW)
+    assert _by_name(home / "companion")["DMR radio"]["kind"] == "work"
+
+
+def test_the_group_prompt_asks_for_a_kind_and_shows_chat_titles_and_folders(tmp_path):
+    _, _, llm = _run_work(tmp_path)
+    prompt = llm.calls[-1]
+    assert '"kind"' in prompt and "work" in prompt and "ticket 4412" in prompt
+    assert "/home/j/work/terraform-enterprise" in prompt
+
+
+def test_the_group_prompt_names_a_project_from_its_whole_description(tmp_path):
+    _, _, llm = _run_work(tmp_path)
+    prompt = llm.calls[-1]
+    assert "not from one sample" in prompt and "pinned" in prompt
+
+
+def test_the_daytime_check_looks_up_work_interests_only_for_major_news(tmp_path):
+    store_dir = tmp_path / "companion"
+    _active(store_dir, kind="work", name="Terraform Enterprise support",
+            news="new TFE releases and docs changes")
+    state = interests.load_interests(store_dir)
+    state["interests"]["i2"] = {"id": "i2", "name": "Rocket League bot", "status": "active",
+                                "weight": 3.0, "news": "new RLBot releases", "kind": "personal"}
+    interests.save_interests(store_dir, state)
+    rows = interests.take_due_for_check(
+        store_dir, {"settings": {"interest_check_max": 5}}, NOW)
+    work = next(r for r in rows if r["id"] == "i1")
+    mine = next(r for r in rows if r["id"] == "i2")
+    assert work["work"] is True and "major release" in work["news_that_matters"]
+    assert "security advisor" in work["news_that_matters"]
+    assert "routine" in work["news_that_matters"]
+    assert "work" not in mine and mine["news_that_matters"] == "new RLBot releases"
+
+
+def test_a_muted_work_interest_stays_muted(tmp_path):
+    _, store_dir, _ = _run_work(tmp_path)
+    state = interests.load_interests(store_dir)
+    tfe = next(i for i in state["interests"].values() if i["name"].startswith("Terraform"))
+    tfe["muted_at"] = NOW.isoformat()
+    interests.save_interests(store_dir, state)
+    home = tmp_path / "home"
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home,
+                                 _fake_llm(tags=_WORK_TABLE, groups=_WORK_GROUPS),
+                                 now=NOW + timedelta(days=8))
+    assert _by_name(store_dir)["Terraform Enterprise support"]["status"] == "muted"
+
+
+# --- the user's corrections -------------------------------------------------------------------
+
+def test_a_user_pin_keeps_name_news_and_kind_through_regrouping(tmp_path):
+    home, store_dir, _ = _run_work(tmp_path)
+    state = interests.load_interests(store_dir)
+    dmr = next(i for i in state["interests"].values() if i["name"] == "DMR radio")
+    dmr["pinned"] = {"name": "DMR: a libretro-style radio stack", "news": "DMRHub releases",
+                     "kind": "work"}
+    interests.save_interests(store_dir, state)
+    regrouped = _fake_llm(tags=_WORK_TABLE, groups=[
+        {"ref": dmr["id"], "name": "DMR bridge bugs", "labels": ["dmr radio software"],
+         "news": "bridge news", "kind": "personal"}])
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home,
+                                 regrouped, now=NOW + timedelta(days=8))
+    assert f'"pinned"' in regrouped.calls[-1] and "libretro-style" in regrouped.calls[-1]
+    item = interests.load_interests(store_dir)["interests"][dmr["id"]]
+    assert (item["name"], item["news"], item["kind"]) == (
+        "DMR: a libretro-style radio stack", "DMRHub releases", "work")
+    assert item["weight"] == round(item["raw_weight"] * 0.25, 2)
+
+
+def test_a_pinned_interest_the_model_renames_is_not_duplicated(tmp_path):
+    home, store_dir, _ = _run_work(tmp_path)
+    state = interests.load_interests(store_dir)
+    dmr = next(i for i in state["interests"].values() if i["name"] == "DMR radio")
+    dmr["pinned"] = {"name": "Pinned DMR", "news": "pinned news"}
+    interests.save_interests(store_dir, state)
+    # the model forgets the ref and invents a new name for the same labels
+    regrouped = _fake_llm(tags=_WORK_TABLE, groups=[
+        {"name": "Ham radio", "labels": ["dmr radio software"], "news": "n"}])
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home,
+                                 regrouped, now=NOW + timedelta(days=8))
+    live = [i for i in interests.load_interests(store_dir)["interests"].values()
+            if i["status"] != "merged"]
+    assert [i["name"] for i in live if i["labels"]] == ["Pinned DMR"] or \
+        not any(i["name"] == "Ham radio" and i["labels"] for i in live)
+    assert interests.load_interests(store_dir)["interests"][dmr["id"]]["name"] == "Pinned DMR"
+
+
+def test_pin_helper_sets_a_correction_under_the_store_lock(tmp_path):
+    _, store_dir, _ = _run_work(tmp_path)
+    item_id = next(i["id"] for i in interests.load_interests(store_dir)["interests"].values()
+                   if i["name"] == "DMR radio")
+    interests.pin_interest(store_dir, item_id, name="DMR (pinned)", news="n", kind="work")
+    item = interests.load_interests(store_dir)["interests"][item_id]
+    assert item["pinned"] == {"name": "DMR (pinned)", "news": "n", "kind": "work"}
+    assert (item["name"], item["kind"]) == ("DMR (pinned)", "work")

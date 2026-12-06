@@ -51,6 +51,8 @@ def _haiku(settings: dict[str, Any]) -> Callable[[str], str]:
 def _priors(home) -> dict[str, Any]:
     """The weak prior of the interests pass: skills the agents used for him and his memory notes."""
     skills = []
+    categories = {p.parent.name: p.parent.parent.name
+                  for p in (home / "skills").glob("*/*/SKILL.md")}
     try:
         usage = json.loads((home / "skills" / ".usage.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -58,7 +60,7 @@ def _priors(home) -> dict[str, Any]:
     for name, row in usage.items() if isinstance(usage, dict) else ():
         uses = int((row or {}).get("use_count") or 0) if isinstance(row, dict) else 0
         if uses > 0 and row.get("state", "active") == "active":
-            skills.append({"name": name, "uses": uses})
+            skills.append({"name": name, "uses": uses, "category": categories.get(name, "")})
     skills.sort(key=lambda s: -s["uses"])
     notes = []
     for name in ("USER.md", "MEMORY.md"):
