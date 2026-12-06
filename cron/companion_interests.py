@@ -658,7 +658,9 @@ def take_due_for_check(store_dir: Path, store: dict[str, Any],
     settings = {**DEFAULT_SETTINGS, **store["settings"]}
     state = load_interests(store_dir)
     wait = timedelta(hours=float(settings["interest_check_hours"]))
+    today = now.date().isoformat()
     due = [i for i in state["interests"].values() if i.get("status") == "active" and i.get("news")
+           and (i.get("snooze_until") or "") <= today
            and not (i.get("checked_at") and now - datetime.fromisoformat(i["checked_at"]) < wait)]
     due.sort(key=lambda i: -float(i.get("weight") or 0))
     rows = []

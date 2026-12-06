@@ -663,6 +663,8 @@ def _resolve_single_delivery_target(
     origin = _resolve_origin(job)
     if deliver_value == "local":
         return None
+    if is_companion_deliver_token(deliver_value):
+        return {"platform": COMPANION_PLATFORM, "chat_id": "", "thread_id": None}
     room_address = parse_room_deliver_token(deliver_value)
     if room_address is not None:
         return resolve_room_target(job, room_address)
@@ -1813,7 +1815,7 @@ def _deliver_result(
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
     if (external_execution and adapters is None
             and external_execution == str(job.get("execution_id") or "")
-            and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)):
+            and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, COMPANION_PLATFORM) for target in targets)):
         from cron.delivery_queue import enqueue_and_wait
 
         _record_delivery_verification(job, [])
@@ -1922,6 +1924,11 @@ def _deliver_result(
             # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
             reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
             continue
+        if target["platform"] == COMPANION_PLATFORM:
+            companion_errors = deliver_to_companion(job, mirror_text, for_failure=for_failure)
+            delivery_errors.extend(companion_errors)
+            reached += not companion_errors
+            continue
         if target["platform"] == ROOM_PLATFORM:
             room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
             delivery_errors.extend([room_error] if room_error else [])
@@ -1968,6 +1975,8 @@ def _deliver_result(
 # Late-bound origin namespace (see module docstring). Imported LAST so this module is fully
 # populated before ``scheduler`` re-exports from it.
 from cron import scheduler as _sched
+from cron.companion_chat import (
+    COMPANION_PLATFORM, deliver_to_companion, is_companion_deliver_token)
 from cron.scheduler_delivery_room import (
     ROOM_PLATFORM, deliver_to_room, parse_room_deliver_token, resolve_room_target)
 from cron import scheduler_delivery_origin as _origin

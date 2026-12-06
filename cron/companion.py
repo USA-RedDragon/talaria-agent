@@ -178,9 +178,22 @@ def expire_items(store: dict[str, Any], now: datetime) -> None:
             item["status"] = "expired"
 
 
+def wake_snoozed(store: dict[str, Any], now: datetime) -> None:
+    """A snoozed item (Companion chat: Snooze) opens again once its date has come."""
+    today = now.date().isoformat()
+    for item in store["items"].values():
+        if item.get("status") == "snoozed" and (item.get("snooze_until") or "") <= today:
+            item["status"] = OPEN
+            item.pop("snooze_until", None)
+    for note in (store.get("notes") or {}).values():
+        if note.get("state") == "snoozed" and (note.get("snooze_until") or "") <= today:
+            note["state"], note["snooze_until"] = OPEN, None
+
+
 def reviewable_items(store: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     """Open items the check may look at now: not reviewed within the cooldown (a shorter one for
     items due soon); due-soon first, then most recently seen, at most ``max_review_items``."""
+    wake_snoozed(store, now)
     settings = store["settings"]
     cooldown = timedelta(hours=float(settings["review_cooldown_hours"]))
     due_cooldown = timedelta(hours=float(settings["due_soon_cooldown_hours"]))
@@ -220,6 +233,7 @@ def record_sends(store: dict[str, Any], output_dir: Path,
     tz = _tz(store)
     touched = False
     seen = {s.get("run") for s in store["sends"]}
+    delivered = {" ".join(n.get("text", "").split()) for n in (store.get("notes") or {}).values()}
     for path in sorted((Path(output_dir) / job_id).glob("*.md")):
         if path.stem in seen:
             continue
@@ -228,8 +242,8 @@ def record_sends(store: dict[str, Any], output_dir: Path,
             answer = _archive_answer(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        if not answer:
-            continue
+        if not answer or " ".join(answer.split()) in delivered:
+            continue  # delivered into the Companion chat, which recorded its own sends
         topics = companion_interests.load_interests(store_dir)["interests"] if store_dir else {}
         refs = [r for r in dict.fromkeys(_REF_RE.findall(answer))
                 if r in store["items"] or r in topics]
