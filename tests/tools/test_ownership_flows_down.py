@@ -68,7 +68,7 @@ def _local_run(monkeypatch):
     import subprocess
 
     def run(script):
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
         return p.returncode, p.stdout
 
     monkeypatch.setattr(cp, "agent_run", lambda agent: run)
@@ -152,7 +152,7 @@ def test_command_probe_remembers_the_devices_home(env, monkeypatch):
     import subprocess
 
     def run(script):
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
         return p.returncode, p.stdout
 
     agent = _agent()
