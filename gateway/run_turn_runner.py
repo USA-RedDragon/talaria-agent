@@ -26,6 +26,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
+from gateway.response_filters import SilenceMarkerStreamHold, is_intentional_silence_response
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -367,14 +368,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         ]
         stream_delta_cb = None
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
+        # The consumer above holds a marker back from a chat adapter; the execution stream a viewer
+        # (the hub) reads is published here, so it holds the same way: a reply that is, or ends in,
+        # a silence marker is never painted live and then retracted.
+        self._silence_hold = SilenceMarkerStreamHold()
         if delta_sinks or self._approval_owner is not None:
             def stream_delta_cb(text: Optional[str]) -> None:
                 if not ctx._run_still_current():
                     return
                 delivered = bool(delta_sinks)
                 if text is not None:
-                    delivered = self._publish_execution("message.delta", {"text": text}) or delivered
+                    shown = self._silence_hold.feed(text)
+                    if shown:
+                        delivered = self._publish_execution("message.delta", {"text": shown}) or delivered
+                    else:
+                        delivered = True  # held back on purpose, not undelivered
                 elif local_viewer_route:
+                    self._release_silence_hold()
                     # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
                     # before tool lines); messaging routes only close their native stream.
                     self._publish_execution("message.delta", {"text": None})
@@ -388,7 +398,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise _NoStreamConsumer()
 
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
-            if not ctx._run_still_current():
+            if not ctx._run_still_current() or is_intentional_silence_response(text):
                 return
             unseen = False
             if local_viewer_route and not already_streamed and str(text or "").strip():
@@ -424,6 +434,19 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
         return stream_consumer, stream_delta_cb, interim_assistant_cb, want_interim_messages
 
+
+    def _release_silence_hold(self) -> None:
+        """Publish what the stream hold kept back that turned out to be reply text, then reset it.
+
+        A held bare marker releases nothing. Runs at a segment boundary and when the turn ends.
+        """
+        hold = getattr(self, "_silence_hold", None)
+        if hold is None:
+            return
+        rest = hold.finish()
+        self._silence_hold = SilenceMarkerStreamHold()
+        if rest and self._ctx._run_still_current():
+            self._publish_execution("message.delta", {"text": rest})
 
     # ── per-turn agent wiring ───────────────────────────────────────────────────────────────
 
@@ -1668,6 +1691,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 result = run_classic_cli_turn(self, lambda: self._run_conversation_with_approval(
                     agent, agent_history, observed_group_context, persist_msg, persist_ts))
         finally:
+            self._release_silence_hold()
             if local_sinks is not None:
                 from gateway import local_viewer_events
                 local_viewer_events.restore(agent, local_sinks)

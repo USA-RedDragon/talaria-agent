@@ -40,6 +40,10 @@ async def recover_failed_settlement(authority, row):
 def completion_payload(row, settled, response, captured):
     # ``status`` is the message.complete contract's TurnStatus: the Desktop
     # extends a Stopped bubble to the persisted partial only on 'interrupted'.
+    # A bare silence marker is no reply on any surface; a failed turn keeps its text (a diagnostic).
+    if settled['outcome'] == 'completed' and isinstance(response, str):
+        from tui_gateway.prompt_turn import _bot_mode_delivery_text
+        response = _bot_mode_delivery_text(response, successful=True)
     complete = {
         'text': response, 'content': response, 'admission_id': row['admission_id'],
         'outcome': 'cancelled' if settled['outcome'] == 'interrupted' else settled['outcome'],
