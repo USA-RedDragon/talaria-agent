@@ -123,10 +123,11 @@ class FetchContext:
     error: str = ""
 
 
-def http_get(url: str, *, timeout: float = 15.0, limit: int = 4_000_000) -> bytes:
+def http_get(url: str, *, headers: Optional[dict[str, str]] = None, timeout: float = 15.0,
+             limit: int = 4_000_000) -> bytes:
     """GET with the companion's generic User-Agent (never the user's address or email)."""
     import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read(limit)
 
@@ -265,7 +266,11 @@ def project_terms(interests: list[dict[str, Any]]) -> set[str]:
     """Names of the user's own projects and tools (folder basenames), for 'touches his projects'."""
     out = set()
     for interest in interests:
+        if interest.get("kind") == "work":
+            continue
         for folder in interest.get("folders") or []:
+            if "/Projects/" not in str(folder):
+                continue  # only his code projects, not downloads or notes folders
             name = Path(str(folder)).name.lower()
             if len(name) >= 4 and name not in _STOP:
                 out.add(name)
@@ -297,6 +302,9 @@ def rank(items: list[FeedItem], *, interests: list[dict[str, Any]], loops: list[
     feedback = feedback or {}
     muted = set(feedback.get("muted") or [])
     weights = feedback.get("weights") or {}
+    # Interest weights are on the interests pass's own scale (0.5 to 20+); rank on 0..1 relative to the strongest.
+    top = max((float(i.get("weight") or 0) for i in interests if i.get("status") in (None, "active")), default=1.0)
+    top = max(1.0, top)
     for item in items:
         text = f"{item.title} {item.text} {' '.join(item.topics)} {' '.join(item.entities)}"
         best, why = 0.0, ""
@@ -305,7 +313,8 @@ def rank(items: list[FeedItem], *, interests: list[dict[str, Any]], loops: list[
                 continue
             strength, hits = match_interest(text, interest)
             if strength >= STRONG:
-                value = strength * (0.5 + float(interest.get("weight") or 0.5))
+                rel = min(1.0, float(interest.get("weight") or 0.5) / top)
+                value = strength * (0.5 + rel)
                 if value > best:
                     best = value
                     why = f"matches your interest \"{interest.get('name')}\" ({', '.join(hits[:3])})"

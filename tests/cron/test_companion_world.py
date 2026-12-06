@@ -52,7 +52,7 @@ class Fixed(Adapter):
 def test_every_registered_adapter_has_a_name_and_fetch():
     names = [a.name for a in ADAPTERS]
     assert len(names) == len(set(names))
-    assert {"hn", "arxiv", "local_news", "loops", "homelab", "wire"} <= set(names)
+    assert {"hn", "arxiv", "local_news", "loops", "homelab", "wire", "github"} <= set(names)
     wire = next(a for a in ADAPTERS if a.name == "wire")
     assert wire.default_on is False
     on = {a.name for a in companion_feed.enabled_adapters({})}
@@ -263,3 +263,44 @@ def test_digest_sends_do_not_count_toward_the_daytime_cap(tmp_path):
     companion.save_store(d, store)
     out = companion.gate(d, NOW, feed_getter=lambda url: b"")
     assert "daily cap" not in out
+
+def test_github_reports_others_issues_ci_failures_and_spikes_but_not_his_own_or_bots():
+    from cron.companion_sources.github import GitHubAdapter
+    search = {"items": [
+        {"number": 1, "title": "Crash on start", "user": {"login": "alice"}, "html_url": "u1",
+         "repository_url": "https://api.github.com/repos/U/dmrgo", "created_at": "2026-12-07T08:00:00Z",
+         "updated_at": "2026-12-07T08:00:00Z"},
+        {"number": 2, "title": "Update dep", "user": {"login": "renovate[bot]"}, "pull_request": {},
+         "repository_url": "https://api.github.com/repos/U/dmrgo", "updated_at": "2026-12-07T08:00:00Z"},
+        {"number": 3, "title": "mine", "user": {"login": "U"},
+         "repository_url": "https://api.github.com/repos/U/dmrgo", "updated_at": "2026-12-07T08:00:00Z"}]}
+    repos = [{"name": "dmrgo", "stargazers_count": 40, "forks_count": 1, "pushed_at": "2026-12-06T00:00:00Z",
+              "default_branch": "main", "html_url": "h"},
+             {"name": "old", "fork": True, "stargazers_count": 0, "pushed_at": "2020-01-01"}]
+    runs = {"workflow_runs": [{"id": 9, "conclusion": "failure", "name": "CI", "actor": {"login": "U"}}]}
+
+    def get(url, headers=None):
+        if "/search/issues" in url:
+            assert "-author%3AU" in url
+            return json.dumps(search).encode()
+        if url.endswith("per_page=100"):
+            return json.dumps(repos).encode()
+        if "/actions/runs" in url:
+            return json.dumps(runs).encode()
+        raise OSError("not found")
+
+    ctx = FetchContext(now=NOW, cursor={"counts": {"dmrgo": [20, 1]}}, interests=[], loops=[],
+                       settings={"github_user": "U"}, store_dir=Path("."), http_get=get)
+    got = {i.kind: i for i in GitHubAdapter().fetch(ctx)}
+    assert set(got) == {"issue", "spike", "ci"}
+    assert "alice" in got["issue"].title and "+20 stars" in got["spike"].title
+    assert ctx.cursor["counts"]["dmrgo"] == [40, 1] and "since" in ctx.cursor
+
+
+def test_interest_weights_rank_relative_to_the_strongest():
+    big = [dict(i, weight=float(i["weight"]) * 20) for i in INTERESTS]
+    item = FeedItem(source="hn", id="1", title="DMRHub adds MMDVM hotspot support")
+    small = companion_feed.rank([item], interests=INTERESTS, loops=[])[0].score
+    scaled = companion_feed.rank([FeedItem(source="hn", id="1", title="DMRHub adds MMDVM hotspot support")],
+                                 interests=big, loops=[])[0].score
+    assert 0 < small <= scaled <= small * 1.2  # a 20x weight scale barely moves the score

@@ -1,0 +1,201 @@
+"""Activity on the user's GitHub repos that he would want and has not seen.
+
+- issues and PRs opened or updated by other people (never his own, never bots such as Renovate,
+  Dependabot PRs or his auto-commit app): one GitHub search request for all his repos;
+- star and fork spikes: today's counts against the last snapshot (one repo list request);
+- failing CI on the default branch of his recently pushed repos (latest run only);
+- Dependabot and code-scanning alerts (only with a token that may read them);
+- new releases of the direct dependencies his recent Go and Rust repos share.
+
+REST API with ``GITHUB_TOKEN`` (or ``settings.github_token_env``) when set; without one it reads
+public data only (60 requests an hour), so the adapter runs every 3 hours and caps its requests.
+The account is ``settings.github_user`` (default USA-RedDragon). Issue and PR text is data only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.parse
+from datetime import timedelta
+
+from cron.companion_feed import Adapter, FeedItem, FetchContext
+
+API = "https://api.github.com"
+DEFAULT_USER = "USA-RedDragon"
+MAX_CI_REPOS = 8
+MAX_DEP_CHECKS = 8
+STAR_SPIKE = 10  # new stars on one repo since the last snapshot
+FORK_SPIKE = 5
+
+
+def _is_bot(login: str) -> bool:
+    login = (login or "").lower()
+    return login.endswith("[bot]") or login in {"renovate", "renovate-bot", "dependabot"}
+
+
+class GitHubAdapter(Adapter):
+    name = "github"
+    every_hours = 3.0
+
+    def fetch(self, ctx: FetchContext) -> list[FeedItem]:
+        user = str(ctx.settings.get("github_user") or DEFAULT_USER)
+        token = os.environ.get(str(ctx.settings.get("github_token_env") or "GITHUB_TOKEN"), "")
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        def get(path: str):
+            url = path if path.startswith("http") else API + path
+            return json.loads(_get(ctx, url, headers))
+
+        out: list[FeedItem] = []
+        errors: list[str] = []
+        since = ctx.cursor.get("since") or (ctx.now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for step in (self._issues, self._repos, self._alerts, self._deps):
+            try:
+                out += step(ctx, get, user, since, bool(token))
+            except Exception as exc:  # one step failing (rate limit, no scope) keeps the others
+                errors.append(f"{step.__name__[1:]}: {exc}")
+        ctx.cursor["since"] = ctx.now.astimezone().strftime("%Y-%m-%dT%H:%M:%SZ")
+        if errors:
+            ctx.error = "; ".join(errors)[:300]
+        return out
+
+    def _issues(self, ctx, get, user, since, authed):
+        q = f"user:{user} -author:{user} updated:>={since[:19]}"
+        data = get("/search/issues?" + urllib.parse.urlencode({"q": q, "sort": "updated", "per_page": 30}))
+        out = []
+        for row in data.get("items") or []:
+            login = (row.get("user") or {}).get("login") or ""
+            if _is_bot(login) or login.lower() == user.lower():
+                continue
+            repo = (row.get("repository_url") or "").rsplit("/", 1)[-1]
+            kind = "pr" if row.get("pull_request") else "issue"
+            new = (row.get("created_at") or "") >= since[:19]
+            out.append(FeedItem(
+                source="github", id=f"{kind}:{repo}#{row.get('number')}@{(row.get('updated_at') or '')[:13]}",
+                kind=kind, title=f"{repo}: {'new ' if new else ''}{kind} by {login}: {row.get('title')}",
+                url=row.get("html_url") or "", time=row.get("updated_at") or "",
+                text=(row.get("body") or "")[:600], entities=[repo, login],
+                provenance=f"GitHub search: issues and PRs on {user}'s repos by others",
+                signals={"bonus": 3.0 if new else 2.0, "bonus_why": f"someone else's {kind} on your repo {repo}",
+                         "comments": row.get("comments")}))
+        return out
+
+    def _repos(self, ctx, get, user, since, authed):
+        repos = get(f"/users/{user}/repos?type=owner&sort=pushed&per_page=100")
+        prev = ctx.cursor.get("counts") or {}
+        counts, out = {}, []
+        recent = []
+        for r in repos:
+            if r.get("fork") or r.get("archived"):
+                continue
+            name = r["name"]
+            counts[name] = [int(r.get("stargazers_count") or 0), int(r.get("forks_count") or 0)]
+            if name in prev:
+                stars = counts[name][0] - prev[name][0]
+                forks = counts[name][1] - prev[name][1]
+                if stars >= STAR_SPIKE or forks >= FORK_SPIKE:
+                    out.append(FeedItem(
+                        source="github", id=f"spike:{name}@{ctx.now.date().isoformat()}", kind="spike",
+                        title=f"{name}: +{stars} stars, +{forks} forks since the last check",
+                        url=r.get("html_url") or "", time=ctx.now.isoformat(), entities=[name],
+                        provenance="GitHub repo counts", signals={"bonus": 3.0, "bonus_why": "attention spike on your repo"}))
+            if (r.get("pushed_at") or "") >= (ctx.now - timedelta(days=14)).strftime("%Y-%m-%d"):
+                recent.append(r)
+        ctx.cursor["counts"] = counts
+        ctx.cursor["recent"] = [r["name"] for r in recent][:20]
+        for r in recent[:MAX_CI_REPOS]:
+            branch = r.get("default_branch") or "main"
+            runs = get(f"/repos/{user}/{r['name']}/actions/runs?branch={branch}&per_page=1").get("workflow_runs") or []
+            if not runs:
+                continue
+            run = runs[0]
+            if run.get("conclusion") == "failure" and not _is_bot((run.get("actor") or {}).get("login", "")):
+                out.append(FeedItem(
+                    source="github", id=f"ci:{r['name']}:{run.get('id')}", kind="ci",
+                    title=f"{r['name']}: CI failing on {branch} ({run.get('name')})",
+                    url=run.get("html_url") or "", time=run.get("updated_at") or "", entities=[r["name"]],
+                    provenance="GitHub Actions, latest run on the default branch",
+                    signals={"bonus": 3.0, "bonus_why": f"CI red on {branch} of your repo"}))
+        return out
+
+    def _alerts(self, ctx, get, user, since, authed):
+        if not authed:
+            return []
+        out = []
+        for name in ctx.cursor.get("recent") or []:
+            try:
+                alerts = get(f"/repos/{user}/{name}/dependabot/alerts?state=open&per_page=10")
+            except Exception:
+                continue  # no scope or alerts off for this repo
+            for a in alerts:
+                adv = a.get("security_advisory") or {}
+                sev = (adv.get("severity") or "").lower()
+                if sev not in ("high", "critical"):
+                    continue
+                pkg = ((a.get("dependency") or {}).get("package") or {}).get("name") or "?"
+                out.append(FeedItem(
+                    source="github", id=f"alert:{name}:{a.get('number')}", kind="alert",
+                    title=f"{name}: {sev} Dependabot alert in {pkg}: {adv.get('summary')}",
+                    url=a.get("html_url") or "", time=a.get("created_at") or "", entities=[name, pkg],
+                    provenance="GitHub Dependabot alerts", urgent=sev == "critical",
+                    signals={"bonus": 4.0, "bonus_why": f"{sev} security alert on your repo"}))
+        return out
+
+    def _deps(self, ctx, get, user, since, authed):
+        """Direct GitHub-hosted Go modules shared by two or more of his recent repos (raw go.mod,
+        which costs no API quota), then the latest release of a few each run, rotating."""
+        seen = ctx.cursor.get("dep_tags") or {}
+        if not ctx.cursor.get("deps") or ctx.cursor.get("deps_at", "") < (ctx.now - timedelta(days=7)).isoformat():
+            uses: dict[str, int] = {}
+            for name in (ctx.cursor.get("recent") or [])[:12]:
+                try:
+                    text = ctx.http_get(f"https://raw.githubusercontent.com/{user}/{name}/HEAD/go.mod").decode()
+                except Exception:
+                    continue
+                for mod in set(re.findall(r"^\s*(?:require\s+)?(github\.com/[\w.-]+/[\w.-]+)\s+v[\w.+-]+\s*$",
+                                          text, re.MULTILINE)):
+                    if "// indirect" in text.split(mod, 1)[1].split("\n", 1)[0]:
+                        continue
+                    if mod.split("/")[1].lower() != user.lower():
+                        uses[mod] = uses.get(mod, 0) + 1
+            ctx.cursor["deps"] = sorted(m for m, n in uses.items() if n >= 2)
+            ctx.cursor["deps_at"] = ctx.now.isoformat()
+        deps = ctx.cursor["deps"]
+        if not deps:
+            return []
+        start = int(ctx.cursor.get("dep_pos") or 0) % len(deps)
+        batch = (deps[start:] + deps[:start])[:MAX_DEP_CHECKS]
+        ctx.cursor["dep_pos"] = start + len(batch)
+        out = []
+        for mod in batch:
+            owner_repo = "/".join(mod.split("/")[1:3])
+            try:
+                rel = get(f"/repos/{owner_repo}/releases/latest")
+            except Exception:
+                continue
+            tag = rel.get("tag_name") or ""
+            if tag and mod in seen and seen[mod] != tag:
+                out.append(FeedItem(
+                    source="github", id=f"dep:{owner_repo}@{tag}", kind="release",
+                    title=f"{owner_repo} {tag} released (a direct dependency of several of your repos)",
+                    url=rel.get("html_url") or "", time=rel.get("published_at") or "",
+                    text=(rel.get("body") or "")[:600], entities=[owner_repo],
+                    provenance="GitHub releases of your shared Go dependencies",
+                    signals={"bonus": 1.5, "bonus_why": "release of a dependency you use"}))
+            if tag:
+                seen[mod] = tag
+        ctx.cursor["dep_tags"] = seen
+        return out
+
+
+def _get(ctx: FetchContext, url: str, headers: dict) -> bytes:
+    """GET with headers through the context's getter when it takes them (tests), else urllib."""
+    try:
+        return ctx.http_get(url, headers=headers)  # type: ignore[call-arg]
+    except TypeError:
+        return ctx.http_get(url)
+
