@@ -234,8 +234,9 @@ def _matching_permanent_allowlist_entry(command: str) -> str | None:
     ``recursive delete``; manual entries are command text, possibly with
     shell-style wildcards like ``podman *``."""
     from tools import approval as _a
+    from tools.approval_context import strict_approvals_active
     command = (command or "").strip()
-    if not command or _has_allowlist_shell_operator(command):
+    if not command or _has_allowlist_shell_operator(command) or strict_approvals_active():
         return None
     with _a._lock:
         patterns = tuple(_a._permanent_set())

@@ -34,6 +34,8 @@ def add_session_usage(agent: Any, usage: Any, *, prompt_tokens: int, completion_
     agent.session_cache_read_tokens += usage.cache_read_tokens
     agent.session_cache_write_tokens += usage.cache_write_tokens
     agent.session_reasoning_tokens += usage.reasoning_tokens
+    from cron.run_budget import charge_usage
+    charge_usage(usage, completion_tokens)
 
 
 def agent_session_source(agent: Any) -> str:

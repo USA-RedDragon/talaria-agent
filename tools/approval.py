@@ -479,7 +479,9 @@ def is_current_session_yolo_enabled() -> bool:
 
 def _yolo_active() -> bool:
     """CLI ``--yolo`` (process-scoped, frozen at import) or gateway ``/yolo``
-    (session-scoped). Hardline / deny-rule floors run BEFORE this everywhere."""
+    (session-scoped). Hardline / deny-rule floors run BEFORE this everywhere. Never in a strict run."""
+    if approval_context.strict_approvals_active():
+        return False
     if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
         return True
     from gateway.session_finite import unattended_turn
@@ -543,6 +545,8 @@ def _approval_scope(session_key: str, pattern_key: str) -> str | None:
     may approve that finding, once, so a hand-edited command_allowlist or session entry is ignored."""
     if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
         return None
+    if approval_context.strict_approvals_active() and not approval_context.strict_keeps(pattern_key):
+        return None  # a strict run (the companion) never uses standing grants for side effects
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
         permanent = _permanent_set()
@@ -563,6 +567,8 @@ def _is_permanently_approved(pattern_key: str) -> bool:
     """Permanent approval only, with compatibility for migrated pattern keys (never the
     scan-incomplete key, see :func:`_approval_scope`)."""
     if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
+        return False
+    if approval_context.strict_approvals_active() and not approval_context.strict_keeps(pattern_key):
         return False
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
@@ -701,7 +707,10 @@ def save_permanent_allowlist(patterns: set):
 def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
-    sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
+    sub-expression only — hardline blocklist / permanent allowlist are the caller's job. Never in a
+    strict run (``approvals: strict`` cron jobs)."""
+    if approval_context.strict_approvals_active():
+        return False
     return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
 
 

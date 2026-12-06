@@ -809,6 +809,11 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
     ``(args, None)`` to proceed (args possibly plugin-modified), or
     ``(args, (result, error_type, error_message))`` when blocked.
     """
+    # A cron job's run budget (cron/run_budget.py): spent tokens/time or a tool's count refuse the call.
+    from cron.run_budget import check_tool as _budget_check
+    budget_message = _budget_check(function_name)
+    if budget_message is not None:
+        return function_args, (tool_error(budget_message), "run_budget", budget_message)
     # pre_tool_call fires exactly once per execution: one invoke_hook pass yields
     # both the block message and modified args. skip=True: caller already fired it.
     if not skip_pre_tool_call_hook:

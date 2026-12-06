@@ -2345,6 +2345,11 @@ class _CronRunScope:
         self._non_dispatcher_token = None
         self._spend_token = None
         self._approval_key_token = None
+        self._strict = job.get("approvals") == "strict"
+        self._strict_token = None
+        self._budget = job.get("budget") if isinstance(job.get("budget"), dict) else None
+        self._budget_token = None
+        self._budget_job_id = job_id
 
     def enter(self) -> None:
         # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
@@ -2363,6 +2368,13 @@ class _CronRunScope:
         # that records state by that key (a plugin's working directory) wrote over the chat's own.
         from tools.approval_context import set_current_session_key
         self._approval_key_token = set_current_session_key(self.task_id)
+        if self._strict:
+            # ``approvals: strict`` (the companion's jobs): standing grants for side effects do not count.
+            from tools.approval_context import enter_strict_approvals
+            self._strict_token = enter_strict_approvals()
+        if self._budget:
+            from cron.run_budget import bind
+            self._budget_token = bind(self._budget, self._budget_job_id)
 
     def exit(self) -> None:
         from gateway.session_context import clear_session_vars
@@ -2380,6 +2392,14 @@ class _CronRunScope:
         if self._approval_key_token is not None:
             from tools.approval_context import reset_current_session_key
             reset_current_session_key(self._approval_key_token)
+        if self._strict_token is not None:
+            from tools.approval_context import exit_strict_approvals
+            exit_strict_approvals(self._strict_token)
+            self._strict_token = None
+        if self._budget_token is not None:
+            from cron.run_budget import unbind
+            unbind(self._budget_token)
+            self._budget_token = None
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
 

@@ -35,6 +35,34 @@ _approval_session_id: contextvars.ContextVar[str] = _ctx("approval_session_id")
 _hermes_interactive_ctx: contextvars.ContextVar[str | None] = _ctx("hermes_interactive", None)
 
 
+# A strict run (a cron job with ``approvals: strict``, the proactive companion's jobs): the user's standing
+# grants for side effects do not count, nor do yolo, ``approvals.mode: off`` or an unattended approve mode.
+# Only the read-only grants in ``STRICT_KEPT_PREFIXES`` still apply. The run reads; anything else becomes
+# a proposal the user approves later in a chat. None or "" = not strict.
+_strict_approvals: contextvars.ContextVar[str] = _ctx("strict_approvals")
+
+# Grants that only read: opening a site the user allowed, and using the computer the user picked for a job.
+STRICT_KEPT_PREFIXES = ("plugin_rule:browser:visit:", "plugin_rule:browser:job-device:")
+
+
+def strict_approvals_active() -> bool:
+    """True inside a strict run (see ``_strict_approvals``)."""
+    return bool(_strict_approvals.get())
+
+
+def enter_strict_approvals(reason: str = "strict") -> contextvars.Token:
+    return _strict_approvals.set(reason or "strict")
+
+
+def exit_strict_approvals(token: contextvars.Token) -> None:
+    _strict_approvals.reset(token)
+
+
+def strict_keeps(pattern_key: str) -> bool:
+    """Whether a standing grant for ``pattern_key`` still counts in a strict run (read-only grants)."""
+    return isinstance(pattern_key, str) and pattern_key.startswith(STRICT_KEPT_PREFIXES)
+
+
 def set_hermes_interactive_context(interactive: bool) -> contextvars.Token:
     """Bind interactive mode for the current context instead of mutating os.environ."""
     return _hermes_interactive_ctx.set("1" if interactive else "")
@@ -367,7 +395,13 @@ def approval_timeout_notice_kwargs() -> dict:
 
 
 def _binary_approval_mode(key: str) -> str:
-    """Read ``approvals.<key>`` as 'approve' or 'deny' (default deny)."""
+    """Read ``approvals.<key>`` as 'approve' or 'deny' (default deny); always 'deny' in a strict run."""
+    if strict_approvals_active():
+        return "deny"
+    return _binary_approval_mode_raw(key)
+
+
+def _binary_approval_mode_raw(key: str) -> str:
     try:
         from hermes_cli.config import load_config_readonly
         mode = str(cfg_get(load_config_readonly(), "approvals", key, default="deny")).lower().strip()

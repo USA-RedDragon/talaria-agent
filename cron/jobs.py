@@ -1719,6 +1719,24 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
+def _normalize_budget(value: Any) -> Optional[dict[str, Any]]:
+    """``budget``: a per-run cap {tokens, seconds, tools: {name: count}} (cron/run_budget.py)."""
+    from cron.run_budget import normalize
+    return normalize(value)
+
+
+def normalize_approvals(value: Any) -> Optional[str]:
+    """``approvals``: None (the profile's approval policy) or ``"strict"``: inside the job's runs the
+    user's standing grants for side effects, yolo and an unattended approve mode do not count; only
+    read-only grants (opening an allowed site, the job's computer) do (see tools.approval_context)."""
+    if value in (None, "", False):
+        return None
+    text = str(value).strip().lower()
+    if text != "strict":
+        raise ValueError("approvals must be 'strict' or empty (the profile's approval policy).")
+    return text
+
+
 def _normalize_wake(value: Any) -> Optional[bool]:
     """``wake``: True starts a turn in the chat a result is delivered to, False leaves the result as a
     note there, None = the default (``job_wakes``)."""
@@ -1759,6 +1777,8 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "retry_transient": _normalize_retry_transient,
     "wrap_response": normalize_wrap_response,
     "wake": _normalize_wake,
+    "approvals": normalize_approvals,
+    "budget": _normalize_budget,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1776,6 +1796,8 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "retry_transient": _normalize_retry_transient,
     "wrap_response": normalize_wrap_response,
     "wake": _normalize_wake,
+    "approvals": normalize_approvals,
+    "budget": _normalize_budget,
 }
 
 
@@ -1833,6 +1855,8 @@ def create_job(
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
     retry_transient: Optional[bool] = None,
+    approvals: Optional[str] = None,
+    budget: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1939,7 +1963,8 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]), ("wake", f["wake"]),
-        ("retry_transient", f["retry_transient"]),
+        ("retry_transient", f["retry_transient"]), ("approvals", f["approvals"]),
+        ("budget", f["budget"]),
     ):
         if value is not None:
             job[key] = value
