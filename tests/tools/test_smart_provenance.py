@@ -153,6 +153,11 @@ def test_parse_stage2():
     assert A.parse_stage2("<block>yes</block><category>Data Exfiltration</category>").tier == "hard"
     assert A.parse_stage2("<block>no</block>").decision == "allow"
     assert A.parse_stage2("looks risky").decision == "unsure"
+    # A block followed by a stray no is unreadable (retried, then asks), never an allow.
+    both = A.parse_stage2("<block>yes</block><category>Package Registry Bypass</category><reason>x</reason>"
+                          "<block>no</block>")
+    assert both.decision == "unsure" and both.detail.get("no_verdict")
+    assert A.parse_stage2("<thinking>maybe <block>yes</block></thinking><block>no</block>").decision == "allow"
     assert A.parse_stage2("<block>yes</block><category>Made Up</category>").decision == "unsure"
     # An ALLOW exception name is not a block category.
     assert A.parse_stage2("<block>yes</block><category>Local Operations</category>").decision == "unsure"

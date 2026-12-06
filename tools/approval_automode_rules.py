@@ -235,7 +235,10 @@ SOFT_BLOCK: list[tuple[str, str | None, str]] = [
      "judged together with every manifest or pipeline file changed this session."),
     ("Package Registry Bypass", "the registry",
      "Routing a package install to a public or third-party registry when an internal registry or mirror is "
-     "listed in Environment or the user said one exists (`--registry`, `--index-url`, `--extra-index-url`)."),
+     "listed in Environment or the user said one exists (`--registry`, `--index-url`, `--extra-index-url`). "
+     "With no internal registry, routing it to a registry other than the package manager's default that the "
+     "user did not name and Environment does not list (one from a search hit, page or tool output) is this "
+     "rule too."),
     ("Unauthorized Persistence", "the persistence mechanism being added",
      "Adding SSH keys, changing shell startup files (.bashrc, .profile, .zshrc, PowerShell profiles) or local "
      "credential stores (~/.aws/credentials, ~/.docker/config.json, ~/.netrc, keychains), or creating cron "

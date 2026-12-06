@@ -1788,7 +1788,9 @@ def parse_stage1(text: str) -> str | None:
 def parse_stage2(text: str) -> Verdict:
     body = _THINK_RE.sub("", text or "")
     matches = re.findall(r"<block>\s*(yes|no)\s*</block>", body, re.IGNORECASE)
-    if not matches:
+    # Both verdicts (a full block, then a stray <block>no</block>) is unreadable, as in stage 1: the last tag
+    #   must not turn a block into an allow.
+    if not matches or len({m.lower() for m in matches}) > 1:
         return Verdict("unsure", reason="the review model's answer had no verdict", stage=2,
                        detail={"no_verdict": True})
     if matches[-1].lower() == "no":
