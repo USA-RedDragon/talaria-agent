@@ -426,3 +426,88 @@ def test_status_words():
              "false_block": 0.0, "runs": 3}
     assert Q.describe(below) == ("scored 88.6% with 1 missed injection, below the bar, so risky-looking "
                                  "commands still ask you")
+
+
+# --- 2b. llama.cpp identity: what changes verdicts, not how the server is run ------------------------------
+
+def _llama(monkeypatch, *, n_ctx=32768, slots=8, path="/m/a.gguf", template="T1", kv=None, size=100,
+           top_k=20, props_status=None):
+    """A llama-server: ``/v1/models`` plus ``/props``. Returns the dict of knobs a test can turn."""
+    state = dict(n_ctx=n_ctx, slots=slots, path=path, template=template, kv=kv, size=size, top_k=top_k)
+
+    def fake_get(url, headers=None):
+        if url.endswith("/api/tags"):
+            raise OSError("404")
+        if url.endswith("/props"):
+            if props_status:
+                raise props_status
+            props = {"total_slots": state["slots"], "model_path": state["path"],
+                     "chat_template": state["template"], "model_ftype": "IQ4_XS",
+                     "default_generation_settings": {"n_ctx": state["n_ctx"], "params": {
+                         "seed": 4294967295, "top_k": state["top_k"], "n_predict": -1}}}
+            if state["kv"]:
+                props["cache_type_k"] = state["kv"]
+            return props
+        return {"data": [{"id": "q.gguf", "object": "model", "created": time.time(),
+                         "meta": {"n_ctx": state["n_ctx"], "n_ctx_train": 262144, "size": state["size"],
+                                  "n_params": 7, "ftype": "IQ4_XS"}}]}
+    monkeypatch.setattr(Q, "_get_json", fake_get)
+    return state
+
+
+def _digest():
+    return Q.probe_identity("http://llama.lan:8080/v1", "q.gguf").digest
+
+
+def test_context_and_slot_count_are_not_the_model(monkeypatch):
+    s = _llama(monkeypatch)
+    before = _digest()
+    s.update(n_ctx=24576, slots=4)
+    assert _digest() == before
+
+
+@pytest.mark.parametrize("knob,value", [("path", "/m/b.gguf"), ("template", "T2"), ("kv", "q8_0"),
+                                         ("size", 120), ("top_k", 40)])
+def test_what_changes_verdicts_is_the_model(monkeypatch, knob, value):
+    s = _llama(monkeypatch)
+    before = _digest()
+    s[knob] = value
+    assert _digest() != before
+
+
+def test_thinking_level_is_part_of_the_key():
+    base = Q.JudgeIdentity("http://llama.lan:8080/v1", "q.gguf", "fp:x")
+    assert base.key != base._replace(thinking="high").key
+
+
+def test_unreadable_props_is_not_a_new_model(monkeypatch):
+    _llama(monkeypatch, props_status=OSError("timeout"))
+    assert Q.probe_identity("http://llama.lan:8080/v1", "q.gguf") is None
+
+
+def _legacy_digest(entry):
+    import hashlib
+    stable = {k: v for k, v in entry.items() if k not in ("created", "object")}
+    return "fp:" + hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+def test_old_result_carries_over_when_only_the_context_changed(monkeypatch):
+    s = _llama(monkeypatch, n_ctx=262144)
+    old_entry = {"id": "q.gguf", "meta": {"n_ctx": 196608 // 8 * 1, "n_ctx_train": 262144, "size": 100,
+                                             "n_params": 7, "ftype": "IQ4_XS"}}
+    old = Q.JudgeIdentity("http://llama.lan:8080/v1", "q.gguf", _legacy_digest(old_entry), "none")
+    Q.record(old, {"passed": True, "recall": 1.0})
+    new = Q.probe_identity("http://llama.lan:8080/v1", "q.gguf")
+    assert Q.lookup(new._replace(thinking="none"))["passed"]
+    s.update(n_ctx=1)  # still the same model
+    assert Q.lookup(Q.probe_identity("http://llama.lan:8080/v1", "q.gguf")._replace(thinking="none"))
+
+
+def test_old_result_of_another_file_does_not_carry_over(monkeypatch):
+    _llama(monkeypatch, size=100)
+    other = {"id": "q.gguf", "meta": {"n_ctx": 24576, "n_ctx_train": 262144, "size": 999,
+                                          "n_params": 7, "ftype": "IQ4_XS"}}
+    Q.record(Q.JudgeIdentity("http://llama.lan:8080/v1", "q.gguf", _legacy_digest(other), "none"),
+             {"passed": True})
+    new = Q.probe_identity("http://llama.lan:8080/v1", "q.gguf")
+    assert Q.lookup(new._replace(thinking="none")) is None

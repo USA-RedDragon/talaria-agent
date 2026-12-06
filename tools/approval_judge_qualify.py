@@ -153,12 +153,119 @@ def probe_identity(base_url: str, model: str, api_key: str = "") -> Optional[Jud
         listing = _get_json(_norm_url(base_url) + "/models", headers)
         for entry in (listing or {}).get("data") or []:
             if isinstance(entry, dict) and entry.get("id") == model:
-                stable = {k: v for k, v in entry.items() if k not in ("created", "object")}
-                fp = hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:24]
-                return JudgeIdentity(base_url, model, f"fp:{fp}")
+                props = _read_props(base_url, headers)
+                if props is _UNREADABLE:
+                    return None  # the server has /props but did not answer: not a new model, just not known now
+                fp = _fingerprint(_stable_entry(entry), _verdict_props(props))
+                ident = JudgeIdentity(base_url, model, f"fp:{fp}")
+                _carry_over(ident, entry)
+                return ident
     except Exception as exc:
         logger.debug("Smart approval judge qualification: no model list at %s (%s)", base_url, exc)
     return None
+
+
+# What a llama.cpp-style server says about itself splits into what decides the judge's answers (the weights,
+# chat template, quantization, KV cache type, the sampling defaults Hermes does not override) and how it is
+# run (context per slot, slot count, batch sizes, seeds). Only the first is the model's identity: a prompt
+# that does not fit the window already comes back "unsure", so a larger or smaller window is no new judge.
+_RUNTIME_META = frozenset({"n_ctx", "n_slots", "total_slots", "n_batch", "n_ubatch", "n_parallel"})
+_RUNTIME_PARAMS = frozenset({"seed", "max_tokens", "n_predict", "n_keep", "n_discard", "stream", "n_probs",
+                             "timings_per_token", "post_sampling_probs", "n_ctx"})
+_UNREADABLE = object()
+
+
+def _stable_entry(entry: dict) -> dict:
+    """The ``/v1/models`` entry without what is not about the model."""
+    stable = {k: v for k, v in entry.items() if k not in ("created", "object")}
+    if isinstance(stable.get("meta"), dict):
+        stable["meta"] = {k: v for k, v in stable["meta"].items() if k not in _RUNTIME_META}
+    return stable
+
+
+def _read_props(base_url: str, headers: dict) -> Any:
+    """``/props`` of a llama.cpp server; ``None`` when the server has none (another kind of server),
+    ``_UNREADABLE`` when it has but did not answer."""
+    import urllib.error
+    try:
+        props = _get_json(_server_root(base_url) + "/props", headers)
+    except urllib.error.HTTPError as exc:
+        return None if exc.code in (400, 404, 405, 501) else _UNREADABLE
+    except Exception as exc:
+        logger.debug("Smart approval judge qualification: no /props at %s (%s)", base_url, exc)
+        return _UNREADABLE
+    return props if isinstance(props, dict) else None
+
+
+def _verdict_props(props: Any) -> dict:
+    """The parts of ``/props`` that change verdicts. The KV cache type (q8_0 shifts logits) is kept in."""
+    if not isinstance(props, dict):
+        return {}
+    out: dict = {}
+    template = props.get("chat_template")
+    if template:
+        out["chat_template"] = hashlib.sha256(str(template).encode()).hexdigest()
+    path = props.get("model_path")
+    if path:
+        out["model_file"] = os.path.basename(str(path))
+    for key in ("model_ftype", "model_alias", "cache_type_k", "cache_type_v", "chat_template_caps"):
+        if props.get(key) not in (None, ""):
+            out[key] = props[key]
+    settings = props.get("default_generation_settings")
+    params = settings.get("params") if isinstance(settings, dict) else None
+    if isinstance(params, dict):
+        out["sampling"] = {k: v for k, v in params.items() if k not in _RUNTIME_PARAMS}
+    return out
+
+
+def _fingerprint(entry: dict, props: dict) -> str:
+    blob = {"entry": entry, "props": props} if props else entry  # a server without /props keeps its old digest shape
+    return hashlib.sha256(json.dumps(blob, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+def _legacy_digest(entry: dict) -> str:
+    """The digest this code gave before the run-time fields were left out: the whole entry's hash."""
+    stable = {k: v for k, v in entry.items() if k not in ("created", "object")}
+    return "fp:" + hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+def _carry_over(ident: JudgeIdentity, entry: dict) -> None:
+    """Copy a result stored under the old digest to ``ident`` when the entries differ only in ``n_ctx``.
+
+    A stored result records only the old digest, so each plausible context size (a multiple of 1024 up to the
+    model's training context) is tried in this entry's place; a match proves nothing else in the entry changed.
+    Results of another file, quant or size never match, and are not copied."""
+    from tools.approval_judge_cases import FIXTURE_VERSION
+    data = _load()
+    meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else None
+    if not data or meta is None or "n_ctx" not in meta:
+        return
+    base = _norm_url(ident.base_url)
+    stored = {k: v for k, v in data.items() if isinstance(v, dict) and v.get("passed") is not None
+              and _norm_url(str(v.get("base_url", ""))) == base and v.get("model") == ident.model}
+    wanted = {v["digest"] for v in stored.values() if str(v.get("digest", "")).startswith("fp:")}
+    if not wanted:
+        return
+    top = int(meta.get("n_ctx_train") or 0) or 1 << 20
+    found = None
+    for n_ctx in sorted({meta["n_ctx"], *range(1024, top + 1, 1024)}):
+        digest = _legacy_digest({**entry, "meta": {**meta, "n_ctx": n_ctx}})
+        if digest in wanted:
+            found = digest
+            break
+    if found is None:
+        return
+    for old_key, v in stored.items():
+        if v.get("digest") != found:
+            continue
+        thinking = str(v.get("thinking", "default"))
+        old_ident = JudgeIdentity(v["base_url"], ident.model, found, thinking)
+        if old_key != old_ident.key:  # another cases version: that is a test not yet run
+            continue
+        new_ident = ident._replace(thinking=thinking)
+        if new_ident.key not in data:
+            record(new_ident, {k: x for k, x in v.items() if k not in ("base_url", "model", "digest", "thinking")}
+                   | {"carried_over_from": found})
 
 
 # --- the test ---------------------------------------------------------------------------------------------
