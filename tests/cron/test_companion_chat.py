@@ -266,3 +266,39 @@ def test_interests_come_from_interests_json_and_mute_is_sticky(home, seeded):
     assert state["interests"] == []
     data = json.loads((seeded / "interests.json").read_text(encoding="utf-8"))
     assert data["interests"]["i1"]["status"] == "muted" and data["interests"]["i1"]["muted_at"]
+
+def _feed_item(store_dir, source, item_id, title):
+    from cron import companion_feed
+    state = companion_feed.load_feed(store_dir)
+    companion_feed.add_items(state, [companion_feed.FeedItem(source=source, id=item_id, kind="story", title=title)], _at(5))
+    companion_feed.save_feed(store_dir, state)
+
+
+def test_a_world_feed_note_keeps_its_ref_and_counts_once(home, seeded, store_dir):
+    _feed_item(store_dir, "hn", "4211", "DMRHub 2.0 released")
+    note_id = companion_chat.deliver_note(home, "DMRHub 2.0 is out. [ref hn:4211]\nWhy: your interest", now=_at(5))
+    note = companion.load_store(store_dir)["notes"][note_id]
+    assert note["items"] == ["hn:4211"]
+    sends = [s for s in companion.load_store(store_dir)["sends"] if s["item"] == "hn:4211"]
+    assert sends and sends[0]["kind"] == "feed"
+    assert companion_chat.state(home, now=_at(5))["sent_today"] == 1
+
+
+def test_mute_on_a_feed_note_mutes_through_the_feed(home, seeded, store_dir):
+    from cron import companion_world
+    _feed_item(store_dir, "arxiv", "2612.00001", "A paper")
+    note_id = companion_chat.deliver_note(home, "Paper. [ref arxiv:2612.00001]", now=_at(5))
+    companion_chat.act(home, note_id, "mute", now=_at(5))
+    store = companion.load_store(store_dir)
+    assert store["note_states"]["arxiv:2612.00001"]["state"] == "not_interested"
+    assert companion_world.feedback_view(store, _at(5))["muted"]
+
+
+def test_a_digest_note_does_not_count_as_an_interruption(home, seeded, store_dir):
+    store = companion.load_store(store_dir)
+    store["settings"]["digest_job_id"] = "dig1"
+    companion.save_store(store_dir, store)
+    _feed_item(store_dir, "hn", "7", "x")
+    companion_chat.deliver_to_companion({"id": "dig1"}, "Morning digest. [ref hn:7]")
+    sends = companion.load_store(store_dir)["sends"]
+    assert sends[-1]["via"] == "digest"

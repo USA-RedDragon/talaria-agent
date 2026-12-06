@@ -29,9 +29,11 @@ COMPANION_PLATFORM = "companion"
 OPEN_LOOP_KINDS = ("thread", "open_loop")
 MAX_TITLE = 60
 
-_REF_TAG = re.compile(r"[ \t]*\[ref ([A-Za-z0-9_-]+)\]")
+_REF_TAG = re.compile(r"[ \t]*\[ref ([A-Za-z0-9_:./@-]+?)\]")
 _WHY = re.compile(r"^\s*why:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 _ACTIONS = {"done": "handled", "snooze": "snoozed", "mute": "muted", "undo": "open"}
+# A note's action on a world-feed ref (hn:…, arxiv:…, agent:…): the feed's own feedback.
+_FEED_FEEDBACK = {"done": "done", "snooze": "snooze", "mute": "not_interested", "undo": "renew"}
 _NOTE_STATES = {"done": "done", "snooze": "snoozed", "mute": "muted", "undo": "open"}
 
 
@@ -81,7 +83,7 @@ def deliver_to_companion(job: dict, text: str, *, for_failure: bool = False) -> 
     if for_failure:
         return []
     try:
-        deliver_note(get_hermes_home(), text)
+        deliver_note(get_hermes_home(), text, job_id=str(job.get("id") or ""))
     except Exception as exc:  # health: allow BLE001 -- the delivery lane reports every failure as its error
         return [f"companion delivery failed: {exc}"]
     return []
@@ -111,14 +113,18 @@ def _why(visible: str, refs: list[str], store: dict[str, Any], interests: dict[s
 
 
 def _record_send(store: dict[str, Any], interests: dict[str, Any], ref: str, at: datetime, run: str,
-                 text: str) -> bool:
+                 text: str, via: str = "") -> bool:
+    extra = {"via": via} if via else {}
     if ref in store["items"]:
-        store["sends"].append({"item": ref, "at": at.isoformat(), "run": run})
+        store["sends"].append({"item": ref, "at": at.isoformat(), "run": run, **extra})
         store["items"][ref]["last_sent"] = at.isoformat()
         return True
     if ref in interests["interests"]:
-        store["sends"].append({"item": ref, "kind": "interest", "at": at.isoformat(), "run": run})
+        store["sends"].append({"item": ref, "kind": "interest", "at": at.isoformat(), "run": run, **extra})
         companion_interests.note_sent(interests["interests"][ref], at, text)
+        return True
+    if ":" in ref:  # a world-feed item (cron/companion_feed.py)
+        store["sends"].append({"item": ref, "kind": "feed", "at": at.isoformat(), "run": run, **extra})
         return True
     return False
 
@@ -140,7 +146,7 @@ def _note_row(visible: str, metadata: dict[str, Any]) -> Any:
                       display_metadata={"companion": metadata, authorship.AUTHORSHIP: authorship.injected(authorship.CRON)})
 
 
-def deliver_note(home: Path, text: str, *, now: Optional[datetime] = None) -> Optional[str]:
+def deliver_note(home: Path, text: str, *, now: Optional[datetime] = None, job_id: str = "") -> Optional[str]:
     """Append one note to the Companion chat and record it in the store; returns the note id, or None
     for blank text. Starts no turn: the row is written straight to the session store, and the chat is
     marked unread."""
@@ -151,8 +157,11 @@ def deliver_note(home: Path, text: str, *, now: Optional[datetime] = None) -> Op
         store = companion.load_store(store_dir)
         interests = companion_interests.load_interests(store_dir)
         at = _now(store, now)
+        feed_refs = companion._feed_refs(store_dir)
+        via = "digest" if job_id and job_id == store["settings"].get("digest_job_id") else ""
         refs = [r for r in dict.fromkeys(companion._REF_RE.findall(text))
-                if r in store["items"] or r in interests["interests"]]
+                if r in store["items"] or r in interests["interests"] or r in feed_refs
+                or any(p.get("id") == r for p in store.get("proposals") or [])]
         visible = _visible(text)
         note_id = uuid.uuid4().hex
         metadata = {"note_id": note_id, "items": refs, "why": _why(visible, refs, store, interests)}
@@ -162,8 +171,10 @@ def deliver_note(home: Path, text: str, *, now: Optional[datetime] = None) -> Op
             persistence.sessions.set_read(SESSION_ID, False)
         _notes(store)[note_id] = {"items": refs, "text": text.strip(), "at": at.isoformat(), "state": "open",
                                   "snooze_until": None, "chat_id": None}
+        if via:
+            _notes(store)[note_id]["via"] = via
         for ref in refs:
-            _record_send(store, interests, ref, at, f"note:{note_id}", text)
+            _record_send(store, interests, ref, at, f"note:{note_id}", text, via)
         companion.save_store(store_dir, store)
         if any(r in interests["interests"] for r in refs):
             companion_interests.save_interests(store_dir, interests)
@@ -227,7 +238,9 @@ def state(home: Path, *, now: Optional[datetime] = None) -> dict[str, Any]:
     now = _now(store, now)
     settings = store["settings"]
     threads, names = _threads(store), _interest_names(store, interests)
-    sent_today = sum(1 for s in store["sends"] if companion._parse(s["at"]).astimezone(now.tzinfo).date() == now.date())
+    # Interruptions today: one per daytime note (a note naming several items counts once; the digest not at all).
+    sent_today = len({s.get("run") or s["at"] for s in store["sends"] if s.get("via") != "digest"
+                      and companion._parse(s["at"]).astimezone(now.tzinfo).date() == now.date()})
     return {
         "notes": {nid: _note_view(note) for nid, note in _notes(store).items()},
         "threads": threads, "interests": names, "quiet": list(store.get("quiet") or []),
@@ -312,6 +325,11 @@ def act(home: Path, note_id: str, action: str, *, until: Optional[str] = None,
                 _set_item(store["items"][ref], action, until_day, topic, now.isoformat())
             elif ref in interests["interests"]:
                 _set_interest(interests["interests"][ref], action, until_day, topic, now.isoformat())
+            elif ":" in ref and action in _FEED_FEEDBACK:
+                from cron import companion_world
+                companion_world.apply_feedback(
+                    store, ref, _FEED_FEEDBACK[action], now,
+                    until=until_day.isoformat() if until_day else None, store_dir=store_dir)
         quiet = store.setdefault("quiet", [])
         if action == "mute" and topic and topic not in quiet:
             quiet.append(topic)
