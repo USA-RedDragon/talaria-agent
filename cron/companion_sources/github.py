@@ -7,15 +7,16 @@
 - Dependabot and code-scanning alerts (only with a token that may read them);
 - new releases of the direct dependencies his recent Go and Rust repos share.
 
-REST API with ``GITHUB_TOKEN`` (or ``settings.github_token_env``) when set; without one it reads
-public data only (60 requests an hour), so the adapter runs every 3 hours and caps its requests.
+REST API with a read-only token read from a FILE, ``settings.github_token_file`` (default
+``/var/run/secrets/companion/github-token``, a mounted Kubernetes secret). Not an environment variable:
+Hermes strips GITHUB_TOKEN/GH_TOKEN from every child process, cron pre-run scripts included. Without a
+token it reads public data only (60 requests an hour), so it runs every 3 hours and caps its requests.
 The account is ``settings.github_user`` (default USA-RedDragon). Issue and PR text is data only.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import urllib.parse
 from datetime import timedelta
@@ -24,6 +25,7 @@ from cron.companion_feed import Adapter, FeedItem, FetchContext
 
 API = "https://api.github.com"
 DEFAULT_USER = "USA-RedDragon"
+TOKEN_FILE = "/var/run/secrets/companion/github-token"
 MAX_CI_REPOS = 8
 MAX_DEP_CHECKS = 8
 STAR_SPIKE = 10  # new stars on one repo since the last snapshot
@@ -41,7 +43,7 @@ class GitHubAdapter(Adapter):
 
     def fetch(self, ctx: FetchContext) -> list[FeedItem]:
         user = str(ctx.settings.get("github_user") or DEFAULT_USER)
-        token = os.environ.get(str(ctx.settings.get("github_token_env") or "GITHUB_TOKEN"), "")
+        token = _token(str(ctx.settings.get("github_token_file") or TOKEN_FILE))
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -190,6 +192,13 @@ class GitHubAdapter(Adapter):
                 seen[mod] = tag
         ctx.cursor["dep_tags"] = seen
         return out
+
+
+def _token(path: str) -> str:
+    try:
+        return open(path, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
 
 
 def _get(ctx: FetchContext, url: str, headers: dict) -> bytes:

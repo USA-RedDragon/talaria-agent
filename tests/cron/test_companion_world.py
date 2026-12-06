@@ -304,3 +304,22 @@ def test_interest_weights_rank_relative_to_the_strongest():
     scaled = companion_feed.rank([FeedItem(source="hn", id="1", title="DMRHub adds MMDVM hotspot support")],
                                  interests=big, loops=[])[0].score
     assert 0 < small <= scaled <= small * 1.2  # a 20x weight scale barely moves the score
+
+def test_github_token_comes_from_the_mounted_file(tmp_path):
+    from cron.companion_sources.github import GitHubAdapter
+    tok = tmp_path / "github-token"
+    tok.write_text("tok123\n")
+    seen = []
+
+    def get(url, headers=None):
+        seen.append((headers or {}).get("Authorization"))
+        return b"[]" if "per_page=100" in url else b"{}"
+
+    ctx = FetchContext(now=NOW, cursor={}, interests=[], loops=[], settings={"github_token_file": str(tok)},
+                       store_dir=Path("."), http_get=get)
+    GitHubAdapter().fetch(ctx)
+    assert seen and set(seen) == {"Bearer tok123"}
+    ctx.settings["github_token_file"] = str(tmp_path / "missing")
+    seen.clear()
+    GitHubAdapter().fetch(ctx)
+    assert set(seen) == {None}
