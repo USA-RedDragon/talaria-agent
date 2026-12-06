@@ -482,7 +482,7 @@ def test_a_user_pin_keeps_name_news_and_kind_through_regrouping(tmp_path):
          "news": "bridge news", "kind": "personal"}])
     interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home,
                                  regrouped, now=NOW + timedelta(days=8))
-    assert f'"pinned"' in regrouped.calls[-1] and "libretro-style" in regrouped.calls[-1]
+    assert '"pinned"' in regrouped.calls[-1] and "libretro-style" in regrouped.calls[-1]
     item = interests.load_interests(store_dir)["interests"][dmr["id"]]
     assert (item["name"], item["news"], item["kind"]) == (
         "DMR: a libretro-style radio stack", "DMRHub releases", "work")
@@ -515,3 +515,127 @@ def test_pin_helper_sets_a_correction_under_the_store_lock(tmp_path):
     item = interests.load_interests(store_dir)["interests"][item_id]
     assert item["pinned"] == {"name": "DMR (pinned)", "news": "n", "kind": "work"}
     assert (item["name"], item["kind"]) == ("DMR (pinned)", "work")
+
+
+# --- durable signals: skills, repos, folders give a slow-decaying floor ---------------------------
+
+PCB_GROUP = {"name": "PCB and RF design", "labels": [], "news": "KiCad releases",
+             "skills": ["kicad", "rf-design"], "folders": [], "repos": ["tinyrf"]}
+
+
+def _durable_priors(last_commit="2026-11-20T00:00:00+00:00", last_used="2026-11-01T00:00:00+00:00"):
+    return {"skills": [{"name": "kicad", "uses": 5, "last_used": last_used},
+                       {"name": "rf-design", "uses": 2, "last_used": last_used}],
+            "repos": [{"name": "tinyrf", "commits_1y": 40, "last_commit": last_commit}]}
+
+
+def test_an_interest_with_only_durable_signals_gets_a_floor_not_zero(home):
+    llm = _fake_llm(groups=[PCB_GROUP])
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, llm, now=NOW, priors=_durable_priors())
+    pcb = _by_name(home / "companion")["PCB and RF design"]
+    assert pcb["weeks"] == 0 and pcb["status"] == "active"
+    assert pcb["floor"] >= 6 and pcb["weight"] == pcb["floor"] > 0
+    assert "tinyrf" in llm.calls[-1] and "repos:" in llm.calls[-1]
+
+
+def test_the_floor_decays_with_a_180_day_half_life_from_the_last_durable_activity(home):
+    old = _durable_priors(last_commit="2026-06-09T00:00:00+00:00",
+                          last_used="2026-06-09T00:00:00+00:00")
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[PCB_GROUP]), now=NOW, priors=old)
+    aged = _by_name(home / "companion")["PCB and RF design"]
+    fresh_dir = home / "fresh"
+    interests.discover_interests(fresh_dir, companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[PCB_GROUP]), now=NOW,
+                                 priors=_durable_priors())
+    fresh = _by_name(fresh_dir)["PCB and RF design"]
+    assert 0.45 < aged["floor"] / fresh["floor"] < 0.6  # about 180 days old: half
+
+
+def test_chat_evidence_adds_on_top_when_it_is_stronger(home):
+    group = {**PCB_GROUP, "labels": ["dmr radio software"]}
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[group]), now=NOW,
+                                 priors=_durable_priors())
+    item = _by_name(home / "companion")["PCB and RF design"]
+    assert item["weeks"] > 0 and item["weight"] == max(item["raw_weight"], item["floor"])
+
+
+def test_notes_alone_never_make_a_floor(home):
+    group = {"name": "Notes only", "labels": [], "news": "x", "in_notes": True}
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[group]), now=NOW)
+    item = _by_name(home / "companion")["Notes only"]
+    assert item.get("floor", 0) == 0 and item["status"] == "candidate"
+
+
+def test_a_work_interest_floor_is_demoted_too(home):
+    group = {**PCB_GROUP, "kind": "work"}
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[group]), now=NOW,
+                                 priors=_durable_priors())
+    item = _by_name(home / "companion")["PCB and RF design"]
+    assert item["weight"] == round(item["floor"] * 0.25, 2)
+
+
+def test_old_chats_are_tagged_sparsely_for_the_longer_durable_window(home):
+    llm = _fake_llm()
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, llm, now=NOW,
+                                 settings={"interest_durable_window_days": 400})
+    assert "something from long ago" in _tag_calls(llm)[0]
+
+
+def test_the_default_window_does_not_label_old_chats(home):
+    llm = _fake_llm()
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, llm, now=NOW,
+                                 settings={"interest_durable_window_days": 90})
+    assert "something from long ago" not in _tag_calls(llm)[0]
+
+
+def test_repo_signal_finds_a_crate_family_inside_one_repo(tmp_path):
+    import subprocess
+    repo = tmp_path / "Projects" / "rustdar"
+    for crate in ("squallar-radar", "squallar-gpu"):
+        (repo / crate).mkdir(parents=True)
+        (repo / crate / "Cargo.toml").write_text("[package]")
+    env = {"GIT_AUTHOR_NAME": "j", "GIT_AUTHOR_EMAIL": "j@x", "GIT_COMMITTER_NAME": "j",
+           "GIT_COMMITTER_EMAIL": "j@x", "HOME": str(tmp_path), "PATH": __import__("os").environ["PATH"]}
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True, env=env)
+    (tmp_path / "Projects" / "stale").mkdir()
+    found = interests.scan_repos(tmp_path / "Projects", NOW + timedelta(days=1))
+    assert [r["name"] for r in found] == ["rustdar"]
+    assert found[0]["commits_1y"] == 1 and "squallar-radar" in found[0]["crates"]
+
+
+def test_github_repos_with_activity_in_the_last_year_count(monkeypatch):
+    payload = json.dumps([
+        {"name": "talaria", "pushed_at": "2026-12-01T00:00:00Z", "private": True, "archived": False,
+         "fork": False},
+        {"name": "old", "pushed_at": "2024-01-01T00:00:00Z", "private": False, "archived": False,
+         "fork": False},
+        {"name": "forked", "pushed_at": "2026-12-01T00:00:00Z", "private": False, "archived": False,
+         "fork": True}])
+    found = interests.github_repos(NOW, run=lambda cmd: payload)
+    assert [r["name"] for r in found] == ["talaria"]
+
+
+def test_priors_carry_repos_and_skill_last_use(home, monkeypatch):
+    from cron.scripts import companion as cli
+    (home / "skills").mkdir()
+    (home / "skills" / ".usage.json").write_text(json.dumps({
+        "kicad": {"use_count": 3, "last_used_at": "2026-11-01T00:00:00+00:00"}}), encoding="utf-8")
+    monkeypatch.setattr(cli, "_repos", lambda: [{"name": "tinyrf", "commits_1y": 4}])
+    priors = cli._priors(home)
+    assert priors["repos"] == [{"name": "tinyrf", "commits_1y": 4}]
+    assert priors["skills"][0]["last_used"] == "2026-11-01T00:00:00+00:00"
+
+
+def test_repos_survive_a_machine_without_projects_or_gh(monkeypatch, tmp_path):
+    from cron.scripts import companion as cli
+    monkeypatch.setenv("HERMES_COMPANION_PROJECTS", str(tmp_path / "none"))
+    monkeypatch.setattr(interests, "_run", lambda cmd: "")
+    assert cli._repos() == []

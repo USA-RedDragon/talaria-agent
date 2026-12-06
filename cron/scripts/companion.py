@@ -18,7 +18,10 @@ A cron job's script must live in ``$HERMES_HOME/scripts/``; a one-line wrapper t
 from __future__ import annotations
 
 import json
+import os
 import sys
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 from cron import companion
@@ -48,6 +51,17 @@ def _haiku(settings: dict[str, Any]) -> Callable[[str], str]:
     return ask
 
 
+def _repos() -> list[dict[str, Any]]:
+    """His code repositories with activity in the last year: the folders under ~/Projects (when
+    this machine has them) and his own GitHub repos (when ``gh`` is signed in). Either may be
+    missing; the interests pass then has fewer durable signals, never an error."""
+    from cron import companion_interests as ci
+    now = datetime.now().astimezone()
+    projects = Path(os.environ.get("HERMES_COMPANION_PROJECTS") or Path.home() / "Projects")
+    local = ci.scan_repos(projects, now) if projects.is_dir() else []
+    return ci.merge_repos(local, ci.github_repos(now))
+
+
 def _priors(home) -> dict[str, Any]:
     """The weak prior of the interests pass: skills the agents used for him and his memory notes."""
     skills = []
@@ -60,7 +74,8 @@ def _priors(home) -> dict[str, Any]:
     for name, row in usage.items() if isinstance(usage, dict) else ():
         uses = int((row or {}).get("use_count") or 0) if isinstance(row, dict) else 0
         if uses > 0 and row.get("state", "active") == "active":
-            skills.append({"name": name, "uses": uses, "category": categories.get(name, "")})
+            skills.append({"name": name, "uses": uses, "category": categories.get(name, ""),
+                           "last_used": row.get("last_used_at") or ""})
     skills.sort(key=lambda s: -s["uses"])
     notes = []
     for name in ("USER.md", "MEMORY.md"):
@@ -68,7 +83,7 @@ def _priors(home) -> dict[str, Any]:
             notes.append((home / "memories" / name).read_text(encoding="utf-8"))
         except OSError:
             continue
-    return {"skills": skills[:60], "notes": "\n\n".join(notes)}
+    return {"skills": skills[:60], "notes": "\n\n".join(notes), "repos": _repos()}
 
 
 def main(argv: list[str]) -> int:

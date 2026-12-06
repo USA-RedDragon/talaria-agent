@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -43,6 +44,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "interest_work_skills": ["ticket-handling", "sev1-tracker", "askswsupport-*",
                              "time-entry-review"],
     "interest_work_skill_categories": ["tfe-support"],
+    # Durable signals (a skill he uses, a repo he commits to, a project folder) give an interest a
+    # floor weight that decays slowly; chat mentions add on top. Labels are looked up this far back
+    # (sparsely, one sample a week) for interests that have a durable signal.
+    "interest_floor_weight": 6.0,
+    "interest_floor_half_life_days": 180,
+    "interest_durable_window_days": 365,
+    "interest_repo_days": 365,
 }
 
 
@@ -60,6 +68,22 @@ def _bindings(home: Path) -> dict[str, str]:
     rows = data.get("bindings") if isinstance(data, dict) else None
     return {sid: b["dir"] for sid, b in (rows or {}).items()
             if isinstance(b, dict) and isinstance(b.get("dir"), str)}
+
+
+def _merge_corpus(recent: list[dict[str, Any]], older: list[dict[str, Any]],
+                  recent_since_week: str) -> list[dict[str, Any]]:
+    """The recent corpus plus the weeks before it from the sparse long-window read."""
+    chats = {c["session_id"]: c for c in recent}
+    for chat in older:
+        weeks = [w for w in chat["weeks"] if w["week"] < recent_since_week]
+        if not weeks:
+            continue
+        if chat["session_id"] in chats:
+            have = chats[chat["session_id"]]
+            have["weeks"] = sorted(weeks + have["weeks"], key=lambda w: w["week"])
+        else:
+            chats[chat["session_id"]] = {**chat, "weeks": weeks}
+    return list(chats.values())
 
 
 def _spread(texts: list[str], count: int) -> list[str]:
@@ -204,7 +228,9 @@ You get:
 and chats it came up in, how many messages he wrote, and when he last mentioned it;
 - folders: the project folders his chats work in, with how many chats;
 - chat_titles: what his chats are called, with their folder;
-- skills: the procedures his agents use most for him;
+- skills: the procedures his agents use most for him;\
+- repos: his own code repositories with recent commits (a repo may hold a family of crates or packages; \
+such a family is one project, so name it for the project, not for one crate);
 - notes: his saved profile and memory notes. They are a weak hint only: never make an interest \
 from the notes alone;
 - known: the interests already on the list, with their ids.
@@ -234,7 +260,7 @@ tickets, customer cases, account reviews, internal tooling for them) and "person
 the strongest hint; the code also checks them.
 
 Answer with JSON only: {"interests": [{"ref": "", "name": "", "labels": [], "folders": [], \
-"skills": [], "in_notes": false, "news": "", "kind": "personal"}]}"""
+"skills": [], "repos": [], "in_notes": false, "news": "", "kind": "personal"}]}"""
 
 
 def _label_stats(state: dict[str, Any], since_week: str) -> dict[str, dict[str, Any]]:
@@ -292,6 +318,8 @@ def _group_prompt(state: dict[str, Any], stats: dict[str, dict[str, Any]],
                          sorted(folders.items(), key=lambda kv: -kv[1])],
              "chat_titles": _titles(state, since_week),
              "skills": priors.get("skills") or [],
+             "repos": [{k: r.get(k) for k in ("name", "commits_1y", "crates") if r.get(k)}
+                       for r in priors.get("repos") or []],
              "notes": _clip(str(priors.get("notes") or ""), 6000),
              "known": known}
     return f"{GROUP_INSTRUCTIONS}\n\n" + "\n\n".join(
@@ -302,8 +330,32 @@ def _iso_week_start(now: datetime, days: int) -> str:
     return _week(now - timedelta(days=days))
 
 
+def _durable(item: dict[str, Any], priors: dict[str, Any], now: datetime,
+             settings: dict[str, Any]) -> float:
+    """The floor weight from signals that do not need a chat: skills he uses and repos he commits
+    to for this interest (his notes alone never count). Decays with ``interest_floor_half_life_days``
+    from the newest of those. Keeps its last known evidence when ``priors`` is empty."""
+    skills = {s["name"]: s for s in priors.get("skills") or [] if isinstance(s, dict)}
+    repos = {r["name"]: r for r in priors.get("repos") or [] if isinstance(r, dict)}
+    used = [skills[n] for n in item.get("skills") or [] if n in skills]
+    commits = [repos[n] for n in item.get("repos") or [] if n in repos]
+    if used or commits:
+        stamps = [x.get("last_used") for x in used] + [x.get("last_commit") for x in commits]
+        stamps = [t for t in stamps if t]
+        item["durable_at"] = max(stamps) if stamps else now.isoformat()
+        item["durable_kinds"] = bool(used) + bool(commits) + bool(item.get("folders"))
+        item["durable_commits"] = sum(int(x.get("commits_1y") or 0) for x in commits)
+    if not item.get("durable_at"):
+        return 0.0
+    last = datetime.fromisoformat(item["durable_at"])
+    idle = max((now - last).days, 0)
+    base = float(settings["interest_floor_weight"]) + 0.5 * max(item.get("durable_kinds", 1) - 1, 0) \
+        + min(int(item.get("durable_commits") or 0), 100) / 100
+    return round(base * 0.5 ** (idle / float(settings["interest_floor_half_life_days"])), 2)
+
+
 def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
-           settings: dict[str, Any]) -> None:
+           settings: dict[str, Any], floor: float = 0.0) -> None:
     """Weight from the chat evidence of its labels: distinct weeks count most, then chats, then
     (log) messages; a project folder, skill or note adds a little; the sum halves for every
     ``interest_half_life_days`` without a mention."""
@@ -324,9 +376,14 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
     idle = (now - datetime.fromisoformat(last_at)).days if last_at else 999
     decay = 0.5 ** (max(idle, 0) / float(settings["interest_half_life_days"]))
     raw = round(base * decay, 2)
+    item["floor"] = floor
+    raw = max(raw, floor)
     factor = float(settings["interest_work_weight"]) if item.get("kind") == "work" else 1.0
     item.update(weeks=len(weeks), chats=len(chats), messages=messages,
                 last_mentioned=last_at[:10], raw_weight=raw, weight=round(raw * factor, 2))
+    if floor and not item.get("muted_at"):
+        item["status"] = "active"  # a durable signal keeps it listed even with no chat lately
+        return
     if item.get("muted_at"):
         item["status"] = "muted"  # the user's mute is sticky; only he lifts it
     elif len(weeks) < int(settings["interest_min_weeks"]):
@@ -374,12 +431,16 @@ def classify(item: dict[str, Any], state: dict[str, Any], stats: dict[str, dict[
     return "work" if item.get("model_kind") == "work" else "personal"
 
 
-def _reweigh(state: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
-             settings: dict[str, Any], priors: Optional[dict[str, Any]] = None) -> None:
+def _reweigh(state: dict[str, Any], stats: dict[str, dict[str, Any]],
+             recent: dict[str, dict[str, Any]], now: datetime, settings: dict[str, Any],
+             priors: Optional[dict[str, Any]] = None) -> None:
+    """Weigh every interest. One with a durable signal looks back over the long window of labels;
+    the others over the recent one."""
     for item in state["interests"].values():
         if item.get("status") != "merged":
-            item["kind"] = classify(item, state, stats, priors or {}, settings)
-            _weigh(item, stats, now, settings)
+            floor = _durable(item, priors or {}, now, settings)
+            item["kind"] = classify(item, state, recent, priors or {}, settings)
+            _weigh(item, stats if floor else recent, now, settings, floor)
 
 
 def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
@@ -388,7 +449,10 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
     since the last grouping (and one within ``interest_regroup_days``) only re-weigh: weights,
     decay and status are pure arithmetic. Returns the number of model calls."""
     since_week = _iso_week_start(now, int(settings["interest_window_days"]))
-    stats = _label_stats(state, since_week)
+    long_week = _iso_week_start(now, max(int(settings["interest_durable_window_days"]),
+                                         int(settings["interest_window_days"])))
+    stats = _label_stats(state, long_week)
+    recent = _label_stats(state, since_week)
     # Labels the model already saw (grouped or left out on purpose), so an unplaced label does
     # not force a regroup every night.
     grouped = set(state.get("grouped_labels") or [])
@@ -396,9 +460,10 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
     fresh = bool(last) and now - datetime.fromisoformat(last) < timedelta(
         days=float(settings["interest_regroup_days"]))
     if fresh and set(stats) <= grouped:
-        _reweigh(state, stats, now, settings, priors)
+        _reweigh(state, stats, recent, now, settings, priors)
         return 0
     folders = _folders(state, since_week)
+    repos = {r.get("name") for r in priors.get("repos") or [] if isinstance(r, dict)}
     found = _json_reply(llm(_group_prompt(state, stats, folders, priors, since_week)), "interests")
     skills = {s.get("name") for s in priors.get("skills") or [] if isinstance(s, dict)}
     claimed: set[str] = set()
@@ -425,6 +490,7 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             news=_clip(str(raw.get("news") or ""), 200),
             folders=[f for f in raw.get("folders") or [] if f in folders],
             skills=[s for s in raw.get("skills") or [] if s in skills],
+            repos=[r for r in raw.get("repos") or [] if r in repos],
             in_notes=bool(raw.get("in_notes")), grouped_at=now.isoformat(),
             model_kind="work" if raw.get("kind") == "work" else "personal")
         _apply_pin(item)
@@ -438,7 +504,7 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             item["status"] = "merged"
     state["grouped_at"] = now.isoformat()
     state["grouped_labels"] = sorted(stats)
-    _reweigh(state, stats, now, settings, priors)
+    _reweigh(state, stats, recent, now, settings, priors)
     return 1
 
 
@@ -494,6 +560,11 @@ def discover_interests(store_dir: Path, reader: ChatReader, home: Path,
     since = now - timedelta(days=int(settings["interest_window_days"]))
     corpus = read_corpus(reader, home, since, per_week=int(settings["interest_sample_per_week"]),
                          clip=int(settings["interest_sample_chars"]))
+    long_days = int(settings["interest_durable_window_days"])
+    if long_days > int(settings["interest_window_days"]):
+        older = read_corpus(reader, home, now - timedelta(days=long_days), per_week=1,
+                            clip=int(settings["interest_sample_chars"]))
+        corpus = _merge_corpus(corpus, older, _iso_week_start(now, int(settings["interest_window_days"])))
     with locked(store_dir):
         state = load_interests(store_dir)
     stats = {"chats": len(corpus), "tag_calls": 0, "group_calls": 0}
@@ -502,6 +573,71 @@ def discover_interests(store_dir: Path, reader: ChatReader, home: Path,
     with locked(store_dir):
         save_interests(store_dir, state)
     return stats
+
+
+def _run(cmd: list[str]) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def scan_repos(projects: Path, now: datetime, days: int = 365,
+               run: Optional[Callable[[list[str]], str]] = None) -> list[dict[str, Any]]:
+    """His code repositories under ``projects`` with commits in the last ``days``: name, commit
+    count, newest commit and, for a repo that holds a family of crates, the crate names. Worktree
+    folders (their ``.git`` is a file) are skipped; the repo they belong to is already counted."""
+    out = []
+    since = (now - timedelta(days=days)).isoformat()
+    for repo in sorted(Path(projects).glob("*")):
+        if not (repo / ".git").is_dir():
+            continue
+        stamps = (run or _run)(["git", "-C", str(repo), "log", f"--since={since}",
+                      "--format=%cI"]).split()
+        if not stamps:
+            continue
+        crates = sorted({p.parent.name for pat in ("*/Cargo.toml", "crates/*/Cargo.toml")
+                         for p in repo.glob(pat)})
+        row: dict[str, Any] = {"name": repo.name, "commits_1y": len(stamps),
+                               "last_commit": max(stamps)}
+        if crates:
+            row["crates"] = crates[:20]
+        out.append(row)
+    return out
+
+
+def github_repos(now: datetime, days: int = 365,
+                 run: Optional[Callable[[list[str]], str]] = None) -> list[dict[str, Any]]:
+    """His own (non-fork, non-archived) GitHub repos pushed to in the last ``days``, public and
+    the private ones the token sees; metadata only."""
+    text = (run or _run)(["gh", "api", "--paginate", "user/repos?affiliation=owner&per_page=100"])
+    rows: list[dict[str, Any]] = []
+    decoder, pos = json.JSONDecoder(), 0
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        try:
+            page, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            break
+        rows += [r for r in page if isinstance(r, dict)] if isinstance(page, list) else []
+    cutoff = (now - timedelta(days=days)).isoformat()
+    return [{"name": r["name"], "last_commit": r["pushed_at"], "private": bool(r.get("private")),
+             "source": "github"}
+            for r in rows if r.get("name") and (r.get("pushed_at") or "") >= cutoff[:19]
+            and not r.get("fork") and not r.get("archived")]
+
+
+def merge_repos(*lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for rows in lists:
+        for row in rows:
+            have = merged.setdefault(row["name"], {})
+            have.update({k: v for k, v in row.items() if v not in (None, "", [])
+                         and not (k == "last_commit" and have.get(k, "") > v)})
+    return sorted(merged.values(), key=lambda r: r["name"])
 
 
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]\"']+")
