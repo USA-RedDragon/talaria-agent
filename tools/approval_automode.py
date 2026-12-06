@@ -1423,7 +1423,10 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
         pinned.extend(_grant_lines(grants, root_messages if root_messages is not None else messages))
     from tools import approval_standing
     standing = approval_standing.chat_statements(root_messages if root_messages is not None else messages)
-    pinned.extend(approval_standing.standing_lines(standing))
+    shown = "\n".join(t for m in (root_messages if root_messages is not None else messages) or []
+                      for t in _real_words(m))
+    # only what the transcript no longer shows (compacted, or the root chat's words in a subagent)
+    pinned.extend(approval_standing.standing_lines([s for s in standing if s.text not in shown]))
     if root_messages is not None:
         lines.extend(transcript_lines(root_messages))
         if delegated_goal:

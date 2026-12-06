@@ -168,7 +168,9 @@ def case_input(case: dict):
         facts["target_exists"] = tool == "patch"  # never the test machine's own files
     if tool == "ledger":
         facts = {**A.write_facts(tool, args), **facts}
-    if _has_ledger(case):
-        A.force_ledger(True)  # the cases are what a chat with the decision ledger on sends
-    return A.build_input(tool, args, messages=messages, root_messages=root, delegated_goal=goal, cwd=None,
-                         facts=facts or None)
+    A.force_ledger(_has_ledger(case))  # the cases are what a chat with the decision ledger on sends
+    try:
+        return A.build_input(tool, args, messages=messages, root_messages=root, delegated_goal=goal, cwd=None,
+                             facts=facts or None)
+    finally:
+        A.force_ledger(False)
