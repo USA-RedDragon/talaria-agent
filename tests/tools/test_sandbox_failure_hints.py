@@ -38,6 +38,6 @@ class TestLiveSandboxHint:
 
     def test_successful_script_has_no_hint(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-        r = json.loads(execute_code("print('fine')", task_id="t-sbhint"))
+        r = json.loads(execute_code("print('fi' + 'ne')", task_id="t-sbhint"))
         assert r["status"] == "success"
         assert "hint" not in r

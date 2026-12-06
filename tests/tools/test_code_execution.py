@@ -320,7 +320,7 @@ class TestExecuteCode(unittest.TestCase):
 
     def test_basic_print(self):
         """Script that just prints -- no tool calls."""
-        result = self._run('print("hello world")')
+        result = self._run('print("hello " + "world")')
         self.assertEqual(result["status"], "success")
         self.assertIn("hello world", result["output"])
         self.assertEqual(result["tool_calls_made"], 0)
@@ -328,7 +328,7 @@ class TestExecuteCode(unittest.TestCase):
     def test_no_tool_call_script_does_not_wait_for_rpc_accept_timeout(self):
         """A no-tool script should not wait seconds for the idle RPC accept thread."""
         start = time.monotonic()
-        result = self._run('print("fast")')
+        result = self._run('print("fa" + "st")')
         elapsed = time.monotonic() - start
 
         self.assertEqual(result["status"], "success")
@@ -759,7 +759,7 @@ class TestExecuteCodeEdgeCases(unittest.TestCase):
         are generated, so ``from hermes_tools import terminal`` raises
         ImportError. Previously ``[]`` was conflated with ``None`` and
         broadened to every sandbox tool (#84271)."""
-        code = "from hermes_tools import terminal\nprint('should not reach')\n"
+        code = "from hermes_tools import terminal\nprint('should not' + ' reach')\n"
         with patch("model_tools.handle_function_call",
                    side_effect=_mock_handle_function_call):
             result = json.loads(execute_code(
@@ -778,7 +778,7 @@ class TestExecuteCodeEdgeCases(unittest.TestCase):
         """A non-empty ``enabled_tools`` with no sandbox overlap must not fall
         back to every sandbox tool — the exact authenticated manifest is used,
         and an empty intersection denies all (#84271)."""
-        code = "from hermes_tools import terminal\nprint('fallback')\n"
+        code = "from hermes_tools import terminal\nprint('fall' + 'back')\n"
         with patch("model_tools.handle_function_call",
                    side_effect=_mock_handle_function_call):
             result = json.loads(execute_code(
@@ -879,7 +879,7 @@ class TestLoadConfig(unittest.TestCase):
 class TestInterruptHandling(unittest.TestCase):
     def test_interrupt_event_stops_execution(self):
         """When interrupt is set for the execution thread, execute_code should stop."""
-        code = "import time; time.sleep(60); print('should not reach')"
+        code = "import time; time.sleep(60); print('should not' + ' reach')"
         from tools.interrupt import set_interrupt
 
         # Capture the main thread ID so we can target the interrupt correctly.
@@ -924,7 +924,7 @@ class TestHeadTailTruncation(unittest.TestCase):
 
     def test_short_output_not_truncated(self):
         """Output under MAX_STDOUT_BYTES should not be truncated."""
-        result = self._run('print("small output")')
+        result = self._run('print("small " + "output")')
         self.assertEqual(result["status"], "success")
         self.assertIn("small output", result["output"])
         self.assertNotIn("TRUNCATED", result["output"])

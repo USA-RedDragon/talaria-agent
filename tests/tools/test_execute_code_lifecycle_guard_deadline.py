@@ -24,7 +24,7 @@ def test_wedged_lifecycle_probe_returns_bounded_error_without_running(monkeypatc
     monkeypatch.setattr(cet, "_get_env_config", lambda: ran.append("env") or {"env_type": "local"}, raising=False)
 
     start = time.monotonic()
-    result = json.loads(cet.execute_code("print('hi')"))
+    result = json.loads(cet.execute_code("print('h' + 'i')"))
     elapsed = time.monotonic() - start
 
     assert elapsed < 0.5, f"lifecycle probe wedged execute_code for {elapsed:.2f}s"
