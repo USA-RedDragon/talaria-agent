@@ -9,7 +9,10 @@ in the store's ``last_discovery``. It prints nothing on success, so the run is s
 exits non-zero and alerts.
 
 ``gate`` is the pre-run script of the daytime check job: it prints ``{"wakeAgent": false}`` unless
-a message may be sent now, else the open items to review. ``show`` prints the store summary.
+a message may be sent now, else the open items, interests and world-feed items to review.
+``digest`` is the pre-run script of the 7:30 digest job (cron/companion_world.py). ``feedback <ref>
+<action> [until]`` records Done / Snooze / Not interested and the rest. ``feed`` prints the world feed;
+``show`` prints the store summary.
 
 A cron job's script must live in ``$HERMES_HOME/scripts/``; a one-line wrapper there runs
 ``main(["discover"])`` or ``main(["gate"])``.
@@ -112,6 +115,31 @@ def main(argv: list[str]) -> int:
             store_dir, output_dir=get_cron_output_dir(), last_user_at=reader.last_user_at,
             since_in_chat=reader.user_messages_since))
         return 0
+    if command == "digest":
+        from cron.jobs import get_cron_output_dir
+        sys.stdout.write(companion.digest(store_dir, output_dir=get_cron_output_dir()))
+        return 0
+    if command == "feedback":
+        # feedback <ref> <done|snooze|not_interested|reply|less_like_this|renew> [until ISO]
+        from datetime import datetime
+        from cron import companion_world
+        if len(argv) < 3:
+            print("usage: feedback <ref> <action> [until]", file=sys.stderr)
+            return 2
+        with companion.locked(store_dir):
+            store = companion.load_store(store_dir)
+            now = datetime.now(companion._tz(store))
+            row = companion_world.apply_feedback(store, argv[1], argv[2], now,
+                                                 until=argv[3] if len(argv) > 3 else None, store_dir=store_dir)
+            companion.save_store(store_dir, store)
+        print(json.dumps(row))
+        return 0
+    if command == "feed":
+        from cron import companion_feed
+        state = companion_feed.load_feed(store_dir)
+        print(json.dumps({"items": state["items"][-30:], "runs": state["runs"], "errors": state["errors"]},
+                         indent=1, ensure_ascii=False))
+        return 0
     if command == "show":
         store = companion.load_store(store_dir)
         counts: dict[str, int] = {}
@@ -128,7 +156,7 @@ def main(argv: list[str]) -> int:
                           "last_discovery": store.get("last_discovery"),
                           "settings": store["settings"]}, indent=1))
         return 0
-    print(f"unknown command {command!r}; use discover, gate or show", file=sys.stderr)
+    print(f"unknown command {command!r}; use discover, gate, digest, feedback, feed or show", file=sys.stderr)
     return 2
 
 
