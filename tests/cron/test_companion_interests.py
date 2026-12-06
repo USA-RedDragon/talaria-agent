@@ -639,3 +639,37 @@ def test_repos_survive_a_machine_without_projects_or_gh(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_COMPANION_PROJECTS", str(tmp_path / "none"))
     monkeypatch.setattr(interests, "_run", lambda cmd: "")
     assert cli._repos() == []
+
+
+def test_repo_signal_counts_only_his_own_commits_not_a_clone_of_someone_elses(tmp_path):
+    import os
+    import subprocess
+    repo = tmp_path / "Projects" / "esphome"
+    repo.mkdir(parents=True)
+    base = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+
+    def commit(who):
+        env = {**base, "GIT_AUTHOR_NAME": who, "GIT_AUTHOR_EMAIL": f"{who}@x",
+               "GIT_COMMITTER_NAME": who, "GIT_COMMITTER_EMAIL": f"{who}@x"}
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", who],
+                       check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=base)
+    commit("upstream")
+    commit("upstream")
+    assert interests.scan_repos(tmp_path / "Projects", NOW + timedelta(days=1),
+                                authors=["me@x"]) == []
+    commit("me")
+    [row] = interests.scan_repos(tmp_path / "Projects", NOW + timedelta(days=1),
+                                 authors=["me@x"])
+    assert row["commits_1y"] == 1
+
+
+def test_a_regroup_without_repo_data_keeps_the_repos_it_knew(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    interests.discover_interests(store_dir, reader, home, _fake_llm(groups=[PCB_GROUP]),
+                                 now=NOW, priors=_durable_priors())
+    interests.discover_interests(store_dir, reader, home, _fake_llm(groups=[PCB_GROUP]),
+                                 now=NOW + timedelta(days=8), priors={"skills": [], "repos": []})
+    item = _by_name(store_dir)["PCB and RF design"]
+    assert item["repos"] == ["tinyrf"] and item["floor"] > 0

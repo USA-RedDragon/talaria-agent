@@ -489,8 +489,10 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
             name=name, labels=labels,
             news=_clip(str(raw.get("news") or ""), 200),
             folders=[f for f in raw.get("folders") or [] if f in folders],
-            skills=[s for s in raw.get("skills") or [] if s in skills],
-            repos=[r for r in raw.get("repos") or [] if r in repos],
+            skills=[s for s in raw.get("skills") or [] if s in skills]
+            or (raw.get("skills") and not skills and item.get("skills")) or [],
+            repos=[r for r in raw.get("repos") or [] if r in repos]
+            or ((item.get("repos") or []) if not repos else []),
             in_notes=bool(raw.get("in_notes")), grouped_at=now.isoformat(),
             model_kind="work" if raw.get("kind") == "work" else "personal")
         _apply_pin(item)
@@ -583,7 +585,8 @@ def _run(cmd: list[str]) -> str:
 
 
 def scan_repos(projects: Path, now: datetime, days: int = 365,
-               run: Optional[Callable[[list[str]], str]] = None) -> list[dict[str, Any]]:
+               run: Optional[Callable[[list[str]], str]] = None,
+               authors: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """His code repositories under ``projects`` with commits in the last ``days``: name, commit
     count, newest commit and, for a repo that holds a family of crates, the crate names. Worktree
     folders (their ``.git`` is a file) are skipped; the repo they belong to is already counted."""
@@ -592,8 +595,9 @@ def scan_repos(projects: Path, now: datetime, days: int = 365,
     for repo in sorted(Path(projects).glob("*")):
         if not (repo / ".git").is_dir():
             continue
-        stamps = (run or _run)(["git", "-C", str(repo), "log", f"--since={since}",
-                      "--format=%cI"]).split()
+        stamps = (run or _run)(
+            ["git", "-C", str(repo), "log", f"--since={since}", "--format=%cI",
+             *(f"--author={a}" for a in authors or [])]).split()
         if not stamps:
             continue
         crates = sorted({p.parent.name for pat in ("*/Cargo.toml", "crates/*/Cargo.toml")

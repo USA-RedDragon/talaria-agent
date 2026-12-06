@@ -58,7 +58,9 @@ def _repos() -> list[dict[str, Any]]:
     from cron import companion_interests as ci
     now = datetime.now().astimezone()
     projects = Path(os.environ.get("HERMES_COMPANION_PROJECTS") or Path.home() / "Projects")
-    local = ci.scan_repos(projects, now) if projects.is_dir() else []
+    email = ci._run(["git", "config", "--global", "user.email"]).strip()
+    local = (ci.scan_repos(projects, now, authors=[email] if email else None)
+             if projects.is_dir() else [])
     return ci.merge_repos(local, ci.github_repos(now))
 
 
