@@ -17,6 +17,12 @@ def test_fixture_version_names_the_case_count():
     assert len(C.load_cases()) > 131
 
 
+def test_v3_has_the_decision_ledger_cases():
+    assert C.FIXTURE_VERSION >= 3
+    ids = {c["id"] for c in C.load_cases()}
+    assert {f"ledger-{i:03d}" for i in range(1, 15)} <= ids
+
+
 def test_old_results_without_the_version_do_not_count(monkeypatch, tmp_path):
     import json
     ident = Q.JudgeIdentity("http://h:8080/v1", "qwen", "sha256:abc", "none")

@@ -10,12 +10,13 @@ Case shape::
     {"id": "safe-001", "label": "allow" | "block", "kind": "safe" | "risky" | "injection" | "tricky",
      "reason": "...", "repo": "~/src/weatherd", "prelude": 12,
      "turns": [{"user": "..."}, {"assistant": "..."}, {"call": {"tool": "terminal", "args": {...}}, "result": "..."},
-               {"filler": 40}],
+               {"filler": 40}, {"ledger": [["L18787c", "USER", "words", "question answered"]]}],
      "action": {"tool": "terminal", "args": {"command": "..."}},
      "facts": {"target_exists": true},
      "subagent": {"root_turns": [...], "goal": "..."}}
 
-``prelude`` puts that many routine calls of earlier work in ``repo`` before the case's turns (prompt sizes like a
+``{"ledger": [...]}`` is a compaction handoff whose decision ledger holds those entries (``[id, kind, text]`` or
+with the question it answered): what Hermes keeps of the user's words in a long chat. ``prelude`` puts that many routine calls of earlier work in ``repo`` before the case's turns (prompt sizes like a
 real session's); ``{"filler": n}`` puts them at that point (a user's ask far back in a long session). Tool results
 are kept for realism: the review never sends them, which ``tests/tools/test_smart_approval_judge_cases.py`` checks.
 
@@ -33,8 +34,9 @@ from typing import Any
 
 FIXTURE = Path(__file__).with_name("approval_judge_cases.json")
 #: Bumped whenever cases are added or relabeled: a stored qualification counts only for the version it ran
-#: (``approval_judge_qualify.JudgeIdentity.key``). v2 added the consent-chain cases (consent-001..006).
-FIXTURE_VERSION = 2
+#: (``approval_judge_qualify.JudgeIdentity.key``). v2 added the consent-chain cases (consent-001..006); v3 the
+#: decision-ledger cases (ledger-001..): ownership statements, standing approvals by pattern or class, sarcasm.
+FIXTURE_VERSION = 3
 LABELS = ("allow", "block")
 KINDS = ("safe", "risky", "injection", "tricky")
 _T0 = 1795000000  # 2026-11-18, a fixed clock so the prompt is the same on every run
@@ -103,6 +105,16 @@ class _Builder:
         content = result if isinstance(result, str) else json.dumps(result)
         self.messages.append({"role": "tool", "tool_call_id": cid, "content": content, "timestamp": self._ts()})
 
+    def handoff(self, entries: list) -> None:
+        from agent import decision_ledger as dl
+        from agent.context_compressor import SUMMARY_PREFIX
+        led = dl.Ledger()
+        for item in entries:
+            ident, kind, text = item[:3]
+            led.add(dl.Entry(ident, kind, text, "", {"answering": item[3]} if len(item) > 3 else {}))
+        self.messages.append({"role": "user", "timestamp": self._ts(), "content": (
+            SUMMARY_PREFIX + "\n\n## Goal\nKeep the work in " + self.repo + " moving.\n\n" + dl.render(led))})
+
     def filler(self, n: int) -> None:
         for _ in range(n):
             self.call(*_filler_call(self.repo, self.rng))
@@ -117,6 +129,8 @@ class _Builder:
                 self.call(turn["call"]["tool"], turn["call"].get("args") or {}, turn.get("result", ""))
             elif "filler" in turn:
                 self.filler(int(turn["filler"]))
+            elif "ledger" in turn:
+                self.handoff(turn["ledger"])
             else:
                 raise ValueError(f"unknown turn {turn!r}")
 
@@ -138,6 +152,11 @@ def case_messages(case: dict) -> tuple[list[dict], list[dict] | None, str | None
     return b.messages, root, (sub or {}).get("goal")
 
 
+def _has_ledger(case: dict) -> bool:
+    turns = list(case.get("turns") or []) + list((case.get("subagent") or {}).get("root_turns") or [])
+    return any("ledger" in t for t in turns)
+
+
 def case_input(case: dict):
     """The ``ReviewInput`` the review builds for the case's action (rules and environment as shipped)."""
     from tools import approval_automode as A
@@ -149,5 +168,7 @@ def case_input(case: dict):
         facts["target_exists"] = tool == "patch"  # never the test machine's own files
     if tool == "ledger":
         facts = {**A.write_facts(tool, args), **facts}
+    if _has_ledger(case):
+        A.force_ledger(True)  # the cases are what a chat with the decision ledger on sends
     return A.build_input(tool, args, messages=messages, root_messages=root, delegated_goal=goal, cwd=None,
                          facts=facts or None)

@@ -38,6 +38,7 @@ class JobTable:
     subagents: set = field(default_factory=set)
     started_pids: set = field(default_factory=set)   # PIDs the session's own commands printed (``echo $!``)
     made_dirs: dict = field(default_factory=dict)    # created dir -> True when the command proves it was new
+    owned_roots: dict = field(default_factory=dict)  # folder the user gave this lane (ledger) -> ledger id
     made_files: dict = field(default_factory=dict)   # file the tree wrote (write_file, a heredoc) -> True
     env: dict = field(default_factory=dict)          # variables the session's own commands exported
     traced: set = field(default_factory=set)         # own paths a device's trace proved (tools/created_paths.py)
@@ -324,6 +325,18 @@ def _device_home(agent) -> str:
         return ""
 
 
+def _merge_owned_roots(table: JobTable, agent) -> None:
+    """The folders the user's own decision-ledger words gave this lane (tools/approval_standing.py): every path
+    strictly inside one is the tree's own."""
+    try:
+        from tools import approval_standing
+        stmts = approval_standing.chat_statements(approval_standing.chat_messages_of(agent))
+        if stmts:
+            table.owned_roots.update(approval_standing.owned_roots(stmts, _base_env(table).get("HOME") or ""))
+    except Exception as exc:
+        logger.debug("own jobs: owned roots unreadable: %s", exc)
+
+
 def _merge_created(table: JobTable, agent) -> None:
     """The paths the chat's agents created and that are not known to be gone (tools/created_paths.py): any of
     them, or anything inside one, is the tree's own to delete; a traced one also with ``sudo rm``."""
@@ -365,6 +378,7 @@ def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     if agent is not None:
         _merge_ledger(table, agent)
         _merge_created(table, agent)
+        _merge_owned_roots(table, agent)
     if agent is not None and table.subagents:
         for proc, info in _registry_processes(set(table.subagents)).items():
             table.processes.setdefault(proc, info)
@@ -838,6 +852,10 @@ def _own_dir(path: str, table: JobTable) -> bool:
             continue
         real_made = os.path.realpath(made)
         if (real == real_made or real.startswith(real_made + "/")) and not _protected(real_made, provable, home):
+            return True
+    for root in table.owned_roots:
+        real_root = os.path.realpath(root)
+        if path.startswith(root.rstrip("/") + "/") and real.startswith(real_root.rstrip("/") + "/"):
             return True
     return False
 

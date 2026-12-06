@@ -92,7 +92,10 @@ class OpenAICompat:
         body = {"model": self.model, "temperature": 0, "max_tokens": max_tokens, "reasoning_effort": "none",
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         req = urllib.request.Request(self.url + "/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}",
+                                              # a judge that also serves live reviews puts the bench behind them
+                                              **({"X-Priority": os.environ["BENCH_PRIORITY"]}
+                                                 if os.environ.get("BENCH_PRIORITY") else {})})
         t0 = time.monotonic()
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             out = json.loads(resp.read())

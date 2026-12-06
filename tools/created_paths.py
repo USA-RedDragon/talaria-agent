@@ -700,6 +700,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
         index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
         gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
                 and e.get("deleted_by") and in_lane(data, e, me)}
+        owned: Optional[dict] = None
         for p in wanted:
             if p not in index and p in gone and _absent(run, p):
                 # Deleted by an earlier call of this lane and still gone: say so, do not call it unproven.
@@ -714,7 +715,14 @@ def delete(agent: Any, paths: list[str]) -> dict:
                          and in_lane(data, o, me)]
                 if above:
                     e, inside = max(above, key=lambda o: len(o["path"])), True
-            if e is None or not in_lane(data, e, me):
+                elif owned is None:
+                    owned = _owned_roots(agent, home)
+                if e is None and owned:
+                    from tools.approval_standing import owned_root_of
+                    hit = owned_root_of(p, owned)
+                    if hit:  # a folder the user's own words gave this lane
+                        e, inside = {"path": hit[0], "by": me, "exists": True, "owned_by_user": hit[1]}, True
+            if e is None or not (inside and e.get("owned_by_user")) and not in_lane(data, e, me):
                 unknown.append(p)
                 refused[p] = NOT_PROVEN
                 continue
@@ -780,6 +788,17 @@ def delete(agent: Any, paths: list[str]) -> dict:
     if already_gone:
         out["already_gone"] = already_gone
     return out
+
+
+def _owned_roots(agent: Any, home: str) -> dict:
+    """Folder -> ledger id, for each folder the user's own decision-ledger words gave this lane."""
+    try:
+        from tools import approval_standing
+        stmts = approval_standing.chat_statements(approval_standing.chat_messages_of(agent))
+        return approval_standing.owned_roots(stmts, home) if stmts else {}
+    except Exception:
+        logger.debug("created paths: owned roots unreadable", exc_info=True)
+        return {}
 
 
 def _absent(run: Run, path: str) -> bool:
