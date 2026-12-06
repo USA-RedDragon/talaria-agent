@@ -435,6 +435,13 @@ def begin_iteration(
             )
         agent._persist_session(messages, conversation_history)
 
+    # A chat tree that grew large, or a drive that runs low: one harness note per crossing (tools/disk_footprint.py).
+    try:
+        from tools import disk_footprint
+        disk_footprint.inject(agent, messages)
+    except Exception:
+        logger.debug("disk footprint note failed", exc_info=True)
+
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()
 

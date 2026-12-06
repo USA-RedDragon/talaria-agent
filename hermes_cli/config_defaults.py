@@ -1343,6 +1343,16 @@ DEFAULT_CONFIG = {
         # hindsight, supermemory, mem0, openviking, holographic). Empty = built-in only.
         "provider": "",
     },
+    # Disk footprint of a chat's own files (tools/disk_footprint.py): a harness note at the start of a step when
+    # the chat tree's files cross footprint_warn_gb (then every further step of that size), or a filesystem
+    # they are on has under footprint_min_free_pct percent or footprint_min_free_gb GB free.
+    "leftovers": {
+        "footprint_enabled": True,
+        "footprint_warn_gb": 50,
+        "footprint_min_free_pct": 15,
+        "footprint_min_free_gb": 50,
+        "footprint_cache_s": 600,  # how often the sizes are measured again, in the background
+    },
     # Subagent delegation: `backend` = task-routing strategy ("default": keys below), `backends.<name>` = its settings.
     "delegation": {
         "backend": "default",

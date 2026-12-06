@@ -1,0 +1,168 @@
+"""A chat tree that grows large, or a drive it writes to that runs low, tells the agent so (tools/disk_footprint.py):
+one harness note per crossing, in subagents too, and the parent hears of a subagent's crossing."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tools import created_paths as cp
+from tools import disk_footprint as df
+
+GB = 1024 ** 3
+
+
+def Agent(chat, subagent_id=None, parent=None):
+    return SimpleNamespace(
+        session_id="S-" + chat, _inherited_conversation_id=chat, _subagent_id=subagent_id,
+        _parent_subagent_id=parent, _current_task_id="t-" + (subagent_id or chat), _delegate_goal="")
+
+
+def bash(home: Path, calls=None):
+    def run(script: str):
+        if calls is not None:
+            calls.append(script)
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
+                           env={**os.environ, "HOME": str(home)})
+        return p.returncode, p.stdout
+    return run
+
+
+@pytest.fixture()
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setattr(cp, "_running_subagents", set)
+    df.reset()
+    h = tmp_path / "home"
+    h.mkdir()
+    return h
+
+
+def settings(monkeypatch, **kw):
+    base = dict(enabled=True, step_bytes=20000, min_free_pct=0.0, min_free_bytes=0, cache_s=0.0)
+    base.update(kw)
+    monkeypatch.setattr(df, "settings", lambda: df.Settings(**base))
+
+
+def make(home: Path, name: str, size: int) -> Path:
+    p = home / name
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "blob").write_bytes(b"x" * size)
+    return p
+
+
+def note(agent, home, now=1000.0):
+    df.refresh(agent, bash(home), now=now)
+    return df.step_note(agent, now=now, kick=False)
+
+
+def test_small_tree_gives_no_note(home, monkeypatch):
+    settings(monkeypatch)
+    a = Agent("c1")
+    cp.record(a, [{"path": str(make(home, "small", 10)), "dir": True, "size": 10}], "terminal")
+    assert note(a, home) is None
+
+
+def test_crossing_the_threshold_gives_one_note_with_the_total(home, monkeypatch):
+    settings(monkeypatch)
+    a = Agent("c1")
+    big = make(home, "big", 30000)
+    cp.record(a, [{"path": str(big), "dir": True, "size": 30000}], "terminal")
+    text = note(a, home)
+    assert text and "Your files now total" in text and "leftovers" in text
+    assert note(a, home, now=2000.0) is None  # once per crossing
+
+
+def test_next_step_of_growth_warns_again(home, monkeypatch):
+    settings(monkeypatch, step_bytes=20000)
+    a = Agent("c1")
+    p = make(home, "grow", 25000)
+    cp.record(a, [{"path": str(p), "dir": True, "size": 25000}], "terminal")
+    assert note(a, home)
+    assert note(a, home, now=2000.0) is None
+    (p / "more").write_bytes(b"x" * 40000)
+    assert note(a, home, now=3000.0)
+
+
+def test_low_free_space_warns_once_and_rearms_after_recovery(home, monkeypatch):
+    a = Agent("c1")
+    cp.record(a, [{"path": str(make(home, "d", 10)), "dir": True, "size": 10}], "terminal")
+    settings(monkeypatch, step_bytes=10 ** 15, min_free_bytes=10 ** 18)
+    first = note(a, home)
+    assert first and "free" in first
+    assert note(a, home, now=2000.0) is None
+    settings(monkeypatch, step_bytes=10 ** 15, min_free_bytes=0)
+    assert note(a, home, now=3000.0) is None
+    settings(monkeypatch, step_bytes=10 ** 15, min_free_bytes=10 ** 18)
+    assert note(a, home, now=4000.0)
+
+
+def test_largest_regenerable_folders_are_named(home, monkeypatch):
+    settings(monkeypatch)
+    a = Agent("c1")
+    root = home / "relift"
+    for lane in ("a", "b"):
+        t = root / "lanes" / lane / "target"
+        t.mkdir(parents=True)
+        (t / "o").write_bytes(b"x" * 20000)
+    cp.record(a, [{"path": str(root), "dir": True, "size": 40000}], "terminal")
+    text = note(a, home)
+    assert text and "target" in text and "relift" in text
+
+
+def test_the_subagent_is_warned_and_so_is_its_parent(home, monkeypatch):
+    settings(monkeypatch)
+    parent, child = Agent("c1"), Agent("c1", "sa-1", parent=None)
+    cp.record(child, [{"path": str(make(home, "kid", 30000)), "dir": True, "size": 30000}], "terminal")
+    assert "Your files now total" in note(child, home)
+    pnote = note(parent, home)
+    assert pnote and "sa-1" in pnote
+    assert note(parent, home, now=2000.0) is None
+
+
+def test_sizes_are_cached_between_steps(home, monkeypatch):
+    settings(monkeypatch, cache_s=600.0)
+    a = Agent("c1")
+    cp.record(a, [{"path": str(make(home, "d", 10)), "dir": True, "size": 10}], "terminal")
+    calls: list = []
+    df.refresh(a, bash(home, calls), now=1000.0)
+    n = len(calls)
+    assert n > 0
+    assert df.stale(a, now=1100.0) is False
+    assert df.stale(a, now=1700.0) is True
+
+
+def test_disabled_setting_gives_nothing(home, monkeypatch):
+    settings(monkeypatch, enabled=False)
+    a = Agent("c1")
+    cp.record(a, [{"path": str(make(home, "big", 30000)), "dir": True, "size": 30000}], "terminal")
+    assert note(a, home) is None
+
+
+def test_the_note_row_is_marked_as_a_harness_note(home, monkeypatch):
+    settings(monkeypatch)
+    a = Agent("c1")
+    cp.record(a, [{"path": str(make(home, "big", 30000)), "dir": True, "size": 30000}], "terminal")
+    df.refresh(a, bash(home), now=1000.0)
+    messages: list = [{"role": "user", "content": "hi"}]
+    assert df.inject(a, messages, now=1000.0, kick=False) is True
+    row = messages[-1]
+    assert row["role"] == "user"
+    assert row["display_metadata"]["authorship"]["by"] == "hermes"
+    assert df.inject(a, messages, now=1001.0, kick=False) is False
+
+
+def test_defaults_are_50gb_steps_and_15_percent_or_50gb_free():
+    s = df.Settings.defaults()
+    assert s.step_bytes == 50 * GB and s.min_free_bytes == 50 * GB and s.min_free_pct == 15.0 and s.enabled
+
+
+def test_config_defaults_carry_the_keys():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    lo = DEFAULT_CONFIG["leftovers"]
+    assert lo["footprint_warn_gb"] == 50 and lo["footprint_min_free_pct"] == 15
+    assert lo["footprint_min_free_gb"] == 50 and lo["footprint_enabled"] is True

@@ -1,0 +1,336 @@
+"""Tell an agent how much disk its files take, before the disk fills.
+
+``tools/created_paths.py`` records what a chat's agents created. This module keeps a lazily refreshed total of it
+(a background ``du`` per recorded path, at most once per ``cache_s``, never in the step itself), the free space
+of the filesystems those paths live on (``df`` on the device) and the largest regenerable folders (build output,
+dependency folders). At the start of a step, ``inject`` adds one harness note (a Hermes-written user row, not the
+user's words) when
+
+* the agent's lane (its own files and its subagents') crossed ``footprint_warn_gb``, then every further step of
+  that size, or
+* a filesystem its files are on has less than ``footprint_min_free_pct`` or ``footprint_min_free_gb`` free, or
+* (a parent) one of its subagents crossed a step.
+
+Each crossing is announced once. Settings: ``leftovers.footprint_*`` in the config.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import posixpath
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from tools import created_paths as cp
+
+logger = logging.getLogger(__name__)
+
+GB = 1024 ** 3
+REGENERABLE = ("target", "node_modules", "build", "dist", ".venv", "venv", "__pycache__", ".cache", ".gradle",
+               ".next", ".tox")
+_LOCK = threading.RLock()
+_CACHE: dict[str, dict] = {}
+_INFLIGHT: set[str] = set()
+
+
+@dataclass(frozen=True)
+class Settings:
+    enabled: bool = True
+    step_bytes: int = 50 * GB
+    min_free_pct: float = 15.0
+    min_free_bytes: int = 50 * GB
+    cache_s: float = 600.0
+
+    @classmethod
+    def defaults(cls) -> "Settings":
+        return cls()
+
+
+def settings() -> Settings:
+    d = Settings.defaults()
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = (load_config_readonly() or {}).get("leftovers") or {}
+        if not isinstance(cfg, dict):
+            return d
+
+        def num(key: str, default: float) -> float:
+            v = cfg.get(key, default)
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else default
+
+        return Settings(
+            enabled=cfg.get("footprint_enabled", True) is not False,
+            step_bytes=int(num("footprint_warn_gb", 50) * GB) or d.step_bytes,
+            min_free_pct=num("footprint_min_free_pct", 15.0),
+            min_free_bytes=int(num("footprint_min_free_gb", 50) * GB),
+            cache_s=num("footprint_cache_s", 600.0),
+        )
+    except Exception:
+        logger.debug("disk footprint: unreadable settings", exc_info=True)
+        return d
+
+
+def reset() -> None:
+    with _LOCK:
+        _CACHE.clear()
+        _INFLIGHT.clear()
+
+
+def fmt(n: float) -> str:
+    n = float(n)
+    for unit, size in (("TB", 1024 ** 4), ("GB", GB), ("MB", 1024 ** 2), ("KB", 1024)):
+        if n >= size:
+            v = n / size
+            return f"{v:.1f} {unit}" if v < 100 else f"{v:.0f} {unit}"
+    return f"{int(n)} B"
+
+
+# --- measuring ------------------------------------------------------------------------------------------
+
+def stale(agent: Any, now: Optional[float] = None) -> bool:
+    c = _CACHE.get(cp.chat_key(agent))
+    return c is None or (now if now is not None else time.time()) - c["at"] >= settings().cache_s
+
+
+def _script(paths: list[str], regen_paths: list[str]) -> str:
+    q = cp._q
+    names = " -o ".join(f"-name {q(n)}" for n in REGENERABLE)
+    return (
+        "for p in " + " ".join(q(p) for p in paths) + "; do "
+        "if [ -e \"$p\" ] || [ -L \"$p\" ]; then "
+        "s=$(timeout 300 du -sk -- \"$p\" 2>/dev/null); s=${s%%[[:space:]]*}; "
+        "if [ -n \"$s\" ]; then printf 'S\\t%s\\t%s\\n' \"$s\" \"$p\"; else printf 'T\\t0\\t%s\\n' \"$p\"; fi; "
+        "printf 'F\\t%s\\t%s\\n' \"$(df -Pk -- \"$p\" 2>/dev/null | awk 'NR==2{m=$6; for(i=7;i<=NF;i++) m=m\" \"$i; "
+        "printf \"%s\\t%s\\t%s\", $4, $2, m}')\" \"$p\"; "
+        "else printf 'M\\t0\\t%s\\n' \"$p\"; fi; done; "
+        "for p in " + " ".join(q(p) for p in regen_paths) + "; do "
+        "timeout 300 find \"$p\" -xdev -maxdepth 8 -type d \\( " + names + " \\) -prune -print 2>/dev/null | head -300 | "
+        "while IFS= read -r d; do s=$(timeout 120 du -sk -- \"$d\" 2>/dev/null); s=${s%%[[:space:]]*}; "
+        "[ -n \"$s\" ] && printf 'R\\t%s\\t%s\\t%s\\n' \"$s\" \"$p\" \"$d\"; done; done; echo DONE")
+
+
+def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
+    """Measure the chat's recorded paths on the backend and keep the result in the cache. False when the probe
+    failed (the cache is left as it was)."""
+    key = cp.chat_key(agent)
+    if not key or run is None:
+        return False
+    now = now if now is not None else time.time()
+    s = settings()
+    data = cp.load(key)
+    entries = [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)
+               and cp._valid_path(e.get("path")) and not str(e["path"]).startswith(cp.VOLUME_PREFIX)]
+    paths = [e["path"] for e in entries]
+    big = [e["path"] for e in entries if e.get("dir") and int(e.get("size") or 0) >= s.step_bytes // 5]
+    if not paths:
+        with _LOCK:
+            _CACHE[key] = {"at": now, "sizes": {}, "gone": set(), "fs": {}, "regen": {}, "home": ""}
+        return True
+    try:
+        code, out = run(_script(paths, big))
+    except Exception:
+        logger.debug("disk footprint: probe failed", exc_info=True)
+        return False
+    if "DONE" not in out:
+        return False
+    sizes, gone, fs, regen = {}, set(), {}, {}
+    for line in out.splitlines():
+        f = line.split("\t")
+        try:
+            if f[0] == "S" and len(f) == 3:
+                sizes[f[2]] = int(f[1]) * 1024
+            elif f[0] == "M" and len(f) == 3:
+                gone.add(f[2])
+            elif f[0] == "F" and len(f) == 5 and f[1] and f[2]:
+                fs[f[4]] = (f[3], int(f[1]) * 1024, int(f[2]) * 1024)
+            elif f[0] == "R" and len(f) == 4:
+                regen.setdefault(f[2], []).append((f[3], int(f[1]) * 1024))
+        except ValueError:
+            continue
+    home = cp._home(run)
+    with _LOCK:
+        _CACHE[key] = {"at": now, "sizes": sizes, "gone": gone, "fs": fs, "regen": regen, "home": home}
+    return True
+
+
+def _kick(agent: Any, now: float) -> None:
+    key = cp.chat_key(agent)
+    run = cp.agent_run(agent)
+    with _LOCK:
+        if not key or run is None or key in _INFLIGHT:
+            return
+        _INFLIGHT.add(key)
+
+    def work() -> None:
+        try:
+            refresh(agent, run, now=time.time())
+        except Exception:
+            logger.debug("disk footprint: refresh failed", exc_info=True)
+        finally:
+            with _LOCK:
+                _INFLIGHT.discard(key)
+
+    threading.Thread(target=work, name="disk-footprint", daemon=True).start()
+
+
+# --- state: what was announced ------------------------------------------------------------------------------
+
+def _state_file(key: str):
+    from hermes_constants import get_hermes_home
+    from pathlib import Path
+    return Path(get_hermes_home()) / "disk_footprint" / (cp._SAFE_KEY.sub("_", key)[:200] + ".json")
+
+
+def _load_state(key: str) -> dict:
+    try:
+        d = json.loads(_state_file(key).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(key: str, state: dict) -> None:
+    try:
+        f = _state_file(key)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + f".{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.replace(f)
+    except Exception:
+        logger.debug("disk footprint: state not saved", exc_info=True)
+
+
+# --- the note ---------------------------------------------------------------------------------------------
+
+def _lane(data: dict, me: str) -> list[dict]:
+    return [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) and cp.in_lane(data, e, me)
+            and not cp._covered(e, data)]
+
+
+def _size(e: dict, cache: Optional[dict]) -> int:
+    if cache and e["path"] in cache["gone"]:
+        return 0
+    if cache and e["path"] in cache["sizes"]:
+        return cache["sizes"][e["path"]]
+    return int(e.get("size") or 0)
+
+
+def _tilde(path: str, home: str) -> str:
+    return "~" + path[len(home):] if home and (path == home or path.startswith(home.rstrip("/") + "/")) else path
+
+
+def _pattern(dirs: list[str], entry: str, name: str) -> str:
+    if len(dirs) == 1:
+        return dirs[0]
+    parts = [d.split("/") for d in dirs]
+    if len({len(p) for p in parts}) == 1:
+        return "/".join(c[0] if len({x[i] for x in parts}) == 1 else "*" for i, c in enumerate(zip(*parts)))
+    return f"{entry}/**/{name}"
+
+
+def _regen_lines(entries: list[dict], cache: Optional[dict], home: str) -> list[str]:
+    if not cache:
+        return []
+    groups: dict[tuple[str, str], list] = {}
+    for e in entries:
+        for d, sz in cache["regen"].get(e["path"], ()):
+            groups.setdefault((e["path"], posixpath.basename(d)), []).append((d, sz))
+    out = []
+    for (entry, name), items in groups.items():
+        out.append((sum(s for _d, s in items),
+                    f"{fmt(sum(s for _d, s in items))} of '{name}' folders (regenerable) under "
+                    f"{_tilde(_pattern([d for d, _ in items], entry, name), home)}"))
+    return [t for _s, t in sorted(out, reverse=True)[:3]]
+
+
+def _low(fs: tuple, s: Settings) -> bool:
+    _mount, avail, total = fs
+    return avail < s.min_free_bytes or (total > 0 and avail * 100.0 / total < s.min_free_pct)
+
+
+def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Optional[str]:
+    """The harness note for this agent's next step, or None. Marks what it announces as announced."""
+    s = settings()
+    key = cp.chat_key(agent)
+    if not s.enabled or not key:
+        return None
+    now = now if now is not None else time.time()
+    try:
+        if kick and stale(agent, now):
+            _kick(agent, now)
+        data = cp.load(key)
+        if not data["entries"]:
+            return None
+        me = cp.creator_id(agent)
+        with _LOCK:
+            cache = _CACHE.get(key)
+            state = _load_state(key)
+            warned = state.setdefault("warned", {})
+            home = (cache or {}).get("home", "")
+            lane = _lane(data, me)
+            total = sum(_size(e, cache) for e in lane)
+            parts: list[str] = []
+
+            idx = int(total // s.step_bytes) if s.step_bytes > 0 else 0
+            k = f"self:{me}"
+            if idx > warned.get(k, 0):
+                parts.append(f"Your files now total {fmt(total)}")
+                big = _regen_lines(lane, cache, home)
+                if not big:
+                    top = sorted(lane, key=lambda e: -_size(e, cache))[:3]
+                    big = [f"{fmt(_size(e, cache))} at {_tilde(e['path'], home)}" for e in top if _size(e, cache)]
+                if big:
+                    parts[-1] += " (largest: " + "; ".join(big) + ")"
+            warned[k] = idx
+
+            for child, parent in sorted((data.get("tree") or {}).items()):
+                if parent != me or child == me:
+                    continue
+                ctotal = sum(_size(e, cache) for e in _lane(data, child))
+                cidx = int(ctotal // s.step_bytes) if s.step_bytes > 0 else 0
+                ck = f"child:{child}"
+                if cidx > warned.get(ck, 0):
+                    name = (data.get("names") or {}).get(child, "")
+                    parts.append(f"Subagent {child}" + (f" ({name})" if name else "") + f" now holds {fmt(ctotal)} of files")
+                warned[ck] = cidx
+
+            fs_parts = []
+            seen_mounts = set()
+            for e in lane:
+                hit = (cache or {}).get("fs", {}).get(e["path"])
+                if not hit or hit[0] in seen_mounts:
+                    continue
+                seen_mounts.add(hit[0])
+                fk = f"fs:{me}:{hit[0]}"
+                if _low(hit, s):
+                    if not warned.get(fk):
+                        fs_parts.append(f"{_tilde(hit[0], home)} has {fmt(hit[1])} free of {fmt(hit[2])}")
+                    warned[fk] = 1
+                else:
+                    warned.pop(fk, None)
+            if fs_parts:
+                parts.append("; ".join(fs_parts))
+
+            _save_state(key, state)
+        if not parts:
+            return None
+        return ("[Harness note, not from the user] " + "; ".join(parts) + ". Delete build output and scratch you no "
+                "longer need with leftovers now, before the disk fills.")
+    except Exception:
+        logger.debug("disk footprint check failed", exc_info=True)
+        return None
+
+
+def inject(agent: Any, messages: list, now: Optional[float] = None, kick: bool = True) -> bool:
+    """Append the note, if any, as a Hermes-written user row. True when one was added."""
+    text = step_note(agent, now=now, kick=kick)
+    if not text:
+        return False
+    from agent.authorship import NOTE, injected, user_row
+    from agent.message_metadata import append_message
+    append_message(messages, user_row(text, injected(NOTE)))
+    logger.info("disk footprint note for %s: %s", cp.creator_id(agent), text[:300])
+    return True
