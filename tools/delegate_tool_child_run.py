@@ -783,9 +783,11 @@ def _build_result_entry(
 
     try:
         # A child stopped for a restart (``handed_off``) is not finished: the next gateway resumes it.
+        from tools import created_paths
         if exit_reason != "handed_off":
-            from tools import created_paths
             created_paths.mark_finished(child)
+        else:
+            created_paths.mark_handed_off(child)
     except Exception:
         logger.debug("created paths: could not mark the subagent finished", exc_info=True)
     _cost = getattr(child, "session_estimated_cost_usd", 0.0)

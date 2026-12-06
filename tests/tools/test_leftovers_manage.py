@@ -293,18 +293,44 @@ def test_a_subagent_ended_by_a_restart_is_not_running_and_its_items_delete(home)
     assert tool(root, "delete", [str(d)])["deleted"] == [str(d)]
 
 
+def _live_delegation(ad):
+    with ad._records_lock:
+        ad._records["deleg_leftover1"] = {"delegation_id": "deleg_leftover1", "status": "running",
+                                          "session_key": "chat-1", "parent_session_id": "S-chat-1"}
+
+
+def _end_delegation(ad):
+    with ad._records_lock:
+        ad._records.pop("deleg_leftover1", None)
+
+
 def test_a_live_delegation_still_protects_a_subagent_carried_over_a_restart(home):
     from tools import async_delegation as ad
     root, child = A(), A(subagent_id="sa-carried")
     d = made(home, child, "carried")
-    with ad._records_lock:
-        ad._records["deleg_leftover1"] = {"delegation_id": "deleg_leftover1", "status": "running",
-                                          "session_key": "chat-1", "parent_session_id": "S-chat-1"}
+    cp.mark_handed_off(child)  # the restart stopped it at a step boundary: the next gateway resumes it
+    _live_delegation(ad)
     try:
         assert str(d) in tool(root, "delete", [str(d)])["refused"] and d.exists()
+        cp.mark_running(child)  # resumed
+        assert "sa-carried" not in (cp.load("chat-1").get("handed_off") or [])
     finally:
-        with ad._records_lock:
-            ad._records.pop("deleg_leftover1", None)
+        _end_delegation(ad)
+
+
+def test_another_childs_live_delegation_does_not_make_a_stopped_child_run(home):
+    """A stopped child (no final result recorded, not handed off) is not running just because a sibling's
+    delegation is: only the creating subagent itself counts."""
+    from tools import async_delegation as ad
+    root, stopped, other = A(), A(subagent_id="sa-stopped"), A(subagent_id="sa-handheld")
+    d = made(home, stopped, "gba-target")
+    made(home, other, "handheld")
+    _live_delegation(ad)
+    try:
+        out = tool(root, "delete", [str(d)])
+        assert out["deleted"] == [str(d)] and not out["refused"] and not d.exists()
+    finally:
+        _end_delegation(ad)
 
 
 def test_every_item_the_tidy_prompt_lists_for_the_chat_can_be_decided_by_it(home):

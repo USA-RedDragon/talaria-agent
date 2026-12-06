@@ -368,22 +368,23 @@ def _running_subagents() -> set[str]:
 
 
 def _live_below(agent: Any, data: dict, finished: set) -> set[str]:
-    """Subagents of the chat that really run: those in the live registry, plus the ones its tree does not show as
-    finished while the chat still has a live background delegation (a child carried over a restart is resumed by
-    it). A tree entry with no final result and no live delegation is a child that a restart or a crash ended: it
-    is not running."""
+    """Subagents of the chat that really run: those in the live registry, plus the ones a restart handed off (not
+    finished, to be resumed) while the chat still has a live background delegation to resume them. A tree entry
+    that is neither running nor handed off is a child that ended with no final result (stopped, crashed, or ended
+    by a restart): it is not running, whatever its siblings do, so one live delegation never makes every
+    unfinished child of the tree count as live."""
     live = set(_running_subagents())
-    unfinished = set(data.get("tree") or {}) - finished
-    if unfinished:
+    carried = (set(data.get("handed_off") or []) & set(data.get("tree") or {})) - finished - live
+    if carried:
         try:
             from tools.async_delegation import has_live_for_session
             from tools.delegate_tool_dispatch import _resolve_async_session_key
             session_key, _ = _resolve_async_session_key(agent, "")
             if has_live_for_session(session_key=session_key,
                                     parent_session_id=str(getattr(agent, "session_id", "") or "")):
-                live |= unfinished
+                live |= carried
         except Exception:
-            live |= unfinished
+            live |= carried
     return live
 
 
@@ -470,22 +471,42 @@ def mark_finished(agent: Any) -> None:
         return
     with _LOCK:
         data = load(key)
+        changed = by in (data.get("handed_off") or [])
+        if changed:
+            data["handed_off"] = [h for h in data["handed_off"] if h != by]
         if by in data["tree"] and by not in data.setdefault("finished", []):
             data["finished"].append(by)
+            changed = True
+        if changed:
             _save(key, data)
 
 
-def mark_running(agent: Any) -> None:
-    """A subagent runs (again): a finish recorded for it earlier is withdrawn, so a child resumed after a restart or
-    a resume of its context is not taken for a finished one while it works."""
+def mark_handed_off(agent: Any) -> None:
+    """A subagent was stopped at a step boundary for a restart: it is not finished, and the next gateway resumes it.
+    Until then it is the only kind of unfinished child that counts as live without being in the registry."""
     by = creator_id(agent)
     key = chat_key(agent)
     if not key or by == key:
         return
     with _LOCK:
         data = load(key)
-        if by in (data.get("finished") or []):
-            data["finished"] = [f for f in data["finished"] if f != by]
+        if by in data["tree"] and by not in data.setdefault("handed_off", []):
+            data["handed_off"].append(by)
+            _save(key, data)
+
+
+def mark_running(agent: Any) -> None:
+    """A subagent runs (again): a finish or hand-off recorded for it earlier is withdrawn, so a child resumed after
+    a restart or a resume of its context is not taken for a finished one while it works."""
+    by = creator_id(agent)
+    key = chat_key(agent)
+    if not key or by == key:
+        return
+    with _LOCK:
+        data = load(key)
+        if by in (data.get("finished") or []) or by in (data.get("handed_off") or []):
+            data["finished"] = [f for f in (data.get("finished") or []) if f != by]
+            data["handed_off"] = [f for f in (data.get("handed_off") or []) if f != by]
             _save(key, data)
 
 
@@ -1490,9 +1511,10 @@ def _inner_lines(inner: list[dict]) -> list[str]:
     """The prompt lines for build output inside kept folders: each with its size and what it is."""
     if not inner:
         return []
-    lines = ["", "Regenerable build output inside the folders above is listed on its own (largest first). Delete the "
-                 "output you no longer need: leftovers(action=\"delete\", paths=[...]). Keep the folder, its source, "
-                 "its commits and anything you still need. leftovers(action=\"list\") shows the current sizes."]
+    lines = ["", "Regenerable build output and other large folders inside the folders above are listed on their own "
+                 "(largest first). Delete the output you no longer need: leftovers(action=\"delete\", "
+                 "paths=[...]). Keep the folder, its source, its commits and anything you still need. "
+                 "leftovers(action=\"list\") shows the current sizes."]
     for i in inner[:MAX_NOTICE_ITEMS]:
         lines.append(f"- {i['path']}/ ({human_size(i['size'])}; {i.get('label') or 'regenerable build output'})")
     if len(inner) > MAX_NOTICE_ITEMS:
@@ -1503,20 +1525,37 @@ def _inner_lines(inner: list[dict]) -> list[str]:
 # --- build output inside a recorded folder --------------------------------------------------------------------
 
 MIN_INNER_BYTES = 100 * 1024 * 1024
+BIG_INNER_BYTES = 1024 * 1024 * 1024
 INNER_TTL_S = 3600
 MAX_INNER_ITEMS = 60
 _INNER_NAMES = ("target", "target-*", "ci-target-*", "build", "runs", "bins", "tmp", ".cache", "node_modules",
                 "CMakeFiles")
-_INNER_SCRIPT = (
-    'd=$1; '
-    'find "$d" -mindepth 1 -maxdepth 6 \\( -name .git -prune \\) -o -type d \\( '
+_INNER_FIND = (
+    r'''d=$1; find "$d" -mindepth 1 -maxdepth 6 \( -name .git -prune \) -o -type d \( '''
     + " -o ".join(f"-name {shlex.quote(n)}" for n in _INNER_NAMES) +
-    ' \\) -prune -print 2>/dev/null | head -200 | while IFS= read -r p; do '
-    '  if [ -n "$(git -C "$(dirname -- "$p")" ls-files -- "$(basename -- "$p")" 2>/dev/null | head -1)" ]; then continue; fi; '
-    '  printf \'C\\t%s\\n\' "$p"; done; '
-    'if [ -e "$d/.git" ]; then git -C "$d" ls-files -o --directory 2>/dev/null | head -200 | '
-    '  while IFS= read -r p; do case $p in */) printf \'U\\t%s\\n\' "$d/${p%/}";; esac; done; fi; '
-    'echo DONE')
+    r''' \) -prune -print 2>/dev/null | head -200 | while IFS= read -r p; do
+  if [ -n "$(git -C "$(dirname -- "$p")" ls-files -- "$(basename -- "$p")" 2>/dev/null | head -1)" ]; then continue; fi
+  printf 'C\t%s\n' "$p"; done
+if [ -e "$d/.git" ]; then git -C "$d" ls-files -o --directory 2>/dev/null | head -200 |
+  while IFS= read -r p; do case $p in */) printf 'U\t%s\n' "$d/${p%/}";; esac; done; fi
+''')
+# Folders by size, whatever they are called (dumps/, game/, cache/, run/ ...): a capped ``du`` keeps what it counted
+# when the cap hits. A folder that holds a checkout (a ``.git`` inside), tracked files, or sits in a checkout
+# without being git-ignored, is source: never listed.
+_INNER_BIG = (
+    r'''timeout 45 du -k -x --max-depth=4 -- "$d" 2>/dev/null | awk -F'\t' -v m=@MIN_KB@ '$1 >= m' | sort -rn |
+  head -300 | while IFS=$'\t' read -r k p; do
+  [ "$p" = "$d" ] && continue
+  [ -e "$p/.git" ] && continue
+  if git -C "$p" rev-parse --show-toplevel >/dev/null 2>&1 && ! git -C "$p" check-ignore -q -- "$p" 2>/dev/null; then continue; fi
+  if [ -n "$(find "$p" -maxdepth 4 -name .git -print -quit 2>/dev/null)" ]; then continue; fi
+  if [ -n "$(git -C "$(dirname -- "$p")" ls-files -- "$(basename -- "$p")" 2>/dev/null | head -1)" ]; then continue; fi
+  printf 'B\t%s\t%s\n' "$k" "$p"; done
+''')
+
+
+def _inner_script() -> str:
+    return _INNER_FIND + _INNER_BIG.replace("@MIN_KB@", str(max(1, BIG_INNER_BYTES // 1024))) + "echo DONE\n"
 
 
 _SIZE_SCRIPT = (
@@ -1524,6 +1563,7 @@ _SIZE_SCRIPT = (
     'if [ $rc -eq 124 ]; then printf \'L\\t%s\\n\' "$(printf %s "$o" | awk -v p="$p" \'$2 != p {s += $1} END {print s + 0}\')"; '
     'else printf \'S\\t%s\\n\' "$(printf %s "$o" | tail -n 1 | cut -f1)"; fi')
 INNER_BUDGET_S = 40.0
+INNER_SCAN_DEADLINE_S = 150.0
 
 
 def _walk_size(run: Run, path: str) -> Optional[int]:
@@ -1551,24 +1591,34 @@ def _scan_inner(run: Run, folder: str, budget_s: float = INNER_BUDGET_S) -> Opti
     failed. Each folder is sized with a capped walk and the whole scan stops sizing at ``budget_s``; the ones
     left unsized are not listed this time (the next scan, an hour on, starts with them)."""
     try:
-        code, out = run(f"set -- {_q(folder)}; " + _INNER_SCRIPT)
+        code, out = run(f"set -- {_q(folder)}; " + _inner_script())
     except Exception:
         logger.debug("created paths: inner scan failed", exc_info=True)
         return None
     if code != 0 or "DONE" not in out:
         return None
-    named, loose = [], []
+    named, loose, big = [], [], {}
     for line in out.splitlines():
         if line[:2] in ("C\t", "U\t"):
             p = posixpath.normpath(line[2:])
             if _valid_path(p) and p != folder and _within(p, folder):
                 (named if line[0] == "C" else loose).append(p)
+        elif line.startswith("B\t"):
+            _, _, rest = line.partition("\t")
+            kb, _, raw = rest.partition("\t")
+            p = posixpath.normpath(raw)
+            if kb.isdigit() and _valid_path(p) and p != folder and _within(p, folder):
+                big[p] = int(kb) * 1024
     # An untracked folder that holds a build folder is listed by that build folder, the more precise item.
     loose = [p for p in loose if not any(_within(q, p) for q in named)]
     found = list(dict.fromkeys(named + loose))
     found = [p for p in found if not any(q != p and _within(p, q) for q in found)]
+    # A large folder is listed by what holds its size: one that a single subfolder fills by half or more gives
+    # way to that subfolder. A named or git-ignored item beats a large folder it holds or sits inside.
+    big = {p: n for p, n in big.items() if not any(q != p and _within(q, p) and m * 2 >= n for q, m in big.items())
+           and not any(_within(p, q) or _within(q, p) for q in found)}
     start = time.monotonic()
-    items = []
+    items = [{"path": p, "size": n, "big": True} for p, n in big.items()]
     for p in found:
         if time.monotonic() - start >= budget_s:
             break
@@ -1586,28 +1636,36 @@ def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] 
     now = time.time()
     changed = False
     rows: list[dict] = []
+    # Folders never scanned go first, then the stalest, so a scan cut off by its overall deadline resumes where it
+    # stopped on the next call instead of re-scanning the same first folders every time.
+    entries = sorted(entries, key=lambda e: float((cache.get(e.get("path")) or {}).get("checked") or 0)
+                     if isinstance(e, dict) else 0.0)
+    started = time.monotonic()
     for e in entries:
         if not (isinstance(e, dict) and e.get("dir") and e.get("exists", True) and _valid_path(e.get("path"))):
             continue
         folder = e["path"]
         got = cache.get(folder)
-        if run is not None and (not isinstance(got, dict) or now - float(got.get("checked") or 0) >= INNER_TTL_S):
+        stale = not isinstance(got, dict) or now - float(got.get("checked") or 0) >= INNER_TTL_S
+        if run is not None and stale and time.monotonic() - started < INNER_SCAN_DEADLINE_S:
             items = _scan_inner(run, folder)
             if items is not None:
                 got = cache[folder] = {"checked": now, "items": items}
                 changed = True
         for i in (got or {}).get("items") or []:
             if int(i.get("size") or 0) >= MIN_INNER_BYTES:
+                big = i.get("big") is True
                 rows.append({"path": i["path"], "size": int(i["size"]), "dir": True, "inside": folder,
-                             "by": e.get("by"), "kind": "build output",
-                             "label": f"regenerable build output inside {folder}"})
+                             "by": e.get("by"), "kind": "large folder" if big else "build output",
+                             "label": (f"large folder inside {folder}, not recognised as build output: check what it "
+                                       "holds first" if big else f"regenerable build output inside {folder}")})
     if changed:
         with _LOCK:
             fresh = load(data.get("chat") or chat_key(agent))
             fresh["inner"] = {**(fresh.get("inner") or {}), **cache}
             _save(fresh["chat"], fresh)
     rows.sort(key=lambda r: -r["size"])
-    return rows
+    return list({r["path"]: r for r in reversed(rows)}.values())[::-1]
 
 
 def _forget_inner(data: dict, path: str) -> None:
