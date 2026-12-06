@@ -55,7 +55,7 @@ def _big_review(extra_chars: int = 0, other_words: int = 400) -> A.ReviewInput:
     while sum(len(x) + 1 for x in lines) < want * 4 + extra_chars:
         n += 1
         lines.append(f'{{"tool": "terminal", "id": "c{n}", "args": {{"command": "echo {n} ' + "pad " * 150 + '"}}')
-        lines.append('{"outcome": "ok", "id": "c%d"}' % n)
+        lines.append(f'{{"outcome": "ok", "id": "c{n}"}}')
         lines.append(f"Assistant: older prose {n} " + "words " * 40)
     chains = ("<approval_chains>\nApproval 1 (newest first):\n- User (the user's own words): yes do it\n"
               "- Agent brief written in the turn the user answered (delegate_task written by the agent, outcome ok), "
@@ -67,7 +67,7 @@ def _big_review(extra_chars: int = 0, other_words: int = 400) -> A.ReviewInput:
 
 
 def test_oversized_prompt_is_trimmed_and_decided(wire, caplog):
-    state, sent = wire
+    _state, sent = wire
     review = _big_review()
     user = A.user_prompt(review)
     assert _tokens(A.system_prompt(2), user) + A.stage_budget(2) > WINDOW  # really oversized
@@ -122,7 +122,7 @@ def test_impossible_case_still_asks(wire):
 
 
 def test_fitting_prompt_is_untouched(wire):
-    state, sent = wire
+    _state, sent = wire
     review = A.ReviewInput(lines=["User: hi"], action="{}")
     A.review_input(review)
     assert sent and sent[-1]["messages"][1]["content"] == A.user_prompt(review)

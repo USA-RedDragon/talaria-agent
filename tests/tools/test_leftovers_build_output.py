@@ -16,7 +16,7 @@ CHAT = "chat-relift"
 
 
 def _run(script):
-    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
     return p.returncode, p.stdout
 
 
