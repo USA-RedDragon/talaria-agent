@@ -10,6 +10,7 @@ crash-recovery wiring. Only the async lifecycle lives here; the child run is an 
 from __future__ import annotations
 
 import collections
+import contextlib
 import contextvars
 import itertools
 import json
@@ -306,8 +307,16 @@ def recover_abandoned_delegations() -> int:
     if not (recoveries or recovered):
         return 0
     with _DB_LOCK, _ledger() as store:
-        return store.coordination.recover_abandoned_delegations(
+        count = store.coordination.recover_abandoned_delegations(
             recoveries=recoveries, subagent_recoveries=subagent_recoveries(recovered, promised), limits=_limits())
+    # Each lane that died with its owner goes on its parent's plan, so it outlives the summary (todo_lane_ends).
+    from tools.todo_lane_ends import note_end
+    with contextlib.suppress(Exception), _ledger() as store:
+        for sid, (record, _stopped) in recovered.items():
+            cause = record.get("stop_cause")
+            note_end(store, sid, record, {"status": "interrupted" if cause == "gateway_shutdown" else "unknown"},
+                     cause)
+    return count
 
 
 def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any]) -> tuple[list[Any], set[str]]:
@@ -326,6 +335,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
         task = row.task if isinstance(row.task, dict) else {}
         error = "Delegation owner exited before recording a terminal result; outcome unknown."
         recovered_results = _recovered_results(task, row.result, error)
+        goals = [g for g in (task.get("goals") or [task.get("goal")]) if g]
         if recovered_results:
             done = sum(1 for r in recovered_results if r.get("status") != "unknown")
             error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
@@ -352,6 +362,11 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
             finished = any(r.get("status") != "unknown" for r in recovered_results or ())
             silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
             diagnostics.update({"waiting_to_resume": promised} if silent else {})
+        elif goals:
+            # No record to continue from: the work is lost unless the parent starts it again. Say what it was.
+            shown = "; ".join(" ".join(str(g).split())[:200] for g in goals[:5])
+            error += (f" Nothing can continue it, and no subagent is working on it now: re-dispatch the lane "
+                      f"(delegate_task with the same goal) unless it is no longer wanted. Goal: {shown}")
         event = {
             "type": "async_delegation", "delegation_id": delegation_id, "session_key": row.origin_session,
             "origin_ui_session_id": row.origin_ui_session_id, "origin_session_id": row.origin_session_id or "",

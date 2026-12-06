@@ -92,7 +92,9 @@ class TodoStore:
                     cur["parent"] = parent
                 else:
                     cur.pop("parent", None)
-            for key, cap in (("notes", self._cap_notes), ("owner", self._cap_owner)):
+            if "owner" in t and self._cap_owner(str(t["owner"] or "").strip()) != cur.get("owner", ""):
+                cur.pop("ended", None)  # another lane (or the parent itself) took the item over
+            for key, cap in (("notes", self._cap_notes), ("owner", self._cap_owner), ("ended", self._cap_notes)):
                 if key in t:
                     value = cap(str(t[key] or "").strip())
                     if value:
@@ -159,6 +161,9 @@ class TodoStore:
             if keep:
                 marker = _STATUS_MARKERS.get(item["status"], "[?]")
                 owner = f" [owner {item['owner']}]" if item.get("owner") else ""
+                if item.get("owner") and item.get("ended"):
+                    owner = f" [owner {item['owner']} ENDED: {item['ended']}]"
+                    ended_lanes.append(item["id"])
                 out.append(f"{'  ' * depth}- {marker} {item['id']}. "
                            f"{item['content']} ({item['status']}){owner}")
                 if item.get("notes"):
@@ -170,11 +175,16 @@ class TodoStore:
             return keep
 
         lines = [TODO_INJECTION_HEADER]
+        ended_lanes: list[str] = []
         for item in self._items:
             if not item.get("parent"):
                 render(item, 0, lines)
         if len(lines) == 1:
             return None
+        if ended_lanes:
+            lines.append(f"ENDED lanes ({', '.join(ended_lanes)}): no subagent is working these now, whatever an "
+                         "earlier summary says. Continue each (delegate_task action='continue'), re-dispatch it, or "
+                         "mark it completed or cancelled; never leave it as if a lane were on it.")
         counts = self.counts()
         done = [f"{counts[s]} {s}" for s in ("completed", "cancelled") if counts[s]]
         if done:
@@ -241,6 +251,10 @@ class TodoStore:
         owner = TodoStore._cap_owner(str(item.get("owner") or "").strip())
         if owner:
             result["owner"] = owner
+            # Set by the harness when the owner's run ended (tools/todo_lane_ends.py); cleared when it runs again.
+            ended = TodoStore._cap_notes(str(item.get("ended") or "").strip())
+            if ended:
+                result["ended"] = ended
         return result
 
     @staticmethod

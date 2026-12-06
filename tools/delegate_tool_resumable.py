@@ -308,6 +308,10 @@ def record_start(run: Any) -> None:
             owners.update(_ancestor_sessions(child))
             owners.discard("")
             record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
+                      # The session that spawned it: its todo list hears when this lane ends (todo_lane_ends).
+                      "parent_session_id": prev.get("parent_session_id") or str(
+                          getattr(child, "_parent_session_id", "") or getattr(run.parent_agent, "session_id", "")
+                          or "") or None,
                       "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
                       # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
                       "unit_id": getattr(child, "_delegation_unit_id", None),
@@ -348,6 +352,9 @@ def record_start(run: Any) -> None:
         return
     durable["pending"] = None if outcome else _do
     child._delegate_durable = durable
+    if outcome and origin != "spawn":  # a continued lane runs again: its parent's items lose their ENDED mark
+        from tools.todo_lane_ends import note_running, with_store
+        with_store(path, lambda store: note_running(store, sid, owners))
 
 
 def _flush(durable: dict[str, Any]) -> bool:
@@ -475,6 +482,12 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
         durable["stopped"] = True  # no start retry may run after the stop, landed or not
         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim
             _write(durable.get("db"), _do)
+    if flushed:
+        # The parent's plan hears that this lane ended (outside the record lock: its own transaction).
+        from tools.todo_lane_ends import note_end, with_store
+        record = _write(durable.get("db"), lambda ledger: _row(ledger, sid)) or {}
+        with_store(durable.get("db"), lambda store: note_end(store, sid, record, entry,
+                                                             live_cause or record.get("stop_cause")))
 
 
 def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
