@@ -45,7 +45,7 @@ class Settings:
     cache_s: float = 600.0
 
     @classmethod
-    def defaults(cls) -> "Settings":
+    def defaults(cls) -> Settings:
         return cls()
 
 
@@ -130,7 +130,7 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
             _CACHE[key] = {"at": now, "sizes": {}, "gone": set(), "fs": {}, "regen": {}, "home": ""}
         return True
     try:
-        code, out = run(_script(paths, big))
+        _code, out = run(_script(paths, big))
     except Exception:
         logger.debug("disk footprint: probe failed", exc_info=True)
         return False
@@ -259,11 +259,11 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
         return None
     now = now if now is not None else time.time()
     try:
-        if kick and stale(agent, now):
-            _kick(agent, now)
         data = cp.load(key)
         if not data["entries"]:
-            return None
+            return None  # nothing recorded: no backend is touched
+        if kick and stale(agent, now):
+            _kick(agent, now)
         me = cp.creator_id(agent)
         with _LOCK:
             cache = _CACHE.get(key)

@@ -166,3 +166,11 @@ def test_config_defaults_carry_the_keys():
     lo = DEFAULT_CONFIG["leftovers"]
     assert lo["footprint_warn_gb"] == 50 and lo["footprint_min_free_pct"] == 15
     assert lo["footprint_min_free_gb"] == 50 and lo["footprint_enabled"] is True
+
+
+def test_a_chat_with_no_recorded_paths_never_touches_the_backend(home, monkeypatch):
+    settings(monkeypatch)
+    touched = []
+    monkeypatch.setattr(cp, "agent_run", lambda _a: touched.append(1))
+    assert df.step_note(Agent("empty")) is None
+    assert touched == []
