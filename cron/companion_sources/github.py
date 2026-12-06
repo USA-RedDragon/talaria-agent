@@ -87,7 +87,9 @@ class GitHubAdapter(Adapter):
         return out
 
     def _repos(self, ctx, get, user, since, authed):
-        repos = get(f"/users/{user}/repos?type=owner&sort=pushed&per_page=100")
+        # /users/{u}/repos lists public repos only, even with a token; /user/repos adds his private ones.
+        repos = get("/user/repos?affiliation=owner&sort=pushed&per_page=100" if authed
+                    else f"/users/{user}/repos?type=owner&sort=pushed&per_page=100")
         prev = ctx.cursor.get("counts") or {}
         counts, out = {}, []
         recent = []
