@@ -362,7 +362,7 @@ def test_list_settles_vanished_path_as_gone(home):
     shutil.rmtree(d)
     assert tool(a, "list")["count"] == 0
     assert cp.pending(a) == []
-    e = [x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d)][0]
+    e = next(x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d))
     assert e["exists"] is False
 
 
@@ -375,7 +375,7 @@ def test_offline_probe_is_not_gone(home, monkeypatch):
         raise OSError("device offline")
     monkeypatch.setattr(cp, "agent_run", lambda _a: dead)
     tool(a, "list")
-    e = [x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d)][0]
+    e = next(x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d))
     assert e.get("exists", True) is True
 
 
