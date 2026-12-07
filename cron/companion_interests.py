@@ -30,6 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "interest_sample_chars": 160,
     "interest_batch_chars": 30000,
     "interest_min_weeks": 2,
+    "interest_span_weeks": 3,  # one chat counts as recurring only over this many weeks
     "interest_half_life_days": 30,
     "interest_stale_days": 45,
     "interest_regroup_days": 7,
@@ -354,11 +355,31 @@ def _durable(item: dict[str, Any], priors: dict[str, Any], now: datetime,
     return round(base * 0.5 ** (idle / float(settings["interest_floor_half_life_days"])), 2)
 
 
+def _recurs(weeks: int, chats: int, settings: dict[str, Any]) -> bool:
+    """He comes back to it: in at least ``interest_min_weeks`` weeks, and either in separate chats
+    or across ``interest_span_weeks`` weeks (one chat open a fortnight is still one errand)."""
+    return weeks >= int(settings["interest_min_weeks"]) and (
+        chats >= 2 or weeks >= int(settings["interest_span_weeks"]))
+
+
+def _owned(item: dict[str, Any]) -> bool:
+    """Strong ownership: a repository he commits to for it, or two or more of his skills. One
+    skill, a project folder or a note is not enough: any chat can run in a folder or use a skill."""
+    return bool(item.get("repos")) or len(item.get("skills") or []) >= 2
+
+
+def listed(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """The interests to show: not merged away and not a one-off task."""
+    return [i for i in state["interests"].values() if i.get("status") not in ("merged", "task")]
+
+
 def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
            settings: dict[str, Any], floor: float = 0.0) -> None:
     """Weight from the chat evidence of its labels: distinct weeks count most, then chats, then
     (log) messages; a project folder, skill or note adds a little; the sum halves for every
-    ``interest_half_life_days`` without a mention."""
+    ``interest_half_life_days`` without a mention. An item that recurs in fewer than
+    ``interest_min_weeks`` weeks and is not owned (:func:`_owned`) is a ``task``, not an interest:
+    one burst of chats is a chore however many messages it took, and it gets no durable floor."""
     weeks: set[str] = set()
     chats: set[str] = set()
     messages, last_at = 0, ""
@@ -373,6 +394,10 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
     if weeks:
         base += (1.0 if item.get("folders") else 0) + (0.5 if item.get("skills") else 0) \
             + (0.5 if item.get("in_notes") else 0)
+    recurs = _recurs(len(weeks), len(chats), settings)
+    owned = _owned(item)
+    if floor and not (recurs or owned):
+        floor = 0.0  # a skill used once is a chore, not a hobby
     idle = (now - datetime.fromisoformat(last_at)).days if last_at else 999
     decay = 0.5 ** (max(idle, 0) / float(settings["interest_half_life_days"]))
     raw = round(base * decay, 2)
@@ -386,8 +411,8 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
         return
     if item.get("muted_at"):
         item["status"] = "muted"  # the user's mute is sticky; only he lifts it
-    elif len(weeks) < int(settings["interest_min_weeks"]):
-        item["status"] = "candidate"
+    elif not (recurs or owned):
+        item["status"] = "task"
     elif idle > int(settings["interest_stale_days"]):
         item["status"] = "dormant"
     else:

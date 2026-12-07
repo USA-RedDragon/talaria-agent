@@ -125,7 +125,7 @@ def _by_name(store_dir):
     return {i["name"]: i for i in interests.load_interests(store_dir)["interests"].values()}
 
 
-def test_interests_are_weighted_by_weeks_and_chats_and_one_week_chores_stay_candidates(home):
+def test_interests_are_weighted_by_weeks_and_chats_and_one_week_chores_are_tasks(home):
     store_dir = home / "companion"
     llm = _fake_llm()
     priors = {"skills": [{"name": "rf-design", "uses": 4}], "notes": "Jacob is a ham (DMR)."}
@@ -139,7 +139,7 @@ def test_interests_are_weighted_by_weeks_and_chats_and_one_week_chores_stay_cand
     assert (radio["weeks"], radio["chats"], radio["status"]) == (3, 2, "active")
     assert radio["news"] == "DMR firmware and AREDN releases"
     assert radio["last_mentioned"] == "2026-12-05"
-    assert (chore["weeks"], chore["status"]) == (1, "candidate")
+    assert (chore["weeks"], chore["status"]) == (1, "task")
     assert radio["weight"] > chore["weight"] > 0
 
 
@@ -150,7 +150,7 @@ def test_labels_the_model_invents_carry_no_weight(home):
     interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home, llm,
                                  now=NOW)
     astro = _by_name(store_dir)["Astrophotography"]
-    assert (astro["weeks"], astro["status"]) == (0, "candidate")
+    assert (astro["weeks"], astro["status"]) == (0, "task")
 
 
 def test_a_regrouped_interest_keeps_its_id(home):
@@ -231,7 +231,7 @@ def test_gate_offers_active_interests_for_a_news_check_once_per_cooldown(tmp_pat
     store_dir = tmp_path / "companion"
     _active(store_dir)
     state = interests.load_interests(store_dir)
-    state["interests"]["c1"] = {"id": "c1", "name": "GameStop order", "status": "candidate",
+    state["interests"]["c1"] = {"id": "c1", "name": "GameStop order", "status": "task",
                                 "weight": 2.0, "news": "order status"}
     interests.save_interests(store_dir, state)
     out = companion.gate(store_dir, now=_at(6, 10))
@@ -361,11 +361,15 @@ def _work_home(tmp_path):
     _state_db(home / "state.db", [
         ("tfe", "local", "ticket 4412", _days_ago(40), _days_ago(1), 0, 0, None, None),
         ("radio", "local", "dmrgo", _days_ago(40), _days_ago(1), 0, 0, None, None),
+        ("tfe2", "local", "ticket 4413", _days_ago(40), _days_ago(1), 0, 0, None, None),
+        ("radio2", "local", "mmdvm", _days_ago(40), _days_ago(1), 0, 0, None, None),
     ], [
         ("tfe", "user", "customer's TFE agent fails to register", _days_ago(30), None, _BY_USER),
         ("tfe", "user", "check the TFE run task logs again", _days_ago(2), None, _BY_USER),
         ("radio", "user", "the IPSC bridge drops calls on slot 2", _days_ago(30), None, _BY_USER),
         ("radio", "user", "add talkgroup routing for DMR", _days_ago(2), None, _BY_USER),
+        ("tfe2", "user", "another TFE customer hits the same bug", _days_ago(20), None, _BY_USER),
+        ("radio2", "user", "the IPSC peer needs a talkgroup map", _days_ago(20), None, _BY_USER),
     ])
     return home
 
@@ -567,7 +571,7 @@ def test_notes_alone_never_make_a_floor(home):
     interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
                                  home, _fake_llm(groups=[group]), now=NOW)
     item = _by_name(home / "companion")["Notes only"]
-    assert item.get("floor", 0) == 0 and item["status"] == "candidate"
+    assert item.get("floor", 0) == 0 and item["status"] == "task"
 
 
 def test_a_work_interest_floor_is_demoted_too(home):
@@ -696,3 +700,109 @@ def test_synthetic_chats_never_reach_discovery(home):
     assert "probe" not in corpus and "plain" in corpus
     loops = {c["session_id"] for c in reader.recent_chats(since, after={})}
     assert "probe" not in loops and "plain" in loops
+
+
+# --- an interest recurs or is owned; a one-off chore is a task -------------------------------------
+
+def _tasks_home(tmp_path):
+    """Chats by topic: ``hobby`` returns over three weeks in one chat, ``fix`` and ``review`` are
+    single chats in one week (``review`` has two chats), ``owned`` is one week but a repo he
+    commits to, ``skilled`` is one week and one skill."""
+    home = tmp_path / "home"
+    (home / "device").mkdir(parents=True)
+    rows = [(s, "local", s, _days_ago(40), _days_ago(1), 0, 0, None, None)
+            for s in ("hobby", "fix", "review", "review2", "owned", "skilled", "twice", "pair", "pair2")]
+    _state_db(home / "state.db", rows, [
+        ("hobby", "user", "modpack mod list needs a rebalance", _days_ago(30), None, _BY_USER),
+        ("hobby", "user", "modpack quest chapter is broken", _days_ago(16), None, _BY_USER),
+        ("hobby", "user", "modpack launcher update please", _days_ago(2), None, _BY_USER),
+        ("fix", "user", "fix the broken dependency on my box", _days_ago(3), None, _BY_USER),
+        ("review", "user", "compare these two shampoo products", _days_ago(3), None, _BY_USER),
+        ("review2", "user", "which shampoo has fewer sulfates", _days_ago(2), None, _BY_USER),
+        ("owned", "user", "my firmware project needs a build fix", _days_ago(3), None, _BY_USER),
+        ("skilled", "user", "set up recording once", _days_ago(3), None, _BY_USER),
+        ("twice", "user", "the car needs an oil change", _days_ago(10), None, _BY_USER),
+        ("twice", "user", "the car oil change was done", _days_ago(2), None, _BY_USER),
+        ("pair", "user", "telescope mount drifts again", _days_ago(10), None, _BY_USER),
+        ("pair2", "user", "telescope guiding calibration", _days_ago(2), None, _BY_USER),
+    ])
+    return home
+
+
+_TASK_TABLE = {"modpack": ["modpack"], "dependency": ["dependency fix"], "shampoo": ["shampoo review"],
+               "firmware": ["firmware project"], "recording": ["recording setup"], "oil change": ["car repair"],
+               "telescope": ["telescope"]}
+_TASK_GROUPS = [
+    {"name": "Modpack", "labels": ["modpack"], "news": "modpack releases"},
+    {"name": "Dependency fix", "labels": ["dependency fix"], "news": ""},
+    {"name": "Shampoo review", "labels": ["shampoo review"], "news": ""},
+    {"name": "Firmware project", "labels": ["firmware project"], "news": "releases",
+     "repos": ["fw"]},
+    {"name": "Recording setup", "labels": ["recording setup"], "news": "", "skills": ["obs"]},
+    {"name": "Car repair", "labels": ["car repair"], "news": ""},
+    {"name": "Telescope", "labels": ["telescope"], "news": "mount firmware"}]
+
+
+def _run_tasks(tmp_path, groups=None, priors=None):
+    home = _tasks_home(tmp_path)
+    interests.discover_interests(
+        home / "companion", companion.ChatReader(home / "state.db"), home,
+        _fake_llm(tags=_TASK_TABLE, groups=groups or _TASK_GROUPS), now=NOW,
+        priors=priors if priors is not None else {
+            "repos": [{"name": "fw", "commits_1y": 30, "last_commit": "2026-12-01T00:00:00+00:00"}],
+            "skills": [{"name": "obs", "uses": 1, "last_used": "2026-12-03T00:00:00+00:00"}]})
+    return _by_name(home / "companion")
+
+
+def test_a_single_chat_in_one_week_is_a_task_not_an_interest(tmp_path):
+    found = _run_tasks(tmp_path)
+    assert found["Dependency fix"]["status"] == "task"
+    assert found["Shampoo review"]["status"] == "task"
+
+
+def test_two_chats_in_the_same_week_are_still_one_burst_and_a_task(tmp_path):
+    found = _run_tasks(tmp_path)
+    assert (found["Shampoo review"]["chats"], found["Shampoo review"]["weeks"]) == (2, 1)
+    assert found["Shampoo review"]["status"] == "task"
+
+
+def test_one_chat_he_returns_to_over_weeks_is_an_interest(tmp_path):
+    found = _run_tasks(tmp_path)
+    assert (found["Modpack"]["chats"], found["Modpack"]["weeks"]) == (1, 3)
+    assert found["Modpack"]["status"] == "active"
+
+
+def test_one_chat_over_two_adjacent_weeks_is_still_a_task(tmp_path):
+    item = _run_tasks(tmp_path)["Car repair"]
+    assert (item["chats"], item["weeks"], item["status"]) == (1, 2, "task")
+
+
+def test_separate_chats_in_separate_weeks_make_an_interest(tmp_path):
+    item = _run_tasks(tmp_path)["Telescope"]
+    assert (item["chats"], item["weeks"], item["status"]) == (2, 2, "active")
+
+
+def test_a_repo_he_commits_to_is_ownership_enough_for_one_week(tmp_path):
+    assert _run_tasks(tmp_path)["Firmware project"]["status"] == "active"
+
+
+def test_one_skill_alone_is_not_ownership_and_gives_no_floor(tmp_path):
+    item = _run_tasks(tmp_path)["Recording setup"]
+    assert item["status"] == "task" and item["floor"] == 0
+
+
+def test_two_skills_without_any_chat_are_ownership(home):
+    interests.discover_interests(home / "companion", companion.ChatReader(home / "state.db"),
+                                 home, _fake_llm(groups=[PCB_GROUP]), now=NOW,
+                                 priors={"skills": _durable_priors()["skills"]})
+    assert _by_name(home / "companion")["PCB and RF design"]["status"] == "active"
+
+
+def test_tasks_are_not_offered_to_the_check_and_not_listed(tmp_path):
+    _run_tasks(tmp_path)
+    store_dir = tmp_path / "home" / "companion"
+    state = interests.load_interests(store_dir)
+    names = {i["name"] for i in interests.listed(state)}
+    assert names == {"Modpack", "Firmware project", "Telescope"}
+    assert {i["name"] for i in state["interests"].values() if i["status"] == "task"} == {
+        "Dependency fix", "Shampoo review", "Recording setup", "Car repair"}

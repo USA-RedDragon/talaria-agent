@@ -173,8 +173,7 @@ def main(argv: list[str]) -> int:
         for item in store["items"].values():
             counts[item["status"]] = counts.get(item["status"], 0) + 1
         from cron import companion_interests
-        topics = sorted((i for i in companion_interests.load_interests(store_dir)["interests"]
-                         .values() if i.get("status") != "merged"),
+        topics = sorted(companion_interests.listed(companion_interests.load_interests(store_dir)),
                         key=lambda i: -float(i.get("weight") or 0))
         print(json.dumps({"open_loops": counts,
                           "interests": [{k: i.get(k) for k in (
