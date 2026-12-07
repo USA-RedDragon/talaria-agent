@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
@@ -204,6 +205,13 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+async def arestore_local_session(authority, sid):
+    """``restore_local_session`` with the receipt validation (a dozen stored reads) on a worker thread; only the
+    publication, which touches the loop's own state, runs on the loop."""
+    prepared = await asyncio.to_thread(prepare_local_session, authority, sid)
+    return publish_local_session(authority, sid, prepared)
+
+
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
     """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
     from gateway.session_authority import LiveSession
@@ -274,13 +282,24 @@ def _route_already_restored(store, route, target, lineage):
     return current is not None and current.session_id == target and target in lineage
 
 
-def transcript_target(authority, ref):
-    """The current physical transcript of logical *ref* (a local receipt's entry, else the tip)."""
+def transcript_target(authority, ref, *, restore=True):
+    """The current physical transcript of logical *ref* (a local receipt's entry, else the tip). *restore*
+    False: the session was restored just now (``atranscript_target``), so only the receipt is read."""
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
-        restore_local_session(authority, ref.session_id)
+        if restore:
+            restore_local_session(authority, ref.session_id)
         return authority_persistence(authority).bindings.receipt(ref.session_id).current_target
     return authority.physical_target(ref)
+
+
+async def atranscript_target(authority, ref):
+    """``transcript_target`` with its stored reads off the loop."""
+    live = authority.sessions[ref.session_id]
+    if live.source is not None and live.source.platform == Platform.LOCAL:
+        await arestore_local_session(authority, ref.session_id)
+        return await asyncio.to_thread(transcript_target, authority, ref, restore=False)
+    return await asyncio.to_thread(authority.physical_target, ref)
 
 
 # A resume reply's rows reach Ink twice (``messages`` and ``display_messages``). Archived rows are display-only
@@ -303,17 +322,28 @@ def display_rows(store, target):
     REST transcript show it: every live row, and the newest compaction-archived rows that fit what the
     live rows leave of ``RESUME_HISTORY_BYTES`` (``truncated`` when older ones were left out). A lineage
     over the resume cap shows only the live rows."""
+    _live_rows_read, ids, kept, truncated = _read_display(store, target)
+    return ids, kept, truncated
+
+
+def _read_display(store, target):
+    """``(live rows, live row ids, display rows, truncated)``: ``display_rows`` with the live rows it read."""
+    from gateway.rpc_latency import stage
     from persistence.conversation.messages import ConversationRequest, ResumeTooLarge, TranscriptView
     from storage_limits import resolved_max_resume_messages
-    live_rows = _live_rows(store, target)
+    with stage('live'):
+        live_rows = _live_rows(store, target)
     live = {row['_row_id'] for row in live_rows}
     try:
         store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
     except ResumeTooLarge:
-        return live, [], False
-    kept, truncated = _fit_archive(live_rows, [row.as_openai_message() for row in store.messages.read_conversation(
-        target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))])
-    return live, kept, truncated
+        return live_rows, live, [], False
+    with stage('lineage'):
+        lineage = [row.as_openai_message() for row in store.messages.read_conversation(
+            target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+    with stage('fit'):
+        kept, truncated = _fit_archive(live_rows, lineage)
+    return live_rows, live, kept, truncated
 
 
 def _fit_archive(live_rows, display):
@@ -333,16 +363,42 @@ def _fit_archive(live_rows, display):
 
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
-    target = transcript_target(authority, ref)
-    return (target, *await asyncio.to_thread(_read_history, authority_persistence(authority), target))
+    from gateway.rpc_latency import stage, timed_in_worker
+    with stage('target'):
+        target = await atranscript_target(authority, ref)
+    return (target, *await timed_in_worker(_read_history, authority_persistence(authority), target))
+
+
+# The last few lineages read: a transcript nobody wrote since is not projected again (a reconnect storm reopens
+# every chat; the unchanged ones were each re-read and re-projected whole). Keyed by the store and the physical
+# target; valid only while the lineage's revision fingerprint (rows, ids, rewrites) is the one it was read at.
+_HISTORY_CACHE_SIZE = 4
+_history_cache: dict = {}
+_history_cache_lock = threading.Lock()
 
 
 def _read_history(store, target):
     """``(display_rows(...), (live rows, revision))``, read on a worker thread. The revision is taken BEFORE
     the rows: a write landing between them moves it, so the locked part re-reads rather than trust the rows."""
-    revision = store.messages.conversation_revision(target)
-    rows = display_rows(store, target)
-    return rows, (_live_rows(store, target), revision)
+    from gateway.rpc_latency import note_count, stage
+    key = (id(store), target)
+    with stage('rev'):
+        revision = store.messages.conversation_revision(target)
+        lineage_revision = store.messages.conversation_revision(target, include_lineage=True)
+    with _history_cache_lock:
+        hit = _history_cache.get(key)
+    if hit is not None and hit[0] == lineage_revision:
+        note_count('cached', 1)
+        return hit[1], (hit[2], revision)
+    live_rows, live_ids, kept, truncated = _read_display(store, target)
+    rows = (live_ids, kept, truncated)
+    with _history_cache_lock:
+        _history_cache.pop(key, None)
+        _history_cache[key] = (lineage_revision, rows, live_rows, store)  # the store held: its id stays its own
+        while len(_history_cache) > _HISTORY_CACHE_SIZE:
+            _history_cache.pop(next(iter(_history_cache)))
+    note_count('rows', len(live_rows))
+    return rows, (live_rows, revision)
 
 
 def omitted_history_state(store, target):
@@ -399,7 +455,8 @@ def local_history(authority, ref, prepared=None):
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
     store = authority_persistence(authority)
-    target = transcript_target(authority, ref)
+    # A prepared read restored the session an instant ago (``prepare_history``): only the receipt is read again.
+    target = transcript_target(authority, ref, restore=prepared is None)
     fresh = prepared is not None and prepared[0] == target
     read_live, display, truncated = prepared[1] if fresh else display_rows(store, target)
     # The locked part runs on the owner loop: re-reading the whole live transcript here stalled every other

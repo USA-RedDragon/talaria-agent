@@ -325,3 +325,71 @@ async def test_a_resume_reads_no_transcript_rows_on_the_loop_thread(tmp_path, mo
     reply = await _resume(authority, actor, ref, display_projection=True)
     assert [row['content'] for row in reply['messages']][-1] == 'row 19'
     assert reads and loop_thread not in reads, 'a transcript read ran on the loop'
+
+
+def _spy_store_reads(monkeypatch):
+    """``[(thread id, stack of gateway frames)]`` of every stored read/write the store's holder runs."""
+    import traceback
+    from persistence.sqlite import _holder
+    seen = []
+    for name in ('_read_retrying_ioerr', '_execute_write'):
+        real = getattr(_holder.StoreHolder, name)
+
+        def spy(self, *args, _real=real, **kwargs):
+            seen.append((threading.get_ident(), [f'{f.name}' for f in traceback.extract_stack()
+                                                  if 'gateway' in f.filename or 'tui_gateway' in f.filename]))
+            return _real(self, *args, **kwargs)
+        monkeypatch.setattr(_holder.StoreHolder, name, spy)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_a_resume_reads_only_the_locked_pair_on_the_loop_thread(tmp_path, monkeypatch):
+    """Receipt validation, the id lookups and the lineage read run on workers. What stays on the loop is the
+    attach's locked part: the handle row and the live-tip revision (two indexed reads), nothing else."""
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, *[f'row {n}' for n in range(20)])
+    seen = _spy_store_reads(monkeypatch)
+    loop_thread = threading.get_ident()
+    await _resume(authority, actor, ref, display_projection=True)
+    on_loop = [stack for thread, stack in seen if thread == loop_thread]
+    assert any(thread != loop_thread for thread, _ in seen), 'the spy saw no worker read'
+    assert len(on_loop) <= 2, on_loop
+    assert all('attach' in stack and ('_handle' in stack or 'local_history' in stack) for stack in on_loop), on_loop
+
+
+@pytest.mark.asyncio
+async def test_a_resume_names_where_its_time_went(tmp_path, monkeypatch):
+    from gateway import rpc_latency
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, *[f'row {n}' for n in range(6)])
+    with rpc_latency.observe('session.resume', {'session_id': ref.session_id, 'display_projection': True}):
+        await _resume(authority, actor, ref, display_projection=True)
+        stages = rpc_latency.current_stages()
+    assert {'target', 'run', 'cpu', 'live', 'lineage', 'attach', 'locked', 'handle', 'lhist', 'tail', 'project',
+            'transcript'} <= set(stages)
+    assert stages['rows'] == 6
+    assert rpc_latency.shape({'display_projection': True, 'omit_messages': True}) == 'omit_messages,display_projection'
+
+
+@pytest.mark.asyncio
+async def test_a_resume_reads_the_live_rows_once_and_an_unchanged_lineage_not_again(tmp_path, monkeypatch):
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    _append(db, physical, *[f'row {n}' for n in range(8)])
+    messages = type(db.messages)
+    real, reads = messages.read_conversation, []
+
+    def spy(self, *args, **kwargs):
+        reads.append(1)
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(messages, 'read_conversation', spy)
+    first = await _resume(authority, actor, ref)
+    assert len(reads) == 2, 'the live rows once, the lineage once'
+    reads.clear()
+    again = await _resume(authority, actor, ref)
+    assert not reads, 'an unchanged lineage was read and projected again'
+    assert again['messages'] == first['messages']
+    _append(db, physical, 'one more')
+    after = await _resume(authority, actor, ref)
+    assert reads and after['messages'][-1]['content'] == 'one more'

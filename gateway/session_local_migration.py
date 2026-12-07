@@ -5,6 +5,7 @@ native control ticket, or the owner signed in to the Webapp: gateway.owner_ident
 The historical ID becomes the stable logical owner without copying its messages.
 Compression and reset may later advance the physical target, never FIFO identity.
 """
+import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime
 import json
@@ -58,6 +59,25 @@ def resolve_local_target(authority, actor, sid):
         authority.authorize(actor, ref, 'session:read')
         from gateway.session_local_recovery import restore_local_session
         return restore_local_session(authority, ref.session_id) if bound else ref
+    return adopt_legacy_session(authority, actor, row)
+
+
+async def aresolve_local_target(authority, actor, sid):
+    """``resolve_local_target`` with its stored reads and the receipt validation off the loop."""
+    store = authority_persistence(authority)
+    row = await asyncio.to_thread(store.sessions.get, sid)
+    if row is None:
+        raise AuthorityRefusal('not_found')
+    marks = await asyncio.to_thread(store.bindings.binding_marks, row.chat_id or sid,
+                                    lineage_of=sid if row.chat_id else None)
+    bound = marks.policy or marks.legacy
+    if bound and row.chat_id and marks.lineage_owner != row.chat_id:
+        raise AuthorityRefusal('storage_unavailable')
+    if bound or str(row.chat_id or '').startswith('local-'):
+        ref = SessionRef(authority.profile_id, row.chat_id)
+        authority.authorize(actor, ref, 'session:read')  # a live one's check reads nothing stored
+        from gateway.session_local_recovery import arestore_local_session
+        return await arestore_local_session(authority, ref.session_id) if bound else ref
     return adopt_legacy_session(authority, actor, row)
 
 

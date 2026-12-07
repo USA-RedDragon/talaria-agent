@@ -391,7 +391,7 @@ async def test_a_window_whose_resume_reads_history_while_a_fresh_launch_claims_t
     desktop.connection = AuthorityConnection(desktop.authority, desktop.transport, identity)
     other = AuthorityConnection(desktop.authority, _Transport(), identity)
     reading, release, resume_done = threading.Event(), threading.Event(), threading.Event()
-    read_rows = session_local_recovery.display_rows
+    read_rows = session_local_recovery._read_display
 
     def history_read_held_open(db, target):
         if not reading.is_set():
@@ -406,7 +406,7 @@ async def test_a_window_whose_resume_reads_history_while_a_fresh_launch_claims_t
         release.set()
         assert resume_done.wait(timeout=20), "the resume never finished"
 
-    monkeypatch.setattr(session_local_recovery, "display_rows", history_read_held_open)
+    monkeypatch.setattr(session_local_recovery, "_read_display", history_read_held_open)
     resume = asyncio.ensure_future(other.dispatch({
         "jsonrpc": "2.0", "id": 9, "method": "session.resume", "params": {"session_id": first}}))
     resume.add_done_callback(lambda _: resume_done.set())

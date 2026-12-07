@@ -23,7 +23,7 @@ SLOW_S = 1.0
 STAGES_S = 0.25
 SUMMARY_EVERY_S = 300.0
 # Methods whose summary also counts each request shape apart (the hub's stored picker vs the live feeds).
-_SPLIT_BY_SHAPE = frozenset({"session.list"})
+_SPLIT_BY_SHAPE = frozenset({"session.list", "session.resume"})
 _MAX_PER_WINDOW = 20000  # per method; a window past it keeps its first samples
 
 _lock = threading.Lock()
@@ -41,6 +41,16 @@ def note_stage(stage: str, seconds: float) -> None:
     stages = _stages.get()
     if stages is not None:
         stages[stage] = stages.get(stage, 0.0) + seconds
+
+
+@contextlib.contextmanager
+def stage(name: str) -> Iterator[None]:
+    """Note the wall time of the ``with`` body as the current request's *name* stage (nothing outside a request)."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        note_stage(name, time.perf_counter() - started)
 
 
 def note_count(name: str, count: int) -> None:
@@ -83,7 +93,8 @@ def _summary(samples: dict[str, list[float]]) -> str:
     return "; ".join(parts)
 
 
-_SHAPE_FLAGS = ("picker", "include_hidden", "workspace", "query", "cursor", "title", "audience", "source")
+_SHAPE_FLAGS = ("picker", "include_hidden", "workspace", "query", "cursor", "title", "audience", "source",
+                "omit_messages", "display_projection", "lazy", "defer_history")
 
 
 def shape(params: object) -> str:

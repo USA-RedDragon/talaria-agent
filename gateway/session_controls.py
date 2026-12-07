@@ -6,9 +6,11 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 import sqlite3
+import time
 import uuid
 
 from gateway.config import Platform
+from gateway.rpc_latency import note_stage, stage
 from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL, SessionActor, SessionRef, Submission
 from gateway.session_llm_oneshot import DeferredReply
 from gateway.session_persistence import authority_persistence
@@ -730,27 +732,32 @@ class AuthorityConnection:
             # the same durable local route as its full ID; ambiguous and missing prefixes retain
             # the normal not_found result.
             if re.fullmatch(r'local-[0-9a-f]{16}', ref.session_id):
-                resolved_id = authority_persistence(self.authority).sessions.resolve_id(ref.session_id)
+                resolved_id = await asyncio.to_thread(authority_persistence(self.authority).sessions.resolve_id,
+                                                      ref.session_id)
                 if resolved_id is not None:
                     ref = SessionRef(ref.profile_id, resolved_id)
-            from gateway.session_local_migration import adopts_client_history, resolve_local_target
+            from gateway.session_local_migration import adopts_client_history, aresolve_local_target
             from gateway.session_policy_refresh import refresh_settled
             from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
             # Another viewer's refresh mid-cleanup has committed a policy it has not published yet.
-            await refresh_settled(self.authority, ref.session_id)
+            with stage('settled'):
+                await refresh_settled(self.authority, ref.session_id)
             store = authority_persistence(self.authority)
-            row = store.sessions.get(ref.session_id)
+            resolving = time.perf_counter()
+            row = await asyncio.to_thread(store.sessions.get, ref.session_id)
             # Canonical LOCAL compression/reset segments keep the receipt on their logical
             # owner, not on the physical transcript ID the history picker / Desktop supplies
             # after list_sessions projects the tip (#139306).
             if row and (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
                         or adopts_client_history(self.authority, self.actor, row)):
-                ref = resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
+                ref = await aresolve_local_target(self.authority, self.actor,
+                                                  await asyncio.to_thread(store.lineage.tip, ref.session_id))
             elif row:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.
                 from gateway.session_route_recovery import messaging_owner_ref
                 ref = messaging_owner_ref(self.authority, ref)
+            note_stage('resolve', time.perf_counter() - resolving)  # on the loop: the reads above
         if params.get('editor') is not None:
             self.authority.authorize(self.actor, ref, 'session:control')
             from gateway.session_local_mcp import resume_editor_mcp
@@ -771,7 +778,8 @@ class AuthorityConnection:
             # (CFG-2); a snapshot poll on this attachment does not. Any open still adopts a frozen Bot Chat
             # whose earlier open found it busy (Desktop's warm `session.activate` resumes on one connection).
             from gateway.session_policy_refresh import refresh_resumed_policy
-            await refresh_resumed_policy(self.authority, ref, attached=ref.session_id in self.subscriptions)
+            with stage('policy'):
+                await refresh_resumed_policy(self.authority, ref, attached=ref.session_id in self.subscriptions)
         # ``omit_messages``: the client pages the transcript itself (Desktop over REST), so the attach reads no
         # compression lineage (a whole-lineage read here made every open of a long chat cost seconds).
         omit = params.get('omit_messages') is True
@@ -783,7 +791,8 @@ class AuthorityConnection:
             from gateway.session_open import open_local
             opening = open_local(self.authority, ref)
         try:
-            snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
+            with stage('attach'):
+                snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
             self.subscriptions[ref.session_id] = snapshot.subscription_id
             self.handed_back.discard(ref.session_id)
             self._spawn_notice(ref)
@@ -794,10 +803,12 @@ class AuthorityConnection:
             if live.source is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_policy import policy_for_source, refresh_profile_hooks
                 policy = policy_for_source(self.authority.runner, live.source)
-                await asyncio.to_thread(refresh_profile_hooks, policy)
+                with stage('hooks'):
+                    await asyncio.to_thread(refresh_profile_hooks, policy)
                 if opening is not None:
                     opening.fire(policy, live.route)
-                info = await snapshot_info(self.authority, snapshot.handle.ref)
+                with stage('info'):
+                    info = await snapshot_info(self.authority, snapshot.handle.ref)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
@@ -806,10 +817,13 @@ class AuthorityConnection:
         history, display = list(snapshot.history), {}
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
-            display['display_messages'] = display_projection(
-                [row for row in history if not model_only(row)], self.authority.profile_id)
+            with stage('project'):  # on the loop
+                display['display_messages'] = display_projection(
+                    [row for row in history if not model_only(row)], self.authority.profile_id)
+        with stage('transcript'):
+            transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
-                **await _resume_transcript(self.authority, ref, snapshot, history, omit), **display,
+                **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'authority_epoch': snapshot.handle.authority_epoch,
                 'replay_epoch': snapshot.replay_epoch, 'last_sequence': snapshot.last_sequence,

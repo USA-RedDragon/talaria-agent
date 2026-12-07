@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -386,9 +387,12 @@ class SessionAuthority:
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         self.authorize(actor, ref, 'session:read')
-        from gateway.session_local_recovery import local_history, prepare_history, transcript_target
+        from gateway.rpc_latency import note_stage, stage
+        from gateway.session_local_recovery import atranscript_target, local_history, prepare_history, transcript_target
         # The lineage read stays off the loop and the lock; without history the target is resolved under it.
         prepared = await prepare_history(self, ref) if history else None
+        if not history:
+            await atranscript_target(self, ref)  # restores it off the loop; the locked part reads only the receipt
         from gateway.session_onboarding import keep_from_discard
         # The last await before the viewer joins: a fresh launch's claim is taken back with no yield
         # before the join, and a delete already past it answers not_found below.
@@ -397,8 +401,11 @@ class SessionAuthority:
         self.authorize(actor, ref, 'session:read')
         live = self.sessions[ref.session_id]
         from gateway.session_queued_controls import pending_rows
+        locked = time.perf_counter()
         with live.event_stream.lock:
-            handle = self._handle(ref)  # before the viewer joins: a delete committed meanwhile is not_found
+            note_stage('lockwait', time.perf_counter() - locked)
+            with stage('handle'):
+                handle = self._handle(ref)  # before the viewer joins: a delete committed meanwhile is not_found
             subscription = next((key for key, member in live.subscribers.items()
                                  if member == actor), None) or uuid.uuid4().hex
             live.subscribers[subscription] = actor
@@ -423,17 +430,20 @@ class SessionAuthority:
             # The running turn's frames up to the same sequence: the viewer shows them, then the frames after.
             frames = live.event_stream.turn_for(active_generation) if active_generation is not None else []
             turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
-            if history:
-                history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
-            else:
-                history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
+            with stage('lhist'):
+                if history:
+                    history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
+                else:
+                    history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False))
             snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
                                         transcript_target=target, inflight_reply=inflight, inflight_turn=turn)
+        note_stage('locked', time.perf_counter() - locked)
         from gateway.session_viewer_close import cancel_persisted_close
-        await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
-        from gateway.session_deferred_pick import reask_on_attach
-        await reask_on_attach(self, ref, live)
+        with stage('tail'):
+            await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
+            from gateway.session_deferred_pick import reask_on_attach
+            await reask_on_attach(self, ref, live)
         return snapshot
 
     def _retire_overflowed(self, session_id, transport):
