@@ -163,6 +163,10 @@ def record(method: str, seconds: float, params: object = None, stages: dict[str,
         noted = ",".join(f"{stage}:{_shown(spent)}" for stage, spent in (stages or {}).items())
         logger.info("slow rpc method=%s ms=%d%s%s", method, int(seconds * 1000), f" shape={detail}" if detail else "",
                     f" stages={noted}" if noted else "")
+    if seconds >= SLOW_S:
+        # Which threads used the CPU meanwhile (the GIL a slow worker waited for): written by the sampler thread.
+        from gateway import cpu_sampler
+        cpu_sampler.note_slow_request(method, seconds)
 
 
 async def timed_in_worker(fn, *args, **kwargs):

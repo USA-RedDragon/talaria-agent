@@ -7,6 +7,11 @@ stack. Every ``REPORT_S`` the top stacks of the last window go to ``$HERMES_HOME
 (overwritten) and one summary line per window to ``cpu-profile-history.txt`` (kept to its last 2000 lines).
 Only threads whose clock moved are walked, so a quiet gateway pays almost nothing.
 
+The last ``RECENT_S`` of charges are kept with their times. A request slower than ``rpc_latency.SLOW_S`` asks for
+the CPU every thread used while it ran (``note_slow_request``): the sampler thread, not the loop, logs one line
+with the busiest thread groups and writes their top stacks to ``logs/stalls/cpu-burst-<time>.txt`` (one file per
+``BURST_GAP_S`` at most). That names what held the GIL against a slow request's worker.
+
 Never ``time.pthread_getcpuclockid(thread.ident)``: a thread can exit between ``threading.enumerate()`` and the
 call, and glibc then reads a released ``pthread_t`` (its stack may be unmapped), which segfaulted the gateway.
 A tid that is gone just makes the ``/proc`` read fail.
@@ -19,7 +24,7 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
@@ -31,6 +36,11 @@ REPORT_S = 300.0
 MAX_FRAMES = 12
 TOP_STACKS = 40
 HISTORY_LINES = 2000
+RECENT_S = 60.0
+RECENT_SAMPLES = 20000
+_STACKS_KEPT = 20000  # distinct stacks the ring shares (one tuple per stack, not one per charge)
+BURST_GAP_S = 30.0
+BURST_FILES = 50
 _NUM = re.compile(r"[-_]\d+(?:_\d+)?(?=$| )")
 
 
@@ -76,6 +86,9 @@ class CpuSampler:
         self.started = time.monotonic()
         self._me = threading.get_ident()
         self.overhead = 0.0
+        # (monotonic time, group, stack, seconds) of the last RECENT_S, for a slow request's burst.
+        self.recent: deque = deque(maxlen=RECENT_SAMPLES)
+        self._stacks: dict[tuple[str, ...], tuple[str, ...]] = {}
 
     def sample(self) -> None:
         t0 = time.thread_time()
@@ -99,13 +112,50 @@ class CpuSampler:
             del self._last[ident]
         if moved:
             frames = sys._current_frames()
+            now = time.monotonic()
             for ident, used in moved.items():
                 group = thread_group(names.get(ident, "?"))
                 self.groups[group] += used
                 frame = frames.get(ident)
-                if frame is not None:
-                    self.charges[(group, _stack(frame))] += used
+                stack = _stack(frame) if frame is not None else ()
+                if len(self._stacks) > _STACKS_KEPT:
+                    self._stacks.clear()
+                stack = self._stacks.setdefault(stack, stack)
+                if stack:
+                    self.charges[(group, stack)] += used
+                self.recent.append((now, group, stack, used))
+            while self.recent and self.recent[0][0] < now - RECENT_S:
+                self.recent.popleft()
         self.overhead += time.thread_time() - t0
+
+    def burst(self, since: float, until: float) -> tuple[Counter, Counter]:
+        """``(CPU seconds by thread group, by (group, stack))`` charged between the monotonic times *since* and
+        *until*. A charge covers the interval before its sample, so the first one after *until* is counted too."""
+        groups: Counter = Counter()
+        stacks: Counter = Counter()
+        for at, group, stack, used in list(self.recent):
+            if since < at <= until + SAMPLE_S:
+                groups[group] += used
+                if stack:
+                    stacks[(group, stack)] += used
+        return groups, stacks
+
+    def write_burst(self, directory: Path, method: str, seconds: float, since: float, until: float) -> str:
+        """Write a slow request's burst (``burst``) to *directory*; return its one-line summary."""
+        groups, stacks = self.burst(since, until)
+        total = sum(groups.values())
+        summary = (f"cpu during slow rpc {method} ({seconds:.1f}s): total={total:.2f}s "
+                   + " ".join(f"{g}={u:.2f}s" for g, u in groups.most_common(8)))
+        lines = [f"=== {summary} at {datetime.now(UTC).isoformat()} pid={os.getpid()} ===", ""]
+        for (group, stack), used in stacks.most_common(TOP_STACKS):
+            lines.append(f"{used:7.3f}s  [{group}]")
+            lines.extend(f"      {line}" for line in stack)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")[:-4] + "Z"
+        (directory / f"cpu-burst-{stamp}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for old in sorted(directory.glob("cpu-burst-*.txt"))[:-BURST_FILES]:
+            old.unlink(missing_ok=True)
+        return summary
 
     def top(self, n: int):
         return self.charges.most_common(n)
@@ -137,6 +187,15 @@ class CpuSampler:
 
 
 _thread: Optional[threading.Thread] = None
+_bursts: deque = deque(maxlen=16)  # (method, seconds, since, until) the sampler thread writes on its next wake
+
+
+def note_slow_request(method: str, seconds: float) -> None:
+    """A request that just answered took *seconds*: have the sampler thread report the CPU each thread used
+    meanwhile (nothing when the sampler does not run). Cheap: the work happens on the sampler thread."""
+    if _thread is not None and _thread.is_alive():
+        now = time.monotonic()
+        _bursts.append((method, seconds, now - seconds, now))
 
 
 def _append_history(path: Path, line: str) -> None:
@@ -161,10 +220,16 @@ def start(logs_dir: Path, *, sample_s: float = SAMPLE_S, report_s: float = REPOR
     def run() -> None:
         sampler = CpuSampler()
         next_report = time.monotonic() + report_s
+        last_burst = 0.0
         while True:
             time.sleep(sample_s)
             try:
                 sampler.sample()
+                while _bursts and _bursts[0][3] + sample_s <= time.monotonic():
+                    method, seconds, since, until = _bursts.popleft()
+                    if until - last_burst >= BURST_GAP_S:
+                        last_burst = until
+                        logger.info("%s", sampler.write_burst(logs_dir / "stalls", method, seconds, since, until))
                 if time.monotonic() >= next_report:
                     line = sampler.write_report(logs_dir / "cpu-profile.txt")
                     _append_history(logs_dir / "cpu-profile-history.txt", line)

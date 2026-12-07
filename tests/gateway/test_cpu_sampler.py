@@ -118,6 +118,40 @@ print("ok")
 """
 
 
+def test_a_slow_requests_burst_names_the_threads_that_used_the_cpu_meanwhile(tmp_path):
+    """A slow resume's worker waits for the GIL other threads hold; its slow line alone cannot say which. The
+    sampler keeps its recent charges with their times and writes the busy threads of a slow request's window."""
+    stop = threading.Event()
+    _burner(stop)
+    sampler = cpu_sampler.CpuSampler()
+    started = time.monotonic()
+    try:
+        for _ in range(4):
+            time.sleep(0.05)
+            sampler.sample()
+    finally:
+        stop.set()
+    ended = time.monotonic()
+    groups, stacks = sampler.burst(started, ended)
+    assert groups["burner-thread"] > 0.05
+    assert any(group == "burner-thread" and "hot_function_for_the_sampler" in stack[0] for group, stack in stacks)
+    assert not sampler.burst(ended + 60, ended + 61)[0], "charges outside the window are not counted"
+    summary = sampler.write_burst(tmp_path, "session.resume", ended - started, started, ended)
+    assert summary.startswith("cpu during slow rpc session.resume") and "burner-thread=" in summary
+    written = list(tmp_path.glob("cpu-burst-*.txt"))
+    assert len(written) == 1 and "hot_function_for_the_sampler" in written[0].read_text()
+
+
+def test_a_slow_request_is_handed_to_the_sampler_thread_not_written_on_the_loop(monkeypatch):
+    from gateway import rpc_latency
+    noted = []
+    monkeypatch.setattr(cpu_sampler, "note_slow_request", lambda method, seconds: noted.append((method, seconds)))
+    rpc_latency.reset()
+    rpc_latency.record("session.resume", 1.5)
+    rpc_latency.record("session.list", 0.1)
+    assert noted == [("session.resume", 1.5)]
+
+
 def test_sampling_threads_that_come_and_go_does_not_crash():
     import subprocess
     import sys
