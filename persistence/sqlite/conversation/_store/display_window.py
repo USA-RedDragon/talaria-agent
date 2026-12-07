@@ -1,0 +1,117 @@
+"""The newest part of a session's display history, read without the rest of it.
+
+A resume shows every live row and only the newest archived rows that fit a byte budget, but the whole
+display read decodes, dedupes and projects every row the session ever had: a long chat compacted in place
+holds tens of thousands of archived rows (tens of MB), all of it work on a worker thread that holds the GIL
+against every running turn, to keep a few MB. This read walks the segment's display slots (``display_order``,
+the store's one slot per logical message, which every copy of a message shares) newest first, stops once the
+slots hold the bytes asked for, and runs the same display dedupe and projection over only those slots.
+
+The window starts at a user turn and holds one whole extra turn before the slot where its result is exact
+(``exact_from``): the projection's sequential passes (the replayed-user dedupe, the harness strip, tool-call
+uid pairing) restart at a user row, so from that slot on the rows are the ones the whole read gives. The
+removed rows' identities are all read (no bodies), and so are the archived originals of the window's tool
+rows, so a removed copy still hides its message and a pruned copy still yields to its original. A lineage of
+more than one segment, a legacy segment without display slots, or a window that reaches the oldest slot is
+read whole (``exact_from`` None).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.core import _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.messages import (
+    _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
+    get_messages_as_conversation,
+)
+from persistence.sqlite.conversation._store.messages_sql import _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL
+from persistence.sqlite.conversation._store.sql_common import _in_one_read, _placeholders
+
+# The display slots of one segment, newest first, each with whether it is a user message and its stored size
+# (a slot's copies are one message, so the largest copy stands for it): the characters of its text columns,
+# never more than its projection's JSON, so slots that hold the bytes asked for hold at least that much JSON. Read lazily on the slot index: the
+# caller stops at the slot it needs, and older rows are never read.
+_SLOTS_SQL = (
+    "SELECT display_order, MAX(role = 'user') AS user_slot, MAX("
+    "COALESCE(length(content), 0) + COALESCE(length(tool_calls), 0) + COALESCE(length(reasoning), 0)"
+    " + COALESCE(length(reasoning_content), 0) + COALESCE(length(reasoning_details), 0)"
+    " + COALESCE(length(display_metadata), 0)) AS size"
+    " FROM messages"
+    " WHERE session_id = ? AND (active = 1 OR compacted = 1)"
+    " GROUP BY display_order ORDER BY display_order DESC")
+
+_WINDOW_COLUMNS = f"session_id, compacted, display_order, {_CONVERSATION_ROW_COLUMNS}"
+_WINDOW_ROWS_SQL = (f"SELECT {_WINDOW_COLUMNS} FROM messages WHERE session_id = ?"
+                    f"{_DISPLAY_ACTIVE_CLAUSE} AND display_order >= ? ORDER BY id")
+# The archived originals a window's tool copies may yield to (``later_tool_copy_ids``): same uid and
+# timestamp, an older slot. Found by timestamp on idx_messages_session_active, the uid checked in Python.
+_TOOL_ORIGINALS_SQL = (f"SELECT {_WINDOW_COLUMNS} FROM messages WHERE session_id = ? AND active = 0"
+                       " AND timestamp IN ({stamps}) AND role = 'tool' AND compacted = 1 AND display_order < ?")
+_STAMPS_PER_READ = 900  # bound as REALs (exact), under SQLite's variable ceiling
+
+
+def _window_slots(conn, session_id: str, newest_bytes: int) -> Optional[tuple[int, int]]:
+    """``(first slot read, first exact slot)``: the user slot one whole turn before the user slot at or past
+    which the slots newest first hold *newest_bytes*. None when the slots run out first (read it whole)."""
+    held, exact = 0, None
+    slots = conn.execute(_SLOTS_SQL, (session_id,))
+    try:
+        for slot, user_slot, size in slots:
+            if exact is None:
+                held += int(size or 0)
+                if held >= newest_bytes and user_slot:
+                    exact = int(slot)
+            elif user_slot:
+                return int(slot), exact
+    finally:
+        slots.close()
+    return None
+
+
+def read_display_window(holder: StoreHolder, session_id: str, newest_bytes: int) -> tuple[list[dict[str, Any]], Optional[int]]:
+    """``(display messages with row ids, exact_from)``: the session's display history (as
+    ``get_messages_as_conversation(include_ancestors, include_row_ids, include_compacted)`` reads it) from a
+    window that holds at least *newest_bytes* of its newest slots. ``exact_from`` is the row id of the first
+    message from which the list is the whole read's suffix; the messages before it are a margin only (None:
+    the list is the whole read)."""
+    def whole():
+        return get_messages_as_conversation(holder, session_id, include_ancestors=True, include_row_ids=True,
+                                            include_compacted=True), None
+
+    if len(_resume_lineage_ids(holder, session_id)) > 1:
+        return whole()
+
+    def read(conn):
+        if conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone() is not None:
+            return None
+        slots = _window_slots(conn, session_id, newest_bytes)
+        if slots is None:
+            return None
+        start, exact = slots
+        rows = conn.execute(_WINDOW_ROWS_SQL, (session_id, start)).fetchall()
+        tools = sorted({row["timestamp"] for row in rows if row["role"] == "tool" and row["message_uid"]
+                        and row["timestamp"] is not None})
+        uids = {row["message_uid"] for row in rows if row["role"] == "tool" and row["message_uid"]}
+        originals = [row for at in range(0, len(tools), _STAMPS_PER_READ)
+                     for chunk in (tools[at:at + _STAMPS_PER_READ],)
+                     for row in conn.execute(_TOOL_ORIGINALS_SQL.format(stamps=_placeholders(chunk)),
+                                             (session_id, *chunk, start))
+                     if row["message_uid"] in uids]
+        if originals:
+            rows = sorted([*rows, *originals], key=lambda row: row["id"])
+        return _with_removed_identities(holder, rows, [session_id], conn), exact
+
+    read_rows = _in_one_read(holder, read)
+    if read_rows is None:
+        return whole()
+    rows, exact_slot = read_rows
+    kept = _dedupe_display_generations(holder, rows, drop_removed=True)
+    slot_of = {row["id"]: row["display_order"] for row in kept}
+    messages = _rows_to_conversation(holder, kept, session_id=session_id, include_ancestors=True,
+                                     repair_alternation=False, include_row_ids=True)
+    exact_from = next((m["_row_id"] for m in messages if (slot_of.get(m["_row_id"]) or 0) >= exact_slot), None)
+    if exact_from is None:
+        return whole()
+    return messages, exact_from

@@ -817,9 +817,10 @@ class AuthorityConnection:
         history, display = list(snapshot.history), {}
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
-            with stage('project'):  # on the loop
-                display['display_messages'] = display_projection(
-                    [row for row in history if not model_only(row)], self.authority.profile_id)
+            # Main's TUI projection of every row (a long chat's runs for hundreds of ms): on a worker, never the loop.
+            with stage('project'):
+                display['display_messages'] = await asyncio.to_thread(
+                    display_projection, [row for row in history if not model_only(row)], self.authority.profile_id)
         with stage('transcript'):
             transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,

@@ -346,6 +346,7 @@ tests/gateway/test_completion_admission_bounded.py
 tests/gateway/test_completion_delivery.py
 tests/gateway/test_completion_fold.py
 tests/gateway/test_config.py
+tests/gateway/test_cpu_sampler.py
 tests/gateway/test_cron_delivery_housekeeping.py
 tests/gateway/test_cron_wake.py
 tests/gateway/test_derived_session_after_delete.py
@@ -482,6 +483,7 @@ tests/gateway/test_restart_wait_messaging_drain_notice.py
 tests/gateway/test_restart_wait_prompt_reach.py
 tests/gateway/test_restart_wait_ws_reads.py
 tests/gateway/test_resume_display_history.py
+tests/gateway/test_resume_display_window.py
 tests/gateway/test_resume_inflight_reply.py
 tests/gateway/test_resume_inflight_turn.py
 tests/gateway/test_resume_latest_local_cli.py

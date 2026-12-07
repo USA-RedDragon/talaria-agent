@@ -328,7 +328,7 @@ def display_rows(store, target):
 
 def _read_display(store, target):
     """``(live rows, live row ids, display rows, truncated)``: ``display_rows`` with the live rows it read."""
-    from gateway.rpc_latency import stage
+    from gateway.rpc_latency import note_count, stage
     from persistence.conversation.messages import ConversationRequest, ResumeTooLarge, TranscriptView
     from storage_limits import resolved_max_resume_messages
     with stage('live'):
@@ -338,23 +338,48 @@ def _read_display(store, target):
         store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
     except ResumeTooLarge:
         return live_rows, live, [], False
+    # Only the newest slots that can fit the budget are read (a long chat's whole archive is tens of MB of rows
+    # to decode and dedupe, on a worker that holds the GIL against every running turn); the window's margin
+    # must fall outside what the budget keeps, else the whole lineage is read as before.
     with stage('lineage'):
-        lineage = [row.as_openai_message() for row in store.messages.read_conversation(
-            target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+        window = store.messages.read_display_window(target, newest_bytes=RESUME_HISTORY_BYTES * 5 // 4)
+        lineage = [row.as_openai_message() for row in window.messages]
+    note_count('window', len(lineage))
     with stage('fit'):
         kept, truncated = _fit_archive(live_rows, lineage)
+    if window.exact_from is not None and not _settled(lineage, kept, truncated, window.exact_from, live):
+        note_count('wide', 1)
+        with stage('lineage'):
+            lineage = [row.as_openai_message() for row in store.messages.read_conversation(
+                target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+        with stage('fit'):
+            kept, truncated = _fit_archive(live_rows, lineage)
     return live_rows, live, kept, truncated
+
+
+def _settled(window, kept, truncated, exact_from, live):
+    """Whether *kept* (``_fit_archive`` of the *window*) is what the whole lineage would keep: the budget ran out
+    inside the window, and every archived row kept is at or after its exact part (``exact_from``)."""
+    if not truncated:
+        return False
+    start = next((i for i, row in enumerate(window) if row['_row_id'] == exact_from), None)
+    if start is None:
+        return False
+    margin = {row['_row_id'] for row in window[:start]} - live
+    return not any(row['_row_id'] in margin for row in kept)
 
 
 def _fit_archive(live_rows, display):
     """``(display rows kept, truncated)``: every live row of *display*, and its newest archived rows that fit
-    what *live_rows* leave of ``RESUME_HISTORY_BYTES``."""
+    what *live_rows* leave of ``RESUME_HISTORY_BYTES``. Once one does not fit, no older archived row is sized."""
     live = {row['_row_id'] for row in live_rows}
     kept, used, truncated = [], sum(len(json.dumps(row, default=str)) for row in live_rows), False
     for row in reversed(display):
         if row['_row_id'] not in live:
+            if truncated:
+                continue
             used += len(json.dumps(row, default=str))
-            truncated = truncated or used > RESUME_HISTORY_BYTES
+            truncated = used > RESUME_HISTORY_BYTES
             if truncated:
                 continue
         kept.append(row)

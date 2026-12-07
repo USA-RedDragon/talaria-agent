@@ -378,12 +378,12 @@ async def test_a_resume_reads_the_live_rows_once_and_an_unchanged_lineage_not_ag
     db = authority.persistence
     _append(db, physical, *[f'row {n}' for n in range(8)])
     messages = type(db.messages)
-    real, reads = messages.read_conversation, []
-
-    def spy(self, *args, **kwargs):
-        reads.append(1)
-        return real(self, *args, **kwargs)
-    monkeypatch.setattr(messages, 'read_conversation', spy)
+    reads = []
+    for name in ('read_conversation', 'read_display_window'):
+        def spy(self, *args, _real=getattr(messages, name), **kwargs):
+            reads.append(1)
+            return _real(self, *args, **kwargs)
+        monkeypatch.setattr(messages, name, spy)
     first = await _resume(authority, actor, ref)
     assert len(reads) == 2, 'the live rows once, the lineage once'
     reads.clear()

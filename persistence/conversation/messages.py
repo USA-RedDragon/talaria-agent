@@ -688,6 +688,16 @@ class ResumeConversations:
 
 
 @dataclass(frozen=True, slots=True)
+class DisplayWindow:
+    """The newest part of a session's display history (``read_display_window``): ``messages`` with row ids, in
+    display order. From the message whose row id is ``exact_from`` on, they are the whole display read's
+    suffix; the ones before it are a margin, never to be shown. ``exact_from`` None: the whole display read."""
+
+    messages: tuple[ConversationMessage, ...]
+    exact_from: Optional[MessageId]
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationRevision:
     """A fingerprint of what a live replay read would load: the lineage ids, the active row count, the highest active id and the summed per-session ``transcript_revision``."""
 
@@ -1089,6 +1099,11 @@ class MessageRepository(Protocol):
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         """Both resume projections from one read, each equal to its separate ``read_conversation``."""
+        ...
+
+    def read_display_window(self, session_id: SessionId, *, newest_bytes: int) -> DisplayWindow:
+        """The ``DISPLAY`` lineage read (``include_lineage``, row ids) cut to a window of its newest messages that
+        holds at least ``newest_bytes`` of stored content, without reading the older rows."""
         ...
 
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
