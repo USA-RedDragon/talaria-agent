@@ -415,7 +415,8 @@ def pending_work(agent: Any) -> list[str]:
         logger.debug("created paths: no async delegation registry", exc_info=True)
     try:
         from tools.delegate_tool_wait import waits_of
-        out += [f"watched process {w.get('session_id')}" for w in waits_of(agent)]
+        out += [f"waiting for {w.get('command')}" if w.get("kind") == "agent" else f"watched process {w.get('session_id')}"
+                for w in waits_of(agent)]
     except Exception:
         pass
     try:

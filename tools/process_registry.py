@@ -2914,7 +2914,9 @@ PROCESS_SCHEMA = {
         "handoff (subagents only): transfer a running process you started to your parent agent, which then "
         "receives its completion; `data` = one sentence on its purpose. With resume_on_exit=true the process stays "
         "yours instead: end your turn and Hermes wakes you with its exit code and output tail when it exits (waiting "
-        "for hours is fine; do not poll). Subagent-owned processes are otherwise "
+        "for hours is fine; do not poll). wait_agent (subagents only): wait for an agent message (from_agent = name or "
+        "id of the sender, optional; timeout = seconds): end your turn and Hermes keeps you waiting, not done, and "
+        "resumes you with the message or a notice at the timeout. Subagent-owned processes are otherwise "
         "killed when the subagent finishes and their notifications never reach the parent."
     ),
     "parameters": {
@@ -2922,7 +2924,7 @@ PROCESS_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "poll", "log", "wait", "kill", "write", "submit", "close", "handoff"]
+                "enum": ["list", "poll", "log", "wait", "kill", "write", "submit", "close", "handoff", "wait_agent"]
             },
             "session_id": {
                 "type": "string",
@@ -2934,7 +2936,7 @@ PROCESS_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": "Max seconds for 'wait'.",
+                "description": "Max seconds for 'wait' and 'wait_agent' (wait_agent default and cap: the wait limit).",
                 "minimum": 1
             },
             "offset": {
@@ -2946,6 +2948,10 @@ PROCESS_SCHEMA = {
                 "type": "integer",
                 "description": "Max log lines.",
                 "minimum": 1
+            },
+            "from_agent": {
+                "type": "string",
+                "description": "wait_agent: only a message from this agent (name or id, substring) ends the wait; default any agent."
             },
             "resume_on_exit": {
                 "type": "boolean",
@@ -3066,6 +3072,9 @@ def _handle_process(args, **kw):
             return tool_error("session_id is required for handoff")
         from tools.process_registry_handoff import handoff_process
         return json.dumps(handoff_process(session_id, args, kw.get("task_id")), ensure_ascii=False)
+    if action == "wait_agent":
+        from tools.process_registry_handoff import wait_for_agent
+        return json.dumps(wait_for_agent(args, kw.get("task_id")), ensure_ascii=False)
     if action in _SESSION_ACTIONS:
         if not session_id:
             return tool_error(f"session_id is required for {action}")
@@ -3082,7 +3091,7 @@ def _handle_process(args, **kw):
             result = watch_released_wait(session_id, result, kw.get("task_id"))
         result = apply_wait_poll_policy(action, session_id, result)
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
-    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
+    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff, wait_agent")
 
 
 registry.register(

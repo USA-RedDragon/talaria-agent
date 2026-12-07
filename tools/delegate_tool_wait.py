@@ -8,12 +8,18 @@ conversation with the exit code and output tail as the next user message. Only i
 A subagent that ends its turn while a job of its own still runs, without a handoff, gets the same watch
 (``_ChildRun.watch_running_jobs``): it never finishes while it waits on its own work.
 
+A subagent that waits for another lane's message (``process_manage(action='wait_agent', from_agent=..., timeout=...)``)
+has the same kind of watch with no process behind it (``watch_agent``): it shows as ``waiting``, a relayed agent
+message from that sender resumes it and ends the wait, a message from anyone else wakes it with the wait still open,
+and the deadline resumes it with a notice that no message came. It never finishes while it waits.
+
 A watch is recorded on the subagent's resume state, so a gateway restart hands the waiting subagent to the next gateway,
 which reattaches the processes (checkpoint recovery) and goes on waiting.
 """
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -44,6 +50,19 @@ WAIT_NOTE = (
 )
 
 
+_AGENT_HEADER_RE = re.compile(r"\[Agent message am_[0-9a-f]{16} from ([^\]\n]{1,400})\]")
+AGENT_WAIT_NOTE = (
+    "To wait for another agent's message (a lane that will tell you when its release or roll is done), call "
+    "process_manage(action='wait_agent', from_agent='<its name or id, optional>', timeout=<seconds>) and END YOUR "
+    "TURN with a one-line status. Hermes keeps you as waiting, not done, and resumes you with the message, or with a "
+    "notice when the timeout passes; your parent gets your result only when you finish."
+)
+
+
+def is_agent_wait(entry: Any) -> bool:
+    return isinstance(entry, dict) and entry.get("kind") == "agent"
+
+
 def waits_of(child: Any) -> list[dict[str, Any]]:
     return vars(child).setdefault(WAITS_ATTR, [])
 
@@ -61,6 +80,33 @@ def watch(child: Any, session: Any, note: str, max_hours: float) -> dict[str, An
              "deadline": now + max(float(max_hours), 0.0) * 3600.0}
     waits.append(entry)
     return {**entry, "created": True}
+
+
+def watch_agent(child: Any, sender: str, note: str, timeout_seconds: float) -> dict[str, Any]:
+    """Register a wait for an agent message from ``sender`` (any agent when empty), ending after
+    ``timeout_seconds``; ``created`` is False when the same wait is already open."""
+    sender = str(sender or "").strip()
+    waits = waits_of(child)
+    for existing in waits:
+        if is_agent_wait(existing) and existing.get("from", "") == sender:
+            return {**existing, "created": False}
+    if len(waits) >= MAX_WAITS:
+        return {"error": f"wait cap reached ({MAX_WAITS} waits per subagent); finish or end one first."}
+    now = time.time()
+    entry = {"kind": "agent", "from": sender, "session_id": f"agent:{sender or '*'}", "note": note, "since": now,
+             "command": f"a message from {sender}" if sender else "a message from any agent",
+             "deadline": now + max(float(timeout_seconds), 0.0)}
+    waits.append(entry)
+    return {**entry, "created": True}
+
+
+def _from_matching(entry: dict[str, Any], text: str) -> bool:
+    """Whether ``text`` is a relayed agent message (``[Agent message am_... from <sender>]``) the wait is for."""
+    header = _AGENT_HEADER_RE.search(text[:600]) if isinstance(text, str) else None
+    if header is None:
+        return False
+    want = str(entry.get("from") or "").strip().lower()
+    return not want or want in header.group(1).lower()
 
 
 def state_waits(child: Any) -> list[dict[str, Any]]:
@@ -109,12 +155,20 @@ def _elapsed(seconds: float) -> str:
 
 
 def _still_running(waits: list[dict[str, Any]], now: float) -> str:
+    agents = [w for w in waits if is_agent_wait(w)]
+    waits = [w for w in waits if not is_agent_wait(w)]
+    tail = ""
+    if agents:
+        tail = (" You are still waiting for " + "; ".join(w["command"] for w in agents)
+                + (" (not yet received)" if len(agents) == 1 else "") + ". End your turn again to keep waiting.")
+        if not waits:
+            return tail.strip()
     lines = [f"`{str(w.get('command', ''))[:200]}` ({w['session_id']}), running for "
              f"{_elapsed(now - float(w.get('since') or now))}" for w in waits]
     if not lines:
         return ""
     return ("Your background job is still running and still watched: " + "; ".join(lines)
-            + ". End your turn again to keep waiting.")
+            + ". End your turn again to keep waiting." + tail)
 
 
 def _set_status(subagent_id: Optional[str], status: str, commands: list[str]) -> None:
@@ -163,6 +217,10 @@ def _stop_fields(session: Any) -> dict[str, Any]:
 
 
 def _describe(entry: dict[str, Any], session: Any, timed_out: bool) -> str:
+    if is_agent_wait(entry):
+        return (f"Wait limit reached: no message from {entry.get('from') or 'any agent'} arrived in "
+                f"{_elapsed(time.time() - float(entry.get('since') or time.time()))}. You are no longer waiting for "
+                "it. Check its state another way, or finish and report plainly what is still undone.")
     from tools.process_registry import _output_tail, process_registry
     command = str(entry.get("command", ""))[:200]
     if timed_out:
@@ -215,6 +273,10 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
             ready = []
             stalled = []
             for entry in list(waits):
+                if is_agent_wait(entry):
+                    if now >= entry.get("deadline", now + 1):
+                        ready.append((entry, None, True))
+                    continue
                 session = _session(entry["session_id"])
                 if _exited(session):
                     ready.append((entry, session, False))
@@ -230,19 +292,27 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     vars(child)[WAKE_ATTR] = []
                     event.clear()
                 finished = subunits.take_ready(child)
+                satisfied = [w for w in waits if is_agent_wait(w) and any(_from_matching(w, m) for m in messages)]
                 if ready or messages or finished or stalled:
                     record = _active_subagents.get(subagent_id) if subagent_id else None
                     if record is not None:
                         record["status"] = "running"
                         record["waiting_on"] = None
             if ready or messages or finished or stalled:
+                for w in satisfied:
+                    if w in waits:
+                        waits.remove(w)
                 for entry, _s, timed_out in ready:
                     waits.remove(entry)
-                    if timed_out:
+                    if timed_out and not is_agent_wait(entry):
                         vars(child).setdefault(EXPIRED_ATTR, set()).add(entry["session_id"])
                 parts = []
                 if finished:
                     parts.append(subunits.completion_text(finished))
+                agent_ready = [item for item in ready if is_agent_wait(item[0])]
+                ready = [item for item in ready if not is_agent_wait(item[0])]
+                if agent_ready:
+                    parts.append("\n\n".join(_describe(*item) for item in agent_ready))
                 if ready:
                     from tools.process_registry_notifications import is_hub_stop
                     all_stopped = all(item[1] is not None and is_hub_stop(_stop_fields(item[1])) for item in ready)
@@ -256,11 +326,12 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     body = "\n\n".join(messages)
                     parts.append(("Messages sent to you while you were waiting:\n\n" if ready or finished
                                   else "A message was sent to you while you were waiting"
-                                       + (" on a background job" if waits else " on your subagents")
+                                       + (" for an agent message" if waits and all(map(is_agent_wait, waits))
+                                          else " on a background job" if waits else " on your subagents")
                                        + ". Read it and act on it.\n\n") + body)
                 if waits:
                     parts.append(_still_running(waits, now) if (messages or stalled) and not ready
-                                 else f"Still watching {len(waits)} other process(es); end your turn again to keep "
+                                 else f"Still watching {len(waits)} other wait(s); end your turn again to keep "
                                       "waiting.")
                 if children := subunits.still_running_text(child):
                     parts.append(children)

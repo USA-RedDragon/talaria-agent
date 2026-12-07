@@ -212,8 +212,9 @@ def _build_child_system_prompt(
         if _ctx_files.strip():
             parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
     parts.append(_COMPLETION_INSTRUCTIONS)
-    from tools.delegate_tool_wait import WAIT_NOTE
+    from tools.delegate_tool_wait import AGENT_WAIT_NOTE, WAIT_NOTE
     parts.append("\n" + WAIT_NOTE)
+    parts.append(AGENT_WAIT_NOTE)
     parts.append("\n" + CONTEXT_NOTE)
     if role == "orchestrator":
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE

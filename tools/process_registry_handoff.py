@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 _MAX_HANDOFFS_PER_CHILD = 3
@@ -65,6 +66,31 @@ def _watch_process(session_id: str, args: dict, task_id: str, child: Any) -> dic
         return entry
     return {"status": "watching" if entry["created"] else "already_watched", "session_id": entry["session_id"],
             "command": entry["command"], "max_wait_hours": _get_max_wait_hours(), "note": WAIT_NOTE}
+
+
+def wait_for_agent(args: dict, task_id: Optional[str]) -> dict:
+    """Subagent-only ``wait_agent``: keep the subagent as waiting (not done) when it ends its turn, until an agent
+    message from ``from_agent`` arrives or ``timeout`` seconds pass (``delegation.max_wait_hours`` at most)."""
+    from tools.delegate_tool_config import _get_max_wait_hours
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from tools.delegate_tool_wait import AGENT_WAIT_NOTE, watch_agent
+    with _active_subagents_lock:
+        record = _active_subagents.get(str(task_id or ""))
+    child = record.get("agent") if record else None
+    if child is None:
+        return {"error": "wait_agent is only available to a running subagent; you are not one."}
+    limit = float(_get_max_wait_hours()) * 3600.0
+    try:
+        timeout = float(args.get("timeout") or limit)
+    except (TypeError, ValueError):
+        return {"error": "timeout must be a number of seconds."}
+    timeout = min(max(timeout, 1.0), limit)
+    entry = watch_agent(child, str(args.get("from_agent") or ""), str(args.get("data") or "").strip(), timeout)
+    if entry.get("error"):
+        return entry
+    return {"status": "waiting_for_agent_message" if entry["created"] else "already_waiting",
+            "waiting_for": entry["command"], "timeout_seconds": int(entry["deadline"] - time.time()),
+            "note": AGENT_WAIT_NOTE}
 
 
 def watch_released_wait(session_id: str, result: dict, task_id: Optional[str]) -> dict:
