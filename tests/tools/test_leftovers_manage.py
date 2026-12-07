@@ -342,3 +342,48 @@ def test_every_item_the_tidy_prompt_lists_for_the_chat_can_be_decided_by_it(home
     assert any(e["path"] == str(d) for e in tool(root, "list")["entries"])
     assert tool(root, "keep", [str(d)], "work product")["decided"] == [str(d)]
     assert tool(root, "delete", [str(d)])["deleted"] == [str(d)]
+
+
+def test_delete_of_path_removed_by_agent_settles_gone(home):
+    a = A()
+    d = made(home, a, "selfrm")
+    import shutil
+    shutil.rmtree(d)
+    r = tool(a, "delete", [str(d)])
+    assert r["ok"] is True and not r["refused"] and not r["unknown"], r
+    assert cp.pending(a) == []
+    assert tool(a, "list")["count"] == 0
+
+
+def test_list_settles_vanished_path_as_gone(home):
+    a = A()
+    d = made(home, a, "selfrm2")
+    import shutil
+    shutil.rmtree(d)
+    assert tool(a, "list")["count"] == 0
+    assert cp.pending(a) == []
+    e = [x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d)][0]
+    assert e["exists"] is False
+
+
+def test_offline_probe_is_not_gone(home, monkeypatch):
+    a = A()
+    d = made(home, a, "offline")
+    import shutil
+    shutil.rmtree(d)
+    def dead(script):
+        raise OSError("device offline")
+    monkeypatch.setattr(cp, "agent_run", lambda _a: dead)
+    tool(a, "list")
+    e = [x for x in cp.load(cp.chat_key(a))["entries"] if x["path"] == str(d)][0]
+    assert e.get("exists", True) is True
+
+
+def test_delete_after_refresh_marked_gone_clears(home):
+    a = A()
+    d = made(home, a, "refreshgone")
+    import shutil
+    shutil.rmtree(d)
+    cp.refresh(a, bash(home), [e for e in cp.load(cp.chat_key(a))["entries"] if e["path"] == str(d)])
+    r = tool(a, "delete", [str(d)])
+    assert r["ok"] is True and not r["unknown"] and not r["refused"], r

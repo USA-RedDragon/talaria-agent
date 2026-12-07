@@ -592,6 +592,36 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
     return [fresh[e["path"]] for e in entries if e["path"] in found and e["path"] in fresh]
 
 
+def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
+    """Record as gone every existing entry of the agent's lane whose path the backend says is absent. Only an
+    answered probe settles anything: no backend, a failed or unfinished probe (device offline) changes nothing."""
+    run = run if run is not None else agent_run(agent)
+    if run is None:
+        return []
+    key, me = chat_key(agent), creator_id(agent)
+    entries = [e for e in lane_entries(agent) if e.get("exists", True) and _valid_path(e.get("path"))
+               and not str(e["path"]).startswith(VOLUME_PREFIX)]
+    if not entries:
+        return []
+    found = stat_paths(run, [e["path"] for e in entries])
+    if found is None:
+        return []
+    missing = {e["path"] for e in entries if e["path"] not in found}
+    if not missing:
+        return []
+    now, settled_paths = time.time(), []
+    with _LOCK:
+        data = load(key)
+        for e in data["entries"]:
+            if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and in_lane(data, e, me):
+                e["exists"], e["checked"] = False, now
+                e.setdefault("deleted_by", me)
+                settled_paths.append(e["path"])
+        if settled_paths:
+            _save(key, data)
+    return settled_paths
+
+
 def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
     """Mark the chat's entries for ``paths`` kept or handed to the user, with ``reason``."""
     if action not in _DECISIONS:
@@ -709,6 +739,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 uid.append(None)
         return uid[0]
 
+    settle_gone(agent, run)
     deleted: list[str] = []
     already_gone: list[str] = []
     refused: dict[str, str] = {}
@@ -720,7 +751,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
         live = _live_below(agent, data, finished) - {me}
         index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
         gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
-                and e.get("deleted_by") and in_lane(data, e, me)}
+                and in_lane(data, e, me)}
         owned: Optional[dict] = None
         for p in wanted:
             if p not in index and p in gone and _absent(run, p):
@@ -1682,6 +1713,7 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         return json.dumps({"ok": False, "error": "no chat to read"})
     action = (action or "list").strip().lower()
     if action == "list":
+        settle_gone(agent)
         data = load(key)
         me, names = creator_id(agent), data.get("names") or {}
         rows = []
