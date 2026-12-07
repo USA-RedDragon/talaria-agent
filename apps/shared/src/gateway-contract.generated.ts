@@ -3346,6 +3346,7 @@ export interface SessionCreateParams {
   close_on_disconnect?: boolean
   hidden?: boolean
   room_plumbing?: boolean
+  synthetic?: boolean
   follow_profile_config?: boolean
   idempotency_key?: string | null
 }

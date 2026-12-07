@@ -40173,6 +40173,11 @@
             "title": "Room Plumbing",
             "type": "boolean"
           },
+          "synthetic": {
+            "default": false,
+            "title": "Synthetic",
+            "type": "boolean"
+          },
           "follow_profile_config": {
             "default": false,
             "title": "Follow Profile Config",
