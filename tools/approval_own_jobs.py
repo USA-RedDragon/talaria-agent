@@ -952,6 +952,8 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         if ref.strip() in table.subagents:
             return JobCheck(True, [{"id": ref.strip()}])
         return JobCheck(False, fact=f"{ref.strip()} is not a subagent this agent started in this session")
+    if tool_name in ("write_file", "patch"):
+        return own_worktree_edit(tool_name, args, agent)
     if tool_name == "terminal" and not args.get("background"):
         command = str(args.get("command") or "")
         pids = kill_pids(command)
@@ -991,6 +993,144 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
                         "created in this session" + (" that a trace proved" if set(foreign) & sudo else ""))
     return None
+
+
+_WORKTREE_BRANCH_FLAGS = frozenset({"-b", "-B"})
+
+
+def _worktree_adds(command: str, home: str) -> list[tuple[str, str]]:
+    """``(worktree path, new branch)`` for every ``git worktree add -b|-B <branch> <path>`` in a recorded command.
+    A path that is not absolute (or ``~``) stays as written, to be matched by its tail."""
+    out: list[tuple[str, str]] = []
+    for _op, words in _lex(command) or []:
+        words = list(words)
+        if not words or os.path.basename(words[0]) != "git":
+            continue
+        while len(words) >= 2 and words[1] in ("-C", "-c", "--git-dir", "--work-tree"):
+            words = [words[0]] + words[3:]
+        if words[1:3] != ["worktree", "add"]:
+            continue
+        branch, path, i, rest = "", "", 0, words[3:]
+        while i < len(rest):
+            w = rest[i]
+            if w in _WORKTREE_BRANCH_FLAGS and i + 1 < len(rest):
+                branch, i = rest[i + 1], i + 2
+            elif w in ("--reason",):
+                i += 2
+            elif w.startswith("-"):
+                i += 1
+            else:
+                path = path or w
+                i += 1
+        if branch and path:
+            out.append((path, branch))
+    return out
+
+
+def _linked_worktree(path: str) -> tuple[str, str] | None:
+    """``(worktree root, checked-out branch)`` when ``path`` lies in a linked git worktree (a ``.git`` FILE at its
+    root, never the ``.git`` directory of a main checkout); None otherwise, or when the path is git's own."""
+    real = os.path.realpath(path)
+    cur = real if os.path.isdir(real) else os.path.dirname(real)
+    while cur and cur != os.path.dirname(cur):
+        marker = os.path.join(cur, ".git")
+        if os.path.isdir(marker):
+            return None
+        if os.path.isfile(marker):
+            if real == marker or real.startswith(marker + os.sep):
+                return None
+            try:
+                gitdir = open(marker, encoding="utf-8").read().strip()
+                if not gitdir.startswith("gitdir:"):
+                    return None
+                gitdir = gitdir.split(":", 1)[1].strip()
+                gitdir = gitdir if os.path.isabs(gitdir) else os.path.join(cur, gitdir)
+                head = open(os.path.join(gitdir, "HEAD"), encoding="utf-8").read().strip()
+            except OSError:
+                return None
+            if not head.startswith("ref: refs/heads/"):
+                return None
+            return cur, head[len("ref: refs/heads/"):]
+        cur = os.path.dirname(cur)
+    return None
+
+
+def _edit_paths(tool_name: str, args: dict) -> list[str] | None:
+    if tool_name == "patch" and args.get("mode", "replace") == "patch":
+        try:
+            from tools.patch_parser import parse_v4a_patch
+            ops, error = parse_v4a_patch(args.get("patch") or "")
+        except Exception:
+            return None
+        if error:
+            return None
+        paths = [p for op in ops for p in (op.file_path, op.new_path) if p]
+    else:
+        paths = [args.get("path")]
+    if not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        return None
+    return paths
+
+
+def own_worktree_edit(tool_name: str, args: dict, agent) -> JobCheck | None:
+    """A ``write_file`` or ``patch`` whose every target lies in a git worktree this lane (the agent and the subagents
+    below it, never a sibling or the parent) created, on a branch the lane created with ``git worktree add -b``, is
+    the lane's own branch work: reversible with git, and the lane's normal job. Never the main checkout, a
+    worktree or branch the lane did not create, another lane's worktree, git's own files, or an instruction,
+    config, credential or shell-startup file. None when the call is not such an edit."""
+    if tool_name not in ("write_file", "patch") or agent is None or not isinstance(args, dict):
+        return None
+    paths = _edit_paths(tool_name, args)
+    if not paths:
+        return None
+    try:
+        from tools import approval_automode, created_paths
+        home = _device_home(agent)
+        env_home = home or _base_env().get("HOME") or ""
+        entries = [e for e in created_paths.lane_entries(agent) if e.get("exists", True)]
+        adds = [(w, b, e["path"]) for e in entries for w, b in _worktree_adds(str(e.get("command") or ""), env_home)]
+        if not adds:
+            return None
+        targets = []
+        for p in paths:
+            full = os.path.expanduser(p.strip().replace("$HOME", env_home)) if p.startswith(("~", "$HOME")) else p.strip()
+            if home and p.startswith("~"):
+                full = home.rstrip("/") + p[1:]
+            if not os.path.isabs(full) or approval_automode.is_instruction_path(full):
+                return None
+            full = os.path.normpath(full)
+            if approval_automode.is_instruction_path(os.path.realpath(full)):
+                return None
+            found = _linked_worktree(full)
+            if found is None:
+                return None
+            root, branch = found
+            real_root = os.path.realpath(root)
+            if not (os.path.realpath(full) + os.sep).startswith(real_root + os.sep):
+                return None
+            if not any(b == branch and _same_worktree(w, root, env_home) and _inside(real_root, os.path.realpath(o))
+                       for w, b, o in adds):
+                return None
+            targets.append({"path": full, "worktree": root, "branch": branch})
+        return JobCheck(True, targets)
+    except Exception as exc:
+        logger.debug("own jobs: worktree edit check failed: %s", exc)
+        return None
+
+
+def _inside(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def _same_worktree(written: str, root: str, home: str) -> bool:
+    """The path a ``git worktree add`` command named is this worktree root: the same absolute path, or a relative
+    spelling that ends the root's path."""
+    if written.startswith("~"):
+        written = home.rstrip("/") + written[1:]
+    if os.path.isabs(written):
+        return os.path.realpath(written) == os.path.realpath(root)
+    tail = os.path.normpath(written)
+    return not tail.startswith("..") and os.path.realpath(root).endswith(os.sep + tail)
 
 
 def _check_deletions(command: str, workdir, agent, messages) -> JobCheck | None:
