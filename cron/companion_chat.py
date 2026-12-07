@@ -29,7 +29,6 @@ COMPANION_PLATFORM = "companion"
 OPEN_LOOP_KINDS = ("thread", "open_loop")
 MAX_TITLE = 60
 
-_REF_TAG = re.compile(r"[ \t]*\[ref ([A-Za-z0-9_:./@-]+?)\]")
 _WHY = re.compile(r"^\s*why:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 _ACTIONS = {"done": "handled", "snooze": "snoozed", "mute": "muted", "undo": "open"}
 # A note's action on a world-feed ref (hn:…, arxiv:…, agent:…): the feed's own feedback.
@@ -90,8 +89,17 @@ def deliver_to_companion(job: dict, text: str, *, for_failure: bool = False) -> 
 
 
 def _visible(text: str) -> str:
-    lines = [line.rstrip() for line in _REF_TAG.sub("", text).strip().splitlines()]
-    return "\n".join(lines).strip()
+    return companion.strip_ref_tags(text)
+
+
+def _bullet_items(text: str, refs: list[str]) -> list[dict[str, Any]]:
+    """The refs each visible line carries, so a digest bullet keeps its item once the tags are stripped."""
+    out = []
+    for raw in (text or "").strip().splitlines():
+        found = [r for r in dict.fromkeys(companion._REF_RE.findall(raw)) if r in refs]
+        if found:
+            out.append({"text": companion.strip_ref_tags(raw), "items": found})
+    return out
 
 
 def _why(visible: str, refs: list[str], store: dict[str, Any], interests: dict[str, Any]) -> dict[str, str]:
@@ -165,6 +173,9 @@ def deliver_note(home: Path, text: str, *, now: Optional[datetime] = None, job_i
         visible = _visible(text)
         note_id = uuid.uuid4().hex
         metadata = {"note_id": note_id, "items": refs, "why": _why(visible, refs, store, interests)}
+        bullets = _bullet_items(text, refs)
+        if bullets:
+            metadata["bullets"] = bullets
         with _persistence(home) as persistence:
             _ensure_session(persistence, home)
             persistence.messages.append(SESSION_ID, _note_row(visible, metadata))
@@ -508,3 +519,20 @@ def _as_list(value: Any) -> list[str]:
     if not value:
         return []
     return [value] if isinstance(value, str) else list(value)
+
+
+def strip_for_job(job: dict, text: str) -> str:
+    """``text`` for a non-companion target (Telegram, a room): a Companion job's ``[ref <id>]`` tags are
+    removed, since only the Companion chat's metadata needs them."""
+    from hermes_constants import get_hermes_home
+    if "[ref " not in (text or ""):
+        return text
+    jid = str(job.get("id") or "")
+    try:
+        settings = companion.load_store(_store_dir(get_hermes_home()))["settings"]
+    except Exception:  # health: allow BLE001 -- unreadable store: fall back on the job's own deliver list
+        settings = {}
+    ours = jid and jid in (settings.get("check_job_id"), settings.get("digest_job_id"))
+    if ours or any(is_companion_deliver_token(p) for p in str(job.get("deliver") or "").split(",")):
+        return companion.strip_ref_tags(text)
+    return text

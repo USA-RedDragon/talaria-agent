@@ -66,6 +66,7 @@ def test_delivery_appends_one_assistant_row_with_metadata_and_no_turn(home, seed
     meta = row["display_metadata"]
     assert meta["companion"] == {
         "note_id": note_id, "items": ["a1"],
+        "bullets": [{"text": "Your RF board order is still waiting on you.", "items": ["a1"]}],
         "why": {"reason": "you said on Nov 29 you would place it this week.",
                 "session_id": "s1", "title": "RF board", "date": "2026-11-29"}}
     assert meta["authorship"]["by"] == "hermes"
@@ -302,3 +303,54 @@ def test_a_digest_note_does_not_count_as_an_interruption(home, seeded, store_dir
     companion_chat.deliver_to_companion({"id": "dig1"}, "Morning digest. [ref hn:7]")
     sends = companion.load_store(store_dir)["sends"]
     assert sends[-1]["via"] == "digest"
+
+
+DIGEST = (
+    "Morning digest — Mon Dec 07\n"
+    "Overnight\n"
+    "- elbandi's PR #18 clears 71 -Wformat warnings. https://github.com/o/r/pull/18"
+    " [ref github:pr:esphome-component-meshtastic#18@2026-12-05T17]\n"
+    "- elbandi's PR #15 accepts node_info_interval. https://github.com/o/r/pull/15"
+    " [ref github:pr:esphome-component-meshtastic#15@2026-12-05T11]\n"
+    "- A paper. [ref arxiv:2612.00001]\n")
+GH18, GH15 = ("github:pr:esphome-component-meshtastic#18@2026-12-05T17",
+              "github:pr:esphome-component-meshtastic#15@2026-12-05T11")
+
+
+@pytest.fixture
+def fed(seeded, monkeypatch):
+    monkeypatch.setattr(companion, "_feed_refs", lambda d: {GH18, GH15, "arxiv:2612.00001"})
+    return seeded
+
+
+def test_digest_note_hides_every_ref_and_keeps_them_per_bullet(home, fed):
+    companion_chat.deliver_note(home, DIGEST, now=_at(7, 7))
+    row = _messages(home)[0]
+    assert "[ref" not in row.content and "#18@" not in row.content
+    meta = row.display_metadata["companion"]
+    assert meta["items"] == [GH18, GH15, "arxiv:2612.00001"]
+    assert [b["items"] for b in meta["bullets"]] == [[GH18], [GH15], ["arxiv:2612.00001"]]
+    assert all("[ref" not in b["text"] for b in meta["bullets"])
+
+
+def test_reply_on_a_digest_note_forks_with_its_items(home, fed):
+    note_id = companion_chat.deliver_note(home, DIGEST, now=_at(7, 7))
+    chat = companion_chat.reply(home, note_id)
+    seeded_row = _messages(home, chat["session_id"])[0]
+    assert "[ref" not in seeded_row.content
+    assert seeded_row.display_metadata["companion"]["items"] == [GH18, GH15, "arxiv:2612.00001"]
+
+
+def test_telegram_copy_of_a_digest_has_no_ref_tags(home, fed, monkeypatch):
+    monkeypatch.setattr(delivery._sched, "load_config", dict)
+    sent = []
+    monkeypatch.setattr(delivery, "_prepare_target_delivery",
+                        lambda job, target, **kw: type("T", (), {"live_adapter_ready": False, "target": target})())
+    monkeypatch.setattr(delivery, "_deliver_standalone",
+                        lambda t, content, media, errs, derrs: sent.append((t.target["platform"], content)) or True)
+    job = {"id": "dig", "name": "companion-digest", "deliver": "companion,telegram:123"}
+    assert delivery._deliver_result(job, DIGEST) is None
+    assert [p for p, _ in sent] == ["telegram"]
+    assert "[ref" not in sent[0][1] and "#18" in sent[0][1] and "pull/18" in sent[0][1]
+    meta = _messages(home)[0].display_metadata["companion"]
+    assert meta["items"] == [GH18, GH15, "arxiv:2612.00001"]  # the chat still got the refs

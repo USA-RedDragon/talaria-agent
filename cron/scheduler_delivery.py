@@ -1888,6 +1888,10 @@ def _deliver_result(
     # enabling the mirror writes an unredacted credential into the session transcript even though
     # the chat message itself was clean — and a transcript outlives the message.
     mirror_text = _redact_cron_payload((mirror_text or "").strip(), "mirror payload")
+    # The Companion chat keeps a note's [ref <id>] tags as metadata; every other target shows no tags.
+    companion_text = mirror_text
+    mirror_text = strip_ref_tags_for_job(job, mirror_text)
+    cleaned_delivery_content = strip_ref_tags_for_job(job, cleaned_delivery_content)
 
     try:
         config = load_gateway_config()
@@ -1925,7 +1929,7 @@ def _deliver_result(
             reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
             continue
         if target["platform"] == COMPANION_PLATFORM:
-            companion_errors = deliver_to_companion(job, mirror_text, for_failure=for_failure)
+            companion_errors = deliver_to_companion(job, companion_text, for_failure=for_failure)
             delivery_errors.extend(companion_errors)
             reached += not companion_errors
             continue
@@ -1976,7 +1980,8 @@ def _deliver_result(
 # populated before ``scheduler`` re-exports from it.
 from cron import scheduler as _sched
 from cron.companion_chat import (
-    COMPANION_PLATFORM, deliver_to_companion, is_companion_deliver_token)
+    COMPANION_PLATFORM, deliver_to_companion, is_companion_deliver_token,
+    strip_for_job as strip_ref_tags_for_job)
 from cron.scheduler_delivery_room import (
     ROOM_PLATFORM, deliver_to_room, parse_room_deliver_token, resolve_room_target)
 from cron import scheduler_delivery_origin as _origin

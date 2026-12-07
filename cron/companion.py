@@ -253,7 +253,14 @@ def _neg(stamp: str) -> float:
     return -_parse(stamp).timestamp()
 
 
-_REF_RE = re.compile(r"\[ref ([A-Za-z0-9_:./@-]+?)\]")
+REF_ID = r"[A-Za-z0-9_:./@#-]+?"  # feed refs carry # and @ (github:pr:repo#18@2026-12-05T17)
+_REF_RE = re.compile(rf"\[ref ({REF_ID})\]")
+REF_TAG_RE = re.compile(rf"[ \t]*\[ref {REF_ID}\]")
+
+
+def strip_ref_tags(text: str) -> str:
+    """``text`` without its ``[ref <id>]`` tags: they are data for the Companion, never shown."""
+    return "\n".join(line.rstrip() for line in REF_TAG_RE.sub("", text or "").strip().splitlines()).strip()
 _RUN_NAME_FORMAT = "%Y-%m-%d_%H-%M-%S"
 
 
