@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import urllib.parse
 
-from cron.companion_feed import Adapter, FeedItem, FetchContext, match_interest, STRONG
+from cron.companion_feed import Adapter, FeedItem, FetchContext, common_words, match_interest
 from cron.companion_sources.rss import parse_feed
 
 API = "https://export.arxiv.org/api/query"
@@ -32,6 +32,8 @@ CATEGORY_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("security", "exploit", "injection"), ("cs.CR",)),
 ]
 MAX_CATEGORIES = 8
+# Abstracts are long, so two shared words happen by chance; a paper needs a phrase or three words.
+PAPER_STRONG = 3.0
 
 
 def categories_for(interests: list[dict], extra: list[str] | None = None) -> list[str]:
@@ -73,13 +75,14 @@ class ArxivAdapter(Adapter):
             ctx.error = str(exc)
             return []
         seen = set(ctx.cursor.get("seen") or [])
+        common = common_words([f"{e.get('title', '')} {e.get('summary', '')}" for e in entries])
         out = []
         for entry in entries:
             pid = arxiv_id(entry.get("id") or entry.get("link") or "")
             if not pid or pid in seen:
                 continue
             seen.add(pid)
-            item = paper_item(pid, entry, ctx.interests)
+            item = paper_item(pid, entry, ctx.interests, common)
             if item is not None:
                 out.append(item)
         ctx.cursor["seen"] = sorted(seen)[-2000:]
@@ -87,12 +90,13 @@ class ArxivAdapter(Adapter):
         return out
 
 
-def paper_item(pid: str, entry: dict, interests: list[dict]) -> FeedItem | None:
-    """A paper whose title or abstract strongly matches an interest, else None."""
+def paper_item(pid: str, entry: dict, interests: list[dict], common: frozenset = frozenset()) -> FeedItem | None:
+    """A paper whose title or abstract strongly matches an interest, else None. A paper needs a whole
+    phrase of the interest, or three distinct words that are not common in this batch."""
     title, abstract = entry.get("title") or "", entry.get("summary") or ""
-    best = max((match_interest(f"{title} {abstract}", i)[0] for i in interests
+    best = max((match_interest(f"{title} {abstract}", i, common, title)[0] for i in interests
                 if i.get("status") in (None, "active")), default=0.0)
-    if best < STRONG:
+    if best < PAPER_STRONG:
         return None
     at = entry.get("time")
     return FeedItem(

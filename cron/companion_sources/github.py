@@ -66,10 +66,14 @@ class GitHubAdapter(Adapter):
         return out
 
     def _issues(self, ctx, get, user, since, authed):
-        q = f"user:{user} -author:{user} updated:>={since[:19]}"
-        data = get("/search/issues?" + urllib.parse.urlencode({"q": q, "sort": "updated", "per_page": 30}))
+        # An authenticated search must name is:issue or is:pull-request (HTTP 422 otherwise).
+        rows = []
+        for kind in ("is:issue", "is:pr"):
+            q = f"user:{user} -author:{user} {kind} updated:>={since[:19]}"
+            data = get("/search/issues?" + urllib.parse.urlencode({"q": q, "sort": "updated", "per_page": 30}))
+            rows += data.get("items") or []
         out = []
-        for row in data.get("items") or []:
+        for row in rows:
             login = (row.get("user") or {}).get("login") or ""
             if _is_bot(login) or login.lower() == user.lower():
                 continue

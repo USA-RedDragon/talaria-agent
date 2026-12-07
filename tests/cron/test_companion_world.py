@@ -323,3 +323,53 @@ def test_github_token_comes_from_the_mounted_file(tmp_path):
     seen.clear()
     GitHubAdapter().fetch(ctx)
     assert set(seen) == {None}
+
+
+RELIFT = {"id": "i_relift", "name": "relift: a libretro-style framework for static recompilation across platforms",
+          "status": "active", "weight": 12.0, "folders": ["/home/u/Projects/relift"],
+          "news": "New static recompilation projects and tools (N64Recomp, XenonRecomp)"}
+
+
+def test_generic_words_no_longer_make_a_paper_match():
+    """Live dry run 2026-12-06: agent-safety and neuroimaging papers matched relift on 'framework',
+    'across', 'static', 'style'. Those words name nothing; a paper needs a phrase or three real words."""
+    from cron.companion_sources.arxiv import paper_item
+    noise = {"title": "Signals, Not Verdicts: Stateful Runtime Protection for Tool-Using Agents",
+             "summary": "We present a runtime protection framework that works across static and dynamic styles."}
+    assert paper_item("2612.06137", noise, [RELIFT]) is None
+    real = {"title": "Static recompilation of N64 binaries with N64Recomp",
+            "summary": "We extend static recompilation to new platforms."}
+    assert paper_item("2612.1", real, [RELIFT]) is not None
+
+
+def test_words_common_in_the_batch_do_not_count():
+    batch = [f"A study of graph method {i} for the cluster" for i in range(30)]
+    common = companion_feed.common_words(batch)
+    assert "cluster" in common and "graph" in common
+    interest = {"name": "home cluster graph", "status": "active"}
+    assert companion_feed.match_interest("graph cluster talos", interest, common)[0] < 2
+    assert companion_feed.match_interest("graph cluster talos", interest)[0] >= 2
+
+
+def test_an_authenticated_github_search_names_issue_and_pr(tmp_path):
+    """With a token, GitHub answers 422 to a search without is:issue or is:pull-request."""
+    import urllib.parse
+    from cron.companion_sources.github import GitHubAdapter
+    tok = tmp_path / "t"
+    tok.write_text("x")
+    queries = []
+
+    def get(url, headers=None):
+        if "/search/issues" in url:
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["q"][0]
+            if headers and headers.get("Authorization") and " is:" not in f" {q}":
+                raise OSError("HTTP Error 422")
+            queries.append(q)
+            return b'{"items": []}'
+        return b"[]"
+
+    ctx = FetchContext(now=NOW, cursor={}, interests=[], loops=[], settings={"github_token_file": str(tok)},
+                       store_dir=Path("."), http_get=get)
+    GitHubAdapter().fetch(ctx)
+    assert "issues" not in (ctx.error or ""), ctx.error
+    assert any("is:issue" in q for q in queries) and any("is:pr" in q for q in queries)

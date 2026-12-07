@@ -18,6 +18,7 @@ reaches the model inside an ``<untrusted>`` block and never chooses an action.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -239,7 +240,18 @@ def collect(store_dir: Path, now: datetime, *, settings: dict[str, Any], interes
 _STOP = frozenset("""a an and the of for to in on at by with from new or as is are be his he it its this that
 these those into over about via vs versus my your our their what when how why which who using use based
 news release releases update updates version firmware chapter chapters game games web open source
-project projects tool tools app apps model models data system systems paper papers""".split())
+project projects tool tools app apps model models data system systems paper papers
+across framework frameworks static style styles platform platforms approach approaches method methods
+learning based other others target targets support work works large small towards toward novel study
+studies analysis result results show shows propose proposed present presents general generic real time
+world first multi single high low level levels type types case cases simple fast efficient efficiently
+problem problems task tasks network networks performance improve improved improving several various
+need needs one two three way ways still also more most less like make makes made want wants""".split())
+
+# A word found in at least this share of a batch's items (and at least COMMON_MIN of them) names nothing
+# in particular for that batch: "framework" across 150 arXiv abstracts, "release" across a releases feed.
+COMMON_SHARE = 0.06
+COMMON_MIN = 4
 
 
 def _words(text: str) -> list[str]:
@@ -254,12 +266,30 @@ def interest_terms(interest: dict[str, Any]) -> tuple[set[str], set[str]]:
     names += [str(s) for s in interest.get("skills") or []]
     phrases, words = set(), set()
     for name in names:
-        ws = [w for w in _words(name.replace("-", " ").replace("_", " ")) if w not in _STOP]
+        raw = _words(name.replace("-", " ").replace("_", " "))
+        ws = [w for w in raw if w not in _STOP]
         if len(ws) >= 2:
             phrases.add(" ".join(ws))
+        phrases |= _pairs(raw)
         words |= {w for w in ws if len(w) >= 3}
-    words |= {w for w in _words(interest.get("news") or "") if w not in _STOP and len(w) >= 4}
+    news = _words((interest.get("news") or "").replace("-", " "))
+    phrases |= _pairs(news)
+    words |= {w for w in news if w not in _STOP and len(w) >= 4}
     return phrases, words
+
+
+_FUNCTION = frozenset("a an and the of for to in on at by with from or as is are be its this that via vs".split())
+
+
+def _pairs(raw: list[str]) -> set[str]:
+    """Adjacent word pairs of a name or news line ("static recompilation"), skipping function words, so
+    a two-word term matches as a phrase even when one of its words alone is generic."""
+    out = set()
+    for a, b in itertools.pairwise(raw):
+        if a in _FUNCTION or b in _FUNCTION or len(a) < 3 or len(b) < 3 or (a in _STOP and b in _STOP):
+            continue
+        out.add(f"{a} {b}")
+    return out
 
 
 def project_terms(interests: list[dict[str, Any]]) -> set[str]:
@@ -277,15 +307,32 @@ def project_terms(interests: list[dict[str, Any]]) -> set[str]:
     return out
 
 
-def match_interest(text: str, interest: dict[str, Any]) -> tuple[float, list[str]]:
+def common_words(texts: list[str]) -> frozenset[str]:
+    """Words too frequent in this batch to say what an item is about (see COMMON_SHARE)."""
+    if len(texts) < 15:
+        return frozenset()
+    counts: dict[str, int] = {}
+    for text in texts:
+        for w in set(_words(text.replace("-", " "))):
+            counts[w] = counts.get(w, 0) + 1
+    floor = max(COMMON_MIN, int(len(texts) * COMMON_SHARE))
+    return frozenset(w for w, n in counts.items() if n >= floor)
+
+
+def match_interest(text: str, interest: dict[str, Any],
+                   common: frozenset[str] = frozenset(), title: str = "") -> tuple[float, list[str]]:
     """How strongly ``text`` is about ``interest``: 2 per whole phrase, 1 per distinct word, so a
-    strong match is a phrase or at least two distinct words. Returns ``(strength, hits)``."""
+    strong match is a phrase or at least two distinct words. Words in ``common`` (too frequent in the
+    current batch) do not count; a word that is also in ``title`` counts 1.5. Returns ``(strength, hits)``."""
     phrases, words = interest_terms(interest)
+    words = {w for w in words if w not in common}
     norm = " ".join(_words(text.replace("-", " ")))
     tokens = set(norm.split())
     hits = [p for p in phrases if re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", norm)]
     hits += sorted(w for w in words if w in tokens and not any(w in p.split() for p in hits))
-    strength = 2.0 * sum(1 for h in hits if " " in h) + sum(1 for h in hits if " " not in h)
+    in_title = set(_words(title.replace("-", " ")))
+    strength = 2.0 * sum(1 for h in hits if " " in h) + sum(
+        1.5 if h in in_title else 1.0 for h in hits if " " not in h)
     return strength, hits
 
 
@@ -305,13 +352,16 @@ def rank(items: list[FeedItem], *, interests: list[dict[str, Any]], loops: list[
     # Interest weights are on the interests pass's own scale (0.5 to 20+); rank on 0..1 relative to the strongest.
     top = max((float(i.get("weight") or 0) for i in interests if i.get("status") in (None, "active")), default=1.0)
     top = max(1.0, top)
+    texts = {id(item): f"{item.title} {item.text} {' '.join(item.topics)} {' '.join(item.entities)}"
+             for item in items}
+    common = common_words(list(texts.values()))
     for item in items:
-        text = f"{item.title} {item.text} {' '.join(item.topics)} {' '.join(item.entities)}"
+        text = texts[id(item)]
         best, why = 0.0, ""
         for interest in interests:
             if interest.get("status") not in (None, "active") or interest.get("id") in muted:
                 continue
-            strength, hits = match_interest(text, interest)
+            strength, hits = match_interest(text, interest, common)
             if strength >= STRONG:
                 rel = min(1.0, float(interest.get("weight") or 0.5) / top)
                 value = strength * (0.5 + rel)
@@ -320,7 +370,7 @@ def rank(items: list[FeedItem], *, interests: list[dict[str, Any]], loops: list[
                     why = f"matches your interest \"{interest.get('name')}\" ({', '.join(hits[:3])})"
                     item.matched = [str(interest.get("id"))]
         for loop in loops:
-            strength, hits = match_interest(text, {"name": loop.get("description") or ""})
+            strength, hits = match_interest(text, {"name": loop.get("description") or ""}, common)
             if strength >= 3:
                 best += 3
                 why = why or f"touches your open loop: {loop.get('description')}"
