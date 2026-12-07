@@ -117,8 +117,8 @@ def active_hours_label(settings: dict[str, Any]) -> str:
 
 
 def _window_hours(settings: dict[str, Any]) -> list[int]:
-    return [h for h in (*range(int(settings["active_start_hour"]), 24), *range(0, int(settings["active_start_hour"])))
-            if in_active_hours(settings, h)]
+    start = int(settings["active_start_hour"])
+    return [h for h in (*range(start, 24), *range(start)) if in_active_hours(settings, h)]
 
 
 DIGEST_MINUTE_HOUR = (30, 7)
