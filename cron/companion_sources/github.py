@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.parse
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone, UTC
 
 from cron.companion_feed import Adapter, FeedItem, FetchContext
 
@@ -66,28 +66,50 @@ class GitHubAdapter(Adapter):
         return out
 
     def _issues(self, ctx, get, user, since, authed):
-        # An authenticated search must name is:issue or is:pull-request (HTTP 422 otherwise).
-        rows = []
+        # An authenticated search must name is:issue or is:pull-request (HTTP 422 otherwise). Only open
+        # ones: a merged or closed PR or issue needs nothing from him.
+        rows = []  # (row, why)
         for kind in ("is:issue", "is:pr"):
-            q = f"user:{user} -author:{user} {kind} updated:>={since[:19]}"
+            q = f"user:{user} -author:{user} {kind} is:open updated:>={since[:19]}"
             data = get("/search/issues?" + urllib.parse.urlencode({"q": q, "sort": "updated", "per_page": 30}))
-            rows += data.get("items") or []
-        out = []
-        for row in rows:
+            rows += [(r, "other") for r in data.get("items") or []]
+        # Review requests to him (on any repo), and his own PRs that someone sent back.
+        for q, why in ((f"is:pr is:open review-requested:{user}", "review"),
+                       (f"user:{user} author:{user} is:pr is:open review:changes_requested", "mine")):
+            try:
+                data = get("/search/issues?" + urllib.parse.urlencode({"q": q, "sort": "updated", "per_page": 20}))
+            except Exception:
+                continue  # an optional extra must not lose the main search
+            rows += [(r, why) for r in data.get("items") or []]
+        out, seen = [], set()
+        for row, why in rows:
             login = (row.get("user") or {}).get("login") or ""
-            if _is_bot(login) or login.lower() == user.lower():
+            if _is_bot(login) or (login.lower() == user.lower()) != (why == "mine"):
                 continue
-            repo = (row.get("repository_url") or "").rsplit("/", 1)[-1]
+            owner, repo = _owner_repo(row.get("repository_url") or "")
             kind = "pr" if row.get("pull_request") else "issue"
+            if (owner, repo, row.get("number")) in seen:
+                continue
+            seen.add((owner, repo, row.get("number")))
             new = (row.get("created_at") or "") >= since[:19]
+            if why == "review":
+                title, bonus, note = (f"{repo}: review requested from you, pr by {login}: {row.get('title')}", 4.0,
+                                      f"{login} asked you to review a PR on {repo}")
+            elif why == "mine":
+                title, bonus, note = (f"{repo}: your pr was sent back for changes: {row.get('title')}", 3.5,
+                                      f"changes requested on your PR in {repo}")
+            else:
+                title, bonus, note = (f"{repo}: {'new ' if new else ''}{kind} by {login}: {row.get('title')}",
+                                      3.0 if new else 2.0, f"someone else's {kind} on your repo {repo}")
             out.append(FeedItem(
                 source="github", id=f"{kind}:{repo}#{row.get('number')}@{(row.get('updated_at') or '')[:13]}",
-                kind=kind, title=f"{repo}: {'new ' if new else ''}{kind} by {login}: {row.get('title')}",
+                kind=kind, title=title,
                 url=row.get("html_url") or "", time=row.get("updated_at") or "",
                 text=(row.get("body") or "")[:600], entities=[repo, login],
                 provenance=f"GitHub search: issues and PRs on {user}'s repos by others",
-                signals={"bonus": 3.0 if new else 2.0, "bonus_why": f"someone else's {kind} on your repo {repo}",
-                         "comments": row.get("comments")}))
+                signals={"bonus": bonus, "bonus_why": note, "comments": row.get("comments"),
+                         "thread": f"{kind}:{repo}#{row.get('number')}", "owner": owner, "repo": repo,
+                         "number": row.get("number"), "why": why}))
         return out
 
     def _repos(self, ctx, get, user, since, authed):
@@ -117,7 +139,7 @@ class GitHubAdapter(Adapter):
         ctx.cursor["recent"] = [r["name"] for r in recent][:20]
         for r in recent[:MAX_CI_REPOS]:
             branch = r.get("default_branch") or "main"
-            runs = get(f"/repos/{user}/{r['name']}/actions/runs?branch={branch}&per_page=1").get("workflow_runs") or []
+            runs = get(f"/repos/{user}/{r['name']}/actions/runs?branch={branch}&status=completed&per_page=1").get("workflow_runs") or []
             if not runs:
                 continue
             run = runs[0]
@@ -127,7 +149,9 @@ class GitHubAdapter(Adapter):
                     title=f"{r['name']}: CI failing on {branch} ({run.get('name')})",
                     url=run.get("html_url") or "", time=run.get("updated_at") or "", entities=[r["name"]],
                     provenance="GitHub Actions, latest run on the default branch",
-                    signals={"bonus": 3.0, "bonus_why": f"CI red on {branch} of your repo"}))
+                    signals={"bonus": 3.0, "bonus_why": f"CI red on {branch} of your repo",
+                             "thread": f"ci:{r['name']}:{branch}", "owner": user, "repo": r["name"],
+                             "branch": branch, "run_id": run.get("id")}))
         return out
 
     def _alerts(self, ctx, get, user, since, authed):
@@ -198,6 +222,89 @@ class GitHubAdapter(Adapter):
                 seen[mod] = tag
         ctx.cursor["dep_tags"] = seen
         return out
+
+
+    # --- is it still current? -------------------------------------------------------------------
+
+    def recheck(self, item, ctx):
+        sig = item.signals
+        if sig.get("thread") is None or not sig.get("repo"):
+            return "keep"  # spikes, alerts and releases are not threads
+        user = str(ctx.settings.get("github_user") or DEFAULT_USER)
+        # A thread already seen resolved at or after this item's time stays resolved.
+        done = ctx.closed.get(f"github:{sig['thread']}")
+        if done and _ts(item.time) <= _ts(done):
+            return "closed"
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        token = _token(str(ctx.settings.get("github_token_file") or TOKEN_FILE))
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        def get(path: str):
+            return json.loads(_get(ctx, API + path, headers))
+
+        base = f"/repos/{sig.get('owner') or user}/{sig['repo']}"
+        try:
+            if item.kind == "ci":
+                return self._recheck_ci(get, base, sig)
+            return self._recheck_thread(get, base, sig, user)
+        except Exception:
+            return "keep"  # cannot tell (rate limit, network): what the fetch said stands
+
+    @staticmethod
+    def _recheck_ci(get, base, sig):
+        runs = get(f"{base}/actions/runs?branch={sig['branch']}&status=completed&per_page=1").get("workflow_runs") or []
+        if runs and runs[0].get("conclusion") != "failure":
+            return "closed"  # a newer run on that branch passed (or was cancelled/skipped)
+        return "keep"
+
+    @staticmethod
+    def _recheck_thread(get, base, sig, user):
+        number = sig["number"]
+        row = get(f"{base}/issues/{number}")
+        merged = bool((row.get("pull_request") or {}).get("merged_at"))
+        if row.get("state") == "closed" or merged:
+            return "closed"
+        if sig.get("why") == "mine":
+            reviews = get(f"{base}/pulls/{number}/reviews?per_page=100")
+            last = next((r for r in reversed(reviews) if (r.get("user") or {}).get("login", "").lower() != user.lower()
+                         and r.get("state") in ("CHANGES_REQUESTED", "APPROVED", "DISMISSED")), None)
+            return "keep" if last and last.get("state") == "CHANGES_REQUESTED" else "drop"
+        newest = _newest_actor(get, base, number)
+        if newest and newest.lower() == user.lower():
+            return "drop"  # the last thing that happened was his own doing
+        return "keep"
+
+
+def _ts(stamp: str) -> datetime:
+    try:
+        at = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+def _owner_repo(repository_url: str) -> tuple[str, str]:
+    parts = repository_url.rstrip("/").split("/")
+    return (parts[-2], parts[-1]) if len(parts) >= 2 else ("", "")
+
+
+def _newest_actor(get, base: str, number: int) -> str:
+    """Login behind the newest timeline event of an issue or PR (comment, review, push, close...)."""
+    events, page = [], 1
+    while page <= 5:
+        got = get(f"{base}/issues/{number}/timeline?per_page=100&page={page}")
+        events += got
+        if len(got) < 100:
+            break
+        page += 1
+    best, who = "", ""
+    for e in events:
+        at = e.get("created_at") or e.get("submitted_at") or (e.get("author") or {}).get("date") or ""
+        login = ((e.get("actor") or e.get("user") or e.get("author") or {}).get("login")) or ""
+        if at >= best and login:
+            best, who = at, login
+    return who
 
 
 def _token(path: str) -> str:

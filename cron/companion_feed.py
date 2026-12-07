@@ -108,6 +108,14 @@ class Adapter:
     def fetch(self, ctx: FetchContext) -> list[FeedItem]:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def recheck(self, item: FeedItem, ctx: FetchContext) -> str:
+        """Is the item still current? Called at fetch and again just before a digest or check sends it.
+
+        Returns ``"keep"``, ``"drop"`` (not worth sending now, may come back if the world changes) or
+        ``"closed"`` (resolved for good: a merged PR, a passed CI; the feed records it so it never returns).
+        Must not raise: when it cannot tell, keep."""
+        return "keep"
+
 
 @dataclass
 class FetchContext:
@@ -122,6 +130,8 @@ class FetchContext:
     store_dir: Path
     http_get: Callable[[str], bytes]
     error: str = ""
+    # Filled by the feed: threads (``Adapter.thread``) it already saw closed, so a fetch can skip them.
+    closed: dict[str, str] = field(default_factory=dict)
 
 
 def http_get(url: str, *, headers: Optional[dict[str, str]] = None, timeout: float = 15.0,
@@ -136,7 +146,7 @@ def http_get(url: str, *, headers: Optional[dict[str, str]] = None, timeout: flo
 # --- state -------------------------------------------------------------------------------------
 
 def _empty_state() -> dict[str, Any]:
-    return {"version": 1, "items": [], "seen": {}, "cursors": {}, "runs": {}, "errors": {}}
+    return {"version": 1, "items": [], "seen": {}, "cursors": {}, "runs": {}, "errors": {}, "closed": {}}
 
 
 def load_feed(store_dir: Path) -> dict[str, Any]:
@@ -172,6 +182,7 @@ def _prune(state: dict[str, Any], now: datetime, settings: dict[str, Any]) -> No
     state["seen"] = {k: v for k, v in state["seen"].items()
                      if _at(v, now) >= keep_after}
     state["items"] = state["items"][-int(settings["feed_keep"]):]
+    state["closed"] = {k: v for k, v in (state.get("closed") or {}).items() if _at(v, now) >= keep_after}
 
 
 def _at(stamp: Any, fallback: datetime) -> datetime:
@@ -182,12 +193,28 @@ def _at(stamp: Any, fallback: datetime) -> datetime:
         return fallback
 
 
+def thread_key(item: FeedItem) -> str:
+    """The thing an item is about, across its updates (``github:pr:repo#18``); ``""`` when it has none."""
+    thread = str(item.signals.get("thread") or "")
+    return f"{item.source}:{thread}" if thread else ""
+
+
+def mark_closed(state: dict[str, Any], item: FeedItem, now: datetime) -> None:
+    """Record that the item's thread is resolved: it is in ``seen`` and ``closed`` and never comes back."""
+    state.setdefault("closed", {})
+    for k in [item.key, item.dedupe, thread_key(item)]:
+        if k:
+            state["seen"][k] = now.isoformat()
+    if thread_key(item):
+        state["closed"][thread_key(item)] = now.isoformat()
+
+
 def add_items(state: dict[str, Any], items: Iterable[FeedItem], now: datetime) -> list[FeedItem]:
     """Add the items whose ``source:id`` and URL/title were not seen; return the new ones."""
     fresh = []
     for item in items:
         keys = [item.key] + ([item.dedupe] if item.dedupe else [])
-        if any(k in state["seen"] for k in keys):
+        if any(k in state["seen"] for k in keys) or thread_key(item) in (state.get("closed") or {}):
             continue
         for k in keys:
             state["seen"][k] = now.isoformat()
@@ -229,10 +256,52 @@ def collect(store_dir: Path, now: datetime, *, settings: dict[str, Any], interes
             state["errors"][adapter.name] = {"at": now.isoformat(), "error": ctx.error[:300]}
         else:
             state["errors"].pop(adapter.name, None)
+        ctx.closed = dict(state.get("closed") or {})
+        got = _current(adapter, got, ctx, state, now)
         fresh += add_items(state, got, now)
     _prune(state, now, settings)
     save_feed(store_dir, state)
     return fresh
+
+
+def _current(adapter: Adapter, items: list[FeedItem], ctx: FetchContext, state: dict[str, Any],
+             now: datetime) -> list[FeedItem]:
+    """The items the adapter still stands behind; a resolved one is recorded in the feed state."""
+    out = []
+    for item in items:
+        try:
+            verdict = adapter.recheck(item, ctx)
+        except Exception:  # cannot tell: keep
+            verdict = "keep"
+        if verdict == "closed":
+            mark_closed(state, item, now)
+        elif verdict == "keep":
+            out.append(item)
+    return out
+
+
+def revalidate(store_dir: Path, items: list[FeedItem], now: datetime, *, settings: dict[str, Any],
+               getter: Callable[[str], bytes] = http_get) -> list[FeedItem]:
+    """Just before a digest or check sends ``items``: ask each one's adapter again whether it still
+    needs the user, drop what no longer does and record what is resolved. Caller holds the store lock."""
+    settings = {**FEED_SETTINGS, **settings}
+    from cron.companion_sources import ADAPTERS
+    by_name = {cls.name: cls() for cls in ADAPTERS}
+    state = load_feed(store_dir)
+    out, changed = [], False
+    for item in items:
+        adapter = by_name.get(item.source)
+        if adapter is None:
+            out.append(item)
+            continue
+        ctx = FetchContext(now=now, cursor={}, interests=[], loops=[], settings=settings,
+                           store_dir=Path(store_dir), http_get=getter, closed=dict(state.get("closed") or {}))
+        kept = _current(adapter, [item], ctx, state, now)
+        changed = changed or not kept
+        out += kept
+    if changed:
+        save_feed(store_dir, state)
+    return out
 
 
 # --- ranking -----------------------------------------------------------------------------------

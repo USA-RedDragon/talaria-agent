@@ -122,7 +122,15 @@ def daytime(items: list[FeedItem], store: dict[str, Any], now: datetime) -> list
 def check_packet(store_dir: Path, store: dict[str, Any], now: datetime, *,
                  getter: Optional[Callable[[str], bytes]] = None) -> list[dict[str, Any]]:
     items = collect_ranked(store_dir, store, now, getter=getter)
+    items = _still_current(store_dir, store, items, now, getter)
     return companion_feed.packet(daytime(items, store, now), {**_settings(store), "min_score": 0.01})
+
+
+def _still_current(store_dir: Path, store: dict[str, Any], items: list[FeedItem], now: datetime,
+                   getter: Optional[Callable[[str], bytes]]) -> list[FeedItem]:
+    """The last look before a send: an item the world has moved past (a PR merged since the fetch) is dropped."""
+    kwargs = {"getter": getter} if getter is not None else {}
+    return companion_feed.revalidate(store_dir, items, now, settings=_settings(store), **kwargs)
 
 
 def digest_packet(store_dir: Path, store: dict[str, Any], now: datetime, *,
@@ -139,6 +147,7 @@ def digest_packet(store_dir: Path, store: dict[str, Any], now: datetime, *,
     skip = _sent_refs(store) | _snoozed(store, now)
     ranked = [i for i in _ranked(store_dir, store, rows, now)
               if i.key not in skip and i.score >= float(settings["min_score"])]
+    ranked = _still_current(store_dir, store, ranked, now, getter)
     papers = [i for i in ranked if i.source == "arxiv"]
     others = [i for i in ranked if i.source not in ("arxiv", "loops")]
     loops = [i for i in ranked if i.source == "loops"]

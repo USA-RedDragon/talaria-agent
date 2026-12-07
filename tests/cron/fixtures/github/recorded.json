@@ -1,0 +1,284 @@
+{
+ "issue_15": {
+  "body": "## Summary\n\n`node_info_interval` now accepts `never` (or `0s`) to turn off the periodic NodeInfo broadcast:\n\n```yaml\nmeshtastic:\n  node_info_interval: never\n```\n\nThe value becomes an interval of 0, and `setup()` already skips the periodic broadcast in that case\n(`if (node_info_interval_ > 0)`), so no C++ change is needed. Until now this was only possible with an `on_boot`\nlambda that called `set_node_info_interval(0)` before the component's setup.\n\n- Non-zero values must still be at least 1h (the Meshtastic minimum); the error message now mentions `never`.\n- The node still answers NodeInfo requests addressed to it (`want_response`), so peers can still get its key and names.\n\n## Testing\n\n- Tested on a Heltec WiFi LoRa 32 V3.\n\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)\n",
+  "closed_at": "2026-12-05T08:25:57Z",
+  "comments": 0,
+  "created_at": "2026-12-04T21:16:49Z",
+  "html_url": "https://github.com/USA-RedDragon/esphome-component-meshtastic/pull/15",
+  "number": 15,
+  "pull_request": {
+   "merged_at": "2026-12-05T08:25:57Z"
+  },
+  "repository_url": "https://api.github.com/repos/USA-RedDragon/esphome-component-meshtastic",
+  "state": "closed",
+  "title": "feat: allow node_info_interval: never to disable NodeInfo broadcasts",
+  "updated_at": "2026-12-05T11:00:32Z",
+  "user": {
+   "login": "elbandi"
+  }
+ },
+ "issue_18": {
+  "body": "## Summary\n\nOn ESP32 (Xtensa and RISC-V, ESP-IDF 5+), `uint32_t` is `long unsigned int`, so `%x`/`%u`/`%d` with\n`uint32_t`/`int32_t` arguments in `meshtastic.cpp` triggered 71 `-Wformat` warnings.\n\n- The 32-bit arguments now use `PRIx32` / `PRIu32` / `PRId32`, so the format is correct on every platform\n  (ESP32, ESP8266, RP2040, nRF52).\n- `<cinttypes>` is included explicitly.\n- Only format strings change; the log output is the same.\n\n## Testing\n\n- Tested on a Heltec WiFi LoRa 32 V3.\n\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)\n",
+  "closed_at": "2026-12-05T16:44:26Z",
+  "comments": 0,
+  "created_at": "2026-12-05T11:22:20Z",
+  "html_url": "https://github.com/USA-RedDragon/esphome-component-meshtastic/pull/18",
+  "number": 18,
+  "pull_request": {
+   "merged_at": "2026-12-05T16:44:25Z"
+  },
+  "repository_url": "https://api.github.com/repos/USA-RedDragon/esphome-component-meshtastic",
+  "state": "closed",
+  "title": "fix: use PRI* macros for 32-bit format arguments",
+  "updated_at": "2026-12-05T17:27:09Z",
+  "user": {
+   "login": "elbandi"
+  }
+ },
+ "secrets_runs": {
+  "workflow_runs": [
+   {
+    "actor": {
+     "login": "USA-RedDragon"
+    },
+    "conclusion": "success",
+    "created_at": "2026-12-07T08:01:29Z",
+    "head_branch": "main",
+    "head_sha": "cd0c51c7b122e64642a89bd42276cf134247cdd8",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47776634067",
+    "id": 47776634067,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T08:02:51Z"
+   },
+   {
+    "actor": {
+     "login": "usa-reddragon-renovate-ce[bot]"
+    },
+    "conclusion": "success",
+    "created_at": "2026-12-07T02:08:47Z",
+    "head_branch": "main",
+    "head_sha": "8b75eb95acaf3705158e9894181902316383a07d",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47733589825",
+    "id": 47733589825,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T02:09:04Z"
+   },
+   {
+    "actor": {
+     "login": "usa-reddragon-renovate-ce[bot]"
+    },
+    "conclusion": "success",
+    "created_at": "2026-12-07T01:08:12Z",
+    "head_branch": "renovate/fluxcd-pkg-.x",
+    "head_sha": "99c01bea5dd7bd65bab159e950608669745149d5",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47726992281",
+    "id": 47726992281,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T01:08:27Z"
+   },
+   {
+    "actor": {
+     "login": "USA-RedDragon"
+    },
+    "conclusion": "success",
+    "created_at": "2026-12-07T00:55:24Z",
+    "head_branch": "main",
+    "head_sha": "6f3a7edf7eda2f762e48485e50df8b43d2cd0737",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47725590433",
+    "id": 47725590433,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T00:55:36Z"
+   },
+   {
+    "actor": {
+     "login": "USA-RedDragon"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-07T00:24:46Z",
+    "head_branch": "main",
+    "head_sha": "d5d9abd41120d7bfef5fe97a1f30f1b5b8fab683",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47722218967",
+    "id": 47722218967,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T00:25:00Z"
+   },
+   {
+    "actor": {
+     "login": "usa-reddragon-renovate-ce[bot]"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-07T00:19:28Z",
+    "head_branch": "renovate/fluxcd-pkg-.x",
+    "head_sha": "be618342cbee6f6b844584db0a5d08753877fa99",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47721622408",
+    "id": 47721622408,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T00:19:44Z"
+   },
+   {
+    "actor": {
+     "login": "USA-RedDragon"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-07T00:18:23Z",
+    "head_branch": "main",
+    "head_sha": "2aaa44696e2404e2843f3c965903c3ab78dc0ddb",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47721506456",
+    "id": 47721506456,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-07T00:18:39Z"
+   },
+   {
+    "actor": {
+     "login": "usa-reddragon-renovate-ce[bot]"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-06T18:29:54Z",
+    "head_branch": "renovate/fluxcd-pkg-.x",
+    "head_sha": "8112a5b87771aed22761cf4679e323d3a06ca549",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47685619259",
+    "id": 47685619259,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-06T18:30:10Z"
+   },
+   {
+    "actor": {
+     "login": "USA-RedDragon"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-06T18:29:26Z",
+    "head_branch": "main",
+    "head_sha": "984f694b9745b1d22d3a01ded9a9f6553954f6d1",
+    "html_url": "https://github.com/USA-RedDragon/home-cluster-secrets/actions/runs/47685577100",
+    "id": 47685577100,
+    "name": "test",
+    "status": "completed",
+    "updated_at": "2026-12-06T18:29:42Z"
+   }
+  ]
+ },
+ "timeline_15": [
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T08:22:16Z",
+   "event": "head_ref_force_pushed"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T08:25:57Z",
+   "event": "merged"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T08:25:57Z",
+   "event": "closed"
+  },
+  {
+   "actor": {
+    "login": "elbandi"
+   },
+   "created_at": "2026-12-05T11:00:32Z",
+   "event": "head_ref_deleted"
+  }
+ ],
+ "timeline_18": [
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": null
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T16:29:56Z",
+   "event": "head_ref_force_pushed"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T16:44:18Z",
+   "event": "auto_rebase_enabled"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T16:44:25Z",
+   "event": "merged"
+  },
+  {
+   "actor": {
+    "login": "USA-RedDragon"
+   },
+   "created_at": "2026-12-05T16:44:26Z",
+   "event": "closed"
+  },
+  {
+   "actor": {
+    "login": "elbandi"
+   },
+   "created_at": "2026-12-05T17:27:09Z",
+   "event": "head_ref_deleted"
+  }
+ ]
+}
