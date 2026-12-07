@@ -357,4 +357,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.version.outputs.tag }}
-        run: gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG"
+        run: |
+          # The tag may never have been made (the Version step failed first); nothing to remove then.
+          gh api "repos/$GH_REPO/git/refs/tags/$TAG" > /dev/null 2>&1 || { echo "no git tag $TAG to remove"; exit 0; }
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG"
