@@ -133,6 +133,8 @@ class SessionCreateParams(ProfileParams):
     close_on_disconnect: bool = False
     hidden: bool = False
     room_plumbing: bool = False
+    # A test, e2e run or agent driving the API: stored in model_config so the companion never learns from it.
+    synthetic: bool = False
     follow_profile_config: bool = False
     # #65410: stable caller-chosen key so a retried create (response lost in
     # transit) returns the SAME session instead of a duplicate child.

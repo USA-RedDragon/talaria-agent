@@ -673,3 +673,26 @@ def test_a_regroup_without_repo_data_keeps_the_repos_it_knew(home):
                                  now=NOW + timedelta(days=8), priors={"skills": [], "repos": []})
     item = _by_name(store_dir)["PCB and RF design"]
     assert item["repos"] == ["tinyrf"] and item["floor"] > 0
+
+
+def test_synthetic_chats_never_reach_discovery(home):
+    """A chat the harness marked ``synthetic`` (model_config) is not his: neither pass reads it."""
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("ALTER TABLE sessions ADD COLUMN model_config TEXT")
+    conn.execute("INSERT INTO sessions (id, source, title, started_at, last_activity_at, model_config) "
+                 "VALUES ('probe', 'local', 'x', ?, ?, ?)",
+                 (_days_ago(2), _days_ago(1), json.dumps({"synthetic": True})))
+    conn.execute("INSERT INTO sessions (id, source, title, started_at, last_activity_at, model_config) "
+                 "VALUES ('plain', 'local', 'y', ?, ?, 'not json')", (_days_ago(2), _days_ago(1)))
+    for sid in ("probe", "plain"):
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, display_metadata) "
+                     "VALUES (?, 'user', 'a question about something', ?, ?)",
+                     (sid, _days_ago(1), _BY_USER))
+    conn.commit()
+    conn.close()
+    reader = companion.ChatReader(home / "state.db")
+    since = NOW - timedelta(days=90)
+    corpus = {c["session_id"] for c in interests.read_corpus(reader, home, since)}
+    assert "probe" not in corpus and "plain" in corpus
+    loops = {c["session_id"] for c in reader.recent_chats(since, after={})}
+    assert "probe" not in loops and "plain" in loops

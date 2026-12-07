@@ -450,6 +450,19 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "\u2026"
 
 
+def _human_only(conn: Any, alias: str = "") -> str:
+    """SQL (an ``AND ...`` clause) that drops chats a harness marked ``synthetic`` at creation (the
+    ``synthetic`` flag of ``session.create``, kept in ``model_config``), so tests, e2e runs and agents
+    driving the API never teach the companion what the user cares about. Empty when the store has no
+    ``model_config`` column. Source and per-row authorship cover job runs, subagents and agent messages."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+    if "model_config" not in cols:
+        return ""
+    col = f"{alias}model_config"
+    return (f" AND COALESCE(json_extract(CASE WHEN json_valid({col}) THEN {col} END, "
+            "'$.synthetic'), 0) = 0")
+
+
 class ChatReader:
     """Read-only view of the session store (state.db) for the companion jobs."""
 
@@ -470,7 +483,8 @@ class ChatReader:
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 f"SELECT id, title FROM sessions WHERE source IN ({marks}) AND archived = 0 "
-                "AND hidden = 0 AND last_activity_at >= ? ORDER BY last_activity_at",
+                f"AND hidden = 0{_human_only(conn)} AND last_activity_at >= ? "
+                "ORDER BY last_activity_at",
                 (*USER_SOURCES, since.timestamp())).fetchall()
             for session_id, title in rows:
                 msgs = [
@@ -516,7 +530,8 @@ class ChatReader:
             rows = conn.execute(
                 f"SELECT s.id, s.title, {folder}, m.id, m.content, m.timestamp, m.display_kind, "
                 "m.display_metadata FROM messages m JOIN sessions s ON s.id = m.session_id "
-                f"WHERE s.source IN ({marks}) AND s.hidden = 0 AND m.role = 'user' "
+                f"WHERE s.source IN ({marks}) AND s.hidden = 0{_human_only(conn, 's.')} "
+                "AND m.role = 'user' "
                 "AND m.timestamp >= ? ORDER BY m.id", (*USER_SOURCES, since.timestamp())).fetchall()
         return [{"session_id": sid, "title": title or sid, "folder": path or "", "id": mid,
                  "text": content, "at": datetime.fromtimestamp(ts).astimezone()}
