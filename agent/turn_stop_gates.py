@@ -156,6 +156,41 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
             + body)
 
 
+def _carries_report(agent) -> bool:
+    """Only a subagent's final text is a deliverable returned to a caller who never saw its interim rows."""
+    return bool(getattr(agent, "_subagent_id", None))
+
+
+def _hold_report(agent, answer: Any) -> None:
+    """A gate is about to re-prompt after ``answer``: remember the longest answer of this turn as its report."""
+    if not _carries_report(agent) or not isinstance(answer, str) or not answer.strip():
+        return
+    turn = getattr(agent, "_current_turn_id", None)
+    held = getattr(agent, "_gate_held_report", None)
+    if isinstance(held, tuple) and held[0] == turn and len(held[1]) >= len(answer):
+        return
+    agent._gate_held_report = (turn, answer)
+
+
+def _with_held_report(agent, final_response: Any) -> Any:
+    """The text a subagent returns once no gate re-prompts it any more: the report it gave before the harness
+    asked it something else, with its last reply (the cleanup outcome) appended, never that reply alone. A child
+    with an output_schema returns its valid JSON, which prose around it would break."""
+    held = getattr(agent, "_gate_held_report", None)
+    if not _carries_report(agent) or not isinstance(held, tuple) or held[0] != getattr(agent, "_current_turn_id", None):
+        return final_response
+    report = held[1]
+    if not isinstance(final_response, str) or not final_response.strip() or final_response.strip() in report:
+        return report if isinstance(final_response, str) and final_response.strip() else final_response
+    if report.strip() in final_response:
+        return final_response
+    schema = getattr(agent, "_delegate_output_schema", None)
+    if isinstance(schema, dict):
+        from tools.delegation_output_schema import validate_output
+        return final_response if validate_output(final_response, schema)[0] or not validate_output(report, schema)[0] else report
+    return f"{report.rstrip()}\n\n{final_response.strip()}"
+
+
 def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:
     """Real content: persist and emit as interim so the user sees the attempted answer;
     only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not shown
@@ -182,6 +217,7 @@ def apply_stop_gates(
 
     def _continue(nudge: str, flag: str) -> StopGateVerdict:
         """Append the synthetic nudge row and hand the turn back to the loop."""
+        _hold_report(agent, final_response)
         from agent.authorship import NUDGE, injected, user_row
         append_message(messages, user_row(nudge, injected(NUDGE), **{flag: True}))
         agent._session_messages = messages
@@ -202,6 +238,7 @@ def apply_stop_gates(
     if _lsp_note:
         agent._lsp_turn_end_notes = getattr(agent, "_lsp_turn_end_notes", 0) + 1  # int: checked above
         final_msg["finish_reason"] = "verification_required"
+        _hold_report(agent, final_response)
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "late-LSP interim flush failed"
         )
@@ -260,6 +297,7 @@ def apply_stop_gates(
     _leftovers = _leftovers_notice(agent)
     if _leftovers:
         final_msg["finish_reason"] = "leftovers_required"
+        _hold_report(agent, final_response)
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "leftovers interim flush failed"
         )
@@ -272,7 +310,7 @@ def apply_stop_gates(
             pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
         )
     return StopGateVerdict(
-        continue_turn=False, final_response=final_response,
+        continue_turn=False, final_response=_with_held_report(agent, final_response),
         pending_verification_response=pending_verification_response,
         pending_verification_response_previewed=pending_verification_response_previewed,
     )

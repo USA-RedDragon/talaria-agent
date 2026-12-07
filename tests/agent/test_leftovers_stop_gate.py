@@ -261,3 +261,82 @@ def test_the_notice_never_asks_for_the_answer_the_user_already_got(work):
         text = cp.notice_text(cp.pending(agent), "S-1", attempt=attempt)
         assert "final answer again" not in text and "answer again" not in text, text
         assert "already" in text and "do not repeat" in text.lower(), text
+
+
+def _stop_with(agent, messages, text):
+    return apply_stop_gates(agent, {"role": "assistant", "content": text}, final_response=text,
+                            messages=messages, conversation_history=[], pending_verification_response=None,
+                            pending_verification_response_previewed=False)
+
+
+REPORT = "## Findings\n- cause: X\n- fix: pushed as abc123\n" + "detail " * 39 + "detail"
+
+
+def test_a_subagents_report_survives_the_cleanup_reply_after_the_gate(work):
+    """Tonight's sequence: report, gate asks to decide, the child deletes and answers with one sentence."""
+    child = _agent("sa-0-report")
+    child._current_task_id = "sa-0-report"
+    tree = work / "hx-skillscan"
+    tree.mkdir()
+    cp.record(child, [{"path": str(tree), "dir": True}], "terminal", "git worktree add hx-skillscan")
+    messages = []
+    first = _stop_with(child, messages, REPORT)
+    assert first.continue_turn
+    cp.decide(child, [str(tree)], "delete", "done")
+    tree.rmdir()
+    last = _stop_with(child, messages, "Deleted ~/.cache/hx-skillscan/; the commits are already on main.")
+    assert not last.continue_turn
+    assert last.final_response.startswith(REPORT)
+    assert last.final_response.endswith("the commits are already on main.")
+
+
+def test_report_survives_several_gate_rounds_and_is_not_duplicated(work):
+    child = _agent("sa-0-rounds")
+    child._current_task_id = "sa-0-rounds"
+    (work / "w").mkdir()
+    cp.record(child, [{"path": str(work / "w"), "dir": True}], "terminal")
+    messages = []
+    assert _stop_with(child, messages, REPORT).continue_turn
+    assert _stop_with(child, messages, "ok, I will decide now").continue_turn
+    cp.decide(child, [str(work / "w")], "hand_over", "worktree")
+    last = _stop_with(child, messages, "Handed over the worktree.")
+    assert last.final_response == REPORT + "\n\nHanded over the worktree."
+    # a final answer that already contains the report is not doubled
+    child._current_turn_id = "turn-2"
+    (work / "w2").mkdir()
+    cp.record(child, [{"path": str(work / "w2"), "dir": True}], "terminal")
+    assert _stop_with(child, [], REPORT).continue_turn
+    cp.decide(child, [str(work / "w2")], "hand_over", "worktree")
+    assert _stop_with(child, [], REPORT + "\nAlso handed over.").final_response == REPORT + "\nAlso handed over."
+
+
+def test_a_main_chat_agent_keeps_its_own_final_answer(work):
+    """The user already saw the interim answer; only a subagent's returned summary is the deliverable."""
+    agent = _agent()
+    (work / "m").mkdir()
+    cp.record(agent, [{"path": str(work / "m"), "dir": True}], "terminal")
+    assert _stop_with(agent, [], REPORT).continue_turn
+    cp.decide(agent, [str(work / "m")], "hand_over", "worktree")
+    assert _stop_with(agent, [], "Handed over.").final_response == "Handed over."
+
+
+def test_a_schema_child_returns_its_valid_json_not_the_cleanup_reply(work):
+    child = _agent("sa-0-schema")
+    child._current_task_id = "sa-0-schema"
+    child._delegate_output_schema = {"type": "object", "required": ["ok"]}
+    (work / "s").mkdir()
+    cp.record(child, [{"path": str(work / "s"), "dir": True}], "terminal")
+    assert _stop_with(child, [], '{"ok": true}').continue_turn
+    cp.decide(child, [str(work / "s")], "hand_over", "worktree")
+    assert _stop_with(child, [], "Handed over.").final_response == '{"ok": true}'
+
+
+def test_a_new_turn_forgets_the_held_report(work):
+    child = _agent("sa-0-turns")
+    child._current_task_id = "sa-0-turns"
+    (work / "t").mkdir()
+    cp.record(child, [{"path": str(work / "t"), "dir": True}], "terminal")
+    assert _stop_with(child, [], REPORT).continue_turn
+    child._current_turn_id = "turn-2"
+    cp.decide(child, [str(work / "t")], "hand_over", "worktree")
+    assert _stop_with(child, [], "Next turn answer.").final_response == "Next turn answer."
