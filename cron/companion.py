@@ -100,6 +100,58 @@ def _tz(store: dict[str, Any]) -> ZoneInfo:
     return ZoneInfo(store["settings"]["timezone"])
 
 
+def in_active_hours(settings: dict[str, Any], hour: int) -> bool:
+    """Whether ``hour`` is inside the active window. A window may cross midnight (start 10, end 3 is
+    10:00-03:00); equal bounds mean the whole day."""
+    start, end = int(settings["active_start_hour"]), int(settings["active_end_hour"])
+    if start < end:
+        return start <= hour < end
+    if start > end:
+        return hour >= start or hour < end
+    return True
+
+
+def active_hours_label(settings: dict[str, Any]) -> str:
+    return (f"{int(settings['active_start_hour']):02d}:00-{int(settings['active_end_hour']) % 24:02d}:00 "
+            f"{settings.get('timezone') or ''}").strip()
+
+
+def _window_hours(settings: dict[str, Any]) -> list[int]:
+    return [h for h in (*range(int(settings["active_start_hour"]), 24), *range(0, int(settings["active_start_hour"])))
+            if in_active_hours(settings, h)]
+
+
+DIGEST_MINUTE_HOUR = (30, 7)
+
+
+def digest_cron(settings: dict[str, Any]) -> str:
+    """The digest's schedule: 07:30 when that is inside the active hours, else the start of the window
+    (the schedule follows the active-hours start, so the digest never goes out before it)."""
+    if in_active_hours(settings, DIGEST_MINUTE_HOUR[1]):
+        return f"{DIGEST_MINUTE_HOUR[0]} {DIGEST_MINUTE_HOUR[1]} * * *"
+    return f"0 {int(settings['active_start_hour']) % 24} * * *"
+
+
+def check_cron(settings: dict[str, Any]) -> str:
+    """The check's schedule: every second hour from the start of the active window to its end."""
+    hours = _window_hours(settings)[::2]
+    return f"0 {','.join(str(h) for h in hours)} * * *"
+
+
+def sync_schedules(store: dict[str, Any], *, get_job: Callable[[str], Optional[dict[str, Any]]],
+                   update_job: Callable[[str, dict[str, Any]], Any]) -> list[str]:
+    """Point the check and digest jobs at the schedules their active hours imply; only a job whose
+    schedule differs is rewritten. Returns the ids rewritten."""
+    settings, changed = store["settings"], []
+    for key, want in (("check_job_id", check_cron(settings)), ("digest_job_id", digest_cron(settings))):
+        job_id = settings.get(key)
+        job = get_job(job_id) if job_id else None
+        if job and (job.get("schedule") or {}).get("expr") != want:
+            update_job(job_id, {"schedule": want})
+            changed.append(job_id)
+    return changed
+
+
 def _verdict(wake: bool, lines: Optional[list[str]] = None) -> str:
     return "\n".join([*(lines or []), json.dumps({"wakeAgent": wake})]) + "\n"
 
@@ -123,8 +175,8 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
             record_sends(store, output_dir, store_dir)
         if last_user_at is not None:
             apply_auto_mute(store, last_user_at)
-        if not settings["active_start_hour"] <= now.hour < settings["active_end_hour"]:
-            return _verdict(False, ["outside active hours"])
+        if not in_active_hours(settings, now.hour):
+            return _verdict(False, [f"outside active hours ({active_hours_label(settings)}; it is {now:%H:%M})"])
         expire_items(store, now)
         # Interruptions: one per daytime run that sent (the digest does not count).
         runs = {s.get("run") or s["at"]: _parse(s["at"]) for s in store["sends"] if s.get("via") != "digest"}
@@ -132,10 +184,10 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
         today = [at for at in sent if at.astimezone(now.tzinfo).date() == now.date()]
         if len(today) >= int(settings["daily_cap"]):
             save_store(store_dir, store)
-            return _verdict(False, [f"daily cap reached ({len(today)})"])
+            return _verdict(False, [f"daily cap reached ({len(today)} of {int(settings['daily_cap'])} today)"])
         if sent and now - sent[-1] < timedelta(hours=float(settings["min_gap_hours"])):
             save_store(store_dir, store)
-            return _verdict(False, ["last message too recent"])
+            return _verdict(False, [f"last message too recent (sent {sent[-1]:%H:%M}, gap {settings['min_gap_hours']} h)"])
         offer = reviewable_items(store, now)
         from cron import companion_interests, companion_world
         companion_world.apply_ignores(store, now)
@@ -144,7 +196,9 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
         forwards = _forward_plan(store_dir, store, now, forward_db)
         if not offer and not topics and not world and not forwards:
             save_store(store_dir, store)
-            return _verdict(False, ["no open loop, interest or feed item to review"])
+            return _verdict(False, ["no open loop, interest or feed item to review "
+                                    f"(open loops {len(offer)}, interests {len(topics)}, feed {len(world)}, "
+                                    f"forwards {len(forwards)})"])
         for item in offer:
             item["reviewed_at"] = now.isoformat()
         save_store(store_dir, store)
@@ -199,6 +253,10 @@ def digest(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optio
     with locked(store_dir):
         store = load_store(store_dir)
         now = (now or datetime.now(_tz(store))).astimezone(_tz(store))
+        if not in_active_hours(store["settings"], now.hour):
+            # Not saved as a digest: its items stay for the next one.
+            return _verdict(False, [f"digest {now.date().isoformat()}: outside active hours "
+                                    f"({active_hours_label(store['settings'])}; it is {now:%H:%M})"])
         if output_dir is not None:
             record_sends(store, output_dir, store_dir)
         companion_world.apply_ignores(store, now)

@@ -91,6 +91,13 @@ def _priors(home) -> dict[str, Any]:
     return {"skills": skills[:60], "notes": "\n\n".join(notes), "repos": _repos()}
 
 
+def _follow_active_hours(store_dir) -> None:
+    from cron import companion_chat
+    with companion.locked(store_dir):
+        store = companion.load_store(store_dir)
+    companion_chat._sync_job_schedules(store)
+
+
 def main(argv: list[str]) -> int:
     command = argv[0] if argv else "show"
     home = _home()
@@ -109,6 +116,8 @@ def main(argv: list[str]) -> int:
                                        "interests": found, "tokens": dict(ask.usage)}
             companion.save_store(store_dir, store)
         return 0
+    if command in ("gate", "digest"):
+        _follow_active_hours(store_dir)  # jobs saved before the active hours moved their schedules
     if command == "gate":
         from cron.jobs import get_cron_output_dir
         sys.stdout.write(companion.gate(

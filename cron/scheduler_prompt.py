@@ -35,6 +35,12 @@ def _parse_wake_gate(script_output: str) -> bool:
     return not isinstance(gate, dict) or gate.get("wakeAgent", True) is not False
 
 
+def _gate_reason(script_output: str) -> str:
+    """The gate's own words for a skipped run: its output lines before the verdict line."""
+    lines = [line.strip() for line in (script_output or "").splitlines() if line.strip()]
+    return " ".join(lines[:-1])[:500]
+
+
 def _prepend_context_block(prompt: str, heading: str, intro: str, body: str) -> str:
     """Prefix ``prompt`` with a fenced ``## heading`` data block."""
     return f"## {heading}\n{intro}\n\n```\n{body}\n```\n\n{prompt}"

@@ -11,6 +11,7 @@ with the "why" the hub shows under the note. Everything else (done / snooze / mu
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from contextlib import contextmanager
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from cron import companion, companion_interests
+
+logger = logging.getLogger(__name__)
 
 SESSION_ID = "companion"
 TITLE = "Companion"
@@ -520,7 +523,20 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
         companion.save_store(store_dir, store)
         if interests["interests"]:
             companion_interests.save_interests(store_dir, interests)
+    if any(params.get(k) is not None for k in ("active_start_hour", "active_end_hour")):
+        _sync_job_schedules(store)
     return state(home, now=now)
+
+
+def _sync_job_schedules(store: dict[str, Any]) -> None:
+    """Move the check and digest jobs to the schedules the saved active hours imply; a job that
+    cannot be rewritten is logged, never silently left on the old hours."""
+    from cron import jobs
+    try:
+        companion.sync_schedules(store, get_job=jobs.get_job, update_job=jobs.update_job)
+    except Exception:  # health: allow BLE001 -- the settings are saved; the gate and digest still honor them
+        logger.warning("companion: could not move the check/digest schedules to the new active hours",
+                       exc_info=True)
 
 
 def _as_list(value: Any) -> list[str]:
