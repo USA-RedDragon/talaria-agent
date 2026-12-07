@@ -195,13 +195,31 @@ def enrich(rows: list[dict[str, Any]], store_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def candidates(store_dir: Path, now: datetime, hours: float = 36.0) -> list[dict[str, Any]]:
-    """Feed items added within ``hours``, newest first."""
+def current(store_dir: Path, rows: list[dict[str, Any]], now: datetime, settings: dict[str, Any],
+            getter: Optional[Any] = None) -> list[dict[str, Any]]:
+    """Drop rows the world has moved past (a merged PR, a CI run that passed since): the same last look
+    the check and digest take before sending (companion_feed.revalidate). Caller holds the store lock."""
     from cron import companion_feed
-    cut = now - timedelta(hours=hours)
-    rows = [r for r in companion_feed.load_feed(store_dir)["items"]
-            if companion_feed._at(r.get("added"), now) > cut]
-    return enrich(list(reversed(rows)), store_dir)
+    # A GitHub PR, issue or CI row saved before rows carried their thread cannot be rechecked; it may be
+    # merged or fixed, so it is never forwarded.
+    rows = [r for r in rows if not (r.get("source") == "github" and r.get("kind") in ("pr", "issue", "ci")
+                                    and (r.get("signals") or {}).get("thread") is None)]
+    items = [companion_feed.FeedItem.from_json(r) for r in rows]
+    kwargs = {"getter": getter} if getter is not None else {}
+    kept = {i.key for i in companion_feed.revalidate(store_dir, items, now, settings=settings, **kwargs)}
+    return [r for r in rows if f"{r.get('source')}:{r.get('id')}" in kept]
+
+
+def candidates(store_dir: Path, now: datetime, hours: float = 36.0, *, settings: Optional[dict[str, Any]] = None,
+               getter: Optional[Any] = None, limit: int = 400) -> list[dict[str, Any]]:
+    """Feed items added within ``hours`` (all with ``hours=None``), newest first, still current."""
+    from cron import companion_feed
+    rows = companion_feed.load_feed(store_dir)["items"]
+    if hours is not None:
+        cut = now - timedelta(hours=hours)
+        rows = [r for r in rows if companion_feed._at(r.get("added"), now) > cut]
+    rows = list(reversed(rows))[:limit]
+    return enrich(current(store_dir, rows, now, settings or {}, getter), store_dir)
 
 
 def interest_folder_map(store_dir: Path) -> dict[str, list[str]]:
@@ -283,7 +301,10 @@ def forward(store_dir: Path, db_path: Path, ref: str, now: datetime, *, dry_run:
     with companion.locked(store_dir):
         store = companion.load_store(store_dir)
         settings = {**FORWARD_SETTINGS, **store["settings"]}
-        r = route(enrich([row], store_dir)[0], peers, settings,
+        fresh = current(store_dir, [row], now, store["settings"])
+        if not fresh:
+            return {"error": "no longer current (merged, closed or passed); leave it"}
+        r = route(enrich(fresh, store_dir)[0], peers, settings,
                   interest_folders=interest_folder_map(store_dir))
         if r is None:
             return {"error": "no confident chat for this item; leave it with Jacob"}
@@ -297,7 +318,8 @@ def forward(store_dir: Path, db_path: Path, ref: str, now: datetime, *, dry_run:
         return {"chat": r.peer.label, "to": r.peer.id, "text": message_text(row, info), "dry_run": dry_run}
 
 
-def dry_run(store_dir: Path, db_path: Path, now: datetime, *, limit: int = 400) -> dict[str, Any]:
+def dry_run(store_dir: Path, db_path: Path, now: datetime, *, limit: int = 400,
+            getter: Optional[Any] = None) -> dict[str, Any]:
     """Which stored feed items would be forwarded where, and which stay with the user. Sends and records
     nothing; the daily cap is shown as the check would apply it (first per chat wins, newest first)."""
     from cron import companion, companion_feed
@@ -305,7 +327,8 @@ def dry_run(store_dir: Path, db_path: Path, now: datetime, *, limit: int = 400) 
     settings = {**FORWARD_SETTINGS, **store["settings"]}
     peers = load_peers(db_path)
     ifolders = interest_folder_map(store_dir)
-    items = enrich(list(reversed(companion_feed.load_feed(store_dir)["items"]))[:limit], store_dir)
+    with companion.locked(store_dir):
+        items = candidates(store_dir, now, None, settings=store["settings"], getter=getter, limit=limit)
     would, stay, capped = [], [], []
     used = set()
     for row in items:

@@ -121,6 +121,15 @@ def _home(tmp_path: Path):
     return store_dir, db
 
 
+def test_an_unverifiable_github_row_is_never_forwarded(tmp_path):
+    store_dir, db = _home(tmp_path)  # its PR row has kind "news" default; make it a PR with no thread
+    state = companion_feed.load_feed(store_dir)
+    state["items"][0]["kind"] = "pr"
+    companion_feed.save_feed(store_dir, state)
+    assert "error" in cf.forward(store_dir, db, "github:pr:esphome-component-meshtastic#4", NOW)
+    assert cf.dry_run(store_dir, db, NOW)["would_forward"] == []
+
+
 def test_forward_records_and_returns_one_message(tmp_path):
     store_dir, db = _home(tmp_path)
     out = cf.forward(store_dir, db, "github:pr:esphome-component-meshtastic#4", NOW)

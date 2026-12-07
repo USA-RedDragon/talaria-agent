@@ -184,7 +184,7 @@ def _forward_plan(store_dir: Path, store: dict[str, Any], now: datetime,
         return []
     from cron import companion_forward as cf
     try:
-        return cf.plan(store, cf.candidates(store_dir, now), cf.load_peers(Path(db_path)), now,
+        return cf.plan(store, cf.candidates(store_dir, now, settings=store["settings"]), cf.load_peers(Path(db_path)), now,
                        interest_folders=cf.interest_folder_map(store_dir))
     except Exception:
         return []
