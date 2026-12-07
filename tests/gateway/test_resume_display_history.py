@@ -305,3 +305,23 @@ async def test_rollback_turn_rewind_never_targets_an_archived_turn(tmp_path, mon
     live = [m['content'] for m in transcript_rows(db, tip)]
     assert await _rewind_last_turn(SimpleNamespace(authority=authority, actor=actor), ref) == 0
     assert [m['content'] for m in transcript_rows(db, tip)] == live == [SUMMARY]
+
+
+@pytest.mark.asyncio
+async def test_a_resume_reads_no_transcript_rows_on_the_loop_thread(tmp_path, monkeypatch):
+    """The locked part of ``attach`` runs on the owner loop: while it reads the whole live transcript, every
+    other request on that loop (the device plugin's included) waits, and a long chat stalled it for seconds.
+    The rows come from the off-loop prepare; the locked part only checks a cheap revision."""
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, *[f'row {n}' for n in range(20)])
+    loop_thread, reads = threading.get_ident(), []
+    messages = type(authority.persistence.messages)
+    real = messages.read_conversation
+
+    def spy(self, *args, **kwargs):
+        reads.append(threading.get_ident())
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(messages, 'read_conversation', spy)
+    reply = await _resume(authority, actor, ref, display_projection=True)
+    assert [row['content'] for row in reply['messages']][-1] == 'row 19'
+    assert reads and loop_thread not in reads, 'a transcript read ran on the loop'

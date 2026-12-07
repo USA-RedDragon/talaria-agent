@@ -334,7 +334,15 @@ def _fit_archive(live_rows, display):
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
     target = transcript_target(authority, ref)
-    return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
+    return (target, *await asyncio.to_thread(_read_history, authority_persistence(authority), target))
+
+
+def _read_history(store, target):
+    """``(display_rows(...), (live rows, revision))``, read on a worker thread. The revision is taken BEFORE
+    the rows: a write landing between them moves it, so the locked part re-reads rather than trust the rows."""
+    revision = store.messages.conversation_revision(target)
+    rows = display_rows(store, target)
+    return rows, (_live_rows(store, target), revision)
 
 
 def omitted_history_state(store, target):
@@ -392,9 +400,16 @@ def local_history(authority, ref, prepared=None):
     """
     store = authority_persistence(authority)
     target = transcript_target(authority, ref)
-    read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
-                                     else display_rows(store, target))
-    live = _live_rows(store, target)
+    fresh = prepared is not None and prepared[0] == target
+    read_live, display, truncated = prepared[1] if fresh else display_rows(store, target)
+    # The locked part runs on the owner loop: re-reading the whole live transcript here stalled every other
+    # request on it (the device plugin's included) for seconds. The prepared rows stand while a cheap
+    # revision read says nothing was written since they were read.
+    snapshot = prepared[2] if fresh and len(prepared) > 2 else None
+    if snapshot is not None and store.messages.conversation_revision(target) == snapshot[1]:
+        live = snapshot[0]
+    else:
+        live = _live_rows(store, target)
     live_ids = {row['_row_id'] for row in live}
     if not read_live <= live_ids:
         read_live, display, truncated = display_rows(store, target)
