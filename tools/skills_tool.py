@@ -44,6 +44,8 @@ _SIGNATURE_MAX_DEPTH = 6
 def clear_skills_cache() -> None:
     """Drop the scanned catalog so the next listing re-scans (explicit reloads must not wait out the TTL)."""
     _SKILLS_CACHE.clear()
+    from agent.skill_utils import invalidate_fs_memo
+    invalidate_fs_memo()
 
 
 def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
@@ -79,10 +81,18 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     ``agent.skill_utils.sys`` so test patches are honored."""
     from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
-    sig: list = []
-    for d in dirs_to_scan:
-        _dir_tree_signature(str(d), sig)
-    return (tuple(sig), frozenset(disabled), platform)
+    from agent.skill_utils import fs_memo
+    roots = tuple(str(d) for d in dirs_to_scan)
+
+    def _walk() -> tuple:
+        sig: list = []
+        for d in roots:
+            _dir_tree_signature(d, sig)
+        walked = {row[0] for row in sig}
+        return tuple(sig), list(walked), [d for d in roots if d not in walked]
+    # The tree walk is the cost: redone only when a directory it listed changed (see ``fs_memo``). The
+    # disabled set and platform are config reads, joined fresh each call.
+    return (fs_memo(("skills_tree_sig", roots), _walk), frozenset(disabled), platform)
 
 
 HERMES_HOME = get_hermes_home()  # all skills live in ~/.hermes/skills/ (seeded from bundled)

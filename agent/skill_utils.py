@@ -38,6 +38,71 @@ EXCLUDED_SKILL_DIRS = frozenset((
 # via skill_view(skill, file_path=...), never scanned as standalone skills.
 SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))
 
+# Filesystem-walk memo. The skills tree signature, the prompt manifest and the project-root walk-up run on
+# hot paths (every catalog read, slash lookup, per-turn index check, system-prompt build, compression, resume
+# info) and each one walks directories; on a busy gateway that held the GIL for seconds. A walk's result is
+# reused while every directory it listed still has the mtime/ctime it had (one stat each, no listing, no
+# file reads), so a change made by ANY process shows on the next call. Racy timestamps (a directory
+# changed less than 2 s before the walk, where a same-tick write could hide) are never trusted: git's rule.
+# ``invalidate_fs_memo`` drops everything for writers that already know. MAX_AGE bounds what no
+# directory stamp can show (a symlink swapped on the way to a root).
+FS_MEMO_MAX_AGE_S = 30.0
+_FS_RACY_NS = 2_000_000_000
+_FS_MEMO: dict = {}
+_FS_MEMO_LOCK = threading.Lock()
+_FS_MEMO_MAX = 256
+
+
+def _fs_memo_fresh(entry) -> bool:
+    import time
+    _value, stamps, absent, walked_ns, born = entry
+    if time.monotonic() - born > FS_MEMO_MAX_AGE_S:
+        return False
+    for path, mtime, ctime in stamps:
+        if walked_ns - max(mtime, ctime) < _FS_RACY_NS:
+            return False
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if st.st_mtime_ns != mtime or st.st_ctime_ns != ctime:
+            return False
+    return not any(os.path.lexists(path) for path in absent)
+
+
+def fs_memo(key, compute):
+    """The value ``compute()`` returned for *key* while the directories it walked are unchanged.
+
+    ``compute()`` returns ``(value, dirs, absent)``: every directory whose listing the value depends on, and
+    every path that must stay missing (a root that does not exist yet). Only ``value`` is returned."""
+    import time
+    with _FS_MEMO_LOCK:
+        hit = _FS_MEMO.get(key)
+    if hit is not None and _fs_memo_fresh(hit):
+        return hit[0]
+    born = time.monotonic()
+    value, dirs, absent = compute()
+    stamps = []
+    for path in dirs:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue  # gone since the walk listed it: its parent's stamp shows that
+        stamps.append((path, st.st_mtime_ns, st.st_ctime_ns))
+    entry = (value, tuple(stamps), tuple(absent), time.time_ns(), born)
+    with _FS_MEMO_LOCK:
+        if len(_FS_MEMO) >= _FS_MEMO_MAX:
+            _FS_MEMO.clear()
+        _FS_MEMO[key] = entry
+    return value
+
+
+def invalidate_fs_memo() -> None:
+    """Drop every memoized walk: a writer changed the skills tree and the next read must see it."""
+    with _FS_MEMO_LOCK:
+        _FS_MEMO.clear()
+
+
 def is_excluded_skill_path(path, *, root: Optional[Path] = None) -> bool:
     """True if *path* should be skipped by skill scanners (VCS/dependency/cache
     dirs + support packages). Apply to every SKILL.md from a direct ``rglob``."""
@@ -589,22 +654,32 @@ def find_project_root(start: Optional[Path] = None) -> Optional[Path]:
         if start is None:
             from agent.runtime_cwd import resolve_agent_cwd
             start = resolve_agent_cwd()
-        cur = Path(start).resolve()
     except OSError:
         return None
+    return fs_memo(("project_root", str(start)), lambda: _find_project_root_walk(start))
+
+
+def _find_project_root_walk(start) -> tuple:
+    """``(root, ancestors examined, ())``: a ``.git`` appearing in any of them moves that directory's stamp."""
+    seen: list[str] = []
+    try:
+        cur = Path(start).resolve()
+    except OSError:
+        return None, seen, ()
     home = Path.home().resolve()
     try:
         for _ in range(_PROJECT_ROOT_MAX_DEPTH):
+            seen.append(str(cur))
             if (cur / ".git").exists():
                 # A dotfiles checkout AT home would make every session
                 # project-scoped; treat home itself as non-project.
-                return None if cur == home else cur
+                return (None if cur == home else cur), seen, ()
             if cur.parent == cur:
-                return None
+                return None, seen, ()
             cur = cur.parent
     except OSError:
         pass
-    return None
+    return None, seen, ()
 
 
 def _project_trusted_dirs_from_config() -> set[Path]:
