@@ -8,6 +8,8 @@ Write these sections in this order, and leave out any section that has nothing:
 3. Overnight — the most useful feed items and held findings, at most 5, best first, one line each: the fact, then the link.
 4. Papers — one line each: the title, the arXiv link, and one short reason it matches his interest.
 
+5. Forwarded — only when the packet has "forwarded_to_chats": one short line in all, "Sent to <chat> yesterday: <item>" per item (at most 4).
+
 Each line ends with its ref in brackets, exactly as given: [ref hn:4211], [ref arxiv:2612.00001], [ref <loop id>], [ref <proposal id>].
 Plain text, short lines, no greeting, no sign-off, no question to him, no filler about quiet days. Start with "Morning digest — <weekday, Mon DD>".
 If after reading everything there is nothing worth his time, answer exactly:

@@ -144,7 +144,7 @@ def test_state_reports_notes_threads_settings(home, seeded):
     assert state["threads"][0] == {"id": "a1", "title": "Ship the RF board order",
                                    "sub": "from RF board \u00b7 Nov 29", "muted": False}
     assert state["settings"] == {"daily_cap": 3, "active_start_hour": 8, "active_end_hour": 22,
-                                 "timezone": "America/Chicago"}
+                                 "timezone": "America/Chicago", "forward": True, "forward_optout": []}
     assert state["sent_today"] == 1
     assert state["watching"] == 2
     assert state["interests"] == [] and state["quiet"] == []

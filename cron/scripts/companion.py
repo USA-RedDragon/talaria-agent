@@ -113,7 +113,7 @@ def main(argv: list[str]) -> int:
         from cron.jobs import get_cron_output_dir
         sys.stdout.write(companion.gate(
             store_dir, output_dir=get_cron_output_dir(), last_user_at=reader.last_user_at,
-            since_in_chat=reader.user_messages_since))
+            since_in_chat=reader.user_messages_since, forward_db=home / "state.db"))
         return 0
     if command == "digest":
         from cron.jobs import get_cron_output_dir
@@ -133,6 +133,24 @@ def main(argv: list[str]) -> int:
                                                  until=argv[3] if len(argv) > 3 else None, store_dir=store_dir)
             companion.save_store(store_dir, store)
         print(json.dumps(row))
+        return 0
+    if command == "forward-dry-run":
+        # Which stored feed items would be forwarded to which chat; sends and records nothing.
+        from cron import companion_forward
+        out = companion_forward.dry_run(store_dir, home / "state.db", datetime.now().astimezone())
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+        return 0
+    if command in ("forward", "forward-optout"):
+        # forward on|off ; forward-optout add|remove <chat id or title>
+        from cron import companion_chat
+        if command == "forward" and argv[1:2] in (["on"], ["off"]):
+            params = {"forward": argv[1] == "on"}
+        elif command == "forward-optout" and argv[1:2] in (["add"], ["remove"]) and len(argv) > 2:
+            params = {f"forward_optout_{argv[1]}": [" ".join(argv[2:])]}
+        else:
+            print("usage: forward on|off | forward-optout add|remove <chat>", file=sys.stderr)
+            return 2
+        print(json.dumps(companion_chat.update_settings(home, params)["settings"]))
         return 0
     if command == "feed":
         from cron import companion_feed

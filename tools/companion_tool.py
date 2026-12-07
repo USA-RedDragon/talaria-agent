@@ -8,6 +8,9 @@ Actions:
 - ``propose``: prepare an action with side effects (send, reply, buy, pre-order, post, book, delete,
   change a setting) for the user to approve later. The run never performs it.
 - ``hold``: keep a finding for the next morning digest instead of interrupting now.
+- ``forward``: for a feed item the Script Output's "Forward plan" names: re-checks the routing and the guards,
+  records the forward and returns the chat and the text for ONE ``agent_send`` (information for that chat,
+  never an instruction).
 - ``close_loop``: mark an open loop handled, with the evidence that proves it.
 
 Writes only the companion's own files under ``$HERMES_HOME/companion``.
@@ -37,7 +40,7 @@ SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["find", "propose", "hold", "close_loop"]},
+            "action": {"type": "string", "enum": ["find", "propose", "hold", "close_loop", "forward"]},
             "title": {"type": "string", "description": "find/propose/hold: one line"},
             "summary": {"type": "string", "description": "find/hold: the concrete fact (date, price, status)"},
             "url": {"type": "string", "description": "find/propose/hold: the source link"},
@@ -47,7 +50,7 @@ SCHEMA = {
             "provenance": {"type": "string", "description": "find: how you got it (search query, site, API)"},
             "payload": {"type": "string", "description": "propose: the prepared draft, item and price, or steps"},
             "why": {"type": "string", "description": "propose/hold: why it matters to him, one sentence"},
-            "ref": {"type": "string", "description": "hold: a feed ref; close_loop: the loop id"},
+            "ref": {"type": "string", "description": "hold: a feed ref; close_loop: the loop id; forward: the feed ref"},
             "evidence": {"type": "string", "description": "close_loop: what shows it is handled"},
         },
         "required": ["action"],
@@ -58,6 +61,11 @@ SCHEMA = {
 def _store_dir() -> Path:
     from hermes_constants import get_hermes_home
     return Path(get_hermes_home()) / "companion"
+
+
+def _db_path() -> Path:
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()) / "state.db"
 
 
 def _now() -> datetime:
@@ -139,7 +147,16 @@ def companion_action(args: dict[str, Any], store_dir: Path | None = None) -> str
                         handled_by="companion")
             companion.save_store(store_dir, store)
         return tool_result({"closed": ref})
-    return tool_error("action must be find, propose, hold or close_loop")
+    if action == "forward":
+        from cron import companion_forward
+        ref = str(args.get("ref") or "")
+        if not ref:
+            return tool_error("forward needs the feed ref")
+        out = companion_forward.forward(store_dir, _db_path(), ref, now)
+        return tool_error(out["error"]) if "error" in out else tool_result(
+            {**out, "next": "Now call agent_send once with to=<to> and text=<text>, then tell the user in one "
+                            "line that it was sent to the chat."})
+    return tool_error("action must be find, propose, hold, close_loop or forward")
 
 
 registry.register(

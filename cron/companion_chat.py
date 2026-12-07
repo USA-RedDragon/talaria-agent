@@ -255,7 +255,9 @@ def state(home: Path, *, now: Optional[datetime] = None) -> dict[str, Any]:
     return {
         "notes": {nid: _note_view(note) for nid, note in _notes(store).items()},
         "threads": threads, "interests": names, "quiet": list(store.get("quiet") or []),
-        "settings": {k: settings[k] for k in ("daily_cap", "active_start_hour", "active_end_hour", "timezone")},
+        "settings": {**{k: settings[k] for k in ("daily_cap", "active_start_hour", "active_end_hour", "timezone")},
+                     "forward": bool(settings.get("forward", True)),
+                     "forward_optout": list(settings.get("forward_optout") or [])},
         "sent_today": sent_today,
         "watching": sum(1 for t in threads if not t["muted"]) + len(names)}
 
@@ -499,6 +501,12 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
         for key in _INT_SETTINGS:
             if params.get(key) is not None:
                 store["settings"][key] = _int_setting(key, params[key])
+        if params.get("forward") is not None:
+            store["settings"]["forward"] = bool(params["forward"])
+        optout = list(store["settings"].get("forward_optout") or [])
+        optout += [c for c in _as_list(params.get("forward_optout_add")) if c and c not in optout]
+        drop = set(_as_list(params.get("forward_optout_remove")))
+        store["settings"]["forward_optout"] = [c for c in optout if c not in drop]
         quiet = store.setdefault("quiet", [])
         for topic in params.get("quiet_add") or []:
             if topic and topic not in quiet:

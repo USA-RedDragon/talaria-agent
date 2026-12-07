@@ -70,7 +70,9 @@ def _ranked(store_dir: Path, store: dict[str, Any], items: list[FeedItem], now: 
 
 
 def _sent_refs(store: dict[str, Any]) -> set[str]:
-    return {str(s.get("item")) for s in store.get("sends") or []}
+    # A forwarded item went to the chat that owns it; it is not told again.
+    return ({str(s.get("item")) for s in store.get("sends") or []}
+            | {str(f.get("item")) for f in store.get("forwards") or []})
 
 
 def _snoozed(store: dict[str, Any], now: datetime) -> set[str]:
