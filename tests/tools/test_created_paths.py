@@ -180,7 +180,8 @@ def test_refresh_marks_gone_paths(home):
     assert cp.own_paths(agent) == {str(kept): True}
 
 
-def test_leftovers_tool(home):
+def test_leftovers_tool(home, monkeypatch):
+    monkeypatch.setattr(cp, "agent_run", lambda _a: None)  # the paths are made up: no backend to settle them on
     agent = Agent()
     cp.record(agent, [{"path": "/w/.cache/a", "size": 5}, {"path": "/w/.cache/b", "size": 50}], "terminal")
     listed = json.loads(cp.leftovers_tool("list", agent=agent))
