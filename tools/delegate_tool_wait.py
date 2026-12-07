@@ -52,10 +52,12 @@ WAIT_NOTE = (
 
 _AGENT_HEADER_RE = re.compile(r"\[Agent message am_[0-9a-f]{16} from ([^\]\n]{1,400})\]")
 AGENT_WAIT_NOTE = (
-    "To wait for another agent's message (a lane that will tell you when its release or roll is done), call "
+    "To wait for another agent or lane (one that will tell you when its release or roll is done), call "
     "process_manage(action='wait_agent', from_agent='<its name or id, optional>', timeout=<seconds>) and END YOUR "
     "TURN with a one-line status. Hermes keeps you as waiting, not done, and resumes you with the message, or with a "
-    "notice when the timeout passes; your parent gets your result only when you finish."
+    "notice when the timeout passes. Ending your turn without an open wait (wait_agent, a process handoff with "
+    "resume_on_exit, or a live subagent of your own) means your task is finished: your parent takes your last reply "
+    "as your final result, whatever it says. Saying that you are waiting does not wait."
 )
 
 

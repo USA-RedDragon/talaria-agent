@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -95,40 +94,6 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
 
 
 _MAX_LSP_TURN_END_NOTES = 3
-
-# A subagent's final text that says its work is not done or that it still waits for something. Its parent takes
-# that text as the result, so the turn must not end on it silently.
-_UNFINISHED_RE = re.compile(
-    r"not (?:yet )?(?:the )?final\b|not (?:yet )?(?:done|finished|complete[d]?)\b"
-    r"|\b(?:still|currently) (?:waiting|blocked|pending)\b|\bi(?:'m| am) (?:still )?waiting (?:on|for)\b"
-    r"|\bwaiting (?:on|for) (?:the )?[\w-]+ (?:lane|agent|subagent|chat)\b", re.IGNORECASE)
-
-
-def _unfinished_notice(agent, final_response: Any) -> Optional[str]:
-    """Once per turn: a subagent whose answer says it is not finished or still waits, with no wait open, is told how to
-    wait (``process_manage`` ``wait_agent`` / ``handoff`` ``resume_on_exit``) or to finish the work, instead of being
-    reported completed with an unfinished result."""
-    if not _carries_report(agent) or not isinstance(final_response, str) or not _UNFINISHED_RE.search(final_response):
-        return None
-    turn = getattr(agent, "_current_turn_id", None)
-    if getattr(agent, "_unfinished_nudged", None) == turn:
-        return None
-    try:
-        from tools import created_paths
-        if created_paths.pending_work(agent):
-            return None
-    except Exception:
-        logger.debug("unfinished-report check failed", exc_info=True)
-        return None
-    agent._unfinished_nudged = turn
-    return ("[System note: your last reply says your work is not finished or that you are waiting. Ending your turn "
-            "finishes you, and your parent takes that reply as your final result. If you wait for another agent's "
-            "message, call process_manage(action='wait_agent', from_agent='<its name or id>', timeout=<seconds>) and "
-            "end your turn: Hermes keeps you waiting and resumes you with the message. If you wait for a background "
-            "process, use process_manage(action='handoff', session_id=..., data=..., resume_on_exit=true). Otherwise "
-            "do the remaining work now. If you cannot continue, give your final answer stating plainly what is "
-            "still undone.]")
-
 
 def _leftovers_notice(agent) -> Optional[str]:
     """What this agent (or a finished subagent below it) created that still exists and has no decision yet
@@ -328,21 +293,6 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
         return verdict
-    _unfinished = _unfinished_notice(agent, final_response)
-    if _unfinished:
-        final_msg["finish_reason"] = "unfinished_report"
-        _hold_report(agent, final_response)
-        _append_interim_answer(agent, final_msg, messages, conversation_history, "unfinished-report interim flush failed")
-        # A durable row (no scaffolding flag), like the late-LSP note: it is never stripped.
-        from agent.authorship import NOTE, injected, user_row
-        append_message(messages, user_row(_unfinished, injected(NOTE)))
-        agent._session_messages = messages
-        logger.info("subagent %s ended its turn unfinished; resumed once", getattr(agent, "_subagent_id", None))
-        return StopGateVerdict(
-            continue_turn=True, final_response=None,
-            pending_verification_response=final_response,
-            pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
-        )
     _leftovers = _leftovers_notice(agent)
     if _leftovers:
         final_msg["finish_reason"] = "leftovers_required"

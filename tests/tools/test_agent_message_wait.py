@@ -3,8 +3,8 @@
 A subagent ended its turn with "This is not the final report: I'm still waiting on the compfwd lane's release and
 roll, then the dry runs", and the harness reported it completed: the parent got an unfinished result and the
 remaining work was lost. ``process_manage(action='wait_agent')`` is the wait for an agent message (the counterpart
-of ``handoff`` with ``resume_on_exit`` for a process); a final text that says the work is not done, without any
-wait open, is sent back once with a nudge (agent/turn_stop_gates.py).
+of ``handoff`` with ``resume_on_exit`` for a process). The rule is structural: a turn ends as waiting exactly when
+the subagent has an open wait; otherwise it completes, whatever its text says. The child's instructions say so.
 """
 
 from __future__ import annotations
@@ -51,35 +51,25 @@ def _quiet_gates(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_set_status", lambda *a, **k: None)
 
 
-# --- the end-of-turn guard ---------------------------------------------------------------------------------------
+# --- the end of the turn is structural -----------------------------------------------------------------------------
 
-def test_a_report_that_says_it_is_not_final_is_sent_back_once():
-    agent = _child()
+@pytest.mark.parametrize("text", [REPORT, "Still waiting.", "Fixed and released as v1.2.3.", ""])
+def test_a_final_text_with_no_open_wait_completes_without_a_nudge(text):
     messages = [{"role": "user", "content": "go"}]
-    first = _stop(agent, messages)
-    assert first.continue_turn and first.final_response is None
-    nudge = messages[-1]
-    assert nudge["role"] == "user" and authorship_of(nudge)["by"] == "hermes"
-    assert "wait_agent" in nudge["content"] and "handoff" in nudge["content"]
-    # Once: the same turn's next answer ends the child, and its report is what it returns (nothing is lost).
-    again = _stop(agent, messages, text="Still waiting.")
-    assert not again.continue_turn
-    assert REPORT in again.final_response
+    verdict = _stop(_child(), messages, text=text)
+    assert not verdict.continue_turn
+    assert messages == [{"role": "user", "content": "go"}]  # nothing was injected
 
 
-@pytest.mark.parametrize("text", [
-    "Fixed and released as v1.2.3; the dry runs passed.",
-    "Waiting for CI is not needed: the fix is pushed and verified.",
-    "",
-])
-def test_a_finished_report_is_not_questioned(text):
-    assert not _stop(_child(), [{"role": "user", "content": "go"}], text=text).continue_turn
+def test_the_child_is_told_that_ending_the_turn_without_a_wait_finishes_it():
+    from tools.delegate_tool_progress import _build_child_system_prompt
+    from tools.process_registry import PROCESS_SCHEMA
+    for text in (W.AGENT_WAIT_NOTE, PROCESS_SCHEMA["description"]):
+        assert "wait_agent" in text and "end your turn" in text.lower() and "finished" in text
+    assert W.AGENT_WAIT_NOTE in _build_child_system_prompt()
 
 
-def test_a_child_with_an_open_wait_or_a_top_level_chat_is_not_nudged():
-    waiting = _child()
-    W.watch_agent(waiting, "compfwd", "release", 600)
-    assert not _stop(waiting, [{"role": "user", "content": "go"}]).continue_turn
+def test_a_top_level_chat_is_not_held():
     assert not _stop(_child(subagent_id=None), [{"role": "user", "content": "go"}]).continue_turn
 
 
@@ -161,16 +151,17 @@ def test_the_open_wait_is_listed_as_pending_work():
 
 # --- the exact sequence ------------------------------------------------------------------------------------------
 
-def test_exact_sequence_not_final_nudge_then_wait_then_message_then_the_rest_of_the_work():
+def test_exact_sequence_wait_agent_then_end_of_turn_waits_then_the_message_resumes():
     agent = _child()
     messages = [{"role": "user", "content": "release and dry run"}]
-    # 1. the child ends its turn saying it still waits: the harness does not accept it as the report
-    assert _stop(agent, messages).continue_turn
-    # 2. it follows the nudge: waits for the compfwd lane's message and ends its turn
+    # 1. the child opens a wait for the compfwd lane and ends its turn: the wait is open, the end of turn is held
     W.watch_agent(agent, "compfwd", "release+roll", 3600)
-    assert not _stop(agent, messages, text="Waiting on compfwd.").continue_turn  # open wait: held, not nudged
+    assert not _stop(agent, messages, text="Waiting on compfwd.").continue_turn
+    assert len(W.waits_of(agent)) == 1 and messages == [{"role": "user", "content": "release and dry run"}]
     record = {"subagent_id": "sa-0-aaaa", "agent": agent, "status": "waiting", "accepting_steer": True}
-    # 3. the lane's agent_send arrives: the child resumes with it, and goes on to the dry runs
+    # 2. the lane's agent_send arrives: the child resumes with it, and the wait is closed
     threading.Timer(0.2, lambda: steer_record_locked(record, _message("compfwd lane (sa-0-a4ca323f)", "rolled: tag v9"))).start()
     assert "rolled: tag v9" in W.await_exit(agent, None, lambda: False)
     assert W.waits_of(agent) == []
+    # 3. with no wait left, the next end of turn completes
+    assert not _stop(agent, messages, text="Dry runs done.").continue_turn

@@ -2916,7 +2916,9 @@ PROCESS_SCHEMA = {
         "yours instead: end your turn and Hermes wakes you with its exit code and output tail when it exits (waiting "
         "for hours is fine; do not poll). wait_agent (subagents only): wait for an agent message (from_agent = name or "
         "id of the sender, optional; timeout = seconds): end your turn and Hermes keeps you waiting, not done, and "
-        "resumes you with the message or a notice at the timeout. Subagent-owned processes are otherwise "
+        "resumes you with the message or a notice at the timeout. To wait for another lane you must call wait_agent and "
+        "end your turn; ending your turn without an open wait (wait_agent, handoff with resume_on_exit, or a live "
+        "subagent of your own) means your task is finished. Subagent-owned processes are otherwise "
         "killed when the subagent finishes and their notifications never reach the parent."
     ),
     "parameters": {
