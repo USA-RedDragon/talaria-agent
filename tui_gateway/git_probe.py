@@ -34,7 +34,46 @@ def run_git(cwd: str, *args: str) -> str:
     return bounded_git_probe(["git", "-C", cwd, *args], timeout=_GIT_TIMEOUT)
 
 
+_HEAD_WALK_DEPTH = 64
+
+
+def _head_branch(cwd: str) -> str | None:
+    """The checked-out branch read from ``HEAD`` (a repo, or a linked worktree's ``.git`` file), with no
+    ``git`` spawn. None when it is not a plain branch checkout here (detached HEAD, no ``.git`` above
+    *cwd*, an unreadable or unusual layout): the caller asks git then."""
+    try:
+        cur = os.path.realpath(cwd)
+        for _ in range(_HEAD_WALK_DEPTH):
+            dot_git = os.path.join(cur, ".git")
+            if os.path.isdir(dot_git):
+                git_dir = dot_git
+                break
+            if os.path.isfile(dot_git):
+                with open(dot_git, encoding="utf-8") as f:
+                    first = f.readline().strip()
+                if not first.startswith("gitdir:"):
+                    return None
+                git_dir = os.path.join(cur, first[len("gitdir:"):].strip())
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+        else:
+            return None
+        with open(os.path.join(git_dir, "HEAD"), encoding="utf-8") as f:
+            head = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    prefix = "ref: refs/heads/"
+    return head[len(prefix):] if head.startswith(prefix) and len(head) > len(prefix) else None
+
+
 def branch(cwd: str) -> str:
+    """The branch at *cwd* (a short commit id when detached, ``""`` outside a repo). A plain checkout is read
+    from ``HEAD``: this feeds every session open, and each ``git`` spawn cost a fork of the whole gateway."""
+    if cwd and os.path.isdir(cwd) and (name := _head_branch(cwd)):
+        return name
     return run_git(cwd, "branch", "--show-current") or run_git(cwd, "rev-parse", "--short", "HEAD")
 
 
