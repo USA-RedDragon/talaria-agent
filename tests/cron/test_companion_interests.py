@@ -806,3 +806,145 @@ def test_tasks_are_not_offered_to_the_check_and_not_listed(tmp_path):
     assert names == {"Modpack", "Firmware project", "Telescope"}
     assert {i["name"] for i in state["interests"].values() if i["status"] == "task"} == {
         "Dependency fix", "Shampoo review", "Recording setup", "Car repair"}
+
+
+# --- long chats span on their own; skills-only interests keep a label; repos need sustained work ---
+
+def _span_home(tmp_path):
+    """``weather``: one chat open 25 days (an early one-word message, then busy weeks) on one topic
+    plus one shampoo question; ``burst``: one chat over 5 days."""
+    home = tmp_path / "home"
+    (home / "device").mkdir(parents=True)
+    _state_db(home / "state.db", [(s, "local", s, _days_ago(30), _days_ago(1), 0, 0, None, None)
+                                  for s in ("weather", "burst")], [
+        ("weather", "user", "ok", _days_ago(25), None, _BY_USER),
+        ("weather", "user", "any severe weather in the sitrep today", _days_ago(8), None, _BY_USER),
+        ("weather", "user", "severe weather sitrep again tonight", _days_ago(7), None, _BY_USER),
+        ("weather", "user", "check the severe weather sitrep", _days_ago(2), None, _BY_USER),
+        ("weather", "user", "also compare these two shampoo products", _days_ago(16), None, _BY_USER),
+        ("burst", "user", "quick question about a tax form", _days_ago(5), None, _BY_USER),
+        ("burst", "user", "tax form question again", _days_ago(1), None, _BY_USER),
+    ])
+    return home
+
+
+def _run_span(tmp_path):
+    home = _span_home(tmp_path)
+    interests.discover_interests(
+        home / "companion", companion.ChatReader(home / "state.db"), home,
+        _fake_llm(tags={"sitrep": ["severe weather sitrep"], "shampoo": ["shampoo review"],
+                        "tax": ["tax form"]},
+                  groups=[{"name": "Severe weather", "labels": ["severe weather sitrep"], "news": "x"},
+                          {"name": "Shampoo", "labels": ["shampoo review"], "news": ""},
+                          {"name": "Taxes", "labels": ["tax form"], "news": ""}]),
+        now=NOW, priors={})
+    return _by_name(home / "companion")
+
+
+def test_a_chat_he_keeps_open_for_three_weeks_is_a_span_on_its_own(tmp_path):
+    item = _run_span(tmp_path)["Severe weather"]
+    assert item["status"] == "active"
+
+
+def test_a_chore_asked_once_in_a_long_chat_does_not_borrow_its_span(tmp_path):
+    found = _run_span(tmp_path)
+    assert found["Shampoo"]["status"] == "task" and found["Taxes"]["status"] == "task"
+
+
+def test_a_skills_only_interest_has_a_label_from_its_skills_and_survives_the_model(home):
+    store_dir = home / "companion"
+    reader = companion.ChatReader(home / "state.db")
+    skills = {"skills": [{"name": n, "uses": 3, "last_used": "2026-12-01T00:00:00+00:00"}
+                         for n in ("kicad", "rf-design", "openems")]}
+    group = {"name": "PCB and RF design", "labels": [], "news": "KiCad releases",
+             "skills": ["kicad", "rf-design", "openems"]}
+    interests.discover_interests(store_dir, reader, home, _fake_llm(groups=[group]), now=NOW,
+                                 priors=skills)
+    first = _by_name(store_dir)["PCB and RF design"]
+    assert first["labels"] == ["kicad + openems + rf-design"]
+    # a week later the model forgets it entirely
+    interests.discover_interests(store_dir, reader, home, _fake_llm(groups=[
+        {"name": "GameStop order", "labels": ["gamestop order"], "news": ""}]),
+        now=NOW + timedelta(days=8), priors=skills)
+    again = _by_name(store_dir)["PCB and RF design"]
+    assert again["status"] == "active" and again["labels"] == ["kicad + openems + rf-design"]
+
+
+def test_no_listed_or_stored_interest_has_a_blank_name_or_no_label(home):
+    store_dir = home / "companion"
+    interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home,
+                                 _fake_llm(groups=[{"name": "  ", "labels": ["dmr radio software"]}]),
+                                 now=NOW, priors={})
+    state = interests.load_interests(store_dir)
+    assert not [i for i in state["interests"].values() if not i["name"].strip()]
+    state["interests"]["x"] = {"id": "x", "name": " ", "status": "active"}
+    assert interests.listed(state) == []
+
+
+def _repo_priors(days, span):
+    return {"repos": [{"name": "fw", "commits_1y": 30, "last_commit": "2026-12-01T00:00:00+00:00",
+                       "commit_days": days, "commit_span_days": span}], "skills": []}
+
+
+def test_a_repo_with_commits_on_one_day_does_not_own_an_interest(tmp_path):
+    item = _run_tasks(tmp_path, priors=_repo_priors(1, 0))["Firmware project"]
+    assert item["status"] == "task" and item["floor"] == 0
+
+
+def test_a_repo_worked_on_over_weeks_owns_an_interest(tmp_path):
+    assert _run_tasks(tmp_path, priors=_repo_priors(6, 40))["Firmware project"]["status"] == "active"
+
+
+def test_scan_repos_reports_distinct_commit_days_and_span(tmp_path):
+    (tmp_path / "Projects" / "r" / ".git").mkdir(parents=True)
+    stamps = "2026-11-01T10:00:00-06:00 2026-11-01T11:00:00-06:00 2026-11-20T09:00:00-06:00"
+    [row] = interests.scan_repos(tmp_path / "Projects", NOW, run=lambda cmd: stamps)
+    assert (row["commit_days"], row["commit_span_days"]) == (2, 19)
+
+
+def test_many_commits_over_weeks_keep_a_one_chat_project_active(tmp_path):
+    item = _run_tasks(tmp_path, priors=_repo_priors(3, 63))["Firmware project"]
+    assert item["status"] == "active" and item["floor"] > 0
+
+
+def _skill_call(name):
+    return json.dumps([{"id": "t", "type": "function", "function": {
+        "name": "skill_view", "arguments": json.dumps({"name": name})}}])
+
+
+def test_skills_an_agent_loads_inside_a_chat_tie_that_chat_to_the_skills_topic(home):
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("ALTER TABLE messages ADD COLUMN tool_calls TEXT")
+    for days, skill in ((40, "kicad"), (40, "kicad"), (33, "rf-design"), (33, "rf-design"),
+                        (2, "jlc-order")):
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, tool_calls) "
+                     "VALUES ('radio', 'assistant', '', ?, ?)", (_days_ago(days), _skill_call(skill)))
+    conn.commit()
+    conn.close()
+    store_dir = home / "companion"
+    pcb = {"name": "PCB and RF design", "labels": [], "news": "KiCad releases",
+           "skills": ["kicad", "rf-design", "jlc-order"]}
+    dmr = {"name": "DMR software", "labels": ["dmr radio software"], "news": "n"}
+    interests.discover_interests(
+        store_dir, companion.ChatReader(home / "state.db"), home, _fake_llm(groups=[dmr, pcb]),
+        now=NOW, priors={"skills": [{"name": n, "uses": 2, "last_used": "2026-12-01T00:00:00+00:00"}
+                                    for n in ("kicad", "rf-design", "jlc-order")]})
+    found = _by_name(store_dir)
+    board = found["PCB and RF design"]
+    # kicad and rf-design were loaded twice in the radio chat (two weeks); jlc-order once, no link
+    assert (board["chats"], board["weeks"], board["status"]) == (1, 2, "active")
+    assert found["DMR software"]["status"] == "active"  # the same chat backs both
+
+
+def test_a_skill_loaded_once_in_a_chat_does_not_tie_it(home):
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("ALTER TABLE messages ADD COLUMN tool_calls TEXT")
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, tool_calls) "
+                 "VALUES ('radio', 'assistant', '', ?, ?)", (_days_ago(3), _skill_call("obs")))
+    conn.commit()
+    conn.close()
+    interests.discover_interests(
+        home / "companion", companion.ChatReader(home / "state.db"), home,
+        _fake_llm(groups=[{"name": "Recording", "labels": [], "news": "", "skills": ["obs"]}]),
+        now=NOW, priors={"skills": [{"name": "obs", "uses": 1, "last_used": "2026-12-03T00:00:00+00:00"}]})
+    assert _by_name(home / "companion")["Recording"]["chats"] == 0

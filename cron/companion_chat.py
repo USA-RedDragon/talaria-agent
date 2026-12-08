@@ -237,8 +237,9 @@ def _threads(store: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _interest_names(store: dict[str, Any], interests: dict[str, Any]) -> list[str]:
     if interests["interests"]:
-        return [i.get("name") or i["id"] for i in interests["interests"].values()
-                if i.get("status", "active") == "active" and not i.get("muted_at")]
+        return [i["name"].strip() for i in interests["interests"].values()
+                if str(i.get("name") or "").strip()
+                and i.get("status", "active") == "active" and not i.get("muted_at")]
     return [i["description"] for i in store["items"].values()
             if i.get("kind") == "interest" and i.get("status") == companion.OPEN]
 

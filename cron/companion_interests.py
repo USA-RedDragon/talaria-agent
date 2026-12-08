@@ -31,6 +31,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "interest_batch_chars": 30000,
     "interest_min_weeks": 2,
     "interest_span_weeks": 3,  # one chat counts as recurring only over this many weeks
+    # A chat he keeps open this many days is a span on its own, for the topics that make up at
+    # least this share of its messages (a chore asked once in a long chat does not borrow it).
+    "interest_chat_span_share": 0.25,
+    # A repo owns an interest only with sustained work of his: commits on this many distinct days,
+    # spread over at least interest_min_weeks weeks (two commits in one sitting is a one-off script).
+    "interest_repo_min_days": 3,
+    # A chat in which agents loaded a skill this many times is tied to that skill's topic.
+    "interest_skill_chat_loads": 2,
     "interest_half_life_days": 30,
     "interest_stale_days": 45,
     "interest_regroup_days": 7,
@@ -110,6 +118,7 @@ def read_corpus(reader: ChatReader, home: Path, since: datetime, *, per_week: in
         week["messages"] += 1
         week["last_id"] = msg["id"]
         week["last_at"] = msg["at"].isoformat(timespec="minutes")
+        week.setdefault("first_at", week["last_at"])
         text = _clip(msg["text"] or "", clip)
         if len(text) >= MIN_SAMPLE_CHARS:
             week["texts"].append(text)
@@ -198,9 +207,57 @@ def _untagged(state: dict[str, Any], corpus: list[dict[str, Any]]) -> list[dict[
     return rows
 
 
+def _note_weeks(state: dict[str, Any], corpus: list[dict[str, Any]]) -> None:
+    """Keep the shape of every chat (when each week began and ended, how many messages) even for
+    weeks with nothing to label, so a chat's span and its topics' share of it can be measured."""
+    for chat in corpus:
+        rows = state["tags"].setdefault(chat["session_id"], {})
+        for week in chat["weeks"]:
+            row = rows.get(week["week"])
+            if row is None and not week["sample"]:
+                rows[week["week"]] = {
+                    "labels": [], "last_id": week["last_id"], "messages": week["messages"],
+                    "last_at": week["last_at"], "first_at": week.get("first_at") or week["last_at"],
+                    "title": chat["title"], "folder": chat["folder"]}
+            elif row is not None and row.get("last_id") == week["last_id"]:
+                row.setdefault("first_at", week.get("first_at") or week["last_at"])
+
+
+def _note_skill_loads(state: dict[str, Any], loads: list[dict[str, Any]]) -> None:
+    """Per chat and ISO week, how often each skill was loaded: the chats that back a skill."""
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for load in loads:
+        row = seen.setdefault((load["session_id"], _week(load["at"])), {"skills": {}, "last_at": ""})
+        row["skills"][load["skill"]] = row["skills"].get(load["skill"], 0) + 1
+        row["last_at"] = max(row["last_at"], load["at"].isoformat(timespec="minutes"))
+    uses = state.setdefault("skill_uses", {})
+    for (sid, week), row in seen.items():
+        uses.setdefault(sid, {})[week] = row
+
+
+def _skill_chats(state: dict[str, Any], since_week: str, settings: dict[str, Any]
+                 ) -> dict[str, dict[str, dict[str, Any]]]:
+    """skill -> chat -> {weeks, loads, last_at} for chats that loaded it often enough."""
+    totals: dict[str, dict[str, dict[str, Any]]] = {}
+    for sid, weeks in (state.get("skill_uses") or {}).items():
+        for week, row in weeks.items():
+            if week < since_week:
+                continue
+            for skill, n in (row.get("skills") or {}).items():
+                t = totals.setdefault(skill, {}).setdefault(sid, {"weeks": set(), "loads": 0,
+                                                                  "last_at": ""})
+                t["weeks"].add(week)
+                t["loads"] += int(n)
+                t["last_at"] = max(t["last_at"], row.get("last_at") or "")
+    need = int(settings["interest_skill_chat_loads"])
+    return {skill: {sid: t for sid, t in chats.items() if t["loads"] >= need}
+            for skill, chats in totals.items()}
+
+
 def _tag(state: dict[str, Any], corpus: list[dict[str, Any]], llm: Callable[[str], str],
          budget: int) -> int:
     """Label every chat-week whose newest message changed since it was last labeled."""
+    _note_weeks(state, corpus)
     rows = _untagged(state, corpus)
     calls = 0
     for batch in _chunks(rows, budget):
@@ -217,7 +274,8 @@ def _tag(state: dict[str, Any], corpus: list[dict[str, Any]], llm: Callable[[str
             week = row["_week"]
             state["tags"].setdefault(row["_chat"]["session_id"], {})[week["week"]] = {
                 "labels": labels, "last_id": week["last_id"], "messages": week["messages"],
-                "last_at": week["last_at"], "title": row["_chat"]["title"],
+                "last_at": week["last_at"], "first_at": week.get("first_at") or week["last_at"],
+                "title": row["_chat"]["title"],
                 "folder": row["_chat"]["folder"]}
     return calls
 
@@ -235,6 +293,11 @@ such a family is one project, so name it for the project, not for one crate);
 - notes: his saved profile and memory notes. They are a weak hint only: never make an interest \
 from the notes alone;
 - known: the interests already on the list, with their ids.
+
+A skill his agents loaded again and again inside a chat (chat_skills) ties that chat to the skill's \
+subject: one chat can back several interests (a chat about a radio project that also does the \
+board design and RF work backs both), so give an interest its skills even when its chat labels went \
+to another interest.
 
 Group labels that are the same subject into one interest (a hobby, field, product, project he \
 builds or uses, game, book series or technology). Prefer subjects that recur over several weeks or \
@@ -272,12 +335,39 @@ def _label_stats(state: dict[str, Any], since_week: str) -> dict[str, dict[str, 
                 continue
             for lab in row.get("labels") or []:
                 s = stats.setdefault(lab, {"weeks": set(), "chats": set(), "messages": 0,
-                                           "last_at": ""})
+                                           "last_at": "", "rows": {}})
+                # a week that carried several labels splits its messages among them
+                s["rows"][(sid, week)] = int(row.get("messages") or 0) / max(len(row["labels"]), 1)
                 s["weeks"].add(week)
                 s["chats"].add(sid)
                 s["messages"] += int(row.get("messages") or 0)
                 s["last_at"] = max(s["last_at"], row.get("last_at") or "")
     return stats
+
+
+def _week_start(week: str) -> datetime:
+    year, number = week.split("-W")
+    return datetime.fromisocalendar(int(year), int(number), 1).astimezone()
+
+
+def _chat_shapes(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per chat: the days between its first and last message and its total messages, from the
+    chat-weeks seen (a row without exact times counts as its whole ISO week)."""
+    shapes: dict[str, dict[str, Any]] = {}
+    for sid, weeks in state["tags"].items():
+        firsts, lasts, total = [], [], 0
+        for week, row in weeks.items():
+            try:
+                start = row.get("first_at") or row.get("last_at")
+                firsts.append(datetime.fromisoformat(start) if start else _week_start(week))
+                lasts.append(datetime.fromisoformat(row["last_at"]) if row.get("last_at")
+                             else _week_start(week) + timedelta(days=6))
+            except ValueError:
+                continue
+            total += int(row.get("messages") or 0)
+        if firsts and lasts:
+            shapes[sid] = {"days": max((max(lasts) - min(firsts)).days, 0), "messages": total}
+    return shapes
 
 
 def _folders(state: dict[str, Any], since_week: str) -> dict[str, int]:
@@ -319,6 +409,10 @@ def _group_prompt(state: dict[str, Any], stats: dict[str, dict[str, Any]],
                          sorted(folders.items(), key=lambda kv: -kv[1])],
              "chat_titles": _titles(state, since_week),
              "skills": priors.get("skills") or [],
+             "chat_skills": [{"skill": skill, "chats": len(chats),
+                              "weeks": len(set().union(*(c["weeks"] for c in chats.values())))}
+                             for skill, chats in sorted(_skill_chats(
+                                 state, since_week, DEFAULT_SETTINGS).items()) if chats],
              "repos": [{k: r.get(k) for k in ("name", "commits_1y", "crates") if r.get(k)}
                        for r in priors.get("repos") or []],
              "notes": _clip(str(priors.get("notes") or ""), 6000),
@@ -362,19 +456,60 @@ def _recurs(weeks: int, chats: int, settings: dict[str, Any]) -> bool:
         chats >= 2 or weeks >= int(settings["interest_span_weeks"]))
 
 
-def _owned(item: dict[str, Any]) -> bool:
-    """Strong ownership: a repository he commits to for it, or two or more of his skills. One
-    skill, a project folder or a note is not enough: any chat can run in a folder or use a skill."""
-    return bool(item.get("repos")) or len(item.get("skills") or []) >= 2
+def _sustained(repo: Optional[dict[str, Any]], settings: dict[str, Any]) -> bool:
+    """A repo shows sustained work of his: commits on several distinct days spread over weeks.
+    A row with no commit detail (a GitHub listing alone) cannot be judged and counts."""
+    if not repo or repo.get("commit_days") is None:
+        return True
+    return (int(repo["commit_days"]) >= int(settings["interest_repo_min_days"])
+            and int(repo.get("commit_span_days") or 0) >= 7 * int(settings["interest_min_weeks"]))
+
+
+def _owned(item: dict[str, Any], repos: Optional[dict[str, dict[str, Any]]] = None,
+           settings: Optional[dict[str, Any]] = None) -> bool:
+    """Strong ownership: a repository he works on over time for it, or two or more of his skills.
+    One skill, a project folder, a note or a burst of commits in one sitting is not enough: any
+    chat can run in a folder or use a skill."""
+    settings = settings or DEFAULT_SETTINGS
+    repos = repos or {}
+    return (any(_sustained(repos.get(name), settings) for name in item.get("repos") or [])
+            or len(item.get("skills") or []) >= 2)
+
+
+def _skills_label(item: dict[str, Any]) -> str:
+    """The stable label of an interest with no chat label: its skills, named by themselves."""
+    return _label(" + ".join(sorted(item.get("skills") or [])))
 
 
 def listed(state: dict[str, Any]) -> list[dict[str, Any]]:
     """The interests to show: not merged away and not a one-off task."""
-    return [i for i in state["interests"].values() if i.get("status") not in ("merged", "task")]
+    return [i for i in state["interests"].values()
+            if i.get("status") not in ("merged", "task") and _clip(str(i.get("name") or ""), 80)]
+
+
+def _spans_weeks(item: dict[str, Any], stats: dict[str, dict[str, Any]],
+                 shapes: Optional[dict[str, dict[str, Any]]], settings: dict[str, Any]) -> bool:
+    """One chat he kept open for ``interest_span_weeks`` weeks is a span on its own, when the
+    item's labels cover enough of what he wrote in it (weather chat checked every few days, not a
+    chore asked once inside a long chat)."""
+    labelled: dict[str, dict[tuple[str, str], int]] = {}
+    for lab in item.get("labels") or []:
+        for (sid, week), n in (stats.get(lab) or {}).get("rows", {}).items():
+            labelled.setdefault(sid, {})[(sid, week)] = n
+    need = 7 * int(settings["interest_span_weeks"])
+    for sid, rows in labelled.items():
+        shape = (shapes or {}).get(sid)
+        if shape and shape["days"] >= need and shape["messages"] and \
+                sum(rows.values()) / shape["messages"] >= float(settings["interest_chat_span_share"]):
+            return True
+    return False
 
 
 def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime,
-           settings: dict[str, Any], floor: float = 0.0) -> None:
+           settings: dict[str, Any], floor: float = 0.0,
+           shapes: Optional[dict[str, dict[str, Any]]] = None,
+           repos: Optional[dict[str, dict[str, Any]]] = None,
+           skill_chats: Optional[dict[str, dict[str, dict[str, Any]]]] = None) -> None:
     """Weight from the chat evidence of its labels: distinct weeks count most, then chats, then
     (log) messages; a project folder, skill or note adds a little; the sum halves for every
     ``interest_half_life_days`` without a mention. An item that recurs in fewer than
@@ -390,12 +525,19 @@ def _weigh(item: dict[str, Any], stats: dict[str, dict[str, Any]], now: datetime
             chats |= s["chats"]
             messages += s["messages"]
             last_at = max(last_at, s["last_at"])
+    # A chat in which agents keep loading one of its skills backs it too, whatever the chat's own
+    # labels were (one chat can back several interests).
+    for skill in item.get("skills") or []:
+        for sid, t in (skill_chats or {}).get(skill, {}).items():
+            weeks |= t["weeks"]
+            chats.add(sid)
+            last_at = max(last_at, t["last_at"])
     base = len(weeks) + 0.5 * min(len(chats), 10) + 0.5 * math.log2(1 + messages)
     if weeks:
         base += (1.0 if item.get("folders") else 0) + (0.5 if item.get("skills") else 0) \
             + (0.5 if item.get("in_notes") else 0)
-    recurs = _recurs(len(weeks), len(chats), settings)
-    owned = _owned(item)
+    recurs = _recurs(len(weeks), len(chats), settings) or _spans_weeks(item, stats, shapes, settings)
+    owned = _owned(item, repos, settings)
     if floor and not (recurs or owned):
         floor = 0.0  # a skill used once is a chore, not a hobby
     idle = (now - datetime.fromisoformat(last_at)).days if last_at else 999
@@ -461,11 +603,19 @@ def _reweigh(state: dict[str, Any], stats: dict[str, dict[str, Any]],
              priors: Optional[dict[str, Any]] = None) -> None:
     """Weigh every interest. One with a durable signal looks back over the long window of labels;
     the others over the recent one."""
+    shapes = _chat_shapes(state)
+    chats_recent = _skill_chats(state, _iso_week_start(now, int(settings["interest_window_days"])),
+                                settings)
+    chats_long = _skill_chats(state, _iso_week_start(now, max(
+        int(settings["interest_durable_window_days"]), int(settings["interest_window_days"]))),
+        settings)
+    repos = {r["name"]: r for r in (priors or {}).get("repos") or [] if isinstance(r, dict)}
     for item in state["interests"].values():
         if item.get("status") != "merged":
             floor = _durable(item, priors or {}, now, settings)
             item["kind"] = classify(item, state, recent, priors or {}, settings)
-            _weigh(item, stats if floor else recent, now, settings, floor)
+            _weigh(item, stats if floor else recent, now, settings, floor, shapes, repos,
+                   chats_long if floor else chats_recent)
 
 
 def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
@@ -523,12 +673,20 @@ def _group(state: dict[str, Any], llm: Callable[[str], str], now: datetime,
         _apply_pin(item)
         claimed |= set(labels)
         returned.add(item["id"])
+    by_repo = {r["name"]: r for r in priors.get("repos") or [] if isinstance(r, dict)}
     for item in state["interests"].values():
         if item["id"] in returned:
             continue
-        item["labels"] = [lab for lab in item.get("labels") or [] if lab not in claimed]
-        if not item["labels"]:
+        own = {_skills_label(item), _label(item.get("name"))}
+        item["labels"] = [lab for lab in item.get("labels") or [] if lab not in claimed and lab not in own]
+        # Skills or a repo he works on are evidence the model cannot take away by forgetting it.
+        if not item["labels"] and item.get("status") != "merged" \
+                and not (_owned(item, by_repo, settings) or item.get("pinned")):
             item["status"] = "merged"
+    for item in state["interests"].values():
+        if item.get("status") != "merged" and not item.get("labels"):
+            item["labels"] = [_skills_label(item) if item.get("skills") else _label(item.get("name"))]
+            item["labels"] = [lab for lab in item["labels"] if lab]  # never stored with no label
     state["grouped_at"] = now.isoformat()
     state["grouped_labels"] = sorted(stats)
     _reweigh(state, stats, recent, now, settings, priors)
@@ -595,6 +753,9 @@ def discover_interests(store_dir: Path, reader: ChatReader, home: Path,
     with locked(store_dir):
         state = load_interests(store_dir)
     stats = {"chats": len(corpus), "tag_calls": 0, "group_calls": 0}
+    if hasattr(reader, "skill_loads"):
+        _note_skill_loads(state, reader.skill_loads(
+            now - timedelta(days=max(long_days, int(settings["interest_window_days"])))))
     stats["tag_calls"] = _tag(state, corpus, llm, int(settings["interest_batch_chars"]))
     stats["group_calls"] = _group(state, llm, now, settings, priors or {})
     with locked(store_dir):
@@ -627,8 +788,11 @@ def scan_repos(projects: Path, now: datetime, days: int = 365,
             continue
         crates = sorted({p.parent.name for pat in ("*/Cargo.toml", "crates/*/Cargo.toml")
                          for p in repo.glob(pat)})
+        days = sorted({t[:10] for t in stamps})
+        span = (datetime.fromisoformat(days[-1]) - datetime.fromisoformat(days[0])).days
         row: dict[str, Any] = {"name": repo.name, "commits_1y": len(stamps),
-                               "last_commit": max(stamps)}
+                               "last_commit": max(stamps), "commit_days": len(days),
+                               "commit_span_days": span}
         if crates:
             row["crates"] = crates[:20]
         out.append(row)
@@ -685,6 +849,7 @@ def take_due_for_check(store_dir: Path, store: dict[str, Any],
     wait = timedelta(hours=float(settings["interest_check_hours"]))
     today = now.date().isoformat()
     due = [i for i in state["interests"].values() if i.get("status") == "active" and i.get("news")
+           and str(i.get("name") or "").strip()
            and (i.get("snooze_until") or "") <= today
            and not (i.get("checked_at") and now - datetime.fromisoformat(i["checked_at"]) < wait)]
     due.sort(key=lambda i: -float(i.get("weight") or 0))

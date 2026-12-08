@@ -551,6 +551,39 @@ class ChatReader:
                 for sid, title, path, mid, content, ts, kind, meta in rows
                 if _user_words(content, kind, meta)]
 
+    def skill_loads(self, since: datetime) -> list[dict[str, Any]]:
+        """The skills his agents loaded (``skill_view``) in his chats since ``since``: session id,
+        skill name and when. A skill an agent opens while working in a chat ties that chat to the
+        skill's topic, whatever the chat was titled or labeled."""
+        marks = ",".join("?" * len(USER_SOURCES))
+        with contextlib.closing(self._connect()) as conn:
+            if "tool_calls" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+                return []
+            rows = conn.execute(
+                "SELECT m.session_id, m.tool_calls, m.timestamp FROM messages m "
+                "JOIN sessions s ON s.id = m.session_id "
+                f"WHERE s.source IN ({marks}) AND s.hidden = 0{_human_only(conn, 's.')} "
+                "AND m.role = 'assistant' AND m.tool_calls LIKE '%skill_view%' "
+                "AND m.timestamp >= ? ORDER BY m.id", (*USER_SOURCES, since.timestamp())).fetchall()
+        out = []
+        for sid, calls, ts in rows:
+            try:
+                parsed = json.loads(calls or "[]")
+            except ValueError:
+                continue
+            for call in parsed if isinstance(parsed, list) else []:
+                fn = (call or {}).get("function") or {}
+                if fn.get("name") != "skill_view":
+                    continue
+                try:
+                    name = json.loads(fn.get("arguments") or "{}").get("name")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(name, str) and name.strip():
+                    out.append({"session_id": sid, "skill": name.strip().split("/")[-1],
+                                "at": datetime.fromtimestamp(ts).astimezone()})
+        return out
+
     def last_user_at(self, session_id: str) -> Optional[datetime]:
         """When the user last wrote in ``session_id``, or None."""
         with contextlib.closing(self._connect()) as conn:
