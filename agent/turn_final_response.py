@@ -19,7 +19,7 @@ from agent.turn_failure_copy import stamp_failure
 from agent.turn_empty_response import (
     housekeeping_reply_line, recover_empty_response, take_housekeeping_reply_line,
 )
-from agent.turn_stop_gates import apply_stop_gates
+from agent.turn_stop_gates import apply_stop_gates, compose_report
 from agent.turn_truncation import partial_result, repetition_copy
 
 _REPETITION_STOPPED = repetition_copy(
@@ -401,6 +401,9 @@ def finish_text_response(
     publish_held_final_row(agent, final_msg, final_response, _joined)
 
     append_message(messages, final_msg)
+    # A subagent's report (its answer before a gate's re-prompt) leads the summary the turn returns; the row
+    # just appended stays its reply, the text it actually wrote.
+    final_response = compose_report(agent, list(_sg.held_answers), final_response)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.
     try:

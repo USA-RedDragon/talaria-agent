@@ -300,7 +300,7 @@ def test_report_survives_several_gate_rounds_and_is_not_duplicated(work):
     assert _stop_with(child, messages, "ok, I will decide now").continue_turn
     cp.decide(child, [str(work / "w")], "hand_over", "worktree")
     last = _stop_with(child, messages, "Handed over the worktree.")
-    assert last.final_response == REPORT + "\n\nHanded over the worktree."
+    assert last.final_response == REPORT + "\n\nok, I will decide now\n\nHanded over the worktree."
     # a final answer that already contains the report is not doubled
     child._current_turn_id = "turn-2"
     (work / "w2").mkdir()

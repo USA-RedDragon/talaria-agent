@@ -32,6 +32,9 @@ class StopGateVerdict:
     final_response: Any
     pending_verification_response: Any
     pending_verification_response_previewed: Any
+    # A subagent's answers given before this final one (its report, then its replies to re-prompts); the turn
+    # composes them with its own final text after output transforms, so the stored row stays what the model wrote.
+    held_answers: Any = ()
 
 
 def _verify_on_stop_nudge(agent) -> Optional[str]:
@@ -161,33 +164,48 @@ def _carries_report(agent) -> bool:
 
 
 def _hold_report(agent, answer: Any) -> None:
-    """A gate is about to re-prompt after ``answer``: remember the longest answer of this turn as its report."""
+    """A gate is about to re-prompt after ``answer``, a text-only assistant message that ended its turn.
+    The first such answer is the child's report; each later one is its reply to a harness re-prompt. They are
+    kept in order, whatever their length, until the summary is composed."""
     if not _carries_report(agent) or not isinstance(answer, str) or not answer.strip():
         return
     turn = getattr(agent, "_current_turn_id", None)
-    held = getattr(agent, "_gate_held_report", None)
-    if isinstance(held, tuple) and held[0] == turn and len(held[1]) >= len(answer):
-        return
-    agent._gate_held_report = (turn, answer)
+    held = getattr(agent, "_gate_held_answers", None)
+    kept = held[1] if isinstance(held, tuple) and held[0] == turn else []
+    agent._gate_held_answers = (turn, [*kept, answer])
 
 
-def _with_held_report(agent, final_response: Any) -> Any:
-    """The text a subagent returns once no gate re-prompts it any more: the report it gave before the harness
-    asked it something else, with its last reply (the cleanup outcome) appended, never that reply alone. A child
+def compose_report(agent, parts: Any, final_response: Any) -> Any:
+    """The text a subagent returns once no gate re-prompts it any more: the answer it gave before the first
+    harness re-prompt (the report), then its replies to the re-prompts in order, ``final_response`` last. A child
     with an output_schema returns its valid JSON, which prose around it would break."""
-    held = getattr(agent, "_gate_held_report", None)
-    if not _carries_report(agent) or not isinstance(held, tuple) or held[0] != getattr(agent, "_current_turn_id", None):
+    if not isinstance(parts, list) or not parts:
         return final_response
-    report = held[1]
-    if not isinstance(final_response, str) or not final_response.strip() or final_response.strip() in report:
-        return report if isinstance(final_response, str) and final_response.strip() else final_response
-    if report.strip() in final_response:
-        return final_response
+    texts = [p.strip() for p in (*parts, final_response) if isinstance(p, str) and p.strip()]
+    report = texts[0]
+    if len(texts) == 1:
+        return report if final_response is not None else final_response
     schema = getattr(agent, "_delegate_output_schema", None)
     if isinstance(schema, dict):
         from tools.delegation_output_schema import validate_output
-        return final_response if validate_output(final_response, schema)[0] or not validate_output(report, schema)[0] else report
-    return f"{report.rstrip()}\n\n{final_response.strip()}"
+        if isinstance(final_response, str) and validate_output(final_response, schema)[0]:
+            return final_response
+        return report if validate_output(report, schema)[0] else final_response
+    if report in texts[-1]:
+        return texts[-1]  # the last answer restates the report: not doubled
+    kept = [report]
+    for text in texts[1:]:
+        if not any(text in k for k in kept):
+            kept.append(text)
+    return "\n\n".join(kept)
+
+
+def take_held_report(agent) -> list:
+    """The answers held across this run's re-prompts, cleared: the summary is composed once."""
+    held = getattr(agent, "_gate_held_answers", None)
+    agent._gate_held_answers = None
+    same_turn = isinstance(held, tuple) and held[0] == getattr(agent, "_current_turn_id", None)
+    return list(held[1]) if same_turn and _carries_report(agent) else []
 
 
 def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:
@@ -308,8 +326,10 @@ def apply_stop_gates(
             pending_verification_response=final_response,
             pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
         )
+    held = take_held_report(agent)
     return StopGateVerdict(
-        continue_turn=False, final_response=_with_held_report(agent, final_response),
+        continue_turn=False, final_response=compose_report(agent, held, final_response),
         pending_verification_response=pending_verification_response,
         pending_verification_response_previewed=pending_verification_response_previewed,
+        held_answers=held,
     )
