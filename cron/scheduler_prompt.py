@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 from hermes_time import now as _hermes_now
 from typing import Optional
 
@@ -296,6 +297,21 @@ _CRON_HINT = (
 )
 
 
+def _job_prompt_text(job: dict) -> str:
+    """The job's prompt. A companion job names its shipped prompt (``companion_prompt``: "check" or
+    "digest") instead of holding a copy, so each release updates it. An instance may override one with
+    ``<HERMES_HOME>/companion/prompts/<name>.md``; the file wins only when present. An unknown or
+    unsafe name falls back to the ``prompt`` field."""
+    key = job.get("companion_prompt")
+    if isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9_-]*", key):
+        from hermes_constants import get_hermes_home
+        shipped = Path(__file__).parent / "companion_prompts" / f"{key}.md"
+        for path in (get_hermes_home() / "companion" / "prompts" / f"{key}.md", shipped):
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+    return str(job.get("prompt") or "")
+
+
 def _run_time_line(job: Optional[dict] = None) -> str:
     """This fire's wall-clock time in the job's pinned zone, else the configured one. The system
     prompt is date-only (byte-stable for caching), so without it a 07:00 brief can't tell itself
@@ -327,7 +343,7 @@ def _build_job_prompt(
     omitted, the script (if any) runs inline as before. extra_prompt: Optional per-run context (from
     ``cronjob(action='run')``, 57331 — salvaged from #57342 by @liuhao1024).
     """
-    user_prompt = str(job.get("prompt") or "")
+    user_prompt = _job_prompt_text(job)
     if extra_prompt:
         user_prompt = f"{user_prompt}\n\n## Run Context\n{extra_prompt}"
     prompt = user_prompt
