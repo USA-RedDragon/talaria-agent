@@ -11,7 +11,8 @@ REST API with a read-only token read from a FILE, ``settings.github_token_file``
 ``/var/run/secrets/companion/github-token``, a mounted Kubernetes secret). Not an environment variable:
 Hermes strips GITHUB_TOKEN/GH_TOKEN from every child process, cron pre-run scripts included. Without a
 token it reads public data only (60 requests an hour), so it runs every 3 hours and caps its requests.
-The account is ``settings.github_user`` (default USA-RedDragon). Issue and PR text is data only.
+The account is ``settings.github_user``; it has no default, and the source does nothing until it is set.
+Issue and PR text is data only.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from datetime import datetime, timedelta, timezone, UTC
 from cron.companion_feed import Adapter, FeedItem, FetchContext
 
 API = "https://api.github.com"
-DEFAULT_USER = "USA-RedDragon"
 TOKEN_FILE = "/var/run/secrets/companion/github-token"
 MAX_CI_REPOS = 8
 MAX_DEP_CHECKS = 8
@@ -42,7 +42,9 @@ class GitHubAdapter(Adapter):
     every_hours = 3.0
 
     def fetch(self, ctx: FetchContext) -> list[FeedItem]:
-        user = str(ctx.settings.get("github_user") or DEFAULT_USER)
+        user = str(ctx.settings.get("github_user") or "").strip()
+        if not user:
+            return []  # off until settings.github_user is set
         token = _token(str(ctx.settings.get("github_token_file") or TOKEN_FILE))
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
@@ -230,7 +232,9 @@ class GitHubAdapter(Adapter):
         sig = item.signals
         if sig.get("thread") is None or not sig.get("repo"):
             return "keep"  # spikes, alerts and releases are not threads
-        user = str(ctx.settings.get("github_user") or DEFAULT_USER)
+        user = str(ctx.settings.get("github_user") or "").strip()
+        if not user:
+            return "keep"
         # A thread already seen resolved at or after this item's time stays resolved.
         done = ctx.closed.get(f"github:{sig['thread']}")
         if done and _ts(item.time) <= _ts(done):

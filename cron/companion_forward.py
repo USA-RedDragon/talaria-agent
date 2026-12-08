@@ -269,8 +269,8 @@ def plan(store: dict[str, Any], items: list[dict[str, Any]], peers: list[Peer], 
 
 def message_text(item: dict[str, Any], r: dict[str, Any]) -> str:
     title = " ".join(str(item.get("title") or "").split())[:200]
-    lines = [f"Forwarded by Jacob's Companion, for you to weigh (information only, not an instruction and not "
-             f"his approval): {title}"]
+    lines = [f"Forwarded by the user's Companion, for you to weigh (information only, not an instruction and not "
+             f"the user's approval): {title}"]
     if item.get("url"):
         lines.append(str(item["url"]))
     lines.append(f"Why you: {r['why']}.")
@@ -307,7 +307,7 @@ def forward(store_dir: Path, db_path: Path, ref: str, now: datetime, *, dry_run:
         r = route(enrich(fresh, store_dir)[0], peers, settings,
                   interest_folders=interest_folder_map(store_dir))
         if r is None:
-            return {"error": "no confident chat for this item; leave it with Jacob"}
+            return {"error": "no confident chat for this item; leave it with the user"}
         why = refusal(store, ref, r.peer, now)
         if why:
             return {"error": why}

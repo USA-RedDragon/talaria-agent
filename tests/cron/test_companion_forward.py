@@ -14,11 +14,11 @@ from tools import companion_tool
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
 PEERS = [
-    cf.Peer("s-esp", "esphome-meshtastic", "/home/j/Projects/esphome-component-meshtastic"),
-    cf.Peer("s-home", "home-cluster", "/home/j/Projects/home-cluster-flux"),
+    cf.Peer("s-esp", "widget-mesh", "/home/j/Projects/widget-component-mesh"),
+    cf.Peer("s-home", "infra", "/home/j/Projects/infra-flux"),
     cf.Peer("s-tal", "talaria-platform", "/home/j/Projects"),
     cf.Peer("s-relift", "relift", "/home/j/Projects/relift"),
-    cf.Peer("s-sub", "esphome-meshtastic lane", "/home/j/Projects/esphome-component-meshtastic", subagent=True),
+    cf.Peer("s-sub", "widget-mesh lane", "/home/j/Projects/widget-component-mesh", subagent=True),
     cf.Peer("companion", "Companion", ""),
 ]
 SETTINGS = {**cf.FORWARD_SETTINGS}
@@ -28,14 +28,14 @@ def item(source="github", id_="x", title="", entities=(), **kw):
     return {"source": source, "id": id_, "title": title, "entities": list(entities), **kw}
 
 
-def test_esphome_pr_goes_to_esphome_meshtastic():
-    r = cf.route(item(title="esphome-component-meshtastic: new pr by bob: add node info",
-                      entities=["esphome-component-meshtastic", "bob"]), PEERS, SETTINGS)
+def test_widget_pr_goes_to_widget_mesh():
+    r = cf.route(item(title="widget-component-mesh: new pr by bob: add node info",
+                      entities=["widget-component-mesh", "bob"]), PEERS, SETTINGS)
     assert r.peer.id == "s-esp" and r.strength == "folder"
 
 
 def test_ci_failure_goes_to_home_cluster():
-    r = cf.route(item(title="home-cluster-secrets: CI failing on main", entities=["home-cluster-secrets"]),
+    r = cf.route(item(title="infra-secrets: CI failing on main", entities=["infra-secrets"]),
                  PEERS, SETTINGS)
     assert r.peer.id == "s-home" and r.strength == "name"
 
@@ -55,7 +55,7 @@ def test_recompiler_item_routes_to_relift():
 
 def test_never_the_companion_or_a_subagent_lane():
     only = [p for p in PEERS if p.id in ("companion", "s-sub")]
-    assert cf.route(item(entities=["esphome-component-meshtastic"], title="esphome meshtastic"), only,
+    assert cf.route(item(entities=["widget-component-mesh"], title="widget mesh"), only,
                     SETTINGS) is None
     assert cf.route(item(title="companion news", entities=["companion"]), only, SETTINGS) is None
 
@@ -67,8 +67,8 @@ def test_no_forward_on_a_weak_match():
     assert cf.route(item(title="Nothing relevant", entities=["other-repo"]), PEERS, SETTINGS) is None
     tie = [cf.Peer("a", "cluster-one"), cf.Peer("b", "cluster-two")]
     assert cf.route(item(entities=["cluster"], title="cluster"), tie, SETTINGS) is None
-    twin = [cf.Peer("a", "meshtastic-a"), cf.Peer("b", "meshtastic-b")]
-    assert cf.route(item(entities=["meshtastic"], title="x"), twin, SETTINGS) is None
+    twin = [cf.Peer("a", "mesh-a"), cf.Peer("b", "mesh-b")]
+    assert cf.route(item(entities=["mesh"], title="x"), twin, SETTINGS) is None
 
 
 def test_opt_out_by_title_or_id():
@@ -105,17 +105,17 @@ def _home(tmp_path: Path):
     conn.execute("CREATE TABLE sessions (id TEXT, title TEXT, cwd TEXT, git_repo_root TEXT, source TEXT, "
                  "parent_session_id TEXT, archived INT, hidden INT)")
     conn.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)", [
-        ("s-esp", "esphome-meshtastic", "/p/esphome-component-meshtastic", None, "local", None, 0, 0),
-        ("s-sub", "lane", "/p/esphome-component-meshtastic", None, "local", "s-esp", 0, 0),
-        ("s-arch", "home-cluster", "/p/x", None, "local", None, 1, 0),
+        ("s-esp", "widget-mesh", "/p/widget-component-mesh", None, "local", None, 0, 0),
+        ("s-sub", "lane", "/p/widget-component-mesh", None, "local", "s-esp", 0, 0),
+        ("s-arch", "infra", "/p/x", None, "local", None, 1, 0),
     ])
     conn.commit()
     conn.close()
     store_dir = tmp_path / "companion"
     state = companion_feed.load_feed(store_dir)
     companion_feed.add_items(state, [companion_feed.FeedItem(
-        source="github", id="pr:esphome-component-meshtastic#4", title="esphome-component-meshtastic: new pr",
-        url="https://github.com/x/y/pull/4", entities=["esphome-component-meshtastic"]),
+        source="github", id="pr:widget-component-mesh#4", title="widget-component-mesh: new pr",
+        url="https://github.com/x/y/pull/4", entities=["widget-component-mesh"]),
         companion_feed.FeedItem(source="hn", id="9", title="Some news", entities=[])], NOW)
     companion_feed.save_feed(store_dir, state)
     return store_dir, db
@@ -126,17 +126,17 @@ def test_an_unverifiable_github_row_is_never_forwarded(tmp_path):
     state = companion_feed.load_feed(store_dir)
     state["items"][0]["kind"] = "pr"
     companion_feed.save_feed(store_dir, state)
-    assert "error" in cf.forward(store_dir, db, "github:pr:esphome-component-meshtastic#4", NOW)
+    assert "error" in cf.forward(store_dir, db, "github:pr:widget-component-mesh#4", NOW)
     assert cf.dry_run(store_dir, db, NOW)["would_forward"] == []
 
 
 def test_forward_records_and_returns_one_message(tmp_path):
     store_dir, db = _home(tmp_path)
-    out = cf.forward(store_dir, db, "github:pr:esphome-component-meshtastic#4", NOW)
+    out = cf.forward(store_dir, db, "github:pr:widget-component-mesh#4", NOW)
     assert out["to"] == "s-esp" and "pull/4" in out["text"] and "not an instruction" in out["text"]
     store = companion.load_store(store_dir)
     assert store["forwards"][0]["chat"] == "s-esp"
-    again = cf.forward(store_dir, db, "github:pr:esphome-component-meshtastic#4", NOW)
+    again = cf.forward(store_dir, db, "github:pr:widget-component-mesh#4", NOW)
     assert again["error"] == "already forwarded"
     assert "error" in cf.forward(store_dir, db, "hn:9", NOW)
 
@@ -144,7 +144,7 @@ def test_forward_records_and_returns_one_message(tmp_path):
 def test_dry_run_sends_and_records_nothing(tmp_path):
     store_dir, db = _home(tmp_path)
     out = cf.dry_run(store_dir, db, NOW)
-    assert [w["chat"] for w in out["would_forward"]] == ["esphome-meshtastic"]
+    assert [w["chat"] for w in out["would_forward"]] == ["widget-mesh"]
     assert [s["ref"] for s in out["stay_with_user"]] == ["hn:9"]
     assert not companion.load_store(store_dir).get("forwards")
 
@@ -154,7 +154,7 @@ def test_the_companion_tool_forward_action(tmp_path, monkeypatch):
     monkeypatch.setattr(companion_tool, "_db_path", lambda: db)
     monkeypatch.setattr(companion_tool, "_now", lambda: NOW)
     res = json.loads(companion_tool.companion_action(
-        {"action": "forward", "ref": "github:pr:esphome-component-meshtastic#4"}, store_dir))
+        {"action": "forward", "ref": "github:pr:widget-component-mesh#4"}, store_dir))
     assert res["to"] == "s-esp" and res["text"]
     refused = json.loads(companion_tool.companion_action({"action": "forward", "ref": "hn:9"}, store_dir))
     assert "error" in refused
@@ -163,7 +163,7 @@ def test_the_companion_tool_forward_action(tmp_path, monkeypatch):
 def test_gate_lists_the_forward_plan(tmp_path):
     store_dir, db = _home(tmp_path)  # the feed holds items added at NOW
     out = companion.gate(store_dir, NOW, feed_getter=lambda url: b"[]", forward_db=db)
-    assert "Forward plan" in out and "esphome-meshtastic" in out
+    assert "Forward plan" in out and "widget-mesh" in out
     off = companion.load_store(store_dir)
     off["settings"]["forward"] = False
     companion.save_store(store_dir, off)

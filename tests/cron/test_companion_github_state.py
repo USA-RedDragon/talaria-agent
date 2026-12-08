@@ -1,8 +1,8 @@
-"""The companion's GitHub source only reports what still needs Jacob.
+"""The companion's GitHub source only reports what still needs Sam.
 
-Live bug 2026-12-07: the 7:30 AM digest listed elbandi's PRs #18 and #15 on esphome-component-meshtastic
+Live bug 2026-12-07: the 7:30 AM digest listed contrib's PRs #18 and #15 on widget-component-mesh
 as news, both already merged. The fixtures in ``fixtures/github/recorded.json`` are real API answers
-(trimmed): those two PRs (merged 2026-12-05), their timelines, and home-cluster-secrets' Actions runs
+(trimmed): those two PRs (merged 2026-12-05), their timelines, and infra-secrets' Actions runs
 from its red night to the fix 6f3a7edf.
 """
 from __future__ import annotations
@@ -21,8 +21,8 @@ from cron.companion_sources.github import GitHubAdapter
 
 TZ = ZoneInfo("America/Chicago")
 NOW = datetime(2026, 12, 7, 7, 30, tzinfo=TZ)
-USER = "USA-RedDragon"
-MESH = "esphome-component-meshtastic"
+USER = "octocat"
+MESH = "widget-component-mesh"
 REC = json.loads((Path(__file__).parent / "fixtures" / "github" / "recorded.json").read_text())
 
 
@@ -61,7 +61,7 @@ class FakeGitHub:
                 return b'{"items": []}'
             return json.dumps({"items": self.search_rows}).encode()
         if path.path == "/user/repos" or path.path.endswith("/repos"):
-            return json.dumps([{"name": "home-cluster-secrets", "stargazers_count": 1, "forks_count": 0,
+            return json.dumps([{"name": "infra-secrets", "stargazers_count": 1, "forks_count": 0,
                                 "pushed_at": self.pushed_at, "default_branch": "main", "html_url": "h"}]).encode()
         if path.path.endswith("/actions/runs"):
             runs = [r for r in self.runs if not qs.get("status") or r["status"] == qs["status"][0]]
@@ -98,7 +98,7 @@ def _tag(items):
 def test_the_recorded_prs_really_were_merged_before_the_digest():
     assert all(REC[f"issue_{n}"]["state"] == "closed" and REC[f"issue_{n}"]["pull_request"]["merged_at"]
                for n in (18, 15))
-    assert all(REC[f"issue_{n}"]["user"]["login"] == "elbandi" for n in (18, 15))
+    assert all(REC[f"issue_{n}"]["user"]["login"] == "contrib" for n in (18, 15))
 
 
 def test_merged_prs_are_not_reported_even_when_search_still_lists_them(tmp_path):
@@ -125,7 +125,7 @@ def test_a_merged_item_never_comes_back_even_if_the_search_returns_it_again(tmp_
     # Three hours on, search lists them with a fresh updated_at (someone commented on the merged PR).
     for row in gh.search_rows:
         row["updated_at"] = "2026-12-07T10:00:00Z"
-    gh.timelines[18].append({"event": "commented", "created_at": "2026-12-07T10:00:00Z", "actor": {"login": "elbandi"}})
+    gh.timelines[18].append({"event": "commented", "created_at": "2026-12-07T10:00:00Z", "actor": {"login": "contrib"}})
     later = NOW + timedelta(hours=4)
     assert [i for i in _collect(d, later, gh) if i.kind == "pr"] == []
     # And with the API unable to say (rate limited), the closed record alone still keeps it out.
@@ -139,23 +139,23 @@ def test_a_merged_item_never_comes_back_even_if_the_search_returns_it_again(tmp_
     assert [i for i in _collect(d, later + timedelta(hours=4), only_search) if i.kind == "pr"] == []
 
 
-def test_an_open_pr_by_someone_else_is_kept_until_jacob_acts_on_it(tmp_path):
+def test_an_open_pr_by_someone_else_is_kept_until_the_user_acts_on_it(tmp_path):
     d, gh = _store_dir(tmp_path), FakeGitHub()
-    gh.reopen(18, last_actor="elbandi")
+    gh.reopen(18, last_actor="contrib")
     got = [i for i in _collect(d, NOW, gh) if i.kind == "pr"]
-    assert len(got) == 1 and "elbandi" in got[0].title and f"{MESH}#18" in got[0].signals["thread"]
+    assert len(got) == 1 and "contrib" in got[0].title and f"{MESH}#18" in got[0].signals["thread"]
 
     d2, gh2 = _store_dir(tmp_path / "b"), FakeGitHub()
     gh2.reopen(18, last_actor=USER)  # he was the last to comment
     assert [i for i in _collect(d2, NOW, gh2) if i.kind == "pr"] == []
-    # He acted, so it is dropped, not closed: when elbandi answers, it is news again.
+    # He acted, so it is dropped, not closed: when contrib answers, it is news again.
     assert f"github:pr:{MESH}#18" not in companion_feed.load_feed(d2)["closed"]
 
 
 @pytest.mark.parametrize("his_action", ["reviewed", "closed", "merged"])
 def test_his_own_review_close_or_merge_as_the_newest_event_drops_it(tmp_path, his_action):
     d, gh = _store_dir(tmp_path), FakeGitHub()
-    gh.reopen(15, last_actor="elbandi")
+    gh.reopen(15, last_actor="contrib")
     gh.timelines[15].append({"event": his_action, "created_at": "2026-12-07T06:30:00Z", "actor": {"login": USER}})
     assert [i for i in _collect(d, NOW, gh) if i.kind == "pr"] == []
 
@@ -178,6 +178,7 @@ def test_a_queued_ci_failure_is_dropped_before_the_digest_sends_it(tmp_path):
     assert [i.kind for i in _collect(d, NOW - timedelta(hours=9), gh)] == ["ci"]
 
     store = companion.load_store(d)
+    store["settings"]["github_user"] = USER
     store["last_digest_at"] = (NOW - timedelta(days=1)).isoformat()
     still_red = companion_world.digest_packet(d, store, NOW - timedelta(hours=1), getter=gh)
     assert [r["kind"] for r in still_red["overnight"]] == ["ci"]  # control: it was real news
@@ -185,15 +186,16 @@ def test_a_queued_ci_failure_is_dropped_before_the_digest_sends_it(tmp_path):
     gh.runs = copy.deepcopy(REC["secrets_runs"]["workflow_runs"])  # 6f3a7edf fixed it
     digest = companion_world.digest_packet(d, store, NOW, getter=gh)
     assert digest["overnight"] == []
-    assert "github:ci:home-cluster-secrets:main" in companion_feed.load_feed(d)["closed"]
+    assert "github:ci:infra-secrets:main" in companion_feed.load_feed(d)["closed"]
 
 
 def test_a_pr_merged_after_the_fetch_is_dropped_from_the_digest_and_the_check(tmp_path):
     d, gh = _store_dir(tmp_path), FakeGitHub()
-    gh.reopen(18, last_actor="elbandi")
+    gh.reopen(18, last_actor="contrib")
     assert len([i for i in _collect(d, NOW - timedelta(hours=6), gh) if i.kind == "pr"]) == 1
 
     store = companion.load_store(d)
+    store["settings"]["github_user"] = USER
     store["last_digest_at"] = (NOW - timedelta(days=1)).isoformat()
     gh.merge(18)  # merged between the fetch and the 7:30 digest
     gh.search_rows = []  # (and the digest's own fetch no longer lists it)
@@ -201,7 +203,7 @@ def test_a_pr_merged_after_the_fetch_is_dropped_from_the_digest_and_the_check(tm
     assert digest["overnight"] == []
 
     d2, gh2 = _store_dir(tmp_path / "c"), FakeGitHub()
-    gh2.reopen(18, last_actor="elbandi")
+    gh2.reopen(18, last_actor="contrib")
     items = _collect(d2, NOW - timedelta(hours=6), gh2)
     assert len(items) == 1
     gh2.merge(18)

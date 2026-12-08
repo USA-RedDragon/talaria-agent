@@ -152,9 +152,9 @@ title, the folder the chat works in (if any) and a few of his own messages from 
 
 For each key give 0 to 3 short topic labels (2 to 5 words, lowercase) naming the lasting SUBJECT \
 behind the messages: the hobby, field, product, project, game, book series or technology. Name the \
-subject, not the chore: "dmr radio software", not "fix bridge bug"; "home kubernetes cluster", not \
+subject, not the chore: "amateur radio software", not "fix bridge bug"; "home kubernetes cluster", not \
 "restart a pod". A one-off errand (an order, a bill, a support call, an appointment) gets a label \
-for that errand, like "gamestop order". Reuse a label from the known labels list whenever it fits, \
+for that errand, like "video game order". Reuse a label from the known labels list whenever it fits, \
 so the same subject always gets the same words. Skip his health, other people's private lives, \
 credentials and complaints about the agent itself; give an empty list when nothing fits.
 
@@ -244,8 +244,8 @@ each interest give: "ref" (the known id when it is the same subject, else empty)
 6 words), "labels" (the exact labels it covers, from the list), "folders" and "skills" (the exact \
 entries from those lists that belong to it, may be empty), "in_notes" (true when the notes mention \
 it) and "news": one line saying what kind of news would matter to him, concrete enough to search \
-for (for example "new DMRHub, MMDVM or AREDN firmware releases" or "new Re:Zero web novel \
-chapters"). Leave "news" empty for an errand or private work with no outside news to look for (an \
+for (for example "new firmware releases for a radio project" or "new chapters of a web \
+novel"). Leave "news" empty for an errand or private work with no outside news to look for (an \
 order, a case, an internal review). Keep every known interest that still fits, with its ref. Skip his health, other \
 people's private lives and credentials.
 

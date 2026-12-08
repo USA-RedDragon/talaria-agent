@@ -42,9 +42,9 @@ def home(tmp_path):
     home = tmp_path / "home"
     (home / "device").mkdir(parents=True)
     (home / "device" / "bindings.json").write_text(json.dumps({"version": 2, "bindings": {
-        "radio": {"device_id": "d1", "dir": "/home/j/Projects/dmrgo"}}}), encoding="utf-8")
+        "radio": {"device_id": "d1", "dir": "/home/j/Projects/meshgo"}}}), encoding="utf-8")
     _state_db(home / "state.db", [
-        ("radio", "local", "dmrgo", _days_ago(60), _days_ago(1), 0, 0, None, None),
+        ("radio", "local", "meshgo", _days_ago(60), _days_ago(1), 0, 0, None, None),
         ("radio2", "cli", "AREDN node", _days_ago(30), _days_ago(30), 1, 0, None, None),
         ("chore", "local", "gamestop", _days_ago(3), _days_ago(2), 0, 0, None, None),
         ("job", "cron", "a job run", _days_ago(3), _days_ago(2), 0, 0, None, None),
@@ -69,7 +69,7 @@ def test_corpus_samples_his_own_words_per_chat_and_week_with_bound_folders(home)
     by_chat = {c["session_id"]: c for c in corpus}
     assert sorted(by_chat) == ["chore", "radio", "radio2"]
     radio = by_chat["radio"]
-    assert radio["title"] == "dmrgo" and radio["folder"] == "/home/j/Projects/dmrgo"
+    assert radio["title"] == "meshgo" and radio["folder"] == "/home/j/Projects/meshgo"
     weeks = radio["weeks"]
     assert len(weeks) == 2
     assert [w["messages"] for w in weeks] == [2, 1]
@@ -97,7 +97,7 @@ def _fake_llm(tags=None, groups=None):
         return json.dumps({"interests": groups if groups is not None else [
             {"name": "DMR and ham radio software", "labels": ["dmr radio software",
              "aredn mesh networking"], "news": "DMR firmware and AREDN releases",
-             "folders": ["/home/j/Projects/dmrgo"]},
+             "folders": ["/home/j/Projects/meshgo"]},
             {"name": "GameStop order", "labels": ["gamestop order"], "news": "order status"}]})
     llm.calls = calls
     return llm
@@ -113,7 +113,7 @@ def test_discovery_tags_each_chat_week_once_and_reuses_the_cache(home):
     llm = _fake_llm()
     interests.discover_interests(store_dir, reader, home, llm, now=NOW)
     [first] = _tag_calls(llm)
-    assert "the IPSC bridge drops calls on slot 2" in first and "dmrgo" in first
+    assert "the IPSC bridge drops calls on slot 2" in first and "meshgo" in first
     assert "I fixed the bridge." not in first and "run the job" not in first
     state = interests.load_interests(store_dir)
     assert state["tags"]["radio"]["2026-W41"]["labels"] == ["dmr radio software"]
@@ -128,12 +128,12 @@ def _by_name(store_dir):
 def test_interests_are_weighted_by_weeks_and_chats_and_one_week_chores_are_tasks(home):
     store_dir = home / "companion"
     llm = _fake_llm()
-    priors = {"skills": [{"name": "rf-design", "uses": 4}], "notes": "Jacob is a ham (DMR)."}
+    priors = {"skills": [{"name": "rf-design", "uses": 4}], "notes": "Sam is a ham (DMR)."}
     interests.discover_interests(store_dir, companion.ChatReader(home / "state.db"), home, llm,
                                  now=NOW, priors=priors)
     group_prompt = llm.calls[-1]
-    assert "dmr radio software" in group_prompt and "/home/j/Projects/dmrgo" in group_prompt
-    assert "rf-design" in group_prompt and "Jacob is a ham" in group_prompt
+    assert "dmr radio software" in group_prompt and "/home/j/Projects/meshgo" in group_prompt
+    assert "rf-design" in group_prompt and "Sam is a ham" in group_prompt
     found = _by_name(store_dir)
     radio, chore = found["DMR and ham radio software"], found["GameStop order"]
     assert (radio["weeks"], radio["chats"], radio["status"]) == (3, 2, "active")
@@ -212,7 +212,7 @@ def test_open_loop_discovery_no_longer_asks_for_interests():
 
 def _active(store_dir, **extra):
     state = interests.load_interests(store_dir)
-    item = {"id": "i1", "name": "DMR radio", "news": "DMRHub and MMDVM releases",
+    item = {"id": "i1", "name": "DMR radio", "news": "MeshHub and MMDVM releases",
             "status": "active", "weight": 9.0, "labels": ["dmr"], "weeks": 6}
     item.update(extra)
     state["interests"]["i1"] = item
@@ -236,7 +236,7 @@ def test_gate_offers_active_interests_for_a_news_check_once_per_cooldown(tmp_pat
     interests.save_interests(store_dir, state)
     out = companion.gate(store_dir, now=_at(6, 10))
     assert _gate_json(out) is True
-    assert "DMRHub and MMDVM releases" in out and "GameStop order" not in out
+    assert "MeshHub and MMDVM releases" in out and "GameStop order" not in out
     assert _gate_json(companion.gate(store_dir, now=_at(7, 10))) is False
     assert _gate_json(companion.gate(store_dir, now=_at(9, 10, 1))) is True
 
@@ -244,9 +244,9 @@ def test_gate_offers_active_interests_for_a_news_check_once_per_cooldown(tmp_pat
 def test_gate_tells_the_check_what_was_already_sent_and_when_it_last_looked(tmp_path):
     store_dir = tmp_path / "companion"
     _active(store_dir, checked_at=_at(1, 9).isoformat(),
-            seen_urls=["https://github.com/x/dmrhub/releases/v1"])
+            seen_urls=["https://github.com/x/meshhub/releases/v1"])
     out = companion.gate(store_dir, now=_at(6, 10))
-    assert "https://github.com/x/dmrhub/releases/v1" in out
+    assert "https://github.com/x/meshhub/releases/v1" in out
     assert "2026-12-01" in out
 
 
@@ -255,7 +255,7 @@ def test_a_sent_interest_message_records_the_send_and_its_urls(tmp_path):
     _active(store_dir)
     out = tmp_path / "output" / "chk"
     out.mkdir(parents=True)
-    body = ("DMRHub v1.4 is out: https://github.com/x/dmrhub/releases/v1.4.\n\n"
+    body = ("MeshHub v1.4 is out: https://github.com/x/meshhub/releases/v1.4.\n\n"
             "Why: DMR radio, an interest from 6 weeks of chats [ref i1]")
     (out / "2026-12-06_12-00-07.md").write_text(
         f"# Cron Job: c\n\n## Prompt\n\np\n\n**Response Characters:** {len(body)}\n"
@@ -267,14 +267,14 @@ def test_a_sent_interest_message_records_the_send_and_its_urls(tmp_path):
     saved = companion.load_store(store_dir)
     assert [(s["item"], s.get("kind")) for s in saved["sends"]] == [("i1", "interest")]
     item = interests.load_interests(store_dir)["interests"]["i1"]
-    assert item["seen_urls"] == ["https://github.com/x/dmrhub/releases/v1.4"]
+    assert item["seen_urls"] == ["https://github.com/x/meshhub/releases/v1.4"]
     assert item["last_sent"].startswith("2026-12-06T12:00")
 
 
 def test_nightly_cli_runs_both_passes_with_priors_and_records_tokens(home, monkeypatch, capsys):
     from cron.scripts import companion as cli
     (home / "memories").mkdir()
-    (home / "memories" / "USER.md").write_text("Jacob is a ham radio operator.", encoding="utf-8")
+    (home / "memories" / "USER.md").write_text("Sam is a ham radio operator.", encoding="utf-8")
     (home / "skills").mkdir()
     (home / "skills" / ".usage.json").write_text(json.dumps({
         "rf-design": {"use_count": 9, "last_used_at": "2026-12-01T00:00:00+00:00"},
@@ -297,7 +297,7 @@ def test_nightly_cli_runs_both_passes_with_priors_and_records_tokens(home, monke
     assert capsys.readouterr().out == ""
     group_prompt = fake.calls[-1]
     assert "rf-design" in group_prompt and "never-used" not in group_prompt
-    assert "Jacob is a ham radio operator." in group_prompt
+    assert "Sam is a ham radio operator." in group_prompt
     store = companion.load_store(home / "companion")
     run = store["last_discovery"]
     assert run["tokens"]["input_tokens"] == 100 * run["tokens"]["calls"]
@@ -357,10 +357,10 @@ def _work_home(tmp_path):
     (home / "device").mkdir(parents=True)
     (home / "device" / "bindings.json").write_text(json.dumps({"version": 2, "bindings": {
         "tfe": {"device_id": "d1", "dir": "/home/j/work/terraform-enterprise"},
-        "radio": {"device_id": "d1", "dir": "/home/j/Projects/dmrgo"}}}), encoding="utf-8")
+        "radio": {"device_id": "d1", "dir": "/home/j/Projects/meshgo"}}}), encoding="utf-8")
     _state_db(home / "state.db", [
         ("tfe", "local", "ticket 4412", _days_ago(40), _days_ago(1), 0, 0, None, None),
-        ("radio", "local", "dmrgo", _days_ago(40), _days_ago(1), 0, 0, None, None),
+        ("radio", "local", "meshgo", _days_ago(40), _days_ago(1), 0, 0, None, None),
         ("tfe2", "local", "ticket 4413", _days_ago(40), _days_ago(1), 0, 0, None, None),
         ("radio2", "local", "mmdvm", _days_ago(40), _days_ago(1), 0, 0, None, None),
     ], [
@@ -478,7 +478,7 @@ def test_a_user_pin_keeps_name_news_and_kind_through_regrouping(tmp_path):
     home, store_dir, _ = _run_work(tmp_path)
     state = interests.load_interests(store_dir)
     dmr = next(i for i in state["interests"].values() if i["name"] == "DMR radio")
-    dmr["pinned"] = {"name": "DMR: a libretro-style radio stack", "news": "DMRHub releases",
+    dmr["pinned"] = {"name": "DMR: a libretro-style radio stack", "news": "MeshHub releases",
                      "kind": "work"}
     interests.save_interests(store_dir, state)
     regrouped = _fake_llm(tags=_WORK_TABLE, groups=[
@@ -489,7 +489,7 @@ def test_a_user_pin_keeps_name_news_and_kind_through_regrouping(tmp_path):
     assert '"pinned"' in regrouped.calls[-1] and "libretro-style" in regrouped.calls[-1]
     item = interests.load_interests(store_dir)["interests"][dmr["id"]]
     assert (item["name"], item["news"], item["kind"]) == (
-        "DMR: a libretro-style radio stack", "DMRHub releases", "work")
+        "DMR: a libretro-style radio stack", "MeshHub releases", "work")
     assert item["weight"] == round(item["raw_weight"] * 0.25, 2)
 
 
@@ -648,7 +648,7 @@ def test_repos_survive_a_machine_without_projects_or_gh(monkeypatch, tmp_path):
 def test_repo_signal_counts_only_his_own_commits_not_a_clone_of_someone_elses(tmp_path):
     import os
     import subprocess
-    repo = tmp_path / "Projects" / "esphome"
+    repo = tmp_path / "Projects" / "widgetproj"
     repo.mkdir(parents=True)
     base = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 

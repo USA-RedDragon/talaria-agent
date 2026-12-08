@@ -276,8 +276,8 @@ def _feed_item(store_dir, source, item_id, title):
 
 
 def test_a_world_feed_note_keeps_its_ref_and_counts_once(home, seeded, store_dir):
-    _feed_item(store_dir, "hn", "4211", "DMRHub 2.0 released")
-    note_id = companion_chat.deliver_note(home, "DMRHub 2.0 is out. [ref hn:4211]\nWhy: your interest", now=_at(5))
+    _feed_item(store_dir, "hn", "4211", "MeshHub 2.0 released")
+    note_id = companion_chat.deliver_note(home, "MeshHub 2.0 is out. [ref hn:4211]\nWhy: your interest", now=_at(5))
     note = companion.load_store(store_dir)["notes"][note_id]
     assert note["items"] == ["hn:4211"]
     sends = [s for s in companion.load_store(store_dir)["sends"] if s["item"] == "hn:4211"]
@@ -308,13 +308,13 @@ def test_a_digest_note_does_not_count_as_an_interruption(home, seeded, store_dir
 DIGEST = (
     "Morning digest — Mon Dec 07\n"
     "Overnight\n"
-    "- elbandi's PR #18 clears 71 -Wformat warnings. https://github.com/o/r/pull/18"
-    " [ref github:pr:esphome-component-meshtastic#18@2026-12-05T17]\n"
-    "- elbandi's PR #15 accepts node_info_interval. https://github.com/o/r/pull/15"
-    " [ref github:pr:esphome-component-meshtastic#15@2026-12-05T11]\n"
+    "- contrib's PR #18 clears 71 -Wformat warnings. https://github.com/o/r/pull/18"
+    " [ref github:pr:widget-component-mesh#18@2026-12-05T17]\n"
+    "- contrib's PR #15 accepts node_info_interval. https://github.com/o/r/pull/15"
+    " [ref github:pr:widget-component-mesh#15@2026-12-05T11]\n"
     "- A paper. [ref arxiv:2612.00001]\n")
-GH18, GH15 = ("github:pr:esphome-component-meshtastic#18@2026-12-05T17",
-              "github:pr:esphome-component-meshtastic#15@2026-12-05T11")
+GH18, GH15 = ("github:pr:widget-component-mesh#18@2026-12-05T17",
+              "github:pr:widget-component-mesh#15@2026-12-05T11")
 
 
 @pytest.fixture
