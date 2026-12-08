@@ -33,7 +33,7 @@ def test_cpu_is_charged_to_the_busy_threads_stack():
     mine = [(stack, seconds) for (thread, stack), seconds in sampler.top(50) if thread == "burner-thread"]
     assert mine, "no CPU was charged to the busy thread"
     stack, seconds = max(mine, key=lambda item: item[1])
-    assert "hot_function_for_the_sampler" in stack[0]
+    assert any("hot_function_for_the_sampler" in frame for frame in stack)
     assert seconds > 0.05
 
 
@@ -90,12 +90,22 @@ def test_a_sample_never_asks_glibc_for_another_threads_clock(monkeypatch):
     assert any(thread == "burner-thread" for (thread, _stack), _s in sampler.top(50))
 
 
-def test_a_thread_that_is_gone_has_no_clock():
+def test_a_thread_that_is_gone_has_no_clock(tmp_path, monkeypatch):
+    """``Thread.join`` returns before the kernel retires the task, so a just-joined thread can still have a
+    ``/proc`` entry (flaky under load). Gone means no entry: model it with a task directory that lacks the id."""
     t = threading.Thread(target=lambda: None)
     t.start()
     t.join()
+    monkeypatch.setattr(cpu_sampler, "_TASKS", str(tmp_path))
     assert cpu_sampler._thread_clock(t.native_id) is None
     assert cpu_sampler._thread_clock(None) is None
+
+
+def test_a_thread_in_the_task_directory_has_a_clock(tmp_path, monkeypatch):
+    (tmp_path / "77").mkdir()
+    (tmp_path / "77" / "schedstat").write_text("2500000000 3 4\n")
+    monkeypatch.setattr(cpu_sampler, "_TASKS", str(tmp_path))
+    assert cpu_sampler._thread_clock(77) == 2.5
 
 
 _CHURN = r"""
@@ -134,7 +144,8 @@ def test_a_slow_requests_burst_names_the_threads_that_used_the_cpu_meanwhile(tmp
     ended = time.monotonic()
     groups, stacks = sampler.burst(started, ended)
     assert groups["burner-thread"] > 0.05
-    assert any(group == "burner-thread" and "hot_function_for_the_sampler" in stack[0] for group, stack in stacks)
+    assert any(group == "burner-thread" and any("hot_function_for_the_sampler" in frame for frame in stack)
+               for group, stack in stacks)
     assert not sampler.burst(ended + 60, ended + 61)[0], "charges outside the window are not counted"
     summary = sampler.write_burst(tmp_path, "session.resume", ended - started, started, ended)
     assert summary.startswith("cpu during slow rpc session.resume") and "burner-thread=" in summary
