@@ -35,6 +35,7 @@ classifier:
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import json
@@ -46,7 +47,6 @@ import re
 import shlex
 import threading
 import time
-import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -2131,19 +2131,15 @@ def _check_not_truncated(stage: int, response: Any, system: str, user: str) -> N
 _TRUNCATED_RATIO = 0.6
 
 
-def _slot_pin() -> dict:
-    """``extra_body`` that pins this chat's reviews to one slot of a multi-slot llama-server
-    (``approvals.judge_slots`` = its ``--parallel``): the same chat always lands on the same slot, so its
-    reviews reuse that slot's cached prompt prefix and chats spread evenly instead of queueing behind one
-    another on whichever slot the server picks. Nothing when unset, invalid, or outside a chat."""
+def _judge_slots(served: Any) -> tuple[str, int] | None:
+    """(chat key, slot count) when reviews should be spread over a multi-slot self-hosted judge's slots
+    (``approvals.judge_slots`` = its ``--parallel``); None when unset, invalid, hosted, or outside a chat."""
     slots = _config().get("judge_slots")
-    if not isinstance(slots, int) or isinstance(slots, bool) or slots < 1:
-        return {}
+    if served is None or not isinstance(slots, int) or isinstance(slots, bool) or slots < 1:
+        return None
     from tools.approval_context import get_current_session_key
     key = get_current_session_key(default="")
-    if not key:
-        return {}
-    return {"extra_body": {"id_slot": zlib.crc32(key.encode("utf-8")) % slots}}
+    return (key, slots) if key else None
 
 
 def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
@@ -2158,12 +2154,15 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     served = _served_window(route)
     if served is not None:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
-    response = call_llm(
-        task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        reasoning_config=_verdict_reasoning(stage_of(max_tokens), _thinking()),
-        **(_slot_pin() if served is not None else {}), **route,
-    )
+    from tools.approval_judge_slots import claim
+    spread = _judge_slots(served)
+    with claim(*spread) if spread else contextlib.nullcontext() as slot:
+        response = call_llm(
+            task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            reasoning_config=_verdict_reasoning(stage_of(max_tokens), _thinking()),
+            **({"extra_body": {"id_slot": slot}} if slot is not None else {}), **route,
+        )
     if served is not None:  # hosted providers report cached prompt tokens apart, so only self-hosted is checked
         _check_not_truncated(stage, response, system, user)
     approval_judge_route.note_used(route)

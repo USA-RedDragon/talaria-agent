@@ -71,3 +71,31 @@ def test_hosted_judge_gets_no_slot(calls, monkeypatch):
 def test_a_bad_setting_means_no_pin(calls, monkeypatch, bad):
     _ask("chat-a", {"judge_slots": bad}, monkeypatch)
     assert "id_slot" not in (calls[0].get("extra_body") or {})
+
+
+def test_concurrent_reviews_of_one_chat_use_different_slots(calls, monkeypatch):
+    import threading
+    gate, lock = threading.Barrier(4), threading.Lock()
+    import agent.auxiliary_client as aux
+
+    def call_llm(**kwargs):
+        with lock:
+            calls.append(kwargs)
+        gate.wait(timeout=5)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))], usage=None)
+
+    monkeypatch.setattr(aux, "call_llm", call_llm)
+    monkeypatch.setattr(A, "_config", lambda: {"judge_slots": 8})
+    monkeypatch.setattr(A, "_served_window", lambda route: ("m", 24576))
+
+    def run():
+        token = set_current_session_key("chat-a")
+        try:
+            A._complete(1, "sys", "user", 16)
+        finally:
+            reset_current_session_key(token)
+
+    ts = [threading.Thread(target=run) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len({c["extra_body"]["id_slot"] for c in calls}) == 4
