@@ -69,6 +69,33 @@ _HOOK_TIMEOUT_SUPPRESSION_SECONDS = 60.0
 # Live workers a hung callback may accumulate before it is skipped outright (#105223 / #98382).
 _HOOK_MAX_ABANDONED_WORKERS = 3
 _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE = "pre_tool_call plugin callback timed out or is still running"
+# Hooks whose back-off and abandoned-worker cap are kept per payload field value: a guard that hangs
+# on one tool must not fail every other tool closed for the back-off window, in every session.
+_HOOK_SUPPRESSION_SCOPE_FIELDS: dict[str, tuple[str, ...]] = {"pre_tool_call": ("tool_name",)}
+
+
+def _callback_label(cb: Callable) -> str:
+    """``module.qualname`` of a callback, so a block names which plugin's hook was slow."""
+    name = getattr(cb, "__qualname__", None) or getattr(cb, "__name__", repr(cb))
+    module = getattr(cb, "__module__", "") or ""
+    return f"{module}.{name}" if module else name
+
+
+class _HookSkip:
+    """Why ``_run_hook_callback_bounded`` did not return a callback's result."""
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str = "") -> None:
+        self.reason = reason
+
+
+def _skip_block_message(hook_name: str, cb: Callable, kwargs: dict[str, Any], skip: "_HookSkip") -> str:
+    """Block message of a fail-closed hook that was skipped: the hook, the callback, the tool and why."""
+    tool = kwargs.get("tool_name")
+    subject = f" for {tool}" if isinstance(tool, str) and tool else ""
+    reason = skip.reason or "timed out or is still running"
+    return f"{hook_name} plugin callback {_callback_label(cb)} blocked this call{subject}: {reason}"
 
 # The one hook whose callback rewrites the reply the user would otherwise see streaming.
 STREAM_HOLDING_HOOK = "transform_llm_output"
@@ -207,7 +234,7 @@ class _QueuedPluginEvent:
 # ``plugins.hook_callback_timeout``. Shell hooks enforce their own subprocess timeout.
 _HOOK_CALLBACK_TIMEOUT_SECS = 30.0
 _MAX_HOOK_CALLBACK_TIMEOUT_SECS = 600.0
-_HOOK_SKIPPED = object()  # returned by _run_hook_callback_bounded on skip/timeout
+_HOOK_SKIPPED = _HookSkip()  # a reasonless skip; _run_hook_callback_bounded returns a _HookSkip with the reason
 
 
 def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional[str]:
@@ -330,11 +357,12 @@ class PluginDispatchMixin:
             try:
                 if use_timeout:
                     ret = self._run_hook_callback_bounded(hook_name, cb, kwargs, timeout)
-                    if ret is _HOOK_SKIPPED:
+                    if isinstance(ret, _HookSkip):
                         if failed is not None:
                             failed.append(cb)
                         if fail_closed:  # policy hook: fail closed with a block directive
-                            results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
+                            results.append({"action": "block",
+                                            "message": _skip_block_message(hook_name, cb, kwargs, ret)})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -382,17 +410,25 @@ class PluginDispatchMixin:
         callback_name = getattr(cb, "__name__", repr(cb))
         # Suppression is a fact about the CALLBACK — a hung one must keep its back-off —
         # so that key stays coarse. The gate must instead tell CONCURRENT CALLS apart.
-        suppression_key = (hook_name, id(cb))
-        gate_key = (*suppression_key, _hook_call_identity(kwargs, hook_name))
+        scope = tuple(kwargs.get(f) for f in _HOOK_SUPPRESSION_SCOPE_FIELDS.get(hook_name, ()))
+        suppression_key = (hook_name, id(cb), *scope)
+        gate_key = (hook_name, id(cb), _hook_call_identity(kwargs, hook_name))
+        label = _callback_label(cb) + (f" on {scope[0]}" if scope and scope[0] else "")
         token = object()
         with self._hook_timeout_lock:
             suppressed_until = self._hook_timeout_suppressed_until.get(suppression_key)
-            if (gate_key in self._hook_running_callbacks
-                    or (suppressed_until is not None and suppressed_until > time.monotonic())):
-                logger.warning(
-                    "Hook '%s' callback %s skipped after previous "
-                    "timeout or while still running", hook_name, callback_name)
-                return _HOOK_SKIPPED
+            now = time.monotonic()
+            if gate_key in self._hook_running_callbacks:
+                logger.warning("Hook '%s' callback %s skipped: this call's earlier run of it is still running",
+                               hook_name, label)
+                return _HookSkip(f"its run for this very call is still running (not finished after {timeout:g}s); "
+                                 "it was not started a second time")
+            if suppressed_until is not None and suppressed_until > now:
+                logger.warning("Hook '%s' callback %s skipped: backing off %.0fs after a timeout",
+                               hook_name, label, suppressed_until - now)
+                return _HookSkip(
+                    f"it timed out after {timeout:g}s on an earlier call and is backing off for another "
+                    f"{suppressed_until - now:.0f}s; calls to other tools are not affected")
             # Workers abandoned on timeout still hold threads. Once the suppression window has
             # passed, a fresh call id may start a new worker (a hung guard must not fail every
             # later tool call closed until restart, #105223), but only up to a small cap per
@@ -404,8 +440,9 @@ class PluginDispatchMixin:
                 logger.warning(
                     "Hook '%s' callback %s (%s) skipped: %d abandoned worker(s) still running — "
                     "the plugin is hung; fix or disable it (retried when a worker finishes)",
-                    hook_name, callback_name, getattr(cb, "__module__", "unknown plugin"), len(abandoned))
-                return _HOOK_SKIPPED
+                    hook_name, label, getattr(cb, "__module__", "unknown plugin"), len(abandoned))
+                return _HookSkip(f"{len(abandoned)} earlier worker(s) of it are still hung (each past {timeout:g}s); "
+                                 "retried when one finishes")
             if suppressed_until is not None:
                 self._hook_timeout_suppressed_until.pop(suppression_key, None)
             self._hook_running_callbacks[gate_key] = token
@@ -442,7 +479,7 @@ class PluginDispatchMixin:
             logger.warning(
                 "Hook '%s' callback %s worker failed to start: %s — skipping",
                 hook_name, callback_name, exc)
-            return _HOOK_SKIPPED
+            return _HookSkip(f"its worker thread could not be started ({exc})")
         if not done.wait(timeout=timeout):  # do not join — that would reintroduce the hang
             with self._hook_timeout_lock:
                 # See #6622.
@@ -454,8 +491,9 @@ class PluginDispatchMixin:
                 if self._hook_running_callbacks.get(gate_key) is token:
                     self._hook_abandoned.setdefault(suppression_key, set()).add(gate_key)
             logger.warning(
-                "Hook '%s' callback %s timed out after %gs — skipping", hook_name, callback_name, timeout)
-            return _HOOK_SKIPPED
+                "Hook '%s' callback %s timed out after %gs — skipping", hook_name, label, timeout)
+            return _HookSkip(f"it timed out after {timeout:g}s (did not finish, worker abandoned); this tool backs "
+                             f"off for {self._hook_timeout_suppression_seconds:g}s")
         if "exc" in failure:
             raise failure["exc"]
         return outcome.get("value")
@@ -664,7 +702,8 @@ class PluginDispatchMixin:
             except TimeoutError:
                 logger.warning("Hook '%s' callback %s timed out after %.0fs", hook_name, callback_name, timeout)
                 if fail_closed:  # policy hook: fail closed with a block directive
-                    results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
+                    results.append({"action": "block", "message": _skip_block_message(
+                        hook_name, cb, kwargs, _HookSkip(f"timed out after {timeout:g}s"))})
             except (Exception, SystemExit) as exc:
                 # Same isolation + failure contract as the sync path (#111922 warn-once, #109624
                 # a raising policy guard fails closed).
