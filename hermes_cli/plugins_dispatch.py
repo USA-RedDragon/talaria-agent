@@ -90,7 +90,7 @@ class _HookSkip:
         self.reason = reason
 
 
-def _skip_block_message(hook_name: str, cb: Callable, kwargs: dict[str, Any], skip: "_HookSkip") -> str:
+def _skip_block_message(hook_name: str, cb: Callable, kwargs: dict[str, Any], skip: _HookSkip) -> str:
     """Block message of a fail-closed hook that was skipped: the hook, the callback, the tool and why."""
     tool = kwargs.get("tool_name")
     subject = f" for {tool}" if isinstance(tool, str) and tool else ""
