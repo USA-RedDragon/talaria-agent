@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent import decision_ledger as dl
+from agent.harness_text import is_harness_quote
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +154,7 @@ def merge(ledger: dl.Ledger, session_id: str) -> dl.Ledger:
             dl.apply_op(ledger, {"op": "close", "id": rec.get("target", ""), "note": rec.get("quote", "")})
             continue
         quote = str(rec.get("quote") or "")
-        if not quote or dl._same_words(ledger, quote):
+        if not quote or is_harness_quote(quote) or dl._same_words(ledger, quote):
             continue
         fields = {"keep": rec["kind"], "via": "extractor"}
         fields.update({k: str(rec[k]) for k in ("at", "msg") if rec.get(k)})
@@ -201,7 +202,8 @@ def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, 
         if not isinstance(it, dict):
             continue
         kind, quote = str(it.get("kind") or "").strip().lower(), str(it.get("quote") or "").strip()
-        if kind not in KINDS or not quote_ok(quote, sources) or _complaint(quote) or quote in seen:
+        if (kind not in KINDS or not quote_ok(quote, sources) or _complaint(quote) or quote in seen
+                or is_harness_quote(quote)):
             continue
         rec: dict[str, Any] = {"kind": kind, "quote": quote}
         if kind == "revocation":

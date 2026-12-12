@@ -296,7 +296,7 @@ def user_messages_section(
     style: str = STYLE_STRUCTURED,
 ) -> str:
     """Section 6: the previous handoff's user messages unchanged plus the user's messages in *turns*."""
-    from agent.conversation_compression_scaffolding import user_authored_text
+    from agent.conversation_compression_scaffolding import user_authored_parts
 
     items = _user_items(previous_summary)
     dropped_note = re.search(r"^\((\d+) older user messages", previous_summary or "", re.MULTILINE)
@@ -308,13 +308,15 @@ def user_messages_section(
         if m.get("role") == "assistant" and _text(m.get("content")).strip():
             last_assistant = _text(m.get("content")).strip()
             continue
-        words = user_authored_text(m)
-        if words is None:
+        spoken = user_authored_parts(m)
+        if not spoken:
             continue
         q = last_assistant[-200:] if "?" in last_assistant[-400:] else ""
-        if len(words) > USER_MESSAGE_MAX_CHARS:
-            words = words[:USER_MESSAGE_MAX_CHARS] + " …(cut; the full text is in session_search)"
-        items.append((words, " ".join(q.split())))
+        for words in spoken:
+            if len(words) > USER_MESSAGE_MAX_CHARS:
+                words = words[:USER_MESSAGE_MAX_CHARS] + " …(cut; the full text is in session_search)"
+            items.append((words, " ".join(q.split())))
+            q = ""
         last_assistant = ""
 
     def render() -> str:
