@@ -123,7 +123,13 @@ def _leftovers_notice(agent) -> Optional[str]:
         turn = getattr(agent, "_current_turn_id", None)
         asked = getattr(agent, "_leftovers_asked", None)
         count = asked[1] + 1 if isinstance(asked, tuple) and asked[0] == turn else 1
-        agent._leftovers_asked = (turn, count)
+        seen = tuple(sorted((e.get("path"), repr(e.get("decision"))) for e in items))
+        if isinstance(asked, tuple) and asked[0] == turn and len(asked) > 2 and asked[2] == seen:
+            # one round brought no change: never loop; the turn ends and the items stay on the Leftovers page
+            logger.warning("leftovers: %s left %d item(s) unchanged after being asked; letting the turn end",
+                           created_paths.creator_id(agent), len(items))
+            return None
+        agent._leftovers_asked = (turn, count, seen)
         if count > 1:
             logger.warning("leftovers: %s answered without deciding %d item(s); asking again (%d)",
                            created_paths.creator_id(agent), len(items), count)

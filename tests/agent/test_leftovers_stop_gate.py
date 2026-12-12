@@ -60,22 +60,29 @@ def test_notice_lists_what_still_exists_and_never_decides_for_the_agent(work):
     assert messages[-2]["content"] == "done"
 
 
-def test_an_agent_that_ignores_the_list_is_asked_until_it_decides(work, caplog):
+def test_an_agent_that_ignores_the_list_is_asked_once_more_then_the_turn_ends(work, caplog):
     agent = _agent()
     (work / "wt").mkdir()
     cp.record(agent, [{"path": str(work / "wt"), "dir": True}], "terminal")
     messages = []
     with caplog.at_level("WARNING", logger="agent.turn_stop_gates"):
-        for attempt in (1, 2, 3, 4):
-            verdict = _stop(agent, messages)
-            assert verdict.continue_turn and verdict.final_response is None, attempt
-            text = messages[-1]["content"]
-            assert (f"request {attempt}" in text) == (attempt > 1), text
-            # the first request and every re-prompt are Hermes' words: a card, never the user's bubble
-            assert authorship_of(messages[-1]) == {"by": "hermes", "kind": "leftovers_gate"}, attempt
-    assert sum("asking again" in r.message for r in caplog.records) == 3
+        verdict = _stop(agent, messages)
+        assert verdict.continue_turn and verdict.final_response is None
+        assert authorship_of(messages[-1]) == {"by": "hermes", "kind": "leftovers_gate"}
+        # no change after the round: the gate never loops, the turn ends
+        verdict = _stop(agent, messages)
+        assert not verdict.continue_turn and verdict.final_response == "done"
+    assert sum("letting the turn end" in r.message for r in caplog.records) == 1
     entry = cp.load("chat-1")["entries"][0]
     assert "decision" not in entry and cp.pending(agent)
+
+
+def test_a_handed_over_item_ends_the_turn(work):
+    agent = _agent()
+    (work / "wt").mkdir()
+    cp.record(agent, [{"path": str(work / "wt"), "dir": True}], "terminal")
+    messages = []
+    assert _stop(agent, messages).continue_turn
     cp.decide(agent, [str(work / "wt")], "hand_over", "a worktree the user may still want")
     verdict = _stop(agent, messages)
     assert not verdict.continue_turn and verdict.final_response == "done"
@@ -297,8 +304,10 @@ def test_report_survives_several_gate_rounds_and_is_not_duplicated(work):
     cp.record(child, [{"path": str(work / "w"), "dir": True}], "terminal")
     messages = []
     assert _stop_with(child, messages, REPORT).continue_turn
+    (work / "w3").mkdir()  # something changed since the first round, so the gate asks again
+    cp.record(child, [{"path": str(work / "w3"), "dir": True}], "terminal")
     assert _stop_with(child, messages, "ok, I will decide now").continue_turn
-    cp.decide(child, [str(work / "w")], "hand_over", "worktree")
+    cp.decide(child, [str(work / "w"), str(work / "w3")], "hand_over", "worktree")
     last = _stop_with(child, messages, "Handed over the worktree.")
     assert last.final_response == REPORT + "\n\nok, I will decide now\n\nHanded over the worktree."
     # a final answer that already contains the report is not doubled
@@ -340,3 +349,29 @@ def test_a_new_turn_forgets_the_held_report(work):
     child._current_turn_id = "turn-2"
     cp.decide(child, [str(work / "t")], "hand_over", "worktree")
     assert _stop_with(child, [], "Next turn answer.").final_response == "Next turn answer."
+
+
+def test_handover_with_a_deferring_reason_is_final_and_never_listed_again(work):
+    child = _agent("sa-0-loop")
+    child._current_task_id = "sa-0-loop"
+    root = _agent()
+    (work / "fig").mkdir()
+    cp.record(child, [{"path": str(work / "fig"), "dir": True}], "terminal")
+    for _ in range(3):  # the same hand-over again is a no-op
+        assert cp.decide(child, [str(work / "fig")], "hand_over", "figures; the user may look until Friday")["ok"]
+    assert not cp.pending(child)
+    assert not _stop(child, []).continue_turn
+    data = cp.load("chat-1")
+    data["finished"] = ["sa-0-loop"]
+    cp._save("chat-1", data)
+    assert not cp.pending(root)
+    assert not _stop(root, []).continue_turn
+
+
+def test_keep_naming_the_work_product_is_accepted(work):
+    agent = _agent()
+    (work / "out").mkdir()
+    cp.record(agent, [{"path": str(work / "out"), "dir": True}], "terminal")
+    assert not cp.decide(agent, [str(work / "out")], "keep", "needed until Friday")["ok"]
+    assert cp.decide(agent, [str(work / "out")], "keep", "the work product, used until Friday")["ok"]
+    assert not cp.pending(agent)

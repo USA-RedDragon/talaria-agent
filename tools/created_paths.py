@@ -449,12 +449,24 @@ def temporary_reason(reason: Any) -> bool:
     return isinstance(reason, str) and bool(_TEMPORARY.search(reason))
 
 
+_WORK_PRODUCT = re.compile(r"\b(work product|deliverable|the (?:requested|asked[- ]for) (?:output|result|file)s?)\b",
+                           re.IGNORECASE)
+
+
+def _work_product(reason: Any) -> bool:
+    """A keep whose reason names the item as the work product: for good, whatever else the reason says."""
+    return isinstance(reason, str) and bool(_WORK_PRODUCT.search(reason))
+
+
 def settled(e: dict) -> bool:
     """The agent decided on the entry: deleted it, kept it for good with a reason, or handed it to the user."""
     d = e.get("decision")
     if not isinstance(d, dict):
         return False
-    return not (d.get("action") == "keep" and temporary_reason(d.get("reason")))
+    if d.get("handed_over"):
+        return True  # a hand-over is final, whatever its reason says
+    return not (d.get("action") == "keep" and temporary_reason(d.get("reason"))
+                and not _work_product(d.get("reason")))
 
 
 def _covered(e: dict, data: dict) -> bool:
@@ -537,12 +549,12 @@ def _revisit(e: dict, data: dict, me: str, finished: set) -> bool:
     to its parent when it finishes), or a keep that is a day old. The user's own keep and a hand-over to the user
     are left alone."""
     d = e.get("decision")
-    if not isinstance(d, dict) or e.get("user") == "keep":
+    if not isinstance(d, dict) or e.get("user") == "keep" or d.get("handed_over"):
         return False
     by = str(d.get("by") or "")
     if by and by != me and by in finished and me in lineage(data, by):
         return True
-    if d.get("action") != "keep" or d.get("handed_over"):
+    if d.get("action") != "keep":
         return False
     try:
         return time.time() - float(d.get("time") or 0) >= STALE_KEEP_S
@@ -627,7 +639,7 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
     """Mark the chat's entries for ``paths`` kept or handed to the user, with ``reason``."""
     if action not in _DECISIONS:
         return {"ok": False, "error": f"unknown decision {action!r}"}
-    if action == "keep" and temporary_reason(reason):
+    if action == "keep" and temporary_reason(reason) and not _work_product(reason):
         return {"ok": False, "error": "a keep must be for good: if you still need the path, keep working and delete it "
                                       "when you are done; otherwise hand it to the user with a reason"}
     key = chat_key(agent)
@@ -642,6 +654,11 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         data = load(key)
         for e in data["entries"]:
             if e.get("path") in wanted and e.get("exists", True) and in_lane(data, e, me):
+                old, text = e.get("decision"), (reason or "").strip()[:300]
+                if (isinstance(old, dict) and old.get("by") == me and old.get("reason") == text
+                        and bool(old.get("handed_over")) == (action == "hand_over")):
+                    done.append(e["path"])  # the same decision again: nothing changes
+                    continue
                 e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
                                  "time": time.time()}
                 if action == "hand_over":
@@ -1488,7 +1505,7 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
         if what == "terminal" and e.get("command"):
             what = (e["command"].split("\n", 1)[0])[:60]
         d = e.get("decision") if isinstance(e.get("decision"), dict) else None
-        if d and temporary_reason(d.get("reason")):
+        if d and temporary_reason(d.get("reason")) and not d.get("handed_over") and not _work_product(d.get("reason")):
             what += f'; you kept it "{d.get("reason")}", which is not a decision now that you are done'
         elif d:
             dby = str(d.get("by") or "")
