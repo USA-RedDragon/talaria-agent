@@ -73,7 +73,6 @@ def _tick():
 
     def start(record, unit, message):
         started.append(record["subagent_id"])
-        return None
     tick(start, capacity=3)
     return started
 
@@ -90,7 +89,7 @@ def test_boot_scan_leaves_an_adopted_unit_to_the_relay_while_its_owner_lives(tmp
 
 
 def test_a_relay_that_finished_the_child_means_no_boot_resume(tmp_path):
-    parent, sid, unit = _handed_over_child(tmp_path)
+    _parent, sid, unit = _handed_over_child(tmp_path)
     conn = _store()  # the relay's run started and finished the child: its row is completed, the unit done
     with conn:
         conn.execute("UPDATE resumable_subagents SET state='completed', pinned=0 WHERE subagent_id=?", (sid,))
@@ -100,7 +99,7 @@ def test_a_relay_that_finished_the_child_means_no_boot_resume(tmp_path):
 
 
 def test_a_relay_that_died_before_starting_the_child_resumes_it_on_boot_exactly_once(tmp_path):
-    parent, sid, unit = _handed_over_child(tmp_path)
+    _parent, sid, unit = _handed_over_child(tmp_path)
     _unit_state("running", _dead_pid())(unit)  # adopted by a gateway that has since died
     first = _tick()
     assert first == [sid]
