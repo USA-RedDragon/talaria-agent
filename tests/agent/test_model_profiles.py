@@ -146,3 +146,18 @@ def test_subagent_routes_follow_the_profile_and_providers():
     with pytest.raises(ValueError, match="fallback"):
         _check_family_boundary(0, kimi, tr(kimi, [POOL]), chat(KIMI))
     _check_family_boundary(0, haiku, tr(haiku), chat(POOL))            # Default chat: every route
+
+
+def test_nothing_is_hard_blocked_a_listed_route_is_valid_and_widens_the_fence(_cfg):
+    cfg = {**CFG, "model_profiles": [{"name": "Mine", "match": {"providers": ["deepinfra"]},
+                                      "settings": {"fence": True, "subagent_routes": ["kimi", "haiku"]}}]}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        from tools.delegate_tool_routes import _check_family_boundary
+        haiku = {"provider": "claude-pool", "model": "claude-haiku-5-5", "label": "haiku"}
+        _check_family_boundary(0, haiku, SimpleNamespace(creds=dict(haiku), routing_cfg={}), chat(KIMI))   # the user chose it
+        assert mp.route_allowed("claude-pool", chat=chat(KIMI))
+        assert not mp.route_allowed("claude-credits", chat=chat(KIMI))                                      # never chosen
+        # a chat's own override adds a route without touching the profile
+        over = chat(KIMI, profile_overrides={"subagent_routes": ["flash"]})
+        assert mp.subagent_route_allowed("kimi", "deepinfra", over) is None      # the profile's list plus the override
+        assert mp.subagent_route_allowed("flash", "deepinfra", over) is None

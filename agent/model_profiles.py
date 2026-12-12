@@ -94,6 +94,8 @@ def settings(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]]
     for key, value in over.items():
         if key == "auxiliary" and isinstance(value, Mapping):
             base["auxiliary"] = {**(base.get("auxiliary") or {}), **{t: dict(r) for t, r in value.items()}}
+        elif key in ("subagent_routes", "allowed_providers"):
+            base[key] = _names(base.get(key)) + [n for n in _names(value) if n not in _names(base.get(key))]
         else:
             base[key] = copy.deepcopy(value)
     base["_name"] = profile.get("name")
