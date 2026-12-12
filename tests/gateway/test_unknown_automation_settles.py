@@ -97,6 +97,17 @@ async def _person_head(authority, actor, ref):
     return receipt.admission_id
 
 
+def _viewer_injected_head(kind):
+    """A viewer's own submit (``prompt.submit`` ``injected_kind``): a person's principal, but the text is
+    Hermes' (a goal continuation the viewer's judge wrote, another agent's message, a subagent result, a
+    process notice): committed as ``display_v1.injected``, never typed by anyone."""
+    async def admit(authority, actor, ref):
+        receipt = await authority.submit(actor, Submission(
+            'head', ref, {'text': 'HEAD', 'injected_kind': kind}, 'queue'))
+        return receipt.admission_id
+    return admit
+
+
 def _statuses(db):
     return {r.admission_id: (r.status, r.outcome) for r in db.admissions.list(session_id='s', pending_only=False)}
 
@@ -120,6 +131,23 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
         messages = transcript_rows(authority.persistence, 's')
         notices = [m for m in messages if m.get('display_kind') == 'failed_turn']
         assert notices and 'automat' in notices[0]['content'].lower(), messages
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['goal', 'agent_message', 'subagent_result', 'process_notice', 'wake', 'cron'])
+async def test_unknown_viewer_submitted_machine_turn_settles_and_never_holds_the_fifo(tmp_path, monkeypatch, kind):
+    executed = []
+    store, authority, head_id, follower_id = await _lost_head_then_restart(
+        tmp_path, monkeypatch, executed, _viewer_injected_head(kind))
+    try:
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
+        authority._schedule(SessionRef('p', 's'))
+        live = authority.sessions['s']
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert executed == ['FOLLOWER']
+        assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
     finally:
         store.close_all_db_handles()
 

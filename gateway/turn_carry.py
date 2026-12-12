@@ -249,6 +249,7 @@ def _platform(turn) -> str:
 # agent (an API request, a message), so it is not among the turns yet. It is carried with them once it has its
 # agent; it used to read as a managed worker's turn, and the whole restart fell back to the single handover.
 STARTING = "a turn is still starting"
+PREVIOUS_CARRIER = "the previous restart is still carrying its turns"
 # How long a restart waits for such turns.
 STARTING_TURN_WAIT_S = 5.0
 
@@ -279,6 +280,12 @@ def _ineligible(runner, turns) -> str | None:
     from gateway.session_authorities import all_authorities
     if len(all_authorities(runner)) != 1:
         return "the gateway serves several profiles"
+    # The previous carrier holds the lock until it exits, and the lock is how the next gateway tells its claims
+    # from lost ones: a second carrier cannot take it. Waiting on it froze the event loop until the shutdown
+    # watchdog killed this gateway, and the turn it had just resumed was lost. These turns hand over the 0131 way.
+    from gateway.run import get_hermes_home
+    if carrier_alive(get_hermes_home()):
+        return PREVIOUS_CARRIER
     starting, workers = _other_turns(runner, turns)
     if workers:
         return "a turn runs in a managed worker"
@@ -549,7 +556,8 @@ async def _record(carry) -> None:
     from gateway.session_persistence import authority_persistence
     path = lock_path(carry.home)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)  # held until this process exits
+    # Never blocks the loop: ``_ineligible`` refused the carry while another carrier held it.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held until this process exits
     carry.lock_fd = fd
     (Path(carry.home) / RELAY_DIR).mkdir(mode=0o700, exist_ok=True)
     for path in (events_path(carry.home, carry.epoch), control_path(carry.home, carry.epoch)):

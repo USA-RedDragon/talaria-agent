@@ -4,7 +4,8 @@ A turn lost across an owner restart is fenced ``unknown`` and pauses its session
 only the person who sent it knows whether to resend it. An automation delivery has no such person:
 a cron run (``CRON_PRINCIPAL_ID``), a process completion or heartbeat (``automation:<route>``,
 ``local_automation_v1``, a native envelope's ``automation`` block) or a webhook delivery
-(``webhook_delivery``) or a Kanban card attempt (``kanban_card_v1``, set by the dispatcher). Pausing on it stalls every message queued behind it until an operator
+(``webhook_delivery``), a viewer's submit of text Hermes wrote (``display_v1.injected``: a goal
+continuation, an agent message, a subagent result, a process notice) or a Kanban card attempt (``kanban_card_v1``, set by the dispatcher). Pausing on it stalls every message queued behind it until an operator
 notices (a Bot Chat sat ten hours behind one).
 
 Such a row settles through the same fenced resolution a person's Discard uses
@@ -30,8 +31,12 @@ def is_unattended(row) -> bool:
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
     # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.
+    # A viewer's own submit of text the person did not type (``injected_kind``, committed as
+    # ``display_v1.injected``): the goal continuation its judge wrote, another agent's message, a subagent
+    # result, a process notice. Hermes wrote it, so no person can be asked to resend it either.
+    injected = (payload.get('display_v1') or {}).get('injected')
     return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
-            or 'automation' in native or 'webhook_delivery' in native)
+            or 'automation' in native or 'webhook_delivery' in native or bool(injected))
 
 
 def _unattended_unknown(records):
