@@ -614,11 +614,12 @@ class TestWireInvariant:
     @staticmethod
     def _stored_multimodal_turn(wire_env):
         from run_agent import AIAgent
+        from session_rules.authorship import typed
         make_agent, handler, db, sid = wire_env
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         with patch.object(AIAgent, "_model_supports_vision", return_value=True):
             make_agent().run_conversation([{"type": "text", "text": "what is this"}, image],
-                                          conversation_history=[], task_id="t1")
+                                          conversation_history=[], task_id="t1", user_authorship=typed())
         assert "display_metadata" not in _user_messages(_chat_requests(handler)[0])[0]  # never on the wire
         history = conversation(db, sid)
         assert "PLUGIN-CTX" in history[0]["content"]  # flattened into the stored row with the ask

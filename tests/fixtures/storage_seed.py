@@ -37,7 +37,17 @@ def seed_messages(store, session_id, *messages):
     """Append each message dict in order, one row each, through ``messages.append``. A dict carries the live message
     keys ``NewMessage.from_live`` reads (``role``, ``content``, ``tool_calls``, ``_compressed_summary``...). Returns the
     row ids."""
-    return [store.messages.append(session_id, NewMessage.from_live(message)) for message in messages]
+    return [store.messages.append(session_id, NewMessage.from_live(_as_typed(message))) for message in messages]
+
+
+def _as_typed(message):
+    """A seeded user row with no authorship is a person's own words, as the conversation a test seeds is. The
+    store would otherwise record it as Hermes' (``unattributed``) and the compaction readers would skip it. A test
+    of an unattributed row passes ``display_metadata`` with an authorship of its own."""
+    if message.get("role") != "user":
+        return message
+    from session_rules.authorship import stamp_missing, typed
+    return stamp_missing(dict(message), typed())
 
 
 def settle_claim(store, claimed, outcome="completed", result=None):
