@@ -420,6 +420,36 @@ def _session_workspace(runner, source):
 
 
 async def execute_command(connection, ref, params, *, dispatch=False):
+    """Run the command; what it answered is stored as a display-only row, so a reload shows both.
+
+    The line the person typed and its output (a ``send`` directive's notice) become one row where they
+    happened (gateway/session_display_rows.py); the directive then says so (``recorded``), and the
+    client that submits the prompt marks that turn's own row hidden, so the command shows once.
+    A refusal, an error and a prompt with no notice leave no row."""
+    result = await _execute_command(connection, ref, params, dispatch=dispatch)
+    if not isinstance(result, dict) or result.get('type') not in ('exec', 'send'):
+        return result
+    output = result.get('output') if result['type'] == 'exec' else result.get('notice')
+    typed = result.get('display') if result['type'] == 'send' else None
+    if not isinstance(output, str) or not output.strip():
+        return result
+    line = typed or _typed_line(params, dispatch)
+    from gateway.session_display_rows import record_command
+    if line and await record_command(connection.authority, ref.session_id, line, output) and result['type'] == 'send':
+        return {**result, 'recorded': True}
+    return result
+
+
+def _typed_line(params, dispatch):
+    """The command line as typed: ``/name arg``."""
+    if dispatch:
+        name, arg = str(params.get('name') or '').strip().lstrip('/'), str(params.get('arg') or '').strip()
+        return ('/' + name + (' ' + arg if arg else '')) if name else ''
+    line = str(params.get('command') or '').strip()
+    return line if line.startswith('/') or not line else '/' + line
+
+
+async def _execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
     name, arg = _parse(params, dispatch)

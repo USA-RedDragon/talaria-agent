@@ -269,6 +269,9 @@ class GatewayGoalsMixin:
             if live is not None:
                 live.event_stream.publish(source.chat_id, {"kind": "goal", "text": message},
                                           event_type="status.update")
+                # The verdict stays where it was given: a reload shows it too.
+                from gateway.session_display_rows import record_notice
+                await record_notice(authority, source.chat_id, message)
             return
         adapter = self._goal_notice_adapter(source)
         if not adapter:

@@ -998,7 +998,18 @@ class AuthorityConnection:
         child = result.get('branched_session_id') if isinstance(result, dict) else None
         if child and child not in self.subscriptions:
             await self.resume(SessionRef(ref.profile_id, child), {})
+        if params.get('operation') == 'compress' and isinstance(result, dict):
+            await self._record_compress(ref, params, result)
         return result
+
+    async def _record_compress(self, ref, params, result):
+        """``/compress`` and its report as a display-only row, where the viewers saw them (no other row
+        keeps a compress that changed nothing, or a preview)."""
+        from gateway.session_display_rows import compress_report, record_command
+        report = compress_report(result)
+        focus = ((params.get('payload') or {}).get('focus') or '').strip()
+        if report:
+            await record_command(self.authority, ref.session_id, '/compress' + (' ' + focus if focus else ''), report)
 
     async def receipt(self, ref, params):
         receipt = await self.authority.receipt(self.actor, ref, params.get('admission_id'))

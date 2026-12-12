@@ -317,6 +317,7 @@ class SlashExecResult(Result):
     message: str | None = None
     notice: str | None = None
     display: str | None = None
+    recorded: bool | None = None
     name: str | None = None
     status: str | None = None
 

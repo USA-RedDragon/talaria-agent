@@ -45514,6 +45514,18 @@
             "default": null,
             "title": "Display"
           },
+          "recorded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recorded"
+          },
           "name": {
             "anyOf": [
               {

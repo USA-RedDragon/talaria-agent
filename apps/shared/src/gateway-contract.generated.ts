@@ -4138,6 +4138,7 @@ export interface SlashExecResult {
   message?: string | null
   notice?: string | null
   display?: string | null
+  recorded?: boolean | null
   name?: string | null
   status?: string | null
 }
