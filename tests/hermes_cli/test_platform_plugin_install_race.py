@@ -266,6 +266,28 @@ def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_rep
     assert "fluxer-platform" in pending
 
 
+def test_a_catalog_platform_keyed_by_a_model_providers_key_is_not_reported(tmp_path, monkeypatch):
+    """``deepinfra-sandbox`` requires ``DEEPINFRA_API_KEY``, the DeepInfra chat provider's own key: setting it
+    for chat must not make every gateway start warn that the sandbox plugin is missing."""
+    import hermes_cli.plugin_catalog as catalog
+    from hermes_cli import catalog_platforms
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".env").write_text("DEEPINFRA_API_KEY=k\nFLUXER_BOT_TOKEN=c\n", encoding="utf-8")
+    for name in ("DEEPINFRA_API_KEY", "FLUXER_BOT_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(catalog, "fetch_live_catalog", lambda **kwargs: None)
+    names = {entry.name for entry in catalog.load_catalog()}
+    assert {"deepinfra-sandbox", "fluxer-platform"} <= names
+
+    pending = {entry.name for entry in catalog_platforms.pending_entries(home)}
+
+    assert "deepinfra-sandbox" not in pending
+    assert "fluxer-platform" in pending
+
+
 def test_a_tree_a_refused_enable_left_is_owed_and_the_next_start_enables_it(standin, monkeypatch):
     """An enable that lost to other writers of the plugin selection leaves the plugin on disk but disabled:
     that tree used to count as installed, so no later start ever enabled it."""

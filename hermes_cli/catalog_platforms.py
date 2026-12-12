@@ -52,6 +52,14 @@ def _served_env(home: Path) -> set[str]:
             name = item.get("name") if isinstance(item, dict) else item
             if isinstance(name, str):
                 served.add(name)
+    # A model provider's key (DEEPINFRA_API_KEY) is set for chat, not as a request for a same-keyed
+    # platform plugin (deepinfra-sandbox): naming it on every start flashed a key warning at the user.
+    try:
+        from providers import list_providers
+        for profile in list_providers():
+            served.update(n for n in profile.env_vars if isinstance(n, str))
+    except Exception:  # health: allow BLE001 -- a provider listing failure only brings the old notice back
+        logger.debug("provider env listing failed", exc_info=True)
     return served
 
 
