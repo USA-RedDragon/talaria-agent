@@ -159,6 +159,11 @@ class DelegationRoute:
     result: Optional[JsonValue]
     dispatched_at: float
     updated_at: float
+    # The unit's own state and owner (None when a store does not report them): ``handed_off`` / ``running`` under a
+    # live owner means a restart handoff relay holds its children, so the boot scan leaves them to it.
+    state: Optional[str] = None
+    owner_pid: Optional[int] = None
+    owner_started_at: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)

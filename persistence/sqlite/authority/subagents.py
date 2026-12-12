@@ -286,17 +286,20 @@ class SubagentLedgerVerbs:
     def get_delegation_route(self, *, delegation_id: DelegationId) -> Optional[DelegationRoute]:
         def read(conn):
             return conn.execute("SELECT origin_session, origin_ui_session_id, parent_session_id, origin_session_id, "
-                                "task_json, result_json, dispatched_at, updated_at FROM async_delegations "
+                                "task_json, result_json, dispatched_at, updated_at, state, owner_pid, owner_started_at "
+                                "FROM async_delegations "
                                 "WHERE delegation_id=?", (str(delegation_id),)).fetchone()
         got = self._subagent_read(read)
         if got is None:
             return None
-        origin, origin_ui, parent, origin_sid, task_json, result_json, dispatched_at, updated_at = tuple(got)
+        (origin, origin_ui, parent, origin_sid, task_json, result_json, dispatched_at, updated_at, state, owner_pid,
+         owner_started_at) = tuple(got)
         return DelegationRoute(delegation_id=DelegationId(str(delegation_id)), origin_session=origin,
                                origin_ui_session_id=origin_ui, parent_session_id=parent,
                                origin_session_id=origin_sid or "", task=json.loads(task_json) if task_json else None,
                                result=json.loads(result_json) if result_json else None,
-                               dispatched_at=dispatched_at, updated_at=updated_at)
+                               dispatched_at=dispatched_at, updated_at=updated_at, state=state, owner_pid=owner_pid,
+                               owner_started_at=owner_started_at)
 
     # ── run records ──────────────────────────────────────────────────────
 

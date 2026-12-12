@@ -239,7 +239,8 @@ def _route_row(route: Any) -> Optional[dict[str, Any]]:
             "parent_session_id": route.parent_session_id, "origin_session_id": route.origin_session_id,
             "task": route.task if isinstance(route.task, dict) else {},
             "result": route.result if isinstance(route.result, dict) else {},
-            "dispatched_at": route.dispatched_at, "updated_at": route.updated_at}
+            "dispatched_at": route.dispatched_at, "updated_at": route.updated_at, "state": route.state,
+            "owner_pid": route.owner_pid, "owner_started_at": route.owner_started_at}
 
 
 # ── verdicts ───────────────────────────────────────────────────────────────
@@ -256,6 +257,22 @@ def _due(record: dict[str, Any], now: float) -> bool:
     from tools.delegate_tool_resumable import _owner_identity
     me = _owner_identity()
     return (record.get("owner_pid"), record.get("owner_started_at")) != (me["owner_pid"], me["owner_started_at"])
+
+
+def _relay_holds(unit: dict[str, Any]) -> bool:
+    """Whether a restart handoff relay still holds this child's unit: ``handed_off`` (no gateway adopted it yet) or
+    ``running`` under a live owner (its relay rebuilds and starts the child itself). The scan then leaves the child
+    to the relay, or two runs of one conversation would race. A unit that ended, or whose owner died, no longer
+    holds it: a child the relay never started (its row still the dead gateway's ``resumable`` one) resumes here, once
+    (:func:`_claim`). A child the relay did run has its own newer row state and is no candidate at all."""
+    state = unit.get("state")
+    if state == "handed_off":
+        return True
+    if state != "running":
+        return False
+    from tools.async_delegation import _owner_liveness
+    alive = _owner_liveness()
+    return alive is None or bool(alive(unit.get("owner_pid"), unit.get("owner_started_at")))
 
 
 def _blocked(record: dict[str, Any]) -> Optional[str]:
@@ -381,6 +398,8 @@ def _verdict(record: dict[str, Any], now: float) -> tuple[str, Any]:
     unit = _unit_row(record.get("unit_id"))
     if unit is None or not unit.get("parent_session_id"):
         return "never", "no background completion route (a nested or joined child)"
+    if record.get("resume_mode") == AUTO_ON_BOOT and _relay_holds(unit):
+        return "wait", None
     if reason := _write(lambda ledger: superseded_reason(ledger, str(unit["parent_session_id"]))):
         return "supersede", reason
     return "run", unit
