@@ -21,7 +21,7 @@ from agent.conversation_compression_scaffolding import (
     is_user_role_scaffolding, typed_user_words, user_authored_text,
 )
 from tests.agent.test_seamless_compaction import (
-    COMPRESSION, SID, SUMMARY, _agent, _archive, _long_task, db, summarizer, window,  # noqa: F401
+    COMPRESSION, SID, SUMMARY, _agent, _archive, _long_task, db, summarizer, window,
 )
 from tests.fixtures.legacy_seed import append_message
 from tests.fixtures.storage_read import conversation

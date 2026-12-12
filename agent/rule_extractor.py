@@ -218,7 +218,7 @@ def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, 
     return out
 
 
-from agent import model_profiles as _mp  # noqa: E402
+from agent import model_profiles as _mp
 from agent.model_profiles import bind_chat
 
 

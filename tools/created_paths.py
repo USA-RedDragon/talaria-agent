@@ -1108,7 +1108,7 @@ def _clone_target(prog: str, rest: list[str], cwd: Optional[str], out: dict) -> 
     return True
 
 
-_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _PATHY_VALUE = re.compile(r"^(?:/|~/|\$HOME/|\$\{HOME\}/)")
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
