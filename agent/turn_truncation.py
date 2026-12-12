@@ -791,6 +791,10 @@ def handle_content_policy_refusal(
 
     agent._flush_status_buffer()
     agent._emit_diagnostic_status("⚠️ The model declined to respond to this request (safety refusal).")
+    from agent.agent_init_session import agent_interface
+    from agent.display_rows import record_lifecycle_notice
+    if (_notice_store := agent_interface(agent)) is not None:
+        record_lifecycle_notice(_notice_store.messages, agent.session_id, "The model declined to respond to this request (safety refusal).")
     _refusal_response = "⚠️ " + content_policy_copy(
         label=provider_label_for(agent.provider),
         summary=_refusal_text or "the model returned no explanation",

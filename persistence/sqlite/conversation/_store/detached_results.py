@@ -60,3 +60,25 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
         return msg_id
 
     return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+
+
+def append_display_only(holder: StoreHolder, session_id: str, content: str, display_kind: str, metadata: dict[str, Any],
+                        kind: str = NOTE) -> int:
+    """Record a line the person saw (a slash command, its output, a lifecycle notice) as a ``user`` row the model never
+    reads: written ``active = 0, compacted = 1``, the way a safety-refused turn is kept on screen. It takes its display
+    slot from its own id, so it sits where it was written. No counter moves and no turn lease refuses it: it is not
+    part of the conversation."""
+    from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL
+    msg = {"content": content, "display_kind": display_kind, "display_metadata": dict(metadata)}
+    stamp_missing(msg, injected(kind))
+    settle(msg, fresh=True)
+    stamp_message_uid(msg)
+    row = _message_row_params(holder, session_id, "user", msg, None, time.time(), keep_reasoning=False)
+
+    def _do(conn):
+        _check_transcript_write_guards(holder, conn, session_id, None)
+        msg_id = conn.execute(_INSERT_MESSAGE_SQL, row).lastrowid
+        conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE id = ?", (msg_id,))
+        return msg_id
+
+    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)

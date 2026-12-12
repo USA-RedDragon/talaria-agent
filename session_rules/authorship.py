@@ -57,12 +57,14 @@ HIDDEN = "hidden"
 TOOL_RESULT = "tool_result"
 MIRROR = "mirror"
 UNATTRIBUTED = "unattributed"
+SLASH_COMMAND = "slash_command"
+LIFECYCLE_NOTICE = "lifecycle_notice"
 
 KINDS = frozenset({
     PROCESS_NOTICE, BATCH_HEADER, SUBAGENT_RESULT, SUBAGENT_TASK, AGENT_MESSAGE, CRON, NOTE, SKILL, NUDGE,
     COMPACTION, MODEL_SWITCH, PERSONALITY_SWITCH, AUTO_CONTINUE, FAILED_TURN, HEARTBEAT, GOAL, KANBAN, WAKE,
     PLUGIN, IMPORTED, HIDDEN, TOOL_RESULT, MIRROR, UNATTRIBUTED, LEFTOVERS_REVIEW,
-    LEFTOVERS_GATE,
+    LEFTOVERS_GATE, SLASH_COMMAND, LIFECYCLE_NOTICE,
 })
 
 # Display kinds of rows whose words the user typed (Hermes wraps or expands them; the row keeps them).
@@ -77,6 +79,8 @@ _DISPLAY_KIND_TO_KIND = {
     "failed_turn": FAILED_TURN,
     "tool_result": TOOL_RESULT,
     "hidden": HIDDEN,
+    "slash_command": SLASH_COMMAND,
+    "lifecycle_notice": LIFECYCLE_NOTICE,
 }
 
 

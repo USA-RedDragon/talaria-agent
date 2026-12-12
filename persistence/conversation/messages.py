@@ -994,6 +994,10 @@ class MessageRepository(Protocol):
         """Record an unviewed completion's note once as a ``user`` row, keyed by ``admission_id`` (stored as ``metadata.completion_admission``) over the compression lineage, with the guards of ``append_delegation_delivery``."""
         ...
 
+    def append_display_only(self, session_id: SessionId, content: str, display_kind: str, metadata: Mapping[str, JsonValue], kind: str) -> MessageId:
+        """Record a line the person saw (a slash command, its output, a lifecycle notice) as a ``user`` row of authorship kind ``kind`` that the model never reads: it is kept as compaction-archived history (as a safety-refused turn is), at the display slot of its own id. No counter moves and a live turn lease does not refuse it; a session ended by compression raises ``CompressionClosed``."""
+        ...
+
     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *, reject_active_turn_lease: bool = False) -> ReplaceResult:
         """Replace the live transcript with ``messages`` per ``mode`` in one transaction, counters reset to the replacement. With ``reject_active_turn_lease`` a live compression lock (``CompressionInProgress``) or live turn lease (``TurnLeaseLost``) refuses and a stale one is removed; a session ended by compression raises ``CompressionClosed``."""
         ...

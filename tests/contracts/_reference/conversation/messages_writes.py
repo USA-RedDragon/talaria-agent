@@ -233,6 +233,16 @@ class MessageWritesMixin(MessageBase):
         return self._append_detached(scope, session_id, content, display_kind, {**metadata, "completion_admission": admission_id},
                                      lambda message: (message.display_metadata or {}).get("completion_admission") == admission_id)
 
+    def append_display_only(self, session_id: SessionId, content: str, display_kind: str, metadata: Mapping[str, JsonValue], kind: str) -> MessageId:
+        scope = self._backend.scope
+        stored = {**metadata, "authorship": {"by": "hermes", "kind": kind}}
+        message = NewMessage(role="user", content=content, timestamp=time.time(), display_kind=display_kind, display_metadata=stored)
+        with self._write_transaction(scope):
+            self._write_guards(scope, session_id, reject_live=())
+            row = insert_rows(self._ns(scope), self._created(scope, session_id), [message], keep_reasoning=False)[0]
+            row.visibility = RowVisibility.COMPACTION_ARCHIVED
+            return MessageId(row.id)
+
     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *,
                            reject_active_turn_lease: bool = False) -> ReplaceResult:
         scope = self._backend.scope

@@ -1198,6 +1198,25 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         logger.warning("failed to persist model switch marker", exc_info=True)
 
 
+def _display_rows():
+    from agent import display_rows
+    return display_rows
+
+
+def _store_display_row(session: dict, write) -> None:
+    """Run ``write(messages, session_key)`` against the session's store, in the session the live agent writes to."""
+    key = _submit_row_target_key(session)
+    if not key:
+        return
+    agent = session.get("agent")
+    db = getattr(agent, "_session_db", None) if agent is not None else None
+    if db is None:
+        _ensure_session_db_row(session)
+    with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db, _persistence_for(db) as persistence:
+        if persistence is not None:
+            write(persistence.messages, key)
+
+
 def _write_config_changes(sets: dict, unsets: tuple = ()) -> None:
     """Explicit keyed edits through a config backend without a file (remote): ONE write that sets
     and unsets exactly these dotted keys and refuses a locked one (ConfigLockedError) instead of

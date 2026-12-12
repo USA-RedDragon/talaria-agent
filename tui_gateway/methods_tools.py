@@ -1034,6 +1034,28 @@ def _slash_worker_for(rid, sid: str, session: dict):
 
 @method("slash.exec")
 def _(rid, params: dict) -> dict:
+    res = _slash_exec_run(rid, params)
+    _record_slash_rows(params, res)
+    return res
+
+
+def _record_slash_rows(params: dict, res: Any) -> None:
+    """Store the command line and what it answered as one display-only row, so a reload shows both where they
+    happened (Hermes keeps no other row of a command). Errors and commands that only start a prompt leave none."""
+    result = res.get("result") if isinstance(res, dict) else None
+    if not isinstance(result, dict) or not (session := _sessions.get(params.get("session_id", ""))):
+        return
+    output = result.get("output") or result.get("notice")
+    cmd = str(params.get("command", "")).strip()
+    if not isinstance(output, str) or not cmd:
+        return
+    try:
+        _store_display_row(session, lambda messages, key: _display_rows().record_slash_command(messages, key, cmd, output))
+    except Exception:
+        logger.warning("failed to store the slash command row", exc_info=True)
+
+
+def _slash_exec_run(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
     if err:
         return err
