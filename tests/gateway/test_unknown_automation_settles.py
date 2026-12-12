@@ -293,3 +293,45 @@ async def test_lost_automation_worker_settles_on_its_own_exit_and_runs_the_queue
         assert statuses[follower.admission_id][0] == 'terminal'
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_goal_continues_after_its_lost_continuation_settles(tmp_path, monkeypatch):
+    """The settle must not end the goal: the restarted gateway's resume watcher queues the next continuation."""
+    import time
+
+    from gateway.run import GatewayRunner
+    from hermes_cli import goals
+    executed = []
+    store, authority, head_id, follower_id = await _lost_head_then_restart(
+        tmp_path, monkeypatch, executed, _viewer_injected_head('goal'))
+    try:
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
+        authority.persistence.admissions.cancel(epoch=authority.epoch, admission_id=follower_id)
+        goals._DB_CACHE.clear()
+        mgr = goals.GoalManager('s')
+        mgr.set('count to five', max_turns=20)
+        state = mgr.state
+        state.turns_used, state.last_turn_at, state.created_at = 2, time.time() - 120, time.time() - 130
+        goals.save_goal('s', state)
+        queued = []
+        source = authority.sessions['s'].source
+        runner = object.__new__(GatewayRunner)
+        runner.session_authority, runner._running, runner._running_agents = authority, True, {}
+        runner.session_store = SimpleNamespace(lookup_by_session_id=lambda sid: SimpleNamespace(origin=source, session_key='k'))
+        runner._delivery_adapter_for = lambda src: object()
+        runner._is_session_running = lambda key: False
+        runner._queue_depth = lambda key, adapter=None: 0
+
+        async def offload(fn, *a, **k):
+            return fn(*a, **k)
+
+        async def enqueue(src, prompt):
+            queued.append(prompt)
+            return True
+        runner._run_in_executor_with_context = offload
+        runner._enqueue_goal_continuation = enqueue
+        assert await GatewayRunner._goal_resume_fire_one(runner, 's', goals.load_goal('s'), time.time(), {}) is True
+        assert queued and 'count to five' in queued[0]
+    finally:
+        store.close_all_db_handles()
