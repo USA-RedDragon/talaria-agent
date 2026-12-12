@@ -97,9 +97,27 @@ def user_authored_text_of(text: str) -> Optional[str]:
     return text
 
 
+# Authorship kinds whose rows can carry what a person said (an imported or bridged chat): the text decides.
+_TEXT_DECIDES_KINDS = frozenset({"imported", "mirror"})
+
+
+def written_by_hermes(message: Any) -> bool:
+    """Whether the row's recorded authorship says Hermes (or another agent, a job, a plugin) wrote it.
+
+    The authorship the store stamps on every fresh user-role row is the source of truth; the text prefixes
+    below only classify rows written before authorship existed."""
+    from agent.authorship import BY_HERMES, authorship_of
+
+    found = authorship_of(message)
+    return found is not None and found["by"] == BY_HERMES and found.get("kind") not in _TEXT_DECIDES_KINDS
+
+
 def user_authored_text(message: Any) -> Optional[str]:
-    """``user_authored_text_of`` for a message: ``None`` for non-user roles and flagged scaffolding rows."""
+    """``user_authored_text_of`` for a message: ``None`` for non-user roles, flagged scaffolding rows and rows
+    whose recorded authorship says Hermes wrote them."""
     if not isinstance(message, dict) or message.get("role") != "user" or has_scaffolding_flag(message):
+        return None
+    if written_by_hermes(message):
         return None
     return user_authored_text_of(_message_text(message))
 
@@ -149,7 +167,7 @@ def is_user_role_scaffolding(message: dict) -> bool:
     """A runtime row in the user role: flagged by its producer, or text in which no person wrote anything
     (nudges, task-list snapshots, process notices, subagent results, peer-agent messages). A row with no
     text at all (an image-only turn) is not scaffolding."""
-    if has_scaffolding_flag(message):
+    if has_scaffolding_flag(message) or written_by_hermes(message):
         return True
     text = strip_memory_context(_message_text(message))
     return bool(text.strip()) and user_authored_text_of(text) is None
