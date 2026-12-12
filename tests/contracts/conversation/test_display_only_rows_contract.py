@@ -38,7 +38,7 @@ def test_display_only_rows_stay_out_of_the_model_and_keep_their_place(backend, s
     # No counter moved for the display-only rows (only u4 counted), and a live write sees the authorship.
     after = totals(backend, scope_a, S)
     assert after != counted
-    row = [r for r in repo.read_transcript(S, TranscriptRead(view=TranscriptView.DISPLAY)) if r.content == "/compress"][0]
+    row = next(r for r in repo.read_transcript(S, TranscriptRead(view=TranscriptView.DISPLAY)) if r.content == "/compress")
     assert row.display_metadata["authorship"] == {"by": "hermes", "kind": "slash_command"}
     assert row.display_metadata["output"] == "Compressed."
 

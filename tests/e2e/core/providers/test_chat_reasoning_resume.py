@@ -13,7 +13,7 @@ from tests.fakes.providers.chat_variants import CText, CTools, FakeChatVariantSe
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="subprocess harness is Linux-gated")
 
-_DETAILS = lambda t: [{"type": "reasoning.text", "text": t, "index": 0}]  # noqa: E731
+_DETAILS = lambda t: [{"type": "reasoning.text", "text": t, "index": 0}]
 
 DIALECTS = {
     "reasoning_content": lambda t: {"reasoning_content": t},

@@ -204,7 +204,7 @@ def _meta(row):
 def test_strict_store_refuses_a_user_row_without_authorship(db, monkeypatch):
     monkeypatch.setenv(A.STRICT_ENV, "1")
     with pytest.raises(A.AuthorshipMissing):
-        append_message(db, "s", "user", content="who wrote me?")
+        db.messages.append("s", NewMessage.from_live({"role": "user", "content": "who wrote me?"}))
     with pytest.raises(A.AuthorshipMissing):
         db.messages.append_batch("s", [NewMessage.from_live({"role": "user", "content": "nor me"})])
     append_message(db, "s", "user", content="hi", authorship=A.typed())
@@ -213,7 +213,7 @@ def test_strict_store_refuses_a_user_row_without_authorship(db, monkeypatch):
 
 def test_lenient_store_stores_an_unattributed_row_as_hermes(db, monkeypatch):
     monkeypatch.delenv(A.STRICT_ENV, raising=False)
-    append_message(db, "s", "user", content="[IMPORTANT: something Hermes wrote]")
+    db.messages.append("s", NewMessage.from_live({"role": "user", "content": "[IMPORTANT: something Hermes wrote]"}))
     assert _meta(_stored(db)[0])["authorship"] == {"by": "hermes", "kind": "unattributed"}
 
 

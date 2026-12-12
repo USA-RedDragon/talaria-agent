@@ -278,8 +278,7 @@ def test_acp_refused_turn_stays_in_the_display_tagged_content_refused(acp):
     # DISPLAY read (include_compacted): the refused ask is kept, tagged, with the stored notice.
     display = [m for m in conversation(db, sid, ConversationRequest(view=TranscriptView.DISPLAY))
                if m["role"] != "session_meta"]
-    refused_row = display[-1]
-    assert refused_row["content"] == _REFUSED
+    refused_row = next(m for m in display if m["content"] == _REFUSED)  # a display-only notice row follows it
     assert refused_row["display_kind"] == CONTENT_REFUSED_DISPLAY_KIND
     assert CONTENT_REFUSED_METADATA_KEY in (refused_row.get("display_metadata") or {})
 
