@@ -148,3 +148,56 @@ def test_an_owner_exited_result_names_the_goal_and_how_to_respawn():
         recoveries, _ = _recoveries(ledger, lambda pid, started: False, {})
     error = recoveries[0].event["error"]
     assert "relift N64: next step" in error and "re-dispatch" in error
+
+
+def _handed_off(parent, sid):
+    """A child the restart handoff stopped at a step boundary: flagged, entry ``interrupted``/``handed_off``."""
+    run = _run(parent, sid, goal="port the corpus job")
+    run.child._delegate_restart_handoff = True
+    return run
+
+
+def test_a_child_handed_over_in_a_restart_is_carried_not_stopped_by_the_user():
+    """Found live 2026-12-12: a roll's handoff left rows 'stopped' and lanes 'stopped (by you or the user)'."""
+    from tools import delegate_tool_resumable as r
+    parent = _parent("carry-0")
+    db = parent.persistence
+    _todos(db, "carry-0", todos=[{"id": "lane", "content": "lane", "status": "in_progress", "owner": "sa-h"}])
+    run = _handed_off(parent, "sa-h")
+    with patch.object(r, "_child_cwd", return_value=None):
+        r.record_start(run)
+        r.record_stop(run, {"status": "interrupted", "exit_reason": "handed_off"})
+
+    from tests.tools.test_delegate_resumable import _db_rows
+    state, _pinned, record = _db_rows(parent)["sa-h"]
+    assert (state, record["resume_mode"], record["stop_cause"]) == ("resumable", "AUTO_ON_BOOT", "gateway_shutdown")
+    ended = {i["id"]: i for i in _todos(db, "carry-0")["todos"]}["lane"]["ended"]
+    assert "carried over a restart" in ended and "user" not in ended, ended
+
+
+def test_a_failed_handoff_still_leaves_the_child_for_the_boot_resume():
+    """The relay failing must not lose the child: its row is resumable and due once another process owns the gateway."""
+    from tools import delegate_tool_auto_resume as auto
+    from tools import delegate_tool_resumable as r
+    from tests.tools.test_delegate_resumable import _db_rows
+    parent = _parent("carry-1")
+    run = _handed_off(parent, "sa-f")
+    with patch.object(r, "_child_cwd", return_value=None):
+        r.record_start(run)
+        r.record_stop(run, {"status": "interrupted", "exit_reason": "handed_off"})
+    state, _pinned, record = _db_rows(parent)["sa-f"]
+    assert state == "resumable"
+    with patch.object(r, "_owner_identity", return_value={"owner_pid": 2 ** 22 + 9, "owner_started_at": 5}):
+        assert auto._due(record, time.time())
+    assert auto._cause(record) == "a gateway restart"
+
+
+def test_a_plain_interrupt_without_the_handoff_flag_is_still_a_user_stop():
+    from tools import delegate_tool_resumable as r
+    parent = _parent("carry-2")
+    run = _run(parent, "sa-u")
+    with patch.object(r, "_child_cwd", return_value=None):
+        r.record_start(run)
+        r.record_stop(run, {"status": "interrupted", "exit_reason": "interrupted"})
+    from tests.tools.test_delegate_resumable import _db_rows
+    assert _db_rows(parent)["sa-u"][0] == "stopped"

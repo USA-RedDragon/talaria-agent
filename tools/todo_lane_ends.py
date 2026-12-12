@@ -32,6 +32,8 @@ def describe(entry: Optional[dict[str, Any]], cause: Optional[str] = None) -> Op
     status, reason = entry.get("status"), entry.get("failure_reason")
     if status == "completed" and entry.get("exit_reason") in (None, "completed"):
         return None
+    if entry.get("exit_reason") == "handed_off":
+        return "carried over a restart (handed to the next gateway)"
     if cause == "gateway_shutdown":
         return "stopped by a gateway restart"
     if status == "interrupted":

@@ -410,10 +410,13 @@ def checkpoint(run: Any) -> None:
 
 
 def stop_cause_live(run: Any) -> Optional[str]:
-    """``gateway_shutdown`` when the gateway's shutdown stopped this child (``note_gateway_shutdown`` marked it, or
-    its own turn recorded the shutdown interrupt), else None."""
+    """``gateway_shutdown`` when the gateway's shutdown stopped this child (``note_gateway_shutdown`` marked it, its
+    own turn recorded the shutdown interrupt, or the restart handoff stopped it at a step boundary: it flags the
+    child ``_delegate_restart_handoff`` without marking a cause), else None. A handed-over child is a restart's, never
+    a person's stop: its row stays resumable, so a handoff the next gateway fails to relay still resumes on boot."""
     if getattr(run.child, "_delegate_stop_cause", None) == GATEWAY_SHUTDOWN or GATEWAY_SHUTDOWN in str(
-            getattr(run, "turn_exit_reason", "") or ""):
+            getattr(run, "turn_exit_reason", "") or "") or getattr(
+            run.child, "_delegate_restart_handoff", False) is True:
         return GATEWAY_SHUTDOWN
     return None
 
