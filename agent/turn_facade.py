@@ -74,6 +74,7 @@ class TurnFacadeMixin:
         from agent.agent_init_session import agent_interface
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
+        from agent.provider_family_boundary import bind_chat
         from agent.conversation_loop import run_conversation
         from agent.portal_tags import (
             reset_affinity_scope, reset_conversation_context, set_affinity_scope,
@@ -177,7 +178,8 @@ class TurnFacadeMixin:
             # Use the builder's turn label, not skill/memory write provenance. An ordinary turn
             # masks any inherited fork context, while a fork worker already owns its binding.
             with (bind_detached_fork_origin(getattr(self, "_turn_origin", None) or ""),
-                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self)):
+                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self),
+                  bind_chat(self)):
                 try:
                     if lease is not None:
                         lease.start()

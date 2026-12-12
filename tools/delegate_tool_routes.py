@@ -317,6 +317,24 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         raise DelegationRouteError(f"Task {index}: delegation backend '{provider.name}' failed: {exc}") from exc
 
 
+def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: TaskRoute, parent_agent: Any) -> None:
+    """Provider family boundary: a chat outside the Claude family never starts a subagent on a Claude route (its
+    task text, context and tool results are chat content); the task is refused with the routes it may use."""
+    from agent import provider_family_boundary as _pfb
+    creds = task_route.creds or {}
+    for provider, model, base_url in ((creds.get("provider"), creds.get("model"), creds.get("base_url")),
+                                      (route.get("provider"), route.get("model"), route.get("base_url"))):
+        if not _pfb.allowed_for_chat(provider, model, base_url, chat=parent_agent):
+            raise ValueError(f"Task {index}: route {route.get('label') or provider or model} is a Claude route and this "
+                             f"chat runs on another model, which Claude may not see; pick a non-Claude route or no route.")
+    fallbacks = (task_route.routing_cfg or {}).get("fallback_providers")
+    if isinstance(fallbacks, list) and any(
+            isinstance(f, Mapping) and not _pfb.allowed_for_chat(f.get("provider"), f.get("model"), f.get("base_url"),
+                                                                chat=parent_agent) for f in fallbacks):
+        raise ValueError(f"Task {index}: a fallback of route {route.get('label') or route.get('provider')} is a Claude "
+                         f"route and this chat runs on another model")
+
+
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,
                         ) -> tuple[list[TaskRoute], Optional[str]]:
     """One :class:`TaskRoute` per task from the backend the session's ``delegate_task`` was built from (else
@@ -339,8 +357,9 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
             route = follow_parent_claude(route, provider.name, config, parent_agent)
             _check_backend_effort(i, route, config)
             request = {name: task[name] for name in declared if task.get(name) is not None}
-            routes.append(replace(_route_to_task_route(route, parent_agent, cache, config, provider.name),
-                                  request=request))
+            task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
+            _check_family_boundary(i, route, task_route, parent_agent)
+            routes.append(replace(task_route, request=request))
         except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals
             routes.append(TaskRoute({}, {}, backend=provider.name, error=str(exc)))
     return routes, None

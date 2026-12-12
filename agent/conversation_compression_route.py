@@ -58,6 +58,10 @@ def summarises_on_main_model(compressor: Any) -> bool:
     """True when this chat's summary goes to its own main model instead of ``auxiliary.compression``: its
     provider is listed, or ``main_model_when_larger`` is on and its window is larger than the compression
     model's window the last probe measured (unmeasured: the configured route)."""
+    from agent import provider_family_boundary as _pfb
+    if not _pfb.allowed_for_chat("claude-pool", "claude-haiku", chat=_pfb.chat_for(compressor)):
+        # Provider family boundary: a chat outside the Claude family never summarises on a Claude route
+        return True
     providers, when_larger = _main_model_settings()
     provider = str(getattr(compressor, "provider", "") or "").strip().lower()
     if provider and provider in providers:

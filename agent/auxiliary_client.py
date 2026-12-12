@@ -5268,6 +5268,30 @@ def resolve_provider_client(
     api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None, is_vision: bool = False,
     task: Optional[str] = None, pool_choice: Optional[Any] = None,
 ) -> tuple[Optional[Any], Optional[str]]:
+    """The single client chokepoint. Provider family boundary: a chat outside a protected family (Claude)
+    never gets a client in it, whether asked for by name or reached through an auto chain or a fallback;
+    see agent/provider_family_boundary.py."""
+    from agent import provider_family_boundary as _pfb
+    runtime = main_runtime if main_runtime else _RUNTIME_MAIN_CONTEXT.get()
+    if _pfb.blocked(provider, model, explicit_base_url, runtime):
+        logger.warning("Auxiliary %s: %s", task or "call", _pfb.refuse_message(provider, model))
+        return None, None
+    client, resolved = _resolve_provider_client_impl(
+        provider, model, async_mode, raw_codex, explicit_base_url, explicit_api_key, api_mode, main_runtime,
+        is_vision, task, pool_choice)
+    if client is not None and _pfb.blocked(provider if provider not in ("", "auto") else "", resolved,
+                                           getattr(client, "base_url", "") or "", runtime):
+        logger.warning("Auxiliary %s: %s", task or "call", _pfb.refuse_message(provider, resolved))
+        return None, None
+    return client, resolved
+
+
+def _resolve_provider_client_impl(
+    provider: str, model: str | None = None, async_mode: bool = False, raw_codex: bool = False,
+    explicit_base_url: str | None = None, explicit_api_key: Optional[str | Callable[[], str]] = None,
+    api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None, is_vision: bool = False,
+    task: Optional[str] = None, pool_choice: Optional[Any] = None,
+) -> tuple[Optional[Any], Optional[str]]:
     """Central router: return a configured client (auth, base URL, API format) for a provider + optional model.
     The client always exposes ``.chat.completions.create()``; Codex/Responses providers get an adapter.
     ``provider``: built-in name, ``custom:<name>``, "custom" (OPENAI_BASE_URL + OPENAI_API_KEY) or "auto"
@@ -7333,6 +7357,16 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
+    # Provider family boundary: a configured route in a protected family (Claude) is replaced for a chat outside
+    # it: the boundary's fallback_route, else the chat's own route. Never an error-time rescue on the family.
+    from agent import provider_family_boundary as _pfb
+    if task != "vision" and _pfb.blocked(resolved_provider, resolved_model, resolved_base_url, main_runtime):
+        logger.info("Auxiliary %s: %s; using the chat's own route instead", task or "call",
+                    _pfb.refuse_message(resolved_provider, resolved_model))
+        _alt = _pfb.replacement_route(main_runtime)
+        resolved_provider, resolved_model = _alt.get("provider") or "auto", _alt.get("model")
+        resolved_base_url, resolved_api_key = _alt.get("base_url"), _alt.get("api_key")
+        resolved_api_mode = _alt.get("api_mode") or None
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(

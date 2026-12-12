@@ -1846,6 +1846,15 @@ DEFAULT_CONFIG = {
         "codex_login_flow": "device_code",
     },
     "security": {  # Security: URL/private-network guards, redaction and approval presentation.
+        # Provider family boundary (agent/provider_family_boundary.py): a chat on a model outside a protected family
+        # never has its content read by one inside it: titles, compaction summaries and digests, rule extraction,
+        # vision, MCP sampling, subagent routes and every fallback stay on the chat's own model (or fallback_route,
+        # a non-protected route such as a local judge). On by default; families: [] switches the protection off.
+        "provider_family_boundary": {
+            "enabled": True,
+            "families": ["claude"],
+            "fallback_route": {},
+        },
         "allow_private_urls": False,  # private IPs for web/vision/media + cloud/CDP browsers; not local/sidecar Chromium
         # CIDR blocks a local TUN proxy answers DNS with (Mihomo/Clash fake-ip, Surge enhanced).
         # Answers inside these blocks are the proxy's sentinels, not internal hosts, so the guard

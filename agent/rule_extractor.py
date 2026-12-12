@@ -216,6 +216,10 @@ def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, 
     return out
 
 
+from agent import provider_family_boundary as _pfb  # noqa: E402
+from agent.provider_family_boundary import bind_chat  # noqa: E402
+
+
 def _ask(route: dict[str, str], prompt: str) -> str:
     from agent.auxiliary_client import call_llm
 
@@ -233,7 +237,12 @@ def extract(
     items. Nothing is stored when *cancelled* is set before the model answers."""
     from agent import pinned_rules
 
-    chain = routes(cfg)
+    configured = routes(cfg)
+    chain = [r for r in configured if not _pfb.blocked(r.get("provider"), r.get("model"), r.get("base_url"))]
+    if configured and not chain and _pfb.restricted_chat():
+        # Provider family boundary: every configured route is Claude, so the chat's own model (or the boundary's
+        # non-Claude fallback route) reads its messages instead
+        chain = [{"name": "chat-model", **_pfb.replacement_route()}]
     if not chain or not session_id:
         return []
     seen = {r.get("seen") for r in load(session_id) if r.get("seen")}
@@ -377,7 +386,7 @@ def schedule(agent: Any, messages: list[dict[str, Any]],
                         return
                 owner, snap, callback = job
                 try:
-                    with _SLOTS:
+                    with _SLOTS, bind_chat(owner):
                         found = extract(session_id, snap, cancelled=run.stop)
                     if found and not run.stop.is_set():
                         finish(found, owner, snap, callback)
