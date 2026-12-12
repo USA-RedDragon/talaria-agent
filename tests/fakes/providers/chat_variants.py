@@ -48,6 +48,7 @@ class CText:
     text: str
     reasoning_content: str | None = None
     reasoning_details: list[dict[str, Any]] | None = None
+    reasoning: str | None = None  # the GLM / vLLM / OpenRouter plain-text dialect
     prompt_tokens: int = 100
     completion_tokens: int = 20
 
@@ -60,6 +61,7 @@ class CTools:
     text: str | None = None
     reasoning_content: str | None = None
     reasoning_details: list[dict[str, Any]] | None = None
+    reasoning: str | None = None
     finish_reason: str = "tool_calls"
 
 
@@ -302,6 +304,8 @@ def _handler_for(server: FakeChatVariantServer) -> type[BaseHTTPRequestHandler]:
             self.close_connection = True
 
         def _stream_reasoning(self, step: CText | CTools) -> None:
+            if step.reasoning:
+                self._sse(_chunk({"reasoning": step.reasoning}))
             if step.reasoning_content:
                 self._sse(_chunk({"reasoning_content": step.reasoning_content}))
             if step.reasoning_details:
