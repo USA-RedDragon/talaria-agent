@@ -1108,6 +1108,130 @@ def _clone_target(prog: str, rest: list[str], cwd: Optional[str], out: dict) -> 
     return True
 
 
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_PATHY_VALUE = re.compile(r"^(?:/|~/|\$HOME/|\$\{HOME\}/)")
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
+# Programs that run the rest of their command line, and the options of each that take a value.
+_WRAPPERS: dict[str, set] = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nice": {"-n", "--adjustment"}, "nohup": set(), "setsid": set(), "time": {"-f", "-o", "--format", "--output"},
+    "command": set(), "exec": {"-a"}, "stdbuf": {"-i", "-o", "-e"}, "ionice": {"-c", "-n", "-p", "-P", "-u"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"}, "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "--chdir", "-h", "-p", "-r", "-t", "-T"},
+    "systemd-run": {"-u", "--unit", "-p", "--property", "-E", "--setenv", "--description", "--slice", "--uid",
+                    "--gid", "-M", "--machine", "-H", "--host", "--working-directory", "--service-type",
+                    "--nice", "--job-mode", "-C", "--root"},
+}
+_WRAPPER_POSITIONAL = {"timeout": 1, "flock": 1}  # words that follow the options before the command
+_GIT_BARE_OPTS = frozenset({"--no-pager", "-p", "--paginate", "-P", "--bare", "--no-optional-locks",
+                            "--literal-pathspecs", "--no-replace-objects", "--no-lazy-fetch"})
+
+
+def _subst_vars(word: str, env: dict) -> str:
+    if "$" not in word or not env:
+        return word
+    return _VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _expand(segs: list[list[str]], out: dict, depth: int = 0) -> list[list[str]]:
+    """``segs`` with what the command's own words say plainly spelled out: shell variables the command sets
+    (``wt=$HOME/x; git worktree add "$wt"``) put in their uses, assignments in front of a program (``env
+    CARGO_TARGET_DIR=~/x cargo test``) named as paths, and programs that run another (``bash -c``, ``env``,
+    ``timeout``, ``flock``, ``systemd-run``, ``sudo``, ``nice``...) replaced by the program they run."""
+    env: dict[str, str] = {}
+    res: list[list[str]] = []
+    queue = [list(w) for w in segs]
+    while queue:
+        words = queue.pop(0)
+        base, redirected = _split_redirects(words)
+        paths: list[str] = list(redirected)
+        changed = False
+        base = [_subst_vars(w, env) for w in base]
+        while base:
+            m = _ASSIGN.match(base[0])
+            exported = base[0] in ("export", "declare", "typeset", "local", "readonly") or \
+                (base[0] == "declare" and len(base) > 1)
+            if m is None and exported:
+                base = [w for w in base[1:] if not w.startswith("-")]
+                changed = True
+                if base and not _ASSIGN.match(base[0]):
+                    break
+                continue
+            if m is None:
+                break
+            env[m.group(1)] = m.group(2)
+            if _PATHY_VALUE.match(m.group(2)):
+                paths.append(m.group(2))
+            base = base[1:]
+            changed = True
+        if base and depth < 4:
+            prog = posixpath.basename(base[0])
+            inner: Optional[list[str]] = None
+            if prog in _SHELLS:
+                for i, w in enumerate(base[1:], 1):
+                    if w == "-c" or (w.startswith("-") and not w.startswith("--") and w.endswith("c")):
+                        sub = _words(base[i + 1]) if i + 1 < len(base) else None
+                        if sub:
+                            queue = _flat(sub) + queue
+                            changed = True
+                            base = []
+                        break
+                    if not w.startswith("-"):
+                        break
+            elif prog in _WRAPPERS:
+                inner, assigned = _unwrap(prog, base[1:])
+                for a in assigned:
+                    am = _ASSIGN.match(a)
+                    if am:
+                        env[am.group(1)] = am.group(2)
+                        if _PATHY_VALUE.match(am.group(2)):
+                            paths.append(am.group(2))
+                if inner is not None:
+                    queue.insert(0, inner + [])
+                    changed = True
+                    base = []
+        if not changed and not paths:
+            res.append(words)
+            continue
+        if paths:
+            res.append(["tee", *paths])
+        if base:
+            res.append(base)
+    return res
+
+
+def _flat(segs: list[list[str]]) -> list[list[str]]:
+    return [list(w) for w in segs]
+
+
+def _unwrap(prog: str, args: list[str]) -> tuple[Optional[list[str]], list[str]]:
+    """The command ``prog`` (a wrapper) runs, and the assignments it passes."""
+    valued = _WRAPPERS[prog]
+    skip_positional = _WRAPPER_POSITIONAL.get(prog, 0)
+    assigned: list[str] = []
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            i += 1
+            break
+        if w.startswith("-") and len(w) > 1:
+            i += 2 if (w in valued) else 1
+            continue
+        if prog == "env" and _ASSIGN.match(w):
+            assigned.append(w)
+            i += 1
+            continue
+        if skip_positional:
+            skip_positional -= 1
+            i += 1
+            continue
+        break
+    rest = args[i:]
+    return (rest if rest else None), assigned
+
+
 def command_candidates(command: str, cwd: Optional[str]) -> dict:
     """What ``command`` may create: ``{"paths": [(kind, path)], "mktemp": bool, "volumes": [name]}``."""
     out: dict = {"paths": [], "mktemp": False, "volumes": [], "parents": []}
@@ -1118,6 +1242,7 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
         segs = _words(command.split("\n", 1)[0])
     if not segs:
         return out
+    segs = _expand(segs, out)
     for words in segs:
         # Redirects can stand anywhere in a simple command, before its program too (``2>log cmd``), and alone
         # after a subshell or a group (``( cmd ) 2> log``): take them out first, then read the program.
@@ -1143,6 +1268,8 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                     out["paths"].append(r)
             continue
         if prog == "git":
+            while args and args[0] in _GIT_BARE_OPTS:
+                args = args[1:]
             while len(args) >= 2 and args[0] in ("-C", "-c", "--git-dir", "--work-tree"):
                 if args[0] == "-C":
                     r = _resolve(args[1], gcwd)
@@ -1220,6 +1347,10 @@ def command_candidates(command: str, cwd: Optional[str]) -> dict:
                 if w in ("-o", "--output") and j + 1 < len(rest):
                     targets.append(rest[j + 1])
                 elif w.startswith("--output="):
+                    targets.append(w.split("=", 1)[1])
+                elif w in ("--target-dir", "--out-dir") and j + 1 < len(rest):
+                    targets.append(rest[j + 1])
+                elif w.startswith(("--target-dir=", "--out-dir=")):
                     targets.append(w.split("=", 1)[1])
         for t in targets:
             r = _resolve(t, cwd)
