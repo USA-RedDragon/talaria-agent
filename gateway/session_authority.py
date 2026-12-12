@@ -1134,6 +1134,11 @@ class SessionAuthority:
             if carried is not None:  # gateway.restart_turn_handoff_per_turn: the previous gateway runs this turn
                 return carried, False
             agent = self.agent(ref) if self._runs_own_agent(ref) else None
+        if self.executing.get(ref.session_id) != generation:
+            # The claim stays started until its settlement commits, but its execution already returned and the
+            # finalizer drained the agent's buffers: a text taken now would sit in the cached agent and a LATER
+            # turn would read it as if just typed. No agent: the caller answers "not corrected, queue it".
+            return None, False
         from gateway.session_busy_controls import adopts_owner_agent
         if agent is not None or text is None or not adopts_owner_agent(self, ref):
             return agent, False
