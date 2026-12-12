@@ -245,6 +245,27 @@ def _flat_text(content: Any) -> Optional[str]:
     return None
 
 
+def merged(first: Optional[Mapping[str, Any]], first_text: Any, second: Optional[Mapping[str, Any]], second_text: Any) -> Optional[dict[str, Any]]:
+    """Authorship of one row made of two joined rows (the alternation repair welds a user;user run, text one
+    after the other). The person's words stay the person's and nothing Hermes wrote becomes theirs: any
+    typed part makes the row typed, with ``typed_text`` the typed parts alone; machine parts alone make a
+    machine row of their one kind (``note`` when they differ). None when either part has none (a row from
+    before authorship: the client reads the row as it did)."""
+    one, two = normalize(first), normalize(second)
+    if one is None or two is None:
+        return None
+    typed_parts = []
+    for found, text in ((one, first_text), (two, second_text)):
+        if found["by"] == BY_USER:
+            part = found.get(TYPED_TEXT, _flat_text(text))
+            if part:
+                typed_parts.append(part)
+    if any(f["by"] == BY_USER for f in (one, two)):
+        return typed("\n\n".join(typed_parts))
+    kinds = {one["kind"], two["kind"]}
+    return injected(kinds.pop() if len(kinds) == 1 else NOTE)
+
+
 def settle(message: MutableMapping[str, Any], *, fresh: bool) -> Optional[dict[str, Any]]:
     """Called by the store for every user-role row it inserts. A ``typed_text`` equal to the content is
     dropped (the content says it). A fresh row without authorship raises in strict mode and is otherwise

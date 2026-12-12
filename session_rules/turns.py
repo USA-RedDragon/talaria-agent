@@ -1338,7 +1338,11 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
                 prev[MERGED_DURABLE_ROWS] = int(prev.get(MERGED_DURABLE_ROWS) or 1) + 1
             else:
                 prev.pop(MERGED_DURABLE_ROWS, None)
+            from session_rules.authorship import authorship_of, merged as merged_authorship, stamp as stamp_authorship
+            welded = merged_authorship(authorship_of(prev), prev_content, authorship_of(msg), new_content)
             prev["content"] = merged_content
+            if welded is not None:
+                stamp_authorship(prev, welded)
             # The clean-text persist override must replace only the absorbed turn, never the
             # unanswered text before it; kept across replay passes (an empty turn absorbs too).
             if prev_content:
