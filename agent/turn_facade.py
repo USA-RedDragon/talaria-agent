@@ -74,7 +74,7 @@ class TurnFacadeMixin:
         from agent.agent_init_session import agent_interface
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
-        from agent.provider_family_boundary import bind_chat
+        from agent.model_profiles import bind_chat
         from agent.conversation_loop import run_conversation
         from agent.portal_tags import (
             reset_affinity_scope, reset_conversation_context, set_affinity_scope,

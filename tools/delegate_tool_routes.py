@@ -318,21 +318,19 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
 
 
 def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: TaskRoute, parent_agent: Any) -> None:
-    """Provider family boundary: a chat outside the Claude family never starts a subagent on a Claude route (its
-    task text, context and tool results are chat content); the task is refused with the routes it may use."""
-    from agent import provider_family_boundary as _pfb
+    """A chat whose profile lists subagent routes, or fences its providers, starts a subagent only on one of them
+    (its task text, context and tool results are chat content); the task is refused with the reason."""
+    from agent import model_profiles as _mp
     creds = task_route.creds or {}
-    for provider, model, base_url in ((creds.get("provider"), creds.get("model"), creds.get("base_url")),
-                                      (route.get("provider"), route.get("model"), route.get("base_url"))):
-        if not _pfb.allowed_for_chat(provider, model, base_url, chat=parent_agent):
-            raise ValueError(f"Task {index}: route {route.get('label') or provider or model} is a Claude route and this "
-                             f"chat runs on another model, which Claude may not see; pick a non-Claude route or no route.")
+    label = route.get("label") or route.get("provider") or creds.get("provider")
+    why = _mp.subagent_route_allowed(route.get("label"), creds.get("provider") or route.get("provider"), parent_agent)
+    if why:
+        raise ValueError(f"Task {index}: {why}; pick one of the chat's routes or no route.")
     fallbacks = (task_route.routing_cfg or {}).get("fallback_providers")
-    if isinstance(fallbacks, list) and any(
-            isinstance(f, Mapping) and not _pfb.allowed_for_chat(f.get("provider"), f.get("model"), f.get("base_url"),
-                                                                chat=parent_agent) for f in fallbacks):
-        raise ValueError(f"Task {index}: a fallback of route {route.get('label') or route.get('provider')} is a Claude "
-                         f"route and this chat runs on another model")
+    for f in fallbacks if isinstance(fallbacks, list) else []:
+        if isinstance(f, Mapping) and not _mp.route_allowed(f.get("provider"), chat=parent_agent):
+            raise ValueError(f"Task {index}: a fallback of route {label} names provider {f.get('provider')}, which may "
+                             f"not see this chat")
 
 
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,

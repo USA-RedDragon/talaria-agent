@@ -5270,20 +5270,17 @@ def resolve_provider_client(
 ) -> tuple[Optional[Any], Optional[str]]:
     """The single client chokepoint. Provider family boundary: a chat outside a protected family (Claude)
     never gets a client in it, whether asked for by name or reached through an auto chain or a fallback;
-    see agent/provider_family_boundary.py."""
-    from agent import provider_family_boundary as _pfb
+    see agent/model_profiles.py."""
+    from agent import model_profiles as _mp
     runtime = main_runtime if main_runtime else _RUNTIME_MAIN_CONTEXT.get()
-    if _pfb.blocked(provider, model, explicit_base_url, runtime):
-        logger.warning("Auxiliary %s: %s", task or "call", _pfb.refuse_message(provider, model))
+    if not _mp.route_allowed(provider, main_runtime=runtime):
+        # A chat whose profile fences it never gets a client outside its allowed providers: not by name, not through
+        # an auto chain, not as an error fallback (every fallback rung resolves its client here).
+        logger.warning("Auxiliary %s: provider %r is outside this chat's allowed providers", task or "call", provider)
         return None, None
-    client, resolved = _resolve_provider_client_impl(
+    return _resolve_provider_client_impl(
         provider, model, async_mode, raw_codex, explicit_base_url, explicit_api_key, api_mode, main_runtime,
         is_vision, task, pool_choice)
-    if client is not None and _pfb.blocked(provider if provider not in ("", "auto") else "", resolved,
-                                           getattr(client, "base_url", "") or "", runtime):
-        logger.warning("Auxiliary %s: %s", task or "call", _pfb.refuse_message(provider, resolved))
-        return None, None
-    return client, resolved
 
 
 def _resolve_provider_client_impl(
@@ -7357,16 +7354,14 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
-    # Provider family boundary: a configured route in a protected family (Claude) is replaced for a chat outside
-    # it: the boundary's fallback_route, else the chat's own route. Never an error-time rescue on the family.
-    from agent import provider_family_boundary as _pfb
-    if task != "vision" and _pfb.blocked(resolved_provider, resolved_model, resolved_base_url, main_runtime):
-        logger.info("Auxiliary %s: %s; using the chat's own route instead", task or "call",
-                    _pfb.refuse_message(resolved_provider, resolved_model))
-        _alt = _pfb.replacement_route(main_runtime)
-        resolved_provider, resolved_model = _alt.get("provider") or "auto", _alt.get("model")
-        resolved_base_url, resolved_api_key = _alt.get("base_url"), _alt.get("api_key")
-        resolved_api_mode = _alt.get("api_mode") or None
+    # Model profiles: a fenced chat's helper runs exactly on the route its settings name (its profile or its own
+    # override), else on the chat's own main route, whatever the instance's auxiliary config says.
+    from agent import model_profiles as _mp
+    _route = _mp.helper_route(task or "", main_runtime)
+    if _route is not None and not (provider or model or base_url):
+        resolved_provider, resolved_model = _route.get("provider") or "auto", _route.get("model")
+        resolved_base_url, resolved_api_key = _route.get("base_url"), _route.get("api_key")
+        resolved_api_mode = api_mode or _route.get("api_mode") or None
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(

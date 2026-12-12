@@ -1,0 +1,204 @@
+"""Model profiles: per-chat model settings chosen by data, never by classifying a connection.
+
+``model_profiles`` (config) is a list of ``{name, match: {providers: [...], models: [...]}, settings: {...}}``.
+A chat takes the first profile whose ``match`` names its main provider id or main model id exactly (``"*"`` in
+``providers`` matches every connection: the one profile shipped, "Default", is that, last, with no settings) (ids the user
+configured; nothing here knows what a provider costs, where it runs or who made it). Settings resolve in this
+order, per key: the chat's own override (``profile_overrides`` on the chat), then its profile, then the
+instance default (the normal config). No profile matches: the instance default, unchanged.
+
+Settings a profile holds (all optional):
+  auxiliary:        {<task>: {provider, model, base_url, api_key}}  the helper's route; a task not listed runs on the
+                    chat's own main route
+  rule_extractor_routes: [<subagent route name>]                      same, for the standing-rule extractor
+  subagent_routes:  [<route name>]                                     the only ``delegation...options`` the chat's
+                    subagents may use (Auto offers these)
+  fence: true                                                          the chat's content reaches only the allowed set
+  allowed_providers: [<provider id>]                                   more providers the chat's content may reach
+
+A chat whose profile sets ``fence: true`` never reaches a provider outside its allowed set: its own main provider, the providers its
+helper routes and subagent routes name, and ``allowed_providers``. Nothing falls back to another provider on error:
+a helper that cannot run on the route its settings name fails.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import copy
+import logging
+from typing import Any, Iterator, Mapping, Optional
+
+logger = logging.getLogger(__name__)
+
+_CHAT: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar("model_profile_chat", default=None)
+
+
+def _config() -> Mapping[str, Any]:
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        logger.debug("model_profiles: config unreadable", exc_info=True)
+        return {}
+
+
+def _names(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    return [str(v).strip() for v in value if str(v or "").strip()] if isinstance(value, (list, tuple)) else []
+
+
+def identity(source: Any) -> Optional[dict[str, Any]]:
+    """A chat's main route (+ its override) from an agent object or a runtime dict; None when it names no route."""
+    def get(key: str) -> Any:
+        return source.get(key) if isinstance(source, Mapping) else getattr(source, key, None)
+    ident: dict[str, Any] = {}
+    for k in ("provider", "model", "base_url", "api_key", "api_mode"):
+        v = get(k)
+        if isinstance(v, str) and v.strip():
+            ident[k] = v.strip()
+    ov = get("profile_overrides")
+    if isinstance(ov, Mapping):
+        ident["profile_overrides"] = dict(ov)
+    return ident if (ident.get("provider") or ident.get("model")) else None
+
+
+def profile_for(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """The first configured profile whose ``match`` names the chat's provider id or model id; None = instance default."""
+    if not chat:
+        return None
+    cfg = cfg if cfg is not None else _config()
+    entries = cfg.get("model_profiles")
+    prov, model = str(chat.get("provider") or "").lower(), str(chat.get("model") or "").lower()
+    for entry in entries if isinstance(entries, list) else []:
+        match = entry.get("match") if isinstance(entry, Mapping) else None
+        if not isinstance(match, Mapping):
+            continue
+        provs = [p.lower() for p in _names(match.get("providers"))]
+        mods = [m.lower() for m in _names(match.get("models"))]
+        if "*" in provs or (prov and prov in provs) or (model and model in mods):
+            return dict(entry)
+    return None
+
+
+def settings(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """The chat's profile settings with its own overrides on top (per key; per task for ``auxiliary``); None when
+    no profile applies, so the caller keeps the instance default."""
+    profile = profile_for(chat, cfg)
+    if profile is None:
+        return None
+    base = copy.deepcopy(profile.get("settings") or {})
+    over = (chat or {}).get("profile_overrides") or {}
+    for key, value in over.items():
+        if key == "auxiliary" and isinstance(value, Mapping):
+            base["auxiliary"] = {**(base.get("auxiliary") or {}), **{t: dict(r) for t, r in value.items()}}
+        else:
+            base[key] = copy.deepcopy(value)
+    base["_name"] = profile.get("name")
+    return base
+
+
+def _route_options(cfg: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    backends = (cfg.get("delegation") or {}).get("backends") or {}
+    opts = ((backends.get("model_map") or {}).get("options") or []) if isinstance(backends, Mapping) else []
+    return {str(o.get("name")): o for o in opts if isinstance(o, Mapping) and o.get("name")}
+
+
+def allowed_providers(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[frozenset]:
+    """Provider ids the chat's content may reach; None when no profile applies (no limit)."""
+    cfg = cfg if cfg is not None else _config()
+    st = settings(chat, cfg)
+    if st is None or st.get("fence") is not True:
+        return None
+    out = {str(chat.get("provider") or "").lower()}
+    for route in (st.get("auxiliary") or {}).values():
+        if isinstance(route, Mapping) and route.get("provider"):
+            out.add(str(route["provider"]).lower())
+    opts = _route_options(cfg)
+    for name in _names(st.get("subagent_routes")) + _names(st.get("rule_extractor_routes")):
+        if name in opts and opts[name].get("provider"):
+            out.add(str(opts[name]["provider"]).lower())
+    out.update(p.lower() for p in _names(st.get("allowed_providers")))
+    out.discard("")
+    return frozenset(out)
+
+
+@contextlib.contextmanager
+def bind_chat(agent: Any) -> Iterator[None]:
+    token = _CHAT.set(identity(agent))
+    try:
+        yield
+    finally:
+        _CHAT.reset(token)
+
+
+def chat_route(main_runtime: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """The chat the current call serves: an explicit runtime naming a provider (with the bound chat's override), else
+    the bound chat."""
+    bound = _CHAT.get()
+    if isinstance(main_runtime, Mapping) and str(main_runtime.get("provider") or "").strip():
+        ident = identity(main_runtime)
+        if ident and bound and "profile_overrides" not in ident and "profile_overrides" in bound:
+            ident["profile_overrides"] = bound["profile_overrides"]
+        return ident
+    return bound
+
+
+def fenced(main_runtime: Optional[Mapping[str, Any]] = None) -> bool:
+    return allowed_providers(chat_route(main_runtime)) is not None
+
+
+def route_allowed(provider: Any, chat: Any = None, main_runtime: Optional[Mapping[str, Any]] = None) -> bool:
+    """THE check every helper, subagent route and fallback goes through: may this chat's content reach ``provider``?
+    "auto" and an empty provider name no provider, so a fenced chat never resolves through an auto chain."""
+    ident = identity(chat) if chat is not None else chat_route(main_runtime)
+    allowed = allowed_providers(ident)
+    if allowed is None:
+        return True
+    return str(provider or "").strip().lower() in allowed
+
+
+def helper_route(task: str, main_runtime: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, str]]:
+    """The route a fenced chat's helper ``task`` runs on: the setting that resolution names, else the chat's own main
+    route. None when no profile applies (the instance default decides)."""
+    chat = chat_route(main_runtime)
+    st = settings(chat)
+    if st is None:
+        return None
+    route = (st.get("auxiliary") or {}).get(task)
+    if not (isinstance(route, Mapping) and (route.get("provider") or route.get("base_url"))) and st.get("fence") is not True:
+        return None
+    if isinstance(route, Mapping) and (route.get("provider") or route.get("base_url")):
+        return {k: str(route[k]).strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")
+                if isinstance(route.get(k), str) and route[k].strip()}
+    return {k: str(chat[k]) for k in ("provider", "model", "base_url", "api_key", "api_mode") if chat.get(k)}
+
+
+def configures_helper(task: str, chat: Any = None) -> bool:
+    """True when the chat's profile or override names a route for ``task`` (else the task stays on the main model)."""
+    st = settings(identity(chat) if chat is not None else chat_route())
+    return bool(st and isinstance((st.get("auxiliary") or {}).get(task), Mapping))
+
+
+def extractor_routes(names: list[str]) -> Optional[list[str]]:
+    """Route names for the rule extractor under the current chat's profile; None = the instance default's ``names``."""
+    st = settings(chat_route())
+    if st is None or "rule_extractor_routes" not in st:
+        return None
+    return _names(st.get("rule_extractor_routes"))
+
+
+def subagent_route_allowed(label: Any, provider: Any, chat: Any) -> Optional[str]:
+    """None when the chat's subagents may use this route, else the reason."""
+    ident = identity(chat)
+    st = settings(ident)
+    if st is None:
+        return None
+    names = _names(st.get("subagent_routes")) if "subagent_routes" in st else None
+    if names is not None and str(label or "").split(" ")[0] not in names:
+        return f"route {label} is not one of this chat's subagent routes ({', '.join(names) or 'none'})"
+    if not route_allowed(provider, chat=ident):
+        return f"provider {provider} may not see this chat"
+    return None
