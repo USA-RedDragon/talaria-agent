@@ -3038,6 +3038,17 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             compressed.append(user_row(todo_snapshot, injected(COMPACTION), _todo_snapshot_synthetic=True))
 
 
+def _fold_workstate(agent: Any, compressed: list, messages: list) -> None:
+    """The request, the last agent message, running background processes and open subagents ride the end of the
+    new context, copied by code (``agent.compaction_workstate``); a failure costs the block, not the compaction."""
+    try:
+        from agent.compaction_workstate import fold
+
+        fold(agent, compressed, messages)
+    except Exception:  # health: allow BLE001 -- see docstring
+        logger.warning("Restoring the work state at the compaction boundary failed", exc_info=True)
+
+
 def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str, compressed: Optional[list] = None) -> str:
     """Refresh tool schemas and rebuild the system prompt at the commit boundary."""
     from agent import pinned_rules
@@ -4179,6 +4190,7 @@ def compress_context(
                 "active set (session=%s).", agent.session_id or "none",
             )
         _fold_todo_snapshot(agent, compressed)
+        _fold_workstate(agent, compressed, messages)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message, compressed)
         commit = _commit_compaction(

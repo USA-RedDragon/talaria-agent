@@ -24,12 +24,18 @@ TAIL_MAX_THRESHOLD_FRACTION = 0.50
 
 
 def lean_tail_budget(context_length: int, threshold_tokens: int) -> int:
-    """Lean-mode tail selection budget: 2.5% of the window clamped to the 10K floor / 25K cap, then held to
+    """Lean-mode tail selection budget: 2.5% of the window clamped to the 10K floor / 25K cap (a window of
+    ``LARGE_WINDOW_TOKENS`` or more: ``LARGE_WINDOW_TAIL_SHARE`` of it, no cap), then held to
     :data:`TAIL_MAX_THRESHOLD_FRACTION` of the trigger. At or below ``_MIN_SUMMARY_TOKENS`` the summary alone fills
     the trigger, so no tail leaves room under it and only the floor is held: trimming the recency window there
     would lose context without ending the loop."""
-    from agent.context_compressor import _MIN_SUMMARY_TOKENS, LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS
+    from agent.context_compressor import (
+        _MIN_SUMMARY_TOKENS, LARGE_WINDOW_TAIL_SHARE, LARGE_WINDOW_TOKENS, LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS,
+    )
     floor, window_term = LEAN_TAIL_FLOOR_TOKENS, min(LEAN_TAIL_CAP_TOKENS, int(context_length * 0.025))
+    if context_length >= LARGE_WINDOW_TOKENS:
+        # A fixed 25K tail kept 3% of an 850K chat; a share of the window keeps the recent work whole.
+        window_term = int(context_length * LARGE_WINDOW_TAIL_SHARE)
     if threshold_tokens > 0:
         share = int(threshold_tokens * TAIL_MAX_THRESHOLD_FRACTION)
         floor = min(floor, share)
@@ -72,8 +78,13 @@ def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str
     return names
 
 
+def keep_tool_rounds(tail_budget: int) -> int:
+    """Newest tool rounds a tail keeps whole: 6, or one per 2,500 tokens of a larger tail budget."""
+    return max(_LEAN_TAIL_KEEP_TOOL_ROUNDS, int(tail_budget) // 2500)
+
+
 def demote_stale_tail_tools(
-    messages: list[dict[str, Any]], tail_start: int, session_id: str,
+    messages: list[dict[str, Any]], tail_start: int, session_id: str, keep_rounds: int = _LEAN_TAIL_KEEP_TOOL_ROUNDS,
 ) -> tuple[list[dict[str, Any]], int]:
     """Demote tail tool results older than the newest ``_LEAN_TAIL_KEEP_TOOL_ROUNDS`` rounds to recovery stubs;
     skill-marker rows untouched. A demoted ``skill_view`` body carries the canonical reload marker, as its
@@ -90,7 +101,7 @@ def demote_stale_tail_tools(
     for i in (i for i in range(len(messages) - 1, tail_start - 1, -1) if messages[i].get("role") == "tool"):
         rounds_seen += prev_idx is None or prev_idx - i > 1
         prev_idx = i
-        if rounds_seen > _LEAN_TAIL_KEEP_TOOL_ROUNDS:
+        if rounds_seen > keep_rounds:
             break
         protected.add(i)
     result = list(messages)

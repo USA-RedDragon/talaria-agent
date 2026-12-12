@@ -41,7 +41,7 @@ from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIF
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.context_compressor_tail import (
-    demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
+    demote_stale_tail_tools, keep_tool_rounds, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
@@ -751,6 +751,12 @@ _MIN_SUMMARY_TOKENS = 2000
 _SUMMARY_RATIO = 0.20
 # Summaries above ~10K tokens are themselves a context-pressure source.
 _SUMMARY_TOKENS_CEILING = 10_000
+# A big window may spend more on its summary: 2% of it (1M: ~21K tokens), never under the ceiling above.
+_SUMMARY_WINDOW_SHARE = 0.02
+
+
+def _max_summary_tokens_for(context_length: int) -> int:
+    return min(int(context_length * 0.05), max(_SUMMARY_TOKENS_CEILING, int(context_length * _SUMMARY_WINDOW_SHARE)))
 
 # After this many failures at one cursor, skip the exchange to avoid busy-looping.
 _MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES = 3
@@ -848,6 +854,9 @@ def _reinject_pruned_skill_markers(summary: str, skill_names: list[str]) -> str:
 # 2.5% of the context window, clamped; floor keeps small models workable.
 LEAN_TAIL_FLOOR_TOKENS = 10_000
 LEAN_TAIL_CAP_TOKENS = 25_000
+# Windows this large keep LARGE_WINDOW_TAIL_SHARE of the window as the verbatim tail (1M: ~63K tokens).
+LARGE_WINDOW_TOKENS = 512_000
+LARGE_WINDOW_TAIL_SHARE = 0.06
 # Hard share of the window the verbatim tail may occupy, applied after either formula. The lean
 # floor alone is 61% of a 16K window and 122% of an 8K one, so on a local 27B the "protected"
 # tail WAS the whole request and every compaction pass summarised six rows and reclaimed nothing.
@@ -2150,7 +2159,7 @@ class ContextCompressor(
     @property
     def max_summary_tokens(self) -> int:
         if self._max_summary_tokens is None:
-            self._max_summary_tokens = min(int(self.context_length * 0.05), _SUMMARY_TOKENS_CEILING)
+            self._max_summary_tokens = _max_summary_tokens_for(self.context_length)
         return self._max_summary_tokens
 
     @max_summary_tokens.setter
@@ -2571,7 +2580,7 @@ class ContextCompressor(
         # Reset to None so the property recomputes via the mode-aware path (not the legacy formula).
         self._tail_token_budget = None
         _ = self.tail_token_budget  # eager recompute, same timing as before
-        self.max_summary_tokens = min(int(context_length * 0.05), _SUMMARY_TOKENS_CEILING)
+        self.max_summary_tokens = _max_summary_tokens_for(context_length)
         # Old usage cannot price a new model. Clear it without arming the post-compaction
         # latch: the next response supplies usage or enables the usage-less fallback.
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = 0
@@ -3486,7 +3495,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
     def _demote_stale_tail_tools(self, messages: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
         """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
-        result, demoted = demote_stale_tail_tools(messages, tail_start, getattr(self, "_session_id", "") or "")
+        result, demoted = demote_stale_tail_tools(
+            messages, tail_start, getattr(self, "_session_id", "") or "", keep_tool_rounds(self.tail_token_budget))
         if demoted and not self.quiet_mode:
             logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
         return result
@@ -3900,18 +3910,19 @@ MATERIAL:
         from agent.agent_runtime_helpers import strip_think_blocks
 
         style = self.summary_style
+        scale = cs.window_scale(getattr(self, "context_length", 0))
         previous = cs.strip_deterministic(self._previous_summary or "")
         memory_section = _memory_provider_section(memory_context)
         body, path = None, "skeleton"
         for simple in (False, True):
             if typed_turns:
                 prompt = cs.build_prompt(cs.TYPED_TURNS_FOLLOW, previous, focus_topic, memory_section,
-                                         simple=simple, style=style)
+                                         simple=simple, style=style, scale=scale)
                 request = [{"role": "system", "content": prompt}, *typed_turns,
                            {"role": "user", "content": cs.TYPED_TURNS_END}]
             else:
                 prompt = cs.build_prompt(content_to_summarize, previous, focus_topic, memory_section,
-                                         simple=simple, style=style)
+                                         simple=simple, style=style, scale=scale)
                 request = [{"role": "user", "content": prompt}]
             try:
                 reply = self._call_summary_llm(request, prompt_started_at)
@@ -3920,7 +3931,7 @@ MATERIAL:
                     raise
                 reply = ""
             reply = strip_think_blocks(None, reply).strip() or reply
-            body = cs.normalize(_redact_compaction_text(reply), simple=simple, style=style)
+            body = cs.normalize(_redact_compaction_text(reply), simple=simple, style=style, scale=scale)
             if body:
                 path = "simple" if simple else "structured"
                 break
