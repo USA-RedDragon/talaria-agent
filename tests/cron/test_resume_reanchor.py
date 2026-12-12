@@ -2,14 +2,13 @@
 was paused is not replayed (a user pause is a decision, so no catch-up burst); the job comes
 back on its next future slot. A job already resumed with a stale slot is still re-anchored."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 
 from cron.jobs import (
     create_job, get_due_jobs, get_job, load_jobs, pause_job, resume_job, save_jobs)
 
 import pytest
 
-UTC = timezone.utc
 
 
 @pytest.fixture()
