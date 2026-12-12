@@ -84,6 +84,23 @@ def test_probe_models_hook_answers_its_endpoint_and_declines_others(only_acme, m
     assert fetched == ["https://api.acme.test/v1/models"]
 
 
+def test_pooled_key_probe_is_answered_by_the_pooled_provider(only_acme, monkeypatch):
+    """A pooled provider's key is a placeholder; its profile's probe_models picks the real key, so the generic
+    probe never sends the placeholder."""
+    seen = []
+
+    class _Pooled(_AcmeProfile):
+        def probe_models(self, *, base_url, api_key=None, timeout=5.0):
+            seen.append(api_key)
+            return ["pooled-model"], base_url + "/v1/models", base_url
+
+    only_acme(_Pooled(name="acme-pool", auth_type="api_key", hostnames=()))
+    monkeypatch.setattr(models, "_get_json", lambda *a, **k: pytest.fail("the placeholder was sent"))
+
+    got = models.probe_api_models("hermes-pooled-key/acme-pool", "https://api.pool.test", api_mode="anthropic_messages")
+    assert got["models"] == ["pooled-model"] and seen == ["hermes-pooled-key/acme-pool"]
+
+
 def test_refresh_drops_provider_owned_catalog_memos(only_acme):
     _AcmeProfile.invalidated = 0
     only_acme(_acme())

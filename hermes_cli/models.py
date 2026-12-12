@@ -2306,9 +2306,13 @@ def probe_api_models(
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
-    from providers import profile_for_host
+    from providers import get_provider_profile, profile_for_host
 
     owner = profile_for_host(normalized, metadata=True)
+    from agent.anthropic_adapter import POOLED_KEY_PREFIX
+    if isinstance(api_key, str) and api_key.startswith(POOLED_KEY_PREFIX):
+        # A pooled provider's key is a placeholder only its own profile can replace, so the profile answers.
+        owner = get_provider_profile(api_key[len(POOLED_KEY_PREFIX):].partition("#")[0]) or owner
     owned = owner.probe_models(base_url=normalized, api_key=api_key, timeout=timeout) if owner else None
     if owned is not None:
         return _probe_result(*owned)
