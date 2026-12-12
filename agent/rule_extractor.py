@@ -219,7 +219,7 @@ def check(raw: Any, sources: list[str], pinned_ids: set[str]) -> list[dict[str, 
 
 
 from agent import model_profiles as _mp  # noqa: E402
-from agent.model_profiles import bind_chat  # noqa: E402
+from agent.model_profiles import bind_chat
 
 
 def _ask(route: dict[str, str], prompt: str) -> str:
