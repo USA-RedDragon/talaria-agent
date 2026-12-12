@@ -336,3 +336,35 @@ def test_event_authorship():
     assert event_authorship(note)["by"] == "hermes"
     cron = SimpleNamespace(text="job", internal=True, metadata={"cron_wake": True}, message_id="3")
     assert event_authorship(cron) == {"by": "hermes", "kind": "cron"}
+
+
+def _source_of(rel):
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_the_leftovers_gate_row_is_stamped_hermes_at_write_time():
+    """The end-of-task gate prompt is stored as Hermes', never the user's: the producer says so, and the
+    compaction reader and the standing-rules extractor read that (tests/agent/test_machine_text_not_user.py)."""
+    src = _source_of("agent/turn_stop_gates.py")
+    assert "user_row(_leftovers, injected(LEFTOVERS_GATE))" in src
+    for tree_rel, tree in _sources():
+        if str(tree_rel) != "agent/turn_stop_gates.py":
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _name(node.func) == "append_message" and node.args:
+                last = node.args[-1]
+                assert not _is_user_dict(last), f"turn_stop_gates.py:{node.lineno} appends an unstamped user dict"
+
+
+def test_the_tidy_up_request_names_an_injected_kind():
+    from tools import created_paths as cp
+    assert "LEFTOVERS_REVIEW" in cp.review_request.__code__.co_names
+    assert A.LEFTOVERS_REVIEW in A.KINDS and A.LEFTOVERS_GATE in A.KINDS
+
+
+def test_a_combined_steer_row_keeps_each_message_as_a_typed_part():
+    from agent.prompt_builder import steer_parts_metadata
+    parts = [("t1", "one", A.typed(), {"at": 1.0}), ("t2", "two", A.typed(), {"at": 2.0})]
+    kept = steer_parts_metadata(parts)
+    assert [p["text"] for p in kept] == ["one", "two"]
+    assert all(p["authorship"]["by"] == "user" for p in kept)
