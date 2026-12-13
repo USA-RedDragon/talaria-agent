@@ -1492,15 +1492,18 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     every request regardless of transport (chat_completions / codex_responses /
     anthropic_messages). No-op for every other provider.
     """
-    from agent.opencode_affinity import merge_session_affinity_headers
+    from agent.opencode_affinity import merge_session_affinity_headers, pin_chat_slot
 
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
-    return merge_session_affinity_headers(
+    kwargs = merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),
         getattr(agent, "base_url", None),
         getattr(agent, "session_id", None),
     )
+    if getattr(agent, "api_mode", None) == "chat_completions":
+        pin_chat_slot(kwargs, getattr(agent, "base_url", None), getattr(agent, "session_id", None))
+    return kwargs
 
 
 def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | None = None) -> dict:

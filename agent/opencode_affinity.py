@@ -25,6 +25,7 @@ Every request — main turn on any transport, auxiliary calls — goes through
 from __future__ import annotations
 
 import uuid
+import zlib
 from typing import Any, Optional
 
 OPENCODE_SESSION_HEADER = "x-opencode-session"
@@ -147,4 +148,26 @@ def merge_session_affinity_headers(
         for key, value in headers.items():
             merged.setdefault(key, value)
         kwargs["extra_headers"] = merged
+    return kwargs
+
+
+def pin_chat_slot(kwargs: dict[str, Any], base_url: Optional[str], session_id: Optional[str] = None) -> dict[str, Any]:
+    """Pin a chat request to one llama-server slot of the route's ``slot_pool`` (``extra_body.id_slot``, in place).
+
+    llama-server fills each prompt batch in slot-id order, so a long chat prefill on a low slot starves the short
+    safety-judge reviews pinned below it; a pool of the high slots keeps chats behind them. One conversation keeps
+    one slot (its prompt cache). Targets without a pool, and a caller-pinned ``id_slot``, are left untouched."""
+    try:
+        from hermes_cli.config import get_custom_provider_slot_pool
+
+        pool = get_custom_provider_slot_pool(str(base_url or ""))
+    except Exception:
+        return kwargs
+    key = resolve_affinity_key(session_id)
+    if not pool or not key:
+        return kwargs
+    body = kwargs.get("extra_body")
+    body = dict(body) if isinstance(body, dict) else {}
+    body.setdefault("id_slot", pool[zlib.crc32(key.encode("utf-8")) % len(pool)])
+    kwargs["extra_body"] = body
     return kwargs
