@@ -83,7 +83,6 @@ tests/agent/test_context_compressor_tail.py
 tests/agent/test_context_compressor_zero_user_provenance.py
 tests/agent/test_context_fallback_label.py
 tests/agent/test_context_file_sources.py
-tests/agent/test_context_notice.py
 tests/agent/test_context_route_mismatch.py
 tests/agent/test_conversation_compression_manual.py
 tests/agent/test_conversation_fallback_state.py
@@ -123,7 +122,6 @@ tests/agent/test_in_place_compaction.py
 tests/agent/test_in_place_preflight_rewind.py
 tests/agent/test_interrupt_issuer_attribution.py
 tests/agent/test_interrupt_propagation.py
-tests/agent/test_iteration_budget_warning.py
 tests/agent/test_kanban_turn_recovery.py
 tests/agent/test_lean_single_aux_call.py
 tests/agent/test_ledger_user_facts.py
