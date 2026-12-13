@@ -91,7 +91,7 @@ def test_a_denied_deletion_clears_on_the_users_yes_in_chat(monkeypatch, stages):
     from tools import approval_automode as A
     _cfg(monkeypatch)
     _gateway(monkeypatch)
-    replies, calls = stages
+    replies, _calls = stages
     cmd = "rm -rf ~/spare/relift/build"
     _block(replies, "Irreversible Local Destruction", "deletes build, which the user did not name")
     first = approval_module.check_all_command_guards(cmd, "local")

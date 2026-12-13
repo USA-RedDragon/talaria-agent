@@ -166,7 +166,8 @@ def test_wrapped_pool_exhausted_is_recognised(judge):
     assert v.decision == "unsure" and "all Claude accounts are at their limit)" in v.card_text
 
 
-def test_transient_failure_on_all_routes_says_unavailable(judge):
+def test_transient_failure_on_all_routes_says_unavailable(judge, monkeypatch):
+    monkeypatch.setattr(A, "REVIEW_RETRIES", 0)  # the review-level retry has its own tests
     script, calls = judge
     script[1] = [TimeoutError("read timed out")]
     script[2] = [ConnectionError("Connection reset by peer")] * 2

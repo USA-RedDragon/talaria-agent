@@ -108,8 +108,9 @@ def test_stage2_connection_error_and_5xx_go_to_the_hosted_fallback(judge, exc):
     assert v.decision == "block" and calls == [(1, 1), (2, 2), (A.HOSTED_ROUTE, 2)]
 
 
-def test_hosted_fallback_failing_too_asks_the_user(judge):
+def test_hosted_fallback_failing_too_asks_the_user(judge, monkeypatch):
     """Every route is down by stage 2: the review asks, it does not crash on an empty list of failures."""
+    monkeypatch.setattr(A, "REVIEW_RETRIES", 0)  # the review-level retry has its own tests
     script, _calls = judge
     script[1] = [ConnectionError("Connection refused")]
     script[A.HOSTED_ROUTE] = [ConnectionError("Connection reset by peer"), ConnectionError("x")]
