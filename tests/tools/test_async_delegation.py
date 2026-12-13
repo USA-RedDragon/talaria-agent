@@ -912,8 +912,7 @@ def test_batch_model_rejection_notice_requires_configured_model_in_text(monkeypa
 
 
 # ---------------------------------------------------------------------------
-# Per-group completion units: ungrouped tasks return alone, a `group` returns
-# together, and the units of one call share ONE capacity slot.
+# Per-task completion units: every task returns alone, and the units of one call share ONE capacity slot.
 # ---------------------------------------------------------------------------
 
 def _grouped_fanout(monkeypatch, tasks, gates):
@@ -947,36 +946,26 @@ def _grouped_fanout(monkeypatch, tasks, gates):
     return json.loads(dt.delegate_task(tasks=tasks, background=True, parent_agent=parent))
 
 
-def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch):
-    """With delegation.independent_completions on, a finished ungrouped task must not wait for its siblings;
-    tasks sharing a `group` must."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", lambda: {"independent_completions": True})
-    gates = [threading.Event() for _ in range(4)]
-    tasks = [
-        {"goal": "review PR 1 thoroughly and report"},
-        {"goal": "compare approach A in detail", "group": "cmp"},
-        {"goal": "compare approach B in detail", "group": "cmp"},
-        {"goal": "review PR 2 thoroughly and report"},
-    ]
+def test_each_task_of_a_call_completes_alone_the_moment_it_finishes(monkeypatch):
+    """A finished task is delivered at once; it never waits for siblings of the same call, whatever `group` an
+    older caller put on it."""
+    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
+    gates = [threading.Event() for _ in range(2)]
+    tasks = [{"goal": "review PR 1 thoroughly and report", "group": "g"},
+             {"goal": "review PR 2 thoroughly and report", "group": "g"}]
     handle = _grouped_fanout(monkeypatch, tasks, gates)
     assert handle["status"] == "dispatched"
-    by_group = {tuple(u["task_indexes"]): u["group"] for u in handle["units"]}
-    assert by_group == {(0,): None, (1, 2): "cmp", (3,): None}
-
-    gates[3].set()
-    evt = _drain_one()
-    assert [r["task_index"] for r in evt["results"]] == [3]  # PR 2 landed while everything else still runs
-    assert "review PR 2" in format_process_notification(evt)
+    assert [u["task_indexes"] for u in handle["units"]] == [[0], [1]]
+    assert all("group" not in u for u in handle["units"])
 
     gates[1].set()
-    assert _drain_one(timeout=0.5) is None  # half a group is not a completion
-    gates[2].set()
     evt = _drain_one()
-    assert evt["group"] == "cmp" and [r["task_index"] for r in evt["results"]] == [1, 2]
-
+    assert [r["task_index"] for r in evt["results"]] == [1]  # B landed while A still runs
+    assert "group" not in evt
+    assert _drain_one(timeout=0.3) is None
     gates[0].set()
     assert [r["task_index"] for r in _drain_one()["results"]] == [0]
+    assert _drain_one(timeout=0.3) is None
 
 
 def test_units_of_one_call_share_a_single_capacity_slot():
@@ -996,24 +985,6 @@ def test_units_of_one_call_share_a_single_capacity_slot():
     assert (first["status"], second["status"], other["status"]) == ("dispatched", "dispatched", "rejected")
     assert ad.active_task_count() == 2
     gate.set()
-
-
-def test_multi_task_call_is_one_completion_unless_independent_completions(monkeypatch):
-    """Default: a background fan-out returns as ONE message when every task is done, so an orchestrator
-    is not woken N times per call; `group` is inert until delegation.independent_completions is on."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
-    gates = [threading.Event() for _ in range(3)]
-    tasks = [{"goal": "review PR 1 thoroughly and report"}, {"goal": "review PR 2 thoroughly and report", "group": "g"},
-             {"goal": "review PR 3 thoroughly and report", "group": "g"}]
-    handle = _grouped_fanout(monkeypatch, tasks, gates)
-    assert handle["status"] == "dispatched" and "units" not in handle
-    gates[0].set()
-    gates[1].set()
-    assert _drain_one(timeout=0.5) is None  # two of three done: no message yet
-    gates[2].set()
-    evt = _drain_one()
-    assert sorted(r["task_index"] for r in evt["results"]) == [0, 1, 2]
 
 
 def test_units_beyond_slot_count_still_start_and_are_not_stalled_while_queued(monkeypatch):
@@ -1050,8 +1021,9 @@ def test_units_beyond_slot_count_still_start_and_are_not_stalled_while_queued(mo
 
 
 def test_child_finished_before_crash_is_recovered_with_its_result(tmp_path):
-    """Real-import E2E: a 2-task group unit whose owner dies mid-run replays the finished child's real result
-    and marks only the unfinished sibling unknown — a crash costs the stragglers, never the finished work."""
+    """Real-import E2E: a 2-task call whose owner dies mid-run replays the finished child's real result and
+    marks only the unfinished sibling unknown, each as its own completion, exactly once — a crash costs the
+    stragglers, never the finished work."""
     repo = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": repo}
     producer = r'''
@@ -1070,8 +1042,8 @@ def build(**kw):
     c = MagicMock(); c._delegate_role = "leaf"; c._subagent_id = f"s{kw['task_index']}"; return c
 creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None, "args": None}
 dt._build_child_agent = build; dt._run_single_child = child; routes._resolve_delegation_credentials = lambda *a, **k: creds
-dt.delegate_task(tasks=[{"goal": "fast member of the group task", "group": "g"},
-                        {"goal": "slow member of the group task", "group": "g"}], background=True, parent_agent=parent)
+dt.delegate_task(tasks=[{"goal": "fast member of the call"}, {"goal": "slow member of the call"}], background=True,
+                parent_agent=parent)
 time.sleep(2.0)
 sys.stdout.flush(); os._exit(1)
 '''
@@ -1080,16 +1052,26 @@ sys.stdout.flush(); os._exit(1)
 import json, queue
 from tools import async_delegation as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
-print(json.dumps(q.get_nowait(), sort_keys=True))
+evts = []
+while not q.empty():
+    evts.append(q.get_nowait())
+for e in evts:  # the delivery the gateway makes: claim, then ack
+    token = ad.claim_event_delivery(e, "test")
+    assert token and ad.complete_completion_delivery(e["delegation_id"], token)
+print(json.dumps(evts, sort_keys=True))
 '''
     second = subprocess.run([sys.executable, "-c", consumer], cwd=repo, env=env, text=True, capture_output=True,
                             timeout=15, check=True)
-    evt = json.loads(second.stdout.strip().splitlines()[-1])
-    by_index = {r["task_index"]: r for r in evt["results"]}
-    assert by_index[0]["status"] == "completed" and by_index[0]["summary"] == "done: fast member of the group task"
-    assert by_index[1]["status"] == "unknown"
-    assert "1/2 child results were recorded" in evt["error"]
-    assert "done: fast member" in format_process_notification(evt)
+    evts = json.loads(second.stdout.strip().splitlines()[-1])
+    assert len(evts) == 2  # one completion per task, each delivered exactly once
+    by_goal = {e["goal"]: e for e in evts}
+    done, lost = by_goal["fast member of the call"], by_goal["slow member of the call"]
+    assert done["results"][0]["status"] == "completed" and done["results"][0]["summary"] == "done: fast member of the call"
+    assert lost["status"] == "unknown" and "outcome unknown" in lost["error"]
+    assert any("done: fast member" in format_process_notification(e) for e in evts)
+    third = subprocess.run([sys.executable, "-c", consumer], cwd=repo, env=env, text=True, capture_output=True,
+                           timeout=15, check=True)
+    assert json.loads(third.stdout.strip().splitlines()[-1]) == []  # a second restart replays nothing
 
 
 def test_one_child_unit_keeps_its_finished_child_when_the_owner_dies(tmp_path):

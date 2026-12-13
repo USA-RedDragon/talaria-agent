@@ -1413,9 +1413,6 @@ DEFAULT_CONFIG = {
         # With at_capacity: queue, the most background units the whole process runs over every chat (0 = no cap).
         "max_concurrent_children_total": 0,
         "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
-        # Background fan-outs return as ONE message when the whole call finishes. true = each task
-        # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.
-        "independent_completions": False,
         # A graceful gateway restart hands running background subagents to the next gateway, which resumes each
         # from its stored transcript; false = they are interrupted, as before. Grace: how long a running tool call
         # may finish before the subagent stops anyway (that call then reads as interrupted).

@@ -190,23 +190,25 @@ class _LimitedWhenSlow(_ScriptedModel):
         return child
 
 
-def test_a_mixed_batch_reports_each_child_once_and_no_early_failure_for_the_waiting_one(tmp_path):
-    """One child completes, one is limit-stopped and promised a resume: no early per-task failure notice for the
-    waiting one; the batch's own completion carries the finished child, and the give-up its own row and ack."""
+def test_a_two_task_call_reports_each_child_once_and_no_early_failure_for_the_waiting_one(tmp_path):
+    """One child completes, one is limit-stopped and promised a resume: each is its own unit, so the finished one
+    arrives alone, the waiting one raises no early failure notice, and its give-up gets its own row and ack."""
     from tools.delegate_tool import delegate_task
     from tools.delegate_tool_auto_resume import tick
-    _enable(independent_completions=False, worktree_isolation=False, max_concurrent_children=3)
+    _enable(worktree_isolation=False, max_concurrent_children=3)
     parent = _parent()
     with patch("run_agent.AIAgent", side_effect=_LimitedWhenSlow()):
         out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}, {"goal": "slow: write the tests"}],
                                        background=True, parent_agent=parent))
-        wait_until(lambda: (_ledger(parent, out["delegation_id"]) or ("running",))[0] != "running", what="the unit")
-    first = _events(out["delegation_id"])
-    assert [e.get("task_failure_notice") for e in first] == [None], first  # the batch result only, no early notice
+        done, waiting = [u["delegation_id"] for u in out["units"]]
+        for unit in (done, waiting):
+            wait_until(lambda: (_ledger(parent, unit) or ("running",))[0] != "running", what="the unit")
+    first = _events(done) + _events(waiting)
+    assert [e.get("task_failure_notice") for e in first] == [None], first  # the finished child alone; the waiting one is silent
     _deadline(1)
     for _ in range(3):
         tick(lambda *args: None, capacity=3, now=time.time() + 120)
-    later = _events(out["delegation_id"])
+    later = _events(waiting)
     assert len(later) == 1 and later[0]["results"][0]["auto_gave_up"], later
     assert sorted(_deliver_all(first + later)) == sorted(out["subagent_ids"])
 

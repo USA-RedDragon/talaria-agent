@@ -150,17 +150,14 @@ re-enters the result via the async-delegation completion queue where the session
 inline (`delegation.gateway_mode`); elsewhere, or while the background pool is full, the parent waits for the
 summary (a model-sent `background` arg is ignored; direct Python callers default to synchronous). Shapes: single
 (`goal` + optional `context`, `toolsets`) or batch (`tasks: [...]`, concurrency capped by
-`delegation.max_concurrent_children`, default 10). A background batch returns as ONE
-completion by default; with `delegation.independent_completions` it is split into completion **units**
-(`delegate_tool_dispatch._units_of`): tasks sharing a `group` join and report together; each ungrouped
-task reports alone as it finishes. That variant's schema marks `group` required per task (`_build_dynamic_schema_overrides`)
-so the model states the delivery choice in every call; the handler never enforces it. Units of one call share ONE pool slot (`slot_key` in
+`delegation.max_concurrent_children`, default 10). A background batch is split into one completion **unit** per task
+(`delegate_tool_dispatch._dispatch_background`), each delivered as it finishes; a retired `group` field from older callers is dropped and logged. Units of one call share ONE pool slot (`slot_key` in
 `async_delegation._dispatch`) — never count units against capacity; the executor is sized by live UNITS
 and the stall clock arms when the runner starts, so a queued unit is never judged stalled. Roles: `leaf` (default;
 no `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`; keeps `execute_code`) and
 `orchestrator` (keeps `delegate_task`; gated by `delegation.orchestrator_enabled`, bounded by
 `delegation.max_spawn_depth`, default 1). Config knobs under `delegation:`:
-`max_concurrent_children, independent_completions, gateway_mode, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
+`max_concurrent_children, gateway_mode, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
 subagent_auto_approve, inherit_mcp_toolsets, max_iterations, backend, backends`. **Routes:** `delegation.backend` picks a
 delegation provider (`agent/delegation_provider.py`, `ctx.register_delegation_provider`; its settings live in
 `delegation.backends.<name>`) that answers each task's route (`tools/delegate_tool_routes.py`: model/provider fields

@@ -846,7 +846,7 @@ def delegate_task(
 
 # ── OpenAI function-calling schema ──────────────────────────────────────────
 
-def _build_top_level_description(*, independent_completions=None) -> str:
+def _build_top_level_description() -> str:
     """delegate_task description: ONLY guidance stated nowhere else in the schema
     (limits live in the 'tasks' parameter description, rebuilt per get_definitions())."""
     try:
@@ -863,27 +863,13 @@ def _build_top_level_description(*, independent_completions=None) -> str:
         )
     else:
         restrictions_rule = "- Children cannot call delegate_task, clarify, memory, or cronjob.\n"
-    from tools.delegate_tool_config import _get_independent_completions
-
-    if independent_completions is None:
-        independent_completions = _get_independent_completions()
-    delivery = _DELIVERY_INDEPENDENT if independent_completions else _DELIVERY_JOINED
-    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + _DESCRIPTION_TAIL
-
-# The independent variant states the dispatch-time choice and its cost: a parent that meant to answer once but left
-# tasks ungrouped is woken per result and spends a filler turn on each.
-_DELIVERY_JOINED = " (one message per call)"
-_DELIVERY_INDEPENDENT = (
-    ", one message per `group`. Choose at dispatch: if you will respond only once ALL tasks are done, give every "
-    "task the same `group`; give a task its own `group` only when you will act on its result the moment it lands, "
-    "because each separate result re-enters alone and costs a turn"
-)
+    return _DESCRIPTION_HEAD + restrictions_rule + _DESCRIPTION_TAIL
 
 _DESCRIPTION_DELIVERY = (
     "Sessions without a later-result consumer (including one-shot CLI and cron) join parallel children "
     "and return results in this tool call. "
     "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
-    "as a new message when subagents finish{delivery}. Background results are delivered only "
+    "as a new message when each subagent finishes. Background results are delivered only "
     "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
     "wait or poll on transcripts, artifact files, or CI for a child. "
     "While children run, `action` (list/steer/stop) controls them live; `action='transcript'` reads a child's steps, "
@@ -930,21 +916,10 @@ def _build_tasks_param_description() -> str:
 def _build_dynamic_schema_overrides() -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
-    from tools.delegate_tool_config import _get_independent_completions
-
-    independent_completions = _get_independent_completions()
     overrides_params = {**DELEGATE_TASK_SCHEMA["parameters"]}
     # Copy properties so the static schema dict is never mutated.
     overrides_params["properties"] = {k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()}
     overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
-
-    tasks = overrides_params["properties"]["tasks"]
-    if independent_completions:
-        tasks["items"] = {**tasks["items"], "required": ["goal", "group"]}
-    else:
-        tasks["items"] = {**tasks["items"], "properties": {
-            k: v for k, v in tasks["items"]["properties"].items() if k != "group"
-        }}
 
     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
     # built-in default). Built from config with the rest of the definition, never per turn.
@@ -953,7 +928,7 @@ def _build_dynamic_schema_overrides() -> dict:
     if extra_params:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
-    description = _build_top_level_description(independent_completions=independent_completions)
+    description = _build_top_level_description()
     return {
         "description": f"{description}\n{addendum}" if addendum else description,
         "parameters": overrides_params,
@@ -1008,12 +983,6 @@ DELEGATE_TASK_SCHEMA = {
                             "files do NOT belong here — put paths in 'context' instead.",
                             items={"type": "string"},
                         ),
-                        "group": _p(
-                            "string",
-                            "Result-delivery bucket. Tasks sharing a group return together in ONE message once all of "
-                            "them finish; a task with its own group returns alone when it finishes. Does not order "
-                            "execution; if B needs A's output, dispatch B after A returns.",
-                        ),
                     },
                     "required": ["goal"],
                 },
@@ -1060,20 +1029,14 @@ _LIVE_CONTROL_PARAMS = frozenset({
 
 
 def oneshot_delegate_function(function: dict) -> dict:
-    """A built delegate_task definition minus live control and ``group``, for a one-shot or inline-gateway session
+    """A built delegate_task definition minus live control, for a one-shot or inline-gateway session
     (agent/oneshot_footprint.py): its children are joined inside the call, so ``action`` list/steer/stop never has a
-    running child to reach, ``group`` never changes delivery, and the background-delivery paragraph never applies.
+    running child to reach and the background-delivery paragraph never applies.
     The handler still accepts those arguments."""
     description = function.get("description") or ""
-    for delivery in (_DELIVERY_INDEPENDENT, _DELIVERY_JOINED):
-        description = description.replace(_DESCRIPTION_DELIVERY.format(delivery=delivery), _ONESHOT_DESCRIPTION_DELIVERY)
+    description = description.replace(_DESCRIPTION_DELIVERY, _ONESHOT_DESCRIPTION_DELIVERY)
     params = function["parameters"]
     properties = {k: v for k, v in params["properties"].items() if k not in _LIVE_CONTROL_PARAMS}
-    items = properties["tasks"]["items"]
-    properties["tasks"] = {**properties["tasks"], "items": {
-        **items, "properties": {k: v for k, v in items["properties"].items() if k != "group"},
-        "required": [k for k in items["required"] if k != "group"],
-    }}
     return {**function, "description": description, "parameters": {**params, "properties": properties}}
 
 
@@ -1113,12 +1076,18 @@ def _model_background_value(args: dict, parent_agent=None) -> bool:
     return True
 
 _MODEL_HIDDEN_TASK_FIELDS = {"acp_command", "acp_args"}
+# `group` (per-call delivery buckets) was removed: every task completes alone. Older callers still send it;
+# it is dropped here and logged, for one release.
+_RETIRED_TASK_FIELDS = {"group"}
 
 def _strip_model_hidden_task_fields(tasks: Any) -> Any:
-    """Drop trusted-config-only task fields from model-supplied tasks (same list object back when nothing changed)."""
-    if not isinstance(tasks, list) or not any(isinstance(t, dict) and _MODEL_HIDDEN_TASK_FIELDS & t.keys() for t in tasks):
+    """Drop trusted-config-only and retired task fields from model-supplied tasks (same list object back when nothing changed)."""
+    drop = _MODEL_HIDDEN_TASK_FIELDS | _RETIRED_TASK_FIELDS
+    if not isinstance(tasks, list) or not any(isinstance(t, dict) and drop & t.keys() for t in tasks):
         return tasks
-    return [{k: v for k, v in t.items() if k not in _MODEL_HIDDEN_TASK_FIELDS} if isinstance(t, dict) else t for t in tasks]
+    if any(isinstance(t, dict) and _RETIRED_TASK_FIELDS & t.keys() for t in tasks):
+        logger.info("delegate_task: ignoring retired task field `group` from an older caller; every task completes alone")
+    return [{k: v for k, v in t.items() if k not in drop} if isinstance(t, dict) else t for t in tasks]
 
 
 registry.register(

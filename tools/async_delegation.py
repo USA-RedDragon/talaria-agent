@@ -774,7 +774,7 @@ def _get_executor(max_workers: int) -> ThreadPoolExecutor:
 
 
 def active_count(*, home: Optional[Path] = None) -> int:
-    """Number of live async delegation UNITS (one per completion message: a task group or an ungrouped task);
+    """Number of live async delegation UNITS (one per completion message: one per task);
     *home*: only the ones that profile dispatched."""
     key = hermes_home_key(home) if home is not None else None
     with _records_lock:
@@ -886,7 +886,7 @@ def _dispatch_admitted(
     registry lock, before it can start) when it is queued, and ``release_fn`` releases its never-started children
     when a restart hands it off while still queued. ``slot_key`` names the pool slot the unit occupies
     (default: its own id); the units of one delegate_task call share the first unit's id so
-    splitting a call into per-group completions never consumes more capacity than the call did."""
+    splitting a call into per-task completions never consumes more capacity than the call did."""
     worker_ledger()  # refuse unbound workers before publishing a live record
     is_batch = goals is not None
     label = " batch" if is_batch else ""
@@ -1125,7 +1125,7 @@ def dispatch_async_delegation_batch(
     queue_at_capacity: bool = False, on_queued: Optional[Callable[[], None]] = None,
     release_fn: Optional[Callable[[], None]] = None, max_total: int = 0,
 ) -> dict[str, Any]:
-    """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
+    """Dispatch a fan-out unit (a whole batch, or one task of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
     "total_duration_seconds": N}`` dict. The unit occupies ONE async slot — or joins the slot named
     by ``slot_key`` (in-unit parallelism is bounded separately) — and produces a SINGLE completion
@@ -1228,8 +1228,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         payload = {
             "is_batch": True, "results": result.get("results") or [],
             "live_transcripts": result.get("live_transcripts"), "error": result.get("error"),
-            "total_duration_seconds": result.get("total_duration_seconds"),
-            **({"group": result["group"]} if result.get("group") is not None else {})}
+            "total_duration_seconds": result.get("total_duration_seconds")}
     else:
         # A runner with no measured count (a cron run without a session) omits api_calls: never a fake 0.
         payload = {

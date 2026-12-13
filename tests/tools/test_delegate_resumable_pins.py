@@ -1,6 +1,6 @@
 """Durable resumable subagents, review round 2: a running continuation pins where it is now, a tree the child made
 stays pinned after it leaves that repository, a late record write never recreates a removed profile, and boot
-recovery names the continuable children on the ledger row that reports them (independent completions on or off).
+recovery names the continuable children on the ledger row that reports them (one unit per task).
 
 Real SQLite, real git, real sweep, real dispatch and boot recovery against a temp HERMES_HOME; only the model is
 scripted.
@@ -131,21 +131,18 @@ def test_a_late_record_write_never_recreates_a_removed_profile_and_stays_owner_o
 
 
 @pytest.mark.parametrize("child", ["crashed", "stopped-by-shutdown"])
-@pytest.mark.parametrize("independent", [True, False], ids=["independent-units", "one-unit"])
-def test_boot_recovery_names_the_continuable_children_on_the_row_that_reports_them(independent, child):
+def test_boot_recovery_names_the_continuable_children_on_the_row_that_reports_them(child):
     """A crash leaves the children's records running; a gateway restart (SIGTERM) lets each child record its
     resumable stop while the owner exits before the unit's row turns terminal. Either way the recovered notice
     names every child the parent can continue."""
-    from hermes_constants import get_hermes_home
     from tools import async_delegation as ad
     from tools.delegate_tool import delegate_task
-    (get_hermes_home() / "config.yaml").write_text(json.dumps({"delegation": {"independent_completions": independent}}))
     parent, model = _parent(), _ScriptedModel()
     with patch("run_agent.AIAgent", side_effect=model):
         out = json.loads(delegate_task(tasks=[{"goal": "write the first parser"}, {"goal": "write the second parser"}],
                                        background=True, parent_agent=parent))
-        units = [u["delegation_id"] for u in out["units"]] if independent else [out["delegation_id"]]
-        assert len(units) == (2 if independent else 1), out
+        units = [u["delegation_id"] for u in out["units"]]
+        assert len(units) == 2, out
         _completions(units)
     with sqlite3.connect(_store_path(parent)) as conn:  # health: allow HX015 -- temp-home store
         # The owner died before either ledger row turned terminal.

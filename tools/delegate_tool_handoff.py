@@ -126,7 +126,7 @@ def _unit_spec(unit: Any, slot_key: Optional[str]) -> dict[str, Any]:
     return {
         "version": _SPEC_VERSION, "parent": _parent_snapshot(parent), "session": _session_snapshot(parent),
         "children": children, "top_role": unit.top_role, "max_children": unit.max_children,
-        "task_count": len(unit.task_list), "live_deleg_id": unit.live_deleg_id, "group": unit.group,
+        "task_count": len(unit.task_list), "live_deleg_id": unit.live_deleg_id,
         "slot_key": slot_key}
 
 
@@ -632,8 +632,6 @@ class _ResumedUnit:
                "total_duration_seconds": round(time.time() - (self.unit.get("dispatched_at") or time.time()), 2)}
         if self.spec.get("live_deleg_id"):
             out["delegation_id"] = self.spec["live_deleg_id"]
-        if self.spec.get("group") is not None:
-            out["group"] = self.spec["group"]
         return out
 
     def _execute(self, built: list, goals: list, parent: Any) -> dict[str, Any]:
@@ -650,7 +648,7 @@ class _ResumedUnit:
             {"model": None, "provider": None}, None, self.spec.get("top_role") or "leaf",
             int(self.spec.get("max_children") or len(built)), self.spec.get("live_deleg_id"), writers, paths,
             "", self.unit.get("origin_ui_session_id") or "", None, None, False, time.monotonic(),
-            group=self.spec.get("group"), unit_id=self.delegation_id)
+            unit_id=self.delegation_id)
         combined = _execute_and_aggregate(batch, honor_parent_interrupt=False)
         if combined.get("live_transcripts"):
             combined["live_transcripts"] = [p for p in combined["live_transcripts"] if p]
