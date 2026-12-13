@@ -353,6 +353,15 @@ def begin_iteration(
             )
         return _verdict("break")
 
+    # The turn's next model call is the earliest point a model swap approved while the turn ran can land: the
+    # tool results are in, no request or tool call is in flight. A failing hook keeps the current model.
+    _route_switch = getattr(agent, "_route_switch_hook", None)
+    if _route_switch is not None:
+        try:
+            _route_switch(agent)
+        except Exception:
+            logger.debug("route switch hook failed", exc_info=True)
+
     from agent.profile_fallback import restore_when_ready
     restore_when_ready(agent)  # a provider that fell back to its own route is used again as soon as it can serve
 

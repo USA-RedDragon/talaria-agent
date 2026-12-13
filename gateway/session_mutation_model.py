@@ -1,5 +1,6 @@
 """Resolve explicit model changes using the existing source model switch pipeline."""
 import asyncio
+import contextvars
 import json
 import logging
 from dataclasses import asdict, replace
@@ -9,6 +10,10 @@ from gateway.session_route_identity import ROUTE_BOUND_KEYS
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
+
+# Set while a pick the user already approved is committed: the question was asked and answered once, and
+# the context that grew meanwhile (the guard's own inputs) is not a reason to ask again.
+APPROVED_PICK = contextvars.ContextVar('approved_pick', default=False)
 
 
 class _Route(NamedTuple):
@@ -49,18 +54,11 @@ def _current_route(authority, live, old):
                           runtime.get('base_url') or '', runtime.get('api_key') or '')
 
 
-async def prepare_model(authority, live, payload, prepared):
-    from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds, route_launch_key
-    from gateway.session_policy_credentials import recover_config_secrets
-    from hermes_cli.model_switch import apply_model_selection, switch_model
+async def _resolve_pick(authority, old, config, current, payload):
+    """``(resolution config, switch result, alias credential)`` of a pick: the one resolution a commit, the
+    question a pick waiting for its turn is asked and the guard re-check all share."""
     from hermes_cli.config import get_compatible_custom_providers
-    old = restore_policy(prepared['snapshot']['receipt']['policy'])
-    config, current = _current_route(authority, live, old)
-    reset = is_model_reset(payload)
-    if reset:
-        payload = await asyncio.to_thread(_reset_payload, authority, old, current)
-        if 'status' in payload:
-            return payload
+    from hermes_cli.model_switch import switch_model
     # A pick is an explicit user action: it resolves against the owning profile's CURRENT named
     # providers, as CLI/TUI ``/model`` do (#139740). A following session's ``config`` already is
     # the profile's current read; every other session keeps ``config`` for its own route below.
@@ -77,6 +75,31 @@ async def prepare_model(authority, live, payload, prepared):
         custom_providers=get_compatible_custom_providers(resolution))
     if not result.success:
         raise AuthorityRefusal('model_resolution_failed')
+    return resolution, result, alias_credential
+
+
+async def pick_guard_refusal(authority, live, payload, snapshot):
+    """The ``confirmation_required`` answer a pick waiting for its turn would get now (the guards run against
+    the resident agent or the persisted usage anchor, with no idle fence), or None when no guard applies."""
+    from gateway.session_policy import restore_policy
+    old = restore_policy(snapshot['receipt']['policy'])
+    config, current = _current_route(authority, live, old)
+    _resolution, result, _alias = await _resolve_pick(authority, old, config, current, payload)
+    return await _selection_guard_refusal(authority, live, payload, snapshot, current, result)
+
+
+async def prepare_model(authority, live, payload, prepared):
+    from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds, route_launch_key
+    from gateway.session_policy_credentials import recover_config_secrets
+    from hermes_cli.model_switch import apply_model_selection
+    old = restore_policy(prepared['snapshot']['receipt']['policy'])
+    config, current = _current_route(authority, live, old)
+    reset = is_model_reset(payload)
+    if reset:
+        payload = await asyncio.to_thread(_reset_payload, authority, old, current)
+        if 'status' in payload:
+            return payload
+    resolution, result, alias_credential = await _resolve_pick(authority, old, config, current, payload)
     # The configured default is the user's own choice: a reset is never held behind a cost ask.
     refusal = None if reset else await _selection_guard_refusal(
         authority, live, payload, prepared['snapshot'], current, result)
@@ -349,13 +372,15 @@ def _persisted_selection_context(authority, snapshot, current):
 async def _selection_guard_refusal(authority, live, payload, snapshot, current, result):
     """The shared selection-guard registry (cost, data-policy, large-context switch) runs before the
     commit. A flagged target is refused with ``status: confirmation_required`` and a ``confirm``
-    token bound to the resolved target, the selection it replaces and the session revision; nothing
+    token bound to the resolved target, the selection it replaces and the session; nothing
     is written. Only that exact token in ``payload['confirm']`` applies it: a stale or foreign
     token (target re-resolved elsewhere, another switch landed, a turn settled) gets a fresh
     refusal, never a silent apply."""
     import hashlib
     from hermes_cli.model_selection_guards import combined_message, selection_context_for_agent, selection_warnings
     from hermes_cli.route_identity import normalize_route_base_url
+    if APPROVED_PICK.get():
+        return None
     lookup = (getattr(authority.runner, '_resident_agent_for', None)
               or getattr(authority.runner, '_cached_agent_for', None))
     agent = lookup(live.route) if live is not None and callable(lookup) else None
@@ -375,7 +400,10 @@ async def _selection_guard_refusal(authority, live, payload, snapshot, current, 
     binding = {'target': [result.new_model, result.target_provider, normalize_route_base_url(result.base_url),
                           result.api_mode or ''],
                'current': [current.model, current.provider, normalize_route_base_url(current.base_url)],
-               'session': [snapshot['target'], snapshot['target_revision']],
+               # The session, not its revision: a turn settling bumps the revision, and an answer given while
+               # it ran must still be the answer to the question that was asked. Another switch landing
+               # changes ``current`` above, which is what makes an old answer stale.
+               'session': [snapshot['target']],
                'guards': sorted(w.kind for w in warnings)}
     token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
     if payload.get('confirm') == token:

@@ -619,6 +619,10 @@ class SessionRuntimeRepository(Protocol):
         """The session's deferred slot."""
         ...
 
+    def pick_snapshot(self, session_id: str) -> dict[str, Any]:
+        """``{receipt, target, target_revision}`` of the session's stored policy, read while a turn may run (no idle fence): what a pick waiting for the turn is resolved and asked against. ``runtime_coordination_required`` when no policy is stored."""
+        ...
+
     def prepare_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams) -> dict[str, Any] | SessionRuntimeState:
         """The stored receipt of an exact retry, else the fenced mount's counters: epoch, receipt (``admission_conflict``), session (``not_found``), revision (``revision_conflict``), generation (``stale_generation``)."""
         ...

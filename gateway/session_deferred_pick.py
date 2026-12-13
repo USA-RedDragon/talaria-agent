@@ -98,6 +98,23 @@ async def _commit_level(authority, ref, raw, pick):
     return await asyncio.to_thread(runtime.replace_deferred_pick, ref.session_id, stored=raw, pick=pick)
 
 
+async def ask_pick(authority, ref, live, raw, pick, result):
+    """Put the question a guarded pick got to every viewer and keep the pick pending, marked as asked. Nothing was
+    written; the confirmed resend (``payload.confirm``) commits it through session.mutate, and the user's
+    answer is recorded with the pick (``approved``), so no later boundary asks again."""
+    import asyncio
+    from gateway.session_persistence import authority_persistence
+    store = authority_persistence(authority)
+    await asyncio.to_thread(store.runtime.mark_deferred_pick_asked, ref.session_id, stored=raw,
+                            confirm=result['confirm'])
+    current = await asyncio.to_thread(store.sessions.get, ref.session_id)
+    provider = current.model_config.get('provider') if current else None
+    # The committed selection rides along, so a viewer that declines paints it back.
+    live.event_stream.publish(ref.session_id, {
+        **result, 'payload': pick['payload'], 'committed_model': current.model if current else None,
+        **({'committed_provider': provider} if provider else {})}, event_type='session.updated')
+
+
 async def apply_deferred_pick(authority, ref, live):
     """Commit a deferred pick. The drain calls this under the claim gate and mutation lock, before
     claiming, so no turn is running. A pick that no longer resolves is dropped and announced."""
@@ -113,28 +130,25 @@ async def apply_deferred_pick(authority, ref, live):
         raw = await _commit_level(authority, ref, raw, pick)
         if raw is None:
             return
-    if 'awaiting_confirm' in pick:
+    approved = 'approved' in pick
+    if 'awaiting_confirm' in pick and not approved:
         if not live.reask_pick:
             return  # asked; the user's confirmed (or a newer) selection supersedes it
         # Asked again for a newly attached viewer: re-prepared under the current fences, so a guard
         # that still applies mints a fresh token (the stored one is never replayed as consent).
         pick = {k: v for k, v in pick.items() if k != 'awaiting_confirm'}
     live.reask_pick = False
-    result = await _commit(authority, ref, pick, 'model')
+    # The user's answer was recorded with the pick: honoured here whatever the context grew to meanwhile.
+    from gateway.session_mutation_model import APPROVED_PICK
+    token = APPROVED_PICK.set(approved)
+    try:
+        result = await _commit(authority, ref, pick, 'model')
+    finally:
+        APPROVED_PICK.reset(token)
     if result is None:
         return
     if result.get('status') == 'confirmation_required':
-        # A guarded target (cost / data policy / large context): nothing was written. The pick stays
-        # pending, marked as asked, and the owner's confirmation exchange goes to every viewer; the
-        # confirmed resend (``payload.confirm``) commits it through session.mutate.
-        await asyncio.to_thread(store.runtime.mark_deferred_pick_asked, ref.session_id, stored=raw,
-                                confirm=result['confirm'])
-        current = await asyncio.to_thread(store.sessions.get, ref.session_id)
-        provider = current.model_config.get('provider') if current else None
-        # The committed selection rides along, so a viewer that declines paints it back.
-        live.event_stream.publish(ref.session_id, {
-            **result, 'payload': pick['payload'], 'committed_model': current.model if current else None,
-            **({'committed_provider': provider} if provider else {})}, event_type='session.updated')
+        await ask_pick(authority, ref, live, raw, pick, result)
         return
     await asyncio.to_thread(store.runtime.forget_deferred_pick, ref.session_id, stored=raw)
     if result.get('status') == 'refused':

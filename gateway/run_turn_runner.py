@@ -636,6 +636,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             agent.clarify_context_callback = None
             agent.thinking_progress = False
         ctx.agent_holder[0] = agent  # interrupt support
+        # A model swap the user approved while this turn ran lands at its next model call (never mid-tool).
+        agent._route_switch_hook = None
+        if self._approval_owner is not None:
+            from gateway.session_live_switch import live_switch_hook
+            agent._route_switch_hook = live_switch_hook(self._approval_owner[0], self._approval_owner[1])
         if self._approval_owner is not None:
             authority, owner_id, generation = self._approval_owner
             authority.adopt_agent(owner_id, generation, agent)

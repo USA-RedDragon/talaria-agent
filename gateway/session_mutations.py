@@ -134,11 +134,18 @@ async def _owned_mutation(authority, actor, ref, params):
             result = await _mutate_session(authority, actor, ref, params, commit_lock=live.mutation_lock, owner=owner)
     else:
         async with live.mutation_lock:
+            from gateway.session_live_switch import approved_confirm, settle_busy_pick
+            from gateway.session_mutation_model import APPROVED_PICK
             supersede = params.get('operation') == 'model' and await asyncio.to_thread(supersede_enabled, authority)
             before = None
             if supersede:
                 await asyncio.to_thread(refuse_superseded_confirm, authority, ref.session_id, params.get('payload'))
                 before = await asyncio.to_thread(stored_pick, authority, ref.session_id)
+            # The user answered the question this pick's slot was asked with: that answer is the approval,
+            # whatever the context became while it waited (a running turn, a queued follower).
+            answered = params.get('operation') == 'model' and await approved_confirm(
+                authority, ref.session_id, params.get('payload'))
+            approval = APPROVED_PICK.set(answered)
             try:
                 result = await _mutate_session(authority, actor, ref, params, owner=owner)
             except (AuthorityRefusal, *MUTATION_GUARD_REFUSALS) as exc:
@@ -153,7 +160,11 @@ async def _owned_mutation(authority, actor, ref, params):
                 result = await asyncio.to_thread(defer_pick, authority, actor, ref, params)
                 if before is not None:
                     await asyncio.to_thread(settle_newer_pick, authority, actor, ref, params, before, result)
+                if params.get('operation') == 'model':
+                    await settle_busy_pick(authority, actor, ref, live, params, answered)
                 return result
+            finally:
+                APPROVED_PICK.reset(approval)
             if supersede and isinstance(result, dict) and (
                     before is not None or result.get('status') == 'confirmation_required'):
                 await asyncio.to_thread(settle_newer_pick, authority, actor, ref, params, before, result)

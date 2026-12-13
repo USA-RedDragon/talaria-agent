@@ -271,6 +271,9 @@ async def test_a_guarded_deferred_pick_asks_for_confirmation_instead_of_being_dr
         # The running turn settled: the drain resolves the pick and asks instead of dropping it.
         await async_wait_until(lambda: asks(), timeout=10, what='the guarded pick asked for confirmation')
         ask = asks()[0]
+        # The question is put as soon as the pick is deferred; the answer is sent once the turn settled.
+        await async_wait_until(lambda: not authority.sessions[ref.session_id].task or authority.sessions[ref.session_id].task.done(),
+                               timeout=10, what='the running turn settled')
         assert ask['target_model'] == 'guarded' and ask['payload'] == {'model': 'guarded'}
         assert ask['committed_model'] == 'frozen', ask
         assert not [p for t, p in events if p.get('status') == 'refused']
@@ -281,7 +284,7 @@ async def test_a_guarded_deferred_pick_asks_for_confirmation_instead_of_being_dr
             'session_id': ref.session_id, 'request_id': 'confirmed', 'expected_revision': snap['runtime_revision'],
             'expected_generation': snap['runtime_generation'], 'operation': 'model',
             'payload': {'model': 'guarded', 'confirm': ask['confirm']}}})
-        assert confirmed['result']['model'] == 'guarded', confirmed
+        assert 'result' in confirmed and confirmed['result']['model'] == 'guarded', confirmed
         assert len(asks()) == 1
         await _run_turn(authority, owner, db, ref, 'AFTER')
         assert seen[-1] == ('AFTER', 'guarded')

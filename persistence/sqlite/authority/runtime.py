@@ -188,6 +188,10 @@ class SQLiteSessionRuntimeRepository:
             stored = _runtime_picks.deferred_pick(self._store.holder(), session_id)
         return None if stored is None else StoredDeferredPick(pick=json.loads(stored), stored=stored)
 
+    def pick_snapshot(self, session_id: str) -> dict[str, Any]:
+        with refused():
+            return _runtime_picks.pick_snapshot(self._store.holder(), session_id)
+
     def superseded_pick_tokens(self, session_id: str) -> tuple[str, ...]:
         with refused():
             return _runtime_picks.superseded_pick_tokens(self._store.holder(), session_id)

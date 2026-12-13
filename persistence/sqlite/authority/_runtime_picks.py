@@ -12,7 +12,9 @@ from ._runtime import _epoch, _json, replay_mutation_receipt
 DEFERRED_PICK_PREFIX = 'gateway.deferred_pick.v1.'
 
 
-def local_snapshot(holder, conn, session_id):
+def local_snapshot(holder, conn, session_id, *, fenced=True):
+    """The session's stored policy receipt and its target. *fenced* refuses a running turn; the read
+    of a pick waiting for one (``pick_snapshot``) is not fenced, as it commits nothing."""
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import validate_local_lineage
     from ._runtime_guards import require_target_advanceable
@@ -21,7 +23,8 @@ def local_snapshot(holder, conn, session_id):
         raise AuthorityRefusal('runtime_coordination_required')
     saved = json.loads(row[0])
     target = validate_local_lineage(conn, saved)
-    require_target_advanceable(holder, conn, list({session_id, target}))
+    if fenced:
+        require_target_advanceable(holder, conn, list({session_id, target}))
     revision = conn.execute('SELECT runtime_revision FROM sessions WHERE id=?', (target,)).fetchone()[0]
     return {'receipt': saved, 'target': target, 'target_revision': revision}
 
@@ -249,6 +252,12 @@ def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_i
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, _json({'digest': digest, 'result': result})))
         return result
     return holder._execute_write(write)
+
+
+def pick_snapshot(holder, session_id):
+    """``local_snapshot`` without the running-turn fence: what a pick waiting for the turn is resolved against."""
+    with holder._read_ctx() as conn:
+        return local_snapshot(holder, conn, session_id, fenced=False)
 
 
 def deferred_pick(holder, session_id):

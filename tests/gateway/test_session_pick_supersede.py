@@ -44,8 +44,10 @@ async def _guarded_setup(tmp_path, monkeypatch, enabled):
     await authority.submit(owner.actor, Submission('running', ref, {'text': 'RUNNING'}, 'queue'))
     await async_wait_until(started.is_set, timeout=10, what='the first turn is running')
     assert (await _mutate(owner, db, ref, 'pick-a', 'model-a'))['result']['status'] == 'deferred'
-    release.set()
     await async_wait_until(lambda: _asks(events), timeout=10, what='the stored pick asked')
+    release.set()
+    await async_wait_until(lambda: authority.sessions[ref.session_id].task is None
+                           or authority.sessions[ref.session_id].task.done(), timeout=10, what='the turn settled')
     return store, db, authority, owner, ref, events, (started, release)
 
 
@@ -98,7 +100,7 @@ async def test_a_newer_asked_pick_replaces_the_stored_one(tmp_path, monkeypatch,
             assert done['result']['model'] == 'model-b', done
             assert _stored(db, ref) is None
         else:
-            assert confirmed['result']['model'] == 'model-a', confirmed
+            assert confirmed['result'].get('model') == 'model-a', confirmed
     finally:
         await owner.close()
         store.close_all_db_handles()
@@ -118,7 +120,7 @@ async def test_a_newer_refused_pick_clears_the_stored_one(tmp_path, monkeypatch,
             assert confirmed['error']['data']['reason'] == 'pick_superseded', confirmed
             assert session_row(db, ref.session_id)['model'] == 'frozen'
         else:
-            assert confirmed['result']['model'] == 'model-a', confirmed
+            assert confirmed['result'].get('model') == 'model-a', confirmed
     finally:
         await owner.close()
         store.close_all_db_handles()
@@ -152,7 +154,8 @@ async def test_a_newer_deferred_pick_supersedes_the_asked_one(tmp_path, monkeypa
         deferred = await _mutate(owner, db, ref, 'pick-b', 'model-b', call=2)
         assert deferred['result']['status'] == 'deferred', deferred
         stored = _stored(db, ref)
-        assert stored['payload'] == {'model': 'model-b'} and 'awaiting_confirm' not in stored
+        # Asked right away (it is no longer held for the turn's end): its own question, not the old one's.
+        assert stored['payload'] == {'model': 'model-b'} and stored['awaiting_confirm'] != old['confirm']
         confirmed = await _mutate(owner, db, ref, 'confirm-a', 'model-a', confirm=old['confirm'], call=3)
         assert confirmed['error']['data']['reason'] == 'pick_superseded', confirmed
         assert session_row(db, ref.session_id)['model'] == 'frozen'
