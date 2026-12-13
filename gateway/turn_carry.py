@@ -297,13 +297,20 @@ def _ineligible(runner, turns) -> str | None:
     for turn in turns:
         if _platform(turn) not in _CARRIED_PLATFORMS:
             return f"a turn runs on {_platform(turn) or 'an unknown platform'}"
+    # A turn with no canonical session (``_outside_runs``) is not a reason to fall back: the fallback hands turns over
+    # at their boundaries and cannot reach it, so the stop drained for its whole budget before it released the profile.
+    return None
+
+
+def _outside_runs(runner, turns=()) -> list[tuple[str, object]]:
+    """``(key, agent)`` of the turns this process runs that no canonical session carries: a chat whose session the
+    authority does not hold live (its agent was never adopted), so no boundary can hand it over. It runs on to its end
+    here, like a cron run, while the next gateway serves everything else."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
     carried = {id(t.agent) for t in turns}
     items = getattr(runner, "_running_agent_items", None)
-    from gateway.run import _AGENT_PENDING_SENTINEL
-    for _key, agent in (items() if callable(items) else []):
-        if agent is not None and agent is not _AGENT_PENDING_SENTINEL and id(agent) not in carried:
-            return "a turn runs outside a canonical session"
-    return None
+    return [(key, agent) for key, agent in (items() if callable(items) else [])
+            if agent is not None and agent is not _AGENT_PENDING_SENTINEL and id(agent) not in carried]
 
 
 async def carry_restart(runner) -> bool:
@@ -325,6 +332,10 @@ async def carry_restart(runner) -> bool:
         return False
     authority = all_authorities(runner)[0]
     from gateway.run import get_hermes_home
+    outside = _outside_runs(runner, turns)
+    if outside:
+        logger.info("Restart: %d turn(s) outside a canonical session run on here to their ends: %s", len(outside),
+                    ", ".join(f"{key} ({type(agent).__name__})" for key, agent in outside))
     carry = _Carry(runner, authority, turns, get_hermes_home())
     runner._turn_carry = carry
     global _carrying
@@ -370,7 +381,7 @@ def _in_tool_round(carry) -> bool:
     """Whether a carried turn still runs a tool call here, or a cron run runs here: its tool calls are not visible
     and it never stops at a boundary, so it holds the device connections (and the process handoff that closes them)
     until it ends. The device plugin serves the next gateway over them meanwhile."""
-    if _cron_runs(carry.runner) or subagents_carried(carry):
+    if _cron_runs(carry.runner) or subagents_carried(carry) or _outside_runs(carry.runner, carry.turns.values()):
         return True
     return any(aid not in carry.done and getattr(t.agent, "_executing_tools", False) for aid, t in carry.turns.items())
 
@@ -950,20 +961,21 @@ async def _carry_turns(carry) -> None:
         api = _api_live(runner)
         cron = _cron_runs(runner)
         subagents = subagents_carried(carry)
+        outside = len(_outside_runs(runner, carry.turns.values()))
         now = time.monotonic()
-        if not left and not api and not cron and not subagents:
+        if not left and not api and not cron and not subagents and not outside:
             break
         if now >= deadline:
             # A cron run still running goes to the stop's cron drain, which interrupts it as before the carry.
             logger.warning("Restart: %d carried turn(s), %d API run(s) and %d cron run(s) still running at the ceiling "
                            "of %.0fs; stopping them (gateway.restart_turn_carry_ceiling_seconds)", len(left), api,
-                           cron, ceiling_seconds(runner))
+                           cron + outside, ceiling_seconds(runner))
             for aid in left:
                 boundary.cancel(carry.turns[aid].agent)
             break
         if now - last_log >= 30.0:
             logger.info("Restart: carrying %d turn(s), %d API run(s) and %d cron run(s) to their ends", len(left),
-                        api, cron)
+                        api, cron + outside)
             last_log = now
         await asyncio.sleep(POLL_S)
     carry.done.update(carry.turns)
