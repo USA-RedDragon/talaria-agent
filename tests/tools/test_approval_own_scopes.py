@@ -18,7 +18,7 @@ import pytest
 
 from tools import approval_automode as A
 from tools import approval_own_lineage as L
-from tools import approval_own_scopes as S  # noqa: F401
+from tools import approval_own_scopes as S
 
 CHAT = "20261201_chat-mine"
 
