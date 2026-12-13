@@ -63,7 +63,7 @@ def _cron_admission(owner, job_id, request_id):
 def _blocking_run_job(monkeypatch):
     """``cron.scheduler.run_job`` as an agent run that goes on until ``release`` is set."""
     started, release, ran = threading.Event(), threading.Event(), []
-    import cron.scheduler as scheduler
+    from cron import scheduler
 
     def run_job(job, *, execution_id=None, extra_prompt=None, cancel_event=None):
         ran.append(execution_id)

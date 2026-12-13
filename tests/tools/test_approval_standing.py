@@ -221,7 +221,7 @@ def test_lease_named_by_a_rev_parse_substitution_is_checked(repo):
 
 def test_forced_push_of_a_bare_branch_name_is_checked(repo):
     from tools import approval_git_facts as G
-    r, old, new, other = repo
+    r, old, _new, _other = repo
     subprocess.run(["git", "-C", str(r), "update-ref", "refs/remotes/origin/main", old], check=True)
     cmd = f"cd {r} && git checkout -q main && git push --force-with-lease origin main"
     assert "fast_forward" in G.facts("terminal", {"command": cmd}, _local, None)
@@ -229,7 +229,7 @@ def test_forced_push_of_a_bare_branch_name_is_checked(repo):
 
 def test_force_and_tag_pushes_get_no_fast_forward_fact(repo):
     from tools import approval_git_facts as G
-    r, old, new, other = repo
+    r, _old, _new, _other = repo
     assert G.facts("terminal", {"command": f"cd {r} && git push --force origin v1.0.0"}, _local, None) == {}
     assert G.facts("terminal", {"command": f"cd {r} && git push origin v1.0.0"}, _local, None) == {}
 

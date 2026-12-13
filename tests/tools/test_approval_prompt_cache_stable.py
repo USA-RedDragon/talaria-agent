@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import random
+import itertools
 import statistics
 
 from tools import approval_automode as am
@@ -54,7 +55,7 @@ def _prompts(msgs: list[dict], action: dict) -> list[str]:
 
 def test_consecutive_reviews_past_the_budget_share_most_of_the_prompt():
     prompts = _prompts(_session(200), {"command": "cargo test --release > result.txt"})
-    over = [(a, b) for a, b in zip(prompts, prompts[1:]) if len(b) > am.TRANSCRIPT_CHARS * 0.5]
+    over = [(a, b) for a, b in itertools.pairwise(prompts) if len(b) > am.TRANSCRIPT_CHARS * 0.5]
     assert len(over) > 50
     share = statistics.median(_shared(a, b) / len(b) for a, b in over)
     assert share >= 0.7, f"median shared prefix {share:.0%}"
