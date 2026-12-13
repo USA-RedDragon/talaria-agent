@@ -45993,6 +45993,18 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "level": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Level"
           }
         },
         "required": [
@@ -54327,7 +54339,7 @@
     },
     {
       "name": "status.update",
-      "summary": "Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, \u2026).",
+      "summary": "Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, \u2026); level: warn for a warning.",
       "params": [
         {
           "name": "payload",

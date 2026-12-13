@@ -6275,6 +6275,7 @@ export interface PersistedTurn {
 export interface StatusUpdatePayload {
   kind: string
   text: string
+  level?: string | null
 }
 /** ``usage``: the status-bar view (``server._get_usage``), sent by the embedded backend's ticker (``server._start_usage_ticker``) and by a canonical local viewer's gateway after every API call and at turn end (``gateway/session_usage.py::usage_frame``). Read this. Deprecated: the top-level session-cumulative counters (``usage_stats``, the ``session.stats`` dict) that the gateway frame also carries. They are kept for existing readers; new readers use ``usage``, or ``session.stats`` for the raw counters. The embedded ticker never sends them. */
 export interface SessionUsagePayload {
@@ -7749,7 +7750,7 @@ export interface BackendGatewayEventMap {
   'skills.changed': ChangeSignalPayload
   /** The active skin moved (name switch or live colour edit); repaint from this palette. */
   'skin.changed': SkinPayload
-  /** Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …). */
+  /** Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …); level: warn for a warning. */
   'status.update': StatusUpdatePayload
   /** A child finished (status + observability rollup). */
   'subagent.complete': SubagentEventPayload
