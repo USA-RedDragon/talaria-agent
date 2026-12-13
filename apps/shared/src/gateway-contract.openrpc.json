@@ -20666,6 +20666,120 @@
         "title": "FileAttachResult",
         "type": "object"
       },
+      "FinishedSubagent": {
+        "additionalProperties": false,
+        "description": "One subagent of the chat that ended, from its stored delegate child session and durable record.",
+        "properties": {
+          "subagent_id": {
+            "title": "Subagent Id",
+            "type": "string"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Parent Id"
+          },
+          "goal": {
+            "default": "",
+            "title": "Goal",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ended At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "stop_cause": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stop Cause"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Failure Reason"
+          },
+          "tool_count": {
+            "default": 0,
+            "title": "Tool Count",
+            "type": "integer"
+          },
+          "child_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Child Session Id"
+          }
+        },
+        "required": [
+          "subagent_id",
+          "status"
+        ],
+        "title": "FinishedSubagent",
+        "type": "object"
+      },
       "ForeignSessionRow": {
         "additionalProperties": false,
         "description": "``hermes_cli/foreign_sessions_browser.py::list_foreign_sessions`` \u2014 ``id`` is an opaque\nhandle, never a path.",
@@ -46980,7 +47094,7 @@
       },
       "SubagentListResult": {
         "additionalProperties": false,
-        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest first.",
+        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest first.\n``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first.",
         "properties": {
           "subagents": {
             "items": {
@@ -46994,6 +47108,13 @@
               "$ref": "#/components/schemas/FailedDelegation"
             },
             "title": "Delegations",
+            "type": "array"
+          },
+          "finished": {
+            "items": {
+              "$ref": "#/components/schemas/FinishedSubagent"
+            },
+            "title": "Finished",
             "type": "array"
           }
         },

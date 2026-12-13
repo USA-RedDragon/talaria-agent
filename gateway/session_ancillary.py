@@ -281,12 +281,23 @@ def _project(authority, ref, params, kind):
     # chat as long as its subagent does, however the parent agent was rebuilt.
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
     if kind == 'subagents':
-        return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
+        return {'subagents': [subagent_row(record) for record in records], 'delegations': [],
+                'finished': _finished_roster(authority, ref, records)}
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
     if kind == 'todos':
         return subagent_todos(authority, ref, records, params['subagent_id'])
     return {'processes': process_snapshot(authority, ref, agent, records)}
+
+
+def _finished_roster(authority, ref, records):
+    """The chat's subagents that ended, from its stored delegate children (``session_finished_subagents``)."""
+    from gateway.session_finished_subagents import finished_subagents
+    from gateway.session_persistence import authority_persistence
+    store = authority_persistence(authority)
+    target = physical_target(authority, ref)
+    conversation = {target, store.lineage.tip(target) or target}
+    return finished_subagents(store, sorted(conversation), {r.get('subagent_id') for r in records})
 
 
 def _owned_targets(connection, ref, params, *, select):
@@ -765,9 +776,29 @@ def process_snapshot(authority, ref, agent, records):
     keys, owners = _ownership(authority, ref, agent, records)
     # Keep ownership and output together.
     with registry._lock:
-        return [{'session_id': p.id, 'command': p.command[:200],
+        rows = [{'session_id': p.id, 'command': p.command[:200],
                  'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
                  # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
                  'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
                  'completion_reason': p.completion_reason if p.exited else None,
                  'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]} for p in _owned_locked(registry, keys, owners)]
+    return rows + _retained_rows(authority, ref, keys, owners, {row['session_id'] for row in rows})
+
+
+def _retained_rows(authority, ref, keys, owners, shown):
+    """The chat's finished commands the registry forgot, from their retained receipts (7 days): a finished
+    subagent's command belongs to the chat as long as its stored subagent does."""
+    from tools.process_registry_results import retained_records
+    def finished():
+        return {row['subagent_id'] for row in _finished_roster(authority, ref, [])}
+    return [{'session_id': r['id'], 'command': str(r['command'])[:200], 'status': 'exited',
+             'exit_code': r.get('exit_code'), 'started_epoch': r.get('started_at'),
+             'exited_at': _receipt_exit(r), 'completion_reason': r.get('completion_reason'),
+             'output_tail': str(r.get('output') or '')[-_PROCESS_TAIL_CHARS:]}
+            for r in retained_records(keys, owners, finished) if r['id'] not in shown]
+
+
+def _receipt_exit(record):
+    """When the process ended: its receipt file's write time (the receipt is written at the exit)."""
+    from tools.process_registry_results import receipt_time
+    return receipt_time(record['id'])

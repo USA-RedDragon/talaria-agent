@@ -85,6 +85,44 @@ def _owns_result(owner: str, parent: str | None) -> bool:
         return persistence.lineage.tip(parent) == owner
 
 
+def receipt_time(process_id: str):
+    """When the receipt of *process_id* was written, the moment the process ended; None when it is gone."""
+    try:
+        return (get_hermes_home() / "logs" / "process-results" / f"{process_id}.json").stat().st_mtime
+    except OSError:
+        return None
+
+
+def retained_records(keys, owners, more_owners=lambda: ()) -> list:
+    """The retained receipts (raw records, newest first) of the chat whose routing keys are *keys* and whose owners
+    (its conversation, its agent and its subagents) are *owners*: the rule of a live process of the chat. A viewer
+    lists these after the registry forgot a finished process (``FINISHED_TTL_SECONDS``) or the gateway restarted;
+    another chat's receipt, a receipt with an unreadable record, never appears. *more_owners* is called at most
+    once, and only when a receipt of the chat's routing key has an owner not among *owners*."""
+    found, extra = [], None
+    try:
+        paths = _result_paths()
+    except OSError:
+        logger.warning("Could not read retained process results", exc_info=True)
+        return found
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            if record["id"] != path.stem or not re.fullmatch(r"proc_[\w]+", record["id"]):
+                continue
+            owner = record.get("owner_task_id") or record.get("task_id")
+            if record["session_key"] not in keys:
+                continue
+            if owner not in owners:
+                extra = set(more_owners()) if extra is None else extra
+                if owner not in extra:
+                    continue
+            found.append(record)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
 def load_completed_results(prefix: str = "") -> dict:
     """Restore read-only snapshots; no process handles, watchers, or queue events."""
     from tools.process_registry import ProcessSession

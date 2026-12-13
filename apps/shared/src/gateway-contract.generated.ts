@@ -2608,10 +2608,11 @@ export interface SessionForeignImportResult {
   session_id: string
   already_imported?: boolean
 }
-/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. */
+/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first. */
 export interface SubagentListResult {
   subagents?: SubagentSnapshot[]
   delegations?: FailedDelegation[]
+  finished?: FinishedSubagent[]
 }
 /** ``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record. */
 export interface SubagentSnapshot {
@@ -2653,6 +2654,20 @@ export interface FailedDelegation {
   error?: string | null
   dispatched_at?: number | null
   completed_at?: number | null
+}
+/** One subagent of the chat that ended, from its stored delegate child session and durable record. */
+export interface FinishedSubagent {
+  subagent_id: string
+  parent_id?: string | null
+  goal?: string
+  model?: string | null
+  started_at?: number | null
+  ended_at?: number | null
+  status: string
+  stop_cause?: string | null
+  failure_reason?: string | null
+  tool_count?: number
+  child_session_id?: string | null
 }
 export interface SubagentRosterResult {
   sessions?: SubagentRosterEntry[]

@@ -723,11 +723,30 @@ class FailedDelegation(Result):
     completed_at: float | None = None
 
 
+class FinishedSubagent(Result):
+    """One subagent of the chat that ended, from its stored delegate child session and durable record."""
+
+    subagent_id: str
+    parent_id: str | None = None
+    goal: str = ""
+    model: str | None = None
+    started_at: float | None = None
+    ended_at: float | None = None
+    status: str
+    stop_cause: str | None = None
+    failure_reason: str | None = None
+    tool_count: int = 0
+    # The child's own stored session: ``session.transcript`` with its ``subagent_id`` reads its history.
+    child_session_id: str | None = None
+
+
 class SubagentListResult(Result):
-    """``delegations``: recently failed async delegation tasks for the session (durable store), newest first."""
+    """``delegations``: recently failed async delegation tasks for the session (durable store), newest first.
+    ``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first."""
 
     subagents: list[SubagentSnapshot] = Field(default_factory=list)
     delegations: list[FailedDelegation] = Field(default_factory=list)
+    finished: list[FinishedSubagent] = Field(default_factory=list)
 
 
 method("subagent.list", params=SessionParams, result=SubagentListResult,
