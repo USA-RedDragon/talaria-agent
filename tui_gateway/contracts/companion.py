@@ -30,6 +30,13 @@ class CompanionSettings(Result):
     active_start_hour: int
     active_end_hour: int
     timezone: str
+    min_gap_hours: int | None = None
+    enabled: bool | None = None
+    digest_time: str | None = None
+    user_name: str | None = None
+    github_user: str | None = None
+    covered_topics: list[str] | None = None
+    sources: dict[str, bool] | None = None
 
 
 class CompanionStateResult(Result):

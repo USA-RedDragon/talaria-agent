@@ -32,6 +32,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_review_items": 8,
     "default_ttl_days": 14,
     "lookback_days": 7,
+    "enabled": True,
 }
 
 OPEN = "open"
@@ -123,13 +124,72 @@ def _window_hours(settings: dict[str, Any]) -> list[int]:
 
 DIGEST_MINUTE_HOUR = (30, 7)
 
+MANAGED_BY = "companion"
+ROLES = ("check", "digest", "discovery")
+DISCOVERY_SCRIPT = "companion-discover.py"
+
+
+def is_managed(job: Optional[dict[str, Any]]) -> bool:
+    """A job the Companion's settings own: set at creation, backfilled by :func:`adopt_jobs`."""
+    return bool(job) and job.get("managed_by") == MANAGED_BY
+
+
+def parse_clock(text: Any) -> tuple[int, int]:
+    """``HH:MM`` as ``(hour, minute)``; ValueError for anything else."""
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", str(text or "").strip())
+    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        raise ValueError(f"{text!r} is not a time of day (HH:MM)")
+    return int(match.group(1)), int(match.group(2))
+
+
+def digest_time(settings: dict[str, Any]) -> str:
+    """The digest's ``HH:MM``: the saved time while it is inside the active hours, else 07:30 when
+    that is inside them, else the start of the window (so the digest never goes out before it)."""
+    try:
+        hour, minute = parse_clock(settings.get("digest_time"))
+        if in_active_hours(settings, hour):
+            return f"{hour:02d}:{minute:02d}"
+    except ValueError:
+        pass
+    if in_active_hours(settings, DIGEST_MINUTE_HOUR[1]):
+        return f"{DIGEST_MINUTE_HOUR[1]:02d}:{DIGEST_MINUTE_HOUR[0]:02d}"
+    return f"{int(settings['active_start_hour']) % 24:02d}:00"
+
 
 def digest_cron(settings: dict[str, Any]) -> str:
-    """The digest's schedule: 07:30 when that is inside the active hours, else the start of the window
-    (the schedule follows the active-hours start, so the digest never goes out before it)."""
-    if in_active_hours(settings, DIGEST_MINUTE_HOUR[1]):
-        return f"{DIGEST_MINUTE_HOUR[0]} {DIGEST_MINUTE_HOUR[1]} * * *"
-    return f"0 {int(settings['active_start_hour']) % 24} * * *"
+    """The digest's schedule, from :func:`digest_time`."""
+    hour, minute = parse_clock(digest_time(settings))
+    return f"{minute} {hour} * * *"
+
+
+def source_enabled(settings: dict[str, Any], name: str) -> bool:
+    """Whether a feed source (cron/companion_sources) is on: the saved switch, else its default."""
+    from cron.companion_sources import ADAPTERS
+    saved = (settings.get("sources") or {}).get(name)
+    if saved is not None:
+        return bool(saved)
+    return any(cls.name == name and cls.default_on for cls in ADAPTERS)
+
+
+def adopt_jobs(store: dict[str, Any], *, list_jobs: Callable[[], list[dict[str, Any]]],
+               update_job: Callable[[str, dict[str, Any]], Any]) -> bool:
+    """Mark the check, digest and discovery jobs as the Companion's (``managed_by``/``managed_role``)
+    and remember the discovery job's id. The first two are the settings' ids; discovery is the job
+    whose script is the discover wrapper. Idempotent; True when the settings changed."""
+    settings, changed = store["settings"], False
+    by_id = {j["id"]: j for j in list_jobs()}
+    wanted = {"check": settings.get("check_job_id"), "digest": settings.get("digest_job_id"),
+              "discovery": settings.get("discovery_job_id")}
+    if not wanted["discovery"]:
+        found = [j["id"] for j in by_id.values() if str(j.get("script") or "").strip() == DISCOVERY_SCRIPT]
+        if len(found) == 1:
+            settings["discovery_job_id"] = wanted["discovery"] = found[0]
+            changed = True
+    for role, job_id in wanted.items():
+        job = by_id.get(job_id) if job_id else None
+        if job and (job.get("managed_by"), job.get("managed_role")) != (MANAGED_BY, role):
+            update_job(job_id, {"managed_by": MANAGED_BY, "managed_role": role})
+    return changed
 
 
 def check_cron(settings: dict[str, Any]) -> str:
@@ -188,7 +248,7 @@ def gate(store_dir: Path, now: Optional[datetime] = None, *, output_dir: Optiona
         if sent and now - sent[-1] < timedelta(hours=float(settings["min_gap_hours"])):
             save_store(store_dir, store)
             return _verdict(False, [f"last message too recent (sent {sent[-1]:%H:%M}, gap {settings['min_gap_hours']} h)"])
-        offer = reviewable_items(store, now)
+        offer = reviewable_items(store, now) if source_enabled(settings, "loops") else []
         from cron import companion_interests, companion_world
         companion_world.apply_ignores(store, now)
         topics = companion_interests.take_due_for_check(store_dir, store, now)

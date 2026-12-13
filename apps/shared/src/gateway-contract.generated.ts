@@ -511,6 +511,13 @@ export interface CompanionSettings {
   active_start_hour: number
   active_end_hour: number
   timezone: string
+  min_gap_hours?: number | null
+  enabled?: boolean | null
+  digest_time?: string | null
+  user_name?: string | null
+  github_user?: string | null
+  covered_topics?: string[] | null
+  sources?: Record<string, boolean> | null
 }
 export interface CompanionActParams {
   profile?: string | null

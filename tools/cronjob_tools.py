@@ -760,7 +760,8 @@ def _action_create(a: dict[str, Any]) -> str:
 
 
 def _action_list(a: dict[str, Any]) -> str:
-    jobs = [_format_job(job) for job in list_jobs(include_disabled=a["include_disabled"])]
+    jobs = [_format_job(job) for job in list_jobs(include_disabled=a["include_disabled"])
+            if not _companion_managed(job)]
     _result = {"success": True, "count": len(jobs), "jobs": jobs}
     # Same inert-job class as create; an empty list has nothing inert.
     if jobs:
@@ -1048,6 +1049,14 @@ _JOB_ACTIONS = {
 }
 
 
+MANAGED_REFUSAL = ("This job belongs to the Companion and is controlled from the Companion section "
+                   "of the hub's Settings; the cron tool cannot list or change it.")
+
+
+def _companion_managed(job: Optional[dict[str, Any]]) -> bool:
+    return bool(job) and job.get("managed_by") == "companion"
+
+
 def _resolve_job_or_error(job_id: str):
     """``(job, None)`` or ``(None, json_error)`` for a job_id/name reference."""
     try:
@@ -1065,6 +1074,8 @@ def _resolve_job_or_error(job_id: str):
         return None, _dumps(
             {"success": False, "error": f"Job with ID or name '{job_id}' not found. Use cronjob(action='list') to inspect jobs."},
         )
+    if _companion_managed(job):
+        return None, _dumps({"success": False, "error": MANAGED_REFUSAL})
     return job, None
 
 

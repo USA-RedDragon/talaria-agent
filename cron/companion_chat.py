@@ -244,9 +244,39 @@ def _interest_names(store: dict[str, Any], interests: dict[str, Any]) -> list[st
             if i.get("kind") == "interest" and i.get("status") == companion.OPEN]
 
 
+def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
+    from cron.companion_sources import ADAPTERS
+    return {**{k: settings[k] for k in ("daily_cap", "min_gap_hours", "active_start_hour", "active_end_hour",
+                                        "timezone")},
+            "enabled": bool(settings.get("enabled", True)),
+            "digest_time": companion.digest_time(settings),
+            "user_name": str(settings.get("user_name") or ""),
+            "github_user": str(settings.get("github_user") or ""),
+            "covered_topics": [str(t) for t in settings.get("covered_topics") or []],
+            "sources": {cls.name: companion.source_enabled(settings, cls.name) for cls in ADAPTERS},
+            "forward": bool(settings.get("forward", True)),
+            "forward_optout": list(settings.get("forward_optout") or [])}
+
+
+def _adopt(home: Path) -> None:
+    """Mark the Companion's three jobs as managed (a no-op once they are). A failure is logged: the
+    settings still work, and the jobs stay visible until the next call."""
+    from cron import jobs
+    store_dir = _store_dir(home)
+    try:
+        with companion.locked(store_dir):
+            store = companion.load_store(store_dir)
+            if companion.adopt_jobs(store, list_jobs=lambda: jobs.list_jobs(include_disabled=True),
+                                    update_job=jobs.update_job):
+                companion.save_store(store_dir, store)
+    except Exception:  # health: allow BLE001 -- settings never fail on the job marker
+        logger.warning("companion: could not mark the Companion's jobs as managed", exc_info=True)
+
+
 def state(home: Path, *, now: Optional[datetime] = None) -> dict[str, Any]:
     """The ``companion.state`` result."""
     store_dir = _store_dir(home)
+    _adopt(home)
     with companion.locked(store_dir):
         store = companion.load_store(store_dir)
         interests = companion_interests.load_interests(store_dir)
@@ -259,9 +289,7 @@ def state(home: Path, *, now: Optional[datetime] = None) -> dict[str, Any]:
     return {
         "notes": {nid: _note_view(note) for nid, note in _notes(store).items()},
         "threads": threads, "interests": names, "quiet": list(store.get("quiet") or []),
-        "settings": {**{k: settings[k] for k in ("daily_cap", "active_start_hour", "active_end_hour", "timezone")},
-                     "forward": bool(settings.get("forward", True)),
-                     "forward_optout": list(settings.get("forward_optout") or [])},
+        "settings": _settings_view(settings),
         "sent_today": sent_today,
         "watching": sum(1 for t in threads if not t["muted"]) + len(names)}
 
@@ -442,7 +470,8 @@ def fresh(home: Path) -> dict[str, Any]:
 
 # ── settings ──────────────────────────────────────────────────────────────────────────────────
 
-_INT_SETTINGS = ("daily_cap", "active_start_hour", "active_end_hour")
+_INT_SETTINGS = ("daily_cap", "active_start_hour", "active_end_hour", "min_gap_hours")
+_TEXT_SETTINGS = {"user_name": 80, "github_user": 80}
 
 
 def _int_setting(key: str, value: Any) -> int:
@@ -450,7 +479,7 @@ def _int_setting(key: str, value: Any) -> int:
         number = int(value)
     except (TypeError, ValueError) as exc:
         raise CompanionError(f"{key} must be a whole number") from exc
-    top = {"daily_cap": 50, "active_start_hour": 23, "active_end_hour": 24}[key]
+    top = {"daily_cap": 50, "active_start_hour": 23, "active_end_hour": 24, "min_gap_hours": 24}[key]
     if not 0 <= number <= top:
         raise CompanionError(f"{key} must be between 0 and {top}")
     return number
@@ -498,13 +527,28 @@ def _remove_interest(store: dict[str, Any], interests: dict[str, Any], name: str
 def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetime] = None) -> dict[str, Any]:
     """The ``companion.settings`` result: apply the given changes, answer the new :func:`state`."""
     store_dir = _store_dir(home)
+    _adopt(home)
     with companion.locked(store_dir):
         store = companion.load_store(store_dir)
         interests = companion_interests.load_interests(store_dir)
         stamp = _now(store, now).isoformat()
+        settings = store["settings"]
         for key in _INT_SETTINGS:
             if params.get(key) is not None:
-                store["settings"][key] = _int_setting(key, params[key])
+                settings[key] = _int_setting(key, params[key])
+        for key, limit in _TEXT_SETTINGS.items():
+            if params.get(key) is not None:
+                settings[key] = str(params[key]).strip()[:limit]
+        if params.get("digest_time") is not None:
+            settings["digest_time"] = _digest_time(settings, params["digest_time"])
+        if params.get("sources") is not None:
+            _set_sources(settings, params["sources"])
+        covered = list(settings.get("covered_topics") or [])
+        covered += [t for t in dict.fromkeys(_clean_topics(params.get("covered_add"))) if t not in covered]
+        drop = set(_clean_topics(params.get("covered_remove")))
+        settings["covered_topics"] = [t for t in covered if t not in drop]
+        if params.get("enabled") is not None:
+            settings["enabled"] = bool(params["enabled"])
         if params.get("forward") is not None:
             store["settings"]["forward"] = bool(params["forward"])
         optout = list(store["settings"].get("forward_optout") or [])
@@ -524,9 +568,55 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
         companion.save_store(store_dir, store)
         if interests["interests"]:
             companion_interests.save_interests(store_dir, interests)
-    if any(params.get(k) is not None for k in ("active_start_hour", "active_end_hour")):
+    if any(params.get(k) is not None for k in ("active_start_hour", "active_end_hour", "digest_time")):
         _sync_job_schedules(store)
+    if params.get("enabled") is not None:
+        _apply_enabled(store, bool(params["enabled"]))
     return state(home, now=now)
+
+
+def _clean_topics(value: Any) -> list[str]:
+    return [t.strip() for t in _as_list(value) if isinstance(t, str) and t.strip()]
+
+
+def _digest_time(settings: dict[str, Any], value: Any) -> str:
+    """The digest's saved ``HH:MM``; it must fall inside the active hours being saved with it."""
+    try:
+        hour, minute = companion.parse_clock(value)
+    except ValueError as exc:
+        raise CompanionError(str(exc)) from exc
+    if not companion.in_active_hours(settings, hour):
+        raise CompanionError(f"the digest time {hour:02d}:{minute:02d} is outside the active hours "
+                             f"({companion.active_hours_label(settings)})")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _set_sources(settings: dict[str, Any], changes: Any) -> None:
+    from cron.companion_sources import ADAPTERS
+    known = {cls.name for cls in ADAPTERS}
+    if not isinstance(changes, dict):
+        raise CompanionError("sources must be a map of source name to on or off")
+    unknown = sorted(set(changes) - known)
+    if unknown:
+        raise CompanionError(f"unknown source {unknown[0]!r}")
+    settings["sources"] = {**(settings.get("sources") or {}), **{k: bool(v) for k, v in changes.items()}}
+
+
+def _apply_enabled(store: dict[str, Any], enabled: bool) -> None:
+    """The switch: pause the check, digest and discovery jobs, or resume them (``jobs.resume_job``
+    recomputes ``next_run_at`` from now, so a slot missed during the pause is skipped). A job already
+    in the wanted state is left alone. A failure is raised: a half-applied switch must not look saved."""
+    from cron import jobs
+    settings = store["settings"]
+    for key in ("check_job_id", "digest_job_id", "discovery_job_id"):
+        job = jobs.get_job(settings[key]) if settings.get(key) else None
+        if job is None:
+            continue
+        paused = job.get("state") == "paused" or job.get("enabled") is False
+        if enabled and paused:
+            jobs.resume_job(job["id"])
+        elif not enabled and not paused:
+            jobs.pause_job(job["id"], reason="Companion is off in settings")
 
 
 def _sync_job_schedules(store: dict[str, Any]) -> None:
