@@ -230,6 +230,8 @@ def subagent_route_allowed(label: Any, provider: Any, chat: Any, own_model: bool
     names = _names(st.get("subagent_routes")) if "subagent_routes" in st else None
     if names is not None and not own_model and str(label or "").split(" ")[0] not in names:
         return f"route {label} is not one of this chat's subagent routes ({', '.join(names) or 'none'})"
+    if own_model and not str(provider or "").strip():  # no credentials resolved: the child inherits the chat's own
+        return None
     if not route_allowed(provider, chat=ident):
         return f"provider {provider} may not see this chat"
     return None

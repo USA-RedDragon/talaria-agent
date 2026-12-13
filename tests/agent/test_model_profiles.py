@@ -175,3 +175,12 @@ def test_a_subagent_with_no_route_runs_on_the_chats_own_model():
         _check_family_boundary(0, {}, SimpleNamespace(creds=dict(haiku), routing_cfg={}), chat(local))
     with pytest.raises(ValueError, match="not one of"):                  # a route naming a provider: still listed only
         _check_family_boundary(0, haiku, SimpleNamespace(creds=dict(haiku), routing_cfg={}), chat(local))
+
+
+def test_a_no_route_subagent_with_no_resolved_provider_inherits_the_chats_own():
+    """The real empty route resolves no credentials at all: the child inherits the chat's provider, which the fence
+    already allowed, so a missing provider is not a provider outside the profile."""
+    from tools.delegate_tool_routes import _check_family_boundary
+    _check_family_boundary(0, {}, SimpleNamespace(creds={}, routing_cfg={}), chat({"provider": "custom", "model": "qwen"}))
+    with pytest.raises(ValueError, match="not one of"):                      # a route naming only a model stays refused
+        _check_family_boundary(0, {"model": "x"}, SimpleNamespace(creds={}, routing_cfg={}), chat(KIMI))
