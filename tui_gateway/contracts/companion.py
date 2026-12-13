@@ -37,6 +37,9 @@ class CompanionSettings(Result):
     github_user: str | None = None
     covered_topics: list[str] | None = None
     sources: dict[str, bool] | None = None
+    forward: bool | None = None
+    forward_optout: list[str] | None = None
+    writable: list[str] | None = None  # the companion.settings keys this Hermes accepts
 
 
 class CompanionStateResult(Result):
@@ -99,6 +102,17 @@ class CompanionSettingsParams(ProfileParams):
     quiet_remove: list[str] | None = None
     interest_remove: str | list[str] | None = None
     thread_mute: CompanionThreadMute | None = None
+    enabled: bool | None = None  # the switch: false pauses the check, digest and discovery jobs, true resumes them
+    digest_time: str | None = None  # HH:MM, inside the active hours
+    min_gap_hours: int | None = None
+    sources: dict[str, bool] | None = None  # source name -> on; only known names, others keep their value
+    user_name: str | None = None
+    github_user: str | None = None
+    covered_add: list[str] | None = None
+    covered_remove: list[str] | None = None
+    forward: bool | None = None
+    forward_optout_add: list[str] | None = None
+    forward_optout_remove: list[str] | None = None
 
 
 method("companion.settings", params=CompanionSettingsParams, result=CompanionStateResult,

@@ -518,6 +518,9 @@ export interface CompanionSettings {
   github_user?: string | null
   covered_topics?: string[] | null
   sources?: Record<string, boolean> | null
+  forward?: boolean | null
+  forward_optout?: string[] | null
+  writable?: string[] | null
 }
 export interface CompanionActParams {
   profile?: string | null
@@ -547,6 +550,17 @@ export interface CompanionSettingsParams {
   quiet_remove?: string[] | null
   interest_remove?: string | string[] | null
   thread_mute?: CompanionThreadMute | null
+  enabled?: boolean | null
+  digest_time?: string | null
+  min_gap_hours?: number | null
+  sources?: Record<string, boolean> | null
+  user_name?: string | null
+  github_user?: string | null
+  covered_add?: string[] | null
+  covered_remove?: string[] | null
+  forward?: boolean | null
+  forward_optout_add?: string[] | null
+  forward_optout_remove?: string[] | null
 }
 export interface CompanionThreadMute {
   id: string

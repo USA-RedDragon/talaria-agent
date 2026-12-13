@@ -143,7 +143,7 @@ def test_state_reports_notes_threads_settings(home, seeded):
     assert [t["id"] for t in state["threads"]] == ["a1", "b2"]
     assert state["threads"][0] == {"id": "a1", "title": "Ship the RF board order",
                                    "sub": "from RF board \u00b7 Nov 29", "muted": False}
-    assert state["settings"] == {
+    assert {k: v for k, v in state["settings"].items() if k != "writable"} == {
         "daily_cap": 3, "min_gap_hours": 2, "active_start_hour": 8, "active_end_hour": 22,
         "timezone": "America/Chicago", "enabled": True, "digest_time": "08:00", "user_name": "", "github_user": "",
         "covered_topics": [], "forward": True, "forward_optout": [],

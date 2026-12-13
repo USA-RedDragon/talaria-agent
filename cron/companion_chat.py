@@ -255,7 +255,15 @@ def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
             "covered_topics": [str(t) for t in settings.get("covered_topics") or []],
             "sources": {cls.name: companion.source_enabled(settings, cls.name) for cls in ADAPTERS},
             "forward": bool(settings.get("forward", True)),
-            "forward_optout": list(settings.get("forward_optout") or [])}
+            "forward_optout": list(settings.get("forward_optout") or []),
+            "writable": writable_settings()}
+
+
+def writable_settings() -> list[str]:
+    """The ``companion.settings`` keys this Hermes accepts: the hub shows the settings it can save
+    from this list, not from the fields it can read."""
+    from tui_gateway.contracts.companion import CompanionSettingsParams
+    return [k for k in CompanionSettingsParams.model_fields if k != "profile"]
 
 
 def _adopt(home: Path) -> None:
@@ -485,6 +493,12 @@ def _int_setting(key: str, value: Any) -> int:
     return number
 
 
+def _flag(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise CompanionError(f"{key} must be true or false")
+    return value
+
+
 def _mute_thread(store: dict[str, Any], interests: dict[str, Any], ref: str, muted: bool, stamp: str) -> None:
     if ref in store["items"]:
         item = store["items"][ref]
@@ -538,17 +552,23 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
                 settings[key] = _int_setting(key, params[key])
         for key, limit in _TEXT_SETTINGS.items():
             if params.get(key) is not None:
+                if not isinstance(params[key], str):
+                    raise CompanionError(f"{key} must be text")
                 settings[key] = str(params[key]).strip()[:limit]
         if params.get("digest_time") is not None:
             settings["digest_time"] = _digest_time(settings, params["digest_time"])
         if params.get("sources") is not None:
             _set_sources(settings, params["sources"])
+        for key in ("covered_add", "covered_remove"):
+            if params.get(key) is not None and not (
+                    isinstance(params[key], list) and all(isinstance(t, str) for t in params[key])):
+                raise CompanionError(f"{key} must be a list of topics")
         covered = list(settings.get("covered_topics") or [])
         covered += [t for t in dict.fromkeys(_clean_topics(params.get("covered_add"))) if t not in covered]
         drop = set(_clean_topics(params.get("covered_remove")))
         settings["covered_topics"] = [t for t in covered if t not in drop]
         if params.get("enabled") is not None:
-            settings["enabled"] = bool(params["enabled"])
+            settings["enabled"] = _flag("enabled", params["enabled"])
         if params.get("forward") is not None:
             store["settings"]["forward"] = bool(params["forward"])
         optout = list(store["settings"].get("forward_optout") or [])
@@ -571,7 +591,7 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
     if any(params.get(k) is not None for k in ("active_start_hour", "active_end_hour", "digest_time")):
         _sync_job_schedules(store)
     if params.get("enabled") is not None:
-        _apply_enabled(store, bool(params["enabled"]))
+        _apply_enabled(store, store["settings"]["enabled"])
     return state(home, now=now)
 
 
