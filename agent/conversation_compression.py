@@ -4180,27 +4180,19 @@ def compress_context(
                 )
                 return messages, _existing_sp
         _warn_summary_or_aux_fallback(agent)
-        # A just-delivered reply the engine folded away must stay live or the
-        # next render drops it from the surface (#118900). It runs FIRST: the
-        # todo fold rewrites the trailing user row, and both later passes place themselves around the tail, so the
-        # reply has to be back in its chronological slot before they look.
-        from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
+        # Everything after the summary is the one pipeline every entry point runs (agent.compaction_pipeline):
+        # a just-delivered reply the engine folded away is put back first (#118900), then the todo list and the
+        # work state ride the trailing user row, then a real user turn is guaranteed.
+        from agent.compaction_pipeline import assemble_handoff
 
-        # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
-        # separately: the head's last assistant is an OLD reply the user explicitly asked to
-        # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
-        # must not undo the compression it was asked for.
-        reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
-            messages, compressed, session_id=agent.session_id,
+        reinserted_reply, compressed_user_turn_outcome = assemble_handoff(
+            agent, messages, compressed, verbatim_tail=verbatim_tail, session_id=agent.session_id,
         )
         if reinserted_reply is not None:
             logger.info(
                 "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
                 "active set (session=%s).", agent.session_id or "none",
             )
-        _fold_todo_snapshot(agent, compressed)
-        _fold_workstate(agent, compressed, messages)
-        compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message, compressed)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,

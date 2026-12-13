@@ -1837,20 +1837,14 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         if not agent.quiet_mode:
             _ra().logger.info("Using context engine: %s", _selected_engine.name)
     else:
-        agent.context_compressor = ContextCompressor(
-            model=agent.model, threshold_percent=cs.threshold, protect_first_n=cs.protect_first,
-            protect_last_n=cs.protect_last, summary_target_ratio=cs.target_ratio,
-            summary_model_override=None, quiet_mode=agent.quiet_mode, base_url=agent.base_url,
-            api_key=getattr(agent, "api_key", ""), config_context_length=_effective_context_length,
-            provider=agent.provider, api_mode=agent.api_mode,
-            abort_on_summary_failure=cs.abort_on_summary_failure,
-            max_tokens=_compressor_max_tokens(agent), model_thresholds=cs.model_thresholds,
-            threshold_tokens_cap=cs.threshold_tokens,
-            proactive_prune_tokens=cs.proactive_prune_tokens,
-            proactive_prune_min_result_chars=cs.proactive_prune_min_chars,
-            proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
-            min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
-            custom_providers=_custom_providers, keep_last_skill_chars=cs.keep_last_skill_chars,
+        from agent.compaction_pipeline import build_compressor
+
+        agent.context_compressor = build_compressor(
+            _agent_cfg.get("compression") if isinstance(_agent_cfg, dict) else None, cs,
+            model=agent.model, base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
+            provider=agent.provider, api_mode=agent.api_mode, quiet_mode=agent.quiet_mode,
+            config_context_length=_effective_context_length, custom_providers=_custom_providers,
+            max_tokens=_compressor_max_tokens(agent),
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

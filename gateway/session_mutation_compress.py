@@ -83,14 +83,18 @@ async def prepare_compress(authority, live, payload, prepared):
                     if resident is None:
                         _end_engine(owner, snapshot['target'], messages)
                     raise
-            compressor = ContextCompressor(model, base_url=runtime.get('base_url') or '',
+            from agent.compaction_pipeline import build_compressor, compression_settings
+            cs = compression_settings(options, model=model, provider=runtime.get('provider') or '',
+                                      base_url=runtime.get('base_url') or '', api_mode=runtime.get('api_mode') or '')
+            context = config.get('context') if isinstance(config.get('context'), dict) else {}
+            compressor = build_compressor(options, cs, model=model, base_url=runtime.get('base_url') or '',
                 api_key=runtime.get('api_key') or '', provider=runtime.get('provider') or '',
                 api_mode=runtime.get('api_mode') or '', quiet_mode=True, abort_on_summary_failure=True,
-                protect_first_n=options.get('protect_first_n', 3), protect_last_n=options.get('protect_last_n', 20),
-                min_tail_user_messages=max(1, _parse_config_int(options.get('min_tail_user_messages', 1), 1)),
-                custom_providers=config.get('custom_providers'))
-            from agent.compaction_settings import apply_handoff_settings
-            apply_handoff_settings(compressor, options)
+                config_context_length=_configured_context_length(config, model, runtime.get('provider') or '',
+                                                                 runtime.get('base_url') or '',
+                                                                 config.get('custom_providers')),
+                custom_providers=config.get('custom_providers'),
+                collapse_agent_messages=bool(context.get('collapse_agent_messages')))
             # Only the id: bind_session_state would load and persist this row's cooldowns outside the receipt.
             compressor._session_id = snapshot['target']
             compressed = compressor.compress(json.loads(json.dumps(head)), force=True,
@@ -102,7 +106,8 @@ async def prepare_compress(authority, live, payload, prepared):
     owner.context_compressor = compressor
     owner.owned = resident is None and not isinstance(compressor, ContextCompressor)
     if compressed is not None:
-        compressed = await asyncio.to_thread(_carry_plan, store, snapshot['target'], compressed)
+        compressed = await asyncio.to_thread(_assemble_handoff, store, snapshot['target'], messages, compressed,
+                                             tail)
     system_prompt = None
     if compressed is not None:
         system_prompt = await asyncio.to_thread(_pinned_prompt, store, snapshot['target'], compressed, options)
@@ -130,18 +135,18 @@ async def prepare_compress(authority, live, payload, prepared):
                 in_place=compaction_in_place(options), system_prompt=system_prompt)
 
 
-def _carry_plan(store, session_id, compressed):
-    """The agent path's todo fold: the open items of the session's stored list ride the compacted
-    transcript, so the first turn after this ``/compress`` still sees the plan."""
+def _assemble_handoff(store, session_id, messages, compressed, tail):
+    """The agent path's own post-summary pipeline (``agent.compaction_pipeline.assemble_handoff``): the reply,
+    the open todo items and the work state ride the compacted transcript exactly as an automatic compaction's."""
     from agent.agent_runtime_helpers import repair_message_sequence
-    from agent.conversation_compression import _fold_todo_snapshot
+    from agent.compaction_pipeline import assemble_handoff
     from tools.todo_tool import TodoStore
-    owner = SimpleNamespace(_todo_store=TodoStore(), persistence=store, session_id=session_id)
+    owner = SimpleNamespace(_todo_store=TodoStore(), persistence=store, session_id=session_id, task_id=session_id)
     owner._repair_message_sequence = lambda messages: repair_message_sequence(owner, messages)
     try:
-        _fold_todo_snapshot(owner, compressed)
-    except Exception:  # health: allow BLE001 -- the plan is re-readable with the todo tool; never fail /compress
-        logger.warning('Folding the todo list into the compacted transcript failed', exc_info=True)
+        assemble_handoff(owner, messages, compressed, verbatim_tail=tail or None, session_id=session_id)
+    except Exception:  # health: allow BLE001 -- the parts are re-readable (todo tool, session_search); never fail /compress
+        logger.warning('Assembling the handoff for /compress failed', exc_info=True)
     return compressed
 
 
