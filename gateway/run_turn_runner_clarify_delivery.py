@@ -126,7 +126,7 @@ def _clarify_send_then_wait(fut, *, clarify_id: str, session_key: str, clarify_m
     late.disarm()
     if late.undeliverable:
         return late.undeliverable, False
-    if response == clarify_mod.CANCELLED:
+    if response in (clarify_mod.CANCELLED, clarify_mod.RESTARTED):
         return response, False
     if response is None or response == "":
         return f"[user did not respond within {int(timeout / 60)}m]", False
@@ -138,7 +138,7 @@ def wait_handed_over(clarify_id: str, clarify_mod) -> tuple[str, bool]:
     out already, so only the wait runs. Same ``(response, answered)`` contract as ``_clarify_send_then_wait``."""
     timeout = clarify_mod.get_clarify_timeout()
     response = clarify_mod.wait_for_response(clarify_id, timeout=float(timeout))
-    if response == clarify_mod.CANCELLED:
+    if response in (clarify_mod.CANCELLED, clarify_mod.RESTARTED):
         return response, False
     if response is None or response == "":
         return f"[user did not respond within {int(timeout / 60)}m]", False

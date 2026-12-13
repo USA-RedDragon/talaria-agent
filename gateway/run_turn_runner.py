@@ -721,7 +721,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
         from gateway.run_turn_runner_clarify_delivery import UNDELIVERED_ALL
-        from tools.clarify_gateway import CANCELLED, SKIPPED
+        from tools.clarify_gateway import CANCELLED, RESTARTED, RESTARTED_NOTICE, SKIPPED
         if _finite_viewer_turn():
             # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
             # Answer headless at once, as main's _single_query_clarify_callback did in process.
@@ -751,6 +751,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
+            if raw == RESTARTED:
+                reply.update(outcome="cancelled", notice=RESTARTED_NOTICE)
+                break
             if not answered:
                 # The surface's own no-answer text ("could not be delivered", "did not respond
                 # within Nm") rides along as ``notice``: blank answers alone read as user
@@ -770,7 +773,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         The card belongs to the chat, not to the turn that spawned the subagent: it is shown and answered after
         that turn ended, and it waits the clarify timeout."""
         from gateway.run_turn_runner_clarify_delivery import UNDELIVERED_ALL
-        from tools.clarify_gateway import CANCELLED, SKIPPED
+        from tools.clarify_gateway import CANCELLED, RESTARTED, RESTARTED_NOTICE, SKIPPED
         if _finite_viewer_turn():
             from gateway.session_finite import finite_clarify_reply
             return finite_clarify_reply()
@@ -789,6 +792,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     reply.setdefault("marks", {})[entry["qid"]] = marks
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
+                break
+            if raw == RESTARTED:
+                reply.update(outcome="cancelled", notice=RESTARTED_NOTICE)
                 break
             if not answered:
                 undelivered = raw in UNDELIVERED_ALL

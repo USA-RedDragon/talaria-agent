@@ -278,8 +278,9 @@ class TestUnlimitedWait:
         assert result_box["r"] == "B"
 
     def test_interrupt_on_waiting_thread_withdraws_unlimited_wait(self):
-        """/stop or gateway shutdown signals the turn's thread; the wait is released as cancelled
-        (as the approval wait is) instead of holding the turn for the whole clarify timeout."""
+        """/stop signals the turn's thread; the wait is released as cancelled (as the approval wait is)
+        instead of holding the turn for the whole clarify timeout. A gateway stop ends it as RESTARTED
+        (tests/tools/test_clarify_restart_interrupt.py)."""
         from tools import clarify_gateway as cm
         from tools.interrupt import set_interrupt
 
@@ -294,7 +295,7 @@ class TestUnlimitedWait:
         t.start()
         wait_until(lambda: "tid" in box, timeout=5, what="the waiter thread to start")
         try:
-            set_interrupt(True, box["tid"], reason="gateway shutdown")
+            set_interrupt(True, box["tid"], reason="user stop")
             t.join(timeout=5.0)
         finally:
             set_interrupt(False, box["tid"])

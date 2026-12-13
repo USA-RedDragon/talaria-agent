@@ -56,6 +56,11 @@ TEXT_NO_PENDING = "no_pending"
 SKIP_WORD = "skip"
 SKIPPED = "\x00skipped"
 CANCELLED = "\x00cancelled"
+# The wait ended because the gateway stopped (a restart's hard interrupt) with the question still open: nobody
+# declined it, so the agent is told to ask again, never that it was cancelled.
+RESTARTED = "\x00restarted"
+RESTART_INTERRUPT_REASONS = frozenset({"gateway restart", "gateway shutdown"})
+RESTARTED_NOTICE = "Unanswered because the gateway restarted before you could answer; ask again."
 
 
 def register(clarify_id: str, session_key: str, question: str, choices: Optional[list[str]],
@@ -98,9 +103,10 @@ def wait_for_response(clarify_id: str, timeout: float) -> Optional[str]:
             # /stop or gateway shutdown on this turn's thread: withdraw the prompt the way the
             # approval wait does, or a planned stop sits out the whole clarify timeout and the
             # turn is left started (unknown after restart). A real answer that won the race stays.
+            from tools.interrupt import get_interrupt_reason
             with _lock:
                 if not entry.event.is_set():
-                    entry.response = CANCELLED
+                    entry.response = RESTARTED if get_interrupt_reason() in RESTART_INTERRUPT_REASONS else CANCELLED
             break
         # Periodic activity touch so the gateway's inactivity timeout doesn't kill the agent during long
         # code execution (#10807).
