@@ -1,0 +1,9 @@
+{
+ "route": {
+  "provider": "claude-pool",
+  "model": "claude-opus-5-5"
+ },
+ "prompt_sha": "e4491504354e13fd",
+ "prompt_chars": 1334,
+ "reply": "- Assistant reviewed `engine/indexer/wake_waiters.py` and observed that the `split_range` path holds the shard lock across a retry (potential lock-contention/deadlock concern). It only noted this and moved on \u2014 no fix applied, no further investigation recorded. Open item: whether holding the shard lock during retry in `split_range` needs fixing (UNVERIFIED impact)."
+}

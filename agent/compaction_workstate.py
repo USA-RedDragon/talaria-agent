@@ -1,9 +1,12 @@
 """The in-flight work state a compaction restores by code, never by the summary model.
 
 A summary can drop what the agent was doing: the user's last request, the step it announced, the command it
-started in the background, the subagent it is waiting on. Those are known exactly at the boundary, so Hermes
-copies them to the end of the new context (after the todo list, in the same trailing user row). The block is
-replaced, never stacked, at the next compaction.
+started in the background, the subagent it is waiting on, the ordered plan it wrote and that plan's gates, the
+open items it listed, the questions it is waiting on, the tools it built, its subagents' results, and the goal
+(with its criteria and gates) set for the chat. Those are known exactly at the boundary, so Hermes copies them
+to the end of the new context (after the todo list, in the same trailing user row). The block is replaced,
+never stacked, at the next compaction; the parts read from the transcript (``compaction_workstate_parts``)
+are parsed back from the old block, so they survive later compactions until a newer one replaces them.
 """
 
 from __future__ import annotations
@@ -111,6 +114,8 @@ def build(agent: Any, messages: list[dict[str, Any]], kept: list[dict[str, Any]]
     if last:
         lines.append("Your last message before the compaction (its next step is yours to carry out):\n"
                      + _clip(last, LAST_MESSAGE_MAX_CHARS))
+    if not small:
+        lines += _parts(messages, kept_text)
     for label, getter, render in (
         ("Background processes still running (poll or wait on them; do not start them again)",
          _running_processes, _render_process),
@@ -126,9 +131,79 @@ def build(agent: Any, messages: list[dict[str, Any]], kept: list[dict[str, Any]]
             shown = items[:MAX_ITEMS]
             extra = f"\n- … and {len(items) - len(shown)} more" if len(items) > len(shown) else ""
             lines.append(label + ":\n" + "\n".join(render(i) for i in shown) + extra)
+    goal = _goal_block(agent)
+    if goal:
+        lines.append(goal)
     if not lines:
         return ""
     return WORKSTATE_HEADING + "\n" + "\n\n".join(lines) + "\n" + WORKSTATE_END
+
+
+def previous_block(messages: list[dict[str, Any]]) -> str:
+    """The body of the newest work-state block in *messages* (``""`` when there is none)."""
+    from agent.conversation_compression import _message_text
+
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        text = _message_text(msg) or ""
+        start = text.rfind(WORKSTATE_HEADING)
+        if start >= 0:
+            end = text.find(WORKSTATE_END, start)
+            return text[start + len(WORKSTATE_HEADING):end if end >= 0 else len(text)]
+    return ""
+
+
+def _parts(messages: list[dict[str, Any]], kept_text: str) -> list[str]:
+    from agent import compaction_workstate_parts as wp
+
+    try:
+        old = previous_block(messages)
+        parts = wp.merge(wp.from_messages(messages), wp.parse(old) if old else wp.Parts())
+        return wp.drop_kept(parts, kept_text).render()
+    except Exception:  # health: allow BLE001 -- the work state must never cost a compaction
+        logger.warning("Reading the plan, open items and built tools failed; left out of the work state",
+                       exc_info=True)
+        return []
+
+
+GOAL_LABEL = "The goal set for this chat (from the goal store; a goal is done only when its gates pass):"
+
+
+def _goal_block(agent: Any) -> str:
+    """The chat's active or paused goal with its criteria and gates, rendered from the goal store."""
+    try:
+        from hermes_cli import goals
+
+        ids = getattr(goals, "agent_goal_session_ids", None)
+        sids = [str(i) for i in (ids(agent) if callable(ids) else ()) if i] or [str(getattr(agent, "session_id", "") or "")]
+        state = next((s for s in (goals.load_goal(sid) for sid in dict.fromkeys(sids) if sid) if s is not None), None)
+        if state is None or state.status not in ("active", "paused"):
+            return ""
+        body = _render_goal(state)
+        plan = getattr(goals, "render_goal", None)  # the goal plan's steps and edit gates, where goals keep them
+        extra = plan(state) if callable(plan) else ""
+        if extra:
+            body = f"{body}\n{extra}"
+        return f"{GOAL_LABEL}\n{body}" if body else ""
+    except Exception:  # health: allow BLE001 -- the work state must never cost a compaction
+        logger.warning("Reading the goal failed; left out of the work state", exc_info=True)
+        return ""
+
+
+def _render_goal(state: Any) -> str:
+    lines = [f"- Goal ({state.status}): {_clip(state.goal, 1000)}"]
+    if state.has_contract():
+        lines.append(state.contract.render_block())
+    for i, text in enumerate(state.subgoals or [], start=1):
+        lines.append(f"- Criterion {i}: {_clip(text, 300)}")
+    for gate in state.gates or []:
+        last = ("not run yet" if gate.last_exit_code is None
+                else ("passed" if gate.last_exit_code == 0 else f"failed with exit {gate.last_exit_code}"))
+        lines.append(f"- Gate: `{_clip(gate.command, 300)}` must pass (last run: {last}, {gate.attempts} attempts)")
+    if state.paused_reason:
+        lines.append(f"- Paused: {_clip(state.paused_reason, 300)}")
+    return "\n".join(lines)
 
 
 def _render_process(session: Any) -> str:
