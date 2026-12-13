@@ -380,6 +380,16 @@ class GatewayGoalsMixin:
             return
         await self._enqueue_goal_continuation(source, prompt)
 
+    async def _post_turn_resume_on_answer(self, *, session_entry: Any) -> bool:
+        """A user's turn ended on a goal paused for their decision: that message is the answer, so the
+        goal resumes now and this turn's judge continues it."""
+        def _load():
+            from hermes_cli.goals import GoalManager
+            return lambda sid: GoalManager(session_id=sid)
+
+        mgr = await self._post_turn_manager(session_entry, "goal answer", "goals", _load)
+        return bool(mgr is not None and await asyncio.to_thread(mgr.resume_if_answered))
+
     async def _post_turn_goal_start(
         self, *, session_entry: Any, source: Any, final_response: str, run_generation: int | None = None,
     ) -> bool:
@@ -450,6 +460,9 @@ class GatewayGoalsMixin:
         # folder is gone) is no evidence either (the TUI's hook skips it the same way): the tick is
         # released with no text, so a --until judge never grades it.
         failed = self._turn_failed()
+        if not is_internal and not failed:
+            with suppress(Exception):
+                await self._post_turn_resume_on_answer(session_entry=session_entry)
         hooks = [("loop completion", self._post_turn_loop_completion)]
         started = False
         try:

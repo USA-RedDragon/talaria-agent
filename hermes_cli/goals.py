@@ -120,7 +120,22 @@ _EVIDENCE_WAIT = (
     "If a measurement, build or test you started is still running, wait for it and read its result. "
     "Do not start a second change while the first is unmeasured.\n"
 )
-_EVIDENCE_STOP = "If the goal is complete, say so and stop. If you are blocked or need the user, say so and stop."
+_EVIDENCE_STOP = (
+    "If the goal is complete, say so and stop. If a decision only the user can make blocks every remaining "
+    "step, state the question and stop; otherwise a question is not a reason to stop.\n"
+)
+# Added when the judge saw the last turn end with a question the agent can answer itself.
+_EVIDENCE_OPEN_QUESTION = (
+    "Your last turn asked the user: {question}\n"
+    "Do not wait for the answer. If the choice is reversible, pick the sensible reversible default (the one "
+    "you recommended, if any), say which you picked, and keep working. Keep the question visible in your "
+    "reply so the user can still answer it and change course.\n"
+)
+# Always in the evidence continuation: what to do with a question for the user.
+_EVIDENCE_QUESTION_DEFAULT = (
+    "If you want to ask the user something reversible, pick the sensible reversible default, say which you "
+    "picked, and keep working; keep the question visible in your reply.\n"
+)
 _EVIDENCE_CONTRACT_NOTE = (
     "Stay within the stated boundaries and do not violate the constraints. Before claiming the goal is "
     "done, satisfy the Verification criterion and show the concrete evidence (command output, file "
@@ -215,6 +230,19 @@ JUDGE_WAIT_ON_MEASUREMENT_RULE = (
     "return WAIT on that process.\n"
 )
 _JUDGE_WAIT_RULE_ANCHOR = "Picking WAIT parks the loop"
+# The evidence style's question rule, appended after the verdict shapes. A turn that ends with a question
+# is not blocked: BLOCKED pauses the goal only when no work can move without the user.
+JUDGE_QUESTION_RULE = (
+    "\nQUESTIONS TO THE USER. A turn that ends by asking the user something, or says it is blocked on "
+    "their answer, is NOT blocked when the agent can pick a sensible reversible default (an option it "
+    "recommended, a default that exists) or other plan work remains. Return CONTINUE and put the "
+    "question text in ``question`` and the default in ``default``. Return BLOCKED for a question only "
+    "when it is a decision or approval only the user can give AND no other step can move without it.\n"
+    "Whenever the response asks the user something, or you return BLOCKED, add these fields to the JSON: "
+    '``"user_decision_required"`` (true only for a decision/approval only the user can give), '
+    '``"other_work_remains"`` (true when any other step can still move), ``"question"`` (the question '
+    'as the agent asked it) and ``"default"`` (the reversible default, or "").\n'
+)
 
 
 def judge_system_prompt(style: str) -> str:
@@ -222,7 +250,7 @@ def judge_system_prompt(style: str) -> str:
     if style == "classic":
         return JUDGE_SYSTEM_PROMPT
     head, sep, tail = JUDGE_SYSTEM_PROMPT.partition(_JUDGE_WAIT_RULE_ANCHOR)
-    return head + JUDGE_WAIT_ON_MEASUREMENT_RULE + sep + tail
+    return head + JUDGE_WAIT_ON_MEASUREMENT_RULE + sep + tail + JUDGE_QUESTION_RULE
 
 
 # Judge prompt line for live delegated subagents (WAIT-for-seconds vs CONTINUE).
@@ -573,6 +601,11 @@ class GoalState:
     # Set by /goal <text> while a turn was running: the goal is recorded now, but its kickoff turn
     # (and its first judge pass) wait for that turn to end. Taken once, by the post-turn hook.
     start_after_turn: bool = False
+    # The question the agent's last turn left for the user. ``open_question`` rides along while the goal
+    # keeps going (the agent took a default); ``awaiting_user`` is set only while the goal is paused for
+    # a decision only the user can give, and the user's next message resumes it.
+    open_question: str = ""
+    awaiting_user: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -607,6 +640,8 @@ class GoalState:
             overrides=[dict(o) for o in (data.get("overrides") or [])
                        if isinstance(o, dict) and o.get("scope") in ("once", "goal", "path")],
             start_after_turn=bool(data.get("start_after_turn")),
+            open_question=str(data.get("open_question") or ""),
+            awaiting_user=str(data.get("awaiting_user") or ""),
             **ints, **floats,
         )
 
@@ -1298,6 +1333,22 @@ def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def _question_extras(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The judge's structured question fields for a non-wait verdict, or None when it gave none.
+    ``judge_goal`` carries them in the directive slot (only a wait verdict uses it for a barrier)."""
+    if not any(k in data for k in ("user_decision_required", "other_work_remains", "question")):
+        return None
+
+    def _flag(key: str) -> Optional[bool]:
+        v = data.get(key)
+        if isinstance(v, str):
+            return v.strip().lower() in {"true", "yes", "1"}
+        return None if v is None else bool(v)
+
+    return {"user_decision_required": _flag("user_decision_required"), "other_work_remains": _flag("other_work_remains"),
+            "question": str(data.get("question") or "").strip(), "default": str(data.get("default") or "").strip()}
+
+
 def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, Any]]]:
     """Parse the judge's reply, fail-open. Returns ``(verdict, reason, parse_failed, wait_directive)``.
 
@@ -1323,7 +1374,7 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
     if verdict not in {"done", "blocked", "continue", "wait"}:
         verdict = "continue"
     if verdict != "wait":
-        return verdict, reason, False, None
+        return verdict, reason, False, _question_extras(data)
 
     def _first_int(*keys: str) -> Optional[int]:
         for k in keys:
@@ -1830,6 +1881,7 @@ class GoalManager:
             return None
         self._state.status = "paused"
         self._state.paused_reason = reason
+        self._state.awaiting_user = ""   # a hand pause is not waiting for an answer
         self._state.clear_wait()   # a wait barrier is meaningless once paused
         return self._save()
 
@@ -1838,11 +1890,22 @@ class GoalManager:
             return None
         self._state.status = "active"
         self._state.paused_reason = None
+        self._state.awaiting_user = ""
         self._state.clear_wait()   # resuming starts fresh
         self._state.reset_stuck()
         if reset_budget:
             self._state.turns_used = 0
         return self._save()
+
+    def resume_if_answered(self) -> bool:
+        """The user wrote to a goal paused for their decision: resume it (turn budget kept). A goal the
+        user paused by hand, or the judge paused for another reason, stays paused."""
+        if self._state is None or self._state.status != "paused" or not self._state.awaiting_user:
+            return False
+        self.resume(reset_budget=False)
+        self._state.awaiting_user = ""
+        self._save()
+        return True
 
     def clear(self) -> None:
         if self._state is None:
@@ -2406,6 +2469,20 @@ class GoalManager:
         # instead of burning turns on an unachievable goal or waving it through as complete.
         # BLOCKED verdict: the judge ruled the goal genuinely cannot be satisfied as stated (impossible, out
         # of scope, needs user input). See #100954.
+        extras = wait_directive if verdict != "wait" and isinstance(wait_directive, dict) else {}
+        question = str(extras.get("question") or "").strip()
+        if verdict == "blocked" and extras.get("other_work_remains"):
+            # The agent only says it is blocked: another step can move (or it can take a default), so the
+            # goal keeps going. The structured field decides, never the wording of the reply.
+            verdict = "continue"
+            state.last_verdict = verdict
+        if verdict == "blocked" and extras.get("user_decision_required"):
+            state.open_question, state.awaiting_user = "", question or reason
+            return self._pause_decision(
+                f"waiting for your decision: {state.awaiting_user}", "blocked", reason,
+                f"⏸ Goal paused — it needs a decision only you can give: {state.awaiting_user} "
+                "Answer in the chat and the goal resumes by itself.",
+            )
         if verdict == "blocked":
             return self._pause_decision(
                 f"judged unachievable: {reason}", "blocked", reason,
@@ -2442,11 +2519,13 @@ class GoalManager:
         if state.budget_spent():
             return self._budget_pause(state, "continue", reason)
 
+        state.open_question = question
         self._save()
         progress = f"{state.turns_used}/{state.max_turns}" if state.capped else f"turn {state.turns_used}"
+        shown = f" Still open for you: {question}" if question else ""
         return _decision(
             "active", True, self.next_continuation_prompt(), "continue", reason,
-            f"↻ Continuing toward goal ({progress}): {reason}",
+            f"↻ Continuing toward goal ({progress}): {reason}{shown}",
         )
 
     def next_continuation_prompt(self) -> Optional[str]:
@@ -2490,7 +2569,12 @@ class GoalManager:
                       _EVIDENCE_SUBGOALS_NOTE]
         current = s.current_step()
         ask = _EVIDENCE_ASK_STEP.format(step=current.id) if current is not None else _EVIDENCE_ASK
-        parts += [ask, _EVIDENCE_WAIT, _EVIDENCE_STOP]
+        parts += [ask, _EVIDENCE_WAIT]
+        if s.open_question:
+            parts.append(_EVIDENCE_OPEN_QUESTION.format(question=s.open_question))
+        else:
+            parts.append(_EVIDENCE_QUESTION_DEFAULT)
+        parts.append(_EVIDENCE_STOP)
         return "".join(parts)
 
     def render_contract(self) -> str:

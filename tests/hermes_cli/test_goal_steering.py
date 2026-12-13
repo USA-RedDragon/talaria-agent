@@ -40,7 +40,8 @@ def test_default_continuation_asks_what_the_last_result_showed(hermes_home):
             "and what does it change about what you do next? If it changes nothing, say why.") in prompt
     assert ("If a measurement, build or test you started is still running, wait for it and read its "
             "result. Do not start a second change while the first is unmeasured.") in prompt
-    assert "If the goal is complete, say so and stop. If you are blocked or need the user, say so and stop." in prompt
+    assert "If the goal is complete, say so and stop." in prompt
+    assert "a question is not a reason to stop" in prompt
 
 
 def test_default_style_is_evidence():
