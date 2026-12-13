@@ -427,6 +427,30 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     client that submits the prompt marks that turn's own row hidden, so the command shows once.
     A refusal, an error and a prompt with no notice leave no row."""
     result = await _execute_command(connection, ref, params, dispatch=dispatch)
+    wake = result.pop('wake', None) if isinstance(result, dict) else None
+    try:
+        return await _record_command_result(connection, ref, params, dispatch, result)
+    finally:
+        if wake:
+            await _admit_goal_turn(connection, ref, wake)
+
+
+async def _admit_goal_turn(connection, ref, text):
+    """The turn a /goal set or /goal resume starts: committed to the session's FIFO as a Hermes goal turn, behind
+    a running turn (never interrupting it) and after the command's own row."""
+    from gateway.session_automation import admit_route_wake
+    authority = connection.authority
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        return
+    try:
+        await admit_route_wake(authority.runner, authority.runner._adapter_for_source(live.source), live.source,
+                               text, 'goal-continuation')
+    except AuthorityRefusal:
+        logger.debug('goal turn not admitted', exc_info=True)
+
+
+async def _record_command_result(connection, ref, params, dispatch, result):
     if not isinstance(result, dict) or result.get('type') not in ('exec', 'send'):
         return result
     output = result.get('output') if result['type'] == 'exec' else result.get('notice')
@@ -555,12 +579,13 @@ async def _execute_command(connection, ref, params, *, dispatch=False):
         from gateway.session_control_actions import publish
         publish(authority, ref.session_id)
     prompt = prompt if prompt is not None else sink.prompt
+    wake = {'wake': sink.wake} if sink.wake and not prompt else {}
     if prompt:
         # The client submits the turn with its own durable input id; the gateway never does.
         notice = '\n'.join(filter(None, [*sink.notices, str(output or '')]))
         return {'type': 'send', 'message': prompt, 'display': sink.display or typed,
                 **({'notice': notice} if notice else {})}
-    return {'type': 'exec', 'output': '\n'.join(filter(None, [*sink.notices, _text(output)]))}
+    return {'type': 'exec', 'output': '\n'.join(filter(None, [*sink.notices, _text(output)])), **wake}
 
 
 def _text(output):

@@ -5,7 +5,8 @@ The messaging gateway's handlers deliver two things outside their return value: 
 ``_enqueue_goal_turn``). A local session's adapter has no transport and no FIFO reader: its turns
 are client-submitted admissions with the client's own durable input id. So while ``slash.exec``
 runs a handler for a local session, both are captured here and returned to the client as one
-``send`` directive (``notice`` + ``message``); the client submits it, the gateway never does.
+``send`` directive (``notice`` + ``message``); the client submits it, the gateway never does. A goal's turn is not
+the client's: it goes in ``wake`` and the gateway admits it itself, written by Hermes.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ class CommandSink:
     notices: list[str] = field(default_factory=list)
     prompt: str | None = None
     display: str | None = None
+    wake: str | None = None  # a turn Hermes starts itself (a goal's kickoff or resume), never the client's to submit
 
 
 def active_sink() -> CommandSink | None:

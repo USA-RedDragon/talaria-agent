@@ -401,23 +401,28 @@ class GatewayGoalsMixin:
         return await self._enqueue_goal_continuation(source, prompt)
 
     async def _enqueue_goal_continuation(self, source: Any, prompt: str) -> bool:
-        """Queue one goal continuation turn for *source*'s session; True when it was queued."""
+        """Queue one goal continuation turn for *source*'s session; True when it was queued.
+
+        The session authority's FIFO takes it first (``admit_route_wake``: a local session's turns are
+        admissions, a messaging route's wake borrows its committed human source), stored as Hermes' ``goal``
+        row. Only a route the authority does not serve falls back to the adapter FIFO."""
+        from gateway.session_automation import admit_route_wake
+        try:
+            if await admit_route_wake(self, self._delivery_adapter_for(source), source, prompt, "goal-continuation"):
+                return True
+        except Exception:  # health: allow BLE001 -- best-effort like the FIFO enqueue below; traceback logged
+            logger.debug("goal continuation: admission failed", exc_info=True)
         if getattr(source, "platform", None) == Platform.LOCAL:
-            # A local session's adapter FIFO has no reader: its turns are authority admissions.
-            # Commit the continuation there, as main's TUI chained it after the turn.
-            from gateway.session_automation import admit_route_wake
-            try:
-                return bool(await admit_route_wake(
-                    self, self._delivery_adapter_for(source), source, prompt, "goal-continuation"))
-            except Exception:  # health: allow BLE001 -- best-effort like the FIFO enqueue below; traceback logged
-                logger.debug("goal continuation: local admission failed", exc_info=True)
-                return False
+            return False  # a local session's adapter FIFO has no reader
         # Enqueue via the adapter's FIFO so a user message already in flight preempts naturally.
         try:
             adapter = self._delivery_adapter_for(source)
             _quick_key = self._session_key_for_source(source)
             if adapter and _quick_key:
-                self._enqueue_fifo(_quick_key, self._synthetic_prompt_event(source, prompt), adapter)
+                from agent.authorship import GOAL, injected
+                event = self._synthetic_prompt_event(source, prompt)
+                event._authorship = injected(GOAL)  # Hermes wrote it; the FIFO event is not internal
+                self._enqueue_fifo(_quick_key, event, adapter)
                 return True
         except Exception as exc:
             logger.debug("goal continuation: enqueue failed: %s", exc)

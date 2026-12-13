@@ -84,8 +84,7 @@ def test_commands_after_goal_achieved_are_stored(tmp_path, how):
                     return await rpc(ws, how, session_id=sid, command=line)
                 name, _, arg = line.partition(' ')
                 return await rpc(ws, how, session_id=sid, name=name, arg=arg)
-            sent = (await run('goal ship the cache'))['result']
-            await rpc(ws, 'prompt.submit', session_id=sid, input_id='goal-kick', text=sent['message'])
+            assert (await run('goal ship the cache'))['result']['type'] == 'exec'  # the gateway starts the turn
             deadline = time.time() + 40
             while time.time() < deadline and not any(
                     'Goal achieved' in (r.get('text') or '')

@@ -63,7 +63,12 @@ class GatewayGoalCommandsMixin:
         if result.clear_pending:
             self._clear_goal_continuations(event, result.clear_pending)
         if result.prompt:
-            self._enqueue_goal_turn(event, result.prompt, label="command enqueue", kickoff=result.kickoff)
+            from gateway.session_command_sink import active_sink
+            if not result.kickoff and active_sink() is None and event.source is not None:
+                # /goal resume: a continuation, not the user's message: Hermes' turn, through the authority FIFO
+                await self._enqueue_goal_continuation(event.source, result.prompt)
+            else:
+                self._enqueue_goal_turn(event, result.prompt, label="command enqueue", kickoff=result.kickoff)
         return result.output
 
     def _clear_goal_continuations(self, event: MessageEvent, verb: str) -> None:
@@ -81,14 +86,13 @@ class GatewayGoalCommandsMixin:
 
         A kickoff keeps the triggering message id / channel prompt / bound skills; a resume
         continuation carries none. Best-effort: failures only logged. A local ``slash.exec`` returns
-        the turn to the client as its ``send`` directive instead (the client submits it with its own
-        input id).
+        the turn to the slash.exec caller as ``wake``: the gateway admits it itself once the command's own
+        row is stored, written by Hermes (a client that submitted it would store it as typed text, and one
+        that did not would leave the goal idle).
         """
         from gateway.session_command_sink import active_sink
         if (sink := active_sink()) is not None:
-            sink.prompt = text
-            if not kickoff:
-                sink.display = "/goal resume"
+            sink.wake = text
             return
         try:
             adapter, quick_key = self._adapter_and_key_for(event)

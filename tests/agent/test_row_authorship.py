@@ -181,6 +181,47 @@ def test_the_scan_sees_a_bare_write(tmp_path, monkeypatch):
     assert _offenders() == []
 
 
+def _goal_continuation_gaps(tree):
+    """A goal turn Hermes queues must say who wrote it: a function that puts an event on the adapter FIFO
+    (``_enqueue_fifo``) assigns its ``_authorship``, and a producer wake (``admit_route_wake``) names a producer
+    whose kind ``gateway/session_authorship.py`` knows."""
+    from gateway.session_authorship import _PRODUCER_KINDS
+    gaps = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        if any(_name(c.func) == "_enqueue_fifo" for c in calls) and not any(
+                isinstance(n, ast.Attribute) and n.attr == "_authorship" and isinstance(n.ctx, ast.Store)
+                for n in ast.walk(fn)):
+            gaps.append(f"{fn.name}() queues a goal turn on the FIFO without _authorship")
+        for call in calls:
+            if _name(call.func) == "admit_route_wake":
+                producer = call.args[4] if len(call.args) > 4 else None
+                if not (isinstance(producer, ast.Constant) and producer.value in _PRODUCER_KINDS):
+                    gaps.append(f"{fn.name}() admits a wake whose producer has no authorship kind")
+    return gaps
+
+
+def test_the_goal_continuation_call_sites_name_hermes_as_author():
+    checked = 0
+    for rel in ("gateway/run_goals.py", "gateway/session_commands.py"):
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        assert _goal_continuation_gaps(tree) == [], rel
+        checked += sum(isinstance(n, ast.Call) and _name(n.func) in {"_enqueue_fifo", "admit_route_wake"}
+                       for n in ast.walk(tree))
+    assert checked >= 3  # run_goals' wake and FIFO fallback, the /goal command's admission
+
+
+def test_the_goal_scan_sees_an_unattributed_continuation():
+    bad = ast.parse("def go(self):\n    self._enqueue_fifo(k, event, adapter)\n"
+                    "async def wake(self):\n    await admit_route_wake(r, a, s, text, 'mystery')\n")
+    assert len(_goal_continuation_gaps(bad)) == 2
+    good = ast.parse("def go(self):\n    event._authorship = injected(GOAL)\n    self._enqueue_fifo(k, event, adapter)\n"
+                     "async def wake(self):\n    await admit_route_wake(r, a, s, text, 'goal-continuation')\n")
+    assert _goal_continuation_gaps(good) == []
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))

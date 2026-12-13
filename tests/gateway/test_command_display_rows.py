@@ -121,7 +121,7 @@ def test_goal_through_slash_exec_stores_the_typed_line_and_its_notice(tmp_path):
         thread.join(timeout=5)
 
     sent = out['goal ship the cache']
-    assert sent['type'] == 'send' and sent['recorded'] is True, out
+    assert sent['type'] == 'exec' and 'Goal set' in sent['output'] and 'message' not in sent, out  # the gateway starts the turn
     assert out['goal clear'].get('recorded') is None, out
     conn = sqlite3.connect(home / 'state.db')
     rows = conn.execute("SELECT content, display_metadata FROM messages WHERE display_kind = 'slash_command' ORDER BY id").fetchall()

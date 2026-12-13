@@ -2,8 +2,8 @@
 
 ``slash.exec`` on a real daemon: /plan /learn /init /moa /blueprint answer with
 the turn the messaging gateway would have rewritten (a ``send`` directive the client submits with
-its own input id; nothing is admitted by the gateway), /goal sets the session's goal row and
-returns its kickoff the same way, /subgoal /loop /heartbeat write the session's own row, /review
+its own input id; nothing is admitted by the gateway), /goal sets the session's goal row and the
+gateway admits its kickoff itself as a Hermes goal turn, /subgoal /loop /heartbeat write the session's own row, /review
 /refine answer from the session's cached agent, /curator /egress print their report.
 """
 import asyncio
@@ -115,15 +115,15 @@ def test_local_session_authoring_commands_run_the_gateway_handler(tmp_path):
     assert out['blueprint']['type'] == 'exec' and out['blueprint']['output'], out['blueprint']
     assert out['egress']['type'] == 'exec' and out['egress']['output'], out['egress']
     assert out['curator']['type'] == 'exec' and 'curator' in out['curator']['output'].lower(), out['curator']
-    # /goal: the session's own goal row, and its kickoff returned (never self-admitted).
-    goal = send('goal ship the cache')
-    assert 'ship the cache' in goal['message'] and 'ship the cache' in goal['notice'], goal
+    # /goal: the session's own goal row; its kickoff is admitted by the gateway (a Hermes goal turn), not returned.
+    goal = out['goal ship the cache']
+    assert goal['type'] == 'exec' and 'ship the cache' in goal['output'] and 'message' not in goal, goal
     assert 'add tests' in out['subgoal add tests']['output'], out['subgoal add tests']
     assert 'ship the cache' in out['goal status']['output'], out['goal status']
     # Nothing the commands returned was admitted by the gateway; /loop's first wake (fires now) is the
     # loop scheduler's own producer admission, not a command's.
     added = [r for r in out['admitted after'] if r not in out['admitted before'] and not r.startswith('["loop-tick"')]
-    assert added == [], added
+    assert [json.loads(r)[0] for r in added] == ['goal-continuation'], added
     # /loop, /heartbeat: state on the session's row.
     assert '30m' in out['loop every 30m check the queue']['output'], out['loop every 30m check the queue']
     assert 'check the queue' in out['loop']['output'], out['loop']
@@ -168,7 +168,7 @@ class _JudgeModel(Model):
 
 @pytest.mark.platforms("linux")
 def test_local_goal_kickoff_is_judged_and_continued_by_the_gateway(tmp_path):
-    """The client submits /goal's kickoff; the gateway's post-turn judge then admits the continuation
+    """The gateway admits /goal's kickoff itself; its post-turn judge then admits the continuation
     into the session's own FIFO (the local adapter has no FIFO reader) until the judge says done."""
     root = Path(__file__).resolve().parents[2]
     home, user, work = tmp_path / 'state', tmp_path / 'user', tmp_path / 'work'
@@ -193,7 +193,7 @@ def test_local_goal_kickoff_is_judged_and_continued_by_the_gateway(tmp_path):
             sid = (await rpc(ws, 'session.create', request_id='goal', source='tui', toolsets=[],
                              cwd=str(work)))['result']['session_id']
             kickoff = (await rpc(ws, 'slash.exec', session_id=sid, command='goal write the probe'))['result']
-            await rpc(ws, 'prompt.submit', session_id=sid, input_id='kick', text=kickoff['message'])
+            assert kickoff['type'] == 'exec' and 'message' not in kickoff, kickoff
             deadline = time.monotonic() + 60
             while True:
                 status = (await rpc(ws, 'slash.exec', session_id=sid, command='goal status'))['result']['output']
@@ -212,12 +212,10 @@ def test_local_goal_kickoff_is_judged_and_continued_by_the_gateway(tmp_path):
         peer.shutdown()
         peer.server_close()
         thread.join(timeout=5)
-    assert out['status'].startswith('✓ Goal done (2/20 turns)'), out['status']
-    users = [m['content'] for m in out['messages'] if m.get('role') == 'user']
+    assert out['status'].startswith('✓ Goal done (turn 2)'), out['status']
+    users = [m['content'] for m in out['messages'] if m.get('role') == 'user' and not m['content'].startswith(('/', '↻'))]
     assert users[0] == 'write the probe' and 'standing goal' in users[1], users
     with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
         rows = db.execute('SELECT request_id, principal_id FROM session_admissions').fetchall()
-    kick = [r for r in rows if r[0] == 'kick']
-    continuation = [r for r in rows if r[0] != 'kick']
-    assert len(kick) == 1 and len(continuation) == 1, rows
-    assert continuation[0][1].startswith('automation:') and 'goal-continuation' in continuation[0][0], rows
+    assert len(rows) == 2, rows  # the kickoff and the one continuation, both Hermes' goal-continuation admissions
+    assert all(r[1].startswith('automation:') and 'goal-continuation' in r[0] for r in rows), rows
