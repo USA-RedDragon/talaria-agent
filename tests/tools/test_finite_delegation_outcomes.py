@@ -234,10 +234,11 @@ def test_nonfinite_marker_preserves_background_dispatch(harness, monkeypatch, ma
     assert result["status"] == "dispatched", result
     assert result["mode"] == "background"
     assert "results" not in result
-    event = process_registry.completion_queue.get(timeout=5)
-    assert event["type"] == "async_delegation"
+    # Every task completes alone: one completion event per task.
+    events = [process_registry.completion_queue.get(timeout=5) for _ in children]
+    assert all(event["type"] == "async_delegation" for event in events)
     if api_history:
-        assert event["origin_session_id"] == "history-session"
+        assert all(event["origin_session_id"] == "history-session" for event in events)
     assert all(child.closed.wait(2) for child in children)
 
 

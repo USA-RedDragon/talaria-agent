@@ -85,13 +85,13 @@ def test_completion_display_keeps_payload_separate_across_surfaces(monkeypatch, 
         assert event == original
 
     from tools.process_registry_notifications import async_delegation_display_text
-    grouped = {"group": "Review", "goals": ["First", "Second"],
+    grouped = {"goals": ["First", "Second"],
                "results": [{"task_index": 0, "status": "completed"}, {"task_index": 1, "status": "failed"}]}
-    assert async_delegation_display_text(grouped) == "Subagent Tasks Finished with Issues: Review (2 tasks)"
+    assert async_delegation_display_text(grouped) == "Subagent Tasks Finished with Issues: First; Second (2 tasks)"
     early = {**grouped, "task_failure_notice": True, "results": [grouped["results"][1]]}
     assert async_delegation_display_text(early) == "Subagent Task Failed: Second"
     grouped["results"][1]["status"] = "completed"
-    assert async_delegation_display_text(grouped) == "Subagent Tasks Completed: Review (2 tasks)"
+    assert async_delegation_display_text(grouped) == "Subagent Tasks Completed: First; Second (2 tasks)"
     assert async_delegation_display_text({"goal": "Legacy task", "status": "timeout"}) == "Subagent Task Timed Out: Legacy task"
     assert "Failed" in async_delegation_display_text({"results": [], "error": "Worker crashed"})
     cli._print_user_message_preview("[ASYNC DELEGATION BATCH COMPLETE — user-authored]")
