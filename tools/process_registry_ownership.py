@@ -42,8 +42,9 @@ class ProcessOwnershipMixin:
             proc = spawn_owned(argv, purpose="terminal-background", **popen_kwargs)
             session._owned_pgid = proc.pid
             return proc
-        # noqa: subprocess-stdin — a forwarder: spawn_local passes stdin=DEVNULL in popen_kwargs
-        return subprocess.Popen(argv, start_new_session=True, **popen_kwargs)  # detached-spawn: ok — see _owns_job
+        # A forwarder: spawn_local passes its stdin in popen_kwargs; a caller that gave none gets DEVNULL.
+        stdin = popen_kwargs.pop("stdin", subprocess.DEVNULL)
+        return subprocess.Popen(argv, start_new_session=True, stdin=stdin, **popen_kwargs)  # detached-spawn: ok — see _owns_job
 
     def _own_pty_job(self, session: Any, pty_proc: Any) -> None:
         """The PTY child leads its own session and group (pty.fork). Its hangup reaches only jobs that

@@ -107,7 +107,7 @@ class Machine:
         if self.local:
             try:
                 done = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=LIST_TIMEOUT,
-                                      check=False)
+                                      check=False, stdin=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError, ValueError):
                 return None
             return done.stdout if done.returncode == 0 else None
