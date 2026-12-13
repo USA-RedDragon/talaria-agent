@@ -59,6 +59,14 @@ def identity(source: Any) -> Optional[dict[str, Any]]:
         v = get(k)
         if isinstance(v, str) and v.strip():
             ident[k] = v.strip()
+    if str(ident.get("provider") or "").lower() == "custom":
+        # A named custom provider runs as the bare class ``custom``: the chat's provider id is the name
+        # the user configured, so profiles, fences and logs say ``local-judge``, never ``custom``.
+        from hermes_cli.runtime_provider_custom import session_provider_identity
+        named = session_provider_identity("custom", get("requested_provider"), ident.get("base_url"), ident.get("model"))
+        named = named.removeprefix("custom:")
+        if named and named.lower() != "custom":
+            ident["resolved_provider"], ident["provider"] = ident["provider"], named
     ov = get("profile_overrides")
     if isinstance(ov, Mapping):
         ident["profile_overrides"] = dict(ov)
@@ -114,7 +122,7 @@ def allowed_providers(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[s
     st = settings(chat, cfg)
     if st is None or st.get("fence") is not True:
         return None
-    out = {str(chat.get("provider") or "").lower()}
+    out = {str(chat.get("provider") or "").lower(), str(chat.get("resolved_provider") or "").lower()}
     for route in (st.get("auxiliary") or {}).values():
         if isinstance(route, Mapping) and route.get("provider"):
             out.add(str(route["provider"]).lower())
@@ -125,6 +133,26 @@ def allowed_providers(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[s
     out.update(p.lower() for p in _names(st.get("allowed_providers")))
     out.discard("")
     return frozenset(out)
+
+
+def main_route_refusal(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+    """Why this chat's own main route is refused, else None. A fenced profile that names its providers
+    says where its chats run: a chat it matched by model id alone, on a provider it does not name (the
+    instance default carrying another model's id), is refused, not fenced onto that provider."""
+    cfg = cfg if cfg is not None else _config()
+    profile = profile_for(chat, cfg)
+    if profile is None or (profile.get("settings") or {}).get("fence") is not True:
+        return None
+    match = profile.get("match") or {}
+    provs = [p.lower() for p in _names(match.get("providers"))]
+    if not provs or "*" in provs:
+        return None
+    own = {str(chat.get(k) or "").lower() for k in ("provider", "resolved_provider")} - {""}
+    if own & set(provs):
+        return None
+    return (f"Model {chat.get('model') or '?'} belongs to the profile {profile.get('name')!r}, which runs on "
+            f"{', '.join(provs)}; this chat's provider is {chat.get('provider') or '?'}. Nothing was sent. "
+            f"Pick one of those providers for this model.")
 
 
 @contextlib.contextmanager
