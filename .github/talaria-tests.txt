@@ -1307,3 +1307,4 @@ tests/tools/test_parked_child_approval.py
 tests/tools/test_smart_judge_never_denies.py
 tests/agent/test_compaction_non_claude_route_isolation.py
 tests/agent/test_compaction_one_permanent_id.py
+tests/agent/test_compaction_restart_handoff.py
