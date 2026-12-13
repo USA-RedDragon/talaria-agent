@@ -1305,3 +1305,4 @@ tests/cron/test_unreachable_retry.py
 tests/gateway/test_child_approval_visible_without_turn.py
 tests/tools/test_parked_child_approval.py
 tests/tools/test_smart_judge_never_denies.py
+tests/agent/test_compaction_non_claude_route_isolation.py

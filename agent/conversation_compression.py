@@ -802,9 +802,11 @@ def _record_stall_interrupted_backoff(
 def resolve_compression_fallback_route() -> Optional[dict]:
     """Return the first usable ``auxiliary.compression.fallback_chain`` entry.
     The aux client applies the chain only from its exception handler, so a silent stall never reaches it; this
-    pins the route onto one bounded retry instead. Only the first complete entry: if it errors, the aux
+    pins the route onto one bounded retry instead. Only the first complete entry the current chat may reach
+    (a fenced chat's profile refuses the others, see agent/model_profiles.py): if it errors, the aux
     client's own exception path walks the rest. ``None`` when none is usable (skip compression)."""
     try:
+        from agent import model_profiles as _mp
         from agent.auxiliary_client import _fallback_entry_api_key, _get_auxiliary_task_config
         chain = _get_auxiliary_task_config("compression").get("fallback_chain")
     except Exception:
@@ -820,6 +822,9 @@ def resolve_compression_fallback_route() -> Optional[dict]:
         # Both are required to name a route. _resolve_fallback_entry applies
         # the same rule when the aux client walks this chain itself.
         if not provider or not model:
+            continue
+        if not _mp.route_allowed(provider):
+            logger.info("compression fallback_chain[%d](%s) is outside this chat's allowed providers", index, provider)
             continue
         try:
             api_key = _fallback_entry_api_key(entry)
@@ -840,10 +845,14 @@ def resolve_compression_fallback_route() -> Optional[dict]:
     return None
 
 
-def _stall_retry_routes(escalate_deterministic: bool) -> list:
-    """Pinned routes for the stall retry, in order: the configured chain entry, then (only once a
-    stall-class backoff has already burned a window in this session) the deterministic fallback summary."""
-    routes = [route for route in (resolve_compression_fallback_route(),) if route is not None]
+def _stall_retry_routes(escalate_deterministic: bool, agent: Any = None) -> list:
+    """Pinned routes for the stall retry, in order: the configured chain entry ``agent``'s chat may reach,
+    then (only once a stall-class backoff has already burned a window in this session) the deterministic
+    fallback summary. The chat is bound here: hygiene, /compress and idle compaction run outside a turn."""
+    from agent import model_profiles as _mp
+    names_a_route = agent is not None and _mp.identity(agent) is not None
+    with (_mp.bind_chat(agent) if names_a_route else contextlib.nullcontext()):
+        routes = [route for route in (resolve_compression_fallback_route(),) if route is not None]
     if escalate_deterministic:
         from agent.context_compressor import DETERMINISTIC_SUMMARY_ROUTE
         routes.append(dict(DETERMINISTIC_SUMMARY_ROUTE))
@@ -899,7 +908,7 @@ def _retry_compression_on_fallback_chain(
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
-    for route in _stall_retry_routes(escalate_deterministic):
+    for route in _stall_retry_routes(escalate_deterministic, telemetry_agent):
         recovered = _run_pinned_compression_retry(
             route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
