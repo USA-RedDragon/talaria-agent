@@ -34,7 +34,7 @@ class FakeDevice:
     def execute(self, command, cwd="", timeout=None, **kwargs):
         self.calls.append({"command": command, "cwd": cwd, "timeout": timeout})
         if self.offline:
-            return {"output": OFFLINE, "returncode": 255}
+            return {"output": OFFLINE, "returncode": 255, "not_run": "device_offline"}
         try:
             proc = subprocess.run(command.replace(DECLARED, str(self.root)), shell=True, cwd=self.root,
                                   capture_output=True, text=True, timeout=timeout or 30)

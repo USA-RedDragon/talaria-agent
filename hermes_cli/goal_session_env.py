@@ -19,7 +19,10 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-_OFFLINE_EXIT = 255  # what the device router returns for a command it could not deliver
+# The device router (the Talaria device plugin, v0.32.55 and later) marks a command that never ran
+# because its device is not connected with this value in the result's ``not_run`` field.
+NOT_RUN_DEVICE_OFFLINE = "device_offline"
+_OFFLINE_EXIT = 255  # what older routers return for such a command, with no marker
 
 
 @dataclass
@@ -39,6 +42,11 @@ class GateNotRun(Exception):
 
 
 def _is_offline(result: dict[str, Any]) -> bool:
+    marker = result.get("not_run")
+    if marker is not None:
+        return marker == NOT_RUN_DEVICE_OFFLINE
+    # TODO(remove once the Talaria plugin with the ``not_run`` marker has shipped, one release after
+    # v0.32.55): routers without the marker are told only by their message text.
     out = str(result.get("output") or "")
     return result.get("returncode") == _OFFLINE_EXIT and "not connected" in out and "did not run" in out
 
