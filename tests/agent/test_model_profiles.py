@@ -161,3 +161,17 @@ def test_nothing_is_hard_blocked_a_listed_route_is_valid_and_widens_the_fence(_c
         over = chat(KIMI, profile_overrides={"subagent_routes": ["flash"]})
         assert mp.subagent_route_allowed("kimi", "deepinfra", over) is None      # the profile's list plus the override
         assert mp.subagent_route_allowed("flash", "deepinfra", over) is None
+
+
+def test_a_subagent_with_no_route_runs_on_the_chats_own_model():
+    """Auto with no auto route yields an empty route: the documented rule is the chat's own model, so a fenced chat
+    on a provider of its profile may start it; a route naming a provider outside the profile stays refused."""
+    from tools.delegate_tool_routes import _check_family_boundary
+    local = {"provider": "custom", "model": "qwen"}
+    own = SimpleNamespace(creds=dict(local), routing_cfg={})
+    _check_family_boundary(0, {}, own, chat(local))                      # no route: own model, on the profile
+    haiku = {"provider": "claude-pool", "model": "claude-haiku-5-5"}
+    with pytest.raises(ValueError, match="may not see"):
+        _check_family_boundary(0, {}, SimpleNamespace(creds=dict(haiku), routing_cfg={}), chat(local))
+    with pytest.raises(ValueError, match="not one of"):                  # a route naming a provider: still listed only
+        _check_family_boundary(0, haiku, SimpleNamespace(creds=dict(haiku), routing_cfg={}), chat(local))

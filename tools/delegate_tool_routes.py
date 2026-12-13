@@ -323,7 +323,8 @@ def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: Tas
     from agent import model_profiles as _mp
     creds = task_route.creds or {}
     label = route.get("label") or route.get("provider") or creds.get("provider")
-    why = _mp.subagent_route_allowed(route.get("label"), creds.get("provider") or route.get("provider"), parent_agent)
+    why = _mp.subagent_route_allowed(route.get("label"), creds.get("provider") or route.get("provider"), parent_agent,
+                                    own_model=not any(route.get(k) for k in ("label", "provider", "model")))
     if why:
         raise ValueError(f"Task {index}: {why}; pick one of the chat's routes or no route.")
     fallbacks = (task_route.routing_cfg or {}).get("fallback_providers")
