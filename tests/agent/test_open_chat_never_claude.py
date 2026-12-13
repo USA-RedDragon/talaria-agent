@@ -124,5 +124,5 @@ def test_an_unlocked_qwen_chat_whose_first_call_fails_never_reaches_a_claude_pro
 
 
 def test_positive_control_without_the_fence_the_failed_call_does_reach_claude(monkeypatch):
-    agent, reached, _ = _first_call_fails(monkeypatch, {'model_profiles': [CFG['model_profiles'][1]]})
+    _agent, reached, _ = _first_call_fails(monkeypatch, {'model_profiles': [CFG['model_profiles'][1]]})
     assert 'claude-pool' in reached, reached
