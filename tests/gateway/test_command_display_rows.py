@@ -156,3 +156,20 @@ async def test_a_goal_verdict_on_a_local_session_is_stored_where_it_was_shown(mo
     await GatewayGoalsMixin._send_goal_status_notice(object(), source, '✓ Goal achieved: both replies exist')
     assert published == [('chat-1', {'kind': 'goal', 'text': '✓ Goal achieved: both replies exist'}, 'status.update')]
     assert stored == [(authority, 'chat-1', '✓ Goal achieved: both replies exist')]
+
+
+@pytest.mark.asyncio
+async def test_a_display_row_that_cannot_be_stored_is_an_error_naming_the_cause(monkeypatch, caplog):
+    """The command still answers; the failed write is logged at error level with its session and cause."""
+    import logging
+    from gateway import session_display_rows
+    from gateway import session_viewer_close
+
+    def boom(authority, session_id):
+        raise RuntimeError('stale epoch')
+    monkeypatch.setattr(session_viewer_close, '_physical_target', boom)
+    with caplog.at_level(logging.WARNING):
+        stored = await session_display_rows.record_command(SimpleNamespace(), 'sess-1', '/usage', 'out')
+    assert stored is False
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors and 'sess-1' in errors[0].getMessage() and 'stale epoch' in errors[0].getMessage(), caplog.records

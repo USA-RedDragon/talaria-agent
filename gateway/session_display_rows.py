@@ -22,9 +22,12 @@ async def _store(authority, session_id: str, write: Callable[[Any, str], Optiona
         from gateway.session_viewer_close import _physical_target
         target = _physical_target(authority, session_id)
         row = await tracked_write(authority, partial(write, authority_persistence(authority).messages, target))
+        if row is None:
+            logger.error("a display row for session %s was not stored (target %s): the write returned no row", session_id, target)
         return row is not None
-    except Exception:
-        logger.warning("failed to store a display row", exc_info=True)
+    except Exception as exc:
+        logger.error("failed to store a display row for session %s: %s: %s", session_id, type(exc).__name__, exc,
+                     exc_info=True)
         return False
 
 

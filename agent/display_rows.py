@@ -39,7 +39,8 @@ def record_lifecycle_notice(messages: Any, session_id: str, text: str) -> Option
 def _append(messages: Any, session_id: str, content: str, display_kind: str, metadata: dict, kind: str) -> Optional[int]:
     try:
         return int(messages.append_display_only(session_id, content, display_kind, metadata, kind))
-    except Exception:
+    except Exception as exc:
         # A notice that could not be stored must never fail the command or the turn that showed it.
-        logger.warning("failed to store a %s row", display_kind, exc_info=True)
+        logger.error("failed to store a %s row for session %s: %s: %s", display_kind, session_id, type(exc).__name__, exc,
+                     exc_info=True)
         return None
