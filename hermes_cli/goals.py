@@ -813,6 +813,23 @@ def save_goal(session_id: str, state: GoalState) -> None:
         logger.debug("GoalManager: set_meta failed: %s", exc)
 
 
+def save_goal_if_current(session_id: str, state: GoalState, expected: GoalState) -> bool:
+    """Persist ``state`` only while the stored goal is still ``expected`` (same text and creation time) and not
+    cleared: one conditional write, so a goal replaced or cleared meanwhile is never written over. ``False`` when
+    the stored goal differs or is gone; a store that is unavailable drops the write as ``save_goal`` does."""
+    db = _get_session_db()
+    if db is None:
+        _warn_dropped_write("GoalManager", "goal", session_id)
+        return True
+    try:
+        return bool(db.state_meta.set_if_json(
+            _meta_key(session_id), state.to_json(),
+            equals={"goal": expected.goal, "created_at": expected.created_at}, differs={"status": "cleared"}))
+    except Exception as exc:
+        logger.debug("GoalManager: set_meta failed: %s", exc)
+        return True
+
+
 def clear_goal(session_id: str) -> None:
     """Mark a goal cleared in the DB (preserved for audit, status=cleared)."""
     state = load_goal(session_id)
@@ -1720,11 +1737,12 @@ class GoalManager:
             s.plan, s.overrides = stored.plan, stored.overrides
 
     def _save(self) -> Optional[GoalState]:
-        if self._evaluating is not None:
-            stored = load_goal(self.session_id)
-            if stored is None or not _same_goal(stored, self._evaluating) or stored.status == "cleared":
-                raise _GoalSuperseded()
         self._refresh_shared()
+        if self._evaluating is not None:
+            # Check and write are one conditional statement: a goal replaced or cleared in between is kept.
+            if not save_goal_if_current(self.session_id, self._state, self._evaluating):
+                raise _GoalSuperseded()
+            return self._state
         save_goal(self.session_id, self._state)
         return self._state
 

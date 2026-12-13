@@ -231,3 +231,31 @@ def test_ending_turn_starts_the_mid_run_goal_once_and_does_not_judge_it(hermes_h
     assert "new goal text" in runner.started[0]
     assert load_goal("mid4").start_after_turn is False
     assert load_goal("mid4").turns_used == 0
+
+
+@pytest.mark.parametrize("replacement", ["new goal", None])
+def test_a_goal_replaced_between_the_check_and_the_write_is_not_overwritten(hermes_home, replacement):
+    """The window inside ``_save``: the goal is checked, another writer replaces (or clears) it, then the write
+    lands. The check and the write are one conditional statement, so the late write changes nothing."""
+    old = GoalManager(session_id="window")
+    old.set("old goal", max_turns=5)
+    old._evaluating = old._state
+    real_refresh, fired = old._refresh_shared, []
+
+    def refresh_then_race():
+        real_refresh()
+        if not fired:
+            fired.append(True)
+            other = GoalManager(session_id="window")
+            if replacement:
+                other.set(replacement, max_turns=5)
+            else:
+                other.clear()
+    old._refresh_shared = refresh_then_race
+    old._state.turns_used = 3
+    with pytest.raises(goals._GoalSuperseded):
+        old._save()
+    stored = load_goal("window")
+    assert fired
+    assert stored.turns_used == 0
+    assert (stored.goal, stored.status) == (("new goal", "active") if replacement else ("old goal", "cleared"))

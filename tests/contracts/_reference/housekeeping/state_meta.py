@@ -6,7 +6,8 @@ Registered onto the assembled backend as the ``state_meta`` attribute per the ap
 from __future__ import annotations
 
 import string
-from typing import Dict, Optional
+import json
+from typing import Any, Dict, Mapping, Optional
 
 from persistence import ProfileScope
 from persistence.housekeeping.state_meta import StateMetaEntry
@@ -50,6 +51,19 @@ class InMemoryStateMetaRepository:
         scope = self._backend.scope
         require_key(key)
         state_meta_table(self._backend, scope)[key] = value
+
+    def set_if_json(self, key: str, value: str, *, equals: Mapping[str, Any], differs: Mapping[str, Any]) -> bool:
+        require_key(key)
+        table = state_meta_table(self._backend, self._backend.scope)
+        try:
+            stored = json.loads(table.get(key, ""))
+        except ValueError:
+            return False
+        if not isinstance(stored, dict) or any(stored.get(f) != v for f, v in equals.items()) or any(
+                stored.get(f) == v for f, v in differs.items()):
+            return False
+        table[key] = value
+        return True
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope

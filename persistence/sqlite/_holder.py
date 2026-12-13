@@ -1457,6 +1457,18 @@ class StoreHolder:
         else:
             self._write_sql(sql, (key, value))
 
+    def set_meta_if_json(self, key: str, value: str, equals: dict, differs: dict) -> bool:
+        """One conditional UPDATE: the check on the stored JSON's top-level fields and the write are one statement."""
+        where, params = ["key = ?", "json_valid(value)"], [key]
+        for field, want in equals.items():
+            where.append("json_extract(value, ?) = ?")
+            params += ["$." + field, want]
+        for field, bad in differs.items():
+            where.append("json_extract(value, ?) IS NOT ?")
+            params += ["$." + field, bad]
+        sql = "UPDATE state_meta SET value = ? WHERE " + " AND ".join(where)
+        return self._write_rowcount(sql, (value, *params)) > 0
+
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""

@@ -3,7 +3,7 @@ own ``get_meta``, ``set_meta`` and ``list_meta_prefix``."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from persistence.housekeeping.state_meta import StateMetaEntry
 
@@ -29,6 +29,12 @@ class SQLiteStateMetaRepository:
             raise ValueError("state_meta key must be non-empty")
         with translated():
             self._store.holder().set_meta(key, value)
+
+    def set_if_json(self, key: str, value: str, *, equals: Mapping[str, Any], differs: Mapping[str, Any]) -> bool:
+        if not key:
+            raise ValueError("state_meta key must be non-empty")
+        with translated():
+            return self._store.holder().set_meta_if_json(key, value, equals, differs)
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         if not prefix:

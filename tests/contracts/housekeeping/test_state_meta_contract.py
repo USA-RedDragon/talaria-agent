@@ -131,3 +131,21 @@ def test_list_prefix_is_scope_isolated(backend, scope_a, scope_b):
     store_b.state_meta.set("loop:only-b", "2")
     assert [e.key for e in store_a.state_meta.list_prefix("loop:")] == ["loop:only-a"]
     assert [e.key for e in store_b.state_meta.list_prefix("loop:")] == ["loop:only-b"]
+
+
+def test_set_if_json_writes_only_while_the_stored_fields_match(backend, scope_a):
+    # CONTRACT: the field check and the write are one atomic step; a failed check writes nothing and answers False.
+    store_a = backend.open(scope_a)
+    meta = store_a.state_meta
+    assert meta.set_if_json("goal:s", "{}", equals={"goal": "a"}, differs={}) is False  # unset key
+    assert meta.get("goal:s") is None
+    meta.set("goal:s", '{"goal": "a", "created_at": 1.5, "status": "active"}')
+    assert meta.set_if_json("goal:s", '{"goal": "b"}', equals={"goal": "x"}, differs={}) is False
+    assert meta.set_if_json("goal:s", '{"goal": "b"}', equals={"goal": "a", "created_at": 1.5},
+                            differs={"status": "active"}) is False
+    assert meta.get("goal:s") == '{"goal": "a", "created_at": 1.5, "status": "active"}'
+    assert meta.set_if_json("goal:s", '{"goal": "a", "n": 2}', equals={"goal": "a", "created_at": 1.5},
+                            differs={"status": "cleared"}) is True
+    assert meta.get("goal:s") == '{"goal": "a", "n": 2}'
+    meta.set("plain", "not json")
+    assert meta.set_if_json("plain", "x", equals={}, differs={}) is False

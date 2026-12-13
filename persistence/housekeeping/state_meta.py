@@ -15,7 +15,7 @@ Error taxonomy: a store failure surfaces as the store errors (``TransientStoreEr
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 
 __all__ = ["StateMetaEntry", "StateMetaRepository"]
@@ -39,6 +39,12 @@ class StateMetaRepository(Protocol):
 
     def set(self, key: str, value: str) -> None:
         """Upsert ``key`` to ``value`` in this scope: a first write creates, a later write overwrites, and a following ``get`` reads the latest value. Empty ``key`` raises ``ValueError`` before any store access; a read-only assembly refuses with a typed store error and writes nothing."""
+        ...
+
+    def set_if_json(self, key: str, value: str, *, equals: Mapping[str, Any], differs: Mapping[str, Any]) -> bool:
+        """Overwrite ``key`` with ``value`` only if its stored value is a JSON object whose top-level fields match
+        ``equals`` and none match ``differs``, checked and written as one atomic step (no other writer can land
+        between them). ``False`` and nothing written when the key is unset or the condition fails."""
         ...
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
