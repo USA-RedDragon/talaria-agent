@@ -321,3 +321,36 @@ def test_handoff_stops_env_pollers_before_providers_prepare(tmp_path, checkpoint
     assert registry.hand_off_for_restart(["device"]) == 1
     assert time.monotonic() - started < 1.5
     assert order == [("prepare", False)]
+
+
+@pytest.mark.platforms("linux")
+def test_handoff_does_not_wait_out_a_poller_stuck_in_a_probe(tmp_path, checkpoint):
+    # A poller inside a probe of a backend that answers slowly (a device mid-restart) used to hold the handoff for
+    # the whole 20 s join, with the old gateway's request listener holding every request meanwhile. Nothing needs
+    # that wait: the handed-off flag is set under the session lock, and a poller that comes back reads it.
+    import threading
+    release = threading.Event()
+
+    class SlowEnv(ShellEnv):
+        probing = threading.Event()
+
+        def execute(self, command, cwd="", timeout=10, **kwargs):
+            if "sleep 30" not in command and self.armed:
+                self.probing.set()
+                release.wait(30)
+            return super().execute(command, cwd=cwd, timeout=timeout, **kwargs)
+
+    env = SlowEnv(tmp_path)
+    env.armed = False
+    registry = ProcessRegistry()
+    session = _spawn(registry, env, "sleep 30")
+    env.armed = True
+    assert SlowEnv.probing.wait(5), "the poller never probed"
+    started = time.monotonic()
+    try:
+        assert registry.hand_off_for_restart(["device"]) == 1
+        assert time.monotonic() - started < 6
+        assert session.handed_off
+    finally:
+        release.set()
+        session._reader_thread.join(15)

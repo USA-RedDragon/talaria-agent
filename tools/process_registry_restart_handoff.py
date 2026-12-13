@@ -21,8 +21,10 @@ logger = logging.getLogger("tools.process_registry")
 
 # Output already read that the next gateway shows in the completion notice.
 HANDOFF_OUTPUT_TAIL_CHARS = 20_000
-# How long a handoff waits for an env poller that is inside a probe to notice it must stop.
-HANDOFF_POLLER_JOIN_SECONDS = 20.0
+# How long a handoff waits for an env poller that is inside a probe to notice it must stop. Only a courtesy (the
+# provider prepares with the probe done): the flag is set under the session lock and a poller that returns from its
+# probe reads it, so a slow backend must not hold the stop (the old gateway's listener holds requests meanwhile).
+HANDOFF_POLLER_JOIN_SECONDS = 2.0
 ENV_KIND = "env"
 RELAY_KIND = "carry"  # tools/process_registry_relay.py
 
