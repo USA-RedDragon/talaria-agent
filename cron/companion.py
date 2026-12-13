@@ -126,7 +126,7 @@ DIGEST_MINUTE_HOUR = (30, 7)
 
 MANAGED_BY = "companion"
 ROLES = ("check", "digest", "discovery")
-DISCOVERY_SCRIPT = "companion-discover.py"
+DISCOVERY_SCRIPTS = ("companion-discover.py", "companion_discover.py")
 
 
 def is_managed(job: Optional[dict[str, Any]]) -> bool:
@@ -181,7 +181,7 @@ def adopt_jobs(store: dict[str, Any], *, list_jobs: Callable[[], list[dict[str, 
     wanted = {"check": settings.get("check_job_id"), "digest": settings.get("digest_job_id"),
               "discovery": settings.get("discovery_job_id")}
     if not wanted["discovery"]:
-        found = [j["id"] for j in by_id.values() if str(j.get("script") or "").strip() == DISCOVERY_SCRIPT]
+        found = [j["id"] for j in by_id.values() if str(j.get("script") or "").strip() in DISCOVERY_SCRIPTS]
         if len(found) == 1:
             settings["discovery_job_id"] = wanted["discovery"] = found[0]
             changed = True

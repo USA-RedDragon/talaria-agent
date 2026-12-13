@@ -173,3 +173,14 @@ def test_a_single_quiet_topic_is_one_topic_not_its_letters(home, three_jobs):
     out = companion_chat.update_settings(home, {"quiet_add": "sports"}, now=NOW)
     assert out["quiet"] == ["sports"]
     assert companion_chat.update_settings(home, {"quiet_remove": "sports"}, now=NOW)["quiet"] == []
+
+
+def test_discovery_is_found_by_either_wrapper_name(home, store_dir):
+    check = jobs.create_job("c", "0 10 * * *", name="a")
+    digest = jobs.create_job("d", "0 10 * * *", name="b")
+    disc = jobs.create_job(None, "30 3 * * *", name="c", script="companion_discover.py", no_agent=True)
+    store = companion.load_store(store_dir)
+    store["settings"].update(check_job_id=check["id"], digest_job_id=digest["id"])
+    companion.save_store(store_dir, store)
+    companion_chat.state(home, now=NOW)
+    assert jobs.get_job(disc["id"])["managed_role"] == "discovery"
