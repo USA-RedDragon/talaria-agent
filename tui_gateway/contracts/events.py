@@ -314,9 +314,11 @@ class StatusUpdatePayload(Payload):
 
     kind: str
     text: str
+    #: ``"warn"`` when the line is a warning or diagnostic (a viewer shows it where it stays); absent for progress.
+    level: str | None = None
 
 
-event("status.update", StatusUpdatePayload, doc="Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …).")
+event("status.update", StatusUpdatePayload, doc="Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …); level: warn for a warning.")
 
 
 class SessionUsagePayload(Payload):

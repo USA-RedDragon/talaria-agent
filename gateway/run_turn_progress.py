@@ -1215,8 +1215,10 @@ class GatewayTurnProgressMixin:
         def present():
             if local_viewer_turn(self):
                 from agent.conversation_compression import compaction_status_kind
-                self._publish_execution("status.update", {"kind": compaction_status_kind(event_type, message),
-                                                          "text": prepared})
+                payload = {"kind": compaction_status_kind(event_type, message), "text": prepared}
+                if is_warning_status(event_type, message):
+                    payload["level"] = "warn"  # a viewer reads this, never the words
+                self._publish_execution("status.update", payload)
                 return
             fut = self._schedule(
                 _send_or_update_status_coro(ctx._status_adapter, ctx._status_chat_id, status_key, prepared, ctx._status_thread_metadata),
