@@ -314,7 +314,7 @@ def _recovery_lines(evt: dict) -> list[str]:
 
 
 def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> str:
-    """Consolidated block for a delegate_task fan-out that finished as one unit."""
+    """The block for one finished task of a delegate_task call (each task completes alone)."""
     results, goals = evt.get("results") or [], evt.get("goals") or []
     # ``goals`` is the whole delegate_task call (task_index indexes it); ``results`` is this unit's subset.
     n, n_unit = len(goals) or len(results), len(results) or len(goals)
@@ -323,11 +323,11 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     per_task_routes = bool(results) and all(_ran_on_line(r) for r in results)
     lines = _preamble(
         evt,
-        f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
-        f"A background fan-out unit you dispatched earlier — {unit} — has finished; its consolidated results are "
-        "below. Any other units from the same delegate_task call report separately as they finish. You may have "
-        "moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting "
-        "on siblings, end your turn after acting on this one.",
+        f"[ASYNC DELEGATION COMPLETE — {deleg_id}]",
+        f"A subagent you dispatched earlier — {unit} — has finished; its result is below. Every other task of the "
+        "same delegate_task call reports separately as it finishes. You may have moved on since dispatching — act "
+        "on this or re-dispatch if things have changed. If you are still waiting on other tasks, end your turn "
+        "after acting on this one.",
         completed_at, with_goal=False, with_model=not per_task_routes)
     lines[-1] += f"   Total duration: {evt.get('total_duration_seconds', evt.get('duration_seconds', '?'))}s"
     lines += _recovery_lines(evt)

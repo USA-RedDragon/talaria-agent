@@ -70,7 +70,7 @@ async def test_unviewed_failed_delegation_runs_as_a_turn(tmp_path, monkeypatch, 
         assert len(seen) == int(turn)
         assert len(_notes(authority, target, "deleg_fail")) == int(not turn)
         if turn:
-            assert "[ASYNC DELEGATION BATCH COMPLETE — deleg_fail]" in seen[0][0]
+            assert "[ASYNC DELEGATION COMPLETE — deleg_fail]" in seen[0][0]
         assert [r["outcome"] for r in _admissions(authority, ref)] == ["completed"]
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
