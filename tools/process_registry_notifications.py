@@ -318,8 +318,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     results, goals = evt.get("results") or [], evt.get("goals") or []
     # ``goals`` is the whole delegate_task call (task_index indexes it); ``results`` is this unit's subset.
     n, n_unit = len(goals) or len(results), len(results) or len(goals)
-    group = evt.get("group")
-    unit = f"group '{group}' ({n_unit} subagent(s))" if group is not None else f"{n_unit} subagent(s)"
+    unit = f"{n_unit} subagent(s)"
     # Each task names its own route below; the unit's one model would misreport a batch on several routes.
     per_task_routes = bool(results) and all(_ran_on_line(r) for r in results)
     lines = _preamble(
@@ -453,7 +452,7 @@ def async_delegation_display_text(evt: dict) -> str:
     if len(results) == 1:
         return f"Subagent Task {labels[0]}: {_short_title(titles[0])}"
     outcome = labels[0] if len(set(labels)) == 1 else "Finished with Issues"
-    title = " ".join(str(evt.get("group") or "").split()) or "; ".join(titles)
+    title = "; ".join(titles)
     return f"Subagent Tasks {outcome}: {_short_title(title)} ({len(results)} tasks)"
 
 
