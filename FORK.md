@@ -115,7 +115,6 @@ These changes are generic fixes or opt-in features without Talaria-specific name
 - `0127-subagent-job-watch`: fix(delegate): a chat message never stops its subagents' waits
 - `0132-background-run-time`: feat(process): a background command's start and end times reach the hub
 - `0140-session-search-position`: fix(session_search): say where a read or scroll sits in the chat
-- `0143-context-compacts-notice`: tell agents their context compacts on its own and how full it is
 - `0145-cron-run-own-approval-key`: a run uses its own approval session key
 - `0146-cron-notice-own-output`: a manual run's notice shows only the output that run saved
 - `0158-seen-images`: feat(display): keep a copy of every image the model saw

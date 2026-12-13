@@ -149,12 +149,8 @@ _COMPLETION_INSTRUCTIONS = (
     "unless the task/context explicitly gives that path. If no exact local path is provided, discover it first before "
     "issuing git/workdir-specific commands.\n\n"
     "Keep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and don't replay your "
-    "whole process. Your response is returned to the parent agent as a summary, and overlong summaries crowd out the "
-    "parent's context window."
-)
-CONTEXT_NOTE = (
-    "The conversation compacts on its own when it nears the window, so never stop or hand off because the context "
-    "seems long. Stop only when the task is done, blocked, or the iteration budget is used up."
+    "whole process. Your response is returned to the parent agent as a summary, and overlong summaries are hard for the "
+    "parent to use."
 )
 _ORCHESTRATOR_BLOCK = (
     "\n## Subagent Spawning (Orchestrator Role)\n"
@@ -215,7 +211,6 @@ def _build_child_system_prompt(
     from tools.delegate_tool_wait import AGENT_WAIT_NOTE, WAIT_NOTE
     parts.append("\n" + WAIT_NOTE)
     parts.append(AGENT_WAIT_NOTE)
-    parts.append("\n" + CONTEXT_NOTE)
     if role == "orchestrator":
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE
         parts.append(

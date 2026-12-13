@@ -38,115 +38,6 @@ def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
     view = user_originated_turn_view(msg)
     return view is not None and view.get("content") == user_message
 
-ITERATION_BUDGET_WARNING_TEMPLATE = (
-    "[SYSTEM NOTICE — iteration budget checkpoint] You have used {used} of {maximum} "
-    "iterations. Checkpoint durable progress now, then continue the task; do not stop "
-    "solely because of this warning."
-)
-
-
-def _append_to_tail_tool_result(messages: Any, notice: str) -> bool:
-    """Append ``notice`` to the newest tool result when it is not yet durable.
-
-    Only the current tool-result tail is mutable; an older turn may already be cached.
-    """
-    from agent.context_compressor import _DB_PERSISTED_MARKER
-    if (not messages or messages[-1].get("role") != "tool"
-            or messages[-1].get(_DB_PERSISTED_MARKER)):
-        return False
-    message = messages[-1]
-    content = message.get("content", "")
-    if isinstance(content, str):
-        message["content"] = content + f"\n\n{notice}"
-    elif isinstance(content, list) or content is None:
-        message["content"] = [*(content or []), {"type": "text", "text": notice}]
-    else:
-        return False
-    return True
-
-
-CONTEXT_NOTICE_FROM_PERCENT = 50
-CONTEXT_NOTICE_TEMPLATE = (
-    "[SYSTEM NOTICE — context] Context: {percent}% used. The conversation compacts on its own at "
-    "{threshold}%; never stop or hand off because the context seems long."
-)
-
-
-def _maybe_inject_context_notice(agent: Any, messages: Any) -> bool:
-    """Tell the agent how full its context is, once per 10% step from 50% up.
-
-    The figure is the last real prompt size over the window. The line goes on the newest tool
-    result (append-only, so the prompt cache holds), at most five times between compactions, and
-    never into the system prompt. The step latch clears once compaction brings use under 50%.
-    """
-    if getattr(agent, "_interrupt_requested", False):
-        return False
-    comp = getattr(agent, "context_compressor", None)
-    try:
-        used = int(getattr(comp, "last_prompt_tokens", 0) or 0)
-        window = int(getattr(comp, "context_length", 0) or 0)
-        trigger = int(getattr(comp, "threshold_tokens", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    if used <= 0 or window <= 0:
-        return False
-    percent = used * 100 // window
-    if percent < CONTEXT_NOTICE_FROM_PERCENT:
-        agent._context_notice_step = 0
-        return False
-    step = percent // 10 * 10
-    if step <= getattr(agent, "_context_notice_step", 0):
-        return False
-    notice = CONTEXT_NOTICE_TEMPLATE.format(percent=percent, threshold=min(100, trigger * 100 // window))
-    if not _append_to_tail_tool_result(messages, notice):
-        return False
-    agent._context_notice_step = step
-    return True
-
-
-def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
-    """Append the opt-in one-shot warning to the newest tool result."""
-    import os
-    from agent.delegation_context import is_dispatcher_owned_worker_context
-
-    # Cancellation results still need persistence, but must not urge more work.
-    if getattr(agent, "_interrupt_requested", False):
-        return False
-
-    ratio = getattr(agent, "budget_warning_ratio", None)
-    kanban_worker = (
-        bool(os.environ.get("HERMES_KANBAN_TASK"))
-        and is_dispatcher_owned_worker_context()
-        and "kanban_complete" in getattr(agent, "valid_tool_names", ())
-    )
-    if ratio is None and kanban_worker:
-        ratio = 0.9
-    budget = getattr(agent, "iteration_budget", None)
-    if (
-        ratio is None
-        or budget is None
-        or budget.max_total <= 1
-        or budget.max_total >= sys.maxsize
-        or getattr(agent, "_iteration_budget_warning_injected", False)
-        or budget.used < min(ratio * budget.max_total, budget.max_total - 1)
-    ):
-        return False
-    notice = ITERATION_BUDGET_WARNING_TEMPLATE.format(
-        used=budget.used, maximum=budget.max_total
-    )
-    if kanban_worker:
-        notice += (
-            " While tools are still available, call kanban_complete only if all task "
-            "requirements are verified, or kanban_request_review if it is ready for "
-            "review; otherwise persist a kanban_comment handoff and "
-            "continue. A diff or commit alone is not completion evidence."
-        )
-    if not _append_to_tail_tool_result(messages, notice):
-        return False
-    agent._iteration_budget_warning_injected = True
-    return True
-
-
 @dataclass
 class IterationPrep:
     """Always ``action == "fallthrough"``. ``messages`` is the (possibly filtered) transcript
@@ -195,8 +86,6 @@ def prepare_iteration(
     """Prepare ``messages`` for this iteration in the original order. Every mutation here is
     cache-safe by construction: steer text is appended as a new (not yet persisted) user row, the ghost-row
     filter neutralises copies of hidden interrupt placeholders, and repair runs BEFORE the request build."""
-    from agent.conversation_loop import _maybe_inject_run_budget_wrapup
-
     # nous.anthropic_wire=auto: a wire switch decided from the previous response lands here,
     # before this iteration's request is built and with nothing in flight.
     if getattr(agent, "_nous_wire_pending", None):
@@ -233,15 +122,6 @@ def prepare_iteration(
                 from agent.turn_context import reanchor_current_turn_user_idx
                 _turn_idx = reanchor_current_turn_user_idx(messages, user_message)
         _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer, turn_user_idx=_turn_idx)
-
-    # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
-    # newest tool result; off with no budget.
-    if getattr(agent, "run_budget_seconds", None):
-        _maybe_inject_run_budget_wrapup(agent, messages)
-
-    # Appended to the newest tool result; never a synthetic user/system row.
-    _maybe_inject_iteration_budget_warning(agent, messages)
-    _maybe_inject_context_notice(agent, messages)
 
     request_logger = getattr(agent, "logger", None) or logger  # same name as the origin module
     # Per-agent validation cursor skips re-parsing tool_call args already validated.

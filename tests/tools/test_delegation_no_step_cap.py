@@ -59,21 +59,13 @@ def test_resumed_and_lifecycle_children_get_no_cap():
     assert "max_iterations=DEFAULT_MAX_ITERATIONS," not in open(lifecycle.__file__, encoding="utf-8").read()
 
 
-def test_unlimited_agent_runs_past_400_steps_without_a_warning(tmp_path, monkeypatch):
+def test_unlimited_agent_runs_past_400_steps(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / "config.yaml").write_text("agent:\n  budget_warning_ratio: 0.8\n", encoding="utf-8")
-    from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
     from run_agent import AIAgent
 
     agent = AIAgent(model="m", provider="openai-compat",
                     api_key="k", base_url="http://127.0.0.1:1/v1", max_iterations=TURN_LIMIT_UNLIMITED,
                     quiet_mode=True, skip_context_files=True, skip_memory=True)
-    messages = [{"role": "user", "content": "go"},
-                {"role": "assistant", "tool_calls": [{"id": "t", "type": "function",
-                                                      "function": {"name": "read_file", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "t", "content": "result"}]
     for step in range(1, 1001):
         assert agent.iteration_budget.consume(), f"stopped at step {step}"
-        assert not _maybe_inject_iteration_budget_warning(agent, messages)
-    assert messages[-1]["content"] == "result"
     assert agent.iteration_budget.remaining > 1_000_000

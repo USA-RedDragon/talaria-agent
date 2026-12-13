@@ -678,7 +678,7 @@ def _derive_stream_stale_timeout(agent, api_kwargs: dict) -> float:
 
 def cap_to_run_budget(agent, timeout: float) -> float:
     """Cap an IMPLICIT stale timeout at half the remaining --run-budget (>= 60s), so one hung
-    call can't outlive the run and the wrap-up notice stays reachable (#97968). Shared by the
+    call can't outlive the run (#97968). Shared by the
     streaming and non-streaming resolvers; callers skip it for explicit user settings."""
     run_budget = getattr(agent, "run_budget_seconds", None)
     started = getattr(agent, "_run_budget_started_at", None)
