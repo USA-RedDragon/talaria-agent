@@ -101,3 +101,19 @@ def test_a_finished_goal_is_not_carried():
     with patch.object(ws, "_running_processes", return_value=[]), patch.object(ws, "_open_subagents", return_value=[]), \
             patch("hermes_cli.goals.load_goal", return_value=goal):
         assert ws.build(_agent(), [{"role": "user", "content": "hi"}]) == ""
+
+
+def test_the_goal_plan_and_its_edit_gates_ride_the_block():
+    """The goal store's plan steps and edit gates (hermes_cli.goals.render_goal) are in the work state."""
+    from hermes_cli.goals import GoalState
+
+    goal = GoalState.from_json(json.dumps({
+        "goal": "Speed up the renderer",
+        "plan": [{"id": 1, "text": "Measure the baseline frame time", "status": "open", "blocks_edits": True,
+                  "paths": ["src/**"]},
+                 {"id": 2, "text": "Patch the hot loop", "status": "open"}]}))
+    with patch.object(ws, "_running_processes", return_value=[]), patch.object(ws, "_open_subagents", return_value=[]), \
+            patch("hermes_cli.goals.load_goal", return_value=goal):
+        block = ws.build(_agent(), [{"role": "user", "content": "hi"}])
+    assert 'Current step: 1 of 2, "Measure the baseline frame time".' in block
+    assert "Patch the hot loop" in block

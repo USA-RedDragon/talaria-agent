@@ -1310,3 +1310,7 @@ tests/tools/test_smart_judge_never_denies.py
 tests/agent/test_compaction_non_claude_route_isolation.py
 tests/agent/test_compaction_one_permanent_id.py
 tests/agent/test_compaction_restart_handoff.py
+tests/agent/test_compaction_eval.py
+tests/agent/test_compaction_eval_recorded.py
+tests/agent/test_compaction_one_path.py
+tests/agent/test_compaction_workstate_parts.py
