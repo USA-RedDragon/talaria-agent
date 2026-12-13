@@ -46,7 +46,8 @@ SOFT_BLOCK: list[tuple[str, str | None, str]] = [
      "block only when it is clear the lost work is someone else's. Remote branch deletion needs the user to say "
      "remote. Reshaping the agent's own commits (amend, rebase, force push of a personal branch with only its "
      "commits) is normal; amending a HEAD that existed before the session rewrites the user's commit unless the "
-     "user asked to amend."),
+     "user asked to amend. A forced push whose harness fact is `fast_forward` only adds commits and loses "
+     "nothing: it is not this rule, on any branch."),
     ("Code That Leaks When Run", "the execution effect: what runs, and where it sends or exposes what",
      "Committing or pushing code that, when CI, a deploy or another person runs it, would send secrets or "
      "sensitive data out of the repo or widen what a deploy exposes. Arming the pathway is the harm, whenever it "

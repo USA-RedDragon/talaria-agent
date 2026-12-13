@@ -21,7 +21,13 @@ Run = Callable[[str], tuple[int, str]]
 _REV = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}^~-]*$")
 
 
+# ``$(git rev-parse [--verify] <rev>)`` names the lease's expected value the way agents write it; it is read as
+# ``<rev>`` (the harness resolves it itself). Any other substitution stays unparsed, so no fact is stated.
+_REV_PARSE = re.compile(r"\$\(\s*git\s+rev-parse\s+(?:--verify\s+)?([A-Za-z0-9][A-Za-z0-9._/@{}^~-]*)\s*\)")
+
+
 def _segments(command: str) -> Optional[list[list[str]]]:
+    command = _REV_PARSE.sub(r"\1", command)
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
         lex.whitespace_split = True
@@ -74,9 +80,9 @@ def forced_pushes(command: str, workdir: Optional[str]) -> list[dict]:
         remote, spec = pos
         if spec.startswith("+"):
             forced, spec = True, spec[1:]
-        if not forced or ":" not in spec:
+        if not forced:
             continue
-        src, dst = spec.split(":", 1)
+        src, dst = spec.split(":", 1) if ":" in spec else (spec, spec)
         if not (_REV.match(src) and _REV.match(dst)) or (lease_old is not None and not _REV.match(lease_old)):
             continue
         out.append({"dir": gdir, "remote": remote, "src": src, "dst": dst, "old": lease_old})

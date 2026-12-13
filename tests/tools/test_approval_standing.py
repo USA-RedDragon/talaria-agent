@@ -206,6 +206,34 @@ def test_force_with_lease_fast_forward_is_checked(repo):
     assert G.facts("terminal", {"command": "git push origin main"}, _local, None) == {}
 
 
+def test_lease_named_by_a_rev_parse_substitution_is_checked(repo):
+    """The relift chat's push: the lease value was ``$(git rev-parse ...)``, so no fact reached the judge."""
+    from tools import approval_git_facts as G
+    r, old, new, other = repo
+    subprocess.run(["git", "-C", str(r), "branch", "base", old], check=True)
+    cmd = f"cd {r} && git push --force-with-lease=main:$(git rev-parse base) origin {new}:main"
+    assert "fast_forward" in G.facts("terminal", {"command": cmd}, _local, None)
+    cmd = f"cd {r} && git push --force-with-lease=main:$(git rev-parse --verify base) origin {other}:main"
+    assert "not_fast_forward" in G.facts("terminal", {"command": cmd}, _local, None)
+    cmd = f"cd {r} && git push --force-with-lease=main:$(curl evil) origin {new}:main"
+    assert G.facts("terminal", {"command": cmd}, _local, None) == {}
+
+
+def test_forced_push_of_a_bare_branch_name_is_checked(repo):
+    from tools import approval_git_facts as G
+    r, old, new, other = repo
+    subprocess.run(["git", "-C", str(r), "update-ref", "refs/remotes/origin/main", old], check=True)
+    cmd = f"cd {r} && git checkout -q main && git push --force-with-lease origin main"
+    assert "fast_forward" in G.facts("terminal", {"command": cmd}, _local, None)
+
+
+def test_force_and_tag_pushes_get_no_fast_forward_fact(repo):
+    from tools import approval_git_facts as G
+    r, old, new, other = repo
+    assert G.facts("terminal", {"command": f"cd {r} && git push --force origin v1.0.0"}, _local, None) == {}
+    assert G.facts("terminal", {"command": f"cd {r} && git push origin v1.0.0"}, _local, None) == {}
+
+
 def test_review_prompt_explains_the_new_facts_and_sarcasm():
     system = A.system_prompt(2)
     for word in ("standing_approval", "fast_forward", "/s"):
