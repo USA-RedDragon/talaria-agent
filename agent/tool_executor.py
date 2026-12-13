@@ -711,6 +711,18 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         final_args = ref.args if modified_args is None else modified_args
     except Exception:
         block_msg, final_args = None, ref.args
+    if block_msg is None and ref.name in ("patch", "write_file"):
+        # Goal edit gates: a plan step that blocks edits under its paths refuses this edit until the
+        # step is done. A state read and a path match, no model call; a failed check never blocks.
+        try:
+            from hermes_cli import goals
+
+            block_msg = goals.edit_gate_refusal(goals.agent_goal_session_ids(agent), ref.name,
+                                                final_args if isinstance(final_args, dict) else {},
+                                                task_id=ref.task_id or "default")
+        except Exception:
+            logger.warning("Goal edit gate check of %s failed; not gating it", ref.name, exc_info=True)
+            block_msg = None
     if block_msg is None:
         from tools.approval import check_tool_provenance
         try:

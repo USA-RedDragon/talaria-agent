@@ -78,7 +78,142 @@ def _wait(mgr, arg):
     return GoalCommandResult(f"⏳ Goal parked on pid {pid}{suffix}. Loop pauses until it exits.")
 
 
+def _take(text):
+    """The first value of *text* (a quoted string or one word) and the rest."""
+    text = text.lstrip()
+    if text[:1] in ("'", '"'):
+        end = text.find(text[0], 1)
+        if end < 0:
+            raise ValueError(f"unclosed quote in {text!r}")
+        return text[1:end], text[end + 1:].lstrip()
+    head, _, rest = text.partition(" ")
+    return head, rest.lstrip()
+
+
+def _parse_time(value):
+    from datetime import datetime
+
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"--newer-than wants an epoch time or ISO date, not {value!r}") from exc
+    return (parsed if parsed.tzinfo else parsed.astimezone()).timestamp()
+
+
+_STEP_FLAGS = {"--blocks-edits": "blocks_edits", "--done-when": "done_when", "--rule": "rule",
+               "--newer-than": "newer_than"}
+_STEP_USAGE = ("Usage: /goal step [list | add [--blocks-edits <glob,glob>] [--done-when <artifact path>] "
+               "[--newer-than <time>] [--rule <text>] <text> | done <N> | reopen <N> | remove <N>]")
+
+
+def _step_add(mgr, arg):
+    opts, rest = {}, arg
+    while rest.startswith("--"):
+        flag, rest = _take(rest)
+        if flag not in _STEP_FLAGS:
+            raise ValueError(f"unknown option {flag} ({', '.join(_STEP_FLAGS)})")
+        value, rest = _take(rest)
+        opts[_STEP_FLAGS[flag]] = value
+    text = rest.strip().strip('"')
+    globs = [g.strip() for g in opts.get("blocks_edits", "").split(",") if g.strip()]
+    step = mgr.add_step(text, blocks_edits=globs, rule=opts.get("rule", ""), done_when=opts.get("done_when", ""),
+                        newer_than=_parse_time(opts["newer_than"]) if opts.get("newer_than") else 0.0)
+    out = f"✓ Step {step.id} added: {step.text}"
+    gate = next((g for g in mgr.state.edit_gates() if (g.condition or {}).get("step") == step.id), None)
+    if gate is not None:
+        out += (f"\n⚿ Edit gate {gate.gate_id}: patch and write_file under {', '.join(gate.paths)} are refused "
+                f"until step {step.id} is done.")
+    if step.done_when:
+        out += f"\nDone when {step.done_when} exists and is newer than now; or type /goal step done {step.id}."
+    return GoalCommandResult(out)
+
+
+def _step(mgr, arg, authorize_gate):
+    if not arg or arg.lower() == "list":
+        return GoalCommandResult(mgr.render_plan())
+    verb, rest = _take(arg)
+    verb = verb.lower()
+    if verb not in ("add", "done", "reopen", "remove", "rm") or not rest:
+        return GoalCommandResult(_STEP_USAGE, error=True)
+    # Marking a step done lifts its edit gate, so it takes the same authorization as adding a gate.
+    if (denial := authorize_gate()):
+        return GoalCommandResult(denial, error=True)
+    try:
+        if verb == "add":
+            return _step_add(mgr, rest)
+        n = int(rest.split()[0])
+        if verb == "done":
+            step = mgr.mark_step_done(n)
+            return GoalCommandResult(f"✓ Step {step.id} done (marked by you): {step.text}")
+        if verb == "reopen":
+            step = mgr.reopen_step(n)
+            return GoalCommandResult(f"↺ Step {step.id} reopened: {step.text}")
+        step = mgr.remove_step(n)
+        return GoalCommandResult(f"✓ Step removed: {step.text}")
+    except (RuntimeError, ValueError, IndexError) as exc:
+        return GoalCommandResult(f"/goal step {verb}: {exc}", error=True)
+
+
+_ALLOW_USAGE = "Usage: /goal allow [once [G<n>] | goal [G<n>] | path <path or glob> | clear]"
+
+
+def _allow(mgr, arg, authorize_gate):
+    if not arg or arg.lower() == "list":
+        return GoalCommandResult(mgr.render_plan())
+    verb, rest = _take(arg)
+    verb = verb.lower()
+    if verb not in ("once", "goal", "path", "clear") or (verb == "path" and not rest):
+        return GoalCommandResult(_ALLOW_USAGE, error=True)
+    if (denial := authorize_gate()):
+        return GoalCommandResult(denial, error=True)
+    try:
+        if verb == "clear":
+            n = mgr.clear_overrides()
+            return GoalCommandResult(f"✓ Cleared {n} edit override{'s' if n != 1 else ''}.")
+        if verb == "path":
+            path, _ = _take(rest)
+            mgr.allow_edits("path", path=path)
+            return GoalCommandResult(f"✓ Edits to {path} are allowed from now on in this chat, past every edit gate.")
+        gate_id = rest.split()[0] if rest else ""
+        mgr.allow_edits(verb, gate_id=gate_id)
+        which = f"edit gate {gate_id.upper()}" if gate_id else "the edit gates"
+        return GoalCommandResult(f"✓ The next edit {which} would refuse is allowed." if verb == "once"
+                                 else f"✓ Edits are allowed past {which} until this goal ends.")
+    except (RuntimeError, ValueError, IndexError) as exc:
+        return GoalCommandResult(f"/goal allow {verb}: {exc}", error=True)
+
+
+def _style(mgr, arg):
+    if not arg:
+        return GoalCommandResult(f"Continuation style: {mgr.continuation_style()}. "
+                                 "Usage: /goal style [evidence | classic | default]")
+    state = mgr.set_continuation_style(arg.split()[0])
+    shown = state.continuation_style or f"default ({mgr.continuation_style()})"
+    return GoalCommandResult(f"✓ Continuation style for this goal: {shown}.")
+
+
+def _gate_add_edit(mgr, arg):
+    """``edit <globs> step_done <N> [rule]``."""
+    globs, rest = _take(arg)
+    kind, rest = _take(rest)
+    number, rest = _take(rest)
+    if kind.lower() != "step_done" or not number.isdigit():
+        raise ValueError('usage: /goal gate add edit "<glob,glob>" step_done <N> ["rule text"]')
+    rule = rest.strip()
+    if rule[:1] in ("'", '"'):
+        rule, _ = _take(rule)
+    gate = mgr.add_edit_gate([g for g in globs.split(",")], int(number), rule)
+    return GoalCommandResult(f"⚿ Edit gate {gate.gate_id} added: patch and write_file under {', '.join(gate.paths)} "
+                             f"are refused until step {number} is done.")
+
+
 def _gate_add(mgr, arg):
+    if arg.split(None, 1)[0].lower() == "edit" and len(arg.split()) > 1:
+        return _gate_add_edit(mgr, arg.split(None, 1)[1])
     gate = mgr.add_gate(arg)
     return GoalCommandResult(f"⚿ Gate added: $ {gate.command} "
                              f"({gate.max_retries} retries, {gate.timeout_seconds}s timeout). "
@@ -105,7 +240,7 @@ _EXACT_HANDLERS = {
 # clear/stop/done stay out — guessing wrong would end a goal the user meant to keep.
 _BARE_CONTROL_VERBS = frozenset({"resume", "continue", "unpause", "pause", "status", "show", "unwait"})
 # First words that make a command goal control (the gateway busy path dispatches these).
-_CONTROL_FIRST_WORDS = _BARE_CONTROL_VERBS | {"wait", "gate"}
+_CONTROL_FIRST_WORDS = _BARE_CONTROL_VERBS | {"wait", "gate", "step", "allow", "style"}
 
 
 def _bare_control(mgr, verb, rest, render):
@@ -122,7 +257,8 @@ def _gate(mgr, arg, authorize_gate):
     verb, rest = tokens[0].lower(), tokens[1].strip() if len(tokens) > 1 else ""
     handler = _GATE_HANDLERS.get(verb)
     if handler is None or (verb == "clear" and rest) or (verb != "clear" and not rest):
-        return GoalCommandResult("Usage: /goal gate [list | add <command> | remove <N> | clear]", error=True)
+        return GoalCommandResult("Usage: /goal gate [list | add <command> | add edit <globs> step_done <N> [rule] | "
+                                 "remove <N> | clear]", error=True)
     # Gates run shell commands without a later approval. The adapter must explicitly
     # authorize creation; recovery commands remain available to non-admin senders.
     if verb == "add" and (denial := authorize_gate()):
@@ -213,6 +349,15 @@ def dispatch_goal_command(
         if verb == "gate":
             prefix = "/goal gate"
             return _gate(mgr, rest, authorize_gate)
+        if verb == "step":
+            prefix = "/goal step"
+            return _step(mgr, rest, authorize_gate)
+        if verb == "allow":
+            prefix = "/goal allow"
+            return _allow(mgr, rest, authorize_gate)
+        if verb == "style":
+            prefix = "/goal style"
+            return _style(mgr, rest)
         return _set(mgr, rest if verb == "draft" else arg,
                     drafting=verb == "draft", last_user_message=last_user_message,
                     render=render, progress=progress)

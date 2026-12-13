@@ -1508,6 +1508,7 @@ When a standing goal is active, Hermes judges whether each assistant response sa
 goals:
   max_turns: 0    # Turn cap before Hermes auto-pauses the goal (default: 0 = no cap)
   stuck_turns: 3  # Pause as stuck after N turns with the same judge reason (default: 3, 0 = off)
+  continuation_style: evidence  # evidence (ask about the last result, wait on running work) or classic
 ```
 
 `max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: the judge's reason, or a no-tool reply, repeats that many turns in a row. See [Goals](./features/goals.md) for the full feature.

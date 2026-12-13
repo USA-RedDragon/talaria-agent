@@ -1463,6 +1463,10 @@ DEFAULT_CONFIG = {
         # Pause a goal as stuck when the judge gives substantially the same "not done" reason, or
         # a turn with no tool call repeats the previous reply, this many turns in a row (0 = never).
         "stuck_turns": 3,
+        # Continuation text: "evidence" asks what the last result showed and to wait on a running
+        # measurement (the judge also parks on it); "classic" is the older "take the next concrete
+        # step" text and judge prompt. /goal style overrides it for one goal.
+        "continuation_style": "evidence",
     },
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially

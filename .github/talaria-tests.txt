@@ -714,6 +714,8 @@ tests/hermes_cli/test_gmi_provider.py
 tests/hermes_cli/test_goal_dispatch.py
 tests/hermes_cli/test_goal_gates.py
 tests/hermes_cli/test_goal_judge_delegations.py
+tests/hermes_cli/test_goal_plan_gate.py
+tests/hermes_cli/test_goal_steering.py
 tests/hermes_cli/test_goal_uncapped.py
 tests/hermes_cli/test_goals.py
 tests/hermes_cli/test_gui_command.py

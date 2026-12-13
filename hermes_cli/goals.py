@@ -103,6 +103,31 @@ CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     "and stop."
 )
 
+# goals.continuation_style: "evidence" (default) asks what the last result showed and tells the
+# agent to wait on a running measurement; "classic" is the "take the next concrete step" text above.
+# A push for activity on every continuation made agents start a new fix while an A/B or build was
+# still running, so the evidence text asks about the last result first.
+DEFAULT_CONTINUATION_STYLE = "evidence"
+CONTINUATION_STYLES = ("evidence", "classic")
+
+_EVIDENCE_ASK = (
+    "Before you act, answer in one or two sentences: what did your last result show, and what does it "
+    "change about what you do next? If it changes nothing, say why.\n"
+)
+# With plan steps the question names the current step.
+_EVIDENCE_ASK_STEP = "Before you act: what did your last result show, and what does it change about step {step}?\n"
+_EVIDENCE_WAIT = (
+    "If a measurement, build or test you started is still running, wait for it and read its result. "
+    "Do not start a second change while the first is unmeasured.\n"
+)
+_EVIDENCE_STOP = "If the goal is complete, say so and stop. If you are blocked or need the user, say so and stop."
+_EVIDENCE_CONTRACT_NOTE = (
+    "Stay within the stated boundaries and do not violate the constraints. Before claiming the goal is "
+    "done, satisfy the Verification criterion and show the concrete evidence (command output, file "
+    "contents, test result). If you hit the stated stop condition, say so and stop.\n"
+)
+_EVIDENCE_SUBGOALS_NOTE = "The goal is complete only when it and every additional criterion are met.\n"
+
 # Fed back when a quality gate fails: bounded output is the evidence to repair against (no judge).
 CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE = (
     "[Continuing toward your standing goal — a quality gate failed]\n"
@@ -180,6 +205,25 @@ JUDGE_SYSTEM_PROMPT = (
     "The legacy shape {\"done\": <true|false>, \"reason\": \"...\"} is still "
     "accepted (true=done, false=continue)."
 )
+
+# The evidence style's extra WAIT rule; inserted into the WAIT section of JUDGE_SYSTEM_PROMPT by
+# judge_system_prompt(). The classic style sends JUDGE_SYSTEM_PROMPT unchanged.
+JUDGE_WAIT_ON_MEASUREMENT_RULE = (
+    "- When a measurement, build or test listed below is still running, the next step is to wait for "
+    "it or read its result, never to start a new fix or hypothesis. If the response shows such a "
+    "process still running and the agent starting something else instead of reading that result, "
+    "return WAIT on that process.\n"
+)
+_JUDGE_WAIT_RULE_ANCHOR = "Picking WAIT parks the loop"
+
+
+def judge_system_prompt(style: str) -> str:
+    """The judge's system prompt for a continuation style (classic = today's prompt, byte for byte)."""
+    if style == "classic":
+        return JUDGE_SYSTEM_PROMPT
+    head, sep, tail = JUDGE_SYSTEM_PROMPT.partition(_JUDGE_WAIT_RULE_ANCHOR)
+    return head + JUDGE_WAIT_ON_MEASUREMENT_RULE + sep + tail
+
 
 # Judge prompt line for live delegated subagents (WAIT-for-seconds vs CONTINUE).
 JUDGE_DELEGATIONS_BLOCK_TEMPLATE = (
@@ -352,10 +396,14 @@ def _render_extra_criteria(subgoals: list[str]) -> str:
 
 @dataclass
 class GoalGate:
-    """A deterministic shell command that must pass before a goal can be done.
+    """A goal gate. ``trigger`` says when it applies:
 
-    Gates run at turn boundary BEFORE the LLM judge; a failing gate short-circuits judging and its
-    bounded output becomes the continuation prompt.
+    - ``done`` (default, every gate before edit gates existed): a deterministic shell command that
+      must pass before the goal can be done. Gates run at turn boundary BEFORE the LLM judge; a
+      failing gate short-circuits judging and its bounded output becomes the continuation prompt.
+    - ``edit``: refuses patch and write_file edits under ``paths`` (globs, relative to the workspace)
+      while ``condition`` fails. The one condition is ``{"kind": "step_done", "step": N}``. It runs
+      no command; ``rule_text`` is the goal's own wording, quoted in every refusal.
     """
     command: str
     timeout_seconds: int = DEFAULT_GATE_TIMEOUT_SECONDS
@@ -363,6 +411,12 @@ class GoalGate:
     attempts: int = 0
     last_exit_code: Optional[int] = None
     last_output_tail: str = ""
+    trigger: str = "done"
+    paths: list[str] = field(default_factory=list)
+    condition: dict[str, Any] = field(default_factory=dict)
+    rule_text: str = ""
+    gate_id: str = ""
+    source: str = "user"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -371,6 +425,7 @@ class GoalGate:
     def from_dict(cls, data: Optional[dict[str, Any]]) -> GoalGate:
         if not isinstance(data, dict):
             return cls(command="")
+        trigger = str(data.get("trigger") or "done").strip().lower()
         return cls(
             command=str(data.get("command") or ""),
             timeout_seconds=int(data.get("timeout_seconds") or DEFAULT_GATE_TIMEOUT_SECONDS),
@@ -378,6 +433,47 @@ class GoalGate:
             attempts=int(data.get("attempts") or 0),
             last_exit_code=(int(data["last_exit_code"]) if data.get("last_exit_code") is not None else None),
             last_output_tail=str(data.get("last_output_tail") or ""),
+            trigger=trigger if trigger in GATE_TRIGGERS else "done",
+            paths=[str(p) for p in (data.get("paths") or []) if str(p).strip()],
+            condition=dict(data.get("condition") or {}) if isinstance(data.get("condition"), dict) else {},
+            rule_text=str(data.get("rule_text") or ""),
+            gate_id=str(data.get("gate_id") or ""),
+            source=str(data.get("source") or "user"),
+        )
+
+    def is_usable(self) -> bool:
+        return bool(self.command.strip()) if self.trigger == "done" else bool(self.paths and self.condition)
+
+
+GATE_TRIGGERS = ("done", "edit")
+
+
+@dataclass
+class GoalStep:
+    """One plan step. The current step is the first open one (derived, never stored). A step is done
+    only from data: ``done_when`` names an artifact that must exist with an mtime newer than
+    ``newer_than`` (0 = the step's creation time), or the user marks it with /goal step done N. The
+    model has no tool that writes it."""
+    id: int
+    text: str
+    status: str = "open"            # open | done
+    created_at: float = 0.0
+    done_at: float = 0.0
+    done_evidence: str = ""
+    blocks_edits: bool = False      # an edit gate refuses edits under ``paths`` until this step is done
+    paths: list[str] = field(default_factory=list)
+    done_when: str = ""
+    newer_than: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GoalStep:
+        return cls(
+            id=int(data.get("id") or 0), text=str(data.get("text") or ""),
+            status="done" if data.get("status") == "done" else "open",
+            created_at=float(data.get("created_at") or 0.0), done_at=float(data.get("done_at") or 0.0),
+            done_evidence=str(data.get("done_evidence") or ""), blocks_edits=bool(data.get("blocks_edits")),
+            paths=[str(p) for p in (data.get("paths") or []) if str(p).strip()],
+            done_when=str(data.get("done_when") or ""), newer_than=float(data.get("newer_than") or 0.0),
         )
 
 
@@ -467,6 +563,13 @@ class GoalState:
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
+    # /goal style evidence|classic for this goal; "" follows goals.continuation_style.
+    continuation_style: str = ""
+    # /goal step: ordered plan steps; a step can block edits under its paths until it is done.
+    plan: list[GoalStep] = field(default_factory=list)
+    # /goal allow: the user's edit-gate overrides, each {"scope": once|goal|path, "path", "gate_id", "at"}.
+    # Written only by the /goal command; "once" entries are consumed by the gate.
+    overrides: list[dict[str, Any]] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -491,10 +594,15 @@ class GoalState:
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
             waiting_reason=data.get("waiting_reason"),
             contract=GoalContract.from_dict(data.get("contract")),
+            continuation_style=(str(data.get("continuation_style") or "").strip().lower()
+                                if str(data.get("continuation_style") or "").strip().lower() in CONTINUATION_STYLES else ""),
             gates=[
-                GoalGate.from_dict(g) for g in (data.get("gates") or [])
-                if isinstance(g, dict) and str(g.get("command") or "").strip()
+                gate for gate in (GoalGate.from_dict(g) for g in (data.get("gates") or []) if isinstance(g, dict))
+                if gate.is_usable()
             ],
+            plan=[GoalStep.from_dict(s) for s in (data.get("plan") or []) if isinstance(s, dict) and s.get("id")],
+            overrides=[dict(o) for o in (data.get("overrides") or [])
+                       if isinstance(o, dict) and o.get("scope") in ("once", "goal", "path")],
             **ints, **floats,
         )
 
@@ -504,6 +612,18 @@ class GoalState:
     def render_subgoals_block(self) -> str:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.subgoals, start=1))
+
+    def step(self, step_id: int) -> Optional[GoalStep]:
+        return next((s for s in self.plan if s.id == int(step_id)), None)
+
+    def current_step(self) -> Optional[GoalStep]:
+        return next((s for s in self.plan if s.status != "done"), None)
+
+    def edit_gates(self) -> list[GoalGate]:
+        return [g for g in self.gates if g.trigger == "edit" and g.paths]
+
+    def quality_gates(self) -> list[GoalGate]:
+        return [g for g in self.gates if g.trigger == "done"]
 
     @property
     def capped(self) -> bool:
@@ -751,6 +871,307 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
         return False
 
 
+# ── Plan steps and edit gates ─────────────────────────────────────────
+
+# Tools whose edits an edit gate checks. Their target paths are known before they run.
+EDIT_GATE_TOOLS = frozenset({"patch", "write_file"})
+_GATED_STATUSES = ("active", "paused")
+
+
+def _fmt_time(ts: float) -> str:
+    try:
+        return safe_strftime(datetime.fromtimestamp(float(ts), tz=UTC).astimezone(), "%Y-%m-%d %H:%M")
+    except Exception:
+        return "unknown"
+
+
+def _glob_regex(pattern: str) -> re.Pattern:
+    """``**`` spans directories, ``*`` and ``?`` stay inside one path segment."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def path_covered(globs: list[str], full: str, rel: Optional[str]) -> bool:
+    """Whether a path matches one of *globs*. A relative glob matches the path relative to the
+    workspace; an absolute one (or ``~/``) the resolved path. A glob without wildcards also covers
+    everything under it, so ``src`` and ``src/`` mean the directory."""
+    for raw in globs:
+        g = os.path.expanduser(str(raw).strip())
+        if not g:
+            continue
+        target = full if g.startswith("/") else rel
+        if target is None:
+            continue
+        g = g.rstrip("/") or "/"
+        if not any(c in g for c in "*?"):
+            if target == g or target.startswith(g.rstrip("/") + "/"):
+                return True
+            continue
+        if _glob_regex(g).match(target):
+            return True
+    return False
+
+
+def _resolve_edit_path(path: str, task_id: str) -> str:
+    """The path a file tool would write, resolved the way the tool resolves it (device, ssh, container)."""
+    from tools.file_tools_paths import _resolve_path_for_task
+
+    return str(_resolve_path_for_task(path, task_id))
+
+
+def _workspace_root(task_id: str) -> str:
+    return _resolve_edit_path(".", task_id)
+
+
+def _artifact_mtime(path: str, task_id: str) -> Optional[float]:
+    """mtime of a named artifact where the task's files live, or None when it does not exist."""
+    import shlex
+
+    from tools.file_tools import _file_ops_uses_host_paths, _get_file_ops
+
+    full = _resolve_edit_path(path, task_id)
+    ops = _get_file_ops(task_id)
+    if _file_ops_uses_host_paths(ops):
+        try:
+            return os.stat(full).st_mtime
+        except OSError:
+            return None
+    q = shlex.quote(full)
+    res = ops._exec(f"stat -c %Y -- {q} 2>/dev/null || stat -f %m -- {q} 2>/dev/null", timeout=15)
+    lines = (getattr(res, "stdout", "") or "").strip().splitlines()
+    try:
+        return float(lines[-1].strip()) if getattr(res, "exit_code", 1) == 0 and lines else None
+    except ValueError:
+        return None
+
+
+def _relative(full: str, root: Optional[str]) -> Optional[str]:
+    import posixpath
+
+    if not root:
+        return None
+    rel = posixpath.relpath(full, root) if full.startswith("/") and root.startswith("/") else os.path.relpath(full, root)
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def _edit_targets(tool_name: str, args: dict[str, Any]) -> list[str]:
+    paths = [str(args["path"])] if isinstance(args.get("path"), str) and args["path"].strip() else []
+    if tool_name == "patch" and isinstance(args.get("patch"), str) and args["patch"].strip():
+        from tools.file_tools import _collect_v4a_header_paths
+
+        collected = _collect_v4a_header_paths(args["patch"])
+        if not isinstance(collected, str):
+            paths += [p for p in collected[0] if p not in paths]
+    return paths
+
+
+def _same_goal(a: GoalState, b: GoalState) -> bool:
+    return a.goal == b.goal and a.created_at == b.created_at
+
+
+def agent_goal_session_ids(agent: Any) -> list[str]:
+    """Sessions whose goal governs this agent's edits: its own, then (for a subagent) each delegating
+    session up the chain, each at the live end of its compression chain (a goal moves there)."""
+    ids: list[str] = []
+
+    def _add(sid: Any) -> None:
+        if sid and str(sid) not in ids:
+            ids.append(str(sid))
+
+    own = getattr(agent, "session_id", None)
+    _add(own)
+    parent = getattr(agent, "_parent_session_id", None)
+    db = _get_session_db() if (own or parent) else None
+    try:
+        if own and db is not None:
+            _add(db.lineage.tip(own))  # mid-compaction the goal may already sit on the continuation
+    except Exception:
+        pass
+    for _ in range(4):
+        if not parent:
+            break
+        _add(parent)
+        try:
+            _add(db.lineage.tip(parent))
+            record = db.sessions.get(parent)
+            parent = getattr(record, "parent_session_id", None)
+        except Exception:
+            break
+    return ids
+
+
+def _gate_satisfied(state: GoalState, gate: GoalGate, task_id: str) -> tuple[bool, bool]:
+    """``(satisfied, state_changed)``. A step whose named artifact is newer than its threshold is marked
+    done here, with the artifact as its evidence."""
+    cond = gate.condition or {}
+    if cond.get("kind") != "step_done":
+        logger.warning("goal edit gate %s has unknown condition %r; not enforcing it", gate.gate_id, cond)
+        return True, False
+    step = state.step(int(cond.get("step") or 0))
+    if step is None or step.status == "done":
+        return True, False
+    if step.done_when:
+        mtime = _artifact_mtime(step.done_when, task_id)
+        if mtime is not None and mtime > (step.newer_than or step.created_at):
+            step.status, step.done_at = "done", time.time()
+            step.done_evidence = f"artifact {step.done_when} modified {_fmt_time(mtime)}"
+            return True, True
+    return False, False
+
+
+def _override_allows(state: GoalState, gate: GoalGate, full: str, rel: Optional[str]) -> bool:
+    for o in state.overrides:
+        if o.get("gate_id") and o["gate_id"] != gate.gate_id:
+            continue
+        if o.get("scope") == "goal":
+            return True
+        if o.get("scope") == "path" and path_covered([str(o.get("path") or "")], full, rel):
+            return True
+    return False
+
+
+def _consume_once(state: GoalState, gate: GoalGate) -> bool:
+    for i, o in enumerate(state.overrides):
+        if o.get("scope") == "once" and (not o.get("gate_id") or o["gate_id"] == gate.gate_id):
+            state.overrides.pop(i)
+            return True
+    return False
+
+
+def _step_done_how(step: GoalStep) -> str:
+    if step.done_when:
+        since = _fmt_time(step.newer_than or step.created_at)
+        return (f"Hermes marks it done when {step.done_when} exists and is newer than {since} (it checks at "
+                f"your next edit), or the user marks it done by typing /goal step done {step.id}.")
+    return (f"The user marks it done by typing /goal step done {step.id}; ask them when it is finished. "
+            "You cannot mark it done yourself.")
+
+
+def render_edit_refusal(state: GoalState, gate: GoalGate, shown_path: str, allow_path: str) -> str:
+    """The refusal the agent reads: what is missing, how to satisfy it, and how the user can allow it."""
+    globs = ", ".join(gate.paths)
+    step = state.step(int((gate.condition or {}).get("step") or 0))
+    current = state.current_step()
+    lines = [f"BLOCKED by Hermes (goal edit gate {gate.gate_id}, edit {globs}): this edit to {shown_path} is refused."]
+    if gate.rule_text:
+        lines.append(f'The goal\'s rule, as written: "{gate.rule_text}"')
+    if step is not None:
+        cur = f' Current step: {current.id}, "{current.text}".' if current is not None else ""
+        lines.append(f"Missing: plan step {step.id} is not done.{cur}")
+        lines.append(f'To satisfy it: finish step {step.id}, "{step.text}". {_step_done_how(step)}')
+    lines.append(f"Edits outside {globs} are not affected.")
+    lines.append(
+        "If this edit is not part of the goal's planned work (a build break, a test fix), ask the user with "
+        "the clarify tool to allow it, and say why. The user allows it by typing one of:\n"
+        "  /goal allow once  (this one edit)\n"
+        "  /goal allow goal  (edits under this gate until the goal ends)\n"
+        f"  /goal allow path {allow_path}  (always, for this path in this chat)")
+    return "\n".join(lines)
+
+
+def edit_gate_refusal(session_ids: list[str], tool_name: str, args: dict[str, Any], *, task_id: str) -> Optional[str]:
+    """The refusal for a patch or write_file call that an open edit gate covers, else None.
+
+    Reads the goal of the first of *session_ids* that has one (the agent's own session, then the
+    delegating sessions). No model call: a state read, a path match and, for a step with a named
+    artifact, one stat. A step found done by its artifact and a consumed ``once`` override are saved."""
+    if tool_name not in EDIT_GATE_TOOLS or not isinstance(args, dict):
+        return None
+    owner, state = None, None
+    for sid in session_ids:
+        found = load_goal(sid) if sid else None
+        if found is not None and found.status in _GATED_STATUSES:
+            owner, state = sid, found
+            break
+    if state is None or not state.edit_gates():
+        return None
+    targets = _edit_targets(tool_name, args)
+    if not targets:
+        return None
+    root = _workspace_root(task_id)
+    changed, refusal = False, None
+    for raw in targets:
+        full = _resolve_edit_path(raw, task_id)
+        rel = _relative(full, root)
+        for gate in state.edit_gates():
+            if not path_covered(gate.paths, full, rel):
+                continue
+            ok, did_change = _gate_satisfied(state, gate, task_id)
+            changed |= did_change
+            if ok or _override_allows(state, gate, full, rel):
+                continue
+            if _consume_once(state, gate):
+                changed = True
+                continue
+            refusal = render_edit_refusal(state, gate, raw, rel or full)
+            break
+        if refusal:
+            break
+    if changed:
+        save_goal(owner, state)
+    return refusal
+
+
+def render_goal(state: Optional[GoalState]) -> str:
+    """The goal's plan, open edit gates and the user's overrides as one block; "" when the goal has no
+    plan and no edit gates. Shared by the continuation prompt, the judge and the compaction work state."""
+    if state is None or (not state.plan and not state.edit_gates()):
+        return ""
+    lines: list[str] = []
+    if state.plan:
+        cur = state.current_step()
+        if cur is not None:
+            lines.append(f'Current step: {cur.id} of {len(state.plan)}, "{cur.text}".')
+        else:
+            lines.append("Current step: none; every plan step is done.")
+        lines.append("Plan:")
+        for s in state.plan:
+            if s.status == "done":
+                tag = f"done {_fmt_time(s.done_at)}" + (f", {s.done_evidence}" if s.done_evidence else "")
+            else:
+                tag = "open"
+                if s.blocks_edits and s.paths:
+                    tag += f", blocks edits to {', '.join(s.paths)}"
+                if s.done_when:
+                    tag += f", done when {s.done_when} is newer than {_fmt_time(s.newer_than or s.created_at)}"
+            lines.append(f"- {s.id}. [{tag}] {s.text}")
+    open_gates = []
+    for g in state.edit_gates():
+        step = state.step(int((g.condition or {}).get("step") or 0))
+        if step is None or step.status == "done":
+            continue
+        rule = f' Rule: "{g.rule_text}"' if g.rule_text and g.rule_text != step.text else ""
+        open_gates.append(f"- {g.gate_id} edit {', '.join(g.paths)}: refused until step {step.id} is done.{rule}")
+    if open_gates:
+        lines.append("Open gates:")
+        lines += open_gates
+    if state.overrides:
+        shown = []
+        for o in state.overrides:
+            scope = o.get("scope")
+            where = f" {o['gate_id']}" if o.get("gate_id") else ""
+            shown.append({"once": f"one edit{where}", "goal": f"every edit{where} for this goal",
+                          "path": f"always {o.get('path')}"}.get(scope, str(scope)))
+        lines.append("Edits the user allowed: " + "; ".join(shown) + ".")
+    return "\n".join(lines)
+
+
 # ── Judge ─────────────────────────────────────────────────────────────
 
 def _truncate(text: str, limit: int) -> str:
@@ -807,6 +1228,18 @@ def _goal_judge_setting(key: str, default, cast):
     except Exception:
         pass
     return default
+
+
+def _continuation_style_setting() -> str:
+    """``goals.continuation_style`` from config: "evidence" (default) or "classic"; anything else is
+    the default. A goal's own ``continuation_style`` (``/goal style``) wins over this."""
+    try:
+        from hermes_cli.config import load_config
+
+        value = str(((load_config().get("goals") or {}).get("continuation_style") or "")).strip().lower()
+    except Exception:
+        value = ""
+    return value if value in CONTINUATION_STYLES else DEFAULT_CONTINUATION_STYLE
 
 
 def _goal_judge_max_tokens() -> int:
@@ -945,6 +1378,8 @@ def judge_goal(
     background_processes: Optional[list[dict[str, Any]]] = None,
     contract: Optional[GoalContract] = None,
     active_delegations: int = 0,
+    style: Optional[str] = None,
+    plan_block: str = "",
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
 
@@ -988,7 +1423,10 @@ def judge_goal(
         prompt = JUDGE_USER_PROMPT_TEMPLATE.format(**common)
 
     try:
-        raw = _call_goal_judge_llm(call_llm, JUDGE_SYSTEM_PROMPT, prompt, timeout)
+        if plan_block:
+            prompt = f"Plan and edit gates (Hermes goal state):\n{_truncate(plan_block, 2500)}\n\n{prompt}"
+        system = judge_system_prompt(style if style in CONTINUATION_STYLES else _continuation_style_setting())
+        raw = _call_goal_judge_llm(call_llm, system, prompt, timeout)
     except AuxiliaryClientUnavailable as exc:
         # No client at all (e.g. a dead Nous refresh token): name the cause so the user is sent to
         # re-authenticate, not to context-length / model debugging (#42177). Still fails open.
@@ -1234,7 +1672,9 @@ class GoalManager:
         sub = f", {len(s.subgoals)} subgoal{'s' if len(s.subgoals) != 1 else ''}" if s.subgoals else ""
         con = ", contract" if self.has_contract() else ""
         gat = f", {len(s.gates)} gate{'s' if len(s.gates) != 1 else ''}" if s.gates else ""
-        meta = f"{turns}{sub}{con}{gat}"
+        cur = s.current_step()
+        pln = (f", step {cur.id} of {len(s.plan)}" if cur is not None else ", plan done") if s.plan else ""
+        meta = f"{turns}{sub}{con}{gat}{pln}"
         if s.status == "active":
             if s.waiting_on_session and _session_waiting(s.waiting_on_session):
                 return f"⏳ Goal (parked on {s.waiting_reason or f'session {s.waiting_on_session}'}, {meta}): {s.goal}"
@@ -1254,9 +1694,29 @@ class GoalManager:
 
     # --- mutation -----------------------------------------------------
 
+    def _refresh_shared(self) -> None:
+        """Take ``plan`` and ``overrides`` from the stored row of the same goal. The edit gate writes
+        them from the tool thread (a step done by its artifact, a consumed ``once``), so this manager's
+        copy may be stale; every other field is this manager's own."""
+        s = self._state
+        if s is None:
+            return
+        stored = load_goal(self.session_id)
+        if stored is not None and _same_goal(stored, s):
+            s.plan, s.overrides = stored.plan, stored.overrides
+
     def _save(self) -> Optional[GoalState]:
+        self._refresh_shared()
         save_goal(self.session_id, self._state)
         return self._state
+
+    def _mutate_shared(self, fn):
+        """Change ``plan`` / ``overrides`` (or the edit gates beside them) on the freshest stored copy."""
+        state = self._require_goal()
+        self._refresh_shared()
+        result = fn(state)
+        save_goal(self.session_id, state)
+        return result
 
     def _require_goal(self) -> GoalState:
         if self._state is None or not self.has_goal():
@@ -1281,10 +1741,15 @@ class GoalManager:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
+        # "/goal allow path" is always-for-that-path in this chat: it outlives the goal it was given on.
+        previous = self._state if self._state is not None else load_goal(self.session_id)
+        kept = [dict(o) for o in (previous.overrides if previous is not None else []) if o.get("scope") == "path"]
+        for o in kept:
+            o.pop("gate_id", None)
         self._state = GoalState(
             goal=goal, status="active", turns_used=0, created_at=time.time(), last_turn_at=0.0,
             max_turns=int(max_turns) if max_turns and int(max_turns) > 0 else self.default_max_turns,
-            contract=contract if contract is not None else GoalContract(),
+            contract=contract if contract is not None else GoalContract(), overrides=kept,
         )
         return self._save()
 
@@ -1294,6 +1759,22 @@ class GoalManager:
             return None
         self._state.contract = contract or GoalContract()
         return self._save()
+
+    def set_continuation_style(self, style: str) -> GoalState:
+        """``/goal style``: "evidence" or "classic" for this goal; "" (or "default") follows config."""
+        state = self._require_goal()
+        style = (style or "").strip().lower()
+        if style == "default":
+            style = ""
+        if style and style not in CONTINUATION_STYLES:
+            raise ValueError(f"unknown continuation style {style!r} (use {', '.join(CONTINUATION_STYLES)} or default)")
+        state.continuation_style = style
+        return self._save()
+
+    def continuation_style(self) -> str:
+        """The style in force: the goal's own, else ``goals.continuation_style``."""
+        own = self._state.continuation_style if self._state is not None else ""
+        return own if own in CONTINUATION_STYLES else _continuation_style_setting()
 
     def pause(self, reason: str = "user-paused") -> Optional[GoalState]:
         if not self._state:
@@ -1389,8 +1870,139 @@ class GoalManager:
         return gate
 
     def remove_gate(self, index_1based: int) -> str:
-        """Remove a gate by 1-based index. Returns the removed command."""
-        return self._pop_item("gates", index_1based).command
+        """Remove a gate by 1-based index. Returns the removed command (an edit gate: its description)."""
+        def _remove(state: GoalState) -> GoalGate:
+            idx = int(index_1based) - 1
+            if idx < 0 or idx >= len(state.gates):
+                raise IndexError(f"index out of range (1..{len(state.gates)})")
+            gate = state.gates.pop(idx)
+            if gate.trigger == "edit":
+                step = state.step(int((gate.condition or {}).get("step") or 0))
+                if step is not None and not any(g.trigger == "edit" and (g.condition or {}).get("step") == step.id
+                                                for g in state.gates):
+                    step.blocks_edits, step.paths = False, []
+            return gate
+        gate = self._mutate_shared(_remove)
+        return gate.command if gate.trigger == "done" else f"{gate.gate_id} edit {', '.join(gate.paths)}"
+
+    # --- /goal step plan steps and edit gates --------------------------
+
+    def _next_gate_id(self, state: GoalState) -> str:
+        nums = [int(g.gate_id[1:]) for g in state.gates if re.fullmatch(r"G\d+", g.gate_id or "")]
+        return f"G{max(nums, default=0) + 1}"
+
+    def add_step(self, text: str, *, blocks_edits: Optional[list[str]] = None, rule: str = "",
+                 done_when: str = "", newer_than: float = 0.0) -> GoalStep:
+        """Append a plan step. With ``blocks_edits`` (globs) an edit gate refuses patch and write_file
+        under them until the step is done; ``rule`` is the wording quoted in refusals (default: the step
+        text). ``done_when`` names an artifact whose mtime above ``newer_than`` (default: now) marks it done."""
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("step text is empty")
+        globs = [g.strip() for g in (blocks_edits or []) if g and g.strip()]
+
+        def _add(state: GoalState) -> GoalStep:
+            step = GoalStep(id=max((s.id for s in state.plan), default=0) + 1, text=text, created_at=time.time(),
+                            blocks_edits=bool(globs), paths=globs, done_when=(done_when or "").strip(),
+                            newer_than=float(newer_than or 0.0))
+            state.plan.append(step)
+            if globs:
+                state.gates.append(GoalGate(command="", trigger="edit", paths=globs,
+                                            condition={"kind": "step_done", "step": step.id},
+                                            rule_text=(rule or "").strip() or text, gate_id=self._next_gate_id(state)))
+            return step
+        return self._mutate_shared(_add)
+
+    def add_edit_gate(self, paths: list[str], step_id: int, rule: str = "") -> GoalGate:
+        """``/goal gate add edit <globs> step_done <N> [rule]``: refuse edits under *paths* until step N is done."""
+        globs = [g.strip() for g in paths if g and g.strip()]
+        if not globs:
+            raise ValueError("edit gate needs at least one path glob")
+
+        def _add(state: GoalState) -> GoalGate:
+            step = state.step(step_id)
+            if step is None:
+                raise ValueError(f"no plan step {step_id} (add it with /goal step add <text>)")
+            gate = GoalGate(command="", trigger="edit", paths=globs, condition={"kind": "step_done", "step": step.id},
+                            rule_text=(rule or "").strip() or step.text, gate_id=self._next_gate_id(state))
+            state.gates.append(gate)
+            step.blocks_edits = True
+            step.paths = sorted(set(step.paths) | set(globs), key=(step.paths + globs).index)
+            return gate
+        return self._mutate_shared(_add)
+
+    def _step_or_raise(self, state: GoalState, step_id: int) -> GoalStep:
+        step = state.step(step_id)
+        if step is None:
+            raise IndexError(f"no plan step {step_id}")
+        return step
+
+    def mark_step_done(self, step_id: int, evidence: str = "marked done by the user") -> GoalStep:
+        """The user's /goal step done N. The model has no tool that reaches this."""
+        def _done(state: GoalState) -> GoalStep:
+            step = self._step_or_raise(state, step_id)
+            step.status, step.done_at, step.done_evidence = "done", time.time(), evidence
+            return step
+        return self._mutate_shared(_done)
+
+    def reopen_step(self, step_id: int) -> GoalStep:
+        def _reopen(state: GoalState) -> GoalStep:
+            step = self._step_or_raise(state, step_id)
+            step.status, step.done_at, step.done_evidence = "open", 0.0, ""
+            step.newer_than = time.time()  # an artifact older than the reopening does not close it again
+            return step
+        return self._mutate_shared(_reopen)
+
+    def remove_step(self, step_id: int) -> GoalStep:
+        def _remove(state: GoalState) -> GoalStep:
+            step = self._step_or_raise(state, step_id)
+            state.plan.remove(step)
+            state.gates = [g for g in state.gates
+                           if not (g.trigger == "edit" and (g.condition or {}).get("step") == step.id)]
+            # Step ids stay equal to positions, so "step N" means the same thing everywhere.
+            renumber = {s.id: i for i, s in enumerate(state.plan, start=1)}
+            for s in state.plan:
+                s.id = renumber[s.id]
+            for g in state.gates:
+                if g.trigger == "edit" and (g.condition or {}).get("step") in renumber:
+                    g.condition = {**g.condition, "step": renumber[g.condition["step"]]}
+            return step
+        return self._mutate_shared(_remove)
+
+    def allow_edits(self, scope: str, *, path: str = "", gate_id: str = "") -> dict[str, Any]:
+        """The user's /goal allow: once (the next refused edit), goal (edit gates until this goal ends)
+        or path (always, for that path or glob in this chat)."""
+        scope = (scope or "").strip().lower()
+        if scope not in ("once", "goal", "path"):
+            raise ValueError("scope must be once, goal or path")
+        if scope == "path" and not path.strip():
+            raise ValueError("/goal allow path needs a path or glob")
+        entry: dict[str, Any] = {"scope": scope, "at": time.time()}
+        if path.strip():
+            entry["path"] = path.strip()
+        if gate_id.strip():
+            entry["gate_id"] = gate_id.strip().upper()
+
+        def _add(state: GoalState) -> dict[str, Any]:
+            if entry.get("gate_id") and not any(g.gate_id == entry["gate_id"] for g in state.edit_gates()):
+                raise ValueError(f"no edit gate {entry['gate_id']}")
+            state.overrides.append(entry)
+            return entry
+        return self._mutate_shared(_add)
+
+    def clear_overrides(self) -> int:
+        def _clear(state: GoalState) -> int:
+            n = len(state.overrides)
+            state.overrides = []
+            return n
+        return self._mutate_shared(_clear)
+
+    def render_plan(self) -> str:
+        """Public helper for /goal step."""
+        if self._state is None or not self.has_goal():
+            return "(no active goal)"
+        self._refresh_shared()
+        return render_goal(self._state) or "(no plan steps — add one with /goal step add <text>)"
 
     def clear_gates(self) -> int:
         """Remove all gates. Returns the previous count."""
@@ -1404,6 +2016,12 @@ class GoalManager:
             return "(no quality gates — use /goal gate add <command> to require one)"
         lines = []
         for i, g in enumerate(self._state.gates, start=1):
+            if g.trigger == "edit":
+                step = self._state.step(int((g.condition or {}).get("step") or 0))
+                state_word = "open" if step is not None and step.status != "done" else "satisfied"
+                lines.append(f"- {i}. {g.gate_id} edit {', '.join(g.paths)}: until step "
+                             f"{(g.condition or {}).get('step')} is done ({state_word}). Rule: \"{g.rule_text}\"")
+                continue
             status = ""
             if g.last_exit_code == 0:
                 status = " ✓ passing"
@@ -1422,7 +2040,7 @@ class GoalManager:
         retry cap below still bounds a genuinely stuck red suite.
         """
         state = self._state
-        if state is None or not state.gates:
+        if state is None or not state.quality_gates():
             return None
 
         gate_cwd, refusal = _gate_workspace()
@@ -1432,7 +2050,7 @@ class GoalManager:
                 f"⏸ Goal paused — quality gates not run: {refusal}. Fix the workspace or "
                 f"/goal gate remove the gates, then /goal resume.",
             )
-        for gate in state.gates:
+        for gate in state.quality_gates():
             passed, exit_code, tail = run_gate(gate, cwd=gate_cwd)
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
@@ -1640,6 +2258,7 @@ class GoalManager:
         if self.is_waiting():
             return self._waiting_decision(state)
 
+        self._refresh_shared()
         state.turns_used += 1
         state.last_turn_at = time.time()
 
@@ -1658,6 +2277,7 @@ class GoalManager:
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
+            style=self.continuation_style(), plan_block=render_goal(state),
         )
         state.last_verdict = verdict
         state.last_reason = reason
@@ -1723,6 +2343,16 @@ class GoalManager:
         s = self._state
         if not s or s.status != "active":
             return None
+        self._refresh_shared()
+        if self.continuation_style() != "classic":
+            return self._evidence_continuation_prompt(s)
+        plan = render_goal(s)
+        if plan:  # classic text, with the plan shown after the goal line
+            head, sep, tail = self._classic_continuation_prompt(s).partition("\n\n")
+            return f"{head}\n\n{plan}\n\n{tail}"
+        return self._classic_continuation_prompt(s)
+
+    def _classic_continuation_prompt(self, s: GoalState) -> str:
         # Contract first (it carries the verification surface); subgoals fold in as extra criteria.
         if s.has_contract():
             contract_block = s.contract.render_block()
@@ -1732,6 +2362,26 @@ class GoalManager:
         if s.subgoals:
             return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block())
         return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal)
+
+    def _evidence_continuation_prompt(self, s: GoalState) -> str:
+        """The evidence style: the goal, its contract or extra criteria, then a question about the last
+        result instead of a push for the next step, and the rule to wait on a running measurement."""
+        parts = ["[Continuing toward your standing goal]\n", f"Goal: {s.goal}\n\n"]
+        plan = render_goal(s)
+        if plan:
+            parts += [plan, "\n\n"]
+        if s.has_contract():
+            block = s.contract.render_block()
+            if s.subgoals:
+                block = f"{block}\n{_render_extra_criteria(s.subgoals)}"
+            parts += ["Completion contract:\n", block, "\n\n", _EVIDENCE_CONTRACT_NOTE]
+        elif s.subgoals:
+            parts += ["Additional criteria the user added mid-loop:\n", s.render_subgoals_block(), "\n\n",
+                      _EVIDENCE_SUBGOALS_NOTE]
+        current = s.current_step()
+        ask = _EVIDENCE_ASK_STEP.format(step=current.id) if current is not None else _EVIDENCE_ASK
+        parts += [ask, _EVIDENCE_WAIT, _EVIDENCE_STOP]
+        return "".join(parts)
 
     def render_contract(self) -> str:
         """Public helper for the /goal show + /goal draft slash commands."""

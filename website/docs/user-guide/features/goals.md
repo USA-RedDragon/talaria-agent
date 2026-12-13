@@ -71,6 +71,12 @@ What you'll see:
 | `/goal gate` or `/goal gate list` | List the goal's gates and their pass/fail state. |
 | `/goal gate remove <N>` | Remove the Nth gate (1-based). |
 | `/goal gate clear` | Remove all gates. |
+| `/goal step add [--blocks-edits <glob,glob>] [--done-when <path>] [--newer-than <time>] [--rule <text>] <text>` | Add a **plan step**. With `--blocks-edits`, an edit gate refuses `patch` and `write_file` under those globs until the step is done. See [Plan steps and edit gates](#plan-steps-and-edit-gates). |
+| `/goal step` | Show the plan, the current step and the open edit gates. |
+| `/goal step done <N>` / `reopen <N>` / `remove <N>` | Mark a step done (your action; the agent cannot), reopen it, or remove it with its gate. |
+| `/goal gate add edit "<glob,glob>" step_done <N> ["rule"]` | Add an edit gate on an existing step. |
+| `/goal allow once` / `goal` / `path <glob>` / `clear` | Let edits past the edit gates: the next refused edit, every edit until this goal ends, or always for that path in this chat. |
+| `/goal style evidence` / `classic` / `default` | The continuation text for this goal (see [Continuation text](#continuation-text)). |
 
 The classic CLI, TUI, Desktop, dashboard chat, and messaging gateway use one shared `/goal` command handler. This includes draft/show, inline contracts, wait/unwait, quality gates, and the clear/stop/done aliases. Desktop goal controls use the same handler, too. ACP does not currently advertise or implement `/goal`.
 
@@ -132,6 +138,29 @@ While a goal is active you can append extra acceptance criteria with `/subgoal <
 Subgoals are persisted alongside the goal in the session store's `state_meta`, so they survive `/resume`. Setting a new `/goal <text>` replaces the goal and clears the subgoal list; `/goal clear` does the same.
 
 Use this when you start a loop ("fix the failing tests") and notice partway through that you also want it to "and add a regression test for the bug you just patched" — `/subgoal add a regression test` tightens the success criteria without breaking the running loop.
+
+## Continuation text
+
+Each continuation repeats the goal and asks, before the agent acts, what its last result showed and what that changes; it says to wait for a measurement, build or test that is still running instead of starting a second change. With a plan it names the current step and the open edit gates. The judge has the matching rule: when such a run is still going and the agent starts something else, it parks the goal on that process (`wait`).
+
+`goals.continuation_style: classic` in config (or `/goal style classic` for one goal) brings back the earlier text ("Take the next concrete step") and the earlier judge prompt.
+
+## Plan steps and edit gates
+
+A goal can carry an ordered plan. The current step is the first one not done. A step can block code edits until it is done:
+
+```
+/goal step add --blocks-edits "src/**" --done-when out/baseline.txt --rule "No fix work before the baseline is measured." Measure the baseline
+/goal step add Fix the slowest stage
+```
+
+While step 1 is open, `patch` and `write_file` under `src/**` are refused before they run. The refusal quotes the rule, names the missing step and says how to clear it. Edits outside the globs are not affected.
+
+A step is done only from data: `--done-when` names an artifact, and Hermes marks the step done when that file exists and is newer than the step (or `--newer-than`), checked at the agent's next gated edit. Otherwise you mark it with `/goal step done 1`. The agent has no tool that marks steps.
+
+When an edit is legitimately outside the plan (a build break, a test fix), the refusal tells the agent to ask you; you answer with `/goal allow once`, `/goal allow goal` or `/goal allow path <glob>`. Changing steps, gates and overrides needs the same authorization as `/goal gate add`.
+
+Edit gates apply to the chat's subagents too. They cover the file tools only: an edit made through `terminal` is not checked. The plan, gates and overrides live in the goal's stored state, so they survive `/resume` and compaction, and the compaction work state shows them.
 
 ## Quality gates
 
