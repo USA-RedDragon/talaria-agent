@@ -1340,45 +1340,72 @@ def _action_words(tool_name: str, args: dict) -> set[str]:
     return out
 
 
+#: The recent entries shown whole start at a multiple of this many transcript entries (see ``bound_transcript``).
+TAIL_STEP = 8
+#: Heads the earlier calls that name a path of the action, listed after the recent entries.
+RELEVANT_EARLIER_HEADING = "(earlier transcript entries left out above that name a path of this action, in order:)"
+
+
 def bound_transcript(pinned: list[str], lines: list[str], words: set[str], budget: int) -> list[str]:
-    """``pinned + lines`` when they fit ``budget`` characters; else, in transcript order, the pinned lines (grants,
-    the delegated goal) and then, newest first, the user's lines up to half the budget, the calls naming one of
-    ``words``, and the newest other entries, with a marker where entries were left out. A call and its outcome
-    line stay together."""
+    """``pinned + lines`` when they fit ``budget`` characters; else the pinned lines (grants, the delegated goal),
+    then in transcript order the user's earlier lines (newest first up to half the budget) and every entry from a
+    start point on, with a marker where entries were left out, and last, under ``RELEVANT_EARLIER_HEADING``, the
+    earlier calls naming one of ``words`` (up to a quarter of the budget, kept free for them). A call and its
+    outcome line stay together.
+
+    Everything before that last part depends on the transcript alone, and the start point moves only in steps of
+    ``TAIL_STEP`` entries, so the next review of the chat repeats this prompt and appends to it: a self-hosted
+    judge then reuses the slot's cached prompt instead of reading the whole transcript again (2026-12-13: every
+    review re-read ~10k tokens, and concurrent reviews queued past the review limit)."""
     if sum(len(x) + 1 for x in pinned + lines) <= budget:
         return pinned + lines
-    units: list[list[str]] = []
-    for line in lines:
-        if units and line.startswith('{"outcome"') and units[-1] and not units[-1][-1].startswith('{"outcome"') \
-                and not _USER_LINE.match(units[-1][-1]) and not units[-1][-1].startswith("Assistant: "):
-            units[-1].append(line)
-        else:
-            units.append([line])
+    units = _transcript_units(lines)
     size = [sum(len(x) + 1 for x in u) + 48 for u in units]
-    used = sum(len(x) + 1 for x in pinned)
-    keep: set[int] = set()
+    base = sum(len(x) + 1 for x in pinned)
     goal = [i for i, u in enumerate(units) if u[0].startswith(_GOAL_LINE)]
     users = [i for i, u in enumerate(units) if _USER_LINE.match(u[0])]
-    relevant = [i for i, u in enumerate(units) if i not in users and i not in goal
-                and any(w in x for x in u for w in words)]
-    rest = list(range(len(units)))
+    reserve = budget // 4
 
-    def take(order, cap):
-        nonlocal used
+    def head(start: int) -> tuple[set[int], int]:
+        keep: set[int] = set()
+        used = base
+        for i in goal:
+            if i < start and used + size[i] <= budget:
+                keep.add(i)
+                used += size[i]
         spent = 0
-        for i in order:
-            if i in keep:
-                continue
-            if used + size[i] > budget or spent + size[i] > cap:
-                continue
-            keep.add(i)
+        for i in reversed(users):
+            if i < start and i not in keep and used + size[i] <= budget and spent + size[i] <= budget // 2:
+                keep.add(i)
+                used += size[i]
+                spent += size[i]
+        return keep, used
+
+    tail_of = [0] * (len(units) + 1)
+    for i in range(len(units) - 1, -1, -1):
+        tail_of[i] = tail_of[i + 1] + size[i]
+    start, keep, used = len(units), *head(len(units))
+    for at in range(0, len(units) + 1, TAIL_STEP):
+        k, u = head(at)
+        if u + tail_of[at] + reserve <= budget:
+            start, keep, used = at, k, u + tail_of[at]
+            break
+    else:  # entries too long for the step grid: the newest entries that fit
+        for at in range(len(units) - 1, -1, -1):
+            k, u = head(at)
+            if u + tail_of[at] + reserve > budget:
+                break
+            start, keep, used = at, k, u + tail_of[at]
+    keep |= set(range(start, len(units)))
+    relevant: list[int] = []
+    spent = 0
+    for i in reversed(range(start)):
+        if i in keep or i in users or i in goal or not any(w in x for x in units[i] for w in words):
+            continue
+        if used + size[i] <= budget and spent + size[i] <= reserve:
+            relevant.append(i)
             used += size[i]
             spent += size[i]
-
-    take(goal, budget)
-    take(reversed(users), budget // 2)
-    take(reversed(relevant), budget // 4)
-    take(reversed(rest), budget)
     out = list(pinned)
     gap = 0
     for i, u in enumerate(units):
@@ -1391,6 +1418,10 @@ def bound_transcript(pinned: list[str], lines: list[str], words: set[str], budge
             gap += 1
     if gap:
         out.append(f"({gap} earlier transcript entries not shown)")
+    if relevant:
+        out.append(RELEVANT_EARLIER_HEADING)
+        for i in sorted(relevant):
+            out.extend(units[i])
     return out
 
 
