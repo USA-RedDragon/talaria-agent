@@ -673,13 +673,12 @@ class _ResumedUnit:
         from tools.delegate_tool_continue import _conversation
         rows = _conversation(db, session_id)
         tail = rows[-1] if rows else {}
-        if tail.get("role") != "assistant" or tail.get("tool_calls"):
+        from agent.turn_failure_copy import is_final_answer_row
+        if not is_final_answer_row(tail):
             return None
         from session_rules.turns import flatten_message_text
         text = flatten_message_text(tail.get("content")).strip()
-        from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, _STORED_BOUNDARY_NOTICES
-        if not text or text == "Operation interrupted." or text in _STORED_BOUNDARY_NOTICES | {
-                AUTOMATION_INTERRUPTED_NOTICE}:
+        if not text or text == "Operation interrupted.":
             return None
         started = spec.get("started_at")
         duration = round(time.time() - started, 2) if isinstance(started, (int, float)) and started > 0 else 0

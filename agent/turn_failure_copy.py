@@ -114,6 +114,24 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     return None
 
 
+def is_final_answer_row(row: Any) -> bool:
+    """Whether a stored assistant row is the child's own final answer. Decided by the row's structured marks: the
+    interrupted mark the finalizer and the interrupt path put on a row a stop or restart cut, and the typed
+    display kinds of a boundary notice or hidden placeholder. Never by the row's text, which carries elapsed times
+    and changes wording; only a row stored before the closers typed it falls back to its exact legacy notice."""
+    if not isinstance(row, dict) or row.get("role") != "assistant" or row.get("tool_calls"):
+        return False
+    meta = row.get("display_metadata")
+    if isinstance(meta, dict) and meta.get("interrupted"):
+        return False
+    if row.get("display_kind") in (FAILED_TURN_DISPLAY_KIND, "hidden"):
+        return False
+    content = row.get("content")
+    if untyped_failed_turn_display_kind("assistant", content) is not None:
+        return False
+    return bool(content.strip()) if isinstance(content, str) else bool(content)
+
+
 def failed_turn_notice(turn_messages: Any, *, cancelled: bool = False) -> str:
     """Boundary copy for a failed turn: never claim "not processed" when a tool may have run, and
     never ask for a resend unless the user cancelled the turn (``cancelled``)."""

@@ -103,3 +103,40 @@ def test_a_child_whose_turn_a_restart_closed_with_a_notice_still_resumes(resume_
     built = _built_children(monkeypatch)
     handoff._ResumedUnit(_resume_unit()).run()
     assert built == [1]
+
+
+@pytest.mark.parametrize("elapsed", ["0.0s", "0.6s", "123.4s"])
+def test_a_stored_interrupt_notice_of_any_elapsed_time_still_resumes(resume_seams, monkeypatch, elapsed):
+    from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
+    from agent.message_sanitization import close_interrupted_tool_sequence
+    db = _session_db()
+    create_session(db, session_id=PARENT, source="telegram")
+    create_session(db, session_id="child-1", source="subagent", parent_session_id=PARENT,
+                   model_config={"_delegate_from": PARENT, "_subagent_id": "sa-1-abcd"})
+    append_message(db, "child-1", "user", content="task 1")
+    calls = [{"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+    append_message(db, "child-1", "assistant", content="", tool_calls=calls)
+    append_message(db, "child-1", "tool", content="file text", tool_name="read_file", tool_call_id="call_a")
+    # the closing row exactly as the finalizer writes it for a call cut by the restart
+    msgs = [{"role": "tool", "content": "file text"}]
+    close_interrupted_tool_sequence(msgs, f"{INTERRUPT_WAITING_FOR_MODEL_PREFIX}{elapsed} elapsed).", stopped=True)
+    append_message(db, "child-1", "assistant", content=msgs[-1]["content"],
+                   display_metadata=msgs[-1].get("display_metadata"))
+    end_session(db, "child-1", "agent_close")
+    built = _built_children(monkeypatch)
+    handoff._ResumedUnit(_resume_unit()).run()
+    assert built == [1]
+
+
+def test_a_streamed_partial_cut_by_the_restart_still_resumes(resume_seams, monkeypatch):
+    db = _session_db()
+    create_session(db, session_id=PARENT, source="telegram")
+    create_session(db, session_id="child-1", source="subagent", parent_session_id=PARENT,
+                   model_config={"_delegate_from": PARENT, "_subagent_id": "sa-1-abcd"})
+    append_message(db, "child-1", "user", content="task 1")
+    # turn_api_call.handle_api_interrupt: the streamed text so far, marked interrupted
+    append_message(db, "child-1", "assistant", content="I will now check the", display_metadata={"interrupted": True})
+    end_session(db, "child-1", "agent_close")
+    built = _built_children(monkeypatch)
+    handoff._ResumedUnit(_resume_unit()).run()
+    assert built == [1]
