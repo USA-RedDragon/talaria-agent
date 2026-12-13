@@ -61,6 +61,18 @@ def test_with_the_hold_every_get_is_served_in_the_restart_wait_and_only_health_i
     assert handover_read(runner, "GET", "/api/health")
 
 
+@pytest.mark.parametrize("stage", [HANDOVER_READS, HANDOVER_HEALTH])
+@pytest.mark.parametrize("hold", [60, 0])
+def test_the_stopping_listener_answers_both_health_paths(stage, hold):
+    # A plain /health probe (the roll check, load balancers) is held for the successor, and times out, if only
+    # /api/health is a handover read: both are the health answer once the restart wait has ended.
+    runner = SimpleNamespace(config=_config(hold), _draining=True, _running=False, _listener_handover=stage,
+                             _restart_requested=True, session_runtime_descriptor={"state": "draining"})
+    assert handover_read(runner, "GET", "/api/health")
+    assert handover_read(runner, "GET", "/health")
+    assert not handover_read(runner, "POST", "/health")
+
+
 def _stopping_runner(config, stage=HANDOVER_HEALTH):
     return SimpleNamespace(config=config, _draining=True, _running=False, _listener_handover=stage,
                            _restart_requested=True, session_runtime_descriptor={"state": "draining"})

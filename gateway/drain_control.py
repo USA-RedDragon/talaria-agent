@@ -105,14 +105,18 @@ HANDOVER_READS = "reads"
 HANDOVER_HEALTH = "health"
 
 
+# Both spellings answer: a probe on /health (load balancers, the roll check) must not be held for the successor.
+HEALTH_PATHS = frozenset({"/api/health", "/health"})
+
+
 def handover_read(runner, method, path) -> bool:
     """True for a GET the listener of *runner*'s restart stop still serves (``_listener_handover``)."""
     stage = getattr(runner, "_listener_handover", None)
     if stage == HANDOVER_READS and not restart_hold_configured(runner):
-        return method == "GET" and bool(_RESTART_WAIT_READS.fullmatch(path or ""))
+        return method == "GET" and (path in HEALTH_PATHS or bool(_RESTART_WAIT_READS.fullmatch(path or "")))
     # With gateway.restart_listener_hold_seconds the stop serves health alone: a read that needs the
     # dashboard's sign-in waits behind the stop's own work there, so it is held for the successor.
-    return stage in (HANDOVER_READS, HANDOVER_HEALTH) and method == "GET" and path == "/api/health"
+    return stage in (HANDOVER_READS, HANDOVER_HEALTH) and method == "GET" and path in HEALTH_PATHS
 
 
 def restart_wait_socket_ticket(runner, method, path, query) -> bool:
