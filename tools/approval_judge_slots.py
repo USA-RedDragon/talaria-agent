@@ -1,14 +1,18 @@
 """Slot choice for a multi-slot self-hosted judge (``approvals.judge_slots`` = llama-server ``--parallel``).
 
-Every slot's cache holds the same long rules prefix once it has served one review, so a slot that is idle is as
-good as any other for that part; the chat's own transcript is the only chat-specific part. A chat therefore
-prefers its home slot (``crc32(chat) % slots``) and takes the next idle slot after it only while the home slot
-is busy with a review of this process, so concurrent reviews (parallel tool calls, subagents sharing the
-chat key) run side by side instead of queueing behind one another. With every slot busy, a review queues on
-its home slot. Busy is counted in this process; another instance's reviews are not visible to it."""
+llama-server reuses a slot's cached prompt up to the first token that differs, and a chat's consecutive reviews
+repeat most of their prompt (``bound_transcript``). A review therefore goes back to the slot that served this
+chat's last review, while that slot is idle and no other chat has used it since. Otherwise it takes the idle slot
+used least recently, so a slot another chat is still coming back to is evicted last; a fixed ``crc32`` home slot
+put several busy chats on one slot, where they evicted each other's cache (2026-12-13: one slot ran 47 reviews in
+12 minutes while others sat idle). Concurrent reviews (parallel tool calls, subagents sharing the chat key) run
+side by side on distinct idle slots. With every slot busy, a review queues on its own slot (or its home slot when
+it has none). Busy and last use are counted in this process; another instance's reviews are not visible to it.
+"""
 
 from __future__ import annotations
 
+import itertools
 import threading
 import zlib
 from contextlib import contextmanager
@@ -16,6 +20,17 @@ from typing import Iterator
 
 _lock = threading.Lock()
 _inflight: dict[int, int] = {}
+#: slot -> the chat key it served last, and when (a counter, not a clock)
+_owner: dict[int, str] = {}
+_last_use: dict[int, int] = {}
+_tick = itertools.count(1)
+
+
+def reset() -> None:
+    with _lock:
+        _inflight.clear()
+        _owner.clear()
+        _last_use.clear()
 
 
 def home_slot(key: str, slots: int) -> int:
@@ -23,12 +38,16 @@ def home_slot(key: str, slots: int) -> int:
 
 
 def pick(key: str, slots: int, busy: set[int]) -> int:
-    home = home_slot(key, slots)
-    for i in range(slots):
-        slot = (home + i) % slots
+    own = [s for s, k in _owner.items() if k == key and s < slots]
+    own.sort(key=lambda s: -_last_use.get(s, 0))
+    for slot in own:
         if slot not in busy:
             return slot
-    return home
+    idle = [s for s in range(slots) if s not in busy]
+    if idle:
+        home = home_slot(key, slots)
+        return min(idle, key=lambda s: (_last_use.get(s, 0), (s - home) % slots))
+    return own[0] if own else home_slot(key, slots)
 
 
 @contextmanager
@@ -37,8 +56,11 @@ def claim(key: str, slots: int) -> Iterator[int]:
     with _lock:
         slot = pick(key, slots, {s for s, n in _inflight.items() if n > 0})
         _inflight[slot] = _inflight.get(slot, 0) + 1
+        _owner[slot] = key
+        _last_use[slot] = next(_tick)
     try:
         yield slot
     finally:
         with _lock:
             _inflight[slot] -= 1
+            _last_use[slot] = next(_tick)

@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from tools import approval_judge_slots as S
+
+
+@pytest.fixture(autouse=True)
+def _fresh():
+    S.reset()
+    yield
+    S.reset()
 
 
 def test_idle_chat_stays_on_its_home_slot():
@@ -30,12 +39,12 @@ def test_overflow_is_deterministic_and_starts_at_home():
         assert a == home and b == (home + 1) % 8
 
 
-def test_all_slots_busy_queues_on_the_home_slot():
+def test_all_slots_busy_queues_a_new_chat_on_its_home_slot():
     cms = [S.claim("chat-a", 4) for _ in range(4)]
     for cm in cms:
         cm.__enter__()
-    with S.claim("chat-a", 4) as slot:
-        assert slot == S.home_slot("chat-a", 4)
+    with S.claim("chat-b", 4) as slot:
+        assert slot == S.home_slot("chat-b", 4)
     for cm in cms:
         cm.__exit__(None, None, None)
 
