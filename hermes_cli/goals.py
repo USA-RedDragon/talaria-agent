@@ -930,8 +930,12 @@ def path_covered(globs: list[str], full: str, rel: Optional[str]) -> bool:
 
 def _resolve_edit_path(path: str, task_id: str) -> str:
     """The path a file tool would write, resolved the way the tool resolves it (device, ssh, container)."""
+    from hermes_cli import goal_session_env
     from tools.file_tools_paths import _resolve_path_for_task
 
+    anchor = goal_session_env.remote_anchor(path, task_id)
+    if anchor:
+        return anchor
     return str(_resolve_path_for_task(path, task_id))
 
 
@@ -2043,6 +2047,12 @@ class GoalManager:
         if state is None or not state.quality_gates():
             return None
 
+        from hermes_cli import goal_session_env
+
+        with goal_session_env.session_scope(self.session_id):
+            env = goal_session_env.remote_env(self.session_id)
+            if env is not None:
+                return self._check_gates_on(env)
         gate_cwd, refusal = _gate_workspace()
         if refusal:
             return self._pause_decision(
@@ -2058,30 +2068,70 @@ class GoalManager:
                 gate.attempts = 0
                 continue
 
-            gate.attempts += 1
+            return self._gate_failure(gate, exit_code, tail)
 
-            if gate.attempts > gate.max_retries:
+        self._save()
+        return None
+
+    def _gate_failure(self, gate: GoalGate, exit_code: int, tail: str) -> dict[str, Any]:
+        """The decision for a gate that ran and failed: pause when its retries are spent, else go again."""
+        state = self._state
+        gate.attempts += 1
+        if gate.attempts > gate.max_retries:
+            return self._pause_decision(
+                f"quality gate exhausted {gate.attempts - 1} retries: $ {gate.command}",
+                "gate_failed", f"gate exhausted retries: $ {gate.command}",
+                f"⏸ Goal paused — quality gate still failing after "
+                f"{gate.max_retries} retries: $ {gate.command} "
+                f"(exit {exit_code}). Fix it manually or /goal gate remove it, "
+                f"then /goal resume.",
+            )
+
+        self._save()
+        prompt = CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.format(
+            goal=state.goal, command=gate.command, exit_code=exit_code, attempt=gate.attempts,
+            max_retries=gate.max_retries, output=tail or "(no output)",
+        )
+        return _decision(
+            "active", True, prompt, "gate_failed",
+            f"gate failed (exit {exit_code}): $ {gate.command}",
+            f"✗ Quality gate failed ({state.turns_label()}, "
+            f"attempt {gate.attempts}/{gate.max_retries}): $ {gate.command}",
+        )
+
+    def _check_gates_on(self, env: Any) -> Optional[dict[str, Any]]:
+        """``_check_gates`` for a session whose project lives on another machine (a device, ssh, a
+        container): each gate runs on that environment under the terminal tool's guards. An
+        environment that cannot be reached, or a guard that refuses, means the gate did not run:
+        no attempt is charged, the judge is skipped, and the turn is not counted."""
+        from hermes_cli import goal_session_env
+
+        state = self._state
+        for gate in state.quality_gates():
+            try:
+                with goal_session_env.session_scope(self.session_id):
+                    run = goal_session_env.run_on_session_env(
+                        gate.command, timeout=max(1, int(gate.timeout_seconds)), task_id=self.session_id, env=env,
+                        tail_chars=_GATE_OUTPUT_TAIL_CHARS)
+            except goal_session_env.GateNotRun as not_run:
+                if not_run.offline:
+                    state.turns_used = max(0, state.turns_used - 1)
+                    self._save()
+                    why = f"quality gates not run, device offline: {not_run.reason}"
+                    return _decision("active", False, None, "gate_not_run", why,
+                                     f"⏳ {why}. The goal stays active; the gates run at the next check.")
+                reason = f"gate refused before it ran: {not_run.reason}"
                 return self._pause_decision(
-                    f"quality gate exhausted {gate.attempts - 1} retries: $ {gate.command}",
-                    "gate_failed", f"gate exhausted retries: $ {gate.command}",
-                    f"⏸ Goal paused — quality gate still failing after "
-                    f"{gate.max_retries} retries: $ {gate.command} "
-                    f"(exit {exit_code}). Fix it manually or /goal gate remove it, "
-                    f"then /goal resume.",
-                )
-
-            self._save()
-            prompt = CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.format(
-                goal=state.goal, command=gate.command, exit_code=exit_code, attempt=gate.attempts,
-                max_retries=gate.max_retries, output=tail or "(no output)",
-            )
-            return _decision(
-                "active", True, prompt, "gate_failed",
-                f"gate failed (exit {exit_code}): $ {gate.command}",
-                f"✗ Quality gate failed ({state.turns_label()}, "
-                f"attempt {gate.attempts}/{gate.max_retries}): $ {gate.command}",
-            )
-
+                    f"quality gates not run: {reason}", "gate_failed", f"gates not run: {reason}",
+                    f"⏸ Goal paused — quality gates not run: {reason}. Approve the command, or "
+                    f"/goal gate remove it, then /goal resume.")
+            passed, exit_code, tail = run.passed, run.exit_code, run.tail
+            gate.last_exit_code = exit_code
+            gate.last_output_tail = tail
+            if passed:
+                gate.attempts = 0
+                continue
+            return self._gate_failure(gate, exit_code, tail)
         self._save()
         return None
 
