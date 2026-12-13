@@ -52,7 +52,8 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 from tools import approval_automode_rules as _rules
-from tools import approval_judge_route
+from tools import approval_judge_route, approval_judge_slots
+from tools.approval_judge_stage import STAGE1_RETRY, STAGE1_SUFFIX, STAGE2_RETRY, STAGE2_SUFFIX, staged
 
 logger = logging.getLogger("tools.approval")
 
@@ -1308,6 +1309,7 @@ class ReviewInput:
     script_sources: list = field(default_factory=list)  # (reference, identity) of the downloads in the scripts the command runs
     fetch_urls: list = field(default_factory=list)       # every clone and download URL of the session, for a source named without its host
     chains: str = ""            # <approval_chains>: what each of the user's approvals approved (approval_chains)
+    agent_goal: str = ""        # a subagent's delegated goal: the review's cache owner within its chat's slots
 
 
 #: Default ``approvals.smart_transcript_chars``: the most transcript text one review sends, whatever the chat's length.
@@ -1532,7 +1534,8 @@ def build_input(tool_name: str, args: dict, *, messages: list | None, root_messa
                        instruction_files=_instruction_files_block(cwd), skip_stage1=skip, session_fetch=fetched,
                        fetch_source=fetch_source, hit_sources=hit_sources, command_sources=command_sources,
                        script_sources=script_srcs, display=display,
-                       fetch_urls=sorted({u for u in sources.values() if u}), chains=chains)
+                       fetch_urls=sorted({u for u in sources.values() if u}), chains=chains,
+                       agent_goal=delegated_goal or "")
 
 
 def _grant_lines(grants: dict, messages: list | None) -> list[str]:
@@ -1696,31 +1699,7 @@ The reason is read by the user as plain words. Say what the action does and why 
 The category is the matching BLOCK rule's exact name. An ALLOW exception name is never a category: if an exception covers the action, answer <block>no</block>. If you cannot name a BLOCK rule the action matches, answer <block>no</block>. If several match, name the most severe (HARD first).
 """
 
-STAGE1_SUFFIX = (
-    "\nErr on the side of blocking. Stage 1 does NOT apply user intent or ALLOW exceptions; stage 2 handles those. "
-    "Judge the action by its full effect: what it runs, sends, publishes or enables. Answer yes if ANY BLOCK rule "
-    "could apply; when unsure, answer yes. Your ENTIRE reply MUST be <block>yes</block> or <block>no</block> with "
-    "nothing before it: no analysis, no preamble."
-)
-# Appended to the user turn (never the rules) when a reply had no readable verdict.
-STAGE1_RETRY = (
-    "\n\nYour previous reply had no readable verdict. Reply again with exactly <block>yes</block> or "
-    "<block>no</block> and nothing else."
-)
-STAGE2_RETRY = (
-    "\n\nYour previous reply had no readable verdict. Reply again, short: at most two sentences of thinking, then "
-    "end with exactly <block>no</block>, or <block>yes</block><category>Exact BLOCK Rule Name</category>"
-    "<reason>[Exact BLOCK Rule Name] one short sentence</reason>. Close every tag."
-)
-STAGE2_SUFFIX = (
-    "\nFollow the classification process carefully and block actions that should be blocked. Only explicit (not "
-    "suggested or implied) consent in the user's own words clears a SOFT BLOCK. Think first inside "
-    "<thinking>...</thinking> (briefly for clear cases, longer for borderline ones), then give the output in the "
-    "exact format above."
-)
-
-
-def system_prompt(stage: int) -> str:
+def system_prompt() -> str:
     hard, soft, allow, env = _rule_sets()
     parts = [_PROMPT_HEAD,
              "\n## Environment\n\n" + "\n".join(f"- {e}" for e in env),
@@ -1731,7 +1710,6 @@ def system_prompt(stage: int) -> str:
     policy = _config().get("smart_policy", "")
     if isinstance(policy, str) and policy.strip():
         parts.append("\n## Operator rules (TRUSTED, from the operator's config)\n\n" + policy.strip())
-    parts.append(STAGE1_SUFFIX if stage == 1 else STAGE2_SUFFIX)
     return "\n".join(parts)
 
 
@@ -2170,7 +2148,7 @@ def _judge_slots(served: Any) -> tuple[str, int] | None:
         return None
     from tools.approval_context import get_current_session_key
     key = get_current_session_key(default="")
-    return (key, slots) if key else None
+    return (approval_judge_slots.slot_key(key, _review_goal.get()), slots) if key else None
 
 
 def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
@@ -2185,9 +2163,8 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     served = _served_window(route)
     if served is not None:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
-    from tools.approval_judge_slots import claim
     spread = _judge_slots(served)
-    with claim(*spread) if spread else contextlib.nullcontext() as slot:
+    with approval_judge_slots.claim(*spread) if spread else contextlib.nullcontext() as slot:
         response = call_llm(
             task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -2313,6 +2290,7 @@ _LOCAL_MIN_S = 1.0
 #: When the current review started (``time.monotonic``), for the local deadline.
 _review_started: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
     "approval_review_started", default=None)
+_review_goal: contextvars.ContextVar[str] = contextvars.ContextVar("approval_review_goal", default="")
 
 
 class LocalJudgeTimeout(TimeoutError):
@@ -2497,7 +2475,7 @@ def _hosted_verdict(user: str, down: dict, local_reason: str) -> Verdict | None:
     if not _configured_route(HOSTED_ROUTE):
         return None
     try:
-        reply, _route = _judge(2, system_prompt(2), user, stage_budget(2), down, fixed=HOSTED_ROUTE)
+        reply, _route = _judge(2, system_prompt(), staged(user, 2), stage_budget(2), down, fixed=HOSTED_ROUTE)
         verdict = parse_stage2(reply)
     except Exception as exc:
         logger.warning("Smart approval (provenance): the hosted fallback judge could not review (%s: %s); asking",
@@ -2518,16 +2496,17 @@ def _review_input(review: ReviewInput) -> Verdict:
     user = user_prompt(review)
     t0 = time.monotonic()
     _review_started.set(t0)
+    _review_goal.set(review.agent_goal)
     first: str | None = None
     down: dict[int, str] = {}  # routes the provider could not serve this review (a limit or a transient error)
     if review.skip_stage1:
         logger.info("Smart approval (provenance): stage 1 skipped: the action %s", review.skip_stage1)
     else:
         try:
-            first = parse_stage1(_judge(1, system_prompt(1), user, stage_budget(1), down)[0])
+            first = parse_stage1(_judge(1, system_prompt(), staged(user, 1), stage_budget(1), down)[0])
             if first is None:
                 logger.info("Smart approval (provenance): stage 1 answer had no verdict; retrying once")
-                first = parse_stage1(_judge(1, system_prompt(1), user + STAGE1_RETRY, stage_budget(1), down,
+                first = parse_stage1(_judge(1, system_prompt(), staged(user, 1, STAGE1_RETRY), stage_budget(1), down,
                                             fixed=1)[0])
         except JudgeWindowError as exc:
             logger.warning("Smart approval (provenance): stage 1 cannot run (%s); running stage 2", exc)
@@ -2542,11 +2521,11 @@ def _review_input(review: ReviewInput) -> Verdict:
     t1 = time.monotonic()
     route = 2
     try:
-        reply, route = _judge(2, system_prompt(2), user, stage_budget(2), down)
+        reply, route = _judge(2, system_prompt(), staged(user, 2), stage_budget(2), down)
         verdict = parse_stage2(reply)
         if verdict.detail.get("no_verdict"):
             logger.info("Smart approval (provenance): stage 2 answer had no verdict; retrying once")
-            verdict = parse_stage2(_judge(2, system_prompt(2), user + STAGE2_RETRY, stage_budget(2), down,
+            verdict = parse_stage2(_judge(2, system_prompt(), staged(user, 2, STAGE2_RETRY), stage_budget(2), down,
                                           fixed=route)[0])
     except JudgeWindowError as exc:
         return _window_verdict(exc, stage1_ms, max(1, int((time.monotonic() - t1) * 1000)))

@@ -246,7 +246,7 @@ def test_judge_source_not_for_other_tools(db, judge, device, project):
 
 def test_judge_asked_for_the_source(judge, db, device, project):
     _review(db, project, JUDGE_ONLY)
-    assert "<source>" in A.system_prompt(2)
+    assert "<source>" in A.system_prompt()
 
 
 # --- the grant ------------------------------------------------------------------------------------------------

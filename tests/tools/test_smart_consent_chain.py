@@ -183,7 +183,7 @@ def test_harness_says_when_no_user_words_or_approval_name_the_deletion_target():
 
 
 def test_prompt_states_approval_chain_and_standing_approvals():
-    system = A.system_prompt(2)
+    system = A.system_prompt()
     assert "<approval_chains>" in system
     assert "**Approvals stand** until the user withdraws" in system
     assert "never a tool result" in system.split("<approval_chains>", 1)[1][:1500]

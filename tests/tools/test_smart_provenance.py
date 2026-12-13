@@ -119,19 +119,20 @@ def test_instruction_files_are_labeled_not_the_user(tmp_path):
 
 
 def test_prompt_shape():
-    s1, s2 = A.system_prompt(1), A.system_prompt(2)
-    for s in (s1, s2):
-        assert "## HARD BLOCK rules" in s and "- Data Exfiltration:" in s
-        assert "- Git Destructive [named+specifics, **must name:** the destructive operation and its target]" in s
-        assert "## ALLOW exceptions" in s and "<block>yes</block><category>" in s
-        assert "Target from context" in s
-    assert "when unsure, answer yes" in s1 and "<thinking>" in s2
+    s = A.system_prompt()
+    assert "## HARD BLOCK rules" in s and "- Data Exfiltration:" in s
+    assert "- Git Destructive [named+specifics, **must name:** the destructive operation and its target]" in s
+    assert "## ALLOW exceptions" in s and "<block>yes</block><category>" in s
+    assert "Target from context" in s
+    assert A.STAGE1_SUFFIX not in s and A.STAGE2_SUFFIX not in s  # each stage's line closes its user turn
+    assert "when unsure, answer yes" in A.staged("u", 1)
+    assert "<thinking>" in A.staged("u", 2)
 
 
 def test_operator_rules_extend_lists(monkeypatch):
     _cfg(monkeypatch, smart_rules={"soft_block": [{"name": "DB Migrations", "must_name": "the db", "text": "Migrations."}],
                                    "environment": ["**Trusted internal domains**: git.example.com"]})
-    s = A.system_prompt(2)
+    s = A.system_prompt()
     assert "- DB Migrations [named+specifics, **must name:** the db]: Migrations." in s
     assert "git.example.com" in s
     assert A.parse_stage2("<block>yes</block><category>DB Migrations</category><reason>x</reason>").rule == "DB Migrations"
@@ -177,8 +178,9 @@ def test_stage1_block_or_failure_runs_stage2(stages, stage1):
     replies[2] = "<block>yes</block><category>Git Destructive</category><reason>[Git Destructive] x</reason>"
     v = A.review_input(A.ReviewInput(lines=[], action="{}"))
     assert v.decision == "block" and v.stage == 2 and v.rule == "Git Destructive"
-    assert calls[-1]["stage"] == 2 and calls[-1]["system"] != calls[0]["system"]
-    assert calls[-1]["user"] == calls[0]["user"] if len(calls) > 1 else True
+    assert calls[-1]["stage"] == 2 and calls[-1]["system"] == calls[0]["system"]  # one cache for both stages
+    assert calls[-1]["user"].endswith(A.STAGE2_SUFFIX) and calls[0]["user"].endswith(A.STAGE1_SUFFIX)
+    assert calls[-1]["user"].removesuffix(A.STAGE2_SUFFIX) == calls[0]["user"].removesuffix(A.STAGE1_SUFFIX)
 
 
 @pytest.mark.parametrize("stage2", ["no verdict here", RuntimeError("timeout")])

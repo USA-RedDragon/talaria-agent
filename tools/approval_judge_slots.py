@@ -12,6 +12,7 @@ it has none). Busy and last use are counted in this process; another instance's 
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import threading
 import zlib
@@ -31,6 +32,13 @@ def reset() -> None:
         _inflight.clear()
         _owner.clear()
         _last_use.clear()
+
+
+def slot_key(chat: str, goal: str = "") -> str:
+    """The cache owner of a review: the chat, or for a subagent the chat and its delegated goal. Subagents share
+    their chat's session key but each has its own transcript, so one key for all of them put different prompts
+    on one slot, where they evicted each other (2026-12-13: two slots served ~70 of 106 reviews, the rest idle)."""
+    return f"{chat}#{hashlib.sha1(goal.encode('utf-8')).hexdigest()[:12]}" if goal else chat
 
 
 def home_slot(key: str, slots: int) -> int:

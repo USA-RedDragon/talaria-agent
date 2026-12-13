@@ -151,7 +151,7 @@ def test_call_ids_are_stripped_from_the_reason(text, want):
 
 
 def test_the_judge_prompt_asks_for_plain_words_without_ids():
-    prompt = A.system_prompt(2)
+    prompt = A.system_prompt()
     assert "never by a transcript id or call number" in prompt
 
 

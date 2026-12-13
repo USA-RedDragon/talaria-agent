@@ -46,7 +46,7 @@ class _Models:
         self.down: dict[str, BaseException] = {}
 
     def __call__(self, **kw):
-        stage2 = kw["messages"][0]["content"].endswith(A.STAGE2_SUFFIX)
+        stage2 = A.STAGE2_SUFFIX in kw["messages"][1]["content"]
         self.calls.append({"provider": kw.get("provider"), "model": kw.get("model"), "stage": 2 if stage2 else 1,
                            "base_url": kw.get("base_url"), "api_key": kw.get("api_key")})
         if kw.get("provider") in self.down:

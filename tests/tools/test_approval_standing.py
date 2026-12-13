@@ -235,6 +235,6 @@ def test_force_and_tag_pushes_get_no_fast_forward_fact(repo):
 
 
 def test_review_prompt_explains_the_new_facts_and_sarcasm():
-    system = A.system_prompt(2)
+    system = A.system_prompt()
     for word in ("standing_approval", "fast_forward", "/s"):
         assert word in system, word

@@ -42,7 +42,7 @@ def judge(monkeypatch):
     script: dict[int, list] = {1: [], 2: []}
 
     def complete(stage, system, user, max_tokens):
-        calls.append({"route": stage, "prompt": 2 if system.endswith(A.STAGE2_SUFFIX) else 1})
+        calls.append({"route": stage, "prompt": 2 if A.STAGE2_SUFFIX in user else 1})
         result = script[stage].pop(0) if script[stage] else "<block>no</block>"
         if isinstance(result, BaseException):
             raise result
@@ -232,7 +232,7 @@ def test_real_route_fallback_calls_the_other_stage_model(monkeypatch):
     models = []
 
     def call_llm(**kwargs):
-        models.append((kwargs.get("model"), kwargs["messages"][0]["content"].endswith(A.STAGE2_SUFFIX)))
+        models.append((kwargs.get("model"), A.STAGE2_SUFFIX in kwargs["messages"][1]["content"]))
         if kwargs.get("model") == "claude-sonnet-4-6":
             raise LIMIT
         reply = "<block>yes</block>" if not models[-1][1] else BLOCK

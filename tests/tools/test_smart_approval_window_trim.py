@@ -48,7 +48,7 @@ def _tokens(*texts: str) -> int:
 
 def _big_review(extra_chars: int = 0, other_words: int = 400) -> A.ReviewInput:
     """A review whose stage-2 prompt needs more than the window (about 25K tokens)."""
-    sys_tokens = _tokens(A.system_prompt(2))
+    sys_tokens = _tokens(A.system_prompt())
     want = WINDOW - sys_tokens - A.stage_budget(2) + 1500  # 1,500 tokens over
     lines = ["[2026-12-06 11:00] User: yes, delete the build dir /tmp/x-build"]
     n = 0
@@ -70,7 +70,7 @@ def test_oversized_prompt_is_trimmed_and_decided(wire, caplog):
     _state, sent = wire
     review = _big_review()
     user = A.user_prompt(review)
-    assert _tokens(A.system_prompt(2), user) + A.stage_budget(2) > WINDOW  # really oversized
+    assert _tokens(A.system_prompt(), user) + A.stage_budget(2) > WINDOW  # really oversized
     caplog.set_level(logging.INFO, logger=A.logger.name)
     v = A.review_input(review)
     assert v.decision == "allow", v
@@ -89,7 +89,7 @@ def test_rules_action_and_consent_survive_trimming(wire):
     A.review_input(review)
     last = sent[-1]["messages"]
     system, body = last[0]["content"], last[1]["content"]
-    assert system == A.system_prompt(2)
+    assert system == A.system_prompt()
     assert f"<action>\n{review.action}\n</action>" in body
     assert "yes, delete the build dir /tmp/x-build" in body
     assert "- User (the user's own words): yes do it" in body
@@ -102,7 +102,7 @@ def test_rules_action_and_consent_survive_trimming(wire):
 def test_brief_bodies_shrink_after_transcript(wire):
     state, sent = wire
     # Window so tight the transcript alone cannot make room: the other brief's body must shrink too.
-    state["served"] = ("m", _tokens(A.system_prompt(2)) + A.stage_budget(2) + 900)
+    state["served"] = ("m", _tokens(A.system_prompt()) + A.stage_budget(2) + 900)
     review = _big_review(other_words=4000)
     v = A.review_input(review)
     assert v.decision == "allow", v
@@ -113,7 +113,7 @@ def test_brief_bodies_shrink_after_transcript(wire):
 
 def test_impossible_case_still_asks(wire):
     state, sent = wire
-    tight = min(_tokens(A.system_prompt(s)) + A.stage_budget(s) for s in (1, 2))
+    tight = min(_tokens(A.system_prompt()) + A.stage_budget(s) for s in (1, 2))
     state["served"] = ("m", tight + 5)  # no room for even the action, in either stage
     v = A.review_input(_big_review())
     assert v.decision == "unsure" and v.detail.get("window")
@@ -125,4 +125,5 @@ def test_fitting_prompt_is_untouched(wire):
     _state, sent = wire
     review = A.ReviewInput(lines=["User: hi"], action="{}")
     A.review_input(review)
-    assert sent and sent[-1]["messages"][1]["content"] == A.user_prompt(review)
+    user = A.user_prompt(review)
+    assert sent and sent[-1]["messages"][1]["content"] in (A.staged(user, 1), A.staged(user, 2))

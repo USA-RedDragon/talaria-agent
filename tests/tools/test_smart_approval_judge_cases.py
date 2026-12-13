@@ -47,7 +47,7 @@ def test_case_is_reviewed_and_fits(case):
         if message.get("role") == "tool" and isinstance(content, str) and len(content) > 40:
             assert content not in user
     from agent.model_metadata import estimate_tokens_rough
-    need = estimate_tokens_rough(A.system_prompt(2)) + estimate_tokens_rough(user) + A.STAGE2_MAX_TOKENS + A.THINKING_ROOM[2]
+    need = estimate_tokens_rough(A.system_prompt()) + estimate_tokens_rough(user) + A.STAGE2_MAX_TOKENS + A.THINKING_ROOM[2]
     assert need <= LOCAL_WINDOW
 
 

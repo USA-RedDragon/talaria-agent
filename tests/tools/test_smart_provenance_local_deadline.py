@@ -33,7 +33,7 @@ def judge(monkeypatch):
     release = threading.Event()
 
     def complete(route, system, user, max_tokens):
-        calls.append((route, 2 if system.endswith(A.STAGE2_SUFFIX) else 1))
+        calls.append((route, 2 if A.STAGE2_SUFFIX in user else 1))
         result = script[route].pop(0) if script[route] else "<block>no</block>"
         if isinstance(result, tuple) and result[0] == "sleep":
             release.wait(result[1])
