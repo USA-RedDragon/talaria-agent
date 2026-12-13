@@ -79,6 +79,10 @@ def append_display_only(holder: StoreHolder, session_id: str, content: str, disp
         _check_transcript_write_guards(holder, conn, session_id, None)
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, row).lastrowid
         conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE id = ?", (msg_id,))
+        # The row is display content but inactive, so the active-row count and highest id the resume cache
+        # keys on (conversation_revision) do not move: without this a reload kept serving the rows read
+        # before the command, and the stored line never showed.
+        conn.execute("UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = ?", (session_id,))
         return msg_id
 
     return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
