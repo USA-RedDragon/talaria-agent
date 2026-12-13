@@ -1428,7 +1428,11 @@ def _clear_remote(remote: _Remote, live, session_id) -> None:
     if live is None:
         return
     with live.event_stream.lock:
-        if any(live.event_stream.execution.get("admission_id") == aid for aid in remote.turns):
+        stamp = live.event_stream.execution
+        # The carrier's stamp only: its handed-over turn is claimed again under the same admission id, and the claim
+        # this gateway made first (a newer generation) is a running turn of its own, not the carrier's relayed one.
+        if any(stamp.get("admission_id") == aid and stamp.get("execution_generation") in (None, t.get("generation"))
+               for aid, t in remote.turns.items()):
             live.event_stream.execution = {}
         for pid in remote.prompts.pop(session_id, set()):
             if pid in live.controls.remote_responders:
