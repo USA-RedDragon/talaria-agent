@@ -146,3 +146,24 @@ def test_goal_resume_starts_one_hermes_turn_after_the_running_turn_ends(tmp_path
     assert out['resume']['result']['type'] == 'exec', out['resume']
     assert len(out['turns']) == 2, out['turns']
     assert [author for author, _ in out['rows']] == [{'by': 'hermes', 'kind': 'goal'}] * 2, out['rows']
+
+
+@pytest.mark.platforms('linux')
+def test_goal_set_answers_at_once_while_a_turn_runs(tmp_path):
+    """The command's reply never waits for its goal turn to be admitted: with a turn running, ``/goal <text>``
+    answers its notice at once and its turn starts after the running one."""
+    async def scenario(ws, sid, peer, out):
+        peer.hold, peer.verdict = True, 'continue'
+        await rpc(ws, 'slash.exec', session_id=sid, command='goal ship the cache')
+        await _until(peer.blocked.is_set, 'the kickoff turn never reached the model')
+        started = time.monotonic()
+        out['replace'] = await asyncio.wait_for(
+            rpc(ws, 'slash.exec', session_id=sid, command='goal ship the cache twice'), 10)
+        out['waited'] = time.monotonic() - started
+        peer.verdict = 'done'
+        peer.release.set()
+        await _until(lambda: len(_chat_requests(peer)) >= 2, 'the replacing goal never started its turn')
+
+    out = _run(tmp_path, scenario)
+    assert out['replace']['result']['type'] == 'exec', out['replace']
+    assert out['waited'] < 5, out['waited']
