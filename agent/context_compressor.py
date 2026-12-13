@@ -5463,7 +5463,8 @@ Write only the summary body. Do not include any preamble or prefix."""
         from agent.compaction_skill_pin import keep_last_skill
 
         summary, messages, pinned = keep_last_skill(
-            summary, canonical, messages, head_end, tail_start, self.keep_last_skill_chars, self._restore_budget(),
+            summary, canonical, messages, head_end, tail_start, getattr(self, "keep_last_skill_chars", 0),
+            self._restore_budget(),
         )
         if pinned and not self.quiet_mode:
             logger.info("Compaction kept the body of skill %r on the handoff", pinned)
