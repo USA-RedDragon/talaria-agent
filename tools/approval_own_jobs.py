@@ -351,6 +351,17 @@ def _merge_created(table: JobTable, agent) -> None:
         logger.debug("own jobs: created paths unreadable: %s", exc)
 
 
+def _ledger_proven(paths: list[str], agent) -> list[str]:
+    """The ``paths`` that lie in or are a path the chat's created-paths record holds as made by one of its own agents."""
+    try:
+        from tools import created_paths
+        held = created_paths.own_paths(agent)
+    except Exception as exc:
+        logger.debug("own jobs: created paths unreadable: %s", exc)
+        return []
+    return [t for t in paths if any(t == p or t.startswith(p.rstrip("/") + "/") for p in held)]
+
+
 def job_table(agent, messages: list | None, root: bool = False) -> JobTable:
     """The session tree's process table: this agent's processes and its live subagents' (registry), plus the
     harness records in its own transcript. With ``root`` the root chat's transcript counts too, so the
@@ -990,8 +1001,13 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         foreign = [t for t in targets if not own(t, probe)]
         if not foreign:
             return JobCheck(True, [{"path": t} for t in targets])
-        return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
-                        "created in this session" + (" that a trace proved" if set(foreign) & sudo else ""))
+        fact = (", ".join(foreign[:3]) + " is not a directory this agent or its subagents "
+                "created in this session" + (" that a trace proved" if set(foreign) & sudo else ""))
+        proven = _ledger_proven([t for t in targets if t not in foreign], agent)
+        if proven:
+            fact += (f"; {', '.join(proven[:3])} made by a traced command of this chat (its own, also when "
+                     "deleted and made again since)")
+        return JobCheck(False, fact=fact)
     return None
 
 

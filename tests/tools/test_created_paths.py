@@ -177,7 +177,8 @@ def test_refresh_marks_gone_paths(home):
     left = cp.refresh(agent, bash(home), cp.pending(agent))
     assert [e["path"] for e in left] == [str(kept)]
     assert [e["path"] for e in cp.load("chat-1")["entries"] if not e["exists"]] == [str(gone)]
-    assert cp.own_paths(agent) == {str(kept): True}
+    # a path the chat made stays its own when it is gone: a later delete of that name is the chat's too
+    assert cp.own_paths(agent) == {str(gone): False, str(kept): True}
 
 
 def test_leftovers_tool(home, monkeypatch):

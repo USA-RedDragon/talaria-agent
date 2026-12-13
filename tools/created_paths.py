@@ -265,6 +265,9 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             path = posixpath.normpath(path)
             if any(_within(path, p) for p, e in index.items() if p != path and e.get("exists", True)):
                 continue
+            gone = isinstance(item, dict) and item.get("gone") is True
+            if gone and path in index:  # made and removed again: a record of the path, live or gone, stands
+                continue
             size = item.get("size")
             entry = {
                 "path": path, "by": by, "tool": tool, "command": (command or "")[:300], "time": now,
@@ -275,6 +278,11 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             }
             if entry["source"] == "trace":
                 entry["uid"], entry["sudo"] = _trace_uid(item.get("uid")), item.get("sudo") is True
+            if gone:
+                entry.update(exists=False, size=0, dir=False, vanished=True, sudo=False)
+                index[path] = entry
+                added.append(entry)
+                continue
             old = index.get(path)
             if old is not None and old.get("exists", True):
                 if entry["exact"] and not old.get("exact", True):
@@ -324,11 +332,12 @@ def lineage(data: dict, by: str) -> list[str]:
 
 def own_paths(agent: Any) -> dict[str, bool]:
     """Path -> is a folder, for every path an agent of this chat created exactly (not a device report shared
-    with another command) and that is not known to be gone: the chat's own paths for the approval review."""
+    with another command): the chat's own paths for the approval review. A path that is gone stays on the list:
+    the chat made it, and a later delete of the same name, made again by it or since, is still its own."""
     data = load(chat_key(agent))
     return {e["path"]: bool(e.get("dir")) for e in data["entries"]
             if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
-            and e.get("source") in SOURCES and e.get("exists", True)}
+            and e.get("source") in SOURCES}
 
 
 def remember_home(key: str, home: str) -> None:
@@ -1145,7 +1154,7 @@ def _expand(segs: list[list[str]], out: dict, depth: int = 0) -> list[list[str]]
     while queue:
         words = queue.pop(0)
         base, redirected = _split_redirects(words)
-        paths: list[str] = list(redirected)
+        paths: list[str] = [_subst_vars(t, env) for t in redirected]  # ``> $B.log`` after ``B=~/x``
         changed = False
         base = [_subst_vars(w, env) for w in base]
         while base:
@@ -1513,6 +1522,37 @@ def traced_items(result: dict, probe: CommandProbe) -> list[dict]:
     return out
 
 
+def vanished_items(result: dict, probe: CommandProbe) -> list[dict]:
+    """The traced paths of ``result["vanished_paths"]`` (made and removed again by the command's own processes)
+    worth recording: only those the command's words name, or a folder above one. A temporary file a tool makes and
+    removes by itself is not a path the chat will ever delete."""
+    raw = result.get("vanished_paths")
+    if not isinstance(raw, list):
+        return []
+    home = probe.home or _home(probe.run)
+    named = [p if kind == "abs" else (posixpath.join(home, p) if home else "")
+             for kind, p in probe.cands["paths"] + _word_paths(probe.command, probe.cwd)]
+    named = [p for p in named if p]
+    out = []
+    for item in raw[:MAX_TRACE_ITEMS]:
+        if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
+            continue
+        path = posixpath.normpath(item["path"])
+        if any(_within(n, path) for n in named):
+            out.append({"path": path, "dir": False, "exact": True, "size": 0, "gone": True,
+                        "uid": _trace_uid(item.get("uid")), "sudo": False})
+    return out
+
+
+def record_vanished(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
+    """Record, as the chat's own and gone, the paths the traced command made and removed again."""
+    if agent is None or not isinstance(result, dict) or probe is None:
+        return
+    found = vanished_items(result, probe)
+    if found:
+        record(agent, found, "terminal", command, source="trace")
+
+
 def record_command(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
     """After a foreground terminal command: what a trace of it, or else its own words, proved it created. With a
     trace (``result["trace"]``) only its items count, even for a command that failed; the command patterns are
@@ -1527,6 +1567,7 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
         found = traced_items(result, probe)
         if found:
             record(agent, found, "terminal", command, source="trace")
+        record_vanished(agent, command, result, probe)
         lost = trace.get("lost")
         if trace.get("incomplete") is not True and not (isinstance(lost, int) and not isinstance(lost, bool)
                                                         and lost > 0):
