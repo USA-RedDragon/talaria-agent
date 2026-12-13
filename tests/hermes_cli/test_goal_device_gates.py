@@ -37,7 +37,7 @@ class FakeDevice:
             return {"output": OFFLINE, "returncode": 255, "not_run": "device_offline"}
         try:
             proc = subprocess.run(command.replace(DECLARED, str(self.root)), shell=True, cwd=self.root,
-                                  capture_output=True, text=True, timeout=timeout or 30)
+                                  capture_output=True, text=True, timeout=timeout or 30, check=False)
         except subprocess.TimeoutExpired as exc:
             return {"output": (exc.stdout or b"").decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
                     "returncode": 124, "hermes_timed_out": True}

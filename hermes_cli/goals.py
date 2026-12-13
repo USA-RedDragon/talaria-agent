@@ -1240,7 +1240,7 @@ def _continuation_style_setting() -> str:
     try:
         from hermes_cli.config import load_config
 
-        value = str(((load_config().get("goals") or {}).get("continuation_style") or "")).strip().lower()
+        value = str((load_config().get("goals") or {}).get("continuation_style") or "").strip().lower()
     except Exception:
         value = ""
     return value if value in CONTINUATION_STYLES else DEFAULT_CONTINUATION_STYLE
@@ -2398,7 +2398,7 @@ class GoalManager:
             return self._evidence_continuation_prompt(s)
         plan = render_goal(s)
         if plan:  # classic text, with the plan shown after the goal line
-            head, sep, tail = self._classic_continuation_prompt(s).partition("\n\n")
+            head, _sep, tail = self._classic_continuation_prompt(s).partition("\n\n")
             return f"{head}\n\n{plan}\n\n{tail}"
         return self._classic_continuation_prompt(s)
 

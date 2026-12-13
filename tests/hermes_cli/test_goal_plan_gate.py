@@ -246,7 +246,7 @@ def test_gate_add_edit_form(hermes_home, workspace):
     mgr.add_step("measure")
     out = _cmd(mgr, 'gate add edit "src/**" step_done 1 "No fix work before it."')
     assert not out.error, out.output
-    gate = [g for g in mgr.state.gates if g.trigger == "edit"][0]
+    gate = next(g for g in mgr.state.gates if g.trigger == "edit")
     assert gate.rule_text == "No fix work before it." and gate.condition == {"kind": "step_done", "step": 1}
     assert "No fix work before it." in _gate("s-gateform", "patch", {"path": "src/a.c"})
 
