@@ -132,6 +132,44 @@ def register_gateway_notify(session_key: str, cb) -> None:
     bridges sync→async: it runs in the agent thread and must schedule the send on the loop."""
     with _lock:
         _gateway_notify_cbs[session_key] = cb
+    flush_parked(session_key, cb)
+
+
+# A background child's card that no transport could show yet waits here (``approval_notify_lease``) and is shown
+# by the next transport the session gets.
+_parked_notify: dict[str, list[dict]] = {}
+_session_transport_resolver = None  # callable(session_key) -> notify | None, set by the gateway
+
+
+def set_session_transport_resolver(resolver) -> None:
+    """The gateway's way to show a card for a chat with no turn running (a local chat's viewers read the session
+    itself). ``resolver(session_key)`` returns a ``notify(data)`` or None."""
+    global _session_transport_resolver
+    _session_transport_resolver = resolver
+
+
+def session_transport(session_key: str):
+    resolver = _session_transport_resolver
+    return resolver(session_key) if resolver is not None else None
+
+
+def park(session_key: str, data: dict) -> None:
+    with _lock:
+        _parked_notify.setdefault(session_key, []).append(dict(data))
+
+
+def flush_parked(session_key: str, cb) -> None:
+    """Show the parked cards that are still waiting through *cb*; a card answered, expired or withdrawn meanwhile
+    is no longer queued and is dropped."""
+    with _lock:
+        parked = _parked_notify.pop(session_key, [])
+        live = [d for d in parked if _entry_for_request(session_key, d.get("request_id")) is not None]
+    for data in live:
+        try:
+            cb(dict(data))
+        except Exception as exc:
+            logger.warning("Parked approval could not be shown (%s: %s); it stays queued", type(exc).__name__, exc)
+            park(session_key, data)
 
 
 def unregister_gateway_notify(session_key: str) -> None:
@@ -166,6 +204,8 @@ def release_gateway_turn(session_key: str, background_cb=None) -> None:
             _gateway_notify_cbs[session_key] = background_cb
         else:
             _gateway_notify_cbs.pop(session_key, None)
+    if background_cb is not None:
+        flush_parked(session_key, background_cb)
 
 
 def has_subagent_approval(session_key: str) -> bool:

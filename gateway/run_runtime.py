@@ -201,6 +201,9 @@ async def initialize_gateway_runtime(runner):
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
+    from gateway.session_approval_transport import resolver_for
+    from tools.approval import set_session_transport_resolver
+    set_session_transport_resolver(resolver_for(runner))  # a child's card for a chat with no turn running
     await _prewarm_profile_stores(runner, homes[1:])
     for index, (name, home) in enumerate(homes):
         try:

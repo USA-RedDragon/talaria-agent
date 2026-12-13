@@ -7,9 +7,11 @@ the parent never withdraws or strands them (#133514). A surface that publishes n
 behaviour while a turn runs and fails closed once none does, instead of parking an approval nobody can
 see.
 """
+import logging
 from contextvars import ContextVar
 from weakref import WeakSet
 
+logger = logging.getLogger("tools.approval")
 _current = ContextVar("approval_notify_lease", default=None)
 _leases = WeakSet()  # Guarded by approval._lock; does not keep completed workers alive.
 
@@ -19,6 +21,10 @@ class NotifyLease:
         self.session_key = session_key
         self.callback = callback
         self.active = True
+        # A local chat's viewers read the session, so a card can wait for them; a surface that can never show
+        # it later (API server, webhook, a chat platform with no transport) is refused at once.
+        parts = session_key.split(":")
+        self.parkable = len(parts) >= 4 and parts[-3] == "local" and parts[-2] == "dm"
 
     def _target_locked(self):
         """The lease's own transport. A surface that published none (CLI, TUI, ACP) keeps main's
@@ -36,13 +42,24 @@ class NotifyLease:
         """False only while the lease is live but nothing could show its prompt."""
         from tools import approval
         with approval._lock:
-            return not self.active or self._target_locked() is not None
+            return not self.active or self.parkable or self._target_locked() is not None
 
     def notify(self, data):
         from tools import approval
         with approval._lock:
             target = self._target_locked()
+        if target is None and self.parkable and self.active:
+            # No turn runs: show the card through the session itself, so the chat's viewers see and answer it.
+            try:
+                target = approval.session_transport(self.session_key)
+            except Exception as exc:
+                logger.warning("Session approval transport unavailable (%s: %s)", type(exc).__name__, exc)
         if target is None:
+            if self.parkable and self.active:
+                logger.warning("Approval card of a background child waits for a transport (session=%s, request_id=%s)",
+                               self.session_key, data.get("request_id"))
+                approval.park(self.session_key, data)
+                return
             raise RuntimeError("Approval notification unavailable: background task ended or transport missing")
         target(data)
 

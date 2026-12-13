@@ -1231,11 +1231,12 @@ class SessionAuthority:
         times out, whatever turn runs by then."""
         live = self._background_live(session_id, 'approval')
         if live is None:
-            return
+            return False
         with live.event_stream.lock:
             row = authority_persistence(self).sessions.get(session_id)
             generation = row.runtime_generation if row is not None else 0
             live.controls.register(session_id, route, generation, data, timeout_s=timeout_s, background=True)
+        return True
 
     def register_background_clarify(self, session_id, entry, *, timeout_s=None):
         """A subagent's question: it belongs to the session, not to the running execution (see
