@@ -1417,14 +1417,40 @@ class GatewayBusySessionMixin:
         return True, None
 
     async def _busy_goal_command(self, event: MessageEvent, quick_key: str, source):
-        # Control verbs are safe mid-run (state only); setting new goal text is rejected so we don't
-        # race a second continuation against the current turn. wait/gate take an argument.
+        # Every /goal verb works mid-run. Control verbs (status, pause, wait, step, gate, allow, ...)
+        # only change stored state. A new goal text replaces the current goal at once without
+        # interrupting the turn: the running turn is told through a Hermes-authored steer, and the
+        # goal's own turn starts when this one ends (``_post_turn_goal_start``), so no second turn races
+        # it and the ending turn's judge cannot write the old goal back over the new one.
         from hermes_cli.goal_command import is_goal_control
 
+        await _busy_accepted()
         if is_goal_control(event.get_command_args() or ""):
-            await _busy_accepted()
             return await self._handle_goal_command(event)
-        return t("gateway.busy.reject_goal")
+        reply = await self._handle_goal_command(event, mid_run=True)
+        await self._steer_new_goal_into_running_turn(event, quick_key)
+        return reply
+
+    async def _steer_new_goal_into_running_turn(self, event: MessageEvent, quick_key: str) -> None:
+        """Tell the running turn about the goal ``/goal <text>`` just recorded, as Hermes (never as
+        the user's words). A turn that is still starting or has no steer reads it from the stored goal."""
+        from agent.authorship import injected, GOAL
+        from hermes_cli.goals import GoalManager
+        mgr, _entry = await self._get_goal_manager_for_event(event)
+        state = mgr.state if mgr is not None else None
+        if state is None or not state.start_after_turn:
+            return  # the command was refused or was not a set
+        turn = getattr(self._peek_session_state(quick_key), "turn", None)
+        running_agent = getattr(turn, "agent", None)
+        if not running_agent or not hasattr(running_agent, "steer"):
+            return
+        note = (f"[Hermes] The user just set a new goal while you were working: {state.goal}\n"
+                "It replaces any previous goal. Finish the step you are on, then work toward it; your next "
+                "turn is started on it when this one ends.")
+        try:
+            self._steer_running_agent(running_agent, note, injected(GOAL))
+        except Exception as exc:  # health: allow BLE001 -- the goal is stored; the next turn reads it
+            logger.warning("Goal steer failed for session %s: %s", quick_key, exc)
 
     async def _busy_loop_command(self, event: MessageEvent, quick_key: str, source):
         # Mirrors /goal: control verbs are safe mid-run; a new loop is rejected.

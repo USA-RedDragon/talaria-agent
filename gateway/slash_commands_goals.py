@@ -30,7 +30,7 @@ def _mgr_call(prefix: str, fn, *args, errors=(RuntimeError, ValueError)):
 class GatewayGoalCommandsMixin:
     """Autonomy-loop gateway commands: /goal, /subgoal, /heartbeat, /loop, /refine, /review."""
 
-    async def _handle_goal_command(self, event: MessageEvent) -> str:
+    async def _handle_goal_command(self, event: MessageEvent, *, mid_run: bool = False) -> str:
         from hermes_cli.goal_command import dispatch_goal_command
         from hermes_cli.goals import last_user_message_from_db
 
@@ -54,6 +54,7 @@ class GatewayGoalCommandsMixin:
                 mgr, event.get_command_args() or "", authorize_gate=authorize_gate,
                 render=lambda key, default, **values: t(key, **values),
                 last_user_message=last_user_message_from_db(getattr(mgr, "session_id", None)),
+                mid_run=mid_run,
             )
 
         # Drafting resolves profile-scoped credentials. Keep ContextVars across the

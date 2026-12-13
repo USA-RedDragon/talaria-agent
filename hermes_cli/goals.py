@@ -570,6 +570,9 @@ class GoalState:
     # /goal allow: the user's edit-gate overrides, each {"scope": once|goal|path, "path", "gate_id", "at"}.
     # Written only by the /goal command; "once" entries are consumed by the gate.
     overrides: list[dict[str, Any]] = field(default_factory=list)
+    # Set by /goal <text> while a turn was running: the goal is recorded now, but its kickoff turn
+    # (and its first judge pass) wait for that turn to end. Taken once, by the post-turn hook.
+    start_after_turn: bool = False
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -603,6 +606,7 @@ class GoalState:
             plan=[GoalStep.from_dict(s) for s in (data.get("plan") or []) if isinstance(s, dict) and s.get("id")],
             overrides=[dict(o) for o in (data.get("overrides") or [])
                        if isinstance(o, dict) and o.get("scope") in ("once", "goal", "path")],
+            start_after_turn=bool(data.get("start_after_turn")),
             **ints, **floats,
         )
 
@@ -1633,6 +1637,10 @@ def _turn_used_tools(session_id: str) -> Optional[bool]:
     return None
 
 
+class _GoalSuperseded(Exception):
+    """Another writer replaced or cleared the goal this manager was judging."""
+
+
 class GoalManager:
     """Per-session goal state + continuation decisions.
 
@@ -1648,6 +1656,8 @@ class GoalManager:
         self.default_max_turns = max(0, int(default_max_turns or 0))
         self.stuck_turns = max(0, int(DEFAULT_STUCK_TURNS if stuck_turns is None else stuck_turns))
         self._state: Optional[GoalState] = load_goal(session_id)
+        # The goal an ``evaluate_after_turn`` is judging; ``_save`` refuses to write it over another goal.
+        self._evaluating: Optional[GoalState] = None
 
     def refresh(self) -> None:
         """Re-read state from the DB (another writer, e.g. a tool, moved it)."""
@@ -1710,6 +1720,10 @@ class GoalManager:
             s.plan, s.overrides = stored.plan, stored.overrides
 
     def _save(self) -> Optional[GoalState]:
+        if self._evaluating is not None:
+            stored = load_goal(self.session_id)
+            if stored is None or not _same_goal(stored, self._evaluating) or stored.status == "cleared":
+                raise _GoalSuperseded()
         self._refresh_shared()
         save_goal(self.session_id, self._state)
         return self._state
@@ -1741,7 +1755,8 @@ class GoalManager:
         self._pause_state(paused_reason)
         return _decision("paused", False, None, verdict, reason, message)
 
-    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
+    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None,
+            start_after_turn: bool = False) -> GoalState:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
@@ -1754,8 +1769,20 @@ class GoalManager:
             goal=goal, status="active", turns_used=0, created_at=time.time(), last_turn_at=0.0,
             max_turns=int(max_turns) if max_turns and int(max_turns) > 0 else self.default_max_turns,
             contract=contract if contract is not None else GoalContract(), overrides=kept,
+            start_after_turn=start_after_turn,
         )
         return self._save()
+
+    def take_start_after_turn(self) -> bool:
+        """True once for a goal set while a turn ran: the caller starts its kickoff turn now. Reads the
+        stored row (the setter may be another manager) and clears the flag only on the same goal."""
+        stored = load_goal(self.session_id)
+        if stored is None or not stored.start_after_turn:
+            return False
+        stored.start_after_turn = False
+        save_goal(self.session_id, stored)
+        self._state = stored
+        return True
 
     def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
         """Attach or replace the completion contract on the active goal."""
@@ -2292,7 +2319,22 @@ class GoalManager:
             return self._stuck_pause(state, "the reply repeated with no tool calls", _truncate(last_response, 200))
         return None
 
-    def evaluate_after_turn(
+    def evaluate_after_turn(self, last_response: str, **kwargs: Any) -> dict[str, Any]:
+        """``_evaluate_after_turn``, except that a goal set, replaced or cleared while the gates and the
+        judge ran (a ``/goal <text>`` sent mid-turn) is never written over by this old goal's verdict:
+        the verdict is dropped and nothing continues."""
+        state = self._state
+        self._evaluating = state
+        try:
+            return self._evaluate_after_turn(last_response, **kwargs)
+        except _GoalSuperseded:
+            self.refresh()
+            return _decision(self._state.status if self._state else None, False, None, "superseded",
+                             "the goal changed while the turn ran", "")
+        finally:
+            self._evaluating = None
+
+    def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,

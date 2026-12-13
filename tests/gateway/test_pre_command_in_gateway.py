@@ -403,8 +403,8 @@ def test_a_command_ink_answers_itself_fires_once_in_the_gateway_when_observed(tm
 def test_commands_refused_during_a_turn_fire_nothing(tmp_path):
     """``/reasoning`` is a settings control the busy dispatcher rejects during a turn (default
     ``busy_policy``): through ``slash.exec`` and ``command.dispatch`` it is refused and fires nothing.
-    A mid-run variant that refuses its arguments (``/goal <new text>``, ``/loop <new loop>``) fires
-    nothing either; the same variant accepting a control verb (``/goal status``) fires once."""
+    A mid-run variant that refuses its arguments (``/loop <new loop>``) fires nothing either; ``/goal``
+    refuses nothing mid-run, so a control verb (``/goal status``) and a new goal each fire once."""
     from agent.i18n import t
     with _gateway(tmp_path) as (_proc, desc, home, work, _env, log, peer):
         wire = _Wire(home, desc)
@@ -414,8 +414,8 @@ def test_commands_refused_during_a_turn_fire_nothing(tmp_path):
             assert peer.blocked.wait(30)
             replies = [wire.call('slash.exec', session_id=sid, command='/reasoning high'),
                        wire.call('command.dispatch', session_id=sid, name='reasoning', arg='high')]
-            variants = [wire.call('slash.exec', session_id=sid, command='/goal ship the release'),
-                        wire.call('command.dispatch', session_id=sid, name='loop', arg='every 5m check ci')]
+            variants = [wire.call('command.dispatch', session_id=sid, name='loop', arg='every 5m check ci')]
+            goal_set = wire.call('slash.exec', session_id=sid, command='/goal ship the release')
             wire.call('slash.exec', session_id=sid, command='/goal status')
             assert wire.call('command.observe', session_id=sid, name='history', arg='') == {'queued': True}
             fired = _hooks_through(log, 'history')
@@ -423,8 +423,10 @@ def test_commands_refused_during_a_turn_fire_nothing(tmp_path):
         finally:
             wire.close()
     assert [r['output'] for r in replies] == [t('gateway.busy.slash_rejected', command='reasoning')] * 2
-    assert [r['output'] for r in variants] == [t('gateway.busy.reject_goal'), t('gateway.busy.reject_loop')]
-    assert [(r['command'], r['args_raw']) for r in fired] == [('goal', 'status'), ('history', '')], fired
+    assert [r['output'] for r in variants] == [t('gateway.busy.reject_loop')]
+    assert 'Goal set' in goal_set['output'], goal_set
+    assert [(r['command'], r['args_raw']) for r in fired] == [
+        ('goal', 'ship the release'), ('goal', 'status'), ('history', '')], fired
 
 
 def test_commands_the_cli_does_not_run_on_the_gateway_fire_nothing(monkeypatch, capsys):

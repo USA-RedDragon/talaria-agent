@@ -380,6 +380,26 @@ class GatewayGoalsMixin:
             return
         await self._enqueue_goal_continuation(source, prompt)
 
+    async def _post_turn_goal_start(
+        self, *, session_entry: Any, source: Any, final_response: str, run_generation: int | None = None,
+    ) -> bool:
+        """Start a goal that ``/goal <text>`` set while this turn ran. True when it started: its kickoff
+        turn goes through the same FIFO wake as a continuation, and this turn's judge is skipped (it
+        would grade the new goal on the old goal's work)."""
+        def _load():
+            from hermes_cli.goals import GoalManager
+            return lambda sid: GoalManager(session_id=sid)
+
+        mgr = await self._post_turn_manager(session_entry, "goal start", "goals", _load)
+        if mgr is None or source is None:
+            return False
+        if not await asyncio.to_thread(mgr.take_start_after_turn):
+            return False
+        from hermes_cli.goals import goal_kick_prompt, last_user_message_from_db
+        state = mgr.state
+        prompt = goal_kick_prompt(state.goal, last_user_message_from_db(mgr.session_id))
+        return await self._enqueue_goal_continuation(source, prompt)
+
     async def _enqueue_goal_continuation(self, source: Any, prompt: str) -> bool:
         """Queue one goal continuation turn for *source*'s session; True when it was queued."""
         if getattr(source, "platform", None) == Platform.LOCAL:
@@ -426,7 +446,14 @@ class GatewayGoalsMixin:
         # released with no text, so a --until judge never grades it.
         failed = self._turn_failed()
         hooks = [("loop completion", self._post_turn_loop_completion)]
-        if final_text.strip() and not failed:
+        started = False
+        try:
+            started = await self._post_turn_goal_start(
+                session_entry=session_entry, source=source, final_response=final_text,
+                run_generation=turn_run_generation(event))
+        except Exception as exc:
+            logger.debug("goal start hook failed: %s", exc)
+        if final_text.strip() and not failed and not started:
             hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation))
         for label, hook in hooks:
             try:

@@ -270,7 +270,7 @@ def _gate(mgr, arg, authorize_gate):
         return GoalCommandResult(f"/goal gate {operation}: {exc}", error=True)
 
 
-def _set(mgr, arg, *, drafting, last_user_message, render, progress):
+def _set(mgr, arg, *, drafting, last_user_message, render, progress, mid_run=False):
     if drafting:
         if not arg:
             return GoalCommandResult("Usage: /goal draft <objective in plain language>", error=True)
@@ -286,7 +286,7 @@ def _set(mgr, arg, *, drafting, last_user_message, render, progress):
         headline, contract = goals.parse_contract(arg)
         contract = contract if not contract.is_empty() else None
     previous = mgr.state.goal if mgr.has_goal() else ""
-    state = mgr.set(headline or arg, contract=contract)
+    state = mgr.set(headline or arg, contract=contract, start_after_turn=mid_run)
     if state.capped:
         output = render("gateway.goal.set", "⊙ Goal set ({budget}-turn budget): {goal}",
                         budget=state.max_turns, goal=state.goal)
@@ -309,6 +309,11 @@ def _set(mgr, arg, *, drafting, last_user_message, render, progress):
                    "Hermes keeps working until it is, you pause/clear it, "
                    + ("or the budget is exhausted" if state.capped else "or it stops making progress")
                    + ". Use /goal status, /goal show, /goal pause, /goal resume, /goal clear.")
+    if mid_run:
+        # The running turn is not interrupted and no second turn races it: the goal's own first turn
+        # starts when that turn ends (the post-turn hook takes ``start_after_turn``).
+        return GoalCommandResult(output + "\n(A turn is running: it is told about the new goal now, and the "
+                                 "goal's own turn starts when it ends.)")
     return GoalCommandResult(output, goals.goal_kick_prompt(state.goal, last_user_message), kickoff=True)
 
 
@@ -322,9 +327,10 @@ def is_goal_control(arg: str) -> bool:
 def dispatch_goal_command(
     mgr: goals.GoalManager, arg: str, *, authorize_gate: Callable[[], str | None],
     last_user_message=None, render: Callable = _english,
-    progress: Callable[[str], None] | None = None,
+    progress: Callable[[str], None] | None = None, mid_run: bool = False,
 ) -> GoalCommandResult:
-    """Apply one command. ``authorize_gate`` returns a denial or None (explicit approval).
+    """Apply one command. ``authorize_gate`` returns a denial or None (explicit approval). ``mid_run``:
+    a turn is running, so a new goal is recorded but its kickoff prompt is left to the turn's end.
 
     Synchronous like GoalManager: async adapters run this off-loop with copied
     ContextVars so draft credentials and persisted I/O stay in the caller's profile.
@@ -338,7 +344,7 @@ def dispatch_goal_command(
         if verb == "--":
             # Verbatim goal text for goals that start with a control word (`/goal -- pause the cron`).
             return _set(mgr, rest, drafting=False, last_user_message=last_user_message,
-                        render=render, progress=progress)
+                        render=render, progress=progress, mid_run=mid_run)
         if handler := _EXACT_HANDLERS.get(arg.lower()):
             return handler(mgr, "", render)
         if verb in _BARE_CONTROL_VERBS:
@@ -360,7 +366,7 @@ def dispatch_goal_command(
             return _style(mgr, rest)
         return _set(mgr, rest if verb == "draft" else arg,
                     drafting=verb == "draft", last_user_message=last_user_message,
-                    render=render, progress=progress)
+                    render=render, progress=progress, mid_run=mid_run)
     except (RuntimeError, ValueError, IndexError) as exc:
         output = (render("gateway.goal.invalid", "Invalid goal: {error}", error=str(exc))
                   if prefix == "Invalid goal" else f"{prefix}: {exc}")
