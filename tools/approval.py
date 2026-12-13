@@ -1453,19 +1453,15 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
                    "smart_tier": verdict.tier or None}
     if verdict.decision == "block":
         _record_denial(session_key)
-    if verdict.decision == "block" and verdict.tier == "hard":
-        return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
-                "message": guided(f"BLOCKED by {verdict.card_text}. This is a hard rule: nothing the user says in "
-                                  f"chat clears it.{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}",
-                                  hard=True)}
+    # A hard-tier block asks like a soft one (only a deletion or process rule, below, is denied with its reason).
     denial = None if handed is not None else _destroy_denial(verdict)
     if denial:
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
                 "message": guided(f"{denial}{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
     if not (is_cli or is_gateway or is_ask):
-        return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
-                "message": guided(f"BLOCKED by {verdict.card_text}.{_REVIEW_ADVICE}"
-                                  f"{_denial_breaker_addendum(session_key)}")}
+        return {"approved": False, "outcome": "notify_failed", "description": verdict.card_text, **rule_fields,
+                "message": f"{verdict.card_text} Nobody is present to answer a card, so this did not run."
+                           f"{_REVIEW_ADVICE}"}
     from tools.approval_chat_grants import card_identity, record_card_grant
     sources = list(verdict.detail.get("grant_sources") or [])
     identities = [i for i in (card_identity(s) for s in sources) if i]

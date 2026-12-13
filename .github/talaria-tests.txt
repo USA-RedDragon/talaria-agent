@@ -1300,3 +1300,4 @@ tests/cron/test_transient_catchup.py
 tests/cron/test_quota_hold.py
 tests/cron/test_unreachable_retry.pytests/gateway/test_child_approval_visible_without_turn.py
 tests/tools/test_parked_child_approval.py
+tests/tools/test_smart_judge_never_denies.py
