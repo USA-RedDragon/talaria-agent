@@ -262,10 +262,11 @@ def _other_turns(runner, turns) -> tuple[list, list]:
     from gateway.turn_boundary import _in_process
     carried = {t.admission_id for t in turns}
     authorities = {getattr(a, "profile_id", None): a for a in all_authorities(runner)}
+    cron = _cron_admissions()
     starting, workers = [], []
     for item in turn_handoff.running_turns(runner):
-        if item["admission_id"] in carried:
-            continue
+        if item["admission_id"] in carried or item["admission_id"] in cron:
+            continue  # a cron admission running here is carried as a cron run (``_cron_runs``), never "starting"
         authority = authorities.get(item["profile_id"])
         generation, agent = (getattr(authority, "adopted", None) or {}).get(item["session_id"], (None, None))
         if generation == item["generation"] and agent is not None and not _in_process(agent):
@@ -369,12 +370,26 @@ async def carry_restart(runner) -> bool:
     return True
 
 
+def _cron_admissions() -> frozenset[str]:
+    """The cron admissions an agent cron job runs in this process (``session_cron.execute``): a scheduled fire or a
+    manual ``cronjob(action='run')`` of an agent job is a claimed turn of its own cron session whose agent the
+    authority never adopts. 0144 counted only the scheduler's in-flight jobs, so such a claim read as a turn still
+    starting, and the restart fell back to the single handover: the stop's cron drain held the profile, then
+    interrupted the run and its result was discarded as stale."""
+    try:
+        from gateway.session_cron import running_admissions
+        return running_admissions()
+    except Exception:
+        return frozenset()
+
+
 def _cron_runs(runner) -> int:
     """The cron runs in this process (a restart-safe external worker outlives it and is not counted)."""
     try:
-        return max(0, int(runner._active_cron_job_count()) - int(runner._restart_safe_cron_count()))
+        jobs = max(0, int(runner._active_cron_job_count()) - int(runner._restart_safe_cron_count()))
     except Exception:
-        return 0
+        jobs = 0
+    return max(jobs, len(_cron_admissions()))
 
 
 def _in_tool_round(carry) -> bool:

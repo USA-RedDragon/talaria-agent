@@ -19,6 +19,13 @@ from persistence.core.errors import AuthorityRefusal
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
 _owners = {}
+# The cron admissions ``execute`` runs in this process right now (admission ids). A restart carries them like a cron
+# run (``gateway.turn_carry``): they are claimed turns of their cron sessions whose agent is never adopted.
+_running: set[str] = set()
+
+
+def running_admissions() -> frozenset[str]:
+    return frozenset(_running)
 
 
 def bind_owner(authority):
@@ -315,6 +322,7 @@ async def execute(authority, ref, row, policy):
     # The frozen snapshot predates the fire's ledger row; the run's progress stamps need its id.
     job = dict(data['cron_job'], execution_id=execution_id)
     token = bind_execution(authority, ref.session_id, job['id'], execution_id)
+    _running.add(row['admission_id'])
     try:
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
@@ -336,6 +344,7 @@ async def execute(authority, ref, row, policy):
             raise RuntimeError(result[3] or 'cron execution failed')
         return result[2]
     finally:
+        _running.discard(row['admission_id'])
         from cron.scheduler_liveness import owner_progress
         owner_progress.pop(execution_id, None)
         _execution.reset(token)
