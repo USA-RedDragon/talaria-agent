@@ -181,12 +181,13 @@ def _delegation_note(authority, target, name):
 @pytest.mark.asyncio
 async def test_lost_ack_restart_and_regrouped_batch_note_each_result_once(tmp_path, monkeypatch):
     """A is noted but its producer claim is never acknowledged; after a real owner restart A is offered
-    again grouped with a fresh B. A resolves to its committed admission, B is noted, each once. Manual
-    cron runs, so both stay notes with no viewer (a finished delegation resumes its parent instead)."""
+    again grouped with a fresh B. A resolves to its committed admission, B is noted, each once. The chat
+    was closed by the user, so both stay notes with no viewer (a finished delegation resumes its parent)."""
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     route = authority.sessions[ref.session_id].route
     target = _target(runner, authority, ref)
-    first = dict(pending(route, 'deleg_alpha'), parent_session_id=target, role='cron_run')
+    delegation.refuse_for_session((authority.profile_id, ref.session_id))  # the user closed the chat
+    first = dict(pending(route, 'deleg_alpha'), parent_session_id=target)
     lost = []
     monkeypatch.setattr(type(runner), '_settle_durable_claim', staticmethod(lambda *args: lost.append(args)))
     assert await runner._deliver_async_delegation_group([first]) is True
@@ -201,7 +202,7 @@ async def test_lost_ack_restart_and_regrouped_batch_note_each_result_once(tmp_pa
     from gateway.session_authority import SessionAuthority
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
     try:
-        second = dict(pending(route, 'deleg_bravo'), parent_session_id=target, role='cron_run')
+        second = dict(pending(route, 'deleg_bravo'), parent_session_id=target)
         assert await runner._deliver_async_delegation_group([dict(first), second]) is True
         await authority._drain(ref)
         assert len(_delegation_note(authority, target, 'deleg_alpha')) == 1

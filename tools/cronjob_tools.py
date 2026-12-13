@@ -638,6 +638,10 @@ def _try_dispatch_background_run(
     from cron.scheduler import _normalize_deliver_value
     deliver = _normalize_deliver_value(claimed_job.get("deliver", "local"))
 
+    # The completion below wakes the agent that started this run, success or failure; the run's own
+    # delivery to the chat must not start a second turn (cron/scheduler_delivery.py).
+    claimed_job["_wake_via_completion"] = True
+
     def _runner() -> dict[str, Any]:
         res = _run_claimed_job(claimed_job, extra_prompt=extra_prompt)
         # run_one_job stamps the fire's ledger id onto this claimed snapshot.

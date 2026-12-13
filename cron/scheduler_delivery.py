@@ -1942,9 +1942,13 @@ def _deliver_result(
             from cron.jobs import job_wakes
             from gateway.session_cron import deliver_to_local_chat
             from hermes_constants import get_hermes_home
+            # A failure notice wakes like a result: one that reaches here is final (a failure with an
+            # automatic retry pending is held in ``_save_compose_deliver``). A manual run an agent started
+            # wakes that agent through its own completion (``_wake_via_completion``), never twice.
             local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
                                                 cleaned_delivery_content, diagnostic=for_failure,
-                                                wake=not for_failure and job_wakes(job, target.get("_resolved_from") or ""))
+                                                wake=job_wakes(job, target.get("_resolved_from") or "")
+                                                and not job.get("_wake_via_completion"))
             if local_error:
                 delivery_errors.append(local_error)
             reached += not local_error

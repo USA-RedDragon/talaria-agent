@@ -1,8 +1,11 @@
 """A cron result delivered into a chat starts that chat's turn when the job wakes it.
 
-A job created by an agent in a chat and delivering back to it (deliver ``origin``) wakes the chat; a
-job with ``wake: false``, one delivering elsewhere, and a failure notice leave the result a note. The
-result rides the chat's FIFO, so a running turn finishes first and nothing is dropped.
+A job created by an agent in a chat and delivering back to it (deliver ``origin``) wakes the chat, its
+failure notice too (a failure with an automatic retry pending is held before it gets here, so the wake
+comes once, when the outcome is final); a job with ``wake: false`` and one delivering elsewhere leave the
+result a note. A manual run an agent started reports through its own completion, which wakes that agent
+whatever the outcome, so the run's delivery to the chat is a note and never a second turn. The result
+rides the chat's FIFO, so a running turn finishes first and nothing is dropped.
 """
 import json
 
@@ -114,8 +117,12 @@ def test_wake_is_stored_listed_and_updated(tmp_path, monkeypatch):
 @pytest.mark.parametrize('job, failure, expected', [
     ({'origin': _ORIGIN, 'deliver': 'origin'}, False, True),
     ({'origin': _ORIGIN, 'deliver': 'origin', 'wake': False}, False, False),
-    ({'origin': _ORIGIN, 'deliver': 'origin'}, True, False),
+    ({'origin': _ORIGIN, 'deliver': 'origin'}, True, True),
+    ({'origin': _ORIGIN, 'deliver': 'origin', 'wake': False}, True, False),
     ({'deliver': 'local:chat-1'}, False, False),
+    ({'deliver': 'local:chat-1'}, True, False),
+    ({'origin': _ORIGIN, 'deliver': 'origin', '_wake_via_completion': True}, True, False),
+    ({'origin': _ORIGIN, 'deliver': 'origin', '_wake_via_completion': True}, False, False),
 ])
 def test_the_delivery_passes_wake_to_the_local_chat(tmp_path, monkeypatch, job, failure, expected):
     from cron import scheduler_delivery
@@ -126,3 +133,42 @@ def test_the_delivery_passes_wake_to_the_local_chat(tmp_path, monkeypatch, job, 
     job = dict({'id': 'j', 'name': 'j'}, **job)
     scheduler_delivery._deliver_result(job, 'ping', for_failure=failure)
     assert calls and calls[0][1]['wake'] is expected
+
+
+def _run_failed(tmp_path, monkeypatch, **extra):
+    """A scheduled run of a chat-created job that failed, through the scheduler's compose-and-deliver
+    step, with the local chat's delivery recorded. Returns the (chat, kwargs) deliveries."""
+    import cron.scheduler as sched
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    calls = []
+    monkeypatch.setattr('gateway.session_cron.deliver_to_local_chat',
+                        lambda home, chat_id, text, **kw: calls.append((chat_id, text, kw)))
+    job = dict({'id': 'j', 'name': 'j', 'origin': _ORIGIN, 'deliver': 'origin'}, **extra)
+    delivery = sched._RunDelivery(job=job, success=False, error='the provider is down')
+    sched._save_compose_deliver(delivery, sched._FireOwnership(job), '', '', adapters=None, loop=None,
+                                verbose=False, execution_token=object())
+    return calls
+
+
+def test_a_final_scheduled_failure_wakes_the_chat_once(tmp_path, monkeypatch):
+    calls = _run_failed(tmp_path, monkeypatch)
+    assert len(calls) == 1 and calls[0][2]['wake'] is True and 'the provider is down' in calls[0][1]
+
+
+def test_a_failure_with_an_automatic_retry_pending_does_not_wake_yet(tmp_path, monkeypatch):
+    from cron import transient_catchup
+    monkeypatch.setattr(transient_catchup, 'will_retry', lambda job, failure: True)
+    assert _run_failed(tmp_path, monkeypatch, _transient_failure={'reason': 'network'}) == []
+    assert _run_failed(tmp_path, monkeypatch, _transient_failure={'reason': 'network'}, wake=True) == []
+
+
+def test_a_failed_job_with_wake_false_never_wakes(tmp_path, monkeypatch):
+    calls = _run_failed(tmp_path, monkeypatch, wake=False)
+    assert len(calls) == 1 and calls[0][2]['wake'] is False
+
+
+def test_a_manual_run_wakes_through_its_completion_not_its_delivery(tmp_path, monkeypatch):
+    """The agent that started the run is woken by the run's completion (success or failure); the run's
+    own delivery to that chat is a note, so the chat gets one turn, not two."""
+    calls = _run_failed(tmp_path, monkeypatch, _wake_via_completion=True)
+    assert len(calls) == 1 and calls[0][2]['wake'] is False

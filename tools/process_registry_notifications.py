@@ -178,15 +178,14 @@ def delegation_outcomes(evt: dict) -> list[dict]:
 
 def delegation_wakes_parent(evt: dict) -> bool:
     """True for an async delegation's FINAL result with a failed child (any status other than done or a
-    requested stop). Its unviewed local parent runs it as a turn rather than a note
+    requested stop), a manual cron run (``role=cron_run``) included: the agent that started it waits on it.
+    Its unviewed local parent runs it as a turn rather than a note
     (gateway/session_completion_notes.py), so the parent can re-dispatch or report. The early per-task
     notice is a diagnostic: the final result that follows it is the one that wakes."""
     if evt.get("type") != "async_delegation" or evt.get("task_failure_notice"):
         return False
     if evt.get("_sibling_failed"):
         return True
-    if evt.get("role") == "cron_run":
-        return False  # a manual cron run's outcome is finished text, like a scheduled one's: a note
     raw = evt.get("results")
     # No child results (a single child's event, or a crashed batch's ``results=[]``): the unit's own
     # status decides. Otherwise the children do, so an interrupted-only batch's aggregate error stays asleep.
@@ -202,15 +201,15 @@ def delegation_wakes_parent(evt: dict) -> bool:
 
 def completion_resumes_parent(evt: dict) -> bool:
     """True for a result the parent asked to hear about and carries on from: an async delegation's
-    final result (not the early per-task notice, not a manual cron run's finished text) or a background
-    process's exit, whatever its exit code. Its unviewed local parent runs it as a turn, as a watched one
+    final result (not the early per-task notice; a manual cron run's outcome is one, the agent waits
+    on it) or a background process's exit, whatever its exit code. Its unviewed local parent runs it as a turn, as a watched one
     does, so the work goes on while no client is connected (a laptop asleep, a closed tab).
     ``delegation_wakes_parent`` is the failed-delegation subset, whose wakes are bounded
     (gateway/session_completion_notes.py); a process exit is never in it."""
     if evt.get("type") == "async_delegation":
         if evt.get("task_failure_notice"):
             return False
-        return bool(evt.get("_sibling_resumes")) or evt.get("role") != "cron_run"
+        return True
     return evt.get("type") == "completion"
 
 

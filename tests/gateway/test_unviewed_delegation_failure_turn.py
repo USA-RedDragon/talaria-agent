@@ -6,8 +6,8 @@ parent's plan stalled until a human returns: a provider refusal (``content_polic
 background subagent and the parent sat on the note for 48 minutes. A final delegation result with a
 failed child now runs as the parent's turn, so it can re-dispatch (on another model) or report, as a
 successful one does (test_unviewed_completion_resumes_parent.py). The early per-task notice stays a
-note. So do a manual cron run's result, a failure in a chat its viewer closed, and a failure past the
-unattended-wake limit.
+note. So do a failure in a chat its viewer closed and a failure past the unattended-wake limit. A manual
+cron run's failure wakes like any other: the agent started it and is waiting on it.
 """
 import pytest
 
@@ -172,9 +172,9 @@ async def test_unit_the_stall_monitor_stopped_wakes_the_parent(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_failed_manual_cron_run_stays_a_note(tmp_path, monkeypatch):
-    """``cronjob(action='run')`` reports through the same event with ``role=cron_run``. Its outcome is
-    finished text, as a scheduled run's is: a turn over it would only spend a model call."""
+async def test_failed_manual_cron_run_wakes_its_chat(tmp_path, monkeypatch):
+    """``cronjob(action='run')`` reports through the same event with ``role=cron_run``. The agent started
+    it and is waiting on it, so its failure is one turn carrying the failure text, with nobody typing."""
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     try:
         route, target = authority.sessions[ref.session_id].route, _target(runner, authority, ref)
@@ -186,19 +186,17 @@ async def test_failed_manual_cron_run_stays_a_note(tmp_path, monkeypatch):
         assert await runner._deliver_async_delegation_group([dict(evt, parent_session_id=target)]) is True
         seen = _turns(runner, authority, target, "deleg_cron")
         await authority._drain(ref)
-        assert seen == []
-        assert len(_notes(authority, target, "deleg_cron")) == 1
+        assert len(seen) == 1 and "RESULT_deleg_cron failed" in seen[0][0]
+        assert _notes(authority, target, "deleg_cron") == []
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
 
 
-def test_cron_run_coalesced_with_a_failed_delegation_still_wakes():
-    """One admission carries the batch: a cron run as its primary must not hide a failed sibling."""
+def test_cron_run_failure_wakes_its_parent():
     from tools.process_registry_notifications import delegation_wakes_parent
     cron = {"type": "async_delegation", "role": "cron_run", "status": "error", "error": "job failed"}
-    assert not delegation_wakes_parent(cron)
-    assert delegation_wakes_parent(dict(cron, _sibling_failed=True))
-    assert not delegation_wakes_parent(dict(cron, status="completed", summary="ok"))
+    assert delegation_wakes_parent(cron)
+    assert not delegation_wakes_parent(dict(cron, status="completed", summary="ok"))  # a success resumes instead
 
 
 async def _fail(runner, authority, ref, route, target, name):

@@ -100,8 +100,8 @@ async def test_result_in_a_chat_the_user_closed_stays_a_note(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_successful_manual_cron_run_stays_a_note(tmp_path, monkeypatch):
-    """``cronjob(action='run')``'s outcome is finished text, as a scheduled run's is."""
+async def test_successful_manual_cron_run_resumes_its_chat(tmp_path, monkeypatch):
+    """``cronjob(action='run')``'s outcome is what the agent waits on: one turn, success or failure."""
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     try:
         route, target = authority.sessions[ref.session_id].route, _target(runner, authority, ref)
@@ -109,7 +109,7 @@ async def test_successful_manual_cron_run_stays_a_note(tmp_path, monkeypatch):
         assert await runner._deliver_async_delegation_group([dict(evt, parent_session_id=target)]) is True
         seen = _turns(runner, authority, target, 'deleg_cron_ok')
         await authority._drain(ref)
-        assert seen == [] and len(_notes(authority, target, 'deleg_cron_ok')) == 1
+        assert len(seen) == 1 and _notes(authority, target, 'deleg_cron_ok') == []
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
 
@@ -119,7 +119,7 @@ def test_resume_predicate_covers_results_not_diagnostics():
     assert completion_resumes_parent({'type': 'async_delegation', 'status': 'completed'})
     assert completion_resumes_parent({'type': 'completion', 'exit_code': 0})
     assert not completion_resumes_parent({'type': 'async_delegation', 'task_failure_notice': True})
-    assert not completion_resumes_parent({'type': 'async_delegation', 'role': 'cron_run'})
+    assert completion_resumes_parent({'type': 'async_delegation', 'role': 'cron_run'})
     assert completion_resumes_parent({'type': 'async_delegation', 'role': 'cron_run', '_sibling_resumes': True})
     for kind in ('watch_match', 'watch_disabled', 'heartbeat', 'cron'):
         assert not completion_resumes_parent({'type': kind})

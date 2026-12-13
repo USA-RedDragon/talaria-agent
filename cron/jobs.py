@@ -1746,8 +1746,8 @@ def _normalize_wake(value: Any) -> Optional[bool]:
 
 
 def job_wakes(job: dict[str, Any], resolved_from: Optional[str] = None) -> bool:
-    """Whether a result delivered into a chat of this app starts a turn there. The job's own ``wake``
-    wins; else it does when the result goes back to the chat the job was created in (deliver ``origin``,
+    """Whether a result, or a final failure notice, delivered into a chat of this app starts a turn there.
+    The job's own ``wake`` wins; else it does when the result goes back to the chat the job was created in (deliver ``origin``,
     ``resolved_from`` as ``_resolve_single_delivery_target`` tags it), and is a note anywhere else."""
     if isinstance(job.get("wake"), bool):
         return job["wake"]
