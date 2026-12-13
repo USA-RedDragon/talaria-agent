@@ -242,7 +242,8 @@ _REQUEST_OPTION_MISSING = object()
 # vocabulary clamping happens downstream in agent.reasoning_effort.
 _REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 _RUNTIME_AGENT_OVERRIDE_KEYS = (
-    "api_key", "base_url", "provider", "api_mode", "command", "args", "credential_pool")
+    "api_key", "base_url", "provider", "requested_provider", "api_mode", "command", "args",
+    "credential_pool")
 
 
 def _clean_request_string(value: Any) -> Optional[str]:
@@ -278,7 +279,7 @@ def _resolve_request_runtime_agent_kwargs(provider: str, target_model: Optional[
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
     return {
-        **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "api_mode", "command")},
+        **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode", "command")},
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool")}
 
@@ -2158,6 +2159,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # model name; a route with no ``model`` key keeps the global default.
             effective_model = (route_model or model) if route is not None else (request_model or model)
             effective_provider = request_provider or route_provider or current_provider
+            if request_model and not (request_provider or route_provider or route):
+                # A model-only request must not borrow the instance default's provider: the entry that
+                # serves the model carries it, by the name the user configured.
+                from hermes_cli.runtime_provider_custom import find_custom_provider_identity_by_model
+                served_by = (find_custom_provider_identity_by_model(request_model) or "").removeprefix("custom:")
+                if served_by and served_by != current_provider:
+                    effective_provider = served_by
             applied = False
             if effective_provider and (bool(request_provider or route_provider) or effective_model != model):
                 # A confirmed Browser lock fails closed: never fall through to the previous
@@ -2178,6 +2186,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
                     model, runtime_kwargs.get("provider"), route_provider or "", request_provider or "")
         model = self._recover_or_record_model(model, runtime_kwargs, gateway_session_key)
+        from agent import model_profiles
+        if refusal := model_profiles.main_route_refusal(model_profiles.identity({**runtime_kwargs, "model": model})):
+            raise _ProviderAuthResolutionError(refusal)
         return model, session_override, request_model, request_provider
 
     def _create_agent(
@@ -3562,6 +3573,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         runtime = dict(getattr(agent, "_hermes_api_runtime", {}) or {})
         raw_provider = getattr(agent, "provider", "")
         raw_model = getattr(agent, "model", "")
+        # A named custom entry runs as the bare class ``custom``; the lock names the entry, so the
+        # served identity is the one the agent's requested entry still owns on its endpoint.
+        if isinstance(raw_provider, str) and raw_provider.strip().lower() == "custom":
+            from hermes_cli.runtime_provider_custom import session_provider_identity
+            raw_provider = session_provider_identity(
+                raw_provider, getattr(agent, "requested_provider", ""), getattr(agent, "base_url", ""),
+                getattr(agent, "model", None))
         actual_provider = self._clean_runtime_id(raw_provider, max_len=80) if isinstance(raw_provider, str) else ""
         actual_model = self._clean_runtime_id(raw_model) if isinstance(raw_model, str) else ""
         resolved_provider = self._clean_runtime_id(runtime.get("provider"), max_len=80)
