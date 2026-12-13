@@ -403,7 +403,15 @@ def automation_display_metadata(metadata):
             or len(text) > _DISPLAY_TEXT_LIMIT or (kind == 'plugin_card') != ('plugin_card' in metadata)):
         raise AuthorityRefusal('invalid_params')
     if kind != 'plugin_card':
-        return {'display_kind': kind, 'display_text': text}
+        card = {'display_kind': kind, 'display_text': text}
+        outcomes = metadata.get('outcomes')  # a delegation completion's structured results (stop cause)
+        if outcomes is not None:
+            if (kind != 'async_delegation_complete' or not isinstance(outcomes, list)
+                    or not all(isinstance(o, dict) for o in outcomes)):
+                raise AuthorityRefusal('invalid_params')
+            if outcomes:
+                card['outcomes'] = outcomes
+        return card
     from gateway.plugin_cards import card_descriptor
     card = card_descriptor(metadata['plugin_card'])  # a plugin's card: its directive is data for renderers
     if card is None:
@@ -421,7 +429,8 @@ def automation_display_metadata(metadata):
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
-    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card', 'cron_wake'})
+    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card', 'cron_wake',
+    'outcomes'})
 
 
 def admission_display(payload):
