@@ -81,6 +81,21 @@ def admission_authorship(row: Mapping[str, Any]) -> dict[str, Any]:
     return A.typed(text if isinstance(text, str) and text and not media else None)
 
 
+def admission_start(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``message.start`` frame of a claimed admission: its async-result card (``admission_display``),
+    who wrote it, and, for Hermes' own input (a goal continuation, a /loop tick), the text it took in. A
+    viewer that did not see the row stored draws that input's card from the start; without the text it
+    drew an empty card next to the stored row's."""
+    from gateway.session_automation import admission_display
+    authorship = admission_authorship(row)
+    start = {**admission_display(row.get('payload') or {}), 'authorship': authorship}
+    if authorship.get('by') == 'hermes' and not start.get('text'):
+        text = (row.get('payload') or {}).get('text')
+        if isinstance(text, str) and text.strip():
+            start['text'] = text
+    return start
+
+
 def followup_authorship(event: Any, text: Any, result: Any) -> dict[str, Any]:
     """Who wrote a queued follow-up turn: its event's author, else (a leftover steer or an interrupt's
     text) the authorship the finished turn reported for its leftover steer, else the user's."""

@@ -1404,10 +1404,8 @@ class SessionAuthority:
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
                     'admission_id': row['admission_id']}
                 self.executing[ref.session_id] = row['generation']
-                from gateway.session_automation import admission_display
-                start = admission_display(row.get('payload') or {})
-                from gateway.session_authorship import admission_authorship
-                start = {**start, 'authorship': admission_authorship(row)}
+                from gateway.session_authorship import admission_start
+                start = admission_start(row)
                 if row.get('resume') is not None:
                     # gateway.restart_turn_handoff_boundary: the turn the previous gateway handed off goes on.
                     # Its input was shown when it first started: the frame names the same admission and no text.

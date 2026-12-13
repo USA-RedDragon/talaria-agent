@@ -409,3 +409,28 @@ def test_a_combined_steer_row_keeps_each_message_as_a_typed_part():
     kept = steer_parts_metadata(parts)
     assert [p["text"] for p in kept] == ["one", "two"]
     assert all(p["authorship"]["by"] == "user" for p in kept)
+
+
+@pytest.mark.parametrize("identity,kind", [
+    ('["goal-continuation","k","u"]', "goal"), ('["loop-tick","k","u"]', "goal"), ('["cron","k","u"]', "cron")])
+def test_a_hermes_authored_start_frame_carries_the_text_it_took_in(identity, kind):
+    """The hub draws a card for a start it did not see stored: a goal continuation's start named no text, so the
+    page showed an empty 'Goal continues' card beside the stored row's card."""
+    from gateway.session_authorship import admission_start
+    text = "[Continuing toward your standing goal]\nGoal: make it fast\n\nPlan:\n  1. [ ] measure"
+    start = admission_start(_admission(text, local_automation_v1={"identity": identity}))
+    assert start["authorship"] == {"by": "hermes", "kind": kind}
+    assert start["text"] == text
+
+
+def test_a_typed_start_frame_stays_without_text():
+    from gateway.session_authorship import admission_start
+    assert admission_start(_admission("hello")) == {"authorship": {"by": "user", "typed_text": "hello"}}
+
+
+def test_an_automation_start_keeps_its_card_text():
+    from gateway.session_authorship import admission_start
+    row = _admission("model text", local_automation_v1={
+        "identity": '["completion","k","1"]', "display_kind": "async_result", "display_text": "card text"})
+    start = admission_start(row)
+    assert start["display_text"] == "card text" and start["text"] == "model text"

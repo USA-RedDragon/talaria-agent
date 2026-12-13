@@ -136,7 +136,9 @@ class MessageStartPayload(Payload):
     """``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission;
     ``gateway/session_authority._stamp_claim`` adds an automation admission's async-result card
     (``session_automation.admission_display``: a background-process completion) and its model
-    text, so a viewer that did not submit the turn paints the same header the submitter would."""
+    text, so a viewer that did not submit the turn paints the same header the submitter would.
+    A Hermes-authored input (a goal continuation, a /loop tick) carries its text too
+    (``session_authorship.admission_start``): a viewer draws one card from it instead of an empty one."""
 
     display_kind: str | None = None
     display_text: str | None = None
