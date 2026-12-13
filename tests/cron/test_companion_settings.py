@@ -165,3 +165,9 @@ def test_open_loops_off_leaves_the_check_nothing_to_review(store_dir, home, thre
 def test_an_unknown_source_is_refused(home, three_jobs):
     with pytest.raises(companion_chat.CompanionError):
         companion_chat.update_settings(home, {"sources": {"myspace": True}}, now=NOW)
+
+
+def test_a_single_quiet_topic_is_one_topic_not_its_letters(home, three_jobs):
+    out = companion_chat.update_settings(home, {"quiet_add": "sports"}, now=NOW)
+    assert out["quiet"] == ["sports"]
+    assert companion_chat.update_settings(home, {"quiet_remove": "sports"}, now=NOW)["quiet"] == []

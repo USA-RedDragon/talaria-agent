@@ -556,10 +556,10 @@ def update_settings(home: Path, params: dict[str, Any], *, now: Optional[datetim
         drop = set(_as_list(params.get("forward_optout_remove")))
         store["settings"]["forward_optout"] = [c for c in optout if c not in drop]
         quiet = store.setdefault("quiet", [])
-        for topic in params.get("quiet_add") or []:
+        for topic in _as_list(params.get("quiet_add")):
             if topic and topic not in quiet:
                 quiet.append(topic)
-        for topic in params.get("quiet_remove") or []:
+        for topic in _as_list(params.get("quiet_remove")):
             _remove_quiet(store, interests, topic)
         for name in _as_list(params.get("interest_remove")):
             _remove_interest(store, interests, name, stamp)
