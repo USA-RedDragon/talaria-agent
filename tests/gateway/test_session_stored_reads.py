@@ -316,3 +316,65 @@ async def test_an_old_row_is_judged_at_its_tip_whichever_lineage_id_is_asked(tmp
     finally:
         await bob.close()
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_reload_after_an_in_place_compaction_reads_the_handoff_as_a_card_row_never_a_user_row(tmp_path, monkeypatch):
+    """A page refresh fetches the newest rows fresh: the compaction the live stream announced is a stored
+    ``compaction`` row there (same session id), and no ``user`` row carries the handoff text."""
+    from agent.authorship import COMPACTION, injected
+    from gateway.session_local_recovery import transcript_target
+
+    async def handle(event):
+        return 'ok'
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    try:
+        target = transcript_target(authority, ref)
+        for i in (1, 2, 3):
+            _append(db, target, 'user', f'question {i}')
+            _append(db, target, 'assistant', f'answer {i}')
+        tail = [{'role': 'user', 'content': 'question 3'}, {'role': 'assistant', 'content': 'answer 3'}]
+        _compact(db, target, [{'role': 'user', 'content': _summary('## Goal\nship it', 4),
+                                      'display_metadata': {'authorship': injected(COMPACTION)}}, *tail], len(tail))
+        for order in ('latest', 'oldest'):
+            result = (await _call(owner, 'session.transcript', session_id=ref.session_id, order=order, limit=50))['result']
+            rows = result['rows']
+            [card] = [row for row in rows if row['row_kind'] == 'compaction']
+            assert card['text'] == '## Goal\nship it' and card['compacted_messages'] == 4, card
+            assert card['role'] != 'user', card
+            assert not [row for row in rows if row['row_kind'] == 'message' and 'CONTEXT COMPACTION' in str(row.get('text'))], rows
+            assert not [row for row in rows if row['role'] == 'user' and row['row_kind'] != 'message'], rows
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.usefixtures('authority_cwd_in_tmp')
+@pytest.mark.asyncio
+async def test_session_resume_after_an_in_place_compaction_keeps_the_handoff_row_marked_as_hermes(tmp_path, monkeypatch):
+    """The hub's page refresh opens the chat with ``session.resume``: its messages hold the handoff of an
+    in-place compaction (same session id), authored by Hermes and never as the user's own words."""
+    from agent.authorship import COMPACTION, injected
+    from gateway.session_local_recovery import transcript_target
+
+    async def handle(event):
+        return 'ok'
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    try:
+        target = transcript_target(authority, ref)
+        for i in (1, 2, 3):
+            _append(db, target, 'user', f'question {i}')
+            _append(db, target, 'assistant', f'answer {i}')
+        tail = [{'role': 'user', 'content': 'question 3'}, {'role': 'assistant', 'content': 'answer 3'}]
+        _compact(db, target, [{'role': 'user', 'content': _summary('## Goal\nship it', 4),
+                                      'display_metadata': {'authorship': injected(COMPACTION)}}, *tail], len(tail))
+        reply = await _call(owner, 'session.resume', session_id=ref.session_id)
+        rows = reply['result']['messages']
+        assert reply['result']['session_id'] == ref.session_id
+        [handoff] = [row for row in rows if 'CONTEXT COMPACTION' in json.dumps(row.get('content'))]
+        assert handoff['role'] == 'user'
+        authorship = (handoff.get('display_metadata') or {}).get('authorship')
+        assert authorship and authorship == injected(COMPACTION), handoff
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
