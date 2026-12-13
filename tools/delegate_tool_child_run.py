@@ -747,24 +747,31 @@ def _build_result_entry(
     # responses (usually a transport bug) — a failure, not a success.
     usable_summary = bool(summary) and summary.strip() != "(empty)"
     interrupt_note = ""
+    stop_cause = None
     if result.get("handed_off") is True and getattr(child, "_delegate_restart_handoff", False) is True:
         # Stopped at a step boundary for a restart (``delegate_tool_handoff``): unfinished, the next gateway resumes
         # it from its stored transcript.
         status, exit_reason = "interrupted", "handed_off"
+        stop_cause = "gateway_shutdown"
     elif result.get("interrupted", False):
         status, exit_reason = "interrupted", "interrupted"
         # The loop's final_response is a placeholder here ("Operation interrupted…", also appended as the closing
         # assistant row); the completion must carry what the child actually had so far — its last real assistant
         # text — and keep the placeholder as the error.
         from session_rules.turns import flatten_message_text
+        # A row the interrupt path marked (display_metadata.interrupted) is the notice, never the child's prose.
         placeholders = {"", summary.strip(), "Operation interrupted."}
         partial = next((t for m in reversed(result.get("messages") or []) if m.get("role") == "assistant"
+                        and not (isinstance(m.get("display_metadata"), dict) and m["display_metadata"].get("interrupted"))
                         and (t := flatten_message_text(m.get("content")).strip()) not in placeholders), "")
-        if partial:
-            interrupt_note, summary = summary.strip(), partial
+        interrupt_note, summary = summary.strip(), partial
+        from tools.delegate_tool_resumable import GATEWAY_SHUTDOWN
+        stop_cause = (GATEWAY_SHUTDOWN if getattr(child, "_delegate_stop_cause", None) == GATEWAY_SHUTDOWN
+                      or getattr(child, "_tool_interrupt_reason", None) == "gateway shutdown" else "requested")
         if (stale_after := result.get("_stale_stop_seconds")) is not None:
             # The heartbeat's stale verdict stopped it (``await_child``): a timeout, as when it never unwinds.
             status = exit_reason = "timeout"
+            stop_cause = None
             interrupt_note = (f"Subagent stopped making progress — no activity for {stale_after:g}s "
                               "(heartbeat stale threshold); it was stopped.")
     elif result.get("failed") or result.get("error"):
@@ -815,6 +822,8 @@ def _build_result_entry(
         "_child_role": getattr(child, "_delegate_role", None),
         "_child_cost_usd": float(_cost or 0.0) if isinstance(_cost, (int, float)) else 0.0,
     }
+    if stop_cause:
+        entry["stop_cause"] = stop_cause  # who ended it: "requested" (the parent or the user) or "gateway_shutdown"
     # Model-visible per-delegation spend (unlike _child_cost_usd above).
     entry["cost_usd"] = round(entry["_child_cost_usd"], 6)
     entry["cost_status"] = _cost_status if isinstance(_cost_status, str) and _cost_status else "unknown"

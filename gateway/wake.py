@@ -184,6 +184,8 @@ def _delegation_display_metadata(evt: dict) -> dict:
     metadata = {"delegation_id": str(evt.get("delegation_id") or ""), "task_count": task_count,
                 "completed_count": completed_count or task_count - failed_count,
                 "failed_count": failed_count}
+    from tools.process_registry_notifications import delegation_outcomes
+    metadata["outcomes"] = delegation_outcomes(evt)
     if evt.get("task_failure_notice"):
         metadata["delivery_notice"] = f"task_failure:{results[0].get('task_index', '') if results else ''}"
         metadata["notification_category"] = "diagnostic"

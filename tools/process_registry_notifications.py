@@ -156,6 +156,26 @@ def _is_truncated(entry: dict) -> bool:
 _STOPPED = frozenset({"interrupted", "cancelled"})
 
 
+def delegation_outcomes(evt: dict) -> list[dict]:
+    """Structured outcome of each child of a delegation completion, for the display metadata of its row: the
+    surface reads these fields and never the notice text. ``stop_cause`` is ``requested`` (the parent or the user
+    stopped it), ``gateway_shutdown`` (a restart did) or ``stalled`` (the stall monitor did, a real failure)."""
+    raw = evt.get("results")
+    results = [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
+    stalled = evt.get("stalled_after_quiet_seconds") is not None
+    out = []
+    for r in results or [evt]:
+        status = r.get("status") or ("failed" if r.get("error") else "completed")
+        item = {"task_index": r.get("task_index", 0), "status": status}
+        if status in _STOPPED:
+            item["interrupted"] = True
+            item["stop_cause"] = "stalled" if stalled else r.get("stop_cause") or "unknown"
+            if isinstance(r.get("summary"), str) and r["summary"].strip():
+                item["partial"] = r["summary"]  # what the child had written: the surface shows it as the result
+        out.append(item)
+    return out
+
+
 def delegation_wakes_parent(evt: dict) -> bool:
     """True for an async delegation's FINAL result with a failed child (any status other than done or a
     requested stop). Its unviewed local parent runs it as a turn rather than a note
