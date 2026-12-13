@@ -86,7 +86,7 @@ def test_config_key_reaches_agent_and_compressor():
     from agent.agent_init import _build_context_engine
 
     agent = MagicMock()
-    with patch("agent.agent_init.ContextCompressor") as cc:
+    with patch("agent.context_compressor.ContextCompressor") as cc:
         cc.return_value = MagicMock()
         with patch("agent.agent_init._select_context_engine", return_value=None):
             try:

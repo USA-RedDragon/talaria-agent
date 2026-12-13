@@ -33,6 +33,9 @@ def _shape(messages):
         text = content if isinstance(content, str) else repr(content)
         text = re.sub(r"(full result|saved to|archived at): \S+", r"\1: <file>", text)
         text = re.sub(r"\d{8}T\d{6}Z", "<time>", text)
+        # Each run has its own HERMES_HOME (archive and pruned-output files live under it).
+        text = re.sub(r"\S*/home/cache/pruned/", "<home>/cache/pruned/", text)
+        text = re.sub(r"\S*/home/(?=\S)", "<home>/", text)
         out.append((m.get("role"), text,
                     tuple((tc["function"]["name"], tc["function"]["arguments"]) for tc in m.get("tool_calls") or []),
                     m.get("tool_call_id")))
