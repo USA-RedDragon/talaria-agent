@@ -979,11 +979,12 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
                 table = job_table(agent, messages, root=True)
                 by_pid = table.own_pids(machine.kids())
             missing = [p for p in pids if p not in by_pid]
+            from tools import approval_own_scopes as scopes
+            scoped, why = scopes.prove(agent, machine, missing)
+            missing = [p for p in missing if p not in scoped]
             if not missing:
-                return JobCheck(True, [{"pid": p, **by_pid[p]} for p in pids])
-            return JobCheck(False, fact="PID " + ", ".join(str(p) for p in missing)
-                            + (" is" if len(missing) == 1 else " are")
-                            + " not a process this agent or its subagents started in this session")
+                return JobCheck(True, [{"pid": p, **by_pid.get(p, {"id": "talaria command of this chat"})} for p in pids])
+            return JobCheck(False, fact=scopes.fact(missing, why))
         plan = lineage.kill_plan(command)
         if plan is not None:
             return lineage.check_plan(plan, agent, messages)

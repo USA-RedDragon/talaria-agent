@@ -307,11 +307,13 @@ def check_plan(plan: list, agent, messages) -> J.JobCheck:
     missing = sorted({p for p in resolved if p not in by_pid})
     if problems:
         return J.JobCheck(False, fact="; ".join(dict.fromkeys(problems)))
+    from tools import approval_own_scopes as scopes
+    scoped, why = scopes.prove(agent, machine, missing)
+    missing = [p for p in missing if p not in scoped]
     if missing:
-        return J.JobCheck(False, fact="PID " + ", ".join(str(p) for p in missing)
-                          + (" is" if len(missing) == 1 else " are")
-                          + " not a process this agent or its subagents started in this session")
-    return J.JobCheck(True, [{"pid": p, **by_pid[p]} for p in sorted(set(resolved))])
+        return J.JobCheck(False, fact=scopes.fact(missing, why))
+    return J.JobCheck(True, [{"pid": p, **by_pid.get(p, {"id": "talaria command of this chat"})}
+                             for p in sorted(set(resolved))])
 
 
 # --- deletions ----------------------------------------------------------------------------------------------------
