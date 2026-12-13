@@ -989,6 +989,7 @@ tests/tools/test_approval_plugin_hooks.py
 tests/tools/test_approval_provenance.py
 tests/tools/test_approval_revoke_listeners.py
 tests/tools/test_approval_scope_enforced.py
+tests/tools/test_approval_timeout_is_retryable.py
 tests/tools/test_approval_unattended_presence.py
 tests/tools/test_approval_yolo.py
 tests/tools/test_async_batch_task_failure_notice.py

@@ -751,6 +751,25 @@ def _denied(message: str, *, pattern_key: str, description: str, outcome: str, n
             "user_summary": _user_summary(outcome, noun), **extra}
 
 
+_TIMEOUT_NOUNS = {"command": "command", "code": "execute_code script", "action": "action"}
+_TIMED_OUT = (
+    "BLOCKED: this {noun} did not run: its approval request expired unanswered after {window}. This is not a "
+    "denial and the user has not refused it. Nobody answered. Silence is not consent, so it did not run. You "
+    "may retry the same {noun} later and it will ask again; do not rephrase it or reach the same outcome with a "
+    "different command meanwhile."
+)
+
+
+def _timed_out(spec, *, pattern_key: str, description: str) -> dict:
+    """An approval card nobody answered. Unlike a deny it is no refusal, so the agent is told it may try the same
+    action again later; it is never given the hard stop a user's deny carries, and it does not count toward the
+    denial breaker."""
+    from tools.approval_context import _get_approval_timeout, format_approval_window
+    message = _TIMED_OUT.format(noun=_TIMEOUT_NOUNS.get(spec.noun, spec.noun),
+                                window=format_approval_window(_get_approval_timeout()))
+    return _denied(message, pattern_key=pattern_key, description=description, outcome="timeout", noun=spec.noun)
+
+
 def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
     """Non-interactive block (cron / -q / unattended / no-human): no consent keys."""
     return {"approved": False, "message": guided(message, reason=description), "pattern_key": pattern_key,
@@ -1160,6 +1179,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     cli_exempt = "the hub signs a sign-in grant for a computer; the CLI cannot" if login_grant is not None else ""
 
     def deny(template: str, outcome: str, **fmt) -> dict:
+        if outcome == "timeout":
+            return _timed_out(spec, pattern_key=pattern_key, description=description)
         breaker = ""
         if "{breaker}" in template:
             breaker = _denial_breaker_addendum(session_key)

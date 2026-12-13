@@ -1629,7 +1629,7 @@ class TestApprovalTimeoutIsNotConsent:
         # to try a different command achieving the same outcome.
         msg = result["message"]
         assert "BLOCKED" in msg
-        assert "NOT consented" in msg
+        assert "not a denial" in msg  # nobody answered: not a refusal, the same action may be retried later
         assert "Silence is not consent" in msg
         assert "retry" in msg.lower()
         assert "rephrase" in msg.lower()
@@ -2084,7 +2084,7 @@ class TestCliApprovalTimeoutClassifiedSeparately:
         assert result.get("outcome") == "timeout"
         assert result.get("user_consent") is False
         msg = result["message"]
-        assert "timed out without user response" in msg
+        assert "expired unanswered" in msg
         assert "Silence is not consent" in msg
         assert "denied" not in msg.lower()
 
@@ -2130,5 +2130,5 @@ class TestCliApprovalTimeoutClassifiedSeparately:
         assert result["approved"] is False
         assert result.get("outcome") == "timeout"
         assert result.get("user_consent") is False
-        assert "timed out without user response" in result["message"]
+        assert "expired unanswered" in result["message"]
         assert "Silence is not consent" in result["message"]
