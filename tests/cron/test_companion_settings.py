@@ -144,7 +144,9 @@ def test_the_cronjob_tool_hides_and_refuses_the_companion_jobs(home, three_jobs)
 
 def test_sources_off_are_skipped_by_the_next_check(store_dir, home, three_jobs):
     from cron import companion_feed
-    names = lambda: sorted(a.name for a in companion_feed.enabled_adapters(companion.load_store(store_dir)["settings"]))  # noqa: E731
+    def names():
+        settings = companion.load_store(store_dir)["settings"]
+        return sorted(a.name for a in companion_feed.enabled_adapters(settings))
     assert "hn" in names() and "arxiv" in names()
     companion_chat.update_settings(home, {"sources": {"hn": False, "arxiv": False, "wire": True}}, now=NOW)
     assert "hn" not in names() and "arxiv" not in names() and "wire" in names()
