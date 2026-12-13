@@ -150,7 +150,6 @@ def _gateway_mutation(db):
     """The hub's ``session.mutate compress``: prepare off the transaction, then commit inside it."""
     prepared = sc._prepare_gateway_compress(db, sc._long_task())
     sc._commit_gateway_compress(db, prepared)
-    return None
 
 
 ENTRIES = [_auto, _manual, _hygiene, _prepared, _idle, _gateway_mutation]
