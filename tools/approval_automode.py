@@ -2394,17 +2394,19 @@ def _window_verdict(exc: JudgeWindowError, stage1_ms: int = 0, stage2_ms: int = 
 REVIEW_BUDGET_S = 15.0
 
 
-def review_input(review: ReviewInput) -> Verdict:
-    """``_review_input`` bounded by ``REVIEW_BUDGET_S``: a judge that has not decided by then never holds the tool
-    call longer; the card goes up at once and the late answer is dropped."""
+#: How many more times a review whose judge timed out or could not be reached is tried before the user is asked,
+#: and the pause before that try. The first call may sit in a slot behind a long prefill; the retry takes a slot
+#: no review of this process holds (``approval_judge_slots``), so it does not queue behind the first.
+REVIEW_RETRIES = 1
+REVIEW_RETRY_BACKOFF_S = 1.0
+_RETRIED_KINDS = frozenset({"timeout", "transient"})
+
+
+def _review_attempt(review: ReviewInput, level: str) -> Verdict:
+    """``_review_input`` on its own thread, bounded by ``REVIEW_BUDGET_S``: a judge that has not decided by then
+    gives way (the late answer is dropped) with an ``unsure`` verdict marked ``unavailable: timeout``."""
     box: list[Verdict] = []
     errors: list[BaseException] = []
-    try:  # read the setting here, so a cold config read is not charged to the review's budget
-        from tools.approval_smart import thinking_level
-        level = thinking_level()
-    except Exception as exc:
-        logger.debug("Smart approval (provenance): thinking level unknown (%s); using the default", exc)
-        level = "default"
     token = _review_thinking.set(level)
     try:
         ctx = contextvars.copy_context()
@@ -2426,9 +2428,34 @@ def review_input(review: ReviewInput) -> Verdict:
     if errors:
         raise errors[0]
     waited = int((time.monotonic() - t0) * 1000)
-    logger.warning("Smart approval (provenance): no verdict within %.0f s; asking the user", REVIEW_BUDGET_S)
+    logger.warning("Smart approval (provenance): no verdict within %.0f s", REVIEW_BUDGET_S)
     return Verdict("unsure", reason=f"it did not answer within {REVIEW_BUDGET_S:.0f} s", stage=1, stage1_ms=waited,
                    detail={"unavailable": "timeout"})
+
+
+def review_input(review: ReviewInput) -> Verdict:
+    """``_review_input`` bounded by ``REVIEW_BUDGET_S`` per try. A judge that timed out or could not be reached is
+    tried ``REVIEW_RETRIES`` more times after ``REVIEW_RETRY_BACKOFF_S`` before the user is asked, so one slow
+    call (a long prefill ahead of it on the server) does not become a card. A limit or an unreadable answer is not
+    retried here. The card goes up at once after the last try and a late answer is dropped."""
+    try:  # read the setting here, so a cold config read is not charged to the review's budget
+        from tools.approval_smart import thinking_level
+        level = thinking_level()
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): thinking level unknown (%s); using the default", exc)
+        level = "default"
+    verdict = _review_attempt(review, level)
+    for attempt in range(REVIEW_RETRIES):
+        if verdict.decision != "unsure" or verdict.detail.get("unavailable") not in _RETRIED_KINDS:
+            break
+        logger.warning("Smart approval (provenance): the review model did not answer (%s); trying once more in "
+                       "%.1f s (%d of %d)", verdict.detail["unavailable"], REVIEW_RETRY_BACKOFF_S, attempt + 1,
+                       REVIEW_RETRIES)
+        time.sleep(REVIEW_RETRY_BACKOFF_S)
+        verdict = _review_attempt(review, level)
+    if verdict.decision == "unsure" and verdict.detail.get("unavailable") in _RETRIED_KINDS:
+        logger.warning("Smart approval (provenance): no verdict after %d tries; asking the user", REVIEW_RETRIES + 1)
+    return verdict
 
 
 def _hosted_verdict(user: str, down: dict, local_reason: str) -> Verdict | None:

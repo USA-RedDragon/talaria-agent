@@ -1157,6 +1157,7 @@ tests/tools/test_smart_provenance_live_root.py
 tests/tools/test_smart_provenance_local_deadline.py
 tests/tools/test_smart_provenance_local_judge.py
 tests/tools/test_smart_provenance_review_budget.py
+tests/tools/test_smart_provenance_review_retry.py
 tests/tools/test_smart_provenance_source_grants.py
 tests/tools/test_smart_provenance_source_paths.py
 tests/tools/test_smart_provenance_unpacked_source.py

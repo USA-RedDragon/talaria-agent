@@ -19,6 +19,7 @@ def slow_judge(monkeypatch):
 
     monkeypatch.setattr(A, "_self_hosted_judge", lambda stage: False)
     monkeypatch.setattr(A, "REVIEW_BUDGET_S", 0.5)
+    monkeypatch.setattr(A, "REVIEW_RETRIES", 0)  # the retry has its own tests (test_smart_provenance_review_retry)
     A.set_complete_override(complete)
     yield release
     release.set()
