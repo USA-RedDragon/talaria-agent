@@ -1086,6 +1086,7 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         ping_interval, ping_timeout = TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S
 
     _uvicorn_console_logging()  # log_config=None: uvicorn's dictConfig would close every live handler
+    from tui_gateway.ws_protocol import listener_ws_protocol
     config = uvicorn.Config(
         served_app, host=host, port=port, log_level="warning", log_config=None,
         # Off by default so _ws_client_is_allowed sees the real peer, not
@@ -1100,6 +1101,7 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         # Per-frame zlib on the loop buys nothing for a local client (build_listener_server); a peer
         # behind a tunnel (SSH-isolated backend, public gate) keeps it.
         ws_per_message_deflate=ssh_isolated or not _is_loopback or bool(app.state.auth_required),
+        ws=listener_ws_protocol(),
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
         # Desktop sends a single SIGTERM and escalates to SIGKILL ~5s later;
         # uvicorn's default (None) waits on lingering ASGI tasks forever, so a

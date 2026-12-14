@@ -10864,6 +10864,34 @@
             "default": false,
             "title": "Display Projection",
             "type": "boolean"
+          },
+          "tail_rows": {
+            "anyOf": [
+              {
+                "maximum": 20000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tail Rows"
+          },
+          "tail_bytes": {
+            "anyOf": [
+              {
+                "maximum": 8388608,
+                "minimum": 4096,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tail Bytes"
           }
         },
         "title": "CanonicalResumeParams",
@@ -11941,6 +11969,18 @@
             ],
             "default": null,
             "title": "Messages Omitted"
+          },
+          "messages_windowed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Messages Windowed"
           },
           "display_messages": {
             "anyOf": [

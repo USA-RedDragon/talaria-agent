@@ -610,6 +610,7 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
         ws_ping = (None, None) if host in _LOOPBACK_HOST_VALUES else (
             _ws_ping_setting("ws_ping_interval"), _ws_ping_setting("ws_ping_timeout"))
     _uvicorn_console_logging()
+    from tui_gateway.ws_protocol import listener_ws_protocol
     config = uvicorn.Config(
         served_app, host=host, port=port, log_level="warning", log_config=None,
         # Off by default so _ws_client_is_allowed sees the real peer, not
@@ -622,6 +623,7 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
         ws_ping_interval=ws_ping[0],
         ws_ping_timeout=ws_ping[1],
         ws_per_message_deflate=per_message_deflate,
+        ws=listener_ws_protocol(),
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
         # Desktop sends a single SIGTERM and escalates to SIGKILL ~5s later;
         # uvicorn's default (None) waits on lingering ASGI tasks forever, so a

@@ -20,7 +20,8 @@ from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import replay_epoch
-from tui_gateway.transport import serialize_frame
+from tui_gateway.frame_encode import CleanText, encode_frame_sliced
+from tui_gateway.transport import EncodedFrame, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
 
 _log = logging.getLogger(__name__)
@@ -156,6 +157,25 @@ except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
 
+class _Deferred:
+    """A reply whose JSON is written inside the send lock, in slices the loop interleaves with its other work
+    (``tui_gateway.frame_encode``), so a reply of tens of MB neither holds the loop nor overtakes the batches
+    queued before it."""
+
+    __slots__ = ("frame",)
+
+    def __init__(self, frame: dict) -> None:
+        self.frame = frame
+
+
+def _frame_line(obj: dict, peer: str):
+    """The JSON text of *obj* for a send batch, or a :class:`_Deferred` of a RPC result (the frames that
+    carry a transcript, so the only ones that can be huge)."""
+    if isinstance(obj, dict) and type(obj) is not EncodedFrame and "result" in obj:
+        return _Deferred(obj)
+    return serialize_frame(obj, peer, _log)
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -271,7 +291,7 @@ class WSTransport:
             return False
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
-            batch.append(serialize_frame(obj, self._peer, _log))
+            batch.append(_frame_line(obj, self._peer))
         await self._safe_send_many(batch)
         return not self._closed
 
@@ -286,7 +306,7 @@ class WSTransport:
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
             unguarded_prefix = len(batch)
-            batch.extend(serialize_frame(frame, self._peer, _log) for frame in frames)
+            batch.extend(_frame_line(frame, self._peer) for frame in frames)
         await self._safe_send_many(batch, is_current=is_current, unguarded_prefix=unguarded_prefix)
         return not self._closed
 
@@ -301,7 +321,11 @@ class WSTransport:
                     return
                 if is_current is not None and index >= unguarded_prefix and not is_current():
                     return
-                payload = _sanitize_ws_text(line)
+                if type(line) is _Deferred:
+                    line = await encode_frame_sliced(line.frame, self._peer, _log)
+                    if self._closed:
+                        return
+                payload = line if type(line) is CleanText else _sanitize_ws_text(line)
                 try:
                     await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
                 except TimeoutError:

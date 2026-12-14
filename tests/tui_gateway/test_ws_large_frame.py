@@ -1,0 +1,210 @@
+"""A huge frame must not hold the gateway loop: 30,002 rows resumed by three viewers answered 12.8 MB each,
+and ``json.dumps`` (0.68 s) and permessage-deflate (0.4-1.3 s) of each ran on the loop thread (stall and
+cpu-burst reports of 2026-12-14). The reply is encoded in slices the loop interleaves with its other work, and
+the deflate of a large frame runs on a worker thread (zlib releases the GIL), in wire order.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import threading
+import time
+
+import pytest
+
+from tui_gateway.ws import WSTransport
+
+LOOP_LAG_BOUND_S = 0.1
+
+
+def _rows(n: int, seed: int = 1) -> list[dict]:
+    rng = random.Random(seed)
+    return [{'role': 'user' if i % 2 == 0 else 'assistant', 'row_id': i, 'content': f'R{i} ' + rng.randbytes(180).hex(),
+             'timestamp': 1.5e9 + i, 'nested': {'ok': True, 'none': None, 'ünï': 'cödé ☃'}} for i in range(n)]
+
+
+class _Ticker:
+    """Measures how late the loop runs a 5 ms timer."""
+
+    def __init__(self) -> None:
+        self.lags: list[float] = []
+        self._run = True
+
+    async def _tick(self) -> None:
+        last = time.perf_counter()
+        while self._run:
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            self.lags.append(now - last - 0.005)
+            last = now
+
+    async def __aenter__(self):
+        self._task = asyncio.ensure_future(self._tick())
+        await asyncio.sleep(0.02)
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        self._run = False
+        await self._task
+
+    @property
+    def worst(self) -> float:
+        return max(self.lags)
+
+
+class _Ws:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_text(self, line: str) -> None:
+        await asyncio.sleep(0)
+        self.sent.append(line)
+
+
+@pytest.mark.asyncio
+async def test_a_huge_reply_is_encoded_without_holding_the_loop() -> None:
+    frame = {'jsonrpc': '2.0', 'id': 7, 'result': {'messages': _rows(60_000), 'message_count': 60_000}}
+    expected = json.dumps(frame, ensure_ascii=False)
+    assert len(expected) > 25_000_000
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
+    async with _Ticker() as ticker:
+        await transport.write_async(frame)
+    assert ws.sent == [expected]
+    assert ticker.worst < LOOP_LAG_BOUND_S, ticker.worst
+
+
+@pytest.mark.asyncio
+async def test_replies_and_events_keep_their_order_around_a_huge_reply() -> None:
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
+    big = {'jsonrpc': '2.0', 'id': 1, 'result': {'messages': _rows(20_000)}}
+    small = {'jsonrpc': '2.0', 'id': 2, 'result': {'ok': True}}
+    event = {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.complete', 'n': 1}}
+    await asyncio.gather(transport.write_async(big), transport.write_async(small), transport.write_async(event))
+    assert [json.loads(line).get('id', 'event') for line in ws.sent] == [1, 2, 'event']
+
+
+@pytest.mark.asyncio
+async def test_a_lone_surrogate_in_a_huge_reply_still_sends() -> None:
+    rows = _rows(2000)
+    rows[1500]['content'] = 'bad \ud83d here'
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
+    await transport.write_async({'jsonrpc': '2.0', 'id': 1, 'result': {'messages': rows}})
+    assert transport.closed is False
+    assert '\ud83d' not in ws.sent[0] and 'bad \ufffd here' in ws.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unserializable_reply_is_still_an_error_frame() -> None:
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
+    await transport.write_async({'jsonrpc': '2.0', 'id': 9, 'result': {'rows': [{'x': object()}] * 200}})
+    reply = json.loads(ws.sent[0])
+    assert reply['id'] == 9 and reply['error']['code'] == -32603
+
+
+@pytest.mark.parametrize('seed', range(25))
+def test_the_sliced_encoder_writes_what_json_dumps_writes(seed: int) -> None:
+    from tui_gateway.frame_encode import encode_sliced
+
+    rng = random.Random(seed)
+
+    def value(depth: int):
+        kind = rng.randrange(9 if depth < 4 else 6)
+        if kind == 0:
+            return rng.choice([None, True, False])
+        if kind == 1:
+            return rng.randrange(-10**12, 10**12)
+        if kind == 2:
+            return rng.random() * 10 ** rng.randrange(-5, 15)
+        if kind == 3:
+            return rng.choice(['', 'a"b\\c\n\t', 'ünï ☃ 😀', 'x' * rng.randrange(300)])
+        if kind == 4:
+            return float(rng.randrange(5))
+        if kind == 5:
+            return rng.choice(['k', 'é'])
+        if kind in (6, 7):
+            return [value(depth + 1) for _ in range(rng.choice([0, 1, 3, 40, 200]))]
+        return {rng.choice(['a', 'b', 'é', '"q"', str(i)]) + str(i): value(depth + 1)
+                for i in range(rng.choice([0, 1, 3, 40, 200]))}
+
+    obj = {'jsonrpc': '2.0', 'id': seed, 'result': value(0), 'tuple': (1, [2, (3,)])}
+    got = asyncio.run(encode_sliced(obj, slice_s=0.0))  # slice_s 0: yield at every piece
+    assert got == json.dumps(obj, ensure_ascii=False)
+
+
+# ── the deflate of a large frame, on a real uvicorn listener ─────────────────────────────────────────────
+
+
+def _serve(protocol: str, size_mb: int):
+    """A uvicorn server on a free loopback port with permessage-deflate on, whose app sends one text frame."""
+    import uvicorn
+
+    payload = json.dumps(_rows(size_mb * 2200, seed=3), ensure_ascii=False)
+
+    async def app(scope, receive, send):
+        if scope['type'] != 'websocket':
+            return
+        await receive()
+        await send({'type': 'websocket.accept'})
+        await send({'type': 'websocket.send', 'text': payload})
+        await send({'type': 'websocket.send', 'text': 'after'})
+        await receive()
+
+    config = uvicorn.Config(app, host='127.0.0.1', port=0, log_level='error', lifespan='off', ws=protocol,
+                            ws_per_message_deflate=True, ws_max_size=64 * 1024 * 1024)
+    return uvicorn.Server(config), payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('protocol, offloaded', [
+    ('tui_gateway.ws_offloop:OffLoopDeflateProtocol', True),
+    ('websockets-sansio', False),
+])
+async def test_the_deflate_of_a_large_frame_runs_off_the_loop(protocol: str, offloaded: bool) -> None:
+    pytest.importorskip('websockets.sync.client')
+    from websockets.sync.client import connect
+
+    server, payload = _serve(protocol, 12)
+    task = asyncio.ensure_future(server.serve())
+    for _ in range(200):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+    assert server.started
+    port = server.servers[0].sockets[0].getsockname()[1]
+    got: dict = {}
+
+    def client() -> None:
+        with connect(f'ws://127.0.0.1:{port}/', compression='deflate', max_size=64 * 1024 * 1024) as conn:
+            conn.send('go')
+            got['first'] = conn.recv(timeout=60)
+            got['second'] = conn.recv(timeout=60)
+
+    thread = threading.Thread(target=client)
+    try:
+        async with _Ticker() as ticker:
+            thread.start()
+            while thread.is_alive():
+                await asyncio.sleep(0.01)
+        assert got['first'] == payload and got['second'] == 'after'  # whole, in wire order
+        if offloaded:
+            assert ticker.worst < LOOP_LAG_BOUND_S, ticker.worst
+        else:
+            assert ticker.worst > 2 * LOOP_LAG_BOUND_S, ('the control no longer stalls the loop', ticker.worst)
+    finally:
+        server.should_exit = True
+        await task
+        thread.join(5)
+
+
+def test_the_gateway_listener_runs_the_protocol_that_deflates_off_the_loop() -> None:
+    from hermes_cli.web_server_lifecycle import build_listener_server
+
+    config, _server = build_listener_server(lambda scope, receive, send: None, '0.0.0.0', 0, auth_required=True)
+    assert config.ws == 'tui_gateway.ws_offloop:OffLoopDeflateProtocol'
+    config.load()
+    assert config.ws_protocol_class.__name__ == 'OffLoopDeflateProtocol'

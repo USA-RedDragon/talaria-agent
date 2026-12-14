@@ -5416,6 +5416,7 @@ export interface CanonicalSnapshot {
   stored_session_id: string
   messages: TranscriptMessage[]
   messages_omitted?: boolean | null
+  messages_windowed?: boolean | null
   display_messages?: TranscriptMessage[] | null
   message_count: number
   running: boolean
@@ -5549,6 +5550,8 @@ export interface CanonicalResumeParams {
   omit_messages?: boolean
   cols?: number | null
   display_projection?: boolean
+  tail_rows?: number | null
+  tail_bytes?: number | null
 }
 export interface CanonicalListParams {
   profile?: string | null
