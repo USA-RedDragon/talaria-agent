@@ -114,10 +114,20 @@ from types import SimpleNamespace
 class _Agent:
     def __init__(self):
         self.steers = []
+        self.tickets = []
+        self.read = set()
 
-    def steer(self, text, authorship=None, **_):
+    def steer(self, text, authorship=None, ticket=None, **_):
         self.steers.append((text, authorship))
+        self.tickets.append(ticket)
         return True
+
+    def deliver(self):
+        """The turn's next tool result reads the buffered steers."""
+        self.read.update(t for t in self.tickets if t is not None)
+
+    def withdraw_steer(self, ticket):
+        return ticket not in self.read
 
 
 def _runner(monkeypatch, agent, session_id):
@@ -259,3 +269,85 @@ def test_a_goal_replaced_between_the_check_and_the_write_is_not_overwritten(herm
     assert fired
     assert stored.turns_used == 0
     assert (stored.goal, stored.status) == (("new goal", "active") if replacement else ("old goal", "cleared"))
+
+
+# ── the ending turn already acted on the goal (the steer reached it) ──────────────────
+
+def _goal_hooks(monkeypatch, session_id, verdict, agent):
+    """A runner whose turn-end hooks run for real: the judge answers ``verdict`` for the turn's reply."""
+    runner, mgr = _hooks_runner(monkeypatch, session_id, [])
+    runner._peek_session_state = lambda key: SimpleNamespace(turn=SimpleNamespace(agent=agent))
+    runner.judged_replies = []
+
+    def judge(goal, reply, **_k):
+        runner.judged_replies.append((goal, reply))
+        return (verdict, "the reply says so", False, None, False)
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    runner.notices = []
+
+    async def notice(source, message, **_k):
+        runner.notices.append(message)
+    runner._defer_goal_status_notice_after_delivery = notice
+    runner._turn_failed = staticmethod(lambda: False)
+
+    async def run(final):
+        entry = SimpleNamespace(session_id=session_id)
+        started = await runner._post_turn_goal_start(
+            session_entry=entry, source=object(), final_response=final, run_generation=None)
+        if final.strip() and not started:
+            await runner._post_turn_goal_continuation(
+                session_entry=entry, source=object(), final_response=final, run_generation=None)
+    runner.end_turn = lambda final: asyncio.run(run(final))
+    return runner, mgr
+
+
+def test_steer_delivered_and_work_done_is_judged_done_with_no_kickoff(hermes_home, monkeypatch):
+    agent = _Agent()
+    runner, mgr = _goal_hooks(monkeypatch, "d1", "done", agent)
+    mgr.set("answer BRAVO", max_turns=5)
+    _busy(runner, "answer BRAVO")
+    agent.deliver()
+    runner.end_turn("BRAVO")
+    assert runner.started == []  # nothing repeats the work
+    assert runner.judged_replies == [("answer BRAVO", "BRAVO")]
+    assert load_goal("d1").status == "done"
+    assert any("Goal achieved" in m for m in runner.notices)
+
+
+def test_steer_delivered_and_work_partial_starts_one_continuation(hermes_home, monkeypatch):
+    agent = _Agent()
+    runner, _mgr = _goal_hooks(monkeypatch, "d2", "continue", agent)
+    _busy(runner, "write the report")
+    agent.deliver()
+    runner.end_turn("outline written")
+    assert len(runner.started) == 1
+    assert runner.started[0].startswith("[Continuing toward your standing goal]")
+    assert load_goal("d2").start_after_turn is False
+    assert load_goal("d2").status == "active"
+
+
+def test_steer_not_delivered_starts_one_kickoff_and_does_not_judge(hermes_home, monkeypatch):
+    agent = _Agent()  # the turn ended before its next tool result: nothing read the steer
+    runner, _mgr = _goal_hooks(monkeypatch, "d3", "done", agent)
+    _busy(runner, "answer BRAVO")
+    runner.end_turn("old answer")
+    assert runner.judged_replies == []
+    assert runner.started == ["answer BRAVO"]
+    assert agent.tickets[0] is not None
+    assert agent.withdraw_steer(agent.tickets[0]) is True  # the unread note is withdrawn, not left for a later turn
+
+
+def test_old_goal_verdict_is_dropped_when_the_goal_is_replaced_during_the_judge(hermes_home, monkeypatch):
+    agent = _Agent()
+    runner, _mgr = _goal_hooks(monkeypatch, "d4", "done", agent)
+    _busy(runner, "first goal")
+    agent.deliver()
+
+    def judge(goal, reply, **_k):
+        GoalManager(session_id="d4").set("second goal", max_turns=5)  # /goal again while the judge runs
+        return ("done", "x", False, None, False)
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    runner.end_turn("did the first")
+    stored = load_goal("d4")
+    assert stored.goal == "second goal" and stored.status == "active" and stored.turns_used == 0
+    assert runner.started == []

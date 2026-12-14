@@ -393,9 +393,13 @@ class GatewayGoalsMixin:
     async def _post_turn_goal_start(
         self, *, session_entry: Any, source: Any, final_response: str, run_generation: int | None = None,
     ) -> bool:
-        """Start a goal that ``/goal <text>`` set while this turn ran. True when it started: its kickoff
-        turn goes through the same FIFO wake as a continuation, and this turn's judge is skipped (it
-        would grade the new goal on the old goal's work)."""
+        """Start a goal that ``/goal <text>`` set while this turn ran. True when its kickoff turn started
+        (same FIFO wake as a continuation); this turn's judge is then skipped, since it would grade the new
+        goal on the old goal's work.
+
+        When the turn read the steer about the goal (``_steer_was_read``) it already acted on it: this takes
+        the start flag and returns False, so the turn's own judge grades the new goal on this turn's reply
+        (done: no turn; not done: one continuation). Only a steer the turn never read gets the kickoff."""
         def _load():
             from hermes_cli.goals import GoalManager
             return lambda sid: GoalManager(session_id=sid)
@@ -405,10 +409,26 @@ class GatewayGoalsMixin:
             return False
         if not await asyncio.to_thread(mgr.take_start_after_turn):
             return False
-        from hermes_cli.goals import goal_kick_prompt, last_user_message_from_db
         state = mgr.state
+        if final_response.strip() and not self._turn_failed() and self._steer_was_read(mgr.session_id, state.goal):
+            return False
+        from hermes_cli.goals import goal_kick_prompt, last_user_message_from_db
         prompt = goal_kick_prompt(state.goal, last_user_message_from_db(mgr.session_id))
         return await self._enqueue_goal_continuation(source, prompt)
+
+    def _steer_was_read(self, session_id: str, goal: str) -> bool:
+        """Whether the turn that just ended read the note about ``goal`` (once: the record is consumed).
+        An unread note is withdrawn, so it cannot reach a later turn of the same agent. No record (another
+        gateway took the turn over) counts as unread."""
+        record = self.__dict__.get("_goal_steers", {}).pop(session_id, None)
+        if record is None:
+            return False
+        agent, ticket, steered_goal = record
+        try:
+            return steered_goal == goal and not agent.withdraw_steer(ticket)
+        except Exception as exc:  # health: allow BLE001 -- unknown means unread: the kickoff is the safe side
+            logger.debug("goal steer read check failed: %s", exc)
+            return False
 
     async def _enqueue_goal_continuation(self, source: Any, prompt: str) -> bool:
         """Queue one goal continuation turn for *source*'s session; True when it was queued.

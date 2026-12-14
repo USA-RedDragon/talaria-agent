@@ -7,6 +7,7 @@ for GatewayRunner (mixin bound via the MRO).
 
 from __future__ import annotations
 
+import uuid
 import logging
 from typing import TYPE_CHECKING
 import asyncio
@@ -452,13 +453,17 @@ class GatewayBusySessionMixin:
                 logger.warning("Steer into subagent %r failed: %s", getattr(child, "_delegate_id", child), exc)
         return accepted
 
-    def _steer_running_agent(self, running_agent: Any, text: str, authorship: Optional[dict] = None) -> bool:
+    def _steer_running_agent(
+        self, running_agent: Any, text: str, authorship: Optional[dict] = None, ticket: Any = None,
+    ) -> bool:
         """``running_agent.steer(text)`` plus fan-out to its active subagents (see
         :meth:`_steer_active_subagents`); True when the parent or any child queued it. ``authorship``: who
-        wrote *text* (agent/authorship.py); the user when not given."""
+        wrote *text* (agent/authorship.py); the user when not given. ``ticket`` names the submission, so
+        the caller can later ask whether the turn read it (``withdraw_steer``)."""
         from agent.authorship import call_steer, typed
         authorship = authorship or typed(text)
-        accepted = bool(call_steer(running_agent.steer, text, authorship))
+        kwargs = {} if ticket is None else {"ticket": ticket}
+        accepted = bool(call_steer(running_agent.steer, text, authorship, **kwargs))
         return bool(self._steer_active_subagents(running_agent, text, authorship)) or accepted
 
     async def _session_has_compression_in_flight(self, session_key: str) -> bool:
@@ -1447,8 +1452,11 @@ class GatewayBusySessionMixin:
         note = (f"[Hermes] The user just set a new goal while you were working: {state.goal}\n"
                 "It replaces any previous goal. Finish the step you are on, then work toward it; your next "
                 "turn is started on it when this one ends.")
+        ticket = f"goal-steer-{uuid.uuid4().hex}"
         try:
-            self._steer_running_agent(running_agent, note, injected(GOAL))
+            if self._steer_running_agent(running_agent, note, injected(GOAL), ticket=ticket):
+                # The turn's end asks whether it read the note (``_post_turn_goal_start``).
+                self.__dict__.setdefault("_goal_steers", {})[mgr.session_id] = (running_agent, ticket, state.goal)
         except Exception as exc:  # health: allow BLE001 -- the goal is stored; the next turn reads it
             logger.warning("Goal steer failed for session %s: %s", quick_key, exc)
 
