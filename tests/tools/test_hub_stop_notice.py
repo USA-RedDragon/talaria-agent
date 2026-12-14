@@ -171,6 +171,35 @@ def test_a_subagent_that_cannot_take_the_notice_hands_it_to_the_chat():
     _assert_stop_text(text, ran="0s")
 
 
+def test_the_gateway_is_handed_the_stop_of_a_chats_job_once_and_no_watcher_repeats_it():
+    told = []
+    session = _job(notify=False)
+    stop_from_hub(process_registry, session.id, deliver=told.append)
+    assert [e["session_id"] for e in told] == [session.id]
+    assert process_registry.is_completion_consumed(session.id)
+    time.sleep(1.0)
+    assert _queued(session) == []  # the gateway has no poller for the registry's queue
+    _assert_stop_text(format_process_notification(told[0]), ran="0s")
+
+
+def test_the_gateway_is_not_handed_a_stop_a_running_subagent_took():
+    told = []
+    agent, _record = _running_subagent()
+    agent.steer.return_value = True
+    stop_from_hub(process_registry, _job(owner=SID).id, deliver=told.append)
+    assert told == [] and agent.steer.call_count == 1
+
+
+def test_the_gateway_is_handed_the_stop_a_subagent_could_not_take():
+    told = []
+    _agent, record = _running_subagent()
+    record["accepting_steer"] = False
+    session = _job(owner=SID)
+    stop_from_hub(process_registry, session.id, deliver=told.append)
+    assert [e["session_id"] for e in told] == [session.id]
+    assert f"Started by subagent {SID}" in format_process_notification(told[0])
+
+
 def test_stop_of_a_job_a_waiting_subagent_watches_wakes_it_with_the_stop(seams):
     child, run_id = _start(seams, "sleep 60")
     session = child.seen["session"]

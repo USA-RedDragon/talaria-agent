@@ -58,6 +58,26 @@ def _delegation_ids(descriptor):
     return ids or None
 
 
+def _hub_stop_ids(row):
+    """The process ids of a row that is one background job's stop from the hub, else None. That is the user's own
+    action: the running turn hears of it whatever the subagent-result option says."""
+    from tools.process_registry_notifications import is_hub_stop
+    payload = row.get('payload') or {}
+    descriptor = payload.get('local_automation_v1')
+    if not isinstance(descriptor, dict) or set(payload) != {'text', 'local_automation_v1'}:
+        return None
+    ids = set()
+    for identity in _identities(descriptor):
+        try:
+            kind, process_id = json.loads(identity)[:2]
+        except (ValueError, TypeError):
+            return None
+        if kind != 'completion' or not is_hub_stop({'session_id': str(process_id)}):
+            return None
+        ids.add(str(process_id))
+    return ids or None
+
+
 def _subagent_result_ids(row):
     payload = row.get('payload') or {}
     descriptor = payload.get('local_automation_v1')
@@ -122,19 +142,22 @@ async def _hand_to_running_turn(authority, ref, admission_id):
     from gateway.session_authority import admission_row
     store = authority_persistence(authority)
     row = admission_row(store.admissions.get(admission_id=admission_id))
-    ids = _subagent_result_ids(row) if row is not None and row['status'] == 'queued' else None
+    queued = row is not None and row['status'] == 'queued'
+    stopped = _hub_stop_ids(row) if queued else None
+    ids = stopped or (_subagent_result_ids(row) if queued else None)
     if ids is None:
         _drop_offer(authority, session_id, admission_id)
         return
-    if not await asyncio.to_thread(mid_turn_subagent_results, authority):
-        return
-    from tools.async_delegation import dispatching_sessions, refused_dispatch
-    parents = dispatching_sessions(ids)
-    if parents is None or refused_dispatch(ids):
-        return
     chain = set(await asyncio.to_thread(store.lineage.chain, session_id))
-    if not parents <= chain:
-        return
+    if stopped is None:
+        if not await asyncio.to_thread(mid_turn_subagent_results, authority):
+            return
+        from tools.async_delegation import dispatching_sessions, refused_dispatch
+        parents = dispatching_sessions(ids)
+        if parents is None or refused_dispatch(ids):
+            return
+        if not parents <= chain:
+            return
     live = authority.sessions.get(session_id)
     try:
         handle = authority._handle(ref)

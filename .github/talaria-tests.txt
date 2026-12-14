@@ -382,6 +382,7 @@ tests/gateway/test_host_rendezvous.py
 tests/gateway/test_hosted_clarification_refusal.py
 tests/gateway/test_hosted_room_member_tool_progress.py
 tests/gateway/test_hosted_stop_executor_recovery.py
+tests/gateway/test_hub_stop_turn.py
 tests/gateway/test_hygiene_compaction_keeps_seeded_prompt.py
 tests/gateway/test_hygiene_deferred_compaction_card.py
 tests/gateway/test_internal_notification_marker.py

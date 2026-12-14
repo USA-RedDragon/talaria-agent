@@ -5,6 +5,7 @@ and ``process.kill`` stop only processes ``process.list`` projects for the sessi
 reconciles only the requesting profile's MCP servers; ``file.attach`` stages for one owned session.
 """
 import asyncio
+import logging
 from functools import partial
 from pathlib import Path
 import sys
@@ -12,6 +13,7 @@ import sys
 from gateway.session_busy_controls import authorize
 from persistence.core.errors import AuthorityRefusal
 
+logger = logging.getLogger(__name__)
 
 _SUBAGENT_FIELDS = (
     'subagent_id', 'parent_id', 'depth', 'goal', 'delegation_id', 'model',
@@ -332,9 +334,34 @@ async def kill_process(connection, ref, params):
     if not ids:
         # Never ``not_found``: Desktop reads that reason as "this chat is gone" (dokterdok N64).
         raise AuthorityRefusal('process_not_found')
-    # The user's stop, not the agent's own: the owning agent is told (tools/process_hub_stop.py).
+    # The user's stop, not the agent's own: the owning agent is told (tools/process_hub_stop.py), by this
+    # gateway when the chat is the one to tell: the registry's queue has no consumer here.
     from tools.process_hub_stop import stop_from_hub
-    return await asyncio.to_thread(stop_from_hub, registry, ids[0])
+    told = []
+    result = await asyncio.to_thread(stop_from_hub, registry, ids[0], deliver=told.append)
+    for event in told:
+        _tell_chat_of_stop(connection.authority, ref, event)
+    return result
+
+
+def _tell_chat_of_stop(authority, ref, event):
+    """The chat's agent learns of the user's Stop through the completion path every background result takes: an
+    idle chat runs it as a turn, a running turn gets it on its next tool result
+    (gateway/session_completion_steer.py). Not awaited: the Stop answers at once."""
+    from tools.process_registry_notifications import format_process_notification
+    live = authority.sessions[ref.session_id]
+    event = {**event, 'session_key': live.route,
+             'parent_session_id': event.get('parent_session_id') or physical_target(authority, ref)}
+    text = format_process_notification(event)
+    runner = authority.runner
+    if not text:
+        return
+    task = asyncio.ensure_future(runner._enqueue_process_completion_notification(text, event))
+    retain = getattr(runner, '_retain_background_task', None)
+    if retain is not None:
+        retain(task)
+    task.add_done_callback(lambda done: done.cancelled() or done.exception() is None or logger.warning(
+        'could not tell the chat of the hub stop of %s: %s', event.get('session_id'), done.exception()))
 
 
 async def reload_mcp(connection, ref, params):

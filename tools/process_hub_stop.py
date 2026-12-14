@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Callable
 
 from tools.process_registry_notifications import HUB_STOP_SOURCE, mark_hub_stop, stopped_text, unmark_hub_stop
 
@@ -71,8 +71,14 @@ def _tell_subagent(record: dict, session: Any) -> bool:
         return bool(steer_record_locked(record, text, injected(PROCESS_NOTICE)))
 
 
-def stop_from_hub(registry: Any, proc_id: str) -> dict:
-    """Kill one background process for the hub and report the stop to the agent that owns it."""
+def stop_from_hub(registry: Any, proc_id: str, *, deliver: Callable[[dict], None] | None = None) -> dict:
+    """Kill one background process for the hub and report the stop to the agent that owns it.
+
+    ``deliver``: the gateway's way to tell a top-level chat. The gateway has no poller for ``completion_queue``
+    (its notify watchers only see ``notify_on_complete`` jobs, and a stop that came from a click is the user's, not
+    the job's own exit), so it takes the stop's event and admits it itself, to a running turn's next tool result
+    or as a turn of an idle chat. The registry then marks the job read: no watcher tells the chat a second time.
+    """
     session = registry.get(proc_id)
     owner = str(getattr(session, "owner_task_id", "") or "") if session is not None else ""
     record = _live_subagent(owner)
@@ -93,7 +99,10 @@ def stop_from_hub(registry: Any, proc_id: str) -> dict:
             return result
         if record is not None:
             registry._completion_consumed.discard(proc_id)  # the owning chat gets it instead
-        if not session.notify_on_complete:
+        if deliver is not None:
+            registry._completion_consumed.add(proc_id)
+            deliver(_event(session))
+        elif not session.notify_on_complete:
             registry.completion_queue.put(_event(session))
     except Exception as exc:  # the kill happened; never turn a delivery failure into a failed Stop
         logger.warning("could not report the hub stop of %s: %s", proc_id, exc)
