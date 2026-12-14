@@ -72,3 +72,34 @@ jobs:
         env:
           WORKERS: "4"
         run: scripts/ci/run_talaria_tests.sh ${{ matrix.shard }}
+
+  # The desktop app's TypeScript: nothing else in this workflow compiles or tests it, so a change to
+  # apps/desktop (the goal card's wait barriers, for one) would reach an image untested.
+  desktop:
+    name: Desktop typecheck and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up the locked Node and pnpm
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: node
+
+      # The desktop app and what it depends on, from the lockfile as committed, without lifecycle scripts
+      # (the typecheck and the ui tests need no native build).
+      - uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile --ignore-scripts --filter "{./apps/desktop}..."
+
+      - name: tsc
+        working-directory: apps/desktop
+        run: pnpm exec tsc -p . --noEmit
+
+      - name: vitest (ui)
+        working-directory: apps/desktop
+        run: pnpm exec vitest run --project ui
