@@ -1507,7 +1507,10 @@ class _ChildRun:
         """Close only after the worker exits; continuation stays blocked through the entire tail. A child
         stopped for a restart handoff keeps what the next gateway resumes it with."""
         child = self.child
-        if getattr(child, "_delegate_restart_handoff", False) is True:
+        entry = self.final_entry
+        # A child that finished before the restart's flag landed is not handed over: it closes its session as usual.
+        finished = isinstance(entry, dict) and entry.get("status") != "interrupted"
+        if getattr(child, "_delegate_restart_handoff", False) is True and not finished:
             _release_handed_off_child(child)
         else:
             if not getattr(self, "_close_deferred", False):

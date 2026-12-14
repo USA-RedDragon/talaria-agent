@@ -1258,6 +1258,8 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
                 "AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id "
                 "AND p.source = 'subagent' AND p.end_reason = 'compression')"
             )
+    if current_version < 34:
+        _repair_finished_subagents(cursor)
     _advance_message_uid_backfill(holder, cursor)
     fts_migrations_complete = True
     if current_version < 30 and fts5_available:
@@ -1291,6 +1293,25 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
     # one skip: claiming current would lie.
     if current_version < SCHEMA_VERSION and fts_migrations_complete and fts5_available:
         cursor.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+
+
+def _repair_finished_subagents(cursor: sqlite3.Cursor) -> None:
+    """v34: a subagent that finished just before a restart's interrupt was stored ``completed`` with
+    ``stop_cause='gateway_shutdown'`` (the stop-card logic reads it) and its session never got an ``ended_at``.
+    Clear the stamp on completed records, and end the session of every completed record whose session is open, at
+    the record's own ``stopped_at``."""
+    with contextlib.suppress(sqlite3.OperationalError):
+        cursor.execute(
+            "UPDATE resumable_subagents SET stop_cause = NULL WHERE state = 'completed' "
+            "AND stop_cause = 'gateway_shutdown' AND json_valid(record_json) "
+            "AND json_extract(record_json, '$.outcome') = 'completed'")
+        cursor.execute(
+            "UPDATE sessions SET ended_at = COALESCE((SELECT json_extract(r.record_json, '$.stopped_at') "
+            "FROM resumable_subagents r WHERE r.state = 'completed' AND json_valid(r.record_json) "
+            "AND json_extract(r.record_json, '$.session_id') = sessions.id), ?), end_reason = 'agent_close' "
+            "WHERE ended_at IS NULL AND id IN (SELECT json_extract(record_json, '$.session_id') "
+            "FROM resumable_subagents WHERE state = 'completed' AND json_valid(record_json) "
+            "AND json_extract(record_json, '$.outcome') = 'completed')", (time.time(),))
 
 
 def _advance_message_uid_backfill(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:

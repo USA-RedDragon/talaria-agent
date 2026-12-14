@@ -506,6 +506,8 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
     """``(record, columns)`` of the stopped record ``_upsert`` writes."""
     ttl, _cap = _settings()
     state, mode, next_at = classify(entry, cause)
+    if state == "completed":
+        cause = None  # a terminal outcome: a restart's interrupt that landed after the finish does not rewrite it
     record = {**record, "cwd": cwd or record.get("cwd"), "outcome": entry.get("status"), "resume_mode": mode,
               "next_attempt_at": next_at, "failure_reason": entry.get("failure_reason"),
               "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit"),
