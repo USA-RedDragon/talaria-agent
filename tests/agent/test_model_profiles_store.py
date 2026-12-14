@@ -146,3 +146,21 @@ def test_a_chat_override_can_never_widen_a_fence(_home):
     with mp.bind_chat(c):
         assert mp.helper_route("title_generation") == {"provider": "deepinfra", "model": "flash-m"}
         assert mp.helper_route("compression")["provider"] == "deepinfra"
+
+
+def test_the_store_route_overlay_edits_adds_and_deletes_routes(_home):
+    write_store(_home, routes={"glm": {"provider": "zai", "model": "glm-5", "title": "GLM"},
+                               "flash": {"description": "fast", "auto": False},
+                               "haiku": {"deleted": True}})
+    opts = mp.route_options()
+    assert list(opts) == ["kimi", "flash", "glm"]
+    assert opts["flash"]["provider"] == "deepinfra" and opts["flash"]["description"] == "fast"
+    assert opts["flash"]["auto"] is False
+    assert opts["glm"]["name"] == "glm" and opts["glm"]["provider"] == "zai"
+
+
+def test_a_fence_counts_the_provider_of_a_hub_added_route(_home):
+    cfg = {**CFG, "model_profiles": [{"name": "Open", "match": {"providers": ["deepinfra"]},
+                                      "settings": {"fence": True, "subagent_routes": ["kimi", "glm"]}}]}
+    write_store(_home, routes={"glm": {"provider": "zai", "model": "glm-5"}})
+    assert mp.allowed_providers(mp.identity(chat(KIMI)), cfg) == {"deepinfra", "zai"}

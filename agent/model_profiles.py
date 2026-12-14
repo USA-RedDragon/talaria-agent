@@ -229,10 +229,30 @@ def _apply_chat_overrides(base: dict[str, Any], chat: Mapping[str, Any], cfg: Op
     base["auxiliary"] = aux
 
 
-def _route_options(cfg: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+ROUTE_OVERLAY_FIELDS = ("title", "description", "provider", "model", "base_url", "auto", "helper")
+
+
+def route_options(cfg: Optional[Mapping[str, Any]] = None) -> dict[str, dict[str, Any]]:
+    """``{name: option}``: ``delegation.backends.model_map.options`` with the store's ``routes`` over them by name
+    (the editable fields; ``deleted: true`` removes a route; a new name adds one, after the config's)."""
+    cfg = cfg if cfg is not None else _config()
     backends = (cfg.get("delegation") or {}).get("backends") or {}
     opts = ((backends.get("model_map") or {}).get("options") or []) if isinstance(backends, Mapping) else []
-    return {str(o.get("name")): o for o in opts if isinstance(o, Mapping) and o.get("name")}
+    out = {str(o.get("name")): dict(o) for o in opts if isinstance(o, Mapping) and o.get("name")}
+    overlay = _store().get("routes")
+    for name, edit in (overlay.items() if isinstance(overlay, Mapping) else []):
+        if not isinstance(edit, Mapping):
+            continue
+        if edit.get("deleted") is True:
+            out.pop(str(name), None)
+            continue
+        route = out.setdefault(str(name), {"name": str(name)})
+        route.update({k: copy.deepcopy(edit[k]) for k in ROUTE_OVERLAY_FIELDS if k in edit})
+    return out
+
+
+def _route_options(cfg: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    return route_options(cfg)
 
 
 def allowed_providers(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[frozenset]:
