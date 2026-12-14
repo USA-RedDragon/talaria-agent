@@ -1456,8 +1456,8 @@ DEFAULT_CONFIG = {
         # Turn cap before auto-pause (/goal resume). 0 = no cap: the goal runs until done, stopped
         # or stuck. A positive value caps every new goal at that many turns.
         "max_turns": 0,
-        # Pause a goal as stuck when the judge gives substantially the same "not done" reason, or
-        # a turn with no tool call repeats the previous reply, this many turns in a row (0 = never).
+        # Pause a goal as stuck after more than this many idle turns in a row (no tool call, nothing
+        # of its own running), each after an escalated continuation (0 = never).
         "stuck_turns": 3,
         # Continuation text: "evidence" asks what the last result showed and to wait on a running
         # measurement (the judge also parks on it); "classic" is the older "take the next concrete

@@ -225,10 +225,14 @@ If the judge errors (network blip, malformed response, unavailable aux client), 
 
 ### No turn limit, stuck detection
 
-A goal has no turn budget by default (`goals.max_turns: 0`). It runs until the judge says done, you pause or clear it, or it is stuck. It auto-pauses as stuck when the judge gives substantially the same "not done" reason, or a turn that called no tool repeats the previous reply, `goals.stuck_turns` turns in a row (default 3; 0 turns this off). `/goal resume` continues after a stuck pause:
+A goal has no turn budget by default (`goals.max_turns: 0`). It runs until the judge says done, you pause or clear it, or it is stuck. No-progress is measured from data, never from the judge's wording:
+
+- While the agent's own work runs (a background process it started, or its subagents), the goal parks instead of sending continuations. It resumes when that process exits or fires its watch pattern, or when a subagent reports.
+- A turn that called no tool while nothing of the agent's own runs is idle. From the second idle turn in a row (or an idle turn that repeats the previous reply), the continuation says so, quotes the repeated reply, names the current plan step and requires one action with a tool call.
+- When the turns after those escalations still do nothing (more than `goals.stuck_turns` idle turns in a row; default 3, 0 turns this off), the goal pauses and asks you what it should do next. Your answer resumes it.
 
 ```
-⏸ Goal paused — no progress: the judge gave the same reason 3 turns in a row (...). Use /goal resume to keep going (after changing course or fixing what blocks it), or /goal clear to stop.
+⏸ Goal paused — the last 4 turns called no tool and nothing of the agent's own was running, even after Hermes told it to act. Its last reply: "…" What should it do next? Answer in the chat and the goal resumes with your answer, or /goal clear to stop.
 ```
 
 Set `goals.max_turns` to a positive number to also cap every goal at that many turns; at the cap Hermes pauses with `⏸ Goal paused — 20/20 turns used`.
@@ -264,8 +268,8 @@ goals:
   # Turn cap before Hermes auto-pauses and asks you to /goal resume.
   # Default 0 = no cap (a goal ends on done, you, or stuck detection).
   max_turns: 0
-  # Pause as stuck after this many turns in a row with the same judge
-  # reason or the same no-tool reply. 0 = never.
+  # Pause as stuck after more than this many idle turns in a row (no tool
+  # call, nothing of the agent's own running), after escalations. 0 = never.
   stuck_turns: 3
 ```
 
@@ -322,7 +326,7 @@ Four turns, one `/goal` invocation, zero "keep going" prompts from you.
 
 No judge is perfect. Two failure modes to watch for:
 
-**False negative — judge says continue when the goal is actually done.** Stuck detection catches this when the judge keeps giving the same reason; otherwise `/goal clear`. You'll see `⏸ Goal paused` and can `/goal clear` or just send a new message.
+**False negative — judge says continue when the goal is actually done.** Use `/goal clear`. You'll see `⏸ Goal paused` and can `/goal clear` or just send a new message.
 
 **False positive — judge says done when work remains.** You'll see `✓ Goal achieved` but you know better. Send a follow-up message to continue, or re-set the goal more precisely: `/goal <more specific text>`. The judge's system prompt is deliberately conservative to make false positives rarer than false negatives.
 

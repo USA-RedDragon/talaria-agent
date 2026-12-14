@@ -92,16 +92,23 @@ def test_explicit_cap_still_pauses_at_n(hermes_home):
     assert "turn budget exhausted" in mgr.state.paused_reason
 
 
-def test_same_judge_reason_three_times_pauses_as_stuck(hermes_home):
+def test_same_judge_reason_with_tool_calls_is_not_stuck(hermes_home):
+    """The judge's wording is not evidence: a long step gets the same reason while the agent works."""
     mgr = goals.GoalManager(SID)
     mgr.set("ship it")
-    assert _turn(mgr, "a", reason="The tests are still failing in test_x.")["should_continue"]
-    assert _turn(mgr, "b", reason="the tests are still failing in test_x")["should_continue"]
-    third = _turn(mgr, "c", reason="The tests are still failing in test_x!")
-    assert third["status"] == "paused" and not third["should_continue"]
-    assert "no progress" in third["message"] and "/goal resume" in third["message"]
-    assert mgr.state.status == "paused" and mgr.state.paused_reason.startswith("stuck")
-    assert mgr.state.turns_used == 3
+    for reply in "abcdef":
+        assert _turn(mgr, reply, reason="The tests are still failing in test_x.")["should_continue"]
+    assert mgr.state.status == "active" and mgr.state.turns_used == 6
+
+
+def test_idle_turns_pause_as_stuck_after_the_escalations(hermes_home):
+    mgr = goals.GoalManager(SID)
+    mgr.set("ship it")
+    out = [_turn(mgr, f"thinking {i}", tools=False, reason=_fresh(i)) for i in range(4)]
+    assert all(d["should_continue"] for d in out[:3])
+    assert "did nothing" in out[1]["continuation_prompt"] and "did nothing" in out[2]["continuation_prompt"]
+    assert out[3]["status"] == "paused" and not out[3]["should_continue"]
+    assert "/goal clear" in out[3]["message"] and mgr.state.paused_reason.startswith("stuck")
 
 
 def test_changing_reason_resets_the_stuck_streak(hermes_home):
@@ -117,8 +124,9 @@ def test_changing_reason_resets_the_stuck_streak(hermes_home):
 def test_stuck_turns_is_configurable_and_zero_disables(hermes_home):
     mgr = goals.GoalManager(SID, stuck_turns=2)
     mgr.set("ship it")
-    assert _turn(mgr, "a")["should_continue"]
-    assert _turn(mgr, "b")["status"] == "paused"
+    assert _turn(mgr, "a", tools=False)["should_continue"]
+    assert _turn(mgr, "b", tools=False)["should_continue"]
+    assert _turn(mgr, "c", tools=False)["status"] == "paused"
     mgr = goals.GoalManager("sid-never", stuck_turns=0)
     mgr.set("ship it")
     for _ in range(8):
@@ -131,9 +139,9 @@ def test_same_reply_without_tool_calls_pauses_as_stuck(hermes_home):
     mgr = goals.GoalManager(SID)
     mgr.set("ship it")
     decisions = [_turn(mgr, "I am waiting for you.", tools=False, reason=_fresh(i))
-                 for i in range(3)]
-    assert decisions[1]["should_continue"]
-    assert decisions[2]["status"] == "paused" and "no tool calls" in decisions[2]["message"]
+                 for i in range(4)]
+    assert decisions[1]["should_continue"] and "I am waiting for you." in decisions[1]["continuation_prompt"]
+    assert decisions[3]["status"] == "paused" and "called no tool" in decisions[3]["message"]
 
 
 def test_same_reply_with_tool_calls_is_not_stuck(hermes_home):
@@ -146,11 +154,11 @@ def test_same_reply_with_tool_calls_is_not_stuck(hermes_home):
 def test_resume_clears_the_stuck_state(hermes_home):
     mgr = goals.GoalManager(SID)
     mgr.set("ship it")
-    for _ in range(3):
-        _turn(mgr)
+    for _ in range(4):
+        _turn(mgr, tools=False)
     assert mgr.state.status == "paused"
     mgr.resume()
-    assert mgr.state.status == "active" and mgr.state.same_reason_streak == 0
+    assert mgr.state.status == "active" and mgr.state.idle_streak == 0
     assert _turn(mgr)["should_continue"]
 
 

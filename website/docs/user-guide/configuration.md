@@ -1505,11 +1505,11 @@ When a standing goal is active, Hermes judges whether each assistant response sa
 ```yaml
 goals:
   max_turns: 0    # Turn cap before Hermes auto-pauses the goal (default: 0 = no cap)
-  stuck_turns: 3  # Pause as stuck after N turns with the same judge reason (default: 3, 0 = off)
+  stuck_turns: 3  # Pause as stuck after more than N idle turns in a row (default: 3, 0 = off)
   continuation_style: evidence  # evidence (ask about the last result, wait on running work) or classic
 ```
 
-`max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: the judge's reason, or a no-tool reply, repeats that many turns in a row. See [Goals](./features/goals.md) for the full feature.
+`max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: more than that many turns in a row called no tool while nothing of the agent's own was running, even after escalated continuations. Running background processes and subagents park the goal instead. See [Goals](./features/goals.md) for the full feature.
 
 ### API Timeouts
 

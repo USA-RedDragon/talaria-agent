@@ -37,7 +37,9 @@ NO_TURN_CAP = 0
 DEFAULT_GOAL_MAX_TURNS = NO_TURN_CAP
 # Kanban goal-mode workers run unattended with nobody to /goal resume them, so they keep a cap.
 DEFAULT_MAX_TURNS = 20
-# Consecutive turns with the same judge reason (or the same idle reply) before the goal pauses as stuck.
+# Idle turns (no tool call, none of the chat's own work running) in a row before the goal pauses as
+# stuck. From the second idle turn on (or the first that repeats the previous reply) the continuation
+# is escalated; the pause comes only when the escalated turns still do nothing. 0 = never pause.
 DEFAULT_STUCK_TURNS = 3
 _STUCK_SIMILARITY = 0.92
 DEFAULT_JUDGE_TIMEOUT = 30.0
@@ -142,6 +144,32 @@ _EVIDENCE_CONTRACT_NOTE = (
     "contents, test result). If you hit the stated stop condition, say so and stop.\n"
 )
 _EVIDENCE_SUBGOALS_NOTE = "The goal is complete only when it and every additional criterion are met.\n"
+# The judge said the last turn worked on something other than the plan's current step.
+_EVIDENCE_OFF_STEP = (
+    "Your last turn worked outside step {step} ({text}). Step {step} is the current step: work on it, or say "
+    "why the plan should change before doing other work.\n"
+)
+# The judge asked to wait, but none of the chat's own work was running (no background process, no subagent).
+_EVIDENCE_WAIT_REFUSED = (
+    "Hermes did not park the goal: nothing of yours is running (no background process, no subagent), so "
+    "waiting would change nothing. Take the next step now.\n"
+)
+# The continuation after an idle turn (no tool call, nothing of the chat's own running) that repeated the
+# previous reply or followed another idle turn. It names what was repeated and demands one action; it does
+# not restate the goal (the agent has it and restating it is what let it answer the same way again).
+IDLE_ESCALATION_TEMPLATE = (
+    "[Hermes: your last {count} turn(s) did nothing]\n"
+    "They called no tool, and nothing of yours is running: no background process, no subagent. "
+    "{repeat}"
+    "A status reply is not progress.\n\n"
+    "{target}"
+    "This turn, do one of these with a tool call: run the command for that work, check or read the result "
+    "of the job you are waiting for (if it is gone, restart it in the background), or take the default you "
+    "recommended and act on it. If only the user can decide what happens next, ask that one question and stop.\n"
+)
+_IDLE_REPEAT_LINE = "Your reply repeated the previous one: \u201c{reply}\u201d\n"
+_IDLE_TARGET_STEP = "Current step {step}: {text}\n"
+_IDLE_TARGET_NONE = "Take the next concrete step toward the goal.\n"
 
 # Fed back when a quality gate fails: bounded output is the evidence to repair against (no judge).
 CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE = (
@@ -242,6 +270,9 @@ JUDGE_QUESTION_RULE = (
     '``"user_decision_required"`` (true only for a decision/approval only the user can give), '
     '``"other_work_remains"`` (true when any other step can still move), ``"question"`` (the question '
     'as the agent asked it) and ``"default"`` (the reversible default, or "").\n'
+    "PLAN STEPS. When the prompt shows a plan with a current step (the first step not done), add "
+    '``"on_current_step"`` to the JSON: false when the response worked on something other than that step '
+    "(a different fix, a later step, unrelated work), true otherwise.\n"
 )
 
 
@@ -606,6 +637,18 @@ class GoalState:
     # a decision only the user can give, and the user's next message resumes it.
     open_question: str = ""
     awaiting_user: str = ""
+    # Idle turns in a row (no tool call, none of the chat's own work running) and the last idle reply,
+    # which the escalated continuation quotes when it repeats.
+    idle_streak: int = 0
+    last_idle_reply: str = ""
+    idle_repeated: bool = False
+    # The judge said the last turn worked off the plan's current step (structured ``on_current_step``).
+    off_step: bool = False
+    # The judge asked to wait while nothing of the chat's own was running; the continuation says so.
+    wait_refused: bool = False
+    # Process sessions whose barrier ran out (``_MAX_BARRIER_WAIT_S``): never auto-parked on again, so a
+    # forgotten server cannot hold the goal forever.
+    waited_out_sessions: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -614,7 +657,7 @@ class GoalState:
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations", "same_reason_streak", "same_reply_streak")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations", "same_reason_streak", "same_reply_streak", "idle_streak")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         return cls(
             goal=data.get("goal", ""),
@@ -642,6 +685,11 @@ class GoalState:
             start_after_turn=bool(data.get("start_after_turn")),
             open_question=str(data.get("open_question") or ""),
             awaiting_user=str(data.get("awaiting_user") or ""),
+            last_idle_reply=str(data.get("last_idle_reply") or ""),
+            idle_repeated=bool(data.get("idle_repeated")),
+            off_step=bool(data.get("off_step")),
+            wait_refused=bool(data.get("wait_refused")),
+            waited_out_sessions=[str(x) for x in (data.get("waited_out_sessions") or []) if x][-50:],
             **ints, **floats,
         )
 
@@ -680,6 +728,9 @@ class GoalState:
         self.last_reason_norm = ""
         self.same_reply_streak = 0
         self.last_reply_hash = ""
+        self.idle_streak = 0
+        self.last_idle_reply = ""
+        self.idle_repeated = False
 
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
@@ -1336,7 +1387,7 @@ def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
 def _question_extras(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     """The judge's structured question fields for a non-wait verdict, or None when it gave none.
     ``judge_goal`` carries them in the directive slot (only a wait verdict uses it for a barrier)."""
-    if not any(k in data for k in ("user_decision_required", "other_work_remains", "question")):
+    if not any(k in data for k in ("user_decision_required", "other_work_remains", "question", "on_current_step")):
         return None
 
     def _flag(key: str) -> Optional[bool]:
@@ -1346,7 +1397,8 @@ def _question_extras(data: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None if v is None else bool(v)
 
     return {"user_decision_required": _flag("user_decision_required"), "other_work_remains": _flag("other_work_remains"),
-            "question": str(data.get("question") or "").strip(), "default": str(data.get("default") or "").strip()}
+            "question": str(data.get("question") or "").strip(), "default": str(data.get("default") or "").strip(),
+            "on_current_step": _flag("on_current_step")}
 
 
 def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, Any]]]:
@@ -1600,6 +1652,16 @@ def gather_background_processes(task_id: Optional[str] = None, *, owner_task_id:
     if owner_task_id:
         running = [s for s in running if str(s.get("owner_task_id") or s.get("task_id") or "") == str(owner_task_id)]
     return running
+
+
+# A timed park on the chat's own live delegations: their results lift it at once (fewer live batches).
+_DELEGATION_PARK_S = 30 * 60
+
+
+def _running_own_processes(background_processes: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The running entries of a ``gather_background_processes`` snapshot (already the chat's own)."""
+    return [p for p in (background_processes or [])
+            if isinstance(p, dict) and p.get("status") != "exited" and (p.get("pid") or p.get("session_id"))]
 
 
 def draft_contract(objective: str, *, timeout: Optional[float] = None) -> Optional[GoalContract]:
@@ -2320,6 +2382,8 @@ class GoalManager:
         if still and s.waiting_since and s.waiting_until == 0.0 and time.time() - s.waiting_since > _MAX_BARRIER_WAIT_S:
             logger.info("goal %s: wait barrier on %s exceeded %ds; resuming judging",
                         self.session_id, s.waiting_on_session or s.waiting_on_pid, _MAX_BARRIER_WAIT_S)
+            if s.waiting_on_session and s.waiting_on_session not in s.waited_out_sessions:
+                s.waited_out_sessions = [*s.waited_out_sessions, s.waiting_on_session][-50:]
             still = False
         if not still:
             self.stop_waiting()
@@ -2337,10 +2401,26 @@ class GoalManager:
         reason = state.waiting_reason or tgt
         return _decision("active", False, None, "waiting", reason, f"⏳ Goal parked — waiting on {tgt}: {reason}")
 
-    def _apply_wait_directive(self, wait_directive: dict[str, Any], reason: str, *, active_delegations: int = 0) -> Optional[dict[str, Any]]:
+    def _apply_wait_directive(self, wait_directive: dict[str, Any], reason: str, *, active_delegations: int = 0,
+                              background_processes: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
         """Judge said WAIT: set the barrier and park. The counted turn stands (the judge ran) but no
         continuation fires; the loop resumes once the barrier clears. ``None`` = the barrier is
-        unobservable here, so the caller continues instead."""
+        unobservable here, so the caller continues instead.
+
+        A pid that belongs to one of the chat's registered processes parks on that process's session: the
+        registry observes it wherever it runs. A device process's pid is not a pid on this host, so the old
+        local liveness check refused every such wait (relift: four WAITs on its running probe runner were
+        turned into continuations, then the repeated reason paused the goal as stuck)."""
+        if wait_directive.get("pid") and not wait_directive.get("session_id"):
+            pid = int(wait_directive["pid"])
+            owned = next((p for p in _running_own_processes(background_processes)
+                          if int(p.get("pid") or 0) == pid and p.get("session_id")), None)
+            if owned is not None:
+                wait_directive = {"session_id": str(owned["session_id"])}
+        if wait_directive.get("seconds") and not _running_own_processes(background_processes) and active_delegations <= 0:
+            # Nothing of the chat's own is running: a timed wait would only idle the goal.
+            logger.info("goal judge: timed wait refused for %s; nothing of its own is running", self.session_id)
+            return None
         if wait_directive.get("session_id"):
             tgt = f"session {self.wait_on_session(str(wait_directive['session_id']), reason=reason).waiting_on_session}"
         elif wait_directive.get("pid"):
@@ -2366,39 +2446,68 @@ class GoalManager:
             "Use /goal resume to keep going, or /goal clear to stop.",
         )
 
-    def _stuck_pause(self, state: GoalState, what: str, reason: str) -> dict[str, Any]:
-        n = self.stuck_turns
+    def _stuck_pause(self, state: GoalState, last_response: str) -> dict[str, Any]:
+        """Pause after escalated continuations still produced idle turns, and ask the user what to do: the
+        user's answer resumes the goal (``awaiting_user``)."""
+        n = state.idle_streak
+        said = _truncate(" ".join((last_response or "").split()), 200)
+        question = "What should it do next?"
+        state.awaiting_user = question
         return self._pause_decision(
-            f"stuck: {what} {n} turns in a row", "continue", reason,
-            f"⏸ Goal paused — no progress: {what} {n} turns in a row"
-            + (f" ({_truncate(reason, 200)})" if reason else "")
-            + ". Use /goal resume to keep going (after changing course or fixing what blocks it), "
-            "or /goal clear to stop.",
+            f"stuck: {n} idle turns in a row (no tool call, nothing of its own running)", "continue", said,
+            f"⏸ Goal paused — the last {n} turns called no tool and nothing of the agent's own was running, even "
+            f"after Hermes told it to act. Its last reply: \u201c{said}\u201d {question} Answer in the chat and the "
+            "goal resumes with your answer, or /goal clear to stop.",
         )
 
-    def _track_stuck(self, state: GoalState, last_response: str, reason: str, *, judged_ok: bool) -> Optional[dict[str, Any]]:
-        """Update the no-progress streaks for this turn and return a pause decision when stuck.
-        Streak 1: the judge's reason repeating (reworded repeats count). Streak 2: a turn that called
-        no tool and repeated the previous turn's final text."""
-        if self.stuck_turns <= 0:
+    def _track_stuck(self, state: GoalState, last_response: str) -> Optional[dict[str, Any]]:
+        """Count idle turns, from data only: a turn that called no tool (while none of the chat's own work
+        runs; running work parks before this) is idle. The judge's wording never counts: a long step gets
+        the same reason turn after turn while real work moves. The second idle turn in a row, or an idle
+        turn that repeats the previous idle reply, makes the next continuation an escalation; the goal
+        pauses only when ``stuck_turns`` escalations' worth of turns stayed idle."""
+        idle = _turn_used_tools(self.session_id) is False
+        if not idle:
+            state.idle_streak, state.last_idle_reply, state.idle_repeated = 0, "", False
             return None
-        norm = _normalize_text(reason) if judged_ok else ""
-        if norm and _same_reason(norm, state.last_reason_norm):
-            state.same_reason_streak = max(state.same_reason_streak, 1) + 1
-        else:
-            state.same_reason_streak = 1 if norm else 0
-        state.last_reason_norm = norm
         digest = _reply_hash(last_response)
-        if digest and digest == state.last_reply_hash and _turn_used_tools(self.session_id) is False:
-            state.same_reply_streak = max(state.same_reply_streak, 1) + 1
-        else:
-            state.same_reply_streak = 1 if digest else 0
+        state.idle_repeated = bool(digest) and digest == state.last_reply_hash and state.idle_streak > 0
         state.last_reply_hash = digest
-        if state.same_reason_streak >= self.stuck_turns:
-            return self._stuck_pause(state, "the judge gave the same reason", reason)
-        if state.same_reply_streak >= self.stuck_turns:
-            return self._stuck_pause(state, "the reply repeated with no tool calls", _truncate(last_response, 200))
+        state.idle_streak += 1
+        state.last_idle_reply = _truncate(" ".join((last_response or "").split()), 300)
+        if self.stuck_turns > 0 and state.idle_streak > self.stuck_turns:
+            return self._stuck_pause(state, last_response)
         return None
+
+    def _escalating(self, state: GoalState) -> bool:
+        return state.idle_streak >= 2 or (state.idle_streak >= 1 and state.idle_repeated)
+
+    def _park_on_own_work(self, state: GoalState, background_processes: Optional[list[dict[str, Any]]],
+                          active_delegations: int, reason: str) -> Optional[dict[str, Any]]:
+        """Park the goal while the chat's own work runs: a background process it registered (the
+        newest one not already waited out) or its live delegations. Data, not the judge's call: while
+        that work runs a continuation can only produce a status reply, and the process registry or the
+        delegation count lifts the barrier the moment the work ends or reports. ``None`` = nothing runs."""
+        candidates = [p for p in _running_own_processes(background_processes)
+                      if p.get("session_id") and str(p["session_id"]) not in state.waited_out_sessions
+                      and not p.get("watch_hit")]
+        candidates.sort(key=lambda p: float(p.get("started_at_unix") or 0.0), reverse=True)
+        if candidates:
+            proc = candidates[0]
+            cmd = _truncate(" ".join(str(proc.get("command") or "").split()), 80)
+            why = f"your background process is running ({cmd})"
+            self.wait_on_session(str(proc["session_id"]), reason=why)
+            tgt = f"session {proc['session_id']}"
+        elif active_delegations > 0:
+            why = f"{active_delegations} subagent batch(es) of yours are running"
+            self.wait_for_seconds(_DELEGATION_PARK_S, reason=why, on_delegations=active_delegations)
+            tgt = "your subagents"
+        else:
+            return None
+        state.reset_stuck()
+        state.wait_refused = False
+        logger.info("goal %s: parked on its own running work (%s)", self.session_id, tgt)
+        return _decision("active", False, None, "wait", reason or why, f"⏳ Goal parked — waiting on {tgt}: {why}")
 
     def evaluate_after_turn(self, last_response: str, **kwargs: Any) -> dict[str, Any]:
         """``_evaluate_after_turn``, except that a goal set, replaced or cleared while the gates and the
@@ -2440,7 +2549,11 @@ class GoalManager:
         gate_decision = self._check_gates()
         if gate_decision is not None:
             if gate_decision.get("should_continue"):
-                stuck = self._track_stuck(state, last_response, str(gate_decision.get("reason") or ""), judged_ok=True)
+                parked = self._park_on_own_work(state, background_processes, active_delegations,
+                                                str(gate_decision.get("reason") or ""))
+                if parked is not None:
+                    return parked
+                stuck = self._track_stuck(state, last_response)
                 if stuck is not None:
                     return stuck
             if gate_decision.get("should_continue") and state.budget_spent():
@@ -2460,10 +2573,15 @@ class GoalManager:
         state.consecutive_parse_failures = state.consecutive_parse_failures + 1 if parse_failed else 0
         state.consecutive_transport_failures = state.consecutive_transport_failures + 1 if transport_failed else 0
 
+        wait_asked = verdict == "wait"
         if verdict == "wait" and wait_directive:
-            parked = self._apply_wait_directive(wait_directive, reason, active_delegations=active_delegations)
+            parked = self._apply_wait_directive(wait_directive, reason, active_delegations=active_delegations,
+                                                background_processes=background_processes)
             if parked is not None:
+                state.reset_stuck()
+                state.wait_refused = False
                 return parked
+            verdict = state.last_verdict = "continue"
 
         # BLOCKED is NOT done: pause so the user sees the judge's reason and can re-scope or override,
         # instead of burning turns on an unachievable goal or waving it through as complete.
@@ -2512,7 +2630,12 @@ class GoalManager:
                 + _JUDGE_CONFIG_HINT.format(provider="openrouter", model="google/gemini-3-flash-preview"),
             )
 
-        stuck = self._track_stuck(state, last_response, reason, judged_ok=not (parse_failed or transport_failed))
+        parked = self._park_on_own_work(state, background_processes, active_delegations, reason)
+        if parked is not None:
+            return parked
+        state.wait_refused = wait_asked
+        state.off_step = extras.get("on_current_step") is False and state.current_step() is not None
+        stuck = self._track_stuck(state, last_response)
         if stuck is not None:
             return stuck
 
@@ -2533,13 +2656,34 @@ class GoalManager:
         if not s or s.status != "active":
             return None
         self._refresh_shared()
+        if self._escalating(s):
+            return self._idle_escalation_prompt(s)
+        notes = self._turn_notes(s)
         if self.continuation_style() != "classic":
-            return self._evidence_continuation_prompt(s)
+            return self._evidence_continuation_prompt(s) + notes
         plan = render_goal(s)
         if plan:  # classic text, with the plan shown after the goal line
             head, _sep, tail = self._classic_continuation_prompt(s).partition("\n\n")
-            return f"{head}\n\n{plan}\n\n{tail}"
-        return self._classic_continuation_prompt(s)
+            return f"{head}\n\n{plan}\n\n{tail}" + (f"\n\n{notes}" if notes else "")
+        return self._classic_continuation_prompt(s) + (f"\n\n{notes}" if notes else "")
+
+    def _turn_notes(self, s: GoalState) -> str:
+        """What the last turn's data says the next one must hear: it worked off the current step, or the
+        judge's wait was refused because nothing of the chat's own runs."""
+        out = ""
+        step = s.current_step()
+        if s.off_step and step is not None:
+            out += _EVIDENCE_OFF_STEP.format(step=step.id, text=_truncate(step.text, 300))
+        if s.wait_refused:
+            out += _EVIDENCE_WAIT_REFUSED
+        return out
+
+    def _idle_escalation_prompt(self, s: GoalState) -> str:
+        step = s.current_step()
+        target = (_IDLE_TARGET_STEP.format(step=step.id, text=_truncate(step.text, 400)) if step is not None
+                  else _IDLE_TARGET_NONE)
+        repeat = _IDLE_REPEAT_LINE.format(reply=s.last_idle_reply) if s.idle_repeated and s.last_idle_reply else ""
+        return IDLE_ESCALATION_TEMPLATE.format(count=s.idle_streak, repeat=repeat, target=target)
 
     def _classic_continuation_prompt(self, s: GoalState) -> str:
         # Contract first (it carries the verification surface); subgoals fold in as extra criteria.
