@@ -122,7 +122,8 @@ def parse_dump(raw: str) -> tuple[dict[int, str], dict[int, int], int]:
 
 def tree_work(session: Any) -> Optional[tuple[int, int]]:
     """``(cpu_ms, write_bytes)`` of a registry session's process tree where it runs; None when it cannot be
-    read (no pid, a platform without ``/proc``, a backend that did not answer): unknown is not progress."""
+    read (no pid, a platform without ``/proc``, a backend that did not answer): unknown is not progress.
+    Every unknown says why at INFO, so a job that is never seen to work can be told from one that does not."""
     pid = getattr(session, "pid", None)
     if not pid or getattr(session, "exited", False):
         return None
@@ -130,11 +131,20 @@ def tree_work(session: Any) -> Optional[tuple[int, int]]:
     try:
         if env is not None:
             reply = env.execute(_DUMP, cwd="/", timeout=10, rewrite_compound_background=False)
-            stats, writes, clk = parse_dump((reply or {}).get("output", ""))
-            return tree_work_from(stats, writes, int(pid), clk)
-        return _local_tree_work(int(pid))
+            raw = str((reply or {}).get("output", "") or "")
+            stats, writes, clk = parse_dump(raw)
+            work = tree_work_from(stats, writes, int(pid), clk)
+            if work is None:
+                logger.info("process tree work unknown for pid %s: it is not in the dump (%d processes, %d chars, "
+                            "returncode %s, starts %r)", pid, len(stats), len(raw), (reply or {}).get("returncode"),
+                            raw[:160])
+            return work
+        work = _local_tree_work(int(pid))
+        if work is None:
+            logger.info("process tree work unknown for pid %s: not in this host's /proc", pid)
+        return work
     except Exception as exc:  # health: allow BLE001 -- an unreadable job is unknown, never a reason to fail the scan
-        logger.debug("process tree work not read for %s: %s", pid, exc)
+        logger.info("process tree work unknown for pid %s: %s: %s", pid, type(exc).__name__, exc)
         return None
 
 

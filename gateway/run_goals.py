@@ -768,6 +768,10 @@ class GatewayGoalsMixin:
             prev, quiet, prev_work = (at_park, 0, None) if fresh else before[1:]
             busy = moved(prev_work, work)
             quiet = quiet + 1 if seen_now == prev and not busy else 0
+            logger.info(
+                "goal park look: session=%s job=%s cpu_ms=%s write_bytes=%s previous_cpu_ms=%s previous_write_bytes=%s "
+                "moved=%s output_or_files_changed=%s quiet_looks=%d",
+                sid, job, *(work or (None, None)), *(prev_work or (None, None)), busy, seen_now != prev, quiet)
             marks[sid] = (job, seen_now, quiet, work)
             if quiet < PARK_QUIET_LOOKS:
                 return False

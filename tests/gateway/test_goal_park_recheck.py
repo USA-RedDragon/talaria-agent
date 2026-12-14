@@ -42,7 +42,7 @@ class World:
         self.threads: list[int] = []
 
     def patches(self):
-        def work(_sid):
+        def work(_sid, _chat=""):
             self.threads.append(threading.get_ident())
             return self.work
 
@@ -238,3 +238,49 @@ def test_the_re_check_reads_nothing_on_the_event_loop(goal_env, world, monkeypat
     assert world.threads and loop_thread[0] not in world.threads
     assert steps.longest < 0.05, steps.longest
     assert len(runner.adapter.fifo) == 1
+
+
+def test_a_device_job_is_read_as_the_chat_that_owns_the_goal():
+    """t99 live check: the watcher has no session bound, so a device's environment answered from the pod's own
+    /proc (no such pid) and a busy job on the sandbox read as unknown, never as moving. The read is made as the
+    goal's chat, which is what lets the environment find the device."""
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from gateway.session_context import scoped_current_session_id, _SESSION_ID
+    from tools import process_tree_work as ptw
+    from tools.process_registry import process_registry
+
+    class ContextEnv:
+        """A device router: bound to the device only while the calling context names the chat."""
+
+        def __init__(self):
+            self.seen = []
+
+        def execute(self, command, cwd="", timeout=None, **_):
+            self.seen.append(_SESSION_ID.get())
+            if _SESSION_ID.get() != SID:
+                return {"output": "", "returncode": 0}   # the pod's own /proc, which has no such pid
+            done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30, check=False)
+            return {"output": done.stdout, "returncode": done.returncode}
+
+    proc = subprocess.Popen([sys.executable, "-c", "while True: pass"], start_new_session=True)
+    try:
+        env = ContextEnv()
+        job = SimpleNamespace(pid=proc.pid, exited=False, env_ref=env)
+        with patch.object(process_registry, "get", return_value=job):
+            assert goals._job_work(JOB) is None                      # no chat: unknown, as before
+            first = goals._job_work(JOB, SID)
+            time.sleep(1.2)
+            second = goals._job_work(JOB, SID)
+        assert first is not None and second is not None
+        assert ptw.moved(first, second), (first, second)
+        assert env.seen[-1] == SID
+        with scoped_current_session_id("outer"):
+            with patch.object(process_registry, "get", return_value=job):
+                goals._job_work(JOB, SID)
+            assert _SESSION_ID.get() == "outer"                      # the caller's binding is restored
+    finally:
+        proc.kill()
+        proc.wait()

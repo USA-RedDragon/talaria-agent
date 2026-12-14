@@ -1903,16 +1903,23 @@ def _own_job_outputs(session_id: str) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def _job_work(session_id: str) -> Optional[tuple[int, int]]:
-    """``(cpu_ms, write_bytes)`` of a background job's whole process tree, read where it runs; None = unknown."""
+def _job_work(session_id: str, chat_session_id: str = "") -> Optional[tuple[int, int]]:
+    """``(cpu_ms, write_bytes)`` of a background job's whole process tree, read where it runs; None = unknown.
+    The read runs as the chat that owns the goal: a job on a device or sandbox is reached through the
+    environment, which finds the device from the session bound in the calling context, and the gateway's
+    watcher runs under none (it would read the pod's own /proc for a pid that lives on the device)."""
     try:
+        from gateway.session_context import scoped_current_session_id
         from tools.process_registry import process_registry
         from tools.process_tree_work import tree_work
 
         session = process_registry.get(str(session_id))
-        return tree_work(session) if session is not None else None
+        if session is None:
+            return None
+        with scoped_current_session_id(chat_session_id or None):
+            return tree_work(session)
     except Exception as exc:
-        logger.debug("job %s work not read: %s", session_id, exc)
+        logger.info("job %s work not read: %s: %s", session_id, type(exc).__name__, exc)
         return None
 
 
@@ -2771,7 +2778,7 @@ class GoalManager:
         seen = (state.deleg_seen + [0, 0])[:2]
         now = (files, tuple(sorted((k, v) for k, v in jobs.items() if v)), done, every, finished)
         at_park = (0, tuple(sorted((k, v) for k, v in before.items() if v)), state.steps_done_seen, seen[0], seen[1])
-        return state.waiting_on_session, now, at_park, _job_work(state.waiting_on_session)
+        return state.waiting_on_session, now, at_park, _job_work(state.waiting_on_session, self.session_id)
 
     def _note_progress(self, state: GoalState, obs: dict[str, Any], *, ended_park: str = "") -> None:
         """Count a wait that ended with nothing changed; any progress clears the count."""
