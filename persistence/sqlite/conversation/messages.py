@@ -564,12 +564,13 @@ class SQLiteMessageRepository:
         return DisplayWindow(messages=_conversation(messages),
                              exact_from=None if exact_from is None else MessageId(exact_from))
 
-    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int],
-                       max_bytes: Optional[int]) -> Optional[LiveTail]:
+    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int], max_bytes: Optional[int],
+                       size_cap: int = 0) -> Optional[LiveTail]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            read = read_live_tail(holder, session_id, max_rows, max_bytes)
-        return None if read is None else LiveTail(messages=_conversation(read[0]), complete=read[1])
+            read = read_live_tail(holder, session_id, max_rows, max_bytes, size_cap)
+        return None if read is None else LiveTail(messages=_conversation(read[0]), complete=read[1],
+                                                  archive=read[2], live_bytes=read[3])
 
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
         holder = self._store.holder()

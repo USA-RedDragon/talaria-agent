@@ -128,52 +128,66 @@ def read_live_after(holder: StoreHolder, session_id: str, after_id: int, include
 
 
 # The live rows of one session newest first, in chunks, with their stored size (the characters of the text
-# columns: never more than the row's projected JSON).
+# columns) and the bytes every row's JSON holds beyond them (its keys and markers, at least this many).
 _TAIL_CHUNK = 400
-_TAIL_ROWS_SQL = (f"SELECT {_CONVERSATION_ROW_COLUMNS}, COALESCE(length(content), 0) + COALESCE(length(tool_calls), 0)"
-                  " + COALESCE(length(reasoning), 0) + COALESCE(length(reasoning_content), 0)"
-                  " + COALESCE(length(reasoning_details), 0) + COALESCE(length(display_metadata), 0) AS stored_size"
+_ROW_JSON_FLOOR = 60
+_STORED_SIZE = ("COALESCE(length(content), 0) + COALESCE(length(tool_calls), 0) + COALESCE(length(reasoning), 0)"
+                " + COALESCE(length(reasoning_content), 0) + COALESCE(length(reasoning_details), 0)"
+                " + COALESCE(length(display_metadata), 0)")
+_TAIL_ROWS_SQL = (f"SELECT {_CONVERSATION_ROW_COLUMNS}, {_STORED_SIZE} + {_ROW_JSON_FLOOR} AS stored_size"
                   " FROM messages WHERE session_id = ? AND active = 1 AND id < ? ORDER BY id DESC LIMIT ?")
+_OLDER_SIZES_SQL = (f"SELECT COALESCE(SUM(size), 0), COUNT(*), COALESCE(MIN(id), 0) FROM (SELECT id, {_STORED_SIZE}"
+                    f" + {_ROW_JSON_FLOOR} AS size FROM messages WHERE session_id = ? AND active = 1 AND id < ?"
+                    " ORDER BY id DESC LIMIT 5000)")
 _ANY_COMPACTED_SQL = "SELECT 1 FROM messages WHERE session_id = ? AND compacted = 1 LIMIT 1"
 
 
 def read_live_tail(holder: StoreHolder, session_id: str, max_rows: Optional[int], max_bytes: Optional[int],
-                   include_row_ids: bool = True) -> Optional[tuple[list[dict[str, Any]], bool]]:
-    """``(newest live messages, complete)``: enough of the newest live rows (by id) to cut a window of *max_rows*
-    rows and *max_bytes* of JSON from, plus a margin, read without the older ones; ``complete`` when they are
-    the whole transcript. None when the display read is not the live read (a compression lineage, or any
-    compaction-archived row: its display history holds rows the live read lacks), so the caller reads it whole.
-    The newest row is always read, however big, and a row's stored size never exceeds its JSON, so reading
-    until the stored sizes reach *max_bytes* reads at least what the window holds."""
-    if (max_rows is None and max_bytes is None) or len(_resume_lineage_ids(holder, session_id)) > 1:
+                   size_cap: int = 0) -> Optional[tuple[list[dict[str, Any]], bool, bool, int]]:
+    """``(newest live messages, complete, archive, live_bytes)``: enough of the newest live rows of *session_id*
+    (by id, as ``read_conversation`` reads them) to cut a window of *max_rows* rows and *max_bytes* of JSON from,
+    plus a margin, read without the older ones; ``complete`` when they are the whole live transcript. *archive*:
+    the display history may hold rows the live read lacks (the session has compaction-archived rows, or a
+    compression lineage). *live_bytes*: a lower bound of the JSON size of ALL the live rows, summed from stored
+    sizes only until it passes *size_cap* (then it is a lower bound still). None when no bound is given.
+    The newest row is always read, however big, and a row's stored size never exceeds its JSON."""
+    if max_rows is None and max_bytes is None:
         return None
+    archive = len(_resume_lineage_ids(holder, session_id)) > 1
     rows: list[Any] = []
+    state = {"held": 0, "total": 0}
 
     def read(conn):
-        if conn.execute(_ANY_COMPACTED_SQL, (session_id,)).fetchone() is not None:
-            return None
-        before, held = 1 << 62, 0
+        nonlocal archive
+        archive = archive or conn.execute(_ANY_COMPACTED_SQL, (session_id,)).fetchone() is not None
+        before = 1 << 62
         while True:
             # Never more rows than the row bound still needs (the byte bound may ask for more: next chunk).
             want = _TAIL_CHUNK if max_rows is None else max(1, min(_TAIL_CHUNK, max_rows + _TAIL_MARGIN - len(rows)))
             chunk = conn.execute(_TAIL_ROWS_SQL, (session_id, before, want)).fetchall()
             rows.extend(chunk)
+            state["total"] += sum(int(row["stored_size"]) for row in chunk)
             if len(chunk) < want:
                 return True
-            held += sum(int(row["stored_size"]) for row in chunk)
+            state["held"] += sum(int(row["stored_size"]) for row in chunk)
             before = chunk[-1]["id"]
             enough_rows = max_rows is not None and len(rows) >= max_rows + _TAIL_MARGIN
-            enough_bytes = max_bytes is not None and held >= max_bytes + _TAIL_MARGIN_BYTES
+            enough_bytes = max_bytes is not None and state["held"] >= max_bytes + _TAIL_MARGIN_BYTES
             if enough_rows or enough_bytes:
-                return False
+                break
+        while state["total"] <= size_cap:  # sizes only, no rows: does the whole live transcript pass the cap?
+            size, count, lowest = conn.execute(_OLDER_SIZES_SQL, (session_id, before)).fetchone()
+            if not count:
+                break
+            state["total"] += int(size)
+            before = lowest
+        return False
 
     complete = _in_one_read(holder, read)
-    if complete is None:
-        return None
     rows.reverse()
     messages = _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False,
-                                     repair_alternation=False, include_row_ids=include_row_ids)
-    return messages, complete
+                                     repair_alternation=False, include_row_ids=True)
+    return messages, complete, archive, state["total"]
 
 
 # Rows and bytes read past what the window needs: the window never opens on a tool result (it moves forward past

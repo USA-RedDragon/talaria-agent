@@ -474,14 +474,31 @@ def _read_history(store, target):
 
 
 def _read_tail(store, target, max_rows, max_bytes):
-    """``(newest live rows, revision, complete)`` of physical *target*, read on a worker thread for a tail-window
-    resume, or None when its display history is not just its live rows (a compression lineage, an archived row):
-    the whole lineage is read then. The revision is taken BEFORE the rows, as ``_read_history`` does."""
+    """``(newest live rows, revision, complete, strict)`` of physical *target*, read on a worker thread for a tail-window
+    resume, or None when the whole lineage must be read: the display history may hold archived rows (a compaction,
+    a lineage) that the byte budget would keep next to a live transcript this small. The revision is taken BEFORE
+    the rows, as ``_read_history`` does. When archived rows exist but cannot be shown (the resume is too large, or
+    the live rows alone pass ``RESUME_HISTORY_BYTES``: ``_fit_archive`` keeps none) the display IS the live rows;
+    *strict*: the whole read marks the first row ``archived_truncated`` even with no window, so only a cut window
+    (which marks its own first row) answers the same."""
+    from persistence.conversation.messages import ResumeTooLarge
+    from storage_limits import resolved_max_resume_messages
     revision = store.messages.conversation_revision(target)
-    tail = store.messages.read_live_tail(target, max_rows=max_rows, max_bytes=max_bytes)
+    tail = store.messages.read_live_tail(target, max_rows=max_rows, max_bytes=max_bytes,
+                                         size_cap=RESUME_HISTORY_BYTES)
     if tail is None:
         return None
-    return [row.as_openai_message() for row in tail.messages], revision, tail.complete
+    strict = False
+    if tail.archive:
+        try:
+            store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
+        except ResumeTooLarge:
+            pass
+        else:
+            if tail.live_bytes <= RESUME_HISTORY_BYTES:
+                return None
+            strict = True
+    return [row.as_openai_message() for row in tail.messages], revision, tail.complete, strict
 
 
 async def prepare_tail(authority, ref, max_rows, max_bytes):
@@ -510,13 +527,13 @@ def tail_history(authority, ref, prepared, max_rows, max_bytes):
     target = transcript_target(authority, ref, restore=False)
     if prepared[0] != target:
         raise HistoryMoved
-    live, revision, complete = prepared[1:]
+    live, revision, complete, strict = prepared[1:]
     rows, tail = _live_since(store, target, (live, revision, 0))
     total = revision.active_count + len(tail)
     out = _mark_handoffs([{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
                           for row in rows])
     window, windowed = tail_window(out, max_rows, max_bytes)
-    if not complete and not windowed:
+    if (not complete or strict) and not windowed:
         return None  # the read was too short to show the window starts inside it: the whole read answers
     return window, total, windowed
 

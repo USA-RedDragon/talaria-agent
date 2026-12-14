@@ -718,10 +718,13 @@ class ConversationRevision:
 
 @dataclass(frozen=True, slots=True)
 class LiveTail:
-    """The newest live rows of a session (``read_live_tail``), oldest first; ``complete``: they are every live row."""
+    """The newest live rows of a session (``read_live_tail``), oldest first; ``complete``: they are every live row;
+    ``archive`` and ``live_bytes`` as ``read_live_tail`` says."""
 
     messages: tuple[ConversationMessage, ...]
     complete: bool
+    archive: bool = False
+    live_bytes: int = 0
 
 
 class ResumeTooLarge(PersistenceError, ValueError):
@@ -1124,11 +1127,13 @@ class MessageRepository(Protocol):
         holds at least ``newest_bytes`` of stored content, without reading the older rows."""
         ...
 
-    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int],
-                       max_bytes: Optional[int]) -> Optional[LiveTail]:
-        """The newest live rows, with row ids, enough to cut a window of ``max_rows`` rows and ``max_bytes`` of JSON
-        from (a margin more), without reading the older ones; None when the display read is not the live read (a
-        compression lineage, a compaction-archived row), or no bound is given."""
+    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int], max_bytes: Optional[int],
+                       size_cap: int = 0) -> Optional[LiveTail]:
+        """The newest live rows of ``session_id`` (as ``read_conversation`` reads them, with row ids), enough to cut
+        a window of ``max_rows`` rows and ``max_bytes`` of JSON from (a margin more), without reading the older
+        ones. ``archive``: the display history may hold rows the live read lacks (compaction-archived rows or a
+        lineage); ``live_bytes``: a lower bound of the JSON size of all the live rows, summed from stored sizes only
+        until it passes ``size_cap``. None when no bound is given."""
         ...
 
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
