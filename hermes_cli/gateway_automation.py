@@ -151,7 +151,7 @@ class GatewayGoalManager(_Remote):
         """Barrier check (and lazy clear) where the barrier lives: the pid / process session is the
         gateway's. A state with no barrier answers locally, so the idle poll costs no round trip."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or not s.has_barrier():
             return False
         return bool(self._rpc("is_waiting"))
 

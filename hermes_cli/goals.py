@@ -62,9 +62,6 @@ DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
 # on concrete evidence instead of a vibe check.
 DEFAULT_GATE_TIMEOUT_SECONDS = 300
 DEFAULT_GATE_MAX_RETRIES = 3
-# Longest a pid/session wait barrier may hold the loop before judging resumes. Timed barriers
-# (``waiting_until``) carry their own deadline and are exempt.
-_MAX_BARRIER_WAIT_S = 30 * 60
 # Bounded tail of a failed gate's combined stdout/stderr fed back to the agent.
 _GATE_OUTPUT_TAIL_CHARS = 3000
 
@@ -646,9 +643,6 @@ class GoalState:
     off_step: bool = False
     # The judge asked to wait while nothing of the chat's own was running; the continuation says so.
     wait_refused: bool = False
-    # Process sessions whose barrier ran out (``_MAX_BARRIER_WAIT_S``): never auto-parked on again, so a
-    # forgotten server cannot hold the goal forever.
-    waited_out_sessions: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -689,7 +683,6 @@ class GoalState:
             idle_repeated=bool(data.get("idle_repeated")),
             off_step=bool(data.get("off_step")),
             wait_refused=bool(data.get("wait_refused")),
-            waited_out_sessions=[str(x) for x in (data.get("waited_out_sessions") or []) if x][-50:],
             **ints, **floats,
         )
 
@@ -731,6 +724,11 @@ class GoalState:
         self.idle_streak = 0
         self.last_idle_reply = ""
         self.idle_repeated = False
+
+    def has_barrier(self) -> bool:
+        """A wait barrier is set (it may already be satisfied; ``GoalManager.is_waiting`` checks)."""
+        return (self.waiting_on_pid is not None or self.waiting_on_session is not None or bool(self.waiting_until)
+                or self.waiting_on_delegations > 0)
 
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
@@ -1654,14 +1652,17 @@ def gather_background_processes(task_id: Optional[str] = None, *, owner_task_id:
     return running
 
 
-# A timed park on the chat's own live delegations: their results lift it at once (fewer live batches).
-_DELEGATION_PARK_S = 30 * 60
-
-
 def _running_own_processes(background_processes: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """The running entries of a ``gather_background_processes`` snapshot (already the chat's own)."""
     return [p for p in (background_processes or [])
             if isinstance(p, dict) and p.get("status") != "exited" and (p.get("pid") or p.get("session_id"))]
+
+
+def _bounded_process(p: dict[str, Any]) -> bool:
+    """A job that ends on its own, from the registry's data: started with ``notify_on_complete``, or one
+    the agent waited on (``process_manage`` wait or handoff with ``resume_on_exit``). A process started
+    without either (a server, a watcher) is not: it never parks the goal, so it can never hold it."""
+    return bool(p.get("notify_on_complete") or p.get("awaited"))
 
 
 def draft_contract(objective: str, *, timeout: Optional[float] = None) -> Optional[GoalContract]:
@@ -2351,18 +2352,27 @@ class GoalManager:
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or not s.has_barrier():
             return False
         s.clear_wait()
         self._save()
         return True
 
+    def wait_on_delegations(self, count: int, reason: str = "") -> GoalState:
+        """Park until fewer than ``count`` of this session's delegation batches are live (one reported).
+        No timer: a subagent's result is what lifts it."""
+        self._require_active()
+        count = int(count)
+        if count <= 0:
+            raise ValueError("count must be a positive integer")
+        return self._park(reason, waiting_on_delegations=count)
+
     def is_waiting(self) -> bool:
         """True iff a barrier is set AND not yet satisfied. A satisfied barrier is cleared here
-        (lazy auto-clear) so the next evaluation resumes normal judging. A pid/session barrier
-        also expires after ``_MAX_BARRIER_WAIT_S``: a watcher or poller that never exits would
-        otherwise park the goal indefinitely (one run sat 3 h 22 min on a poller that outlived
-        the work it was polling)."""
+        (lazy auto-clear) so the next evaluation resumes normal judging. No barrier has a time cap:
+        a forgotten server or watcher never parks the goal in the first place, because only a bounded
+        job (``notify_on_complete``, or one the agent waited on) is parked on automatically or on the
+        judge's word (``_bounded_process``)."""
         s = self._state
         if s is None:
             return False
@@ -2377,14 +2387,10 @@ class GoalManager:
                 live = count_active_delegations(self.session_id)
                 if live < s.waiting_on_delegations:
                     still = False
+        elif s.waiting_on_delegations > 0:
+            still = count_active_delegations(self.session_id) >= s.waiting_on_delegations
         else:
             return False
-        if still and s.waiting_since and s.waiting_until == 0.0 and time.time() - s.waiting_since > _MAX_BARRIER_WAIT_S:
-            logger.info("goal %s: wait barrier on %s exceeded %ds; resuming judging",
-                        self.session_id, s.waiting_on_session or s.waiting_on_pid, _MAX_BARRIER_WAIT_S)
-            if s.waiting_on_session and s.waiting_on_session not in s.waited_out_sessions:
-                s.waited_out_sessions = [*s.waited_out_sessions, s.waiting_on_session][-50:]
-            still = False
         if not still:
             self.stop_waiting()
         return still
@@ -2396,8 +2402,10 @@ class GoalManager:
             tgt = f"session {state.waiting_on_session}"
         elif state.waiting_on_pid is not None:
             tgt = f"pid {state.waiting_on_pid}"
-        else:
+        elif state.waiting_until:
             tgt = f"{max(0, int(state.waiting_until - time.time()))}s remaining"
+        else:
+            tgt = "your subagents"
         reason = state.waiting_reason or tgt
         return _decision("active", False, None, "waiting", reason, f"⏳ Goal parked — waiting on {tgt}: {reason}")
 
@@ -2411,29 +2419,27 @@ class GoalManager:
         registry observes it wherever it runs. A device process's pid is not a pid on this host, so the old
         local liveness check refused every such wait (relift: four WAITs on its running probe runner were
         turned into continuations, then the repeated reason paused the goal as stuck)."""
-        if wait_directive.get("pid") and not wait_directive.get("session_id"):
+        own = _running_own_processes(background_processes)
+        target = None
+        if wait_directive.get("session_id"):
+            target = next((p for p in own if str(p.get("session_id") or "") == str(wait_directive["session_id"])), None)
+        elif wait_directive.get("pid"):
             pid = int(wait_directive["pid"])
-            owned = next((p for p in _running_own_processes(background_processes)
-                          if int(p.get("pid") or 0) == pid and p.get("session_id")), None)
-            if owned is not None:
-                wait_directive = {"session_id": str(owned["session_id"])}
-        if wait_directive.get("seconds") and not _running_own_processes(background_processes) and active_delegations <= 0:
+            target = next((p for p in own if int(p.get("pid") or 0) == pid and p.get("session_id")), None)
+        if wait_directive.get("session_id") or wait_directive.get("pid"):
+            # Only a bounded job of the chat's own parks the goal; a server or watcher it started without
+            # notify (or a pid it does not own) never does, whatever the judge says.
+            if target is None or not _bounded_process(target):
+                logger.info("goal judge: wait on %s refused for %s; not a bounded job of its own",
+                            wait_directive, self.session_id)
+                return None
+            wait_directive = {"session_id": str(target["session_id"])}
+        if wait_directive.get("seconds") and not any(_bounded_process(p) for p in own) and active_delegations <= 0:
             # Nothing of the chat's own is running: a timed wait would only idle the goal.
             logger.info("goal judge: timed wait refused for %s; nothing of its own is running", self.session_id)
             return None
         if wait_directive.get("session_id"):
             tgt = f"session {self.wait_on_session(str(wait_directive['session_id']), reason=reason).waiting_on_session}"
-        elif wait_directive.get("pid"):
-            pid = int(wait_directive["pid"])
-            try:
-                tgt = f"pid {self.wait_on(pid, reason=reason).waiting_on_pid}"
-            except ValueError:
-                # A remote or already-exited pid is a barrier this host can never observe lifting
-                # (#110826): the judge sees the same pid next turn and would re-park forever.
-                # Catching wait_on's own liveness check (rather than probing first) closes the
-                # window where the pid exits between a pre-check and the park.
-                logger.info("goal judge: wait_on_pid %s is not alive on this host; continuing", pid)
-                return None
         else:
             self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason, on_delegations=active_delegations)
             tgt = f"{wait_directive['seconds']}s"
@@ -2484,13 +2490,12 @@ class GoalManager:
 
     def _park_on_own_work(self, state: GoalState, background_processes: Optional[list[dict[str, Any]]],
                           active_delegations: int, reason: str) -> Optional[dict[str, Any]]:
-        """Park the goal while the chat's own work runs: a background process it registered (the
-        newest one not already waited out) or its live delegations. Data, not the judge's call: while
+        """Park the goal while the chat's own bounded work runs: the newest background job it started with
+        ``notify_on_complete`` or waited on (``_bounded_process``), or its live delegations. No time cap. Data, not the judge's call: while
         that work runs a continuation can only produce a status reply, and the process registry or the
         delegation count lifts the barrier the moment the work ends or reports. ``None`` = nothing runs."""
         candidates = [p for p in _running_own_processes(background_processes)
-                      if p.get("session_id") and str(p["session_id"]) not in state.waited_out_sessions
-                      and not p.get("watch_hit")]
+                      if p.get("session_id") and _bounded_process(p) and not p.get("watch_hit")]
         candidates.sort(key=lambda p: float(p.get("started_at_unix") or 0.0), reverse=True)
         if candidates:
             proc = candidates[0]
@@ -2500,7 +2505,7 @@ class GoalManager:
             tgt = f"session {proc['session_id']}"
         elif active_delegations > 0:
             why = f"{active_delegations} subagent batch(es) of yours are running"
-            self.wait_for_seconds(_DELEGATION_PARK_S, reason=why, on_delegations=active_delegations)
+            self.wait_on_delegations(active_delegations, reason=why)
             tgt = "your subagents"
         else:
             return None

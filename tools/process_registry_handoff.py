@@ -61,6 +61,7 @@ def _watch_process(session_id: str, args: dict, task_id: str, child: Any) -> dic
     if session is None or session.exited or session.owner_task_id != task_id:
         return {"error": f"cannot watch {session_id}: not a running process you own (already exited? read its result "
                          "with poll/log instead)."}
+    session.awaited = True   # handed off to wait for its exit: a bounded job
     entry = watch(child, session, str(args.get("data") or "").strip(), _get_max_wait_hours())
     if entry.get("error"):
         return entry

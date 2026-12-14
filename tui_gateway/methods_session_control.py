@@ -92,6 +92,8 @@ def _extract_wait_barrier(state) -> dict | None:
         return {"type": "session", "target": state.waiting_on_session, "reason": reason}
     if state.waiting_on_pid is not None:
         return {"type": "pid", "target": state.waiting_on_pid, "reason": reason}
+    if state.waiting_on_delegations > 0:
+        return {"type": "delegations", "target": state.waiting_on_delegations, "reason": reason}
     return None
 
 

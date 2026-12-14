@@ -8,6 +8,8 @@ then paused the goal as stuck because the judge's (correct) reason repeated thre
 
 from __future__ import annotations
 
+import time as _time
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -16,7 +18,23 @@ from hermes_cli import goals
 
 SID = "sid-running-work"
 RUNNER = {"pid": 2562069, "session_id": "proc_ceil", "command": "bash pf/ceil.sh", "status": "running",
-          "started_at_unix": 1000.0, "uptime_seconds": 300}
+          "started_at_unix": 1000.0, "uptime_seconds": 300, "notify_on_complete": True}
+# A process the agent started without notify_on_complete and never waited on: a server or watcher.
+SERVER = {"pid": 4242, "session_id": "proc_server", "command": "npm run dev", "status": "running",
+          "started_at_unix": 900.0, "uptime_seconds": 9000}
+
+
+class _Clock:
+    """``time`` for goals.py with a fixed wall clock (simulated hours); everything else is real."""
+
+    def __init__(self, now):
+        self._now = now
+
+    def time(self):
+        return self._now
+
+    def __getattr__(self, name):
+        return getattr(_time, name)
 
 
 @pytest.fixture
@@ -33,9 +51,10 @@ def hermes_home(tmp_path, monkeypatch):
 
 
 def _turn(mgr, reply, *, tools, verdict="continue", reason="ceilings.txt is not written yet", extras=None,
-          bg=None, delegations=0, session_running=True):
+          bg=None, delegations=0, session_running=True, now=None):
     judged = (verdict, reason, False, extras, False)
-    with patch.object(goals, "judge_goal", return_value=judged) as judge, \
+    clock = patch.object(goals, "time", _Clock(now)) if now is not None else nullcontext()
+    with clock, patch.object(goals, "judge_goal", return_value=judged) as judge, \
             patch.object(goals, "_turn_used_tools", return_value=tools), \
             patch.object(goals, "_pid_alive", return_value=False), \
             patch.object(goals, "_session_waiting", return_value=session_running), \
@@ -103,6 +122,56 @@ def test_same_judge_reason_with_tool_calls_never_pauses(hermes_home):
     for i in range(6):
         assert _turn(mgr, f"edited file {i}", tools=True)["should_continue"]
     assert mgr.state.status == "active"
+
+
+def test_notify_job_running_three_hours_stays_parked_and_resumes_on_exit(hermes_home):
+    """No time cap: a bounded job (notify_on_complete) parks the goal for as long as it runs."""
+    mgr = goals.GoalManager(SID)
+    mgr.set("close the frame gap")
+    start = 1_000_000.0
+    first = _turn(mgr, "Started the probe runner.", tools=True, bg=[RUNNER], now=start)
+    assert not first["should_continue"] and mgr.state.waiting_on_session == "proc_ceil"
+    turns = mgr.state.turns_used
+    for minute in range(5, 181, 5):   # a goal check every 5 simulated minutes for 3 hours
+        d = _turn(mgr, "Probe runs still waiting for a quiet PC.", tools=False, bg=[RUNNER], now=start + minute * 60)
+        assert not d["should_continue"] and d["continuation_prompt"] is None, (minute, d)
+        assert d["verdict"] == "waiting" and not d["_judged"], minute
+    assert mgr.state.status == "active" and mgr.state.turns_used == turns
+    assert mgr.state.idle_streak == 0 and mgr.state.waiting_on_session == "proc_ceil"
+    done = _turn(mgr, "ceilings.txt written.", tools=True, bg=[], session_running=False, now=start + 181 * 60)
+    assert done["should_continue"] and done["_judged"] and mgr.state.waiting_on_session is None
+
+
+def test_process_the_agent_waited_on_parks_like_a_notify_job(hermes_home):
+    mgr = goals.GoalManager(SID)
+    mgr.set("close the frame gap")
+    awaited = {**SERVER, "session_id": "proc_build", "command": "make all", "awaited": True}
+    d = _turn(mgr, "Building.", tools=True, bg=[awaited])
+    assert not d["should_continue"] and mgr.state.waiting_on_session == "proc_build"
+
+
+def test_server_without_notify_never_parks(hermes_home):
+    mgr = goals.GoalManager(SID)
+    mgr.set("close the frame gap")
+    for i in range(4):
+        d = _turn(mgr, f"edited file {i}", tools=True, bg=[SERVER])
+        assert d["should_continue"] and mgr.state.waiting_on_session is None, d
+    # The judge's wait on the server (by session or pid) is refused too.
+    for extras in ({"session_id": "proc_server"}, {"pid": 4242}):
+        d = _turn(mgr, "waiting on the dev server", tools=True, verdict="wait", reason="dev server", extras=extras,
+                  bg=[SERVER])
+        assert d["should_continue"] and mgr.state.waiting_on_session is None, (extras, d)
+        assert mgr.state.waiting_on_pid is None
+
+
+def test_delegation_park_has_no_timer(hermes_home):
+    mgr = goals.GoalManager(SID)
+    mgr.set("close the frame gap")
+    start = 2_000_000.0
+    assert not _turn(mgr, "Dispatched two lanes.", tools=True, delegations=2, now=start)["should_continue"]
+    assert mgr.state.waiting_until == 0.0 and mgr.state.waiting_on_delegations == 2
+    late = _turn(mgr, "Still waiting on the lanes.", tools=False, delegations=2, now=start + 5 * 3600)
+    assert not late["should_continue"] and not late["_judged"]
 
 
 # --- the judge's wait is checked against data ---------------------------------------------------

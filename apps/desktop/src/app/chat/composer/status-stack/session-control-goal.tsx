@@ -585,6 +585,7 @@ export const SessionControlGoalSection = memo(function SessionControlGoalSection
                     ctrl.waitUntil(new Date(goal.wait_barrier.until_at * 1000).toLocaleTimeString())}
                   {goal.wait_barrier.type === 'session' && ctrl.waitSession(goal.wait_barrier.target)}
                   {goal.wait_barrier.type === 'pid' && ctrl.waitPid(goal.wait_barrier.target)}
+                  {goal.wait_barrier.type === 'delegations' && ctrl.waitDelegations(goal.wait_barrier.target)}
                   {goal.wait_barrier.reason && (
                     <div className="italic text-muted-foreground/80 mt-0.5">{goal.wait_barrier.reason}</div>
                   )}

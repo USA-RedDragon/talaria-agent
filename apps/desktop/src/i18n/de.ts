@@ -4081,6 +4081,7 @@ export const deOverrides = {
       waitUntil: target => `Warten bis ${target}`,
       waitSession: target => `Warten auf Session ${target}`,
       waitPid: pid => `Warten auf Prozess ${pid}`,
+      waitDelegations: count => `Warten auf ${count} Subagent-Batch(es)`,
       qualityGatesTitle: 'Quality Gates',
       gateCommand: 'Befehl',
       gateAttempts: (attempts, max) => `${attempts}/${max} Versuche`,

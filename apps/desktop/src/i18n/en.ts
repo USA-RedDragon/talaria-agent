@@ -3645,6 +3645,7 @@ export const en: Translations = {
       waitUntil: target => `Waiting until ${target}`,
       waitSession: target => `Waiting on session ${target}`,
       waitPid: pid => `Waiting on process ${pid}`,
+      waitDelegations: count => `Waiting on ${count} subagent batch(es)`,
       qualityGatesTitle: 'Quality gates',
       gateCommand: 'Command',
       gateAttempts: (attempts, max) => `${attempts}/${max} attempts`,

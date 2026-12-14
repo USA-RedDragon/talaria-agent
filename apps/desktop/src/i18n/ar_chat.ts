@@ -249,6 +249,7 @@ export const arChat = {
       waitUntil: target => `في الانتظار حتى ${target}`,
       waitSession: target => `في انتظار الجلسة ${target}`,
       waitPid: pid => `في انتظار العملية ${pid}`,
+      waitDelegations: count => `في انتظار ${count} من دفعات الوكلاء الفرعيين`,
       qualityGatesTitle: 'بوابات الجودة',
       gateCommand: 'الأمر',
       gateAttempts: (attempts, max) => `${attempts}/${max} محاولات`,

@@ -653,6 +653,8 @@ class ProcessSession:
     # session was closed at a user boundary (/new) instead of injecting into the NEW one.
     parent_session_id: str = ""
     notify_on_complete: bool = False            # Queue agent notification on exit
+    awaited: bool = False                       # the agent waited on it (process_manage wait / resume_on_exit
+                                                # handoff): a bounded job a /goal parks on (hermes_cli.goals)
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
@@ -765,7 +767,8 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log", "backend", "reattach", "kept_from_child", "handoff_note")
+    "heartbeat_seconds", "persist_on_release", "output_log", "backend", "reattach", "kept_from_child", "handoff_note",
+    "awaited")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else {} if f.name == "reattach" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -2327,6 +2330,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        session.awaited = True   # the agent treats it as a bounded job: a /goal parks on it until it exits
         # Held by the tool call that waits on it (a per-turn restart relays it once the wait returns).
         self.note_sync_wait(session_id, 1)
         try:
@@ -2702,6 +2706,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 entry.update(watch_patterns=list(s.watch_patterns), watch_hit=s._watch_hits > 0)
             if s.notify_on_complete:
                 entry["notify_on_complete"] = True
+            if s.awaited:
+                entry["awaited"] = True
             if s.persist_on_release:
                 entry["persist_on_release"] = True
             if s.exited:

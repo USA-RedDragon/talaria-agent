@@ -3129,6 +3129,7 @@ export interface Translations extends NoticeTranslations {
       waitUntil: (target: string) => string
       waitSession: (target: string) => string
       waitPid: (pid: number) => string
+      waitDelegations: (count: number) => string
       qualityGatesTitle: string
       gateCommand: string
       gateAttempts: (attempts: number, max: number) => string

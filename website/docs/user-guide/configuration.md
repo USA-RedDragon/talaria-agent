@@ -1509,7 +1509,7 @@ goals:
   continuation_style: evidence  # evidence (ask about the last result, wait on running work) or classic
 ```
 
-`max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: more than that many turns in a row called no tool while nothing of the agent's own was running, even after escalated continuations. Running background processes and subagents park the goal instead. See [Goals](./features/goals.md) for the full feature.
+`max_turns: 0` (default) puts no cap on a goal; a positive value caps how many turns it can drive before Hermes auto-pauses it and asks the user to `/goal resume`. `stuck_turns` pauses a goal that makes no progress: more than that many turns in a row called no tool while nothing of the agent's own was running, even after escalated continuations. Bounded background jobs (`notify_on_complete`, or waited on) and running subagents park the goal instead, with no time limit; a server started without notify never does. See [Goals](./features/goals.md) for the full feature.
 
 ### API Timeouts
 

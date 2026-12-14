@@ -2606,6 +2606,7 @@ export const jaOverrides = {
       waitUntil: target => `${target} まで待機`,
       waitSession: target => `セッション ${target} を待機中`,
       waitPid: pid => `プロセス ${pid} を待機中`,
+      waitDelegations: count => `サブエージェント ${count} 件を待機中`,
       qualityGatesTitle: '品質ゲート',
       gateCommand: 'コマンド',
       gateAttempts: (attempts, max) => `試行 ${attempts}/${max}`,

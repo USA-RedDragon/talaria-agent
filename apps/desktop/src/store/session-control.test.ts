@@ -109,6 +109,13 @@ describe('session-control store', () => {
     expect(parsed!.goal!.wait_barrier).toEqual({ reason: 'waiting for deploy', type: 'until', until_at: 1_700_000_200 })
   })
 
+  it('parses a goal parked on its running subagents', () => {
+    const barrier = { reason: '2 subagent batch(es) of yours are running', target: 2, type: 'delegations' }
+    const parsed = parseSessionControlSnapshot({ ...FULL_SNAPSHOT, goal: { ...FULL_SNAPSHOT.goal!, wait_barrier: barrier } })
+
+    expect(parsed!.goal!.wait_barrier).toEqual(barrier)
+  })
+
   it.each([
     ['unknown goal status', { ...FULL_SNAPSHOT, goal: { ...FULL_SNAPSHOT.goal!, status: 'waiting' } }],
     ['non-finite top-level timestamp', { ...FULL_SNAPSHOT, updated_at: Number.NaN }],
@@ -123,6 +130,13 @@ describe('session-control store', () => {
     [
       'wait target that does not match its discriminator',
       { ...FULL_SNAPSHOT, goal: { ...FULL_SNAPSHOT.goal!, wait_barrier: { reason: 'pid', target: '7', type: 'pid' } } }
+    ],
+    [
+      'subagent count that is not an integer',
+      {
+        ...FULL_SNAPSHOT,
+        goal: { ...FULL_SNAPSHOT.goal!, wait_barrier: { reason: 'lanes', target: 'two', type: 'delegations' } }
+      }
     ],
     ['unknown loop mode', { ...FULL_SNAPSHOT, loop: { ...FULL_SNAPSHOT.loop!, mode: 'fixed' } }],
     ['malformed heartbeat', { ...FULL_SNAPSHOT, heartbeat: { ...FULL_SNAPSHOT.heartbeat!, fire_count: 'five' } }],

@@ -455,21 +455,20 @@ class TestWaitBarrier:
             proc.terminate()
             proc.wait(timeout=10)
 
-    def test_barrier_on_a_process_that_never_exits_expires(self, hermes_home):
-        """A poller that outlives the work parked one run for 3h22m; a live barrier ages out."""
-        from hermes_cli import goals
+    def test_barrier_on_a_live_process_has_no_time_cap(self, hermes_home):
+        """No timer lifts a barrier: a forgotten server is kept out by never parking on it (only bounded
+        jobs park the goal; see test_goal_running_work_and_idle), not by a cap that also cut real jobs."""
         from hermes_cli.goals import GoalManager
 
         proc = self._spawn_sleeper()
         try:
-            mgr = GoalManager(session_id="wb-expire")
+            mgr = GoalManager(session_id="wb-nocap")
             mgr.set("g")
-            mgr.wait_on(proc.pid, reason="poller")
-            assert mgr.is_waiting() is True
-            mgr.state.waiting_since = time.time() - goals._MAX_BARRIER_WAIT_S - 1
+            mgr.wait_on(proc.pid, reason="long job")
+            mgr.state.waiting_since = time.time() - 6 * 3600
             mgr._save()
-            assert mgr.is_waiting() is False
-            assert mgr.state.waiting_on_pid is None
+            assert mgr.is_waiting() is True
+            assert mgr.state.waiting_on_pid == proc.pid
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -557,27 +556,28 @@ class TestJudgeDrivenWait:
         try:
             mgr = GoalManager(session_id="jw-pid", default_max_turns=10)
             mgr.set("ship the PR")
-            # Judge sees the running process and says wait-on-pid.
+            # Judge sees the running bounded job (started with notify) and says wait-on-pid: the goal
+            # parks on the job's registry session, which observes it wherever it runs.
             with patch.object(
                 goals, "judge_goal",
                 return_value=("wait", "CI watcher still running", False, {"pid": proc.pid}, False),
-            ):
+            ), patch.object(goals, "_session_waiting", return_value=True):
                 decision = mgr.evaluate_after_turn(
                     "Pushed the PR, watching CI.",
                     background_processes=[{
-                        "pid": proc.pid, "command": "wait_for_pr_green.sh",
-                        "status": "running", "uptime_seconds": 12,
+                        "pid": proc.pid, "session_id": "proc_ci", "command": "wait_for_pr_green.sh",
+                        "status": "running", "uptime_seconds": 12, "notify_on_complete": True,
                     }],
                 )
-            assert decision["verdict"] == "wait"
-            assert decision["should_continue"] is False
-            assert decision["continuation_prompt"] is None
-            assert mgr.state.waiting_on_pid == proc.pid
-            assert mgr.is_waiting() is True
+                assert decision["verdict"] == "wait"
+                assert decision["should_continue"] is False
+                assert decision["continuation_prompt"] is None
+                assert mgr.state.waiting_on_session == "proc_ci"
+                assert mgr.is_waiting() is True
 
             # Next turn while still parked: judge must NOT be called again.
             judge = MagicMock()
-            with patch.object(goals, "judge_goal", judge):
+            with patch.object(goals, "judge_goal", judge), patch.object(goals, "_session_waiting", return_value=True):
                 d2 = mgr.evaluate_after_turn("still going")
             judge.assert_not_called()
             assert d2["verdict"] == "waiting"

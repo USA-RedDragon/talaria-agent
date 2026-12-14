@@ -32,6 +32,7 @@ export type SessionControlWaitBarrier =
   | { reason: string; type: 'until'; until_at: number }
   | { reason: string; target: string; type: 'session' }
   | { reason: string; target: number; type: 'pid' }
+  | { reason: string; target: number; type: 'delegations' }
 
 export interface SessionControlGoal {
   contract: SessionControlGoalContract
@@ -264,6 +265,18 @@ function parseWaitBarrier(value: unknown): SessionControlWaitBarrier | null {
     }
 
     return { reason: value.reason, target: value.target, type: 'pid' }
+  }
+
+  if (value.type === 'delegations') {
+    if (
+      !hasExactFields(value, ['type', 'target', 'reason']) ||
+      !isInteger(value.target) ||
+      typeof value.reason !== 'string'
+    ) {
+      return null
+    }
+
+    return { reason: value.reason, target: value.target, type: 'delegations' }
   }
 
   return null

@@ -4070,6 +4070,7 @@ export const esOverrides = {
       waitUntil: (target: string) => `Esperando hasta ${target}`,
       waitSession: (target: string) => `Esperando a la sesión ${target}`,
       waitPid: (pid: number) => `Esperando al proceso ${pid}`,
+      waitDelegations: (count: number) => `Esperando a ${count} lote(s) de subagentes`,
       qualityGatesTitle: 'Controles de calidad',
       gateCommand: 'Comando',
       gateAttempts: (attempts: number, max: number) => `${attempts}/${max} intentos`,

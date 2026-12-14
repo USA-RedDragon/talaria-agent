@@ -3534,6 +3534,7 @@ export const zhOverrides = {
       waitUntil: target => `等待至 ${target}`,
       waitSession: target => `等待会话 ${target}`,
       waitPid: pid => `等待进程 ${pid}`,
+      waitDelegations: count => `等待 ${count} 个子代理批次`,
       qualityGatesTitle: '质量关卡',
       gateCommand: '命令',
       gateAttempts: (attempts, max) => `尝试 ${attempts}/${max}`,

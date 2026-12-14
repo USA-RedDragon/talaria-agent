@@ -4091,6 +4091,7 @@ export const frOverrides = {
       waitUntil: target => `En attente jusqu'à ${target}`,
       waitSession: target => `En attente de la session ${target}`,
       waitPid: pid => `En attente du processus ${pid}`,
+      waitDelegations: count => `En attente de ${count} lot(s) de sous-agents`,
       qualityGatesTitle: 'Contrôles qualité',
       gateCommand: 'Commande',
       gateAttempts: (attempts, max) => `${attempts}/${max} tentatives`,
