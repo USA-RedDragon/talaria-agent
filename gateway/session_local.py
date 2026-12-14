@@ -435,6 +435,13 @@ def publish_local_policy(authority, session_id, *, evict=True):
         authority.runner._evict_cached_agent(live.route)
 
 
+def _agentless_model(authority, session_id, policy):
+    """The model of a session with no built agent: one swapped mid-turn whose commit still waits for the turn
+    boundary, else what its policy says it will run."""
+    from gateway.session_live_switch import live_applied_model
+    return live_applied_model(authority, session_id) or _lazy_model(authority, policy)
+
+
 def _lazy_model(authority, policy):
     """The model a not-yet-built session will run: with no provider pinned, the free tier's agent
     build pins ``nous/welcome`` (``pin_model_for_route``), so the configured default is not it."""
@@ -539,7 +546,7 @@ def local_session_info(authority, ref):
         source = policy.source if policy else live.source.platform.value
     info = {'source': source,
             'model': (getattr(agent, 'model', policy.current_model(authority) if policy else None) if agent is not None
-                      else _lazy_model(authority, policy)),
+                      else _agentless_model(authority, ref.session_id, policy)),
             'lazy': agent is None,
             'profile_id': authority.profile_id, 'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
             # Main's TUI labels a named profile's composer (``alpha ❯``) from this field.

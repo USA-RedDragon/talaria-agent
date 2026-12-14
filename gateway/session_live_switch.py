@@ -89,6 +89,19 @@ async def settle_busy_pick(authority, actor, ref, live, params, asked_before):
                             pick={**pick, 'approved': approval})
 
 
+def live_applied_model(authority, session_id):
+    """The model a running turn's agent was swapped to whose durable commit still waits for the turn boundary,
+    else None. The agent that holds it can be gone (a resume's policy refresh evicts it) before the commit
+    lands; until then the stored policy still names the old model, so a reader with no agent asks here."""
+    from gateway.session_persistence import authority_persistence
+    try:
+        stored = authority_persistence(authority).runtime.deferred_pick(session_id)
+    except Exception:
+        logger.debug('live-applied pick of %s unreadable', session_id, exc_info=True)
+        return None
+    return None if stored is None else stored.pick.get('live_applied') or None
+
+
 def live_switch_hook(authority, session_id):
     """The callable the turn loop runs before every model request: swap the running agent to an approved
     deferred pick. Runs on the agent thread; every failure keeps the current model and the turn going."""
