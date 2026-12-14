@@ -136,7 +136,8 @@ def _leftovers_notice(agent) -> Optional[str]:
         record = created_paths.load(created_paths.chat_key(agent))
         names = record.get("names") or {}
         inner = created_paths.inner_items(agent, record, items, created_paths.agent_run(agent))
-        return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count, inner=inner)
+        return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count, inner=inner,
+                                         sudo_roots=[created_paths.device_home(agent)])
     except Exception:
         logger.debug("leftovers check failed", exc_info=True)
         return None

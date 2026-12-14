@@ -170,8 +170,8 @@ def test_a_keep_a_day_old_is_listed_again_at_the_next_final_answer(home):
     cp.decide(root, [str(h)], "hand_over", "the user may want it")
     cp.decide(root, [str(u)], "keep", "the build output")
     data = cp.load("chat-1")
-    for e in data["entries"]:
-        e["decision"]["time"] = time.time() - 25 * 3600
+    for e in data["entries"]:  # made in an earlier session: a keep of this session never goes stale
+        e["decision"]["time"], e["decision"]["session"] = time.time() - 25 * 3600, "an-earlier-session"
     cp._save("chat-1", data)
     cp.user_mark("chat-1", [str(u)], kept=True)
     assert [e["path"] for e in cp.pending(root)] == [str(d)]

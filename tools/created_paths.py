@@ -54,6 +54,14 @@ _DECISIONS = ("keep", "hand_over")
 VOLUME_PREFIX = "docker-volume:"
 _LOCK = threading.RLock()
 _SAFE_KEY = re.compile(r"[^A-Za-z0-9_.-]")
+# Kernel filesystems: nothing on them is a file anyone made or can remove. The mount points below exist on every
+# Linux; the rest is told from the machine's mount table by file system type, never by path text alone.
+_KERNEL_MOUNTS = ("/proc", "/sys", "/dev")
+_PSEUDO_TYPES = frozenset({
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "mqueue",
+    "pstore", "bpf", "configfs", "fusectl", "binfmt_misc", "autofs", "hugetlbfs", "selinuxfs", "efivarfs",
+    "rpc_pipefs", "nsfs", "overlay-proc", "fuse.portal", "fuse.gvfsd-fuse"})
+_RAM_TYPES = frozenset({"tmpfs", "ramfs"})
 _PROTECTED = frozenset({"/", "/home", "/root", "/tmp", "/var", "/usr", "/etc", "/opt", "/srv", "/mnt", "/media"})
 
 Run = Callable[[str], tuple[int, str]]
@@ -146,6 +154,49 @@ def load(key: str) -> dict:
     return data
 
 
+def _mount_table() -> str:
+    try:
+        return Path("/proc/self/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _mounts(table: str) -> list[tuple[str, str]]:
+    out = []
+    for line in table.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            out.append((parts[1].replace("\\040", " "), parts[2]))
+    return out
+
+
+def is_pseudo_path(path: str, table: Optional[str] = None) -> bool:
+    """The path is, or is inside, a kernel filesystem mount (procfs, sysfs, devtmpfs, cgroups, ...; a tmpfs only
+    under /run, /dev, /sys, /proc): never a leftover and never deletable. Told from the mount table's file system
+    types (this machine's by default); the kernel's own mount points count even when the table is unknown."""
+    if not isinstance(path, str) or not posixpath.isabs(path):
+        return False
+    path = posixpath.normpath(path)
+    if any(_within(path, m) for m in _KERNEL_MOUNTS):
+        return True
+    for point, fstype in _mounts(_mount_table() if table is None else table):
+        if not _within(path, point):
+            continue
+        if fstype in _PSEUDO_TYPES or fstype in _RAM_TYPES and any(_within(point, k) for k in (*_KERNEL_MOUNTS, "/run")):
+            return True
+    return False
+
+
+def _sudo_ok(path: Any, roots: Iterable[str]) -> bool:
+    """``sudo rm -rf`` is offered only for a path strictly inside the user's home or the chat's folder, never
+    for a mount point, a system path or anything outside those."""
+    if not isinstance(path, str) or not posixpath.isabs(path) or is_pseudo_path(path):
+        return False
+    path = posixpath.normpath(path)
+    return any(isinstance(r, str) and posixpath.isabs(r) and path != posixpath.normpath(r)
+               and _within(path, posixpath.normpath(r)) and posixpath.normpath(r) not in _PROTECTED for r in roots)
+
+
 def _ancestors(path: str) -> list[str]:
     out = []
     while True:
@@ -189,8 +240,12 @@ def _legacy_source(e: dict) -> str:
 def _proven_entries(entries: list) -> tuple[list[dict], int]:
     """The entries with evidence (each with its ``source``), and how many were dropped."""
     out, dropped = [], 0
+    table = _mount_table()
     for e in entries:
         if not isinstance(e, dict):
+            dropped += 1
+            continue
+        if is_pseudo_path(e.get("path"), table):  # a kernel mount a sandbox's own root made: never a leftover
             dropped += 1
             continue
         if e.get("source") not in SOURCES:
@@ -263,6 +318,8 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             if not _valid_path(path):
                 continue
             path = posixpath.normpath(path)
+            if is_pseudo_path(path):
+                continue
             if any(_within(path, p) for p, e in index.items() if p != path and e.get("exists", True)):
                 continue
             gone = isinstance(item, dict) and item.get("gone") is True
@@ -553,7 +610,7 @@ def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
     return [e for e in data["entries"] if isinstance(e, dict) and in_lane(data, e, me)]
 
 
-def _revisit(e: dict, data: dict, me: str, finished: set) -> bool:
+def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> bool:
     """A decision that is asked about again at ``me``'s gate: one a finished subagent below ``me`` made (it passes
     to its parent when it finishes), or a keep that is a day old. The user's own keep and a hand-over to the user
     are left alone."""
@@ -565,6 +622,8 @@ def _revisit(e: dict, data: dict, me: str, finished: set) -> bool:
         return True
     if d.get("action") != "keep":
         return False
+    if session and d.get("by") == me and d.get("session") == session:
+        return False  # made in this session by this agent: a decision, however long the session runs
     try:
         return time.time() - float(d.get("time") or 0) >= STALE_KEEP_S
     except (TypeError, ValueError):
@@ -578,13 +637,14 @@ def pending(agent: Any, data: Optional[dict] = None) -> list[dict]:
     key = chat_key(agent)
     data = data if data is not None else load(key)
     me = creator_id(agent)
+    session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
     out = []
     for e in data["entries"]:
         if not isinstance(e, dict) or not e.get("exists", True) or _covered(e, data):
             continue
-        if settled(e) and not _revisit(e, data, me, finished):
+        if settled(e) and not _revisit(e, data, me, finished, session):
             continue
         chain = lineage(data, str(e.get("by") or ""))
         if me in chain and not running.intersection(chain[:chain.index(me)]):
@@ -663,13 +723,9 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         data = load(key)
         for e in data["entries"]:
             if e.get("path") in wanted and e.get("exists", True) and in_lane(data, e, me):
-                old, text = e.get("decision"), (reason or "").strip()[:300]
-                if (isinstance(old, dict) and old.get("by") == me and old.get("reason") == text
-                        and bool(old.get("handed_over")) == (action == "hand_over")):
-                    done.append(e["path"])  # the same decision again: nothing changes
-                    continue
+                # The same decision again renews it: its time and session are what say it is current.
                 e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
-                                 "time": time.time()}
+                                 "time": time.time(), "session": str(getattr(agent, "session_id", "") or "")}
                 if action == "hand_over":
                     e["decision"]["handed_over"] = True
                 done.append(e["path"])
@@ -831,7 +887,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 elif e.get("sudo") is True or (e.get("uid") == 0 and backend_uid() != 0):
                     # Never sudo here, and no keep: it stays undecided until the agent deletes or hands it over.
                     refused[p] = (f"root-owned, needs sudo: run `sudo rm -rf -- {_q(p)}` yourself (your own path, "
-                                  "no approval card), or hand it over")
+                                  "no approval card), or hand it over" if _sudo_ok(p, [home])
+                                  else "root-owned and outside your home: hand it over, never sudo it")
                     continue
             if why:
                 refused[p] = why
@@ -1651,7 +1708,7 @@ NOTICE_TITLE = "Files this agent created that still exist"
 
 
 def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attempt: int = 1,
-                inner: Optional[list[dict]] = None) -> str:
+                inner: Optional[list[dict]] = None, sudo_roots: Iterable[str] = ()) -> str:
     lines = [NOTICE_TITLE, ""]
     if attempt > 1:
         lines += [f"You have not decided these yet (request {attempt}). You cannot finish until every item below "
@@ -1683,7 +1740,9 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
             dby = str(d.get("by") or "")
             who_kept = "you" if dby == me else ((names or {}).get(dby) or "a subagent")
             what += f'; kept by {who_kept[:60]} {_age(d.get("time"))} ago: "{str(d.get("reason") or "")[:120]}"'
-        root = "; root-owned: delete it with sudo rm -rf yourself" if e.get("sudo") is True else ""
+        root = ("; root-owned: delete it with sudo rm -rf yourself"
+                if e.get("sudo") is True and _sudo_ok(e.get("path"), sudo_roots) else
+                "; root-owned: hand it over, do not sudo it" if e.get("sudo") is True else "")
         lines.append(f"- {e['path']}{'/' if e.get('dir') else ''} ({human_size(e.get('size') or 0)}, "
                      f"{_age(e.get('time'))} ago{who}; {what}{root})")
     if len(items) > MAX_NOTICE_ITEMS:
@@ -1950,8 +2009,8 @@ LEFTOVERS_SCHEMA = {
         "finished or not, never a sibling's, a parent's or another chat's. They come from write_file, patch, and the "
         "paths a terminal command named and made (mkdir, git worktree add, -o, >, mktemp) or that the device's "
         "talaria-fstrack helper traced it creating, under ~/.cache, ~/Projects, $HOME or the chat's folder. An "
-        "item with sudo: true is root-owned: delete it yourself with sudo rm -rf -- <path> (no approval card) or "
-        "hand it over. Before you "
+        "item with sudo: true is root-owned: inside your home, delete it yourself with sudo rm -rf -- <path> (no "
+        "approval card) or hand it over; anywhere else only hand it over. Before you "
         "report done, delete what you no longer need (action delete: no approval card, one step), and decide the "
         "rest: keep (the work product; give a one-line reason) or hand_over (kept for the user to look at on their "
         "Leftovers page when they want; nothing is shown in the chat; say what it is). keep, hand_over and delete "
