@@ -73,7 +73,7 @@ def test_denial_names_the_unproven_target_from_the_fact(monkeypatch, stages, hom
 
 
 def test_a_yes_after_the_ask_is_reviewed_with_the_denial_facts_and_the_yes(monkeypatch, stages, home):
-    calls, asked = _setup(monkeypatch, stages)
+    calls, _ = _setup(monkeypatch, stages)
     agent = _agent()
     target = home / "spare" / "other" / "cache"
     cmd = f"rm -rf {target}"
@@ -90,7 +90,7 @@ def test_a_yes_after_the_ask_is_reviewed_with_the_denial_facts_and_the_yes(monke
 
 
 def test_a_yes_is_allowed_only_when_the_review_model_allows_it(monkeypatch, stages, home):
-    calls, asked = _setup(monkeypatch, stages)
+    calls, _ = _setup(monkeypatch, stages)
     replies = stages[0]
     agent = _agent()
     target = home / "spare" / "other" / "cache"
