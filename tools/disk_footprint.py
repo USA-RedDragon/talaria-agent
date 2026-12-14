@@ -1,6 +1,6 @@
 """Tell an agent how much disk its files take, before the disk fills.
 
-``tools/created_paths.py`` records what a chat's agents created. This module keeps a lazily refreshed total of it
+``tools/created_paths/`` records what a chat's agents created. This module keeps a lazily refreshed total of it
 (a background ``du`` per recorded path, at most once per ``cache_s``, never in the step itself), the free space
 of the filesystems those paths live on (``df`` on the device) and the largest regenerable folders (build output,
 dependency folders). At the start of a step, ``inject`` adds one harness note (a Hermes-written user row, not the

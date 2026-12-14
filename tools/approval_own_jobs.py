@@ -41,7 +41,7 @@ class JobTable:
     owned_roots: dict = field(default_factory=dict)  # folder the user gave this lane (ledger) -> ledger id
     made_files: dict = field(default_factory=dict)   # file the tree wrote (write_file, a heredoc) -> True
     env: dict = field(default_factory=dict)          # variables the session's own commands exported
-    traced: set = field(default_factory=set)         # own paths a device's trace proved (tools/created_paths.py)
+    traced: set = field(default_factory=set)         # own paths a device's trace proved (tools/created_paths/)
     remote_files: dict = field(default_factory=dict)  # "host:path" an own scp/rsync made (approval_own_remote.py)
     remote_dirs: dict = field(default_factory=dict)   # "host:dir" an own ``ssh host 'mkdir DIR'`` made
 
@@ -345,7 +345,7 @@ def _merge_owned_roots(table: JobTable, agent) -> None:
 
 
 def _merge_created(table: JobTable, agent) -> None:
-    """The paths the chat's agents created and that are not known to be gone (tools/created_paths.py): any of
+    """The paths the chat's agents created and that are not known to be gone (tools/created_paths/): any of
     them, or anything inside one, is the tree's own to delete; a traced one also with ``sudo rm``."""
     try:
         from tools import created_paths

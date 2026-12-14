@@ -4,7 +4,7 @@ When the model stops with a text answer, five gates may instead append the answe
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
 the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and the
-notice of files the agent created that still exist (``tools/created_paths.py``).
+notice of files the agent created that still exist (``tools/created_paths/``).
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -100,7 +100,7 @@ _MAX_LSP_TURN_END_NOTES = 3
 
 def _leftovers_notice(agent) -> Optional[str]:
     """What this agent (or a finished subagent below it) created that still exists and has no decision yet
-    (``tools/created_paths.py``). A final answer is not accepted while any is undecided: the agent is shown the
+    (``tools/created_paths/``). A final answer is not accepted while any is undecided: the agent is shown the
     list and its turn goes on, as often as it takes, with a stricter prompt after the first. A turn that ends
     while the agent still waits on its own background work (a process, a subagent, an undelivered completion)
     is not its finish, so nothing is asked then. Nothing is deleted or decided for the agent."""

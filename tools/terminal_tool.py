@@ -1534,7 +1534,7 @@ def _run_foreground(
 
 
 def _created_probe(command: str, env: Any, cwd: Optional[str], bound: Optional[str]):
-    """What ``command`` may create, probed before it runs (tools/created_paths.py), for the chat's agent."""
+    """What ``command`` may create, probed before it runs (tools/created_paths/), for the chat's agent."""
     try:
         from tools import created_paths
         if created_paths.current_agent() is None:

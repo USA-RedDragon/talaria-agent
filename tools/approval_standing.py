@@ -7,7 +7,7 @@ whatever it claims.
 * **Owned roots.** An entry in which the user says a folder belongs to this lane ("~/spare/relift ... everything
   there is yours", "anything in there is owned by you") makes that folder an owned root: every path inside it is
   the chat tree's own, for the provenance review (``tools/approval_own_jobs.py``) and the ``leftovers`` delete
-  (``tools/created_paths.py``), in the chat and in its subagents. The folder itself, $HOME and the folders above
+  (``tools/created_paths/``), in the chat and in its subagents. The folder itself, $HOME and the folders above
   it never are.
 * **Standing approvals by pattern.** An entry that gives a standing yes and names a pattern with a placeholder
   ("ci-target-<name>", "<name>-wt") covers each concrete target that matches it: the review is told which entry

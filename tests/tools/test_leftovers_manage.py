@@ -387,3 +387,64 @@ def test_delete_after_refresh_marked_gone_clears(home):
     cp.refresh(a, bash(home), [e for e in cp.load(cp.chat_key(a))["entries"] if e["path"] == str(d)])
     r = tool(a, "delete", [str(d)])
     assert r["ok"] is True and not r["unknown"] and not r["refused"], r
+
+
+def test_delete_uses_the_devices_own_remove_when_no_command_can_start(home, monkeypatch):
+    """A full disk starts no command (every command needs a spool folder), so a delete that runs ``rm`` through the
+    backend fails exactly when the user needs the space. The device plugin's file_remove needs no command."""
+    import sys
+    import types
+
+    agent = A()
+    d = made(home, agent, "big")
+    asked = []
+
+    def remove_for_session(session, path):
+        asked.append((session, path))
+        import shutil
+        shutil.rmtree(path)
+        return True
+
+    def no_commands(script):
+        if "rm -rf" in script:
+            raise AssertionError("a command ran to delete: " + script)
+        return bash(home)(script)
+
+    monkeypatch.setitem(sys.modules, "hermes_device_core", types.SimpleNamespace(remove_for_session=remove_for_session))
+    monkeypatch.setattr(cp, "agent_run", lambda _agent: no_commands)
+    out = tool(agent, "delete", [str(d)])
+    assert out["deleted"] == [str(d)], out
+    assert asked == [("chat-1", str(d))]
+    assert not d.exists()
+
+
+def test_a_device_that_cannot_remove_by_itself_falls_back_to_the_command(home, monkeypatch):
+    import sys
+    import types
+
+    agent = A()
+    d = made(home, agent, "old")
+    monkeypatch.setitem(sys.modules, "hermes_device_core", types.SimpleNamespace(remove_for_session=lambda *_a: None))
+    out = tool(agent, "delete", [str(d)])
+    assert out["deleted"] == [str(d)], out
+    assert not d.exists()
+
+
+def test_a_device_refusing_the_remove_keeps_the_entry_with_its_reason(home, monkeypatch):
+    import sys
+    import types
+
+    agent = A()
+    d = made(home, agent, "guarded")
+
+    class BindError(Exception):
+        message = "device pc refused to remove: the path holds the home folder"
+
+    def refuse(*_a):
+        raise BindError()
+
+    monkeypatch.setitem(sys.modules, "hermes_device_core", types.SimpleNamespace(remove_for_session=refuse, BindError=BindError))
+    out = tool(agent, "delete", [str(d)])
+    assert out["deleted"] == []
+    assert "home folder" in out["refused"][str(d)], out
+    assert d.exists()
