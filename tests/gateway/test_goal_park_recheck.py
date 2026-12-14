@@ -36,11 +36,16 @@ class World:
         self.jobs = {JOB: {"session_id": JOB, "command": "tail -f /dev/null", "status": "running",
                            "output_chars": 0, "notify_on_complete": True}}
         self.files = 0
+        self.work = (0, 0)   # (cpu_ms, write_bytes) of the parked job's process tree
         self.artifacts: dict[str, float] = {}
         self.by_user = False
         self.threads: list[int] = []
 
     def patches(self):
+        def work(_sid):
+            self.threads.append(threading.get_ident())
+            return self.work
+
         def files(_sid, _since):
             self.threads.append(threading.get_ident())
             return self.files
@@ -48,6 +53,7 @@ class World:
         return (
             patch.object(goals, "_own_job_outputs", side_effect=lambda sid: {k: dict(v) for k, v in self.jobs.items()}),
             patch.object(goals, "_chat_files_since", side_effect=files),
+            patch.object(goals, "_job_work", side_effect=work),
             patch.object(goals, "_turn_facts", side_effect=lambda sid, since: {"by_user": self.by_user, "file_writes": 0}),
             patch.object(goals, "_turn_used_tools", return_value=False),
             patch.object(goals, "_delegation_counts", return_value=(0, 0)),
@@ -118,6 +124,46 @@ def test_job_printing_every_30_seconds_keeps_the_park_with_no_extra_evaluation(g
         assert _tick(runner, tried, clock) is False
     assert runner.adapter.fifo == []
     assert goals.load_goal(SID).waiting_on_session == JOB
+
+
+def test_silent_job_burning_cpu_keeps_the_park_however_long(goal_env, world):
+    """A recording that writes its trace only when it exits: no output, no file, but its tree works."""
+    _park()
+    runner, tried, clock = _runner(), {}, [time.time()]
+    for _ in range(2000):
+        world.work = (world.work[0] + 1500, world.work[1])   # 10% of a core over a 15 s tick
+        assert _tick(runner, tried, clock) is False
+    assert runner.adapter.fifo == []
+    assert goals.load_goal(SID).waiting_on_session == JOB
+
+
+def test_silent_job_writing_bytes_keeps_the_park(goal_env, world):
+    _park()
+    runner, tried, clock = _runner(), {}, [time.time()]
+    for _ in range(200):
+        world.work = (world.work[0], world.work[1] + 1024 * 1024)
+        assert _tick(runner, tried, clock) is False
+    assert runner.adapter.fifo == []
+
+
+def test_idle_job_noise_does_not_hold_the_park(goal_env, world):
+    """An idle watcher loop's forks and a log flush stay under the noise floor."""
+    _park()
+    runner, tried, clock = _runner(), {}, [time.time()]
+    results = []
+    for _ in range(2):
+        world.work = (world.work[0] + 40, world.work[1] + 4096)
+        results.append(_tick(runner, tried, clock))
+    assert results == [False, True]
+
+
+def test_a_busy_job_that_goes_idle_is_woken_two_looks_after_it_stops(goal_env, world):
+    _park()
+    runner, tried, clock = _runner(), {}, [time.time()]
+    for _ in range(50):
+        world.work = (world.work[0] + 1500, 0)
+        assert _tick(runner, tried, clock) is False
+    assert [_tick(runner, tried, clock) for _ in range(2)] == [False, True]
 
 
 def test_file_the_chat_creates_while_parked_keeps_the_park(goal_env, world):

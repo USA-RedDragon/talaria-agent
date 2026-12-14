@@ -758,12 +758,17 @@ class GatewayGoalsMixin:
         else:
             # Two looks in a row that saw the parked job alive and nothing changed since the park began (or
             # since the previous look): the park holds nothing, so the goal gets the evaluation it would
-            # otherwise never reach. No clock: anything that moves restarts the count, forever.
-            job, seen_now, at_park = look
+            # otherwise never reach. Output, files and steps are compared as they were; a job that prints
+            # nothing still counts as working while its process tree's CPU time or written bytes grow
+            # (a recording, a build). ``sleep``, ``tail -f`` and an idle watcher use none. No clock.
+            from tools.process_tree_work import moved
+            job, seen_now, at_park, work = look
             before = marks.get(sid)
-            prev, quiet = (at_park, 0) if before is None or before[0] != job else (before[1], before[2])
-            quiet = quiet + 1 if seen_now == prev else 0
-            marks[sid] = (job, seen_now, quiet)
+            fresh = before is None or before[0] != job
+            prev, quiet, prev_work = (at_park, 0, None) if fresh else before[1:]
+            busy = moved(prev_work, work)
+            quiet = quiet + 1 if seen_now == prev and not busy else 0
+            marks[sid] = (job, seen_now, quiet, work)
             if quiet < PARK_QUIET_LOOKS:
                 return False
             marks.pop(sid, None)

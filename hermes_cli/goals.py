@@ -1903,6 +1903,19 @@ def _own_job_outputs(session_id: str) -> dict[str, dict[str, Any]]:
         return {}
 
 
+def _job_work(session_id: str) -> Optional[tuple[int, int]]:
+    """``(cpu_ms, write_bytes)`` of a background job's whole process tree, read where it runs; None = unknown."""
+    try:
+        from tools.process_registry import process_registry
+        from tools.process_tree_work import tree_work
+
+        session = process_registry.get(str(session_id))
+        return tree_work(session) if session is not None else None
+    except Exception as exc:
+        logger.debug("job %s work not read: %s", session_id, exc)
+        return None
+
+
 def _job_label(job: dict[str, Any]) -> str:
     return f"{job.get('session_id')} `{_truncate(' '.join(str(job.get('command') or '').split()), 60)}`"
 
@@ -2731,11 +2744,13 @@ class GoalManager:
                 "printed": printed, "empty": empty, "by_user": (facts or {}).get("by_user"),
                 "empty_waits": state.empty_waits}
 
-    def park_look(self) -> Optional[tuple[str, tuple, tuple]]:
+    def park_look(self) -> Optional[tuple[str, tuple, tuple, Optional[tuple[int, int]]]]:
         """One look at a goal parked on a job of the chat's own, for the gateway's watcher, between evaluations:
-        ``(job, now, at_park)``, each a tuple of what the plan can see: files the chat created or wrote since the
+        ``(job, now, at_park, work)``; ``now`` and ``at_park`` are tuples of what the plan can see: files the chat created or wrote since the
         last evaluation, chars each of its jobs printed, plan steps done, subagent batches started and finished.
-        ``at_park`` is the same read from the baseline the last evaluation recorded. Closes any step whose
+        ``at_park`` is the same read from the baseline the last evaluation recorded. ``work`` is the CPU time and
+        bytes written of the job's whole process tree (``tools.process_tree_work``), which tell a job that prints
+        nothing but works (a recording, a build) from ``sleep`` or an idle watcher; None when unreadable. Closes any step whose
         done-when artifact has appeared (and saves it), so that counts as something moving. ``None`` when the goal
         is not parked on a session. Blocking I/O: call it from a worker thread."""
         self.refresh()
@@ -2756,7 +2771,7 @@ class GoalManager:
         seen = (state.deleg_seen + [0, 0])[:2]
         now = (files, tuple(sorted((k, v) for k, v in jobs.items() if v)), done, every, finished)
         at_park = (0, tuple(sorted((k, v) for k, v in before.items() if v)), state.steps_done_seen, seen[0], seen[1])
-        return state.waiting_on_session, now, at_park
+        return state.waiting_on_session, now, at_park, _job_work(state.waiting_on_session)
 
     def _note_progress(self, state: GoalState, obs: dict[str, Any], *, ended_park: str = "") -> None:
         """Count a wait that ended with nothing changed; any progress clears the count."""
