@@ -310,7 +310,7 @@ def _build_child_agent(
     # Role is depth-derived: a child may delegate iff the kill switch is on and
     # depth budget remains below max_spawn_depth. The `role` arg is ignored.
     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
-    max_spawn = _get_max_spawn_depth()
+    max_spawn = _get_max_spawn_depth(parent_agent)
     effective_role = "orchestrator" if _get_orchestrator_enabled() and child_depth < max_spawn else "leaf"
 
     # One subagent_id shared by the progress callback, spawn_requested event and
@@ -427,6 +427,8 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # The tree's limits are the chat's: a child on another route keeps its root chat's profile limits.
+    child._model_profile_limits = delegate_tool_config.profile_limits(parent_agent)
     from tools.delegate_tool_claude import parent_claude_account
     child._delegate_claude_account = parent_claude_account(parent_agent) or ""
     # The brief as it was given, for the roster row and, once the live record is gone, the stored session.
@@ -755,7 +757,7 @@ def delegate_task(
     background = is_truthy_value(background, default=False) if background is not None else False
 
     depth = getattr(parent_agent, "_delegate_depth", 0)
-    max_spawn = _get_max_spawn_depth()
+    max_spawn = _get_max_spawn_depth(parent_agent)
     if depth >= max_spawn:
         return tool_error(
             f"Delegation depth limit reached (depth={depth}, max_spawn_depth={max_spawn}). Raise "
@@ -772,7 +774,7 @@ def delegate_task(
             "delegate_task: ignoring caller-supplied max_iterations=%s; using delegation.max_iterations=%s from config",
             max_iterations, default_max_iter,
         )
-    max_children = _get_max_concurrent_children()
+    max_children = _get_max_concurrent_children(parent_agent)
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
     if not err and background and depth > 0:
         from tools.delegate_tool_subunits import background_for, capacity_error

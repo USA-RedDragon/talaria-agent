@@ -522,7 +522,7 @@ def _dispatch_background(batch: _Batch) -> str:
     session_key, origin_ui_session_id = _resolve_async_session_key(parent_agent, batch.origin_ui_session_id)
     routing = dict(
         session_key=session_key, origin_ui_session_id=origin_ui_session_id, origin_session_id=wake_sid,
-        parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
+        parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(parent_agent),
     )
 
     from tools.delegate_tool_config import _get_max_concurrent_children_total, _get_queue_at_capacity

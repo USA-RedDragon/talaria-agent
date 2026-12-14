@@ -83,7 +83,7 @@ def _clean(monkeypatch, tmp_path):
     monkeypatch.setattr(GatewayShutdownMixin, "_stop_hand_off_processes", staticmethod(noop))
     import tools.delegate_tool_config as config
     monkeypatch.setattr(config, "_get_restart_handoff", lambda: True)
-    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 3)
+    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda *_: 3)
     from tools.delegate_tool_routes import TaskRoute
     creds = {"model": "qwen", "provider": None, "base_url": "http://ollama.example.com/v1", "api_key": None,
              "api_mode": None}

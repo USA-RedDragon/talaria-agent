@@ -103,7 +103,7 @@ def _refusal(parent_agent: Any) -> Optional[str]:
     if is_spawn_paused():
         return ("Delegation spawning is paused. Clear the pause via the TUI (`p` in /agents) or the "
                 "`delegation.pause` RPC before retrying.")
-    depth, max_spawn = getattr(parent_agent, "_delegate_depth", 0), _get_max_spawn_depth()
+    depth, max_spawn = getattr(parent_agent, "_delegate_depth", 0), _get_max_spawn_depth(parent_agent)
     if isinstance(depth, int) and depth >= max_spawn:  # the same limit a spawn from here hits
         return f"Delegation depth limit reached (depth={depth}, max_spawn_depth={max_spawn})."
     return None
@@ -293,7 +293,7 @@ def _start(
                 return None, cancelled
     batch = _Batch(
         task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds, None, "leaf",
-        _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
+        _get_max_concurrent_children(parent_agent), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
         detached_only=run_origin == "auto",
     )
     return _run_batch(batch, background), None
@@ -327,4 +327,3 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
             release(parent_agent, sid, record)
         return tool_error(err)
     return result
-

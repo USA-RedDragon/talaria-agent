@@ -95,11 +95,47 @@ def _get_prefix_stagger_seconds() -> float:
     )
 
 
-def _get_max_concurrent_children() -> int:
-    """delegation.max_concurrent_children > DELEGATION_MAX_CONCURRENT_CHILDREN env > 10.
+def _profile_limit(chat: Any, key: str, floor: int) -> Optional[int]:
+    """The chat's model profile's ``key`` (``max_spawn_depth``/``max_concurrent_children``), floored; None when the
+    chat has no profile or its profile does not set it (the config value applies). A subagent carries the limits of
+    the chat it was spawned for (``_model_profile_limits``), so a nested tree follows its root chat's profile."""
+    if chat is None:
+        return None
+    carried = getattr(chat, "_model_profile_limits", None)
+    if isinstance(carried, dict):
+        value = carried.get(key)
+    else:
+        try:
+            from agent import model_profiles
+            st = model_profiles.settings(model_profiles.identity(chat))
+        except Exception:
+            logger.debug("delegation: model profile unreadable for %s", key, exc_info=True)
+            return None
+        value = (st or {}).get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(floor, int(value))
+    except (TypeError, ValueError):
+        logger.warning("model profile %s=%r is not a valid integer; using delegation.%s", key, value, key)
+        return None
+
+
+def profile_limits(chat: Any) -> dict[str, Optional[int]]:
+    """The limits a subagent of ``chat`` carries (see ``_profile_limit``)."""
+    return {"max_spawn_depth": _profile_limit(chat, "max_spawn_depth", _MIN_SPAWN_DEPTH),
+            "max_concurrent_children": _profile_limit(chat, "max_concurrent_children", 1)}
+
+
+def _get_max_concurrent_children(chat: Any = None) -> int:
+    """The chat's model profile ``max_concurrent_children`` > delegation.max_concurrent_children >
+    DELEGATION_MAX_CONCURRENT_CHILDREN env > 10.
 
     Floor of 1 is the only bound enforced; there is no ceiling.
     """
+    own = _profile_limit(chat, "max_concurrent_children", 1)
+    if own is not None:
+        return own
     result = _knob(
         "max_concurrent_children", "DELEGATION_MAX_CONCURRENT_CHILDREN", lambda v: max(1, int(v)),
         _DEFAULT_MAX_CONCURRENT_CHILDREN,
@@ -209,7 +245,7 @@ def _get_restart_handoff_grace_seconds() -> float:
         "delegation.restart_handoff_grace_seconds=%r is not a number; using 30",
     )
 
-def _get_max_async_children() -> int:
+def _get_max_async_children(chat: Any = None) -> int:
     """Concurrency cap for background delegations == delegation.max_concurrent_children. Per chat with
     ``delegation.at_capacity: queue`` (the default; a call over it is queued); with ``sync`` it is counted over the
     whole process and a new async dispatch is REJECTED, so the caller runs it synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
@@ -219,7 +255,7 @@ def _get_max_async_children() -> int:
             "delegation.max_concurrent_children now caps background "
             "delegations too. Remove the stale key from config.yaml.",
         )
-    return _get_max_concurrent_children()
+    return _get_max_concurrent_children(chat)
 
 def _parse_timeout(raw: Any) -> Optional[float]:
     """Seconds → None (<= 0 disables) or max(30, value). Raises on non-numeric."""
@@ -238,9 +274,14 @@ def _get_child_timeout() -> Optional[float]:
         "delegation.child_timeout_seconds=%r is not a valid number; using default (no timeout)",
     )
 
-def _get_max_spawn_depth() -> int:
-    """delegation.max_spawn_depth floored at 1 (no ceiling). Depth 0 is the parent; agents at depths 0..N-1 may spawn,
-    depth N is the leaf floor. Default 1 is flat. Each extra level multiplies API cost."""
+def _get_max_spawn_depth(chat: Any = None) -> int:
+    """The chat's model profile ``max_spawn_depth``, else delegation.max_spawn_depth, floored at 1 (no ceiling). Depth
+    0 is the parent; agents at depths 0..N-1 may spawn, depth N is the leaf floor. Default 1 is flat. Each extra level
+    multiplies API cost."""
+    own = _profile_limit(chat, "max_spawn_depth", _MIN_SPAWN_DEPTH)
+    if own is not None:
+        return own
+
     def _floored(v):
         ival = int(v)
         if ival < _MIN_SPAWN_DEPTH:

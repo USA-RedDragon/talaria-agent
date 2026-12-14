@@ -8,6 +8,8 @@ import pytest
 
 from agent import model_profiles as mp
 
+_REAL_LINEAGE = mp._lineage
+
 KIMI = {"provider": "deepinfra", "model": "moonshotai/Kimi-K3"}
 POOL = {"provider": "claude-pool", "model": "claude-sonnet-5-5"}
 GLM = {"provider": "zai", "model": "glm-5"}
@@ -164,3 +166,90 @@ def test_a_fence_counts_the_provider_of_a_hub_added_route(_home):
                                       "settings": {"fence": True, "subagent_routes": ["kimi", "glm"]}}]}
     write_store(_home, routes={"glm": {"provider": "zai", "model": "glm-5"}})
     assert mp.allowed_providers(mp.identity(chat(KIMI)), cfg) == {"deepinfra", "zai"}
+
+
+LIMITED = {"id": "p_lim", "name": "Limited", "match": {"providers": ["zai"]},
+           "settings": {"max_spawn_depth": 3, "max_concurrent_children": 2}}
+
+
+@pytest.fixture
+def _deleg(monkeypatch):
+    cfg = {**CFG, "delegation": {**CFG["delegation"], "max_spawn_depth": 1, "max_concurrent_children": 7}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    return cfg
+
+
+def test_a_chats_profile_sets_its_delegation_limits(_home, _deleg):
+    from tools import delegate_tool_config as dc
+    write_store(_home, profiles=[LIMITED])
+    agent = chat(GLM)
+    assert dc._get_max_spawn_depth(agent) == 3
+    assert dc._get_max_concurrent_children(agent) == 2
+    assert dc._get_max_async_children(agent) == 2
+
+
+def test_without_a_profile_limit_the_config_limits_apply(_home, _deleg):
+    from tools import delegate_tool_config as dc
+    write_store(_home, profiles=[LIMITED])
+    agent = chat(POOL)
+    assert dc._get_max_spawn_depth(agent) == 1
+    assert dc._get_max_concurrent_children(agent) == 7
+    assert dc._get_max_spawn_depth() == 1 and dc._get_max_concurrent_children() == 7
+
+
+def test_a_picked_profile_limits_the_chats_delegate_task(_home, _deleg):
+    from tools.delegate_tool import delegate_task
+    write_store(_home, profiles=[LIMITED, {"id": "p_one", "name": "One", "match": {"providers": ["none"]},
+                                           "settings": {"max_spawn_depth": 1}}],
+                chats={"s1": {"profile": "p_one"}, "s2": {"profile": "p_lim"}})
+    parent = chat(GLM, sid="s1", _delegate_depth=1)
+    out = delegate_task(goal="x", parent_agent=parent)
+    assert "max_spawn_depth=1" in out
+    out = delegate_task(goal="x", parent_agent=chat(GLM, sid="s2", _delegate_depth=2), tasks=[{"goal": "a"}] * 3)
+    assert "max_concurrent_children is 2" in out
+
+
+def test_a_pick_is_found_through_the_real_compression_chain(_home, monkeypatch):
+    from persistence import SessionId
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    monkeypatch.setattr(mp, "_lineage", _REAL_LINEAGE)
+    db = open_persistence(profile_scope(home=_home))
+    try:
+        db.sessions.create(NewSession(session_id=SessionId("root"), source="desktop"))
+        db.messages.append(SessionId("root"), NewMessage(role="user", content="hi"))
+        db.lineage.publish_compression_child(
+            SessionId("root"), CompressionChild(session_id=SessionId("tip"), source="desktop"),
+            [NewMessage(role="user", content="go on")], require_compression_lease=False)
+        db.sessions.create(NewSession(session_id=SessionId("unrelated"), source="desktop"))
+    finally:
+        db.close()
+    write_store(_home, profiles=[HUB], chats={"root": {"profile": "p_glm"}})
+    assert mp.profile_for(mp.identity(chat(POOL, sid="tip")))["id"] == "p_glm"
+    assert mp.profile_for(mp.identity(chat(POOL, sid="unrelated")))["id"] == "Default"
+
+
+def test_a_subagent_carries_its_chats_profile_limits(_home, _deleg, monkeypatch):
+    import threading
+    from tools import delegate_tool_config as dc
+    from tools.delegate_tool import _build_child_agent
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **kw: 128000)
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *a, **kw: 128000)
+    write_store(_home, profiles=[LIMITED], chats={"parent": {"profile": "p_lim"}})
+    parent = SimpleNamespace(
+        _session_db=None, session_id="parent", provider="custom", base_url="http://127.0.0.1:9/v1",
+        api_key="unused", model="synthetic-model", api_mode="chat_completions", platform="cli",
+        providers_allowed=None, providers_ignored=None, providers_order=None, provider_sort=None,
+        _delegate_depth=0, _active_children=[], _active_children_lock=threading.Lock(), _print_fn=None,
+        thinking_callback=None, request_overrides={}, reasoning_config=None, prefill_messages=None,
+        enabled_toolsets=["file"], disabled_toolsets=[], tool_progress_callback=None)
+    child = _build_child_agent(task_index=0, goal="g", context=None, toolsets=["file"], model=None,
+                               max_iterations=2, task_count=1, parent_agent=parent)
+    try:
+        assert dc._get_max_spawn_depth(child) == 3
+        assert dc._get_max_concurrent_children(child) == 2
+    finally:
+        child.close()
+
