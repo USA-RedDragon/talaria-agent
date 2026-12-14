@@ -432,7 +432,23 @@ async def execute_command(connection, ref, params, *, dispatch=False):
         return await _record_command_result(connection, ref, params, dispatch, result)
     finally:
         if wake:
-            await _admit_goal_turn(connection, ref, wake)
+            # After the command row is stored, on the session's loop, never awaited here: the reply must not
+            # wait behind a running turn the goal turn queues after (the classic view never showed "Goal set").
+            _schedule_goal_turn(connection, ref, wake)
+
+
+_GOAL_TURN_TASKS: set = set()
+
+
+def _schedule_goal_turn(connection, ref, text):
+    task = asyncio.get_running_loop().create_task(_admit_goal_turn(connection, ref, text))
+    _GOAL_TURN_TASKS.add(task)
+
+    def _done(t):
+        _GOAL_TURN_TASKS.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            logger.warning('goal turn admission failed', exc_info=t.exception())
+    task.add_done_callback(_done)
 
 
 async def _admit_goal_turn(connection, ref, text):

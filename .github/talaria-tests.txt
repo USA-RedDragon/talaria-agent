@@ -1313,3 +1313,4 @@ tests/agent/test_compaction_eval.py
 tests/agent/test_compaction_eval_recorded.py
 tests/agent/test_compaction_one_path.py
 tests/agent/test_compaction_workstate_parts.py
+tests/gateway/test_goal_command_reply_first.py
