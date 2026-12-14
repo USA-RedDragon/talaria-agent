@@ -1439,15 +1439,6 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
         _reset_denials(session_key)
         return _user_approved(session_key, "the user allowed this exact action earlier")
     agent, cwd = _automode._current_agent(), _automode._cwd()
-    from tools import approval_denied_ask
-    try:
-        yes = approval_denied_ask.cleared(session_key, command, agent)
-    except Exception as exc:
-        logger.warning("Smart approval: the user's yes to a denied action is unreadable (%s: %s)",
-                       type(exc).__name__, exc)
-        yes = None
-    if yes:  # a deletion or process denial, the agent asked in the chat, the user said yes: this exact try runs
-        return _user_approved(session_key, yes)
     from agent.redact import redact_approval_display
     from tools.prompt_handoff import has_approvals, peek_approval
     handed = (peek_approval(session_key, redact_approval_display(command), ["smart_provenance"])
@@ -1469,10 +1460,6 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     # A hard-tier block asks like a soft one (only a deletion or process rule, below, is denied with its reason).
     denial = None if handed is not None else _destroy_denial(verdict)
     if denial:
-        try:
-            approval_denied_ask.record(session_key, command, verdict.detail.get("job_unproven") or [], agent)
-        except Exception as exc:
-            logger.debug("Smart approval: denied action not recorded: %s", exc)
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
                 "message": guided(f"{denial}{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
     if not (is_cli or is_gateway or is_ask):

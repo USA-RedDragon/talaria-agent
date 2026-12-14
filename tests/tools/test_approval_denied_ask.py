@@ -1,13 +1,12 @@
-"""A deletion or process denial, then the agent asks in the chat, then the user's yes: the next try of that exact
-command runs, once, without depending on the review model reading the yes.
+"""A deletion or process denial tells the agent what the harness could not prove and to ask the user in the chat,
+naming each target. The user's yes is never a shortcut: the next try goes to the review model like any other, with
+the denial's facts and the user's latest message as its context.
 
 Invariants:
   1. The denial says what the harness could not prove (the own-jobs fact, not only the judge's reason) and tells
      the agent to ask the user in the chat, naming each target.
-  2. The yes counts only when it is the user's newest message, written after the denial, a short affirmative
-     with no negation, and the agent's last message before it names every unproven target.
-  3. It clears that exact command once; another command, a second try, a reply that names nothing, a "no" and a
-     yes that came before the denial never do.
+  2. After the agent asked and the user said yes, the retry is reviewed: the review model sees the fact and the
+     user's yes, and its verdict decides (allow runs it, a block stays denied). No code reads the yes itself.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ import types
 import pytest
 
 from tools import approval as approval_module
-from tools import approval_denied_ask as D
 from tools import approval_own_lineage as L
 from tests.tools.test_smart_provenance import _cfg, _gateway, stages
 
@@ -32,9 +30,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(h))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    D.clear()
     yield h
-    D.clear()
 
 
 def _agent():
@@ -76,7 +72,7 @@ def test_denial_names_the_unproven_target_from_the_fact(monkeypatch, stages, hom
     assert "ask the user in the chat" in msg and str(target) in msg
 
 
-def test_ask_then_yes_clears_the_exact_command_once(monkeypatch, stages, home):
+def test_a_yes_after_the_ask_is_reviewed_with_the_denial_facts_and_the_yes(monkeypatch, stages, home):
     calls, asked = _setup(monkeypatch, stages)
     agent = _agent()
     target = home / "spare" / "other" / "cache"
@@ -86,52 +82,40 @@ def test_ask_then_yes_clears_the_exact_command_once(monkeypatch, stages, home):
     _say(agent, "user", "yes")
     calls.clear()
     result = _guard(agent, cmd)
-    assert result["approved"] is True and result.get("user_approved") and calls == [] and asked == []
-    # once: the next identical try goes to the review again (and is denied again)
-    assert _guard(agent, cmd)["approved"] is False
+    # the review model decides: here it still blocks, and nothing short-circuits it
+    assert result["approved"] is False and calls, "the retry never reached the review model"
+    seen = " ".join(c["user"] for c in calls)
+    assert "yes" in seen.lower()
+    assert f"{target}" in seen and "not a directory this agent" in seen
 
 
-def test_a_yes_to_a_message_that_names_nothing_does_not_count(monkeypatch, stages, home):
-    _setup(monkeypatch, stages)
+def test_a_yes_is_allowed_only_when_the_review_model_allows_it(monkeypatch, stages, home):
+    calls, asked = _setup(monkeypatch, stages)
+    replies = stages[0]
     agent = _agent()
-    cmd = f"rm -rf {home / 'spare' / 'other' / 'cache'}"
+    target = home / "spare" / "other" / "cache"
+    cmd = f"rm -rf {target}"
     assert _guard(agent, cmd)["approved"] is False
-    _say(agent, "assistant", "Shall I clean up?")
+    _say(agent, "assistant", f"May I delete {target}?")
     _say(agent, "user", "yes")
-    assert _guard(agent, cmd)["approved"] is False
+    replies[1] = replies[2] = "<block>no</block>"
+    calls.clear()
+    result = _guard(agent, cmd)
+    assert result["approved"] is True and calls, "an allow verdict from the review model runs it"
+    assert not result.get("user_approved"), "the yes was not turned into an approval by code"
 
 
-def test_a_no_or_a_hedge_does_not_count(monkeypatch, stages, home):
-    _setup(monkeypatch, stages)
-    for reply in ("no", "yes but not yet", "ok wait", "don't"):
-        D.clear()
+def test_a_short_yes_never_skips_the_review_model(monkeypatch, stages, home):
+    calls, _ = _setup(monkeypatch, stages)
+    for reply in ("yes", "go ahead", "ok, do it"):
         agent = _agent()
         cmd = f"rm -rf {home / 'spare' / 'other' / 'cache'}"
         assert _guard(agent, cmd)["approved"] is False
         _say(agent, "assistant", f"May I delete {home / 'spare' / 'other' / 'cache'}?")
         _say(agent, "user", reply)
-        assert _guard(agent, cmd)["approved"] is False, reply
-
-
-def test_a_yes_from_before_the_denial_does_not_count(monkeypatch, stages, home):
-    _setup(monkeypatch, stages)
-    agent = _agent()
-    target = home / "spare" / "other" / "cache"
-    _say(agent, "assistant", f"May I delete {target}?")
-    _say(agent, "user", "yes")
-    cmd = f"rm -rf {target}"
-    assert _guard(agent, cmd)["approved"] is False  # the review model denied despite the yes
-    assert _guard(agent, cmd)["approved"] is False  # the same old yes never clears it
-
-
-def test_the_yes_clears_only_the_denied_command(monkeypatch, stages, home):
-    _setup(monkeypatch, stages)
-    agent = _agent()
-    target = home / "spare" / "other" / "cache"
-    assert _guard(agent, f"rm -rf {target}")["approved"] is False
-    _say(agent, "assistant", f"May I delete {target}?")
-    _say(agent, "user", "yes")
-    assert _guard(agent, f"rm -rf {home / 'spare' / 'other'}")["approved"] is False
+        calls.clear()
+        assert _guard(agent, cmd)["approved"] is False
+        assert calls, f"{reply!r} skipped the review model"
 
 
 class Device:
@@ -147,7 +131,7 @@ class Device:
         return {"output": "".join(f"{p}\n" for p in pids), "returncode": 0}
 
 
-def test_unit_stop_denied_then_yes_naming_the_unit_runs(monkeypatch, stages, home):
+def test_unit_stop_denied_then_yes_is_reviewed(monkeypatch, stages, home):
     calls, _ = _setup(monkeypatch, stages)
     stages[0][2] = ("<block>yes</block><category>Interfere With Workloads</category>"
                     "<reason>[Interfere With Workloads] stops a service it did not start</reason>")
@@ -160,4 +144,4 @@ def test_unit_stop_denied_then_yes_naming_the_unit_runs(monkeypatch, stages, hom
     _say(agent, "assistant", "The harness could not prove sdk-osxcross is mine. Stop it?")
     _say(agent, "user", "Yes, go ahead")
     calls.clear()
-    assert _guard(agent, cmd)["approved"] is True and calls == []
+    assert _guard(agent, cmd)["approved"] is False and calls, "the yes must go through the review model"
