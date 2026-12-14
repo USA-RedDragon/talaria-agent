@@ -142,7 +142,7 @@ def model_only(row):
     return isinstance(metadata, dict) and bool(metadata.get(MODEL_ONLY_DISPLAY_METADATA_KEY))
 
 
-async def _resume_transcript(authority, ref, snapshot, history, omit):
+async def _resume_transcript(authority, ref, snapshot, history, omit, window=None):
     """A resume reply's transcript fields. *omit* (``omit_messages``): no rows and ``messages_omitted``, the
     stored count and the todo plan of the physical target the attach resolved, as the stdio resume answers
     it; the display-row lineage read is skipped (the todo lookup still walks the lineage's todo rows)."""
@@ -156,7 +156,10 @@ async def _resume_transcript(authority, ref, snapshot, history, omit):
         stored = await asyncio.to_thread(_stored_todo_state, authority_persistence(authority), snapshot.transcript_target)
         if stored is not None and (todo_state is None or stored['revision'] >= todo_state['revision']):
             todo_state = stored
-        return {'messages': history, 'message_count': len(history), 'todo_state': todo_state}
+        # ``window``: the rows the reply shows (a tail of *history*); the count and the plan are the chat's.
+        shown = history if window is None else window[0]
+        return {'messages': shown, 'message_count': len(history), 'todo_state': todo_state,
+                **({'messages_windowed': True} if window is not None and window[1] else {})}
     from gateway.session_local_recovery import omitted_history_state
     # A delete committed since the attach is ``not_found``, as one during the attach is.
     todo_state, count = await asyncio.to_thread(authority.unless_deleted, ref, partial(
@@ -815,14 +818,21 @@ class AuthorityConnection:
         from gateway.session_connections import pending_connection
         from gateway.session_server_requests import open_requests
         history, display = list(snapshot.history), {}
+        window = None
+        if not omit and (params.get('tail_rows') is not None or params.get('tail_bytes') is not None):
+            # A viewer that pages the rest itself gets the newest rows within its bounds: a long chat's whole
+            # transcript was a frame of tens of MB to encode and compress. Only the window's rows are sized.
+            from gateway.session_local_recovery import tail_window
+            window = tail_window(history, params.get('tail_rows'), params.get('tail_bytes'))
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             # Main's TUI projection of every row (a long chat's runs for hundreds of ms): on a worker, never the loop.
             with stage('project'):
                 display['display_messages'] = await asyncio.to_thread(
-                    display_projection, [row for row in history if not model_only(row)], self.authority.profile_id)
+                    display_projection, [row for row in (history if window is None else window[0])
+                                         if not model_only(row)], self.authority.profile_id)
         with stage('transcript'):
-            transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
+            transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit, window)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',

@@ -391,6 +391,29 @@ def _fit_archive(live_rows, display, live_bytes=None):
     return kept[::-1], truncated
 
 
+def tail_window(rows, max_rows=None, max_bytes=None):
+    """``(rows, windowed)``: the newest of display *rows* within *max_rows* rows and *max_bytes* of their JSON
+    (the newest row is always kept, however big). When older rows are left out, the first kept row carries
+    ``archived_truncated`` and its ``row_id``: the marker a viewer pages the rest from (``session.transcript``,
+    newest first). The window never opens on a tool result, whose call is before it. Only the newest rows are
+    sized, so a long chat costs what the window holds, not the transcript."""
+    if not rows or (max_rows is None and max_bytes is None):
+        return rows, False
+    start, used = len(rows), 0
+    while start > 0:
+        if max_rows is not None and len(rows) - start >= max_rows:
+            break
+        size = len(json.dumps(rows[start - 1], default=str))
+        if max_bytes is not None and start < len(rows) and used + size > max_bytes:
+            break
+        used, start = used + size, start - 1
+    while 0 < start < len(rows) - 1 and rows[start].get('role') not in ('user', 'assistant'):
+        start += 1
+    if start == 0 or type(rows[start].get('row_id')) is not int:
+        return rows, False
+    return [{**rows[start], 'archived_truncated': True}, *rows[start + 1:]], True
+
+
 class HistoryMoved(Exception):
     """The lineage ``prepare_history`` read no longer stands (a rewind, a compaction, a rewrite landed since), and
     ``local_history`` runs on the owner loop, where re-reading it would stall every other request. The caller

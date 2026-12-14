@@ -4,7 +4,7 @@ Reuse upstream authority-only value shapes; these overrides do not widen METHODS
 """
 from typing import Literal
 
-from pydantic import RootModel
+from pydantic import Field, RootModel
 
 from .base import JsonValue, Params, Result
 from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage
@@ -75,6 +75,12 @@ class CanonicalResumeParams(ProfileParams):
     # A renderer (the Ink TUI) asks for main's display projection of the same rows
     # (``tui_gateway.session_history._history_to_messages``) as ``display_messages``.
     display_projection: bool = False
+    # A bounded tail of the transcript, for a viewer that pages the rest itself (the hub): at most
+    # ``tail_rows`` of the newest display rows within ``tail_bytes`` of their JSON. The first row then carries
+    # ``archived_truncated`` and its ``row_id`` (page earlier rows from it with ``session.transcript``, newest
+    # first); ``message_count`` stays the chat's. Without either, the whole transcript, as before.
+    tail_rows: int | None = Field(None, ge=1, le=20000)
+    tail_bytes: int | None = Field(None, ge=4096, le=8 * 1024 * 1024)
 
 
 class CanonicalWithdrawnInput(Result):
@@ -212,6 +218,8 @@ class CanonicalSnapshot(Result):
     messages: list[TranscriptMessage]
     # True when the resume asked ``omit_messages``: ``messages`` is empty and the client pages the transcript.
     messages_omitted: bool | None = None
+    # True when the resume asked ``tail_rows`` / ``tail_bytes`` and the chat has older rows than ``messages`` holds.
+    messages_windowed: bool | None = None
     # Present only when ``display_projection`` was asked: the rows as main's TUI rendered them.
     display_messages: list[TranscriptMessage] | None = None
     message_count: int
