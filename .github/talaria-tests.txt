@@ -1314,6 +1314,7 @@ tests/agent/test_compaction_eval.py
 tests/agent/test_compaction_eval_recorded.py
 tests/agent/test_compaction_one_path.py
 tests/agent/test_compaction_workstate_parts.py
+tests/agent/test_profiles_never_claude_real_config.py
 tests/gateway/test_goal_command_reply_first.py
 tests/gateway/test_goal_command_starts_turn.py
 tests/hermes_cli/test_gateway_goal_manager_signature.py
