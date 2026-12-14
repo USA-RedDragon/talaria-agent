@@ -139,7 +139,8 @@ async def _owned_mutation(authority, actor, ref, params):
             supersede = params.get('operation') == 'model' and await asyncio.to_thread(supersede_enabled, authority)
             before = None
             if supersede:
-                await asyncio.to_thread(refuse_superseded_confirm, authority, ref.session_id, params.get('payload'))
+                await asyncio.to_thread(refuse_superseded_confirm, authority, ref.session_id, params.get('payload'),
+                                        principal_id=actor.subject, request_id=params.get('request_id'))
                 before = await asyncio.to_thread(stored_pick, authority, ref.session_id)
             # The user answered the question this pick's slot was asked with: that answer is the approval,
             # whatever the context became while it waited (a running turn, a queued follower).

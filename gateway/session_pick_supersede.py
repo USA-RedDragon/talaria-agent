@@ -40,10 +40,18 @@ def stored_pick(authority, session_id):
     return None if stored is None else stored.stored
 
 
-def refuse_superseded_confirm(authority, session_id, payload):
-    """Refuse a confirmed pick whose token belongs to a pick a newer one replaced."""
+def refuse_superseded_confirm(authority, session_id, payload, *, principal_id=None, request_id=None):
+    """Refuse a confirmed pick whose token belongs to a pick a newer one replaced.
+
+    An exact retry (the same request id of the same user, already committed) is the same user action
+    and is not refused: applying the pick is what retired its token, and the commit answers the retry
+    with its stored receipt.
+    """
     token = payload.get('confirm') if isinstance(payload, dict) else None
     if not token:
+        return
+    if principal_id is not None and request_id is not None and authority_persistence(
+            authority).runtime.has_mutation_receipt(principal_id, session_id, request_id):
         return
     if token in authority_persistence(authority).runtime.superseded_pick_tokens(session_id):
         raise AuthorityRefusal('pick_superseded', field='confirm',

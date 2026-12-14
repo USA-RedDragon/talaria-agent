@@ -62,8 +62,8 @@ def _stored(db, ref):
     return json.loads(row[0]) if row else None
 
 
-async def _mutate(owner, db, ref, rid, model, confirm=None, call=1):
-    snap = session_row(db, ref.session_id)
+async def _mutate(owner, db, ref, rid, model, confirm=None, call=1, snap=None):
+    snap = snap or session_row(db, ref.session_id)
     payload = {'model': model, **({'confirm': confirm} if confirm else {})}
     return await owner.dispatch({'id': call, 'method': 'session.mutate', 'params': {
         'session_id': ref.session_id, 'request_id': rid, 'expected_revision': snap['runtime_revision'],
@@ -185,3 +185,24 @@ async def test_a_reasoning_level_stored_beside_the_pick_survives_a_newer_ask(tmp
         await owner.close()
         store.close_all_db_handles()
 
+
+
+@pytest.mark.asyncio
+async def test_an_exact_retry_of_an_applied_confirm_gets_its_receipt_not_pick_superseded(tmp_path, monkeypatch):
+    """The answer to the first send is lost (a restart took the connection): the same request id sent again is
+    the same user action, so it returns what the first one did instead of a refusal naming a newer pick."""
+    store, db, _authority, owner, ref, events, _ = await _guarded_setup(tmp_path, monkeypatch, True)
+    try:
+        old = _asks(events)[0]
+        fences = session_row(db, ref.session_id)
+        first = await _mutate(owner, db, ref, 'confirm-a', 'model-a', confirm=old['confirm'], call=2, snap=fences)
+        assert first['result']['model'] == 'model-a', first
+        assert session_row(db, ref.session_id)['model'] == 'model-a'
+        again = await _mutate(owner, db, ref, 'confirm-a', 'model-a', confirm=old['confirm'], call=3, snap=fences)
+        assert again.get('result', {}).get('model') == 'model-a', again
+        # A different user action with the dead token is still refused.
+        other = await _mutate(owner, db, ref, 'confirm-a-2', 'model-a', confirm=old['confirm'], call=4)
+        assert other['error']['data']['reason'] == 'pick_superseded', other
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
