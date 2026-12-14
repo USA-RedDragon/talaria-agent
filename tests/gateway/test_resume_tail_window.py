@@ -143,3 +143,11 @@ async def test_three_simultaneous_resumes_of_a_huge_chat_keep_the_loop_responsiv
         assert max(sizes) < 600 * 1024, sizes
         assert max(lags) < 0.25, max(lags)
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_describe_lists_the_window_for_clients_that_ask_first(tmp_path, monkeypatch):
+    with _session(tmp_path, monkeypatch) as (_db, _authority, owner, _ref, _target):
+        reply = await _call(owner, 'runtime.describe')
+        assert 'resume-tail-window-v1' in reply['result']['capabilities'], reply
+        await owner.close()

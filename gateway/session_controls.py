@@ -616,6 +616,8 @@ class AuthorityConnection:
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1', 'session-list-audience-v1',
                                  'tool-background-v1', 'transcript-tool-details-v1', 'clarify-card-v1',
+                                 # session.resume takes tail_rows / tail_bytes (gateway/session_local_recovery.tail_window).
+                                 'resume-tail-window-v1',
                                  # sessions.changed carries running and session_ids (change_watcher._sessions_changed_payload).
                                  'sessions-changed-ids-v1',
                                  *await asyncio.to_thread(self._image_render_capabilities)],
