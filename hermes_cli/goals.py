@@ -1752,7 +1752,10 @@ def _turn_used_tools(session_id: str) -> Optional[bool]:
         db = _get_session_db()
         if db is None:
             return None
-        rows = db.get_messages(str(session_id), limit=400, latest=True)
+        from persistence.conversation.messages import TranscriptRead
+
+        rows = [row.as_wire_row() for row in db.messages.read_transcript(
+            str(session_id), TranscriptRead(limit=400, latest=True))]
     except Exception:
         return None
     if not rows:
