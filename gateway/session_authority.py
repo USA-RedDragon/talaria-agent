@@ -155,6 +155,8 @@ async def keyed_turn(table, key, *, queued=None):
 
 
 class SessionAuthority:
+    _prefetched = None  # ``attach``'s reads for its locked part: (session id, admissions, session row)
+
     def __init__(self, runner, *, profile_id, instance_id, epoch, persistence):
         self.runner = runner
         self.profile_id = profile_id
@@ -348,7 +350,10 @@ class SessionAuthority:
         """Pending admissions as the event stream presents them: a settlement committed but not yet
         published (``LiveSession.settling``) still reads as its started claim. Callers that pair the
         result with stream state hold ``event_stream.lock``, under which ``settling`` changes."""
-        rows = [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+        pre = self._prefetched
+        listed = (pre[1] if pre is not None and pre[0] == ref.session_id
+                  else authority_persistence(self).admissions.list(session_id=ref.session_id))
+        rows = [admission_row(row) for row in listed]
         live = self.sessions.get(ref.session_id)
         masked = dict(live.settling) if live is not None else {}
         if not masked:
@@ -358,7 +363,8 @@ class SessionAuthority:
         return sorted(rows.values(), key=lambda row: row['seq'])
 
     def _handle(self, ref):
-        row = authority_persistence(self).sessions.get(ref.session_id)
+        pre = self._prefetched
+        row = pre[2] if pre is not None and pre[0] == ref.session_id else authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
             raise AuthorityRefusal('not_found')
         pending = self._pending_rows(ref)
@@ -403,48 +409,59 @@ class SessionAuthority:
             # A delete or eviction can land during those awaits: re-check, so it answers not_found, never a KeyError.
             self.authorize(actor, ref, 'session:read')
             live = self.sessions[ref.session_id]
+            # The two reads the locked part makes first (the session row, its admissions) are read off the loop
+            # now: a read there waited on a busy reader pool, with the loop held (stall of 2026-12-14). They
+            # stand only if no write committed since (the store's generation token), else it reads them itself.
+            store = authority_persistence(self)
+            token = store.sessions.read_generation()
+            fetched = await asyncio.to_thread(
+                lambda: (store.sessions.get(ref.session_id), store.admissions.list(session_id=ref.session_id)))
             locked = time.perf_counter()
-            with live.event_stream.lock:
-                note_stage('lockwait', time.perf_counter() - locked)
-                with stage('handle'):
-                    handle = self._handle(ref)  # before the viewer joins: a delete committed meanwhile is not_found
-                # Before the viewer joins, so a transcript that moved under the prepared read (a rewind, a
-                # compaction: ``HistoryMoved``) is prepared again off the loop with nothing to undo.
-                with stage('lhist'):
-                    try:
-                        if history:
-                            rows, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
-                        else:
-                            rows, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False))
-                    except HistoryMoved:
-                        continue
-                subscription = next((key for key, member in live.subscribers.items()
-                                     if member == actor), None) or uuid.uuid4().hex
-                live.subscribers[subscription] = actor
-                live.viewer_revision += 1
-                self.pending_closes.pop(ref.session_id, None)
-                from gateway.session_viewer_close import cancel_orphan_close
-                cancel_orphan_close(self, ref.session_id)
-                from tools.async_delegation import allow_for_session
-                allow_for_session((self.profile_id, ref.session_id))  # a closed session's work may start again
-                transport = self.events.get(actor.transport_id)
-                if transport is not None:
-                    if replay_from is not None and not live.event_stream.fanout.contains(transport):
-                        live.event_stream.catch_up(transport, *replay_from)
-                    live.event_stream.fanout.attach(transport)
-                    live.event_stream.on_overflow = partial(self._retire_overflowed, ref.session_id)
-                active_generation = handle.execution_generation if handle.execution_state == "running" else None
-                prompts = live.controls.snapshot(ref.session_id, active_generation)
-                epoch, sequence = live.event_stream.watermark()
-                # Read under the same lock as the sequence: the text holds every delta up to it and none after.
-                reply = live.event_stream.reply_for(active_generation) if active_generation is not None else ''
-                inflight = {'text': reply, 'sequence': sequence} if reply else None
-                # The running turn's frames up to the same sequence: the viewer shows them, then the frames after.
-                frames = live.event_stream.turn_for(active_generation) if active_generation is not None else []
-                turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
-                snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, rows,
-                                            tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                            transcript_target=target, inflight_reply=inflight, inflight_turn=turn)
+            try:
+                with live.event_stream.lock:
+                    note_stage('lockwait', time.perf_counter() - locked)
+                    self._prefetched = (ref.session_id, fetched[1], fetched[0]) if token == store.sessions.read_generation() else None
+                    with stage('handle'):
+                        handle = self._handle(ref)  # before the viewer joins: a delete committed meanwhile is not_found
+                    # Before the viewer joins, so a transcript that moved under the prepared read (a rewind, a
+                    # compaction: ``HistoryMoved``) is prepared again off the loop with nothing to undo.
+                    with stage('lhist'):
+                        try:
+                            if history:
+                                rows, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
+                            else:
+                                rows, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False))
+                        except HistoryMoved:
+                            continue
+                    subscription = next((key for key, member in live.subscribers.items()
+                                         if member == actor), None) or uuid.uuid4().hex
+                    live.subscribers[subscription] = actor
+                    live.viewer_revision += 1
+                    self.pending_closes.pop(ref.session_id, None)
+                    from gateway.session_viewer_close import cancel_orphan_close
+                    cancel_orphan_close(self, ref.session_id)
+                    from tools.async_delegation import allow_for_session
+                    allow_for_session((self.profile_id, ref.session_id))  # a closed session's work may start again
+                    transport = self.events.get(actor.transport_id)
+                    if transport is not None:
+                        if replay_from is not None and not live.event_stream.fanout.contains(transport):
+                            live.event_stream.catch_up(transport, *replay_from)
+                        live.event_stream.fanout.attach(transport)
+                        live.event_stream.on_overflow = partial(self._retire_overflowed, ref.session_id)
+                    active_generation = handle.execution_generation if handle.execution_state == "running" else None
+                    prompts = live.controls.snapshot(ref.session_id, active_generation)
+                    epoch, sequence = live.event_stream.watermark()
+                    # Read under the same lock as the sequence: the text holds every delta up to it and none after.
+                    reply = live.event_stream.reply_for(active_generation) if active_generation is not None else ''
+                    inflight = {'text': reply, 'sequence': sequence} if reply else None
+                    # The running turn's frames up to the same sequence: the viewer shows them, then the frames after.
+                    frames = live.event_stream.turn_for(active_generation) if active_generation is not None else []
+                    turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
+                    snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, rows,
+                                                tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
+                                                transcript_target=target, inflight_reply=inflight, inflight_turn=turn)
+            finally:
+                self._prefetched = None
             break
         note_stage('locked', time.perf_counter() - locked)
         from gateway.session_viewer_close import cancel_persisted_close

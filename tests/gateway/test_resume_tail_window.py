@@ -151,3 +151,31 @@ async def test_runtime_describe_lists_the_window_for_clients_that_ask_first(tmp_
         reply = await _call(owner, 'runtime.describe')
         assert 'resume-tail-window-v1' in reply['result']['capabilities'], reply
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_the_attach_reads_its_session_row_and_admissions_off_the_loop(tmp_path, monkeypatch):
+    """A stall report (2026-12-14, three resumes in flight) had the loop in ``get_session`` called from the
+    attach's locked part, waiting on a busy reader pool. A quiet store's reads there are made on a worker."""
+    import threading
+    import traceback
+
+    with _session(tmp_path, monkeypatch) as (db, authority, owner, ref, target):
+        _grow(db, target, 50)
+        db = authority.persistence
+        loop_thread, hits, calls = threading.current_thread(), [], []
+
+        def spy(real):
+            def read(*args, **kwargs):
+                calls.append(1)
+                if threading.current_thread() is loop_thread:
+                    stack = [frame.name for frame in traceback.extract_stack()]
+                    if '_handle' in stack or '_pending_rows' in stack:
+                        hits.append(stack[-6:])
+                return real(*args, **kwargs)
+            return read
+        monkeypatch.setattr(db.sessions, 'get', spy(db.sessions.get))
+        monkeypatch.setattr(db.admissions, 'list', spy(db.admissions.list))
+        await _resume(owner, ref, tail_rows=1000, tail_bytes=256 * 1024)
+        assert calls and not hits, (len(calls), hits)
+        await owner.close()
