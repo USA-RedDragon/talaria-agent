@@ -47,7 +47,7 @@ class GoalModel(Model):
         super().do_POST()
 
 
-def _run(tmp_path, scenario):
+def _run(tmp_path, scenario, source='gui'):
     root = Path(__file__).resolve().parents[2]
     home, user, work = tmp_path / 'state', tmp_path / 'user', tmp_path / 'work'
     home.mkdir(mode=0o700)
@@ -81,7 +81,7 @@ def _run(tmp_path, scenario):
 
     async def probe(desc):
         async with websocket(home, desc) as ws:
-            created = await rpc(ws, 'session.create', request_id='rows', source='gui', toolsets=[], cwd=str(work))
+            created = await rpc(ws, 'session.create', request_id='rows', source=source, toolsets=[], cwd=str(work))
             await scenario(ws, created['result']['session_id'], peer, out)
 
     try:
@@ -166,4 +166,22 @@ def test_goal_set_answers_at_once_while_a_turn_runs(tmp_path):
 
     out = _run(tmp_path, scenario)
     assert out['replace']['result']['type'] == 'exec', out['replace']
+    assert out['waited'] < 5, out['waited']
+
+
+@pytest.mark.platforms('linux')
+def test_classic_cli_goal_after_a_finished_turn_answers_and_starts_its_turn(tmp_path):
+    """The classic CLI view's order: a cli session, one finished turn, then ``/goal <text>``: the command answers
+    "Goal set" at once and its goal turn reaches the model."""
+    async def scenario(ws, sid, peer, out):
+        await rpc(ws, 'prompt.submit', session_id=sid, submission_id='first', text='first question')
+        await _until(lambda: len(_chat_requests(peer)) >= 1, 'the first turn never reached the model')
+        await asyncio.sleep(2)
+        started = time.monotonic()
+        out['set'] = await asyncio.wait_for(rpc(ws, 'slash.exec', session_id=sid, command='goal ship the cache'), 15)
+        out['waited'] = time.monotonic() - started
+        await _until(lambda: len(_chat_requests(peer)) >= 2, 'the goal turn never reached the model')
+
+    out = _run(tmp_path, scenario, source='cli')
+    assert out['set']['result']['type'] == 'exec' and 'Goal set' in out['set']['result']['output'], out['set']
     assert out['waited'] < 5, out['waited']
