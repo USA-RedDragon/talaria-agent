@@ -78,9 +78,15 @@ jobs:
   # The desktop app's TypeScript: nothing else in this workflow compiles or tests it, so a change to
   # apps/desktop (the goal card's wait barriers, for one) would reach an image untested.
   desktop:
-    name: Desktop typecheck and tests
+    name: Desktop typecheck and tests ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The ui project took 21 to 30 minutes in one job, so a slow runner hit the 30 minute limit.
+    # Four shards keep each job well inside it.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,4 +110,4 @@ jobs:
 
       - name: vitest (ui)
         working-directory: apps/desktop
-        run: pnpm exec vitest run --project ui
+        run: pnpm exec vitest run --project ui --shard ${{ matrix.shard }}
