@@ -4109,6 +4109,7 @@ export interface CommandsCatalogParams {
 export interface CommandsCatalogResult {
   pairs?: string[][]
   sub?: Record<string, string[]>
+  subs?: Record<string, SubcommandCatalogEntry[]>
   canon?: Record<string, string>
   commands?: Record<string, CommandCatalogMeta>
   categories?: CommandCategory[]
@@ -4117,6 +4118,13 @@ export interface CommandsCatalogResult {
   warning?: string
   plugin_discovery_error?: string
   plugin_commands?: Record<string, string>
+}
+/** One subcommand a command declares as ``sub_defs`` (``hermes_cli/subdefs.py``). */
+export interface SubcommandCatalogEntry {
+  name: string
+  args?: string
+  help?: string
+  aliases?: string[]
 }
 export interface CommandCatalogMeta {
   argument_mode?: ArgumentMode | null

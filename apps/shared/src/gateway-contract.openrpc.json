@@ -13951,6 +13951,16 @@
             "title": "Sub",
             "type": "object"
           },
+          "subs": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/SubcommandCatalogEntry"
+              },
+              "type": "array"
+            },
+            "title": "Subs",
+            "type": "object"
+          },
           "canon": {
             "additionalProperties": {
               "type": "string"
@@ -47529,6 +47539,38 @@
           "content"
         ],
         "title": "SubagentTodoItem",
+        "type": "object"
+      },
+      "SubcommandCatalogEntry": {
+        "additionalProperties": false,
+        "description": "One subcommand a command declares as ``sub_defs`` (``hermes_cli/subdefs.py``).",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "args": {
+            "default": "",
+            "title": "Args",
+            "type": "string"
+          },
+          "help": {
+            "default": "",
+            "title": "Help",
+            "type": "string"
+          },
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Aliases",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "SubcommandCatalogEntry",
         "type": "object"
       },
       "SubscriptionChangeEffect": {

@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
 from prompt_toolkit.completion import Completer, Completion
 
-from hermes_cli.commands import COMMANDS, SUBCOMMANDS
+from hermes_cli.commands import COMMANDS, SUBCOMMAND_HELP, SUBCOMMANDS
 
 # (config-file signature, personalities) memo for /personality completion.
 _personalities_memo: Optional[
@@ -440,7 +440,7 @@ class SlashCommandCompleter(Completer):
                 yield from handler(sub_text, sub_text.lower())
             elif first_arg and base_cmd in SUBCOMMANDS and self._command_allowed(base_cmd):
                 yield from _prefix_completions(
-                    ((s, None) for s in SUBCOMMANDS[base_cmd]), sub_text)
+                    ((s, SUBCOMMAND_HELP.get(base_cmd, {}).get(s)) for s in SUBCOMMANDS[base_cmd]), sub_text)
             return
         word = text[1:]
 

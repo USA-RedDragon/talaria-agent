@@ -10,6 +10,7 @@ import logging
 from typing import Callable
 
 from hermes_cli import goals
+from hermes_cli.goal_verbs import VERB_OF_WORD, VERBS_BY_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -230,21 +231,46 @@ def _gate_clear(mgr, arg):
 
 
 _GATE_HANDLERS = {"add": _gate_add, "remove": _gate_remove, "rm": _gate_remove, "clear": _gate_clear}
-_EXACT_HANDLERS = {
-    "": _status, "status": _status, "show": _show, "pause": _pause,
-    "resume": _resume, "continue": _resume, "unpause": _resume,
-    "clear": _clear, "stop": _clear, "done": _clear, "unwait": _unwait,
+
+
+@dataclass(frozen=True)
+class _Ctx:
+    """What a verb handler may need beyond the manager and its argument text."""
+    authorize_gate: Callable[[], str | None]
+    render: Callable
+    last_user_message: object = None
+    progress: Callable[[str], None] | None = None
+    mid_run: bool = False
+
+
+# Every verb's handler, keyed by the canonical name in goal_verbs.GOAL_VERBS (the one declaration of
+# /goal's verbs: completer, catalog, help and the mid-run control set derive from it).
+# Signature: handler(mgr, rest, ctx) -> GoalCommandResult.
+VERB_HANDLERS: dict[str, Callable] = {
+    "status": lambda mgr, rest, ctx: _status(mgr, rest, ctx.render),
+    "show": lambda mgr, rest, ctx: _show(mgr, rest, ctx.render),
+    "pause": lambda mgr, rest, ctx: _pause(mgr, rest, ctx.render),
+    "resume": lambda mgr, rest, ctx: _resume(mgr, rest, ctx.render),
+    "clear": lambda mgr, rest, ctx: _clear(mgr, rest, ctx.render),
+    "unwait": lambda mgr, rest, ctx: _unwait(mgr, rest, ctx.render),
+    "wait": lambda mgr, rest, ctx: _wait(mgr, rest),
+    "gate": lambda mgr, rest, ctx: _gate(mgr, rest, ctx.authorize_gate),
+    "step": lambda mgr, rest, ctx: _step(mgr, rest, ctx.authorize_gate),
+    "allow": lambda mgr, rest, ctx: _allow(mgr, rest, ctx.authorize_gate),
+    "style": lambda mgr, rest, ctx: _style(mgr, rest),
+    "--": lambda mgr, rest, ctx: _set(mgr, rest, drafting=False, last_user_message=ctx.last_user_message,
+                                       render=ctx.render, progress=ctx.progress, mid_run=ctx.mid_run),
+    "draft": lambda mgr, rest, ctx: _set(mgr, rest, drafting=True, last_user_message=ctx.last_user_message,
+                                          render=ctx.render, progress=ctx.progress, mid_run=ctx.mid_run),
 }
-# Non-destructive control verbs: with trailing words the verb still wins, so
-# `/goal resume last goal` resumes instead of silently replacing the goal text.
-# clear/stop/done stay out — guessing wrong would end a goal the user meant to keep.
-_BARE_CONTROL_VERBS = frozenset({"resume", "continue", "unpause", "pause", "status", "show", "unwait"})
+# A bare word that is a whole-argument command (`/goal`, `/goal stop`) -> canonical verb.
+_EXACT_WORDS = {"": VERBS_BY_NAME["status"], **{w: v for w, v in VERB_OF_WORD.items() if v.kind in ("bare", "exact")}}
 # First words that make a command goal control (the gateway busy path dispatches these).
-_CONTROL_FIRST_WORDS = _BARE_CONTROL_VERBS | {"wait", "gate", "step", "allow", "style"}
+_CONTROL_FIRST_WORDS = frozenset(w for w, v in VERB_OF_WORD.items() if v.kind in ("bare", "args"))
 
 
-def _bare_control(mgr, verb, rest, render):
-    result = _EXACT_HANDLERS[verb](mgr, "", render)
+def _bare_control(mgr, verb, rest, ctx):
+    result = VERB_HANDLERS[verb.name](mgr, "", ctx)
     return replace(result, output=result.output + (
         f"\n(ignored {rest!r}: a control command never sets goal text — use /goal -- <text> "
         "when the goal really starts with a control word.)"))
@@ -321,7 +347,7 @@ def is_goal_control(arg: str) -> bool:
     """Whether this command controls an existing goal rather than replacing it."""
     normalized = arg.strip().lower()
     first = normalized.split(None, 1)[0] if normalized else ""
-    return normalized in _EXACT_HANDLERS or first in _CONTROL_FIRST_WORDS
+    return normalized in _EXACT_WORDS or first in _CONTROL_FIRST_WORDS
 
 
 def dispatch_goal_command(
@@ -337,35 +363,24 @@ def dispatch_goal_command(
     """
     arg = arg.strip()
     tokens = arg.split(None, 1)
-    verb = tokens[0].lower() if tokens else ""
+    word = tokens[0].lower() if tokens else ""
     rest = tokens[1].strip() if len(tokens) > 1 else ""
+    ctx = _Ctx(authorize_gate, render, last_user_message, progress, mid_run)
     prefix = "Invalid goal"
     try:
-        if verb == "--":
-            # Verbatim goal text for goals that start with a control word (`/goal -- pause the cron`).
-            return _set(mgr, rest, drafting=False, last_user_message=last_user_message,
-                        render=render, progress=progress, mid_run=mid_run)
-        if handler := _EXACT_HANDLERS.get(arg.lower()):
-            return handler(mgr, "", render)
-        if verb in _BARE_CONTROL_VERBS:
-            return _bare_control(mgr, verb, rest, render)
-        if verb == "wait":
-            prefix = "/goal wait"
-            return _wait(mgr, rest)
-        if verb == "gate":
-            prefix = "/goal gate"
-            return _gate(mgr, rest, authorize_gate)
-        if verb == "step":
-            prefix = "/goal step"
-            return _step(mgr, rest, authorize_gate)
-        if verb == "allow":
-            prefix = "/goal allow"
-            return _allow(mgr, rest, authorize_gate)
-        if verb == "style":
-            prefix = "/goal style"
-            return _style(mgr, rest)
-        return _set(mgr, rest if verb == "draft" else arg,
-                    drafting=verb == "draft", last_user_message=last_user_message,
+        if (exact := _EXACT_WORDS.get(arg.lower())) is not None:
+            return VERB_HANDLERS[exact.name](mgr, "", ctx)
+        verb = VERB_OF_WORD.get(word)
+        if verb is not None and verb.kind == "bare":
+            return _bare_control(mgr, verb, rest, ctx)
+        if verb is not None and verb.kind == "args":
+            prefix = f"/goal {verb.name}"
+            return VERB_HANDLERS[verb.name](mgr, rest, ctx)
+        if verb is not None and verb.kind == "text":
+            # `-- <text>` is verbatim goal text for goals that start with a control word
+            # (`/goal -- pause the cron`); `draft <text>` drafts a contract first.
+            return VERB_HANDLERS[verb.name](mgr, rest, ctx)
+        return _set(mgr, arg, drafting=False, last_user_message=last_user_message,
                     render=render, progress=progress, mid_run=mid_run)
     except (RuntimeError, ValueError, IndexError) as exc:
         output = (render("gateway.goal.invalid", "Invalid goal: {error}", error=str(exc))

@@ -244,6 +244,7 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None) -> d
     return {
         "pairs": cat.pairs, "sub": {k: v[:] for k, v in module_loader("hermes_cli.commands").SUBCOMMANDS.items()},
         "canon": cat.canon,
+        "subs": module_loader("hermes_cli.commands").command_subcommand_catalog(),
         "commands": cat.commands,
         "categories": [{"name": c, "pairs": rows} for c, rows in cat.cat_map.items()],
         "skills": skills, "skill_count": len(skills), "warning": warning, "plugin_discovery_error": plugin_error,

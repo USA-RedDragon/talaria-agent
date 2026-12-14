@@ -16,6 +16,8 @@ from typing import Optional
 from utils import is_truthy_value
 from agent.i18n import t
 from hermes_constants import INDICATOR_STYLES
+from hermes_cli.goal_verbs import GOAL_VERBS
+from hermes_cli.subdefs import HEARTBEAT_SUBS, SubDef
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,20 @@ class CommandDef:
     # relevant review actions with CLI-hub mutations (e.g. /skills install),
     # so offering the command doesn't widen the whole family.
     desktop_subcommands: tuple[str, ...] | None = None
+    # Subcommands declared once next to their handlers (hermes_cli.subdefs.SubDef): ``subcommands`` is
+    # derived from their names, ``{subs}`` in ``args_hint`` from their usage, and ``commands.catalog``
+    # carries each one's argument hint and help. Set these OR ``subcommands``, not both.
+    sub_defs: tuple[SubDef, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.sub_defs:
+            return
+        if self.subcommands:
+            raise ValueError(f"/{self.name}: give sub_defs or subcommands, not both")
+        object.__setattr__(self, "subcommands", tuple(s.name for s in self.sub_defs))
+        if "{subs}" in self.args_hint:
+            usage = " | ".join(s.usage() if s.args.startswith("<") else s.name for s in self.sub_defs)
+            object.__setattr__(self, "args_hint", self.args_hint.replace("{subs}", usage))
 
     def describe(self) -> str:
         """Localized description (``slash.<name>.description``); ``description`` is the English source."""
@@ -149,11 +165,10 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("steer", "Inject a message after the next tool call without interrupting", "Session",
                aliases=("s",), args_hint="<prompt>", busy_policy="dispatch", busy_handler="steer"),
     CommandDef("goal", "Set a standing goal Hermes works on across turns until done, stopped or stuck (no turn limit)", "Session",
-               args_hint="[text | -- <text> | draft <text> | show | gate add <cmd> | pause | resume | clear | status | wait <pid> | unwait]",
+               args_hint="[text | {subs}]", sub_defs=GOAL_VERBS,
                argument_mode="mixed", busy_policy="dispatch", busy_handler="goal"),
     CommandDef("heartbeat", "Set a recurring prompt that re-enters this session when idle", "Session",
-               aliases=("hb",), args_hint="[every <interval> <prompt> | status | pause | resume | clear]",
-               subcommands=("status", "pause", "resume", "clear"),
+               aliases=("hb",), args_hint="[{subs}]", sub_defs=HEARTBEAT_SUBS,
                busy_policy="dispatch"),
     CommandDef("refine", "Review this conversation now and save lessons to memory/skills", "Session",
                args_hint="[focus instructions]"),
@@ -445,6 +460,18 @@ _LAZY_LOCALIZED_TABLES = {"COMMANDS": build_commands, "COMMANDS_BY_CATEGORY": bu
 # registry order), then pipe patterns in args_hint ("[on|off|status]") as fallback.
 SUBCOMMANDS: dict[str, list[str]] = {
     f"/{_cmd.name}": list(_cmd.subcommands) for _cmd in COMMAND_REGISTRY if _cmd.subcommands}
+
+def command_subcommand_catalog() -> dict[str, list[dict[str, object]]]:
+    """``{"/cmd": [{name, args, help, aliases}, ...]}`` for every command whose subcommands are declared
+    as ``sub_defs``: the catalog clients (hub, desktop, TUI) complete the second word from this."""
+    return {f"/{cmd.name}": [{"name": s.name, "args": s.args, "help": s.help, "aliases": list(s.aliases)}
+                             for s in cmd.sub_defs]
+            for cmd in COMMAND_REGISTRY if cmd.sub_defs}
+
+
+# "/cmd" -> {subcommand: one-line help}, for the commands that declare ``sub_defs``.
+SUBCOMMAND_HELP: dict[str, dict[str, str]] = {
+    f"/{_cmd.name}": {s.name: s.help for s in _cmd.sub_defs} for _cmd in COMMAND_REGISTRY if _cmd.sub_defs}
 
 _PIPE_SUBS_RE = re.compile(r"[a-z]+(?:\|[a-z]+)+")
 for _cmd in COMMAND_REGISTRY:

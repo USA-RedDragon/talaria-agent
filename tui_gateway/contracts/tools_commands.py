@@ -229,9 +229,20 @@ class SkillCatalogEntry(Result):
     origin: str = "local"
 
 
+class SubcommandCatalogEntry(Result):
+    """One subcommand a command declares as ``sub_defs`` (``hermes_cli/subdefs.py``)."""
+    name: str
+    args: str = ""
+    help: str = ""
+    aliases: list[str] = Field(default_factory=list)
+
+
 class CommandsCatalogResult(Result):
     pairs: list[list[str]] = Field(default_factory=list)
     sub: dict[str, list[str]] = Field(default_factory=dict)
+    # ``/command`` -> its subcommands with argument hint and one-line help, from the command's own
+    # ``sub_defs``; complete the second word from this, not from ``sub`` (names only) or the usage text.
+    subs: dict[str, list[SubcommandCatalogEntry]] = Field(default_factory=dict)
     canon: dict[str, str] = Field(default_factory=dict)
     commands: dict[str, CommandCatalogMeta] = Field(default_factory=dict)
     categories: list[CommandCategory] = Field(default_factory=list)
