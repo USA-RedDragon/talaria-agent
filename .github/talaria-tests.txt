@@ -976,6 +976,9 @@ tests/test_hermes_logging.py
 tests/test_load_yaml_file_readonly.py
 tests/test_session_spillover_cleanup.py
 tests/test_storage_user_copy.py
+tests/tools/approval_automode/test_judge_cache.py
+tests/tools/approval_automode/test_judge_checkpoints.py
+tests/tools/approval_automode/test_llama_slot_sim.py
 tests/tools/test_always_approval_keeps_managed_config.py
 tests/tools/test_approval.py
 tests/tools/test_approval_denied_ask.py

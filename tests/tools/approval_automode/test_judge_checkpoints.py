@@ -2,16 +2,17 @@
 
 The judge (Qwen3.6-35B-A3B, llama-server 39febd2ad) is a hybrid recurrent model: a slot cannot be cut back to the
 longest common prefix with the new prompt, only to a saved context checkpoint at or before it. The server saves
-them at the start of the last user message, at user starts at least ``--checkpoint-min-step`` (8192 tokens) past
-the previous one, and 4 + n_ubatch and 4 tokens before the prompt's end (tools/server/server-context.cpp).
+them at the start of the last user message (always), at other user starts more than ``--checkpoint-min-step``
+(8192 tokens) past the newest checkpoint, and 4 + n_ubatch and 4 tokens before the prompt's end
+(tools/server/server-context.cpp:4502-4588).
 
 2026-12-13, t90, live: the review was one user message, so the only checkpoint inside the user turn was 1,028
 tokens before its end. The next review shares the transcript but not what follows it (the earlier calls that name
 the action's paths, the action, the stage line: more than 1,028 tokens), so 66 of 95 reviews resumed at the rules
 (11,155 tokens) and read the whole transcript again, although consecutive prompts shared ~90%.
 
-Real prompt builders, the real slot choice and the real ``_complete``; only the model call is faked, and the server's
-checkpoint rule is modelled on characters (``estimate_tokens_rough``: 4 characters a token).
+Real prompt builders, the real slot choice and the real ``_complete``; only the model call is faked, and the server is
+``llama_slot_sim`` (the 39febd2ad rules, checked against the t90 and t91 journals).
 """
 
 from __future__ import annotations
@@ -27,9 +28,8 @@ from tools import approval_automode as A
 from tools import approval_judge_slots
 from tools.approval_context import reset_current_session_key, set_current_session_key
 
-CHARS = 4  # characters per token, as estimate_tokens_rough
-UBATCH = 1024  # judge-llama -ub
-MIN_STEP = 8192  # llama-server --checkpoint-min-step default
+from . import llama_slot_sim as sim
+
 
 WORDS = ["build", "cargo", "test", "src/main.rs", "docs/notes.md", "kubectl", "logs", "grep", "error", "fix", "git",
          "python3", "scripts/run.py", "--release", "status", "diff", "commit", "README.md", "data/out.csv"]
@@ -90,44 +90,14 @@ def _review(msgs: list[dict], action: dict, chat: str = "chat-a") -> None:
         reset_current_session_key(token)
 
 
-def _render(messages: list[dict]) -> tuple[str, list[int]]:
-    """The prompt as the server sees it (ChatML) and the offset of each user message's start."""
-    text, users = "", []
-    for m in messages:
-        if m["role"] == "user":
-            users.append(len(text))
-        text += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
-    return text + "<|im_start|>assistant\n", users
-
-
-def _common(a: str, b: str) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
 def _replay(seen: list[tuple[int, list[dict]]]) -> list[dict]:
-    """Per request: where llama-server resumes on its slot (a checkpoint at or before the common prefix with the
-    slot's previous prompt), and the checkpoints it leaves for the next one."""
-    slots: dict[int, tuple[str, list[int]]] = {}
+    """Each request on the modelled server (llama_slot_sim): where its slot resumed, and the rules' end."""
+    server = sim.Server()
     out = []
     for slot, messages in seen:
-        text, users = _render(messages)
-        prev, ckpts = slots.get(slot, ("", []))
-        shared = _common(prev, text)
-        ckpts = [c for c in ckpts if c <= shared]
-        resume = max(ckpts, default=0)
-        last_user = users[-1]
-        for u in users:  # user starts the server breaks at while reading past ``resume``
-            if u > resume and (u == last_user or not ckpts or u > ckpts[-1] + MIN_STEP * CHARS):
-                ckpts.append(u)
-        for back in (4 + UBATCH, 4):
-            if len(text) - back * CHARS > resume:
-                ckpts.append(len(text) - back * CHARS)
-        slots[slot] = (text, sorted(set(ckpts)))
-        out.append({"resume": resume, "rules": users[0], "size": len(text), "first": not prev})
+        first = not server.slots[slot].tokens
+        r = server.request(slot, messages)
+        out.append({"resume": r.cached, "rules": r.rules, "size": r.prompt, "first": first})
     return out
 
 
