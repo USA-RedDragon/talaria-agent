@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import copy
+import json
 import logging
 from typing import Any, Iterator, Mapping, Optional
 
@@ -42,6 +43,64 @@ def _config() -> Mapping[str, Any]:
     except Exception:
         logger.debug("model_profiles: config unreadable", exc_info=True)
         return {}
+
+
+STORE_FILE = "model-profiles.json"
+_STORE_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+
+def _store() -> dict[str, Any]:
+    """The hub's profile store, ``$HERMES_HOME/model-profiles.json`` (written by the subagent-routes plugin; read
+    here only). Missing or unreadable = empty. Cached per file on (mtime_ns, size, inode)."""
+    try:
+        from hermes_constants import get_hermes_home
+        path = get_hermes_home() / STORE_FILE
+        st = path.stat()
+    except (OSError, ValueError):
+        return {}
+    key, stamp = str(path), (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _STORE_CACHE.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("model_profiles: %s is unreadable; using no hub profiles", path)
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    _STORE_CACHE[key] = (stamp, data)
+    return data
+
+
+def _profile(entry: Mapping[str, Any], source: str, pid: Any = None) -> dict[str, Any]:
+    match = entry.get("match") if isinstance(entry.get("match"), Mapping) else {}
+    st = copy.deepcopy(entry.get("settings")) if isinstance(entry.get("settings"), Mapping) else {}
+    if source == "hub":
+        st.pop("fence", None)  # fences come only from the deployment config
+    return {"id": str(pid if pid is not None else entry.get("name")), "name": entry.get("name"), "source": source,
+            "match": dict(match), "settings": st, "fence": st.get("fence") is True}
+
+
+def all_profiles(cfg: Optional[Mapping[str, Any]] = None) -> list[dict[str, Any]]:
+    """Every profile in match order: the deployment's ``model_profiles`` (read-only, id = name), the hub's store
+    profiles, then Default (the deployment's Default entry with the store's ``default.settings`` over it)."""
+    cfg = cfg if cfg is not None else _config()
+    store = _store()
+    entries = cfg.get("model_profiles")
+    entries = [e for e in entries if isinstance(e, Mapping)] if isinstance(entries, list) else []
+    out = [_profile(e, "deployment") for e in entries if e.get("name") != "Default"]
+    hub = store.get("profiles")
+    for e in hub if isinstance(hub, list) else []:
+        if isinstance(e, Mapping) and e.get("id"):
+            out.append(_profile(e, "hub", e["id"]))
+    default = next((e for e in entries if e.get("name") == "Default"), None)
+    store_default = store.get("default") if isinstance(store.get("default"), Mapping) else {}
+    if default is not None or store_default.get("settings"):
+        base = dict(default or {"name": "Default", "match": {"providers": ["*"]}})
+        extra = store_default.get("settings") if isinstance(store_default.get("settings"), Mapping) else {}
+        base["settings"] = {**(base.get("settings") or {}), **{k: v for k, v in extra.items() if k != "fence"}}
+        out.append(_profile(base, "default"))
+    return out
 
 
 def _names(value: Any) -> list[str]:
@@ -70,25 +129,65 @@ def identity(source: Any) -> Optional[dict[str, Any]]:
     ov = get("profile_overrides")
     if isinstance(ov, Mapping):
         ident["profile_overrides"] = dict(ov)
+    sid = get("session_id")
+    if isinstance(sid, str) and sid.strip():
+        ident["session_id"] = sid.strip()
     return ident if (ident.get("provider") or ident.get("model")) else None
 
 
+def _lineage(session_id: str) -> list[str]:
+    """The chat's session ids across context compression, newest first (the session store's compression chain)."""
+    try:
+        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+        scope = profile_scope()
+        if not store_exists(scope):
+            return [session_id]
+        with open_persistence_reader(scope.profile_dir) as store:
+            chain = [str(s) for s in store.lineage.lineage(session_id)]
+    except Exception:
+        logger.debug("model_profiles: no compression lineage for %s", session_id, exc_info=True)
+        return [session_id]
+    return list(reversed(chain)) if session_id in chain else [session_id]
+
+
+def chat_entry(chat: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """The chat's entry in the store (``chats[sid]``: picked profile, overrides), found by its session id, else by
+    walking its compression chain from the tip; {} when it has none."""
+    sid = str((chat or {}).get("session_id") or "")
+    chats = _store().get("chats")
+    if not sid or not isinstance(chats, Mapping) or not chats:
+        return {}
+    for cand in [sid] if sid in chats else _lineage(sid):
+        entry = chats.get(cand)
+        if isinstance(entry, Mapping):
+            return dict(entry)
+    return {}
+
+
 def profile_for(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
-    """The first configured profile whose ``match`` names the chat's provider id or model id; None = instance default."""
+    """The chat's profile; None = instance default. A fenced deployment profile whose ``match`` names the chat's main
+    provider or model always applies; else the profile the chat picked (store ``chats[sid].profile``); else the first
+    profile (deployment, hub, Default) whose ``match`` names it."""
     if not chat:
         return None
-    cfg = cfg if cfg is not None else _config()
-    entries = cfg.get("model_profiles")
+    profiles = all_profiles(cfg)
+    fenced_ = next((p for p in profiles if p["source"] == "deployment" and p["fence"] and _matches(p, chat)), None)
+    if fenced_ is not None:
+        return fenced_
+    picked = chat_entry(chat).get("profile")
+    if picked:
+        hit = next((p for p in profiles if p["id"] == str(picked)), None)
+        if hit is not None:
+            return hit
+    return next((p for p in profiles if _matches(p, chat)), None)
+
+
+def _matches(profile: Mapping[str, Any], chat: Mapping[str, Any]) -> bool:
+    match = profile.get("match") or {}
     prov, model = str(chat.get("provider") or "").lower(), str(chat.get("model") or "").lower()
-    for entry in entries if isinstance(entries, list) else []:
-        match = entry.get("match") if isinstance(entry, Mapping) else None
-        if not isinstance(match, Mapping):
-            continue
-        provs = [p.lower() for p in _names(match.get("providers"))]
-        mods = [m.lower() for m in _names(match.get("models"))]
-        if "*" in provs or (prov and prov in provs) or (model and model in mods):
-            return dict(entry)
-    return None
+    provs = [p.lower() for p in _names(match.get("providers"))]
+    mods = [m.lower() for m in _names(match.get("models"))]
+    return "*" in provs or bool(prov and prov in provs) or bool(model and model in mods)
 
 
 def settings(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
@@ -170,8 +269,9 @@ def chat_route(main_runtime: Optional[Mapping[str, Any]] = None) -> Optional[dic
     bound = _CHAT.get()
     if isinstance(main_runtime, Mapping) and str(main_runtime.get("provider") or "").strip():
         ident = identity(main_runtime)
-        if ident and bound and "profile_overrides" not in ident and "profile_overrides" in bound:
-            ident["profile_overrides"] = bound["profile_overrides"]
+        for key in ("profile_overrides", "session_id"):
+            if ident and bound and key not in ident and key in bound:
+                ident[key] = bound[key]
         return ident
     return bound
 
