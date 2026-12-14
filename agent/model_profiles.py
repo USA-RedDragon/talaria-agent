@@ -205,8 +205,28 @@ def settings(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]]
             base[key] = _names(base.get(key)) + [n for n in _names(value) if n not in _names(base.get(key))]
         else:
             base[key] = copy.deepcopy(value)
+    _apply_chat_overrides(base, chat, cfg)
     base["_name"] = profile.get("name")
     return base
+
+
+def _apply_chat_overrides(base: dict[str, Any], chat: Mapping[str, Any], cfg: Optional[Mapping[str, Any]]) -> None:
+    """The chat's own helper routes from the store (``chats[sid].overrides.auxiliary``, per task). On a fenced chat an
+    override whose provider is outside the set allowed without it is ignored: an override never widens a fence."""
+    over = (chat_entry(chat).get("overrides") or {}).get("auxiliary")
+    if not isinstance(over, Mapping) or not over:
+        return
+    allowed = _allowed_set(base, chat, cfg if cfg is not None else _config()) if base.get("fence") is True else None
+    aux = dict(base.get("auxiliary") or {})
+    for task, route in over.items():
+        if not isinstance(route, Mapping):
+            continue
+        if allowed is not None and str(route.get("provider") or "").strip().lower() not in allowed:
+            logger.info("model_profiles: chat override for %s on %r ignored: outside the chat's fence", task,
+                        route.get("provider"))
+            continue
+        aux[str(task)] = dict(route)
+    base["auxiliary"] = aux
 
 
 def _route_options(cfg: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
@@ -221,6 +241,10 @@ def allowed_providers(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[s
     st = settings(chat, cfg)
     if st is None or st.get("fence") is not True:
         return None
+    return _allowed_set(st, chat, cfg)
+
+
+def _allowed_set(st: Mapping[str, Any], chat: Mapping[str, Any], cfg: Mapping[str, Any]) -> frozenset:
     out = {str(chat.get("provider") or "").lower(), str(chat.get("resolved_provider") or "").lower()}
     for route in (st.get("auxiliary") or {}).values():
         if isinstance(route, Mapping) and route.get("provider"):

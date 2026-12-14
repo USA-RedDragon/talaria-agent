@@ -119,3 +119,30 @@ def test_an_explicit_runtime_keeps_the_bound_chats_pick(_home):
     write_store(_home, profiles=[HUB], chats={"s1": {"profile": "p_glm", "at": 1}})
     with mp.bind_chat(chat(POOL)):
         assert mp.helper_route("compression", main_runtime=dict(POOL))["model"] == "glm-air"
+
+
+def test_a_chat_helper_override_from_the_store_applies(_home):
+    write_store(_home, chats={"s1": {"overrides": {"auxiliary": {"compression": {"provider": "zai", "model": "glm-x"}}}}})
+    with mp.bind_chat(chat(POOL)):
+        assert mp.helper_route("compression") == {"provider": "zai", "model": "glm-x"}
+    with mp.bind_chat(chat(POOL, sid="other")):
+        assert mp.helper_route("compression") is None
+
+
+def test_a_fenced_chat_takes_an_override_inside_its_fence(_home):
+    write_store(_home, chats={"s1": {"overrides": {"auxiliary": {
+        "title_generation": {"provider": "deepinfra", "model": "other-m"}}}}})
+    with mp.bind_chat(chat(KIMI)):
+        assert mp.helper_route("title_generation") == {"provider": "deepinfra", "model": "other-m"}
+
+
+def test_a_chat_override_can_never_widen_a_fence(_home):
+    write_store(_home, chats={"s1": {"overrides": {"auxiliary": {
+        "title_generation": {"provider": "claude-pool", "model": "claude-haiku-5-5"},
+        "compression": {"base_url": "http://elsewhere/v1", "model": "m"}}}}})
+    c = chat(KIMI)
+    assert mp.allowed_providers(mp.identity(c)) == {"deepinfra"}
+    assert not mp.route_allowed("claude-pool", chat=c)
+    with mp.bind_chat(c):
+        assert mp.helper_route("title_generation") == {"provider": "deepinfra", "model": "flash-m"}
+        assert mp.helper_route("compression")["provider"] == "deepinfra"
