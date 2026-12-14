@@ -369,11 +369,16 @@ def _settled(window, kept, truncated, exact_from, live):
     return not any(row['_row_id'] in margin for row in kept)
 
 
-def _fit_archive(live_rows, display):
+def _row_bytes(rows):
+    return sum(len(json.dumps(row, default=str)) for row in rows)
+
+
+def _fit_archive(live_rows, display, live_bytes=None):
     """``(display rows kept, truncated)``: every live row of *display*, and its newest archived rows that fit
-    what *live_rows* leave of ``RESUME_HISTORY_BYTES``. Once one does not fit, no older archived row is sized."""
+    what *live_rows* leave of ``RESUME_HISTORY_BYTES`` (*live_bytes*: their size, when already known). Once one
+    does not fit, no older archived row is sized."""
     live = {row['_row_id'] for row in live_rows}
-    kept, used, truncated = [], sum(len(json.dumps(row, default=str)) for row in live_rows), False
+    kept, used, truncated = [], _row_bytes(live_rows) if live_bytes is None else live_bytes, False
     for row in reversed(display):
         if row['_row_id'] not in live:
             if truncated:
@@ -386,12 +391,31 @@ def _fit_archive(live_rows, display):
     return kept[::-1], truncated
 
 
+class HistoryMoved(Exception):
+    """The lineage ``prepare_history`` read no longer stands (a rewind, a compaction, a rewrite landed since), and
+    ``local_history`` runs on the owner loop, where re-reading it would stall every other request. The caller
+    prepares again off the loop; it has not joined the session's viewers yet."""
+
+
+# The lineage reads in flight, by loop, store and physical target: viewers opening the same long chat together
+# (a reconnect storm, several hub tabs) share one read instead of each decoding the whole transcript.
+_prepares: dict = {}
+
+
 async def prepare_history(authority, ref):
-    """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
+    """``local_history``'s lineage read, off the owner loop and shared by every viewer opening *ref*'s transcript
+    meanwhile; the locked part reads only the rows appended since (``_live_since``)."""
     from gateway.rpc_latency import stage, timed_in_worker
     with stage('target'):
         target = await atranscript_target(authority, ref)
-    return (target, *await timed_in_worker(_read_history, authority_persistence(authority), target))
+    store = authority_persistence(authority)
+    key = (id(asyncio.get_running_loop()), id(store), target)
+    read = _prepares.get(key)
+    if read is None:
+        read = _prepares[key] = asyncio.ensure_future(timed_in_worker(_read_history, store, target))
+        read.add_done_callback(lambda done: (_prepares.pop(key, None) if _prepares.get(key) is done else None,
+                                             done.cancelled() or done.exception()))  # retrieved: nobody may await it
+    return (target, *await asyncio.shield(read))
 
 
 # The last few lineages read: a transcript nobody wrote since is not projected again (a reconnect storm reopens
@@ -414,16 +438,16 @@ def _read_history(store, target):
         hit = _history_cache.get(key)
     if hit is not None and hit[0] == lineage_revision:
         note_count('cached', 1)
-        return hit[1], (hit[2], revision)
+        return hit[1], (hit[2], revision, hit[4])
     live_rows, live_ids, kept, truncated = _read_display(store, target)
-    rows = (live_ids, kept, truncated)
+    rows, live_bytes = (live_ids, kept, truncated), _row_bytes(live_rows)
     with _history_cache_lock:
         _history_cache.pop(key, None)
-        _history_cache[key] = (lineage_revision, rows, live_rows, store)  # the store held: its id stays its own
+        _history_cache[key] = (lineage_revision, rows, live_rows, store, live_bytes)  # the store held: its id stays its own
         while len(_history_cache) > _HISTORY_CACHE_SIZE:
             _history_cache.pop(next(iter(_history_cache)))
     note_count('rows', len(live_rows))
-    return rows, (live_rows, revision)
+    return rows, (live_rows, revision, live_bytes)
 
 
 def omitted_history_state(store, target):
@@ -463,6 +487,30 @@ def _merge_live_in_stored_order(display, live):
     return rows + pending
 
 
+def _live_since(store, target, snapshot):
+    """``(live rows of physical *target* now, the rows appended since)``, from *snapshot*
+    ``(rows, revision, bytes)``: only the appended rows are read, never the whole transcript again. ``HistoryMoved`` when anything but an append landed
+    (the projection of the earlier rows may differ), or when a tail row's projection needs a row before it."""
+    from persistence.conversation.messages import ConversationRequest
+    rows, old, _bytes = snapshot
+    current = store.messages.conversation_revision(target)
+    if current == old:
+        return rows, ()
+    if (current.lineage_ids != old.lineage_ids or current.transcript_revision != old.transcript_revision
+            or current.active_count < old.active_count or current.max_active_id < old.max_active_id):
+        raise HistoryMoved  # a rewind, compaction or rewrite, not an append
+    if rows and rows[-1]['_row_id'] != old.max_active_id or not rows and old.max_active_id:
+        raise HistoryMoved  # the stored tail row is not a live one (the projection dropped it): its reply pairs with it
+    tail = [row.as_openai_message() for row in store.messages.read_conversation(
+        target, ConversationRequest(include_row_ids=True, after_id=old.max_active_id))]
+    now = store.messages.conversation_revision(target)  # after the rows: a write landing since moves the count
+    if (now.lineage_ids != old.lineage_ids or now.transcript_revision != old.transcript_revision
+            or now.active_count - old.active_count != len(tail)
+            or any(row['role'] == 'tool' and row.get('tool_call_id') and not row.get('_tool_call_uid') for row in tail)):
+        raise HistoryMoved
+    return [*rows, *tail], tail
+
+
 def local_history(authority, ref, prepared=None):
     """Display history of logical *ref*: every stored row the user saw, in display order.
 
@@ -475,30 +523,33 @@ def local_history(authority, ref, prepared=None):
     Each row carries its durable ``messages.id`` as ``row_id`` (the ``TranscriptMessage`` field
     Desktop hydration and the legacy ``session.history`` already use): a ``session.mutate`` rewind
     addresses its ``target_message_id`` by it, so a snapshot without it leaves no way to undo/retry.
-    *prepared* (``prepare_history``) is kept while every row it read as live still is; a rewind or
-    compaction since then re-reads the lineage here. When the byte budget left older archived rows out
+    *prepared* (``prepare_history``) is kept while every row it read as live still is, and the rows appended
+    since are read on top of it; a rewind or compaction since then raises ``HistoryMoved`` (this runs on the
+    owner loop: the caller prepares again off it). Without *prepared* the whole lineage is read here, so only
+    a worker thread calls it that way. When the byte budget left older archived rows out
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
     store = authority_persistence(authority)
     # A prepared read restored the session an instant ago (``prepare_history``): only the receipt is read again.
     target = transcript_target(authority, ref, restore=prepared is None)
     fresh = prepared is not None and prepared[0] == target
+    if prepared is not None and not fresh:
+        raise HistoryMoved  # the tip moved (a compression rotated it) since the lineage read
     read_live, display, truncated = prepared[1] if fresh else display_rows(store, target)
     # The locked part runs on the owner loop: re-reading the whole live transcript here stalled every other
-    # request on it (the device plugin's included) for seconds. The prepared rows stand while a cheap
-    # revision read says nothing was written since they were read.
+    # request on it (the device plugin's included) for seconds. The prepared rows stand, plus the rows a cheap
+    # revision read says were appended since they were read.
     snapshot = prepared[2] if fresh and len(prepared) > 2 else None
-    if snapshot is not None and store.messages.conversation_revision(target) == snapshot[1]:
-        live = snapshot[0]
-    else:
-        live = _live_rows(store, target)
+    live, tail = _live_since(store, target, snapshot) if snapshot is not None else (_live_rows(store, target), None)
     live_ids = {row['_row_id'] for row in live}
     if not read_live <= live_ids:
+        if prepared is not None:
+            raise HistoryMoved
         read_live, display, truncated = display_rows(store, target)
         live = _live_rows(store, target)
     elif live_ids - read_live:
         # Rows appended since the prepare count against the archive budget too (no lineage re-read).
-        display, cut = _fit_archive(live, display)
+        display, cut = _fit_archive(live, display, None if tail is None else snapshot[2] + _row_bytes(tail))
         truncated = truncated or cut
     rows = [{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
             for row in _merge_live_in_stored_order(display, live)]

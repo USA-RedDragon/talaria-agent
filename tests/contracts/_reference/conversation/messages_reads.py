@@ -131,6 +131,8 @@ class MessageReadsMixin(MessageBase):
     def read_conversation(self, session_id: SessionId, request: ConversationRequest = ConversationRequest()) -> tuple[ConversationMessage, ...]:
         scope = self._backend.scope
         rows = self._conversation_rows(scope, session_id, request.view, request.include_lineage)
+        if request.after_id is not None:
+            rows = [row for row in rows if row.id > int(request.after_id)]
         return _messages(conversation_dicts(rows, include_lineage=request.include_lineage, repair_alternation=request.repair_alternation,
                                             include_row_ids=request.include_row_ids, include_summary_markers=request.repair_alternation,
                                             keep_turn_tail=request.keep_turn_tail))

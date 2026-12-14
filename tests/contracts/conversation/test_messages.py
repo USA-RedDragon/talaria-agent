@@ -173,6 +173,28 @@ def test_read_conversation_projection_policy(backend, scope_a):
     assert repo.read_conversation(SessionId("never")) == ()
 
 
+def test_read_conversation_after_id_reads_only_the_live_rows_after_it(backend, scope_a):
+    """CONTRACT: ``after_id`` is the plain live read cut to the rows with a greater id (a viewer holding a snapshot
+    reads what was appended since; a result row whose stored uid is absent is not paired with the assistant row before the cut); the id of a removed row, or one past the end, is a cut like any other; it
+    refuses the lineage, display and repair shapes it cannot honor."""
+    projection_script().apply(backend, scope_a)
+    repo = backend.open(scope_a).messages
+    whole = [m.as_openai_message() for m in repo.read_conversation(SESSION, ConversationRequest(include_row_ids=True))]
+    ids = [m["_row_id"] for m in whole]
+    for cut in range(len(ids)):
+        tail = [m.as_openai_message() for m in repo.read_conversation(
+            SESSION, ConversationRequest(include_row_ids=True, after_id=MessageId(ids[cut])))]
+        # A result row without a stored uid takes it from the assistant row that named it, which a tail read lacks.
+        assert [{k: v for k, v in m.items() if k != "_tool_call_uid"} for m in tail] == [
+            {k: v for k, v in m.items() if k != "_tool_call_uid"} for m in whole[cut + 1:]]
+    assert repo.read_conversation(SESSION, ConversationRequest(after_id=MessageId(ids[-1] + 100))) == ()
+    assert [m.content for m in repo.read_conversation(SESSION, ConversationRequest(after_id=MessageId(0)))] == [
+        m["content"] for m in whole]
+    for bad in (dict(include_lineage=True), dict(view=TranscriptView.DISPLAY), dict(repair_alternation=True)):
+        with pytest.raises(ValueError):
+            ConversationRequest(after_id=MessageId(ids[0]), **bad)
+
+
 def test_read_conversation_lineage_walk_display_dedupe_and_branch_isolation(backend, scope_a):
     """CONTRACT: ancestors root-to-tip with the cloned user row once (child carrier wins); DISPLAY shows each logical message once, live row preferred, ordered by first row; a /branch copy stands alone."""
     script = lineage_script().session(SessionId("reads-branch"), parent=SESSION, branch=True).msg(SessionId("reads-branch"), "assistant", "branch reply", 20)

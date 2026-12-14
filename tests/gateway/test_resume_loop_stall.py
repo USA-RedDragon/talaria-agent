@@ -1,0 +1,172 @@
+"""Opening a long chat never stalls the gateway loop.
+
+A hub client that resumes a chat with tens of thousands of rows used to read the whole live transcript
+synchronously on the owner loop whenever the chat had been written since the lineage read began (any chat with a
+running turn), and several clients opening it at once each did their own full read. Every other request on the
+loop (a slash command on another chat) waited behind it.
+
+Real store, authority and ``AuthorityConnection.resume``; the runner is a stand-in with no cached agent.
+"""
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from persistence.conversation.messages import NewMessage
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import _as_typed
+
+pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
+
+ROWS = 30_000
+LOOP_LAG_BOUND = 1.0  # seconds: before the fix a loop tick ran >3 s late on this size; after, ~0.15 (x3 under load)
+
+
+async def _local_session(tmp_path, monkeypatch):
+    from gateway import run, session_local
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor
+    monkeypatch.setattr(run, "_load_gateway_config", dict)
+    monkeypatch.setattr(session_local, "local_session_info", lambda *a: {})
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _cached_agent_for=lambda *a, **k: None, _evict_cached_agent=lambda *a, **k: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id="fixture", instance_id="first")
+    caps = frozenset({"session:create", "session:read", "session:control"})
+    actor = SessionActor("owner", "fixture", caps, "sock0")
+    ref = session_local.create_local_session(authority, actor, dict(
+        request_id="resume", source="gui", cwd=str(tmp_path), model="frozen", toolsets=[]))
+    physical = authority.persistence.bindings.receipt(ref.session_id).entry["session_id"]
+    return authority, caps, ref, physical
+
+
+def _grow(db, physical, rows):
+    batch = []
+    for i in range(rows):
+        role = "user" if i % 2 == 0 else "assistant"
+        batch.append(NewMessage.from_live(_as_typed({"role": role, "content": f"{role} {i} " + "x" * 300})))
+    db.messages.append_batch(physical, batch)
+
+
+async def _resume(authority, caps, ref, client):
+    from gateway.session_contract import SessionActor
+    from gateway.session_controls import AuthorityConnection
+    conn = AuthorityConnection(authority, object(), {"user_id": "owner"})
+    conn.actor = SessionActor("owner", "fixture", caps, f"sock{client}")
+    authority.events[conn.actor.transport_id] = object()
+    return await conn.resume(ref, {"session_id": ref.session_id})
+
+
+class _Ticker:
+    """The longest a tick of the loop ran late while it was running."""
+
+    def __init__(self):
+        self.worst = 0.0
+        self._stop = False
+
+    async def run(self):
+        last = time.perf_counter()
+        while not self._stop:
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            self.worst = max(self.worst, now - last - 0.005)
+            last = now
+
+    def stop(self):
+        self._stop = True
+
+
+def _watch_reads(monkeypatch, store, loop_thread):
+    """Record every transcript read of *store* as ``(on the loop thread, whole live transcript)``; a read of the
+    rows appended since a snapshot (``after_id``) is the bounded tail, not a whole read."""
+    cls = type(store.messages)
+    original = cls.read_conversation
+    seen = []
+
+    def read(self, session_id, request=None, *a, **k):
+        seen.append((threading.get_ident() == loop_thread and (request is None or request.after_id is None),
+                     request is None or not (request.include_lineage or request.after_id)))
+        return original(self, session_id, request, *a, **k) if request is not None else original(self, session_id)
+
+    monkeypatch.setattr(cls, "read_conversation", read)
+    return seen
+
+
+def _write_between_prepare_and_lock(monkeypatch, write):
+    """A chat with a running turn: a row lands after the lineage read and before the viewer joins."""
+    from gateway import session_local_recovery as recovery
+    original = recovery.prepare_history
+    fired = []
+
+    async def prepare(authority, ref):
+        prepared = await original(authority, ref)
+        if not fired:
+            fired.append(True)
+            write()
+        return prepared
+
+    monkeypatch.setattr(recovery, "prepare_history", prepare)
+
+
+def _contents(snapshot):
+    return [(r["row_id"], r["content"], bool(r.get("archived"))) for r in snapshot["messages"]]
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_chat_written_meanwhile_reads_nothing_on_the_loop(tmp_path, monkeypatch):
+    authority, caps, ref, physical = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    _grow(db, physical, ROWS)
+    seen = _watch_reads(monkeypatch, db, threading.get_ident())
+    _write_between_prepare_and_lock(monkeypatch, lambda: _grow(db, physical, 2))
+    ticker = _Ticker()
+    ticking = asyncio.create_task(ticker.run())
+    snapshots = await asyncio.gather(*(_resume(authority, caps, ref, n) for n in range(3)))
+    ticker.stop()
+    await ticking
+    assert ticker.worst < LOOP_LAG_BOUND, ticker.worst  # a command on another chat waits at most this long
+    assert [on_loop for on_loop, _whole in seen if on_loop] == []
+    # The reply is what a resume after the write answers: the rows read before it and the ones after.
+    expected = _contents(await _resume(authority, caps, ref, 9))
+    assert len(expected) == ROWS + 2
+    assert [_contents(s) for s in snapshots] == [expected] * 3
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_chat_rewound_meanwhile_answers_the_rewound_chat_off_the_loop(tmp_path, monkeypatch):
+    authority, caps, ref, physical = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    _grow(db, physical, 2_000)
+
+    def rewind():
+        for row in transcript_rows(db, physical)[-4:]:
+            db.messages.deactivate_message(physical, row["id"])
+
+    seen = _watch_reads(monkeypatch, db, threading.get_ident())
+    _write_between_prepare_and_lock(monkeypatch, rewind)
+    snapshot = await _resume(authority, caps, ref, 0)
+    assert [on_loop for on_loop, _whole in seen if on_loop] == []
+    assert len(snapshot["messages"]) == 1_996
+    assert _contents(snapshot) == _contents(await _resume(authority, caps, ref, 1))
+
+
+@pytest.mark.asyncio
+async def test_three_clients_opening_the_same_long_chat_share_one_read(tmp_path, monkeypatch):
+    authority, caps, ref, physical = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    _grow(db, physical, ROWS)
+    seen = _watch_reads(monkeypatch, db, threading.get_ident())
+    ticker = _Ticker()
+    ticking = asyncio.create_task(ticker.run())
+    snapshots = await asyncio.gather(*(_resume(authority, caps, ref, n) for n in range(3)))
+    ticker.stop()
+    await ticking
+    assert ticker.worst < LOOP_LAG_BOUND, ticker.worst
+    assert [whole for _on_loop, whole in seen].count(True) == 1
+    assert len(snapshots[0]["messages"]) == ROWS
+    assert [_contents(s) for s in snapshots] == [_contents(snapshots[0])] * 3

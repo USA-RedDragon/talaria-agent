@@ -527,13 +527,19 @@ class CooldownSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ConversationRequest:
-    """How ``read_conversation`` shapes the replay projection: the ``view``, whether to read the compression lineage root to tip (``include_lineage``), whether to run the role-alternation repair (which also keeps the ``_compressed_summary`` marker), and whether to stamp ``_row_id``. ``keep_turn_tail`` (a handed-off turn's resume) repairs only through the last user row: the rows after it are that turn's own steps, whose last tool calls have no result yet and run on resume."""
+    """How ``read_conversation`` shapes the replay projection: the ``view``, whether to read the compression lineage root to tip (``include_lineage``), whether to run the role-alternation repair (which also keeps the ``_compressed_summary`` marker), and whether to stamp ``_row_id``. ``keep_turn_tail`` (a handed-off turn's resume) repairs only through the last user row: the rows after it are that turn's own steps, whose last tool calls have no result yet and run on resume. ``after_id`` reads only the live rows after that row id (a viewer that holds a snapshot reads what was appended since, never the whole transcript again); it is the plain ACTIVE read of one session: no lineage, no alternation repair, no turn tail, and a result row stored without its tool-call uid is not paired with an assistant row before the cut."""
 
     view: TranscriptView = TranscriptView.ACTIVE
     include_lineage: bool = False
     repair_alternation: bool = False
     include_row_ids: bool = False
     keep_turn_tail: bool = False
+    after_id: Optional[MessageId] = None
+
+    def __post_init__(self) -> None:
+        if self.after_id is not None and (self.view is not TranscriptView.ACTIVE or self.include_lineage
+                                          or self.repair_alternation or self.keep_turn_tail):
+            raise ValueError("after_id reads the live rows of one session as stored: no lineage, repair or other view")
 
 
 # Replay dict keys after role, content and the born-durable marker, in emission order, with the record field each maps to.

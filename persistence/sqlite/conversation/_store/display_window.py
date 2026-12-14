@@ -115,3 +115,13 @@ def read_display_window(holder: StoreHolder, session_id: str, newest_bytes: int)
     if exact_from is None:
         return whole()
     return messages, exact_from
+
+
+def read_live_after(holder: StoreHolder, session_id: str, after_id: int, include_row_ids: bool) -> list[dict[str, Any]]:
+    """``get_messages_as_conversation`` cut to the live rows with an id above *after_id*: a
+    viewer that holds the rows up to it reads only what was appended since, not the whole transcript again."""
+    rows = holder._read_all(
+        f"SELECT {_CONVERSATION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
+        (session_id, int(after_id)))
+    return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False, repair_alternation=False,
+                                 include_row_ids=include_row_ids)

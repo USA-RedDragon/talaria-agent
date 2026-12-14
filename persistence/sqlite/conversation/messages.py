@@ -32,7 +32,7 @@ from ._store.compression import (
     restore_compression_failure_cooldown_row,
 )
 from ._store.detached_results import append_completion_note, append_delegation_delivery, append_display_only
-from ._store.display_window import read_display_window
+from ._store.display_window import read_display_window, read_live_after
 from ._store.identity import _restore_row_identity
 from ._store.messages import (
     _append_messages_in_transaction, _ensure_display_order, _execute_transcript_write,
@@ -540,6 +540,9 @@ class SQLiteMessageRepository:
     def read_conversation(self, session_id: SessionId,
                           request: ConversationRequest = ConversationRequest()) -> tuple[ConversationMessage, ...]:
         holder = self._store.holder()
+        if request.after_id is not None:
+            with _refusals(holder, session_id):
+                return _conversation(read_live_after(holder, session_id, int(request.after_id), request.include_row_ids))
         with _refusals(holder, session_id):
             messages = get_messages_as_conversation(holder,
                 session_id, include_ancestors=request.include_lineage,
