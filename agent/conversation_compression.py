@@ -148,8 +148,7 @@ COMPRESSION_REFUSED_WOULD_GROW_WARNING = ("⚠️ Compression refused: the gener
 # (_TELEGRAM_NOISY_STATUS_RE) or ROUTINE_COMPRESSION_STATUS_SAMPLES; tests/gateway/test_run_status_filter.py pins it.
 CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE = (
     "⚠ Context is over the compression threshold (~{tokens:,} tokens >= {threshold:,}) "
-    "but compression is currently blocked ({reason}). The model may stop responding. Run /new to start a fresh "
-    "session or /compress to retry immediately."
+    "but compression is currently blocked ({reason}). The model may stop responding. Run /compress to retry immediately."
 )
 
 # Formatted from the same constants the emission sites use, so noise-filter tests exercise the ACTUAL wording.
@@ -3406,15 +3405,7 @@ def _finish_compaction_boundary(
                 agent.session_id or "", parent_session_id=_boundary_parent, reset=False, reason="compression"
             )
 
-    # A warning, not progress: store it on _compression_warning so a late-bound status_callback can replay it.
     compressor = agent.context_compressor
-    _cc = compressor.compression_count
-    if _cc >= 2:
-        _cc_msg = (
-            f"{agent.log_prefix}⚠️  Session compressed {_cc} times — accuracy may degrade. Consider /new to start fresh."
-        )
-        agent._compression_warning = _cc_msg
-        agent._emit_warning(_cc_msg)
 
     # session:compress lets hooks ingest the old session before it's lost;
     # in_place=True tells them the same id was compacted rather than rotated.
@@ -3478,7 +3469,7 @@ def _candidate_rejected(
             agent._emit_warning(
                 f"⚠ Compression aborted: {_err}. "
                 "No messages were dropped — conversation continues unchanged. "
-                "Run /compress to retry, or /new to start a fresh session."
+                "Run /compress to retry."
             )
         _emit_aborted_attempt_telemetry(
             agent, attempt.started_at, _summary_error and "summary_generation_aborted", attempt.seed

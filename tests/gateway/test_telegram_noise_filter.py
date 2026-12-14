@@ -33,7 +33,6 @@ NOISY_STATUS_MESSAGES = [
     ),
     "🗜️ Compacting context — summarizing earlier conversation so I can continue...",
     "💤 Resumed after 3600s idle — compacting ~120,000 tokens before continuing.",
-    "⚠️  Session compressed 12 times — accuracy may degrade. Consider /new to start fresh.",
     "⚠ Compression summary failed: upstream error. Inserted a fallback context marker.",
     "⏱️ Rate limited. Waiting 30.0s (attempt 2/3)...",
     "⏳ Retrying in 4.2s (attempt 1/3)...",
@@ -75,8 +74,7 @@ VISIBLE_COMPRESSION_MESSAGES = [
     "Compression refused (summary would grow the conversation): 30 messages preserved",
     (
         "⚠ Compression aborted: auth failure. No messages were dropped — "
-        "conversation continues unchanged. Run /compress to retry, or /new "
-        "to start a fresh session."
+        "conversation continues unchanged. Run /compress to retry."
     ),
     (
         "⚠ Compression returned an empty transcript. No session split was "

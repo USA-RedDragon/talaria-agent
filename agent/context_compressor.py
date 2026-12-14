@@ -686,7 +686,7 @@ _TERMINAL_SUMMARY_FAILURES = (
         "summary_auth_failure",
         "Summary generation failed with a terminal access or quota error — aborting compression. %d "
         "message(s) preserved unchanged; the session was NOT rotated. Check the provider credential, "
-        "permission, quota, or inference endpoint, then retry with /compress or start fresh with /new.",
+        "permission, quota, or inference endpoint, then retry with /compress.",
     ),
     (
         "_last_summary_network_failure",

@@ -1,15 +1,10 @@
-"""Regression for #36908: the repeated-compression warning must reach the
-TUI / gateway, not just CLI stdout.
+"""Many compactions in a row are routine: no count-based warning, no stored warning text.
 
-When a session is compressed >= 2 times, ``compress_context`` warns that
-accuracy may degrade. That warning used to go through ``_vprint`` (stdout
-only), so the Ink TUI / Telegram / Discord never saw it — unlike the two
-other compression warnings in the same module, which reach ``status_callback``
-(and store ``_compression_warning`` for late-bound gateway replay). This pins
-the warning onto the gateway-aware channel, as a warning.
+A long chat is never told to start over because it was compacted N times.
 """
 
 from __future__ import annotations
+
 
 import os
 from pathlib import Path
@@ -50,42 +45,23 @@ def _build_agent_with_db(db, session_id: str, compression_count: int):
     return agent
 
 
-def test_repeated_compression_warning_reaches_status_callback_as_warning(tmp_path: Path) -> None:
+def test_many_compactions_in_a_row_emit_no_count_warning(tmp_path: Path) -> None:
     db = storage_handle(tmp_path)
-    sid = "PARENT_36908"
+    sid = "PARENT_NO_COUNT_WARNING"
     seed_session(db, sid, "cli")
-
-    # compression_count == 2 → the "compressed N times" warning should fire.
-    agent = _build_agent_with_db(db, sid, compression_count=2)
-
-    from agent.conversation_compression import compaction_status_kind
+    agent = _build_agent_with_db(db, sid, compression_count=1)
 
     emitted: list[tuple[str, str]] = []
-    agent.status_callback = lambda kind, message=None: emitted.append((kind, message))
+    agent.status_callback = lambda kind, message=None: emitted.append((kind, str(message)))
 
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    agent._compress_context(messages, "sys", approx_tokens=120_000)
+    for count in (1, 2, 3, 7, 12, 50):
+        agent.context_compressor.compression_count = count
+        agent._compress_context(messages, "sys", approx_tokens=120_000)
+        stored = (getattr(agent, "_compression_warning", "") or "").lower()
+        assert "times" not in stored and "/new" not in stored and "accuracy" not in stored, (count, stored)
 
-    # The warning reached the gateway-aware channel as a warning, never as compaction progress
-    # (it follows the done edge, where a "compacting" kind would open a compaction that never ends).
-    warned = [(k, m) for k, m in emitted if "compressed 2 times" in str(m).lower()]
-    assert [k for k, _ in warned] == ["warn"], emitted
-    assert [compaction_status_kind(k, m) for k, m in warned] == ["warn"]
-    # ...and was stored for late-bound gateway status_callback replay.
-    assert "compressed 2 times" in (getattr(agent, "_compression_warning", "") or "").lower()
-
-
-def test_no_warning_below_threshold(tmp_path: Path) -> None:
-    db = storage_handle(tmp_path)
-    sid = "PARENT_36908_ONCE"
-    seed_session(db, sid, "cli")
-
-    # compression_count == 1 → no repeated-compression warning.
-    agent = _build_agent_with_db(db, sid, compression_count=1)
-    emitted: list[str] = []
-    agent.status_callback = lambda kind, message=None: emitted.append(str(message))
-
-    messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    agent._compress_context(messages, "sys", approx_tokens=120_000)
-
-    assert not any("compressed" in m.lower() and "times" in m.lower() for m in emitted)
+    texts = " ".join(m for _, m in emitted).lower()
+    assert "accuracy may degrade" not in texts, emitted
+    assert "/new" not in texts, emitted
+    assert not [m for k, m in emitted if k == "warn" and "compressed" in m.lower()], emitted

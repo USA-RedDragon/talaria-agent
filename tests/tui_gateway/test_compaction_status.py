@@ -96,7 +96,6 @@ def test_warnings_that_mention_compression_are_not_compaction(server, monkeypatc
         "⚠ Configured auxiliary compression provider 'nous' is unavailable, so older messages in long "
         "chats will be cut without a summary. Sign in to that provider again, or change "
         "auxiliary.compression in your config.",
-        "⚠️  Session compressed 3 times — accuracy may degrade. Consider /new to start fresh.",
         COMPRESSION_REFUSED_WOULD_GROW_WARNING,
         CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE.format(tokens=85_000, threshold=72_000, reason="cooldown:30"),
         # Retry lines reach a client only when the buffer flushes after the turn failed.
