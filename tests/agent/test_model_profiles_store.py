@@ -253,3 +253,26 @@ def test_a_subagent_carries_its_chats_profile_limits(_home, _deleg, monkeypatch)
     finally:
         child.close()
 
+
+def test_picks_use_the_plugins_ids_for_deployment_and_default_profiles(_home):
+    cfg = {**CFG, "model_profiles": [{"name": "Glm", "match": {"providers": ["zai"]}, "settings": {}},
+                                     {"name": "Default", "match": {"providers": ["*"]}, "settings": {}}]}
+    write_store(_home, chats={"s1": {"profile": "d_Glm"}, "s2": {"profile": "default"}})
+    assert mp.profile_for(mp.identity(chat(POOL)), cfg)["name"] == "Glm"
+    assert mp.profile_for(mp.identity(chat(GLM, sid="s2")), cfg)["name"] == "Default"
+
+
+def test_a_profile_matches_a_provider_slash_model_id(_home):
+    write_store(_home, profiles=[{"id": "p_m", "name": "One model", "match": {"models": ["zai/glm-5"]},
+                                  "settings": {}}])
+    assert mp.profile_for(mp.identity(chat(GLM)))["id"] == "p_m"
+    assert mp.profile_for(mp.identity(chat({"provider": "other", "model": "glm-5"})))["id"] == "Default"
+
+
+def test_the_overlay_never_changes_a_deployment_routes_connection(_home):
+    write_store(_home, routes={"kimi": {"provider": "claude-pool", "model": "claude-haiku-5-5",
+                                        "base_url": "http://x/v1", "title": "Kimi"}})
+    opts = mp.route_options()
+    assert opts["kimi"]["provider"] == "deepinfra" and opts["kimi"]["model"] == "moonshotai/Kimi-K3"
+    assert "base_url" not in opts["kimi"] and opts["kimi"]["title"] == "Kimi"
+    assert mp.allowed_providers(mp.identity(chat(KIMI))) == {"deepinfra"}

@@ -16,6 +16,11 @@ Settings a profile holds (all optional):
   fence: true                                                          the chat's content reaches only the allowed set
   allowed_providers: [<provider id>]                                   more providers the chat's content may reach
 
+The hub's store (``$HERMES_HOME/model-profiles.json``, written by the subagent-routes plugin) adds profiles (after
+the deployment's, before Default; never fenced), Default settings, a route overlay, and per chat a picked profile and
+helper overrides (``chats[sid]``, found along the compression chain). A fenced deployment profile that matches a
+chat always applies, whatever it picked, and no chat override reaches outside its fence.
+
 A chat whose profile sets ``fence: true`` never reaches a provider outside its allowed set: its own main provider, the providers its
 helper routes and subagent routes name, and ``allowed_providers``. Nothing falls back to another provider on error:
 a helper that cannot run on the route its settings name fails.
@@ -176,10 +181,21 @@ def profile_for(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, An
         return fenced_
     picked = chat_entry(chat).get("profile")
     if picked:
-        hit = next((p for p in profiles if p["id"] == str(picked)), None)
+        hit = next((p for p in profiles if str(picked) in _pick_ids(p)), None)
         if hit is not None:
             return hit
     return next((p for p in profiles if _matches(p, chat)), None)
+
+
+def _pick_ids(profile: Mapping[str, Any]) -> set[str]:
+    """The ids a chat's pick may name this profile by: its own, and the plugin's ``d_<name>`` (deployment) and
+    ``default`` (Default)."""
+    ids = {str(profile["id"])}
+    if profile["source"] == "deployment":
+        ids.add(f"d_{profile['name']}")
+    elif profile["source"] == "default":
+        ids.add("default")
+    return ids
 
 
 def _matches(profile: Mapping[str, Any], chat: Mapping[str, Any]) -> bool:
@@ -187,7 +203,8 @@ def _matches(profile: Mapping[str, Any], chat: Mapping[str, Any]) -> bool:
     prov, model = str(chat.get("provider") or "").lower(), str(chat.get("model") or "").lower()
     provs = [p.lower() for p in _names(match.get("providers"))]
     mods = [m.lower() for m in _names(match.get("models"))]
-    return "*" in provs or bool(prov and prov in provs) or bool(model and model in mods)
+    return ("*" in provs or bool(prov and prov in provs) or bool(model and model in mods)
+            or bool(prov and model and f"{prov}/{model}" in mods))
 
 
 def settings(chat: Optional[Mapping[str, Any]], cfg: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, Any]]:
@@ -230,11 +247,13 @@ def _apply_chat_overrides(base: dict[str, Any], chat: Mapping[str, Any], cfg: Op
 
 
 ROUTE_OVERLAY_FIELDS = ("title", "description", "provider", "model", "base_url", "auto", "helper")
+ROUTE_CONNECTION_FIELDS = ("provider", "model", "base_url")
 
 
 def route_options(cfg: Optional[Mapping[str, Any]] = None) -> dict[str, dict[str, Any]]:
     """``{name: option}``: ``delegation.backends.model_map.options`` with the store's ``routes`` over them by name
-    (the editable fields; ``deleted: true`` removes a route; a new name adds one, after the config's)."""
+    (the editable fields, never a deployment route's provider/model/base_url; ``deleted: true`` removes a route; a
+    new name adds one, after the config's)."""
     cfg = cfg if cfg is not None else _config()
     backends = (cfg.get("delegation") or {}).get("backends") or {}
     opts = ((backends.get("model_map") or {}).get("options") or []) if isinstance(backends, Mapping) else []
@@ -246,8 +265,10 @@ def route_options(cfg: Optional[Mapping[str, Any]] = None) -> dict[str, dict[str
         if edit.get("deleted") is True:
             out.pop(str(name), None)
             continue
+        deployed = str(name) in out  # a deployment route's connection is set in the deployment config only
         route = out.setdefault(str(name), {"name": str(name)})
-        route.update({k: copy.deepcopy(edit[k]) for k in ROUTE_OVERLAY_FIELDS if k in edit})
+        route.update({k: copy.deepcopy(edit[k]) for k in ROUTE_OVERLAY_FIELDS
+                      if k in edit and not (deployed and k in ROUTE_CONNECTION_FIELDS)})
     return out
 
 
