@@ -59,6 +59,8 @@ jobs:
 
       - name: System packages
         run: |
+          # The runner image's Microsoft repo is not needed here, and its 403s fail apt-get update for good.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update -qq
           sudo apt-get install -y -qq ripgrep tmux bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
