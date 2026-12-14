@@ -164,6 +164,23 @@ IDLE_ESCALATION_TEMPLATE = (
     "of the job you are waiting for (if it is gone, restart it in the background), or take the default you "
     "recommended and act on it. If only the user can decide what happens next, ask that one question and stop.\n"
 )
+# The continuation after turns that called tools but changed nothing the plan can see, once a wait ended empty
+# (relift, 2026-12-14: ``sleep 900`` with notify, "No new measurement to report", another ``sleep 900``, for 2 h).
+NO_PROGRESS_ESCALATION_TEMPLATE = (
+    "[Hermes: your last {count} turn(s) changed nothing]\n"
+    "Your last {waits} wait(s) ended with no output, no file changed and no plan progress: {jobs}. No step "
+    "was completed, no file written or created, no subagent started or reported. Starting another wait is not "
+    "progress.\n\n"
+    "{target}"
+    "This turn, do something that changes what the plan can see: run the work for that step and write its "
+    "result, or take the default you recommended and act on it. If only the user can decide what happens next, "
+    "ask that one question and stop.\n"
+)
+# A job was not parked on because the previous wait changed nothing.
+_EVIDENCE_EMPTY_WAIT = (
+    "Hermes did not park the goal on {job}: your last wait ended with no output and no file or plan change "
+    "({jobs}), so waiting again changes nothing. Take a step that changes something for the current step.\n"
+)
 _IDLE_REPEAT_LINE = "Your reply repeated the previous one: \u201c{reply}\u201d\n"
 _IDLE_TARGET_STEP = "Current step {step}: {text}\n"
 _IDLE_TARGET_NONE = "Take the next concrete step toward the goal.\n"
@@ -643,6 +660,23 @@ class GoalState:
     off_step: bool = False
     # The judge asked to wait while nothing of the chat's own was running; the continuation says so.
     wait_refused: bool = False
+    # Progress seen from data (``_observe_progress``): what the plan could see at the last evaluation, so the
+    # next one tells what changed. ``progress_mark``: its time; ``job_outputs``: {process session: [chars ever
+    # printed, exited]} of the chat's own jobs; ``deleg_seen``: [delegation batches ever, finished];
+    # ``steps_done_seen``: plan steps done.
+    progress_mark: float = 0.0
+    job_outputs: dict[str, list] = field(default_factory=dict)
+    deleg_seen: list[int] = field(default_factory=list)
+    steps_done_seen: int = 0
+    # Waits in a row that ended with nothing changed (a job exited printing and writing nothing, or the agent's
+    # own turn while parked changed nothing), and what they were. While > 0 no new job parks the goal and every
+    # turn counts toward the no-progress streak, tool calls or not; any progress resets it.
+    empty_waits: int = 0
+    empty_jobs: list[str] = field(default_factory=list)
+    # What the streak counts: "idle" (no tool call) or "no_progress" (tool calls, nothing changed).
+    streak_cause: str = ""
+    # This evaluation refused to park on a job because the last wait changed nothing; the continuation says so.
+    park_refused: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -651,8 +685,10 @@ class GoalState:
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations", "same_reason_streak", "same_reply_streak", "idle_streak")}
-        floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations", "same_reason_streak", "same_reply_streak", "idle_streak",
+                                                 "steps_done_seen", "empty_waits")}
+        floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since",
+                                                       "progress_mark")}
         return cls(
             goal=data.get("goal", ""),
             status=data.get("status", "active"),
@@ -683,6 +719,12 @@ class GoalState:
             idle_repeated=bool(data.get("idle_repeated")),
             off_step=bool(data.get("off_step")),
             wait_refused=bool(data.get("wait_refused")),
+            job_outputs={str(k): list(v) for k, v in (data.get("job_outputs") or {}).items()
+                         if isinstance(v, list) and len(v) == 2},
+            deleg_seen=[int(x) for x in (data.get("deleg_seen") or [])][:2],
+            empty_jobs=[str(x) for x in (data.get("empty_jobs") or [])][:5],
+            streak_cause=str(data.get("streak_cause") or ""),
+            park_refused=str(data.get("park_refused") or ""),
             **ints, **floats,
         )
 
@@ -724,6 +766,9 @@ class GoalState:
         self.idle_streak = 0
         self.last_idle_reply = ""
         self.idle_repeated = False
+        self.streak_cause = ""
+        self.empty_waits = 0
+        self.empty_jobs = []
 
     def has_barrier(self) -> bool:
         """A wait barrier is set (it may already be satisfied; ``GoalManager.is_waiting`` checks)."""
@@ -1507,6 +1552,7 @@ def judge_goal(
     active_delegations: int = 0,
     style: Optional[str] = None,
     plan_block: str = "",
+    progress_block: str = "",
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
 
@@ -1550,6 +1596,8 @@ def judge_goal(
         prompt = JUDGE_USER_PROMPT_TEMPLATE.format(**common)
 
     try:
+        if progress_block:
+            prompt = f"{_truncate(progress_block, 1500)}\n\n{prompt}"
         if plan_block:
             prompt = f"Plan and edit gates (Hermes goal state):\n{_truncate(plan_block, 2500)}\n\n{prompt}"
         system = judge_system_prompt(style if style in CONTINUATION_STYLES else _continuation_style_setting())
@@ -1770,6 +1818,109 @@ def _turn_used_tools(session_id: str) -> Optional[bool]:
         if role == "tool" or (role == "assistant" and msg.get("tool_calls")):
             return True
     return None
+
+
+_FILE_WRITE_TOOLS = ("write_file", "patch")
+
+
+def _turn_facts(session_id: str, since: float) -> Optional[dict[str, Any]]:
+    """From the session store: whether the newest turn was started by the person (``by_user``; a process notice,
+    subagent result or continuation is not), and how many file writes (write_file, patch) the agent made at or
+    after ``since``. None when the store cannot be read or holds no rows."""
+    try:
+        db = _get_session_db()
+        if db is None:
+            return None
+        from persistence.conversation.messages import TranscriptRead
+        from session_rules.authorship import is_typed
+
+        rows = [row.as_wire_row() for row in db.messages.read_transcript(
+            str(session_id), TranscriptRead(limit=400, latest=True))]
+    except Exception:
+        return None
+    if not rows:
+        return None
+    by_user, writes = None, 0
+    for msg in reversed(rows):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user" and by_user is None:
+            by_user = is_typed(msg)
+        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            continue
+        if float(msg.get("timestamp") or 0.0) < since:
+            continue
+        for call in msg.get("tool_calls") or []:
+            name = ((call or {}).get("function") or {}).get("name") if isinstance(call, dict) else None
+            writes += name in _FILE_WRITE_TOOLS
+    return {"by_user": by_user, "file_writes": writes}
+
+
+def _chat_files_since(session_id: str, since: float) -> int:
+    """Paths the chat (or its subagents) created at or after ``since``: the created-paths record (file tools,
+    commands' own words, traced writes). 0 when it cannot be read."""
+    try:
+        from tools import created_paths
+
+        keys = {str(session_id)}
+        db = _get_session_db()
+        if db is not None:
+            from agent.prompt_cache_scope import _lineage_root
+            root = _lineage_root(str(session_id), db, persistence=db)
+            if root:
+                keys.add(str(root))
+        return sum(1 for key in keys for e in created_paths.load(key)["entries"]
+                   if isinstance(e, dict) and float(e.get("time") or 0.0) >= since)
+    except Exception as exc:
+        logger.debug("goal %s: created paths not read: %s", session_id, exc)
+        return 0
+
+
+class _AnyStatus:
+    def __contains__(self, _item: Any) -> bool:
+        return True
+
+
+def _delegation_counts(session_id: str) -> tuple[int, int]:
+    """(delegation batches this session has, of which finished) from the async delegation records."""
+    try:
+        from tools.async_delegation import _LIVE_STATES, _session_records
+        every = len(_session_records(_AnyStatus(), "", "", str(session_id)))
+        live = len(_session_records(_LIVE_STATES, "", "", str(session_id)))
+        return every, every - live
+    except Exception:
+        return 0, 0
+
+
+def _own_job_outputs(session_id: str) -> dict[str, dict[str, Any]]:
+    """The chat's own background jobs, running and recently exited, with the chars each ever printed."""
+    try:
+        from tools.process_registry import process_registry
+
+        return {str(s["session_id"]): s for s in process_registry.list_sessions(task_id=str(session_id)) or []
+                if isinstance(s, dict) and s.get("session_id")}
+    except Exception:
+        return {}
+
+
+def _job_label(job: dict[str, Any]) -> str:
+    return f"{job.get('session_id')} `{_truncate(' '.join(str(job.get('command') or '').split()), 60)}`"
+
+
+def render_progress_block(obs: dict[str, Any]) -> str:
+    """The progress facts for the judge, from ``GoalManager._observe_progress``."""
+    lines = ["Progress data (Hermes, from data since the previous check):"]
+    lines.append(f"- files written or created: {obs['files']}" if obs["files"] else "- no file written or created")
+    lines.append(f"- plan steps completed: {obs['steps']}" if obs["steps"] else "- no plan step completed")
+    lines.append(f"- subagents started or reported: {obs['delegations']}" if obs["delegations"]
+                 else "- no subagent started or reported")
+    for job in obs["printed"]:
+        lines.append(f"- job {job} printed output")
+    for job in obs["empty"]:
+        lines.append(f"- job {job} exited with no output")
+    if obs.get("empty_waits"):
+        lines.append(f"- waits in a row that changed nothing: {obs['empty_waits']}")
+    return "\n".join(lines)
 
 
 class _GoalSuperseded(Exception):
@@ -2196,7 +2347,8 @@ class GoalManager:
                 try:
                     mtime = _artifact_mtime(step.done_when, self.session_id)
                 except Exception as exc:
-                    logger.debug("goal %s: step %s artifact not checked: %s", self.session_id, step.id, exc)
+                    logger.warning("goal %s: step %s artifact %s could not be read: %s", self.session_id, step.id,
+                                   step.done_when, exc)
                     continue
                 if mtime is not None and mtime > (step.newer_than or step.created_at):
                     found[step.id] = mtime
@@ -2476,6 +2628,11 @@ class GoalManager:
                 logger.info("goal judge: wait on %s refused for %s; not a bounded job of its own",
                             wait_directive, self.session_id)
                 return None
+            if self._state is not None and self._state.empty_waits > 0:
+                self._state.park_refused = _job_label(target)
+                logger.info("goal judge: wait on %s refused for %s; the last wait changed nothing",
+                            wait_directive, self.session_id)
+                return None
             wait_directive = {"session_id": str(target["session_id"])}
         if wait_directive.get("seconds") and not any(_bounded_process(p) for p in own) and active_delegations <= 0:
             # Nothing of the chat's own is running: a timed wait would only idle the goal.
@@ -2502,6 +2659,14 @@ class GoalManager:
         said = _truncate(" ".join((last_response or "").split()), 200)
         question = "What should it do next?"
         state.awaiting_user = question
+        if state.streak_cause == "no_progress":
+            return self._pause_decision(
+                f"stuck: {n} turns in a row changed nothing (no file, no plan step, no job output)", "continue", said,
+                f"⏸ Goal paused — the last {n} turns changed nothing the plan can see: its waits ended with no "
+                f"output ({'; '.join(state.empty_jobs) or 'nothing'}), no file was written, no step completed, even "
+                f"after Hermes told it to act. Its last reply: \u201c{said}\u201d {question} Answer in the chat and "
+                "the goal resumes with your answer, or /goal clear to stop.",
+            )
         return self._pause_decision(
             f"stuck: {n} idle turns in a row (no tool call, nothing of its own running)", "continue", said,
             f"⏸ Goal paused — the last {n} turns called no tool and nothing of the agent's own was running, even "
@@ -2509,16 +2674,23 @@ class GoalManager:
             "goal resumes with your answer, or /goal clear to stop.",
         )
 
-    def _track_stuck(self, state: GoalState, last_response: str) -> Optional[dict[str, Any]]:
+    def _track_stuck(self, state: GoalState, last_response: str,
+                     obs: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
         """Count idle turns, from data only: a turn that called no tool (while none of the chat's own work
         runs; running work parks before this) is idle. The judge's wording never counts: a long step gets
         the same reason turn after turn while real work moves. The second idle turn in a row, or an idle
         turn that repeats the previous idle reply, makes the next continuation an escalation; the goal
         pauses only when ``stuck_turns`` escalations' worth of turns stayed idle."""
-        idle = _turn_used_tools(self.session_id) is False
+        progressed = bool(obs and obs["progressed"])
+        # After a wait that changed nothing, tool calls no longer prove work: starting the next ``sleep 900`` is
+        # a tool call. Until something the plan can see changes, every turn counts.
+        no_progress = not progressed and state.empty_waits > 0
+        idle = not progressed and (no_progress or _turn_used_tools(self.session_id) is False)
         if not idle:
             state.idle_streak, state.last_idle_reply, state.idle_repeated = 0, "", False
+            state.streak_cause = ""
             return None
+        state.streak_cause = "no_progress" if no_progress else "idle"
         digest = _reply_hash(last_response)
         state.idle_repeated = bool(digest) and digest == state.last_reply_hash and state.idle_streak > 0
         state.last_reply_hash = digest
@@ -2527,6 +2699,46 @@ class GoalManager:
         if self.stuck_turns > 0 and state.idle_streak > self.stuck_turns:
             return self._stuck_pause(state, last_response)
         return None
+
+    def _observe_progress(self, state: GoalState) -> dict[str, Any]:
+        """What changed since the last evaluation that the plan can see, from data only: files the chat wrote
+        (file tools in the transcript) or created (created-paths record), plan steps completed (step artifacts
+        are checked first), subagents started or reporting, and each of the chat's own jobs that printed output
+        or exited having printed nothing. Never the wording of a reply and never the mere fact of a tool call.
+        Records the new baseline on ``state``."""
+        since = state.progress_mark or state.created_at
+        now = time.time()
+        facts = _turn_facts(self.session_id, since)
+        files = _chat_files_since(self.session_id, since) + (facts or {}).get("file_writes", 0)
+        done = sum(1 for s in state.plan if s.status == "done")
+        steps = max(0, done - state.steps_done_seen)
+        every, finished = _delegation_counts(self.session_id)
+        seen = (state.deleg_seen + [0, 0])[:2]
+        delegations = max(0, every - seen[0]) + max(0, finished - seen[1])
+        printed, empty, snapshot = [], [], {}
+        for sid, job in _own_job_outputs(self.session_id).items():
+            out, exited = int(job.get("output_chars") or 0), job.get("status") == "exited"
+            before = state.job_outputs.get(sid) or [0, False]
+            snapshot[sid] = [out, exited]
+            if out > int(before[0] or 0):
+                printed.append(_job_label(job))
+            elif exited and not before[1]:
+                empty.append(_job_label(job))
+        state.progress_mark, state.job_outputs = now, snapshot
+        state.steps_done_seen, state.deleg_seen = done, [every, finished]
+        progressed = bool(files or steps or delegations or printed)
+        return {"progressed": progressed, "files": files, "steps": steps, "delegations": delegations,
+                "printed": printed, "empty": empty, "by_user": (facts or {}).get("by_user"),
+                "empty_waits": state.empty_waits}
+
+    def _note_progress(self, state: GoalState, obs: dict[str, Any], *, ended_park: str = "") -> None:
+        """Count a wait that ended with nothing changed; any progress clears the count."""
+        if obs["progressed"]:
+            state.empty_waits, state.empty_jobs = 0, []
+        elif obs["empty"] or ended_park:
+            state.empty_waits += 1
+            state.empty_jobs = (obs["empty"] + ([ended_park] if ended_park else []))[:5]
+        obs["empty_waits"] = state.empty_waits
 
     def _escalating(self, state: GoalState) -> bool:
         return state.idle_streak >= 2 or (state.idle_streak >= 1 and state.idle_repeated)
@@ -2540,6 +2752,12 @@ class GoalManager:
         candidates = [p for p in _running_own_processes(background_processes)
                       if p.get("session_id") and _bounded_process(p) and not p.get("watch_hit")]
         candidates.sort(key=lambda p: float(p.get("started_at_unix") or 0.0), reverse=True)
+        if candidates and state.empty_waits > 0:
+            # The last wait changed nothing: the next job parks only once something moved (_note_progress).
+            state.park_refused = _job_label(candidates[0])
+            logger.info("goal %s: not parked on %s; %d wait(s) in a row changed nothing", self.session_id,
+                        candidates[0].get("session_id"), state.empty_waits)
+            candidates = []
         if candidates:
             proc = candidates[0]
             cmd = _truncate(" ".join(str(proc.get("command") or "").split()), 80)
@@ -2584,14 +2802,42 @@ class GoalManager:
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
 
-        # Parked on a live process or an unexpired deadline: quiesce without burning a turn.
-        if self.is_waiting():
-            return self._waiting_decision(state)
-
+        # Every evaluation checks the step artifacts, parked or not: a parked goal skipped this, and relift's
+        # step 1 stayed open for 3.5 h with its ceilings.txt on disk (t97, 2026-12-14).
+        self.check_step_artifacts()
         self._refresh_shared()
+        state.park_refused = ""
+        obs: Optional[dict[str, Any]] = None
+        # Parked on a live process or an unexpired deadline: quiesce without burning a turn, while the data says
+        # the wait is doing something. A person's turn never ends a park. The agent's own turn (woken by another
+        # job's notice, say) that changed nothing ends it: a notify watcher may never exit, and relift held its
+        # goal parked on one for 3.5 h while its own ``sleep 900`` turns reported "no new measurement".
+        if self.is_waiting():
+            obs = self._observe_progress(state)
+            if obs["by_user"] is not False or obs["progressed"]:
+                if obs["progressed"]:
+                    self._note_progress(state, obs)
+                    state.reset_stuck()
+                    if obs["by_user"] is False:
+                        # The agent's own work moved: judge the turn (the park is set again after it).
+                        self.stop_waiting()
+                    else:
+                        self._save()
+                        return self._waiting_decision(state)
+                else:
+                    self._save()
+                    return self._waiting_decision(state)
+            else:
+                parked = state.waiting_on_session or state.waiting_reason or "a wait"
+                logger.info("goal %s: park on %s ended; the agent's turn changed nothing", self.session_id, parked)
+                self.stop_waiting()
+                self._note_progress(state, obs, ended_park=f"{parked} (no output while parked)")
+
         state.turns_used += 1
         state.last_turn_at = time.time()
-        self.check_step_artifacts()  # a step's data may have arrived with no edit; the judge sees it
+        if obs is None:
+            obs = self._observe_progress(state)
+            self._note_progress(state, obs)
 
         # Gates run BEFORE the judge: a failing gate is deterministic evidence the goal is not done,
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).
@@ -2602,7 +2848,7 @@ class GoalManager:
                                                 str(gate_decision.get("reason") or ""))
                 if parked is not None:
                     return parked
-                stuck = self._track_stuck(state, last_response)
+                stuck = self._track_stuck(state, last_response, obs)
                 if stuck is not None:
                     return stuck
             if gate_decision.get("should_continue") and state.budget_spent():
@@ -2612,7 +2858,7 @@ class GoalManager:
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
-            style=self.continuation_style(), plan_block=render_goal(state),
+            style=self.continuation_style(), plan_block=render_goal(state), progress_block=render_progress_block(obs),
         )
         state.last_verdict = verdict
         state.last_reason = reason
@@ -2682,9 +2928,9 @@ class GoalManager:
         parked = self._park_on_own_work(state, background_processes, active_delegations, reason)
         if parked is not None:
             return parked
-        state.wait_refused = wait_asked
+        state.wait_refused = wait_asked and not state.park_refused
         state.off_step = extras.get("on_current_step") is False and state.current_step() is not None
-        stuck = self._track_stuck(state, last_response)
+        stuck = self._track_stuck(state, last_response, obs)
         if stuck is not None:
             return stuck
 
@@ -2723,7 +2969,9 @@ class GoalManager:
         step = s.current_step()
         if s.off_step and step is not None:
             out += _EVIDENCE_OFF_STEP.format(step=step.id, text=_truncate(step.text, 300))
-        if s.wait_refused:
+        if s.park_refused:
+            out += _EVIDENCE_EMPTY_WAIT.format(job=s.park_refused, jobs="; ".join(s.empty_jobs) or "a wait")
+        elif s.wait_refused:
             out += _EVIDENCE_WAIT_REFUSED
         return out
 
@@ -2731,6 +2979,9 @@ class GoalManager:
         step = s.current_step()
         target = (_IDLE_TARGET_STEP.format(step=step.id, text=_truncate(step.text, 400)) if step is not None
                   else _IDLE_TARGET_NONE)
+        if s.streak_cause == "no_progress":
+            return NO_PROGRESS_ESCALATION_TEMPLATE.format(
+                count=s.idle_streak, waits=s.empty_waits, jobs="; ".join(s.empty_jobs) or "a wait", target=target)
         repeat = _IDLE_REPEAT_LINE.format(reply=s.last_idle_reply) if s.idle_repeated and s.last_idle_reply else ""
         return IDLE_ESCALATION_TEMPLATE.format(count=s.idle_streak, repeat=repeat, target=target)
 

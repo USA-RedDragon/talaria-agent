@@ -2693,6 +2693,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 "uptime_seconds": self._uptime_seconds(s),
                 "status": "exited" if s.exited else "running",
                 "output_preview": s.output_buffer[-200:] if s.output_buffer else "",
+                # Every char the process ever printed (the buffer is a rolling tail): a goal tells a job that
+                # produced something from one that printed nothing (hermes_cli.goals._observe_progress).
+                "output_chars": s.total_output_chars,
             }
             # Flag processes surfaced only because they share the gateway session (not the current task) —
             # these are the long-lived background processes a user may have forgotten about (#29177).
