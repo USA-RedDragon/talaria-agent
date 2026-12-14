@@ -42,6 +42,8 @@ class JobTable:
     made_files: dict = field(default_factory=dict)   # file the tree wrote (write_file, a heredoc) -> True
     env: dict = field(default_factory=dict)          # variables the session's own commands exported
     traced: set = field(default_factory=set)         # own paths a device's trace proved (tools/created_paths.py)
+    remote_files: dict = field(default_factory=dict)  # "host:path" an own scp/rsync made (approval_own_remote.py)
+    remote_dirs: dict = field(default_factory=dict)   # "host:dir" an own ``ssh host 'mkdir DIR'`` made
 
     def pids(self) -> dict:
         """PID -> process id, for the processes whose PID the harness recorded."""
@@ -294,6 +296,9 @@ def record_tree(agent, args: dict, raw_result: Any, tool: str = "terminal") -> N
             ledger.started_pids |= scratch.started_pids
         if len(ledger.made_files) < _MAX_ENTRIES:
             ledger.made_files.update(scratch.made_files)
+        if len(ledger.remote_files) + len(ledger.remote_dirs) < _MAX_ENTRIES:
+            ledger.remote_files.update(scratch.remote_files)
+            ledger.remote_dirs.update(scratch.remote_dirs)
         if tool != "write_file":
             ledger.env[owner] = scratch.env
 
@@ -309,6 +314,8 @@ def _merge_ledger(table: JobTable, agent) -> None:
         for path, provable in ledger.made_dirs.items():
             table.made_dirs[path] = table.made_dirs.get(path, False) or provable
         table.made_files.update(ledger.made_files)
+        table.remote_files.update(ledger.remote_files)
+        table.remote_dirs.update(ledger.remote_dirs)
         env = ledger.env.get(_owner_key(agent)) or {}
     for k, v in env.items():
         table.env.setdefault(k, v)
@@ -518,6 +525,11 @@ def _record_command(args: dict, result: dict, table: JobTable, planned: list | N
     if "$!" in command and lines and all(ln.isdigit() for ln in lines):
         table.started_pids.update(int(ln) for ln in lines if int(ln) > 1)
     command, written = _strip_heredocs(command)
+    try:
+        from tools import approval_own_remote as remote
+        remote.record(command, _base_env(table), table.remote_files, table.remote_dirs)
+    except Exception as exc:
+        logger.debug("own jobs: remote copies unreadable: %s", exc)
     segs = _lex(command)
     if segs is None:
         return
@@ -1223,6 +1235,9 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         if plan is not None:
             return lineage.check_plan(plan, agent, messages)
         probe = job_table(agent, messages)
+        remote_check = _check_remote_rm(command, probe, agent, messages)
+        if remote_check is not None:
+            return remote_check
         steps = _mixed_plan(command, probe, args.get("workdir"))
         if steps is not None and (any(s[0] == "unit" for s in steps) or len({s[0] for s in steps}) > 1):
             return _check_mixed(steps, agent, messages)
@@ -1385,6 +1400,28 @@ def _same_worktree(written: str, root: str, home: str) -> bool:
         return os.path.realpath(written) == os.path.realpath(root)
     tail = os.path.normpath(written)
     return not tail.startswith("..") and os.path.realpath(root).endswith(os.sep + tail)
+
+
+def _check_remote_rm(command: str, probe: JobTable, agent, messages) -> JobCheck | None:
+    """``ssh host 'rm ...'`` of files the tree copied to that host or made a folder for there
+    (tools/approval_own_remote.py); None when the command is no such call."""
+    from tools import approval_own_remote as remote
+    plan = remote.rm_plan(command, _base_env(probe))
+    if plan is None:
+        return None
+
+    def own(step, table: JobTable) -> bool:
+        host, _word, recursive, path = step
+        return remote.own(host, path, recursive, table.remote_files, table.remote_dirs)
+
+    if not all(own(s, probe) for s in plan):
+        probe = job_table(agent, messages, root=True)
+    foreign = [s for s in plan if not own(s, probe)]
+    if not foreign:
+        return JobCheck(True, [{"host": h, "path": p} for h, _w, _r, p in plan])
+    facts = [remote.why_not(h, w, r, p, probe.remote_files) for h, w, r, p in foreign]
+    unproven = [f"{h}:{p or w.replace(chr(0), '$?')}" for h, w, _r, p in foreign]
+    return JobCheck(False, fact="; ".join(dict.fromkeys(facts[:3])), unproven=unproven)
 
 
 def _check_deletions(command: str, workdir, agent, messages) -> JobCheck | None:

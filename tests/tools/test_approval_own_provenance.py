@@ -351,3 +351,91 @@ def test_subagent_started_pid_passes_for_the_parent(judge, monkeypatch):
     J.record_tree(child, {"command": "./game & echo $!"}, json.dumps({"output": f"{GAME}\n", "exit_code": 0}))
     assert A.review("terminal", {"command": f"kill {GAME}"}, agent=root, cwd=None).decision == "allow"
     assert judge == []
+
+
+
+# --- remote copies: scp / rsync to host:DEST, then ``ssh host rm`` --------------------------------------------------
+
+def _copied(*steps):
+    """A chat whose own terminal calls ran ``steps``; a ``(command, exit_code)`` tuple records a failed run."""
+    msgs = [{"role": "user", "content": "dump the game to the remote box"}]
+    for i, step in enumerate(steps):
+        command, code = step if isinstance(step, tuple) else (step, 0)
+        msgs += [_call(f"r{i}", "terminal", {"command": command}),
+                 _result(f"r{i}", {"output": "", "exit_code": code})]
+    return msgs
+
+
+_DUMP = "scp ./out/game.nup downstairs:~/relift-remote/dumps/fe/"
+
+
+@pytest.mark.parametrize("steps,rm", [
+    ((_DUMP,), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'"),
+    ((_DUMP,), "ssh downstairs rm -f '~/relift-remote/dumps/fe/game.nup'"),
+    ((_DUMP,), "ssh downstairs \"rm -f ~/relift-remote/dumps/fe/game.nup\" && echo gone"),
+    ((_DUMP,), "ssh downstairs 'rm -f relift-remote/dumps/fe/game.nup'"),
+    (("scp -P 2222 -i ~/.ssh/k game.nup downstairs:relift-remote/dumps/fe/",),
+     "ssh -p 2222 downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'"),
+    (("export R=relift-remote && scp game.nup a.nup downstairs:~/$R/dumps/fe",),
+     "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup ~/relift-remote/dumps/fe/a.nup'"),
+    (("scp game.nup downstairs:~/relift-remote/dumps/fe/run1.nup",),
+     "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/run1.nup'"),
+    (("ssh downstairs 'mkdir ~/relift-remote/run2'", "scp -r out downstairs:~/relift-remote/run2/"),
+     "ssh downstairs 'rm -rf -- ~/relift-remote/run2'"),
+])
+def test_rm_over_ssh_of_a_file_the_chat_copied_there(judge, steps, rm):
+    v = A.review("terminal", {"command": rm}, agent=_agent(_copied(*steps)), cwd=None)
+    assert v.decision == "allow" and judge == []
+
+
+def test_rsync_to_user_at_host_then_rm_there(judge):
+    msgs = _copied("rsync -avP --partial ./out/ab.bin katelyn@katelyn:~/ab/")
+    a = _agent(msgs)
+    assert A.review("terminal", {"command": "ssh katelyn@katelyn 'rm -f ~/ab/ab.bin'"}, agent=a).decision == "allow"
+    assert A.review("terminal", {"command": "ssh -l katelyn katelyn 'rm ~/ab/ab.bin'"}, agent=a).decision == "allow"
+    assert judge == []
+
+
+@pytest.mark.parametrize("steps,rm,why", [
+    ((_DUMP,), "ssh upstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "upstairs:~/relift-remote/dumps/fe/game.nup"),
+    ((_DUMP,), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/other.nup'", "downstairs:~/relift-remote/dumps/fe/other.nup"),
+    ((_DUMP,), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/*.nup'", "glob"),
+    ((_DUMP,), "ssh downstairs 'rm -f -- ~/$R/dumps/fe/game.nup'", "variable"),
+    ((_DUMP,), "ssh downstairs 'rm -rf -- ~/relift-remote/dumps/fe'", "downstairs:~/relift-remote/dumps/fe"),
+    ((_DUMP,), "ssh downstairs 'rm -rf -- ~/relift-remote/dumps/fe/game.nup'", "rm -r of it"),
+    ((_DUMP,), "ssh downstairs 'rm -f -- /home/x/relift-remote/dumps/fe/game.nup'", "/home/x/relift-remote"),
+    (((_DUMP, 1),), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "game.nup"),
+    ((_DUMP + "; true",), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "game.nup"),
+    ((_DUMP + " || true",), "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "game.nup"),
+    (("scp ./out/*.nup downstairs:~/relift-remote/dumps/fe/",),
+     "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "game.nup"),
+    (("rsync -a out/ downstairs:~/relift-remote/dumps/fe/",),
+     "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'", "game.nup"),
+    (("ssh downstairs 'mkdir -p ~/relift-remote/run2'",), "ssh downstairs 'rm -rf -- ~/relift-remote/run2'", "run2"),
+    ((_DUMP,), "ssh downstairs rm -f ~/relift-remote/dumps/fe/game.nup", "downstairs:/"),
+    (("rsync -a katelyn:~/ab/ab.bin ./",), "ssh katelyn 'rm -f ~/ab/ab.bin'", "katelyn:~/ab/ab.bin"),
+])
+def test_remote_rm_not_proven_stays_with_the_judge(judge, steps, rm, why):
+    msgs = _copied(*steps)
+    v = A.review("terminal", {"command": rm}, agent=_agent(msgs), cwd=None)
+    assert v.decision == "block" and judge
+    job = J.check("terminal", {"command": rm}, _agent(msgs), msgs)
+    assert job is not None and not job.own and why in job.fact and job.unproven
+
+
+def test_remote_rm_names_only_the_unproven_target(judge):
+    msgs = _copied(_DUMP)
+    rm = "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup ~/relift-remote/dumps/fe/b.nup'"
+    job = J.check("terminal", {"command": rm}, _agent(msgs), msgs)
+    assert not job.own and job.unproven == ["downstairs:~/relift-remote/dumps/fe/b.nup"]
+    assert "game.nup" not in job.fact
+
+
+def test_subagent_copy_counts_for_the_parent(judge):
+    root = _agent(task="turn-root3", sid="sess-root3")
+    child = _agent(task="sa-0-kid03", sid="sess-kid3")
+    child._approval_review_root_session = "sess-root3"
+    J.record_tree(child, {"command": _DUMP}, json.dumps({"output": "", "exit_code": 0}))
+    rm = "ssh downstairs 'rm -f -- ~/relift-remote/dumps/fe/game.nup'"
+    assert A.review("terminal", {"command": rm}, agent=root, cwd=None).decision == "allow"
+    assert judge == []
