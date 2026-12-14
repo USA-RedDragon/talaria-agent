@@ -71,7 +71,8 @@ def statements(entries: Iterable[Any]) -> list[Statement]:
 
 
 def chat_statements(messages: Optional[list]) -> list[Statement]:
-    """The user's ledger entries of a chat (live and archived), from its messages; empty with the ledger off."""
+    """The user's ledger entries of a chat (live and archived), from its messages; empty with the ledger off.
+    An agent entry that quotes the user verbatim adds the quote, when the chat's own user messages hold it."""
     if not messages:
         return []
     try:
@@ -79,10 +80,38 @@ def chat_statements(messages: Optional[list]) -> list[Statement]:
         if not _ledger_enabled():
             return []
         from agent import decision_ledger as dl
-        return statements(dl._user_entries(list(messages)))
+        out = statements(dl._user_entries(list(messages)))
+        return out + verified_quotes(dl.current(list(messages)).entries, messages, {s.text for s in out})
     except Exception as exc:
         logger.debug("standing: ledger unreadable: %s", exc)
         return []
+
+
+_QUOTE_RE = re.compile(r'"([^"]{20,})"|\u201c([^\u201d]{20,})\u201d')
+
+
+def _flat(text: str) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def verified_quotes(entries: Iterable[Any], messages: list, seen: set[str] = frozenset()) -> list[Statement]:
+    """The user's words that an agent ledger entry quotes (``Jacob: "you're allowed to use ssh downstairs"``),
+    each kept only when a user-authored message of the chat holds the quote verbatim: the agent's own words
+    around it never count (2026-12-14: relift recorded Jacob's "you're completely allowed to use ssh downstairs
+    and operate on it" as its own note, and the review never saw it)."""
+    from tools.approval_automode import _real_words
+    said = [_flat(w) for m in messages or [] if isinstance(m, dict) and m.get("role") == "user"
+            for w in _real_words(m)]
+    out: list[Statement] = []
+    for e in entries or ():
+        if str(getattr(e, "kind", "") or "") in _USER_KINDS or str(getattr(e, "status", "") or "") == "closed":
+            continue
+        for m in _QUOTE_RE.finditer(str(getattr(e, "text", "") or "")):
+            quote = (m.group(1) or m.group(2) or "").strip()
+            if quote and quote not in seen and any(_flat(quote) in s for s in said):
+                out.append(Statement(str(getattr(e, "id", "") or ""), "QUOTE", quote))
+                seen = {*seen, quote}
+    return out
 
 
 def chat_messages_of(agent: Any) -> Optional[list]:
@@ -180,15 +209,16 @@ def pattern_matches(targets: Iterable[str], stmts: Iterable[Statement]) -> list[
 
 
 def standing_lines(stmts: Iterable[Statement]) -> list[str]:
-    """``User`` lines for the user's standing rules, approvals and ownership statements, newest last."""
+    """``User`` lines for the user's ledger entries (rules, decisions, facts, approvals, answers), newest last.
+
+    Every entry the user authored counts, not only those with standing words: "you're completely allowed to use
+    ssh downstairs and operate on it" names a host for the work without "always" or "from now on"."""
     lines = []
     for s in stmts:
-        text = s.text + (" " + s.answering if s.answering else "")
-        if not (_STANDING_RE.search(text) or _OWN_RE.search(s.text) or _PATTERN_RE.search(s.text)):
-            continue
         q = f'; answering the assistant\'s question "{s.answering[:300]}"' if s.answering else ""
-        lines.append(f"User: (said earlier in this chat, kept by Hermes in the decision ledger as {s.id}{q}) "
-                     + s.text[:600])
+        how = (f"quoted verbatim in the agent's ledger note {s.id} and found in the user's message"
+               if s.kind == "QUOTE" else f"kept by Hermes in the decision ledger as {s.id}{q}")
+        lines.append(f"User: (said earlier in this chat, {how}) " + s.text[:600])
     kept, used = [], 0
     for line in reversed(lines):
         used += len(line)

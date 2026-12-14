@@ -82,6 +82,11 @@ _KEEP_RES = (
         r"\b(?:always|never|don'?t ever|do not ever|must(?:n'?t| not)?|from now on|going forward|in the future"
         r"|every time|each time|whenever|by default|make sure(?: to| that| you)?|remember (?:that|to)|keep in mind"
         r"|(?:is|are) (?:not )?allowed|no more \w+|only ever|stop \w+ing|do not \w+|don'?t \w+|the rule is"
+        # a host or resource the user names for the work: "you're allowed to use ssh downstairs", "build and run
+        # the tests on downstairs", "use katelyn@katelyn for the A/B recordings"
+        r"|(?:you(?:'re| are)|we(?:'re| are)) (?:\w+ )?(?:allowed|free|welcome|cleared|permitted) to"
+        r"|(?:build|run|test|use|record|benchmark)s? (?:\w+ ){0,5}(?:on|via) [\w.-]+(?:@[\w.-]+)?,? (?:not|instead of) locally"
+        r"|(?:use|on|via|to) [\w.-]+@[\w.-]+ (?:for|to)\b|\buse (?:ssh|scp|rsync) (?:on |to )?[\w.-]+"
         r"|there (?:needs|has) to be|needs? (?:\w+ )?to back|every (?:\d+|few|other) ?-? ?(?:min\w*|hours?|days?|turns?)"
         r"|(?:runs|builds|tests|jobs|commits) (?:are|must be|should be|stay)\b"
         r"|should(?:n'?t| not| never| always| only) \w+|(?<!\bthis )(?<!\bthat )(?<!\bit )(?:is|are)(?: not|n'?t) "
