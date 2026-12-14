@@ -3188,6 +3188,10 @@ def review(tool_name: str, args: dict, *, agent=None, messages: list | None = No
                                         cwd if cwd is not None else _cwd())
     if data.fetch_source:
         verdict.detail.setdefault("fetch_source", data.fetch_source)
+    if job is not None and not job.own and job.fact:  # the denial says what the harness could not prove
+        verdict.detail.setdefault("job_fact", job.fact)
+        if job.unproven:
+            verdict.detail.setdefault("job_unproven", list(job.unproven))
     if verdict.decision == "block" and (_norm(verdict.rule) == _norm("Code from External") or data.fetch_source):
         named = verdict.detail.get("judge_source")
         sources = card_sources(data, grants, (named, verdict.detail.get("judge_source_display") or named)

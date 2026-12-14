@@ -1404,13 +1404,17 @@ def _destroy_denial(verdict) -> str | None:
         return None
     if _automode._norm(verdict.rule or "") not in {_automode._norm(r) for r in DESTROY_RULES}:
         return None
-    why = (verdict.reason or "").strip()
+    detail = verdict.detail if isinstance(getattr(verdict, "detail", None), dict) else {}
+    fact = str(detail.get("job_fact") or "").strip()  # what the harness itself could not prove (own-jobs check)
+    why = fact or (verdict.reason or "").strip()
+    targets = [str(t) for t in detail.get("job_unproven") or []]
+    name = (f" (name {', '.join(targets[:5])} in your question)" if targets else "")
     return (f"DENIED by {verdict.card_text}. Not proven yours: {why or 'the target'}. The harness has no record that "
             "this chat, its subagents or an earlier run of this lane created or started it, and no approval of the "
             "user's names it. Deletions and process kills run without asking only when they are provably the "
             "agent's own. Prove ownership (target only what this session tree made or started), or ask the user in "
-            "the chat: say what the target is, what it holds or does, and why it must go; the user's yes there "
-            "counts on the next try. The user was not shown a card for this.")
+            f"the chat: say what the target is{name}, what it holds or does, and why it must go; the user's yes "
+            "there counts on the next try of this exact command. The user was not shown a card for this.")
 
 
 def _handed_over_verdict(data: dict):
@@ -1435,6 +1439,15 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
         _reset_denials(session_key)
         return _user_approved(session_key, "the user allowed this exact action earlier")
     agent, cwd = _automode._current_agent(), _automode._cwd()
+    from tools import approval_denied_ask
+    try:
+        yes = approval_denied_ask.cleared(session_key, command, agent)
+    except Exception as exc:
+        logger.warning("Smart approval: the user's yes to a denied action is unreadable (%s: %s)",
+                       type(exc).__name__, exc)
+        yes = None
+    if yes:  # a deletion or process denial, the agent asked in the chat, the user said yes: this exact try runs
+        return _user_approved(session_key, yes)
     from agent.redact import redact_approval_display
     from tools.prompt_handoff import has_approvals, peek_approval
     handed = (peek_approval(session_key, redact_approval_display(command), ["smart_provenance"])
@@ -1456,6 +1469,10 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
     # A hard-tier block asks like a soft one (only a deletion or process rule, below, is denied with its reason).
     denial = None if handed is not None else _destroy_denial(verdict)
     if denial:
+        try:
+            approval_denied_ask.record(session_key, command, verdict.detail.get("job_unproven") or [], agent)
+        except Exception as exc:
+            logger.debug("Smart approval: denied action not recorded: %s", exc)
         return {"approved": False, "outcome": "denied", "description": verdict.card_text, **rule_fields,
                 "message": guided(f"{denial}{_REVIEW_ADVICE}{_denial_breaker_addendum(session_key)}")}
     if not (is_cli or is_gateway or is_ask):

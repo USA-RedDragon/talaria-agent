@@ -806,33 +806,266 @@ def _rm_targets(command: str, table: JobTable, workdir, sudo: set | None = None)
             if os.path.basename(words[0]) in ("true", ":") or is_read_only_command(shlex.join(words)):
                 continue
             return None
-        recursive, ended, paths = False, False, []
-        for w in words[1:]:
-            if not ended and w == "--":
-                ended = True
-            elif not ended and w.startswith("--"):
-                if w == "--recursive":
-                    recursive = True
-                elif w not in ("--force", "--verbose", "--dir"):
-                    return None
-            elif not ended and w.startswith("-") and len(w) > 1:
-                if not re.fullmatch(r"-[rRfvd]+", w):
-                    return None
-                recursive = recursive or bool(set(w) & set("rR"))
-            else:
-                paths.append(w)
-        if not recursive or not paths:
+        paths = _rm_paths(words, env, cwd)
+        if paths is None:
             return None
-        for w in paths:
-            if any(c in w for c in "*?[{"):
-                return None
-            path = _expand(w, env, cwd)
-            if path is None:
-                return None
+        for path in paths:
             out.append(path)
             if as_root and sudo is not None:
                 sudo.add(path)
     return out or None
+
+
+def _rm_paths(words: list[str], env: dict, cwd: str | None) -> list[str] | None:
+    """The absolute paths of one ``rm -r[f] <path...>`` (no globs, no unknown options), else None."""
+    recursive, ended, paths = False, False, []
+    for w in words[1:]:
+        if not ended and w == "--":
+            ended = True
+        elif not ended and w.startswith("--"):
+            if w == "--recursive":
+                recursive = True
+            elif w not in ("--force", "--verbose", "--dir"):
+                return None
+        elif not ended and w.startswith("-") and len(w) > 1:
+            if not re.fullmatch(r"-[rRfvd]+", w):
+                return None
+            recursive = recursive or bool(set(w) & set("rR"))
+        else:
+            paths.append(w)
+    if not recursive or not paths:
+        return None
+    out = []
+    for w in paths:
+        if any(c in w for c in "*?[{"):
+            return None
+        path = _expand(w, env, cwd)
+        if path is None:
+            return None
+        out.append(path)
+    return out
+
+
+# --- systemd user units ----------------------------------------------------------------------------------------
+# ``systemctl --user stop <unit>`` of a unit a ``systemd-run`` of this chat made: the device adopts the unit's
+# cgroup for the talaria command that ran systemd-run and reports that command's owner for every process in it
+# (``process_owners``), so the unit's processes prove it, never the unit's name or the command text.
+
+_UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@-]+")
+_UNIT_TYPES = (".service", ".scope", ".socket", ".timer", ".path", ".mount", ".automount", ".swap", ".target",
+               ".slice", ".device")
+_UNIT_VERBS = frozenset({"stop", "kill", "restart", "try-restart", "reset-failed"})
+_UNIT_FLAGS = frozenset({"--user", "--no-block", "-q", "--quiet", "--no-ask-password"})
+_SIGNAL_VALUE = re.compile(r"(?:SIG)?[A-Z0-9+]+|\d+", re.IGNORECASE)
+MAX_UNIT_PIDS = 64
+_NOT_OURS = object()
+
+
+def _unit_stops(words: list[str]):
+    """The units one ``systemctl --user stop|kill|restart|try-restart|reset-failed <unit...>`` names (``.service``
+    added when the name has no type); None when ``words`` is no such call (another verb: maybe read-only);
+    ``_NOT_OURS`` for a stop that is not the chat's to prove (no ``--user``, an unknown option, a bad name)."""
+    if not words or os.path.basename(words[0]) != "systemctl":
+        return None
+    flags, values, positional, ended, i = set(), {}, [], False, 1
+    while i < len(words):
+        w = words[i]
+        if not ended and w == "--":
+            ended = True
+        elif not ended and w in ("-s", "--signal", "--kill-whom", "--kill-who") and i + 1 < len(words):
+            values[w.lstrip("-")[:1] if w in ("-s", "--signal") else "k"] = words[i + 1]
+            i += 1
+        elif not ended and w.startswith(("--signal=", "--kill-whom=", "--kill-who=")):
+            key, _, value = w.partition("=")
+            values["s" if key == "--signal" else "k"] = value
+        elif not ended and w.startswith("-"):
+            flags.add(w)
+        else:
+            positional.append(w)
+        i += 1
+    if not positional or positional[0] not in _UNIT_VERBS:
+        return None
+    if "--user" not in flags or not flags <= _UNIT_FLAGS:
+        return _NOT_OURS
+    if "s" in values and not _SIGNAL_VALUE.fullmatch(values["s"]):
+        return _NOT_OURS
+    if "k" in values and values["k"] not in ("main", "control", "all"):
+        return _NOT_OURS
+    units = []
+    for name in positional[1:]:
+        if not _UNIT_NAME.fullmatch(name) or name.startswith("-") or name.endswith("@"):
+            return _NOT_OURS
+        units.append(name if name.endswith(_UNIT_TYPES) else name + ".service")
+    return units or _NOT_OURS
+
+
+_UNIT_READ_VERBS = frozenset({"is-active", "is-failed", "is-enabled", "status", "show"})
+_UNIT_READ_FLAGS = frozenset({"--user", "-q", "--quiet", "--no-pager", "--value", "-l", "--full"})
+
+
+def _unit_read(words: list[str]) -> bool:
+    """``systemctl --user is-active|is-failed|is-enabled|status|show <unit...>`` with harmless options only: a
+    read-only look at units (the checker's read-only list does not know ``systemctl``)."""
+    if not words or os.path.basename(words[0]) != "systemctl":
+        return False
+    positional, i = [], 1
+    while i < len(words):
+        w = words[i]
+        if w in ("-p", "--property", "-n", "--lines") and i + 1 < len(words):
+            i += 1
+        elif w.startswith(("--property=", "--lines=")):
+            pass
+        elif w.startswith("-"):
+            if w not in _UNIT_READ_FLAGS:
+                return False
+        elif not _UNIT_NAME.fullmatch(w):
+            return False
+        else:
+            positional.append(w)
+        i += 1
+    return "--user" in words and bool(positional) and positional[0] in _UNIT_READ_VERBS
+
+
+def _unit_probe(unit: str) -> str:
+    """A read-only command that prints the PIDs in ``unit``'s cgroup and its child cgroups (none when the unit is
+    gone or inactive). The name passed :data:`_UNIT_NAME`, so it holds no quote."""
+    q = f"'{unit}'"
+    return (f"cg=$(systemctl --user show -p ControlGroup --value -- {q} 2>/dev/null) || exit 0; "
+            '[ -n "$cg" ] && [ -d /sys/fs/cgroup"$cg" ] || exit 0; '
+            'cat /sys/fs/cgroup"$cg"/cgroup.procs $(find /sys/fs/cgroup"$cg" -mindepth 2 -name cgroup.procs '
+            "2>/dev/null) 2>/dev/null; exit 0")
+
+
+def prove_unit(agent, machine, unit: str) -> tuple[bool, str]:
+    """``(own, fact)``: own when the unit has a process and the device proves every one runs in a command, or a
+    unit a ``systemd-run`` of a command made, that this chat started. Else the fact that says what is not proven."""
+    from tools import approval_own_scopes as scopes
+    if machine.local:
+        return False, f"{unit}: the device could not report which command it belongs to"
+    out = machine.run(_unit_probe(unit))
+    if out is None:
+        return False, f"{unit}: the device could not report which processes it runs"
+    pids = sorted({int(w) for w in out.split() if w.isdigit() and int(w) > 1})
+    if not pids:
+        return False, f"{unit} has no running process, so nothing proves who started it"
+    if len(pids) > MAX_UNIT_PIDS:
+        return False, f"{unit} runs more than {MAX_UNIT_PIDS} processes, too many to prove"
+    own, why = scopes.prove(agent, machine, pids)
+    missing = [p for p in pids if p not in own]
+    if not missing:
+        return True, ""
+    reasons = "; ".join(dict.fromkeys(f"PID {p}: {why[p]}" for p in missing if p in why))
+    return False, f"{unit} is not proven to be a unit this chat started ({reasons})"
+
+
+def _mixed_plan(command: str, table: JobTable, workdir) -> list[tuple] | None:
+    """The steps of a command split on ``; && ||`` (a pipe only into a read-only filter) whose every step is
+    read-only, a ``systemctl --user`` unit stop, an ``rm -r`` (``sudo``/``sudo -n`` too) or a ``kill`` of PIDs:
+    ``[("unit", name) | ("rm", path, as_root) | ("kill", pid)]``; None for any other command."""
+    from tools.approval_automode import is_read_only_command
+    if not isinstance(command, str) or not command.strip() or _SHELL_META.search(_HARMLESS_REDIRECT.sub(" ", command)):
+        return None
+    segs = _lex(command)
+    if not segs:
+        return None
+    env = _base_env(table)
+    cwd = workdir if isinstance(workdir, str) and os.path.isabs(workdir) else None
+    out: list[tuple] = []
+    after_cd = False
+    for op, seg in segs:
+        words = list(seg)
+        if op == "|":
+            if not is_read_only_command(shlex.join(words)):
+                return None
+            continue
+        if after_cd and op != "&&":
+            return None
+        after_cd = words[0] == "cd"
+        if after_cd:
+            if len(words) != 2 or op == "||":
+                return None
+            cwd = _expand(words[1], env, cwd)
+            continue
+        units = _unit_stops(words)
+        if units is _NOT_OURS:
+            return None
+        if units is not None:
+            out.extend(("unit", u) for u in units)
+            continue
+        if _unit_read(words):
+            continue
+        as_root = False
+        if words[0] == "sudo":
+            words = words[2:] if words[1:2] == ["-n"] else words[1:]
+            as_root = True
+            if not words or os.path.basename(words[0]) not in ("rm", "kill"):
+                return None
+        prog = os.path.basename(words[0])
+        if prog == "rm":
+            paths = _rm_paths(words, env, cwd)
+            if paths is None:
+                return None
+            out.extend(("rm", p, as_root) for p in paths)
+        elif prog == "kill":
+            pids = _kill_args(words[1:])
+            if not pids:
+                return None
+            out.extend(("kill", p) for p in pids)
+        elif prog in ("true", ":") or is_read_only_command(shlex.join(words)):
+            continue
+        else:
+            return None
+    return out or None
+
+
+def _check_mixed(plan: list[tuple], agent, messages) -> JobCheck:
+    """Own when every step of ``plan`` is: each unproven target is named in the fact with why."""
+    from tools import approval_own_lineage as lineage
+    from tools import approval_own_scopes as scopes
+    machine = lineage.Machine(agent)
+    owned: list[dict] = []
+    unproven: list[str] = []
+    facts: list[str] = []
+    for unit in dict.fromkeys(s[1] for s in plan if s[0] == "unit"):
+        ok, why = prove_unit(agent, machine, unit)
+        if ok:
+            owned.append({"unit": unit})
+        else:
+            unproven.append(unit)
+            facts.append(why)
+    rms = [(s[1], s[2]) for s in plan if s[0] == "rm"]
+    if rms:
+        sudo = {p for p, root in rms if root}
+
+        def own(t: str, table: JobTable) -> bool:
+            return _own_traced(t, table) if t in sudo else _own_dir(t, table)
+
+        probe = job_table(agent, messages)
+        if not all(own(p, probe) for p, _ in rms):
+            probe = job_table(agent, messages, root=True)
+        for p, _ in rms:
+            if own(p, probe):
+                owned.append({"path": p})
+            else:
+                unproven.append(p)
+                facts.append(f"{p} is not a directory this agent or its subagents created in this session"
+                             + (" that a trace proved" if p in sudo else ""))
+    pids = list(dict.fromkeys(s[1] for s in plan if s[0] == "kill"))
+    if pids:
+        table = job_table(agent, messages)
+        by_pid = table.own_pids(machine.kids())
+        if any(p not in by_pid for p in pids):
+            by_pid = job_table(agent, messages, root=True).own_pids(machine.kids())
+        missing = [p for p in pids if p not in by_pid]
+        scoped, why = scopes.prove(agent, machine, missing)
+        missing = [p for p in missing if p not in scoped]
+        owned.extend({"pid": p} for p in pids if p not in missing)
+        if missing:
+            unproven.extend(str(p) for p in missing)
+            facts.append(scopes.fact(missing, why))
+    if not unproven:
+        return JobCheck(True, owned)
+    return JobCheck(False, fact="; ".join(facts), unproven=unproven)
 
 
 def _protected(path: str, provable: bool, home: str | None = None) -> bool:
@@ -940,6 +1173,7 @@ class JobCheck:
     own: bool                      # every target is one of the session tree's jobs
     targets: list = field(default_factory=list)   # [{"id"|"pid": ..., "command": ...}]
     fact: str = ""                 # for the review when not own
+    unproven: list = field(default_factory=list)  # the targets not proven own (unit, path, PID), when known
 
 
 def check(tool_name: str, args: dict, agent=None, messages: list | None = None) -> JobCheck | None:
@@ -984,11 +1218,14 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
             missing = [p for p in missing if p not in scoped]
             if not missing:
                 return JobCheck(True, [{"pid": p, **by_pid.get(p, {"id": "talaria command of this chat"})} for p in pids])
-            return JobCheck(False, fact=scopes.fact(missing, why))
+            return JobCheck(False, fact=scopes.fact(missing, why), unproven=[str(p) for p in missing])
         plan = lineage.kill_plan(command)
         if plan is not None:
             return lineage.check_plan(plan, agent, messages)
         probe = job_table(agent, messages)
+        steps = _mixed_plan(command, probe, args.get("workdir"))
+        if steps is not None and (any(s[0] == "unit" for s in steps) or len({s[0] for s in steps}) > 1):
+            return _check_mixed(steps, agent, messages)
         sudo: set = set()
         targets = _rm_targets(command, probe, args.get("workdir"), sudo)
         if targets is None:
@@ -1008,7 +1245,7 @@ def check(tool_name: str, args: dict, agent=None, messages: list | None = None) 
         if proven:
             fact += (f"; {', '.join(proven[:3])} made by a traced command of this chat (its own, also when "
                      "deleted and made again since)")
-        return JobCheck(False, fact=fact)
+        return JobCheck(False, fact=fact, unproven=foreign)
     return None
 
 
@@ -1162,4 +1399,5 @@ def _check_deletions(command: str, workdir, agent, messages) -> JobCheck | None:
     foreign = [p for p, k in targets if not lineage.own_target(p, k, probe)]
     if not foreign:
         return JobCheck(True, [{"path": p} for p, _ in targets])
-    return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a path this agent or its subagents created in this session")
+    return JobCheck(False, fact=", ".join(foreign[:3]) + " is not a path this agent or its subagents created in this session",
+                    unproven=foreign)

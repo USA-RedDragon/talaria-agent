@@ -60,14 +60,17 @@ def prove(agent, machine, pids) -> tuple[set, dict]:
         return own, {p: "the device could not report which command it belongs to" for p in pids}
     for p in pids:
         unit, owner_chat, _by, _session = rows.get(p, ("", "", "", ""))
+        # a talaria command's scope, or a systemd unit a watched ``systemd-run`` of a command made (the device
+        # adopts it and records the command's owner for it)
+        what = f"its command ({unit})" if unit.startswith("talaria-cmd-") else f"its unit ({unit})"
         if not unit:
             why[p] = "it runs in no talaria command"
         elif not owner_chat:
-            why[p] = f"its command ({unit}) has no recorded owner, so it is not proven"
+            why[p] = f"{what} has no recorded owner, so it is not proven"
         elif owner_chat == chat:
             own.add(p)
         else:
-            why[p] = f"its command ({unit}) was started by another chat"
+            why[p] = f"{what} was started by another chat"
     return own, why
 
 
