@@ -502,9 +502,28 @@ def local_history(authority, ref, prepared=None):
         truncated = truncated or cut
     rows = [{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
             for row in _merge_live_in_stored_order(display, live)]
+    rows = _mark_handoffs(rows)
     if truncated and rows:
         rows[0]['archived_truncated'] = True  # earlier archived history was left out (the byte budget)
     return rows
+
+
+def _mark_handoffs(rows):
+    """Each compaction handoff among *rows* carries what ``session.transcript`` serves for the same stored row
+    (``session_transcript_rows.handoff_row``): ``row_kind: 'compaction'``, the reader's summary as ``text`` and
+    ``compacted_messages``. The row keeps its role, ``content`` and ``archived`` (undo, retry and the model's
+    history read them), so a viewer never has to recognise a handoff by its text."""
+    from agent.compaction_display import compaction_summary
+    from gateway.session_transcript_rows import ROW_KIND_COMPACTION
+    out = []
+    for row in rows:
+        summary = compaction_summary(row)
+        if summary is None:
+            out.append(row)
+            continue
+        out.append({**row, 'row_kind': ROW_KIND_COMPACTION, 'text': summary['summary'],
+                    'compacted_messages': summary['compacted_messages']})
+    return out
 
 
 def reopen_local_session(authority, ref):

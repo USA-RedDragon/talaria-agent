@@ -272,3 +272,18 @@ def test_resume_snapshot_carries_the_resident_agents_own_readouts():
         stored = snapshot_usage(authority, ref, agent)
         assert stored['cache_hit_pct'] == 80 and stored['calls'] == 3 and 'avg_tps' not in stored
     assert snapshot_usage(authority, SimpleNamespace(session_id='gone'), None) is None
+
+
+def test_context_meter_survives_the_wait_for_the_first_reading_after_a_compaction():
+    """A compaction leaves the compressor's -1 sentinel until the next provider reading. A snapshot taken
+    in that window (a page reload mid-turn) must still carry the meter: the rough estimate of the
+    compacted request, marked as an estimate, never an empty meter."""
+    from gateway.session_usage import tui_usage, usage_stats
+    agent = _agent()
+    agent.context_compressor = SimpleNamespace(
+        last_prompt_tokens=-1, last_compression_rough_tokens=232000, awaiting_real_usage_after_compression=True,
+        context_length=1000000, _config_context_length=1000000, compression_count=2, last_real_prompt_tokens=700000)
+    usage = tui_usage(usage_stats(agent))
+    assert usage['context_used'] == 232000 and usage['context_max'] == 1000000
+    assert usage['context_estimated'] is True and usage['context_source'] == 'local_estimate'
+    assert usage['compressions'] == 2

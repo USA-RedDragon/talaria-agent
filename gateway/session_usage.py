@@ -33,6 +33,14 @@ def _context(agent, compressor) -> dict:
                 "config_context_length": None, "context_source": None, "compression_count": 0}
     from agent.context_breakdown import context_display_source
     last = max(0, getattr(compressor, "last_prompt_tokens", 0) or 0)
+    source = context_display_source(compressor)
+    # A compaction leaves the -1 sentinel until the next provider reading. The meter then shows the rough
+    # estimate of the compacted request, marked as one, instead of vanishing from every snapshot taken in
+    # that window (a page reload during the turn that compacted).
+    if getattr(compressor, "last_prompt_tokens", 0) == -1:
+        rough = getattr(compressor, "last_compression_rough_tokens", 0)
+        if isinstance(rough, int) and not isinstance(rough, bool) and rough > 0:
+            last, source = rough, "local_estimate"
     tokens = last
     with contextlib.suppress(Exception):
         from agent.usage_anchor import anchored_context_tokens
@@ -46,7 +54,7 @@ def _context(agent, compressor) -> dict:
     return {"last_prompt_tokens": last, "context_tokens": min(tokens, length) if length else tokens,
             "context_length": length or None,
             "config_context_length": getattr(compressor, "_config_context_length", None),
-            "context_source": context_display_source(compressor),
+            "context_source": source,
             "compression_count": getattr(compressor, "compression_count", 0) or 0}
 
 

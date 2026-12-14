@@ -393,3 +393,23 @@ async def test_a_resume_reads_the_live_rows_once_and_an_unchanged_lineage_not_ag
     _append(db, physical, 'one more')
     after = await _resume(authority, actor, ref)
     assert reads and after['messages'][-1]['content'] == 'one more'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['in_place', 'rotated'])
+async def test_resume_and_transcript_mark_the_same_handoff_as_a_compaction(tmp_path, monkeypatch, mode):
+    """The viewer never recognises a handoff by its text: a resume row for it is the compaction row the
+    transcript read serves for the same stored row (kind, role, summary, count, row id)."""
+    from gateway.session_stored_reads import ROW_KIND_COMPACTION
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    _append(db, physical, 'OLD_Q', 'OLD_A')
+    _compact(db, physical, mode)
+    rows = (await _resume(authority, actor, ref))['messages']
+    marked = [r for r in rows if r.get('row_kind') == ROW_KIND_COMPACTION]
+    assert len(marked) == 1
+    assert 'earlier turns summarized' in marked[0]['text']
+    assert SUMMARY_PREFIX not in marked[0]['text'] and 'REFERENCE ONLY' not in marked[0]['text']
+    assert marked[0]['content'].startswith(SUMMARY_PREFIX)  # undo, retry and the model's history still read it
+    assert isinstance(marked[0]['row_id'], int)
+    assert [r['content'] for r in rows if r.get('row_kind') != ROW_KIND_COMPACTION][-2:] == ['TAIL_Q', 'TAIL_A']
