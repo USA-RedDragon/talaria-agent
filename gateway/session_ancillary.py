@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from gateway.session_busy_controls import authorize
+from gateway.session_finished_subagents import page_size
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -236,7 +237,8 @@ async def approvals(connection, ref, params, *, ack=False):
 
 
 async def read(connection, ref, params, *, kind):
-    fields = {'session_id', 'profile'} | ({'subagent_id'} if kind in ('tail', 'todos') else set())
+    fields = {'session_id', 'profile'} | ({'subagent_id'} if kind in ('tail', 'todos') else set()) \
+        | ({'finished_limit', 'finished_after'} if kind in ('subagents', 'processes') else set())
     if (set(params) - fields or not isinstance(ref.session_id, str) or not ref.session_id
             or (kind == 'tail' and (not isinstance(params.get('subagent_id'), str)
                                    or not params['subagent_id']))
@@ -244,6 +246,8 @@ async def read(connection, ref, params, *, kind):
                                                                  or not params['subagent_id']))):
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
+    if kind in ('subagents', 'processes'):
+        params = {**params, 'finished_limit': page_size(params.get('finished_limit'))}
     # Cold adoption belongs to session.resume, never an ancillary poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
@@ -283,23 +287,27 @@ def _project(authority, ref, params, kind):
     # chat as long as its subagent does, however the parent agent was rebuilt.
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
     if kind == 'subagents':
+        finished, total, after = _finished_roster(authority, ref, records, params)
         return {'subagents': [subagent_row(record) for record in records], 'delegations': [],
-                'finished': _finished_roster(authority, ref, records)}
+                'finished': finished, 'finished_total': total, 'finished_next': after}
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
     if kind == 'todos':
         return subagent_todos(authority, ref, records, params['subagent_id'])
-    return {'processes': process_snapshot(authority, ref, agent, records)}
+    rows, total, after = process_snapshot(authority, ref, agent, records, params)
+    return {'processes': rows, 'finished_total': total, 'finished_next': after}
 
 
-def _finished_roster(authority, ref, records):
-    """The chat's subagents that ended, from its stored delegate children (``session_finished_subagents``)."""
+def _finished_roster(authority, ref, records, params):
+    """``(rows, total, next cursor)``: one page of the chat's subagents that ended, from its stored delegate children
+    (``session_finished_subagents``); *params* carry ``finished_limit`` and ``finished_after``."""
     from gateway.session_finished_subagents import finished_subagents
     from gateway.session_persistence import authority_persistence
     store = authority_persistence(authority)
     target = physical_target(authority, ref)
     conversation = {target, store.lineage.tip(target) or target}
-    return finished_subagents(store, sorted(conversation), {r.get('subagent_id') for r in records})
+    return finished_subagents(store, sorted(conversation), {r.get('subagent_id') for r in records}, scope=target,
+                              limit=params['finished_limit'], after=params.get('finished_after'))
 
 
 def _owned_targets(connection, ref, params, *, select):
@@ -795,37 +803,44 @@ def _owned_locked(registry, keys, owners):
             if p.session_key in keys and (p.owner_task_id or p.task_id) in owners]
 
 
-def process_snapshot(authority, ref, agent, records):
+def process_snapshot(authority, ref, agent, records, params):
+    """``(rows, total, next cursor)``: the chat's registry processes, running and just finished, whole, then one
+    page of its retained receipts (``total`` counts those; a registry never loaded has none of its own)."""
     module = sys.modules.get('tools.process_registry')
-    if module is None:
-        return []
-    registry = module.process_registry
     keys, owners = _ownership(authority, ref, agent, records)
-    # Keep ownership and output together.
-    with registry._lock:
-        rows = [{'session_id': p.id, 'command': p.command[:200],
-                 'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
-                 # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
-                 'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
-                 'completion_reason': p.completion_reason if p.exited else None,
-                 'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]} for p in _owned_locked(registry, keys, owners)]
-    return rows + _retained_rows(authority, ref, keys, owners, {row['session_id'] for row in rows})
+    rows = []
+    if module is not None:
+        registry = module.process_registry
+        # Keep ownership and output together.
+        with registry._lock:
+            rows = [{'session_id': p.id, 'command': p.command[:200],
+                     'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
+                     # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
+                     'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
+                     'completion_reason': p.completion_reason if p.exited else None,
+                     'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]} for p in _owned_locked(registry, keys, owners)]
+    retained, total, after = _retained_rows(authority, ref, keys, owners, {row['session_id'] for row in rows}, params)
+    return rows + retained, total, after
 
 
-def _retained_rows(authority, ref, keys, owners, shown):
-    """The chat's finished commands the registry forgot, from their retained receipts (7 days): a finished
-    subagent's command belongs to the chat as long as its stored subagent does."""
-    from tools.process_registry_results import retained_records
-    def finished():
-        return {row['subagent_id'] for row in _finished_roster(authority, ref, [])}
-    return [{'session_id': r['id'], 'command': str(r['command'])[:200], 'status': 'exited',
+def _retained_rows(authority, ref, keys, owners, shown, params):
+    """``(rows, total, next cursor)``: one page of the chat's finished commands the registry forgot, from their
+    retained receipts (7 days): a finished subagent's command belongs to the chat as long as its stored subagent does."""
+    from gateway.session_finished_subagents import decode_cursor, encode_cursor
+    from gateway.session_persistence import authority_persistence
+    from tools.process_registry_results import retained_page
+    scope = physical_target(authority, ref)
+    after = decode_cursor(params.get('finished_after'), 'process', scope)
+
+    def subagents():
+        store = authority_persistence(authority)
+        target = physical_target(authority, ref)
+        return set(store.lineage.delegate_subagent_ids([target, store.lineage.tip(target) or target]))
+    page, total, more = retained_page(keys, owners, subagents, limit=params['finished_limit'], after=after)
+    rows = [{'session_id': r['id'], 'command': str(r['command'])[:200], 'status': 'exited',
              'exit_code': r.get('exit_code'), 'started_epoch': r.get('started_at'),
-             'exited_at': _receipt_exit(r), 'completion_reason': r.get('completion_reason'),
+             'exited_at': exited, 'completion_reason': r.get('completion_reason'),
              'output_tail': str(r.get('output') or '')[-_PROCESS_TAIL_CHARS:]}
-            for r in retained_records(keys, owners, finished) if r['id'] not in shown]
-
-
-def _receipt_exit(record):
-    """When the process ended: its receipt file's write time (the receipt is written at the exit)."""
-    from tools.process_registry_results import receipt_time
-    return receipt_time(record['id'])
+            for exited, r in page if r['id'] not in shown]
+    last = page[-1] if page else None
+    return rows, total, encode_cursor('process', scope, last[0], last[1]['id']) if more and last else None

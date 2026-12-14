@@ -6,7 +6,18 @@ only the running ones. A delegated child is a stored session of its own (``sourc
 (``resumable_subagents``) adds how it ended. Only children that descend from this conversation through
 delegate and compression hops are named: the walk starts at the conversation, so another chat's children,
 whatever their markers say, are never reached.
+
+The list is paged: a chat can own over a thousand finished children, and a viewer asks for one page at a time. Pages
+are keyset pages (``persistence.conversation.lineage.delegate_finished_page``) ordered ``(ended_at, id)``
+descending; the cursor is an opaque encoding of the last row's key and names the chat and the list it belongs to, so a
+cursor never shifts when rows finish between fetches and one from elsewhere is refused (``invalid_cursor``).
 """
+import base64
+import binascii
+import json
+
+from persistence.core.errors import AuthorityRefusal
+from persistence.core.identity import SessionId
 from tools.delegate_tool_sessions import BRIEF_GOAL_KEY, SUBAGENT_ID_KEY
 
 _STOPPED_REASONS = frozenset({'interrupted', 'stopped', 'cancelled'})
@@ -34,33 +45,75 @@ def _ledger_record(store, subagent_id):
         return None
 
 
-def finished_subagents(store, conversation_ids, live_ids):
-    """Rows of the children of *conversation_ids* (the chat's stored segments) that no longer run, newest first.
-    *live_ids* are the subagents the live roster already names."""
-    owned = {}
-    for conversation in conversation_ids:
-        for child in store.lineage.delegate_descendant_ids(conversation):
-            owned[child] = None
-    segments = {}
-    for session_id in owned:
-        row = store.sessions.get(session_id)
-        if row is None or row.source != 'subagent':
-            continue
-        subagent_id = row.model_config.get(SUBAGENT_ID_KEY)
-        if isinstance(subagent_id, str) and subagent_id and subagent_id not in live_ids:
-            segments.setdefault(subagent_id, []).append(row)
-    out = []
-    for subagent_id, rows in segments.items():
-        rows.sort(key=lambda r: (r.started_at, str(r.session_id)))
-        first, tip = rows[0], rows[-1]
-        status, cause, reason = _outcome(tip, _ledger_record(store, subagent_id))
-        goal = first.model_config.get(BRIEF_GOAL_KEY)
-        parent = store.sessions.get(first.parent_session_id) if first.parent_session_id else None
-        parent_id = parent.model_config.get(SUBAGENT_ID_KEY) if parent is not None and parent.source == 'subagent' else None
-        out.append({
-            'subagent_id': subagent_id, 'parent_id': parent_id if isinstance(parent_id, str) and parent_id else None,
-            'goal': goal if isinstance(goal, str) else '', 'model': tip.model, 'started_at': first.started_at,
-            'ended_at': tip.ended_at, 'status': status, 'stop_cause': cause, 'failure_reason': reason,
-            'tool_count': sum(int(r.tool_call_count or 0) for r in rows), 'child_session_id': str(tip.session_id)})
-    out.sort(key=lambda r: (r['started_at'] or 0.0, r['subagent_id']), reverse=True)
-    return out
+DEFAULT_PAGE = 50
+MAX_PAGE = 200
+
+
+def page_size(value):
+    """The page size a viewer asked for: absent is :data:`DEFAULT_PAGE`; a count is held to ``1..MAX_PAGE``."""
+    if value is None:
+        return DEFAULT_PAGE
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AuthorityRefusal('invalid_params', field='finished_limit')
+    return max(1, min(value, MAX_PAGE))
+
+
+def encode_cursor(kind, scope, key, row_id):
+    """The opaque cursor of a page ending at ``(key, row_id)`` of list *kind* in chat *scope*."""
+    raw = json.dumps([kind, str(scope), key, row_id], separators=(',', ':')).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+
+
+def decode_cursor(cursor, kind, scope):
+    """``(key, row_id)`` of a cursor made by :func:`encode_cursor` for this list and chat; None for no cursor.
+    Anything else (undecodable, another list's, another chat's) is refused as ``invalid_cursor``."""
+    if cursor is None:
+        return None
+    try:
+        if not isinstance(cursor, str) or not cursor:
+            raise ValueError
+        raw = base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4))
+        found_kind, found_scope, key, row_id = json.loads(raw)
+        if (found_kind, found_scope) != (kind, str(scope)) or isinstance(key, bool) or not isinstance(key, (int, float)) \
+                or not isinstance(row_id, str) or not row_id:
+            raise ValueError
+    except (ValueError, TypeError, binascii.Error):
+        raise AuthorityRefusal('invalid_cursor', field='finished_after') from None
+    return float(key), row_id
+
+
+def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAULT_PAGE, after=None):
+    """``(rows, total, next_cursor)``: one page of the children of *conversation_ids* (the chat's stored segments)
+    that no longer run, newest first, then how many the chat has in all and the cursor of the page after this one
+    (None on the last page). *live_ids* are the subagents the live roster already names; *after* is a cursor."""
+    key = decode_cursor(after, 'subagent', scope)
+    page = store.lineage.delegate_finished_page(
+        [SessionId(c) for c in conversation_ids], limit=limit, after=key, exclude_subagent_ids=sorted(live_ids))
+    out = [_row(store, str(found.session_id)) for found in page.rows]
+    out = [row for row in out if row is not None]
+    last = page.rows[-1] if page.rows else None
+    next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
+    return out, page.total, next_cursor
+
+
+def _row(store, tip_id):
+    """The roster row of the subagent whose last stored segment is *tip_id*, with its goal and how it ended."""
+    rows = [store.sessions.get(sid) for sid in store.lineage.chain(SessionId(tip_id))]
+    rows = sorted((r for r in rows if r is not None and r.source == 'subagent'),
+                  key=lambda r: (r.started_at, str(r.session_id)))
+    if not rows:
+        return None
+    first, tip = rows[0], rows[-1]
+    subagent_id = next((r.model_config.get(SUBAGENT_ID_KEY) for r in reversed(rows)
+                        if isinstance(r.model_config.get(SUBAGENT_ID_KEY), str) and r.model_config[SUBAGENT_ID_KEY]), None)
+    if subagent_id is None:
+        return None
+    status, cause, reason = _outcome(tip, _ledger_record(store, subagent_id))
+    goal = first.model_config.get(BRIEF_GOAL_KEY)
+    parent = store.sessions.get(first.parent_session_id) if first.parent_session_id else None
+    parent_id = parent.model_config.get(SUBAGENT_ID_KEY) if parent is not None and parent.source == 'subagent' else None
+    return {
+        'subagent_id': subagent_id, 'parent_id': parent_id if isinstance(parent_id, str) and parent_id else None,
+        'goal': goal if isinstance(goal, str) else '', 'model': tip.model, 'started_at': first.started_at,
+        'ended_at': tip.ended_at, 'status': status, 'stop_cause': cause, 'failure_reason': reason,
+        'tool_count': sum(int(r.tool_call_count or 0) for r in rows), 'child_session_id': str(tip.session_id)}

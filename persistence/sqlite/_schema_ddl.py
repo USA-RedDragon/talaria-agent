@@ -604,6 +604,17 @@ CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
 CREATE INDEX IF NOT EXISTS idx_sessions_listable
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL;
+-- The subagents a chat owns are found by walking down from it: a child names its delegator in the model_config
+-- marker, so that lookup needs its own index (without it each level of the walk scanned every row).
+-- Partial on the marker being set, so the session listing (which wants the rows WITHOUT one, idx_sessions_listable)
+-- never picks it.
+CREATE INDEX IF NOT EXISTS idx_sessions_delegate_from
+    ON sessions(json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from'))
+    WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NOT NULL;
+-- A page of a chat's finished subagents is ordered and cut by (ended_at, id), newest first.
+CREATE INDEX IF NOT EXISTS idx_sessions_subagent_finished
+    ON sessions(COALESCE(ended_at, started_at) DESC, id DESC)
+    WHERE source = 'subagent';
 -- One counter per session, bumped by every write that can change what a session list shows from its messages
 -- (its first prompt, its last reply) and that does not already move sessions.transcript_revision (the triggers
 -- above cover role, content, display_kind and display_metadata): an insert, a delete, or an update of the other

@@ -87,8 +87,13 @@ method("agents.list", params=AgentsListParams, result=AgentsListResult,
 
 
 class ProcessListParams(Params):
+    """``finished_limit`` / ``finished_after``: the page size (default 50, at most 200) and cursor of the retained
+    receipts of finished commands, newest first; the running ones always come whole."""
+
     session_id: str
     profile: str | None = None
+    finished_limit: int | None = None
+    finished_after: str | None = None
 
 
 class ProcessEntry(_Open):
@@ -117,6 +122,8 @@ class ProcessEntry(_Open):
 
 class ProcessListResult(Result):
     processes: list[ProcessEntry] = Field(default_factory=list)
+    finished_total: int = 0
+    finished_next: str | None = None
 
 
 method("process.list", params=ProcessListParams, result=ProcessListResult,

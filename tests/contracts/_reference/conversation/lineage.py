@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Mapping, Optional, Sequence
 
 from persistence import CompressionBusy, CompressionPublishRefused, Conflict, ProfileScope, SessionId
-from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.lineage import CompressionChild, FinishedDelegate, FinishedDelegatePage
 from persistence.conversation.messages import ConversationMessage, NewMessage, RowStamp
 from persistence.conversation.sessions import (
     AUTOMATIC_END_REASONS,
@@ -104,6 +104,10 @@ def _counter(row: Optional[Mapping[str, Any]], column: str) -> int:
         return 0 if row is None else max(0, int(row.get(column) or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _epoch(value: Any) -> float:
+    return value.timestamp() if isinstance(value, datetime) else float(value)
 
 
 class InMemoryLineageRepository:
@@ -257,6 +261,25 @@ class InMemoryLineageRepository:
             frontier = [seg for seg in dict.fromkeys(segments) if seg not in found]
             found.extend(frontier)
         return tuple(SessionId(sid) for sid in found)
+
+    def _owned_delegate_rows(self, session_ids: Sequence[SessionId]) -> list[tuple[str, Mapping[str, Any]]]:
+        table = _sessions_table(self._backend, self._backend.scope)
+        owned = dict.fromkeys(str(sid) for session_id in session_ids for sid in self.delegate_descendant_ids(session_id))
+        return [(sid, table[sid]) for sid in owned if sid in table and table[sid].get("source") == "subagent"]
+
+    def delegate_finished_page(self, session_ids: Sequence[SessionId], *, limit: int, after: Optional[tuple[float, str]] = None, exclude_subagent_ids: Sequence[str] = ()) -> FinishedDelegatePage:
+        excluded = set(exclude_subagent_ids)
+        rows = [(sid, row) for sid, row in self._owned_delegate_rows(session_ids)
+                if row.get("end_reason") != "compression" and (row["model_config"].get("_subagent_id") or "") not in excluded]
+        keyed = sorted(((_epoch(row["ended_at"] if row.get("ended_at") is not None else row["started_at"]), sid) for sid, row in rows), reverse=True)
+        below = [key for key in keyed if after is None or key < (after[0], after[1])]
+        return FinishedDelegatePage(
+            rows=tuple(FinishedDelegate(SessionId(sid), float(key)) for key, sid in below[:limit]),
+            total=len(keyed), more=len(below) > limit)
+
+    def delegate_subagent_ids(self, session_ids: Sequence[SessionId]) -> tuple[str, ...]:
+        ids = (row["model_config"].get("_subagent_id") for _, row in self._owned_delegate_rows(session_ids))
+        return tuple(dict.fromkeys(i for i in ids if isinstance(i, str)))
 
     def current_segments(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:
         from .._authority import authority_state

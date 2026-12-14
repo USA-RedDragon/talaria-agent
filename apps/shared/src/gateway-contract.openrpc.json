@@ -4261,7 +4261,7 @@
         {
           "name": "params",
           "schema": {
-            "$ref": "#/components/schemas/SessionParams"
+            "$ref": "#/components/schemas/SubagentListParams"
           }
         }
       ],
@@ -32517,6 +32517,7 @@
       },
       "ProcessListParams": {
         "additionalProperties": false,
+        "description": "``finished_limit`` / ``finished_after``: the page size (default 50, at most 200) and cursor of the retained\nreceipts of finished commands, newest first; the running ones always come whole.",
         "properties": {
           "session_id": {
             "title": "Session Id",
@@ -32533,6 +32534,30 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "finished_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished Limit"
+          },
+          "finished_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished After"
           }
         },
         "required": [
@@ -32550,6 +32575,23 @@
             },
             "title": "Processes",
             "type": "array"
+          },
+          "finished_total": {
+            "default": 0,
+            "title": "Finished Total",
+            "type": "integer"
+          },
+          "finished_next": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished Next"
           }
         },
         "title": "ProcessListResult",
@@ -47102,9 +47144,60 @@
         "title": "SubagentInterruptResult",
         "type": "object"
       },
+      "SubagentListParams": {
+        "additionalProperties": false,
+        "description": "``finished_limit``: the page size of ``finished`` (default 50, at most 200); ``finished_after``: the cursor a\nprevious answer gave as ``finished_next``. A cursor that is not one of this chat's refuses as ``invalid_cursor``.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "finished_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished Limit"
+          },
+          "finished_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished After"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SubagentListParams",
+        "type": "object"
+      },
       "SubagentListResult": {
         "additionalProperties": false,
-        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest first.\n``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first.",
+        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest first.\n``finished``: one page of the subagents of this chat that ended (stored data, never another chat's), newest first;\n``finished_total`` counts all of them and ``finished_next`` is the opaque cursor to pass as ``finished_after`` for the\npage after this one (null on the last).",
         "properties": {
           "subagents": {
             "items": {
@@ -47126,6 +47219,23 @@
             },
             "title": "Finished",
             "type": "array"
+          },
+          "finished_total": {
+            "default": 0,
+            "title": "Finished Total",
+            "type": "integer"
+          },
+          "finished_next": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished Next"
           }
         },
         "title": "SubagentListResult",

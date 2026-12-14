@@ -93,6 +93,21 @@ def receipt_time(process_id: str):
         return None
 
 
+def retained_page(keys, owners, more_owners=lambda: (), *, limit, after=None):
+    """``(rows, total, more)``: one keyset page of :func:`retained_records`. Each row is ``(exited_at, record)``,
+    ordered ``(exited_at, id)`` descending (the receipt's write time); *after* is the ``(exited_at, id)`` of the last
+    row already read, and the page holds the rows strictly below it, so a receipt written meanwhile never moves or
+    repeats one. At most ``MAX_RETAINED_RESULTS`` receipts exist, so the read is bounded."""
+    rows = []
+    for record in retained_records(keys, owners, more_owners):
+        exited = receipt_time(record["id"])
+        if exited is not None:
+            rows.append((exited, record))
+    rows.sort(key=lambda row: (row[0], row[1]["id"]), reverse=True)
+    below = [row for row in rows if after is None or (row[0], row[1]["id"]) < tuple(after)]
+    return below[:limit], len(rows), len(below) > limit
+
+
 def retained_records(keys, owners, more_owners=lambda: ()) -> list:
     """The retained receipts (raw records, newest first) of the chat whose routing keys are *keys* and whose owners
     (its conversation, its agent and its subagents) are *owners*: the rule of a live process of the chat. A viewer

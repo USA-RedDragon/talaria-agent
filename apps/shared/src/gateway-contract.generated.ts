@@ -2608,11 +2608,20 @@ export interface SessionForeignImportResult {
   session_id: string
   already_imported?: boolean
 }
-/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first. */
+/** ``finished_limit``: the page size of ``finished`` (default 50, at most 200); ``finished_after``: the cursor a previous answer gave as ``finished_next``. A cursor that is not one of this chat's refuses as ``invalid_cursor``. */
+export interface SubagentListParams {
+  session_id: string
+  profile?: string | null
+  finished_limit?: number | null
+  finished_after?: string | null
+}
+/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``finished``: one page of the subagents of this chat that ended (stored data, never another chat's), newest first; ``finished_total`` counts all of them and ``finished_next`` is the opaque cursor to pass as ``finished_after`` for the page after this one (null on the last). */
 export interface SubagentListResult {
   subagents?: SubagentSnapshot[]
   delegations?: FailedDelegation[]
   finished?: FinishedSubagent[]
+  finished_total?: number
+  finished_next?: string | null
 }
 /** ``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record. */
 export interface SubagentSnapshot {
@@ -4034,12 +4043,17 @@ export interface AgentProcessRow {
   status: string
   uptime: number
 }
+/** ``finished_limit`` / ``finished_after``: the page size (default 50, at most 200) and cursor of the retained receipts of finished commands, newest first; the running ones always come whole. */
 export interface ProcessListParams {
   session_id: string
   profile?: string | null
+  finished_limit?: number | null
+  finished_after?: string | null
 }
 export interface ProcessListResult {
   processes?: ProcessEntry[]
+  finished_total?: number
+  finished_next?: string | null
 }
 /** ``tools/process_registry.py::list_sessions`` row plus the gateway's ``output_tail``. */
 export interface ProcessEntry {
@@ -7108,7 +7122,7 @@ export interface RpcMethods {
   /** Hard-interrupt one owned child; ``found`` is false when it already finished. */
   'subagent.interrupt': { params: SubagentIdParams; result: SubagentInterruptResult }
   /** Live children owned by this session (other sessions' children never leak). */
-  'subagent.list': { params: SessionParams; result: SubagentListResult }
+  'subagent.list': { params: SubagentListParams; result: SubagentListResult }
   /** Per-conversation counts of live delegated children and running background processes, limited to conversations stored in the named profile (launch profile when omitted). Needs no attached session. */
   'subagent.roster': { params: ProfileParams; result: SubagentRosterResult }
   /** Queue steering text into a live delegated child owned by this session. */

@@ -7,7 +7,7 @@ import sqlite3
 from typing import Mapping, Optional, Sequence
 
 from persistence import CompressionPublishRefused, Conflict, MessageId, SessionId
-from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.lineage import CompressionChild, FinishedDelegate, FinishedDelegatePage
 from persistence.conversation.messages import ConversationMessage, NewMessage, RowStamp
 from persistence.conversation.sessions import SessionRecord
 
@@ -24,7 +24,7 @@ from ._store.messages import (
     _resume_lineage_ids, get_ancestor_display_prefix, get_conversation_root, is_explicit_fork_child,
     resolve_resume_session_id,
 )
-from ._store.sessions import delegate_descendant_ids
+from ._store.sessions import delegate_descendant_ids, delegate_finished_page, delegate_subagent_ids
 from ._store.stored_reads import session_current_segments, transcript_lineage_ids
 from ._errors import refusals
 from .messages import _message_dict, _stamp
@@ -168,6 +168,20 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return tuple(SessionId(sid) for sid in delegate_descendant_ids(holder, session_id))
+
+    def delegate_finished_page(self, session_ids, *, limit, after=None, exclude_subagent_ids=()):
+        holder = self._store.holder()
+        with refusals(holder):
+            rows, total, more = delegate_finished_page(
+                holder, [str(sid) for sid in session_ids], limit=limit, after=after,
+                exclude_subagent_ids=[str(sid) for sid in exclude_subagent_ids])
+        return FinishedDelegatePage(
+            rows=tuple(FinishedDelegate(SessionId(sid), key) for sid, key in rows), total=total, more=more)
+
+    def delegate_subagent_ids(self, session_ids):
+        holder = self._store.holder()
+        with refusals(holder):
+            return tuple(delegate_subagent_ids(holder, [str(sid) for sid in session_ids]))
 
     def current_segments(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:
         holder = self._store.holder()

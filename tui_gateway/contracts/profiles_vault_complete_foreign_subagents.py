@@ -742,14 +742,26 @@ class FinishedSubagent(Result):
 
 class SubagentListResult(Result):
     """``delegations``: recently failed async delegation tasks for the session (durable store), newest first.
-    ``finished``: every subagent of this chat that ended (stored data, never another chat's), newest first."""
+    ``finished``: one page of the subagents of this chat that ended (stored data, never another chat's), newest first;
+    ``finished_total`` counts all of them and ``finished_next`` is the opaque cursor to pass as ``finished_after`` for the
+    page after this one (null on the last)."""
 
     subagents: list[SubagentSnapshot] = Field(default_factory=list)
     delegations: list[FailedDelegation] = Field(default_factory=list)
     finished: list[FinishedSubagent] = Field(default_factory=list)
+    finished_total: int = 0
+    finished_next: str | None = None
 
 
-method("subagent.list", params=SessionParams, result=SubagentListResult,
+class SubagentListParams(SessionParams):
+    """``finished_limit``: the page size of ``finished`` (default 50, at most 200); ``finished_after``: the cursor a
+    previous answer gave as ``finished_next``. A cursor that is not one of this chat's refuses as ``invalid_cursor``."""
+
+    finished_limit: int | None = None
+    finished_after: str | None = None
+
+
+method("subagent.list", params=SubagentListParams, result=SubagentListResult,
        doc="Live children owned by this session (other sessions' children never leak).")
 
 

@@ -14,6 +14,8 @@ from .sessions import SessionRecord
 
 __all__ = [
     "CompressionChild",
+    "FinishedDelegate",
+    "FinishedDelegatePage",
     "LineageAdoption",
     "LineageRepository",
 ]
@@ -50,6 +52,23 @@ class LineageAdoption:
     detached: int = 0
     errors: tuple[str, ...] = ()
     missing: Optional[SessionId] = None
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedDelegate:
+    """One delegate subagent's last segment as a page lists it: the session and its sort time (``ended_at``, else ``started_at`` for a child cut off without an end)."""
+
+    session_id: SessionId
+    sort_time: float
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedDelegatePage:
+    """A page of ``LineageRepository.delegate_finished_page``: the rows, newest first by ``(sort_time, session_id)``; the count of every row the query matches, whatever the cursor; and whether rows remain after this page."""
+
+    rows: tuple[FinishedDelegate, ...]
+    total: int
+    more: bool
 
 
 @runtime_checkable
@@ -134,6 +153,14 @@ class LineageRepository(Protocol):
 
     def delegate_descendant_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
         """The marked delegate subagents the session owns, in no defined order: walking up its parent chain from the session (stopping before a row with a ``_delegate_from`` marker and after one with ``_branched_from``), every delegate below a walked session (a ``_delegate_from`` marker naming it, or such a marker on a child of it, walked recursively), each with its compression chain, and the delegates below those segments in turn. ``()`` for a delegate session itself."""
+        ...
+
+    def delegate_finished_page(self, session_ids: Sequence[SessionId], *, limit: int, after: Optional[tuple[float, str]] = None, exclude_subagent_ids: Sequence[str] = ()) -> FinishedDelegatePage:
+        """The delegate subagents the sessions own (as ``delegate_descendant_ids``) as one keyset page: each subagent once, as its last compression segment, never a segment ended by compression; the ones named in ``exclude_subagent_ids`` (the live roster) left out. Ordered ``(sort_time, session_id)`` descending; ``after`` is the ``(sort_time, session_id)`` of the last row already read and the page holds up to ``limit`` rows strictly below it, so a row that finishes meanwhile never moves or repeats one."""
+        ...
+
+    def delegate_subagent_ids(self, session_ids: Sequence[SessionId]) -> tuple[str, ...]:
+        """The ``_subagent_id`` of every delegate subagent the sessions own (running or finished), each once, in no defined order."""
         ...
 
     def current_segments(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:

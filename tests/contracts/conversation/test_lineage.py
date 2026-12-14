@@ -436,6 +436,71 @@ def test_delegate_descendants_stop_the_walk_up_at_a_branch(backend, scope_a):
     assert set(store_a.lineage.delegate_descendant_ids(SessionId("lin-db-root"))) == {"lin-db-root-kid"}
 
 
+# ── delegate_finished_page / delegate_subagent_ids ────────────────────────────
+
+
+def _agent(store, child: str, parent: str, agent_id: str, end: Optional[str] = "agent_close") -> None:
+    store.sessions.create(_new(child, "subagent", parent_session_id=SessionId(parent),
+                               lineage_kind=SessionLineageKind.DELEGATE,
+                               model_config={"_delegate_from": parent, "_subagent_id": agent_id}))
+    if end:
+        store.sessions.end(SessionId(child), end)
+
+
+def _page_ids(store, owner: str, limit: int, **kwargs) -> list[str]:
+    ids, after = [], None
+    while True:
+        page = store.lineage.delegate_finished_page([SessionId(owner)], limit=limit, after=after, **kwargs)
+        ids += [str(row.session_id) for row in page.rows]
+        if not page.more:
+            return ids
+        last = page.rows[-1]
+        after = (last.sort_time, str(last.session_id))
+
+
+def test_finished_delegates_come_in_keyset_pages_newest_first(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(_new("lin-fp-root", "desktop"))
+    store_a.sessions.create(_new("lin-fp-other", "desktop"))
+    for index in range(7):
+        _agent(store_a, f"lin-fp-k{index}", "lin-fp-root", f"sa-{index}")
+    _agent(store_a, "lin-fp-nested", "lin-fp-k0", "sa-nested")
+    _agent(store_a, "lin-fp-foreign", "lin-fp-other", "sa-foreign")
+    whole = store_a.lineage.delegate_finished_page([SessionId("lin-fp-root")], limit=100)
+    # CONTRACT: every delegate of the owner (nested ones too), once, newest first by (sort_time, id); never another
+    # owner's; ``total`` counts them all and ``more`` is false when the page holds the rest.
+    assert whole.total == 8 and not whole.more
+    keys = [(row.sort_time, str(row.session_id)) for row in whole.rows]
+    assert keys == sorted(keys, reverse=True)
+    assert {str(row.session_id) for row in whole.rows} == {f"lin-fp-k{i}" for i in range(7)} | {"lin-fp-nested"}
+    # CONTRACT: pages cut by the keyset cursor read the same rows as the whole list, with no repeat and no gap.
+    assert _page_ids(store_a, "lin-fp-root", 3) == [str(row.session_id) for row in whole.rows]
+    first = store_a.lineage.delegate_finished_page([SessionId("lin-fp-root")], limit=3)
+    assert len(first.rows) == 3 and first.more and first.total == 8
+    # CONTRACT: a subagent finishing meanwhile is newer than the cursor, so the next page is the same rows.
+    _agent(store_a, "lin-fp-late", "lin-fp-root", "sa-late")
+    last = first.rows[-1]
+    nxt = store_a.lineage.delegate_finished_page([SessionId("lin-fp-root")], limit=3, after=(last.sort_time, str(last.session_id)))
+    assert [str(r.session_id) for r in nxt.rows] == [str(r.session_id) for r in whole.rows[3:6]]
+    assert nxt.total == 9
+
+
+def test_finished_delegates_name_a_subagent_once_by_its_last_segment_and_skip_the_live_roster(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(_new("lin-fs-root", "desktop"))
+    _agent(store_a, "lin-fs-seg1", "lin-fs-root", "sa-long", end="compression")
+    store_a.sessions.create(_new("lin-fs-seg2", "subagent", parent_session_id=SessionId("lin-fs-seg1")))
+    store_a.sessions.end(SessionId("lin-fs-seg2"), "agent_close")
+    _agent(store_a, "lin-fs-running", "lin-fs-root", "sa-running", end=None)
+    _agent(store_a, "lin-fs-done", "lin-fs-root", "sa-done")
+    # CONTRACT: a segment ended by compression is not listed (its continuation carries the subagent), and the
+    # subagents named in ``exclude_subagent_ids`` are left out; a delegate with no end still lists (cut off).
+    ids = _page_ids(store_a, "lin-fs-root", 10, exclude_subagent_ids=["sa-done"])
+    assert "lin-fs-seg1" not in ids and "lin-fs-done" not in ids and {"lin-fs-seg2", "lin-fs-running"} <= set(ids)
+    # CONTRACT: the ids of every subagent the owner has, whatever its state.
+    assert set(store_a.lineage.delegate_subagent_ids([SessionId("lin-fs-root")])) >= {"sa-long", "sa-running", "sa-done"}
+
+
 # ── scope isolation ───────────────────────────────────────────────────────────
 
 

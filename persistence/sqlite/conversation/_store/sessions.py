@@ -1621,13 +1621,9 @@ def _session_lineage_root_to_tip(holder: StoreHolder, session_id: str) -> list[s
     return list(reversed(chain)) or [session_id]
 
 
-def delegate_descendant_ids(holder: StoreHolder, session_id: str) -> list[str]:
-    """Marked delegate subagents (recursive, with their compression continuations) of ``session_id`` and the
-    compression segments it continues.
-
-    The walk up stops at a delegate or branch row: those are not continuations of their parent, and a
-    subagent must never claim its parent's children. A delegate ``session_id`` itself has none.
-    """
+def _delegate_seeds(holder: StoreHolder, session_id: str) -> list[str]:
+    """The sessions a delegate walk starts from: the session and the compression segments it continues, up to a
+    delegate or branch row."""
     seeds: list[str] = []
     for sid in reversed(_session_lineage_root_to_tip(holder, session_id)):
         row = holder._read_one("SELECT model_config FROM sessions WHERE id = ?", (sid,))
@@ -1637,6 +1633,81 @@ def delegate_descendant_ids(holder: StoreHolder, session_id: str) -> list[str]:
         seeds.append(sid)
         if config.get("_branched_from"):
             break
+    return seeds
+
+
+_DELEGATE_TREE_SQL = f"""
+WITH RECURSIVE tree(id) AS (
+  SELECT value FROM json_each(?)
+  UNION
+  SELECT s.id FROM tree t JOIN sessions s ON {_delegate_from_json('s.model_config')} = t.id
+  UNION
+  SELECT s.id FROM tree t JOIN sessions s ON s.parent_session_id = t.id
+    WHERE {_delegate_from_json('s.model_config')} IS NOT NULL
+  UNION
+  SELECT s.id FROM tree t JOIN sessions p ON p.id = t.id JOIN sessions s ON s.parent_session_id = t.id
+    WHERE p.end_reason = 'compression' AND s.source = 'subagent'
+)"""
+_SUBAGENT_ID_SQL = _sql_json_extract("s.model_config", "$._subagent_id")
+# A subagent's last segment: never a segment ended by compression (its continuation is the later segment).
+_FINISHED_TIP_SQL = "s.source = 'subagent' AND COALESCE(s.end_reason, '') <> 'compression'"
+_FINISHED_KEY_SQL = "COALESCE(s.ended_at, s.started_at)"
+
+
+def _delegate_tree_seeds(holder: StoreHolder, session_ids: Sequence[str]) -> str:
+    seeds: dict[str, None] = {}
+    for session_id in session_ids:
+        seeds.update(dict.fromkeys(_delegate_seeds(holder, session_id)))
+    return json.dumps(list(seeds))
+
+
+def delegate_finished_page(
+    holder: StoreHolder, session_ids: Sequence[str], *, limit: int, after: Optional[tuple[float, str]],
+    exclude_subagent_ids: Sequence[str],
+) -> tuple[list[tuple[str, float]], int, bool]:
+    """``(rows, total, more)``: one keyset page of the delegate subagents under ``session_ids``, newest first.
+
+    The owned set is a recursive query over ``idx_sessions_delegate_from`` and ``idx_sessions_parent``; the page walks
+    ``idx_sessions_subagent_finished`` (``COALESCE(ended_at, started_at) DESC, id DESC``) in order, keeps the rows in
+    that set and stops after ``limit + 1``, so no sort and no row beyond the page is read or returned.
+    """
+    seeds = _delegate_tree_seeds(holder, session_ids)
+    excluded = list(dict.fromkeys(exclude_subagent_ids))
+    exclusion = f" AND COALESCE({_SUBAGENT_ID_SQL}, '') NOT IN ({_session_ids_placeholders(excluded)})" if excluded else ""
+    where = f"{_FINISHED_TIP_SQL}{exclusion}"
+    with holder._read_ctx() as conn:
+        total = conn.execute(
+            f"{_DELEGATE_TREE_SQL} SELECT COUNT(*) FROM tree t CROSS JOIN sessions s ON s.id = t.id WHERE {where}",
+            [seeds, *excluded]).fetchone()[0]
+        cursor_sql, cursor = "", []
+        if after is not None:
+            cursor_sql = f" AND ({_FINISHED_KEY_SQL} < ? OR ({_FINISHED_KEY_SQL} = ? AND s.id < ?))"
+            cursor = [after[0], after[0], after[1]]
+        found = conn.execute(
+            f"{_DELEGATE_TREE_SQL} SELECT s.id, {_FINISHED_KEY_SQL} FROM sessions s "
+            f"INDEXED BY idx_sessions_subagent_finished WHERE s.id IN (SELECT id FROM tree) AND {where}{cursor_sql} ORDER BY {_FINISHED_KEY_SQL} DESC, s.id DESC LIMIT ?",
+            [seeds, *excluded, *cursor, limit + 1]).fetchall()
+    rows = [(str(row[0]), float(row[1])) for row in found[:limit]]
+    return rows, int(total), len(found) > limit
+
+
+def delegate_subagent_ids(holder: StoreHolder, session_ids: Sequence[str]) -> list[str]:
+    seeds = _delegate_tree_seeds(holder, session_ids)
+    with holder._read_ctx() as conn:
+        found = conn.execute(
+            f"{_DELEGATE_TREE_SQL} SELECT DISTINCT {_SUBAGENT_ID_SQL} FROM tree t CROSS JOIN sessions s ON s.id = t.id "
+            f"WHERE s.source = 'subagent' AND {_SUBAGENT_ID_SQL} IS NOT NULL", [seeds]).fetchall()
+    return [str(row[0]) for row in found]
+
+
+def delegate_descendant_ids(holder: StoreHolder, session_id: str) -> list[str]:
+    """Marked delegate subagents (recursive, with their compression continuations) of ``session_id`` and the
+    compression segments it continues.
+
+    The walk up stops at a delegate or branch row: those are not continuations of their parent, and a
+    subagent must never claim its parent's children. A delegate ``session_id`` itself has none.
+    """
+    seeds = _delegate_seeds(holder, session_id)
     # A misrouted child resumed as the chat can have compression continuations; v33 leaves those
     # unmarked (they ARE continuations), but the pre-fix resolver saved subscriptions under their ids.
     found: list[str] = []
