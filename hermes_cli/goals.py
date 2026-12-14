@@ -2731,6 +2731,33 @@ class GoalManager:
                 "printed": printed, "empty": empty, "by_user": (facts or {}).get("by_user"),
                 "empty_waits": state.empty_waits}
 
+    def park_look(self) -> Optional[tuple[str, tuple, tuple]]:
+        """One look at a goal parked on a job of the chat's own, for the gateway's watcher, between evaluations:
+        ``(job, now, at_park)``, each a tuple of what the plan can see: files the chat created or wrote since the
+        last evaluation, chars each of its jobs printed, plan steps done, subagent batches started and finished.
+        ``at_park`` is the same read from the baseline the last evaluation recorded. Closes any step whose
+        done-when artifact has appeared (and saves it), so that counts as something moving. ``None`` when the goal
+        is not parked on a session. Blocking I/O: call it from a worker thread."""
+        self.refresh()
+        state = self._state
+        if state is None or state.status != "active" or state.waiting_on_session is None:
+            return None
+        self.check_step_artifacts()
+        if not self.is_waiting() or (state := self._state) is None or state.waiting_on_session is None:
+            return None
+        since = state.progress_mark or state.created_at
+        facts = _turn_facts(self.session_id, since)
+        files = _chat_files_since(self.session_id, since) + (facts or {}).get("file_writes", 0)
+        # A job that has printed nothing is the same as no job: a silent one starting is not progress.
+        jobs = {sid: int(job.get("output_chars") or 0) for sid, job in _own_job_outputs(self.session_id).items()}
+        before = {sid: int((v or [0])[0] or 0) for sid, v in state.job_outputs.items()}
+        every, finished = _delegation_counts(self.session_id)
+        done = sum(1 for s in state.plan if s.status == "done")
+        seen = (state.deleg_seen + [0, 0])[:2]
+        now = (files, tuple(sorted((k, v) for k, v in jobs.items() if v)), done, every, finished)
+        at_park = (0, tuple(sorted((k, v) for k, v in before.items() if v)), state.steps_done_seen, seen[0], seen[1])
+        return state.waiting_on_session, now, at_park
+
     def _note_progress(self, state: GoalState, obs: dict[str, Any], *, ended_park: str = "") -> None:
         """Count a wait that ended with nothing changed; any progress clears the count."""
         if obs["progressed"]:

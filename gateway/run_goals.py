@@ -28,6 +28,8 @@ logger = logging.getLogger("gateway.run")
 # An active goal whose session has been idle this long with no turn, queued input or admission lost its
 # continuation (the in-memory FIFO / the judge did not survive a restart): the resume watcher re-queues it.
 GOAL_RESUME_GRACE_S = 30.0
+# Looks in a row at a parked goal's job, session idle, that must show nothing changed before the goal is evaluated.
+PARK_QUIET_LOOKS = 2
 
 
 class GatewayGoalsMixin:
@@ -741,9 +743,30 @@ class GatewayGoalsMixin:
             mgr = GoalManager(
                 session_id=sid, default_max_turns=self._goal_max_turns_from_config(),
                 stuck_turns=self._goal_stuck_turns_from_config())
-            return None if not mgr.is_active() or mgr.is_waiting() else mgr.next_continuation_prompt()
+            if not mgr.is_active():
+                return None, None
+            if not mgr.is_waiting():
+                return mgr.next_continuation_prompt(), None
+            # Parked: read what the plan can see (files, job output, step artifacts), off the loop.
+            look = mgr.park_look()
+            return (mgr.next_continuation_prompt() if look else None), look
 
-        prompt = await self._run_in_executor_with_context(_next_prompt)
+        prompt, look = await self._run_in_executor_with_context(_next_prompt)
+        marks = self.__dict__.setdefault("_goal_park_marks", {})
+        if look is None:
+            marks.pop(sid, None)
+        else:
+            # Two looks in a row that saw the parked job alive and nothing changed since the park began (or
+            # since the previous look): the park holds nothing, so the goal gets the evaluation it would
+            # otherwise never reach. No clock: anything that moves restarts the count, forever.
+            job, seen_now, at_park = look
+            before = marks.get(sid)
+            prev, quiet = (at_park, 0) if before is None or before[0] != job else (before[1], before[2])
+            quiet = quiet + 1 if seen_now == prev else 0
+            marks[sid] = (job, seen_now, quiet)
+            if quiet < PARK_QUIET_LOOKS:
+                return False
+            marks.pop(sid, None)
         if not prompt:
             return False
         tried[sid] = stalled
