@@ -716,6 +716,14 @@ class ConversationRevision:
         return (self.lineage_ids, self.active_count, self.max_active_id, self.transcript_revision)
 
 
+@dataclass(frozen=True, slots=True)
+class LiveTail:
+    """The newest live rows of a session (``read_live_tail``), oldest first; ``complete``: they are every live row."""
+
+    messages: tuple[ConversationMessage, ...]
+    complete: bool
+
+
 class ResumeTooLarge(PersistenceError, ValueError):
     """The resume scope holds more rows than the caller's limit; ``message_count`` is the bounded count (at most ``limit + 1``) and ``scope`` names what was counted."""
 
@@ -1114,6 +1122,13 @@ class MessageRepository(Protocol):
     def read_display_window(self, session_id: SessionId, *, newest_bytes: int) -> DisplayWindow:
         """The ``DISPLAY`` lineage read (``include_lineage``, row ids) cut to a window of its newest messages that
         holds at least ``newest_bytes`` of stored content, without reading the older rows."""
+        ...
+
+    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int],
+                       max_bytes: Optional[int]) -> Optional[LiveTail]:
+        """The newest live rows, with row ids, enough to cut a window of ``max_rows`` rows and ``max_bytes`` of JSON
+        from (a margin more), without reading the older ones; None when the display read is not the live read (a
+        compression lineage, a compaction-archived row), or no bound is given."""
         ...
 
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:

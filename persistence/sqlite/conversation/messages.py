@@ -12,7 +12,7 @@ from persistence import (
 )
 from persistence.conversation.messages import (
     AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompressionCooldown, ConversationMessage,
-    ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery, DisplayWindow,
+    ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery, DisplayWindow, LiveTail,
     HeldCoverage, HeldMessage, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
     PrUrlHit, PrunedRowChange, PruneRewriteResult, Reaction, ReadCheck, ReplaceMode, ReplaceResult, ResumeConversations,
     RewindPlan, RowDisposition, RowOutcome, RowStamp, RowUids, SegmentPage, SessionTimeline, TimelineEntry, TranscriptRead, TranscriptRow,
@@ -32,7 +32,7 @@ from ._store.compression import (
     restore_compression_failure_cooldown_row,
 )
 from ._store.detached_results import append_completion_note, append_delegation_delivery, append_display_only
-from ._store.display_window import read_display_window, read_live_after
+from ._store.display_window import read_display_window, read_live_after, read_live_tail
 from ._store.identity import _restore_row_identity
 from ._store.messages import (
     _append_messages_in_transaction, _ensure_display_order, _execute_transcript_write,
@@ -563,6 +563,13 @@ class SQLiteMessageRepository:
             messages, exact_from = read_display_window(holder, session_id, newest_bytes)
         return DisplayWindow(messages=_conversation(messages),
                              exact_from=None if exact_from is None else MessageId(exact_from))
+
+    def read_live_tail(self, session_id: SessionId, *, max_rows: Optional[int],
+                       max_bytes: Optional[int]) -> Optional[LiveTail]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            read = read_live_tail(holder, session_id, max_rows, max_bytes)
+        return None if read is None else LiveTail(messages=_conversation(read[0]), complete=read[1])
 
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
         holder = self._store.holder()

@@ -473,6 +473,54 @@ def _read_history(store, target):
     return rows, (live_rows, revision, live_bytes)
 
 
+def _read_tail(store, target, max_rows, max_bytes):
+    """``(newest live rows, revision, complete)`` of physical *target*, read on a worker thread for a tail-window
+    resume, or None when its display history is not just its live rows (a compression lineage, an archived row):
+    the whole lineage is read then. The revision is taken BEFORE the rows, as ``_read_history`` does."""
+    revision = store.messages.conversation_revision(target)
+    tail = store.messages.read_live_tail(target, max_rows=max_rows, max_bytes=max_bytes)
+    if tail is None:
+        return None
+    return [row.as_openai_message() for row in tail.messages], revision, tail.complete
+
+
+async def prepare_tail(authority, ref, max_rows, max_bytes):
+    """``prepare_history`` for a viewer that takes only a tail window: only the rows the window can hold are read
+    and built (a 30k-row chat's whole history cost 1.5 s of CPU per cold resume), shared by every viewer opening
+    *ref* meanwhile. None when the whole transcript is needed (``prepare_history`` then)."""
+    from gateway.rpc_latency import stage, timed_in_worker
+    with stage('target'):
+        target = await atranscript_target(authority, ref)
+    store = authority_persistence(authority)
+    key = (id(asyncio.get_running_loop()), id(store), target, max_rows, max_bytes)
+    read = _prepares.get(key)
+    if read is None:
+        read = _prepares[key] = asyncio.ensure_future(timed_in_worker(_read_tail, store, target, max_rows, max_bytes))
+        read.add_done_callback(lambda done: (_prepares.pop(key, None) if _prepares.get(key) is done else None,
+                                             done.cancelled() or done.exception()))
+    read = await asyncio.shield(read)
+    return None if read is None else (target, *read)
+
+
+def tail_history(authority, ref, prepared, max_rows, max_bytes):
+    """``(rows, total, windowed)`` (None: read the whole transcript): ``local_history`` + ``tail_window`` of a
+    ``prepare_tail`` read, in time proportional to the window. The rows appended since the read are added; a rewind, compaction or rewrite since
+    raises ``HistoryMoved`` as in ``local_history``. *total* is the chat's row count."""
+    store = authority_persistence(authority)
+    target = transcript_target(authority, ref, restore=False)
+    if prepared[0] != target:
+        raise HistoryMoved
+    live, revision, complete = prepared[1:]
+    rows, tail = _live_since(store, target, (live, revision, 0))
+    total = revision.active_count + len(tail)
+    out = _mark_handoffs([{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
+                          for row in rows])
+    window, windowed = tail_window(out, max_rows, max_bytes)
+    if not complete and not windowed:
+        return None  # the read was too short to show the window starts inside it: the whole read answers
+    return window, total, windowed
+
+
 def omitted_history_state(store, target):
     """``(todo_state, message_count)`` of a resume that omits its transcript: the physical *target*'s stored
     count and its todo plan, read through the storage handle *store*. Skips the display-row lineage read; the

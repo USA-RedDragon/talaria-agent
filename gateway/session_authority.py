@@ -387,20 +387,25 @@ class SessionAuthority:
                 raise AuthorityRefusal('not_found') from None
             raise
 
-    async def attach(self, actor, ref, *, history=True, replay_from=None):
+    async def attach(self, actor, ref, *, history=True, replay_from=None, tail=None):
         """Join *ref*'s event stream and snapshot it. ``history=False``: the snapshot carries no transcript
         (``history == ()``), only the physical ``transcript_target``, so the display-row lineage read is
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
-        *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
+        *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up).
+        *tail*: ``(max_rows, max_bytes)`` of a viewer that shows only the newest rows: when the chat's display
+        history is its live rows, only the rows the window holds are read and built (``snapshot.history`` is the
+        window, ``history_total`` the chat's count), else the whole transcript as without it."""
         self.authorize(actor, ref, 'session:read')
         from gateway.rpc_latency import note_stage, stage
         from gateway.session_local_recovery import (
-            HistoryMoved, atranscript_target, local_history, prepare_history, transcript_target)
+            HistoryMoved, atranscript_target, local_history, prepare_history, prepare_tail, tail_history,
+            transcript_target)
         from gateway.session_onboarding import keep_from_discard
         from gateway.session_queued_controls import pending_rows
         while True:
             # The lineage read stays off the loop and the lock; without history the target is resolved under it.
-            prepared = await prepare_history(self, ref) if history else None
+            prepared_tail = await prepare_tail(self, ref, *tail) if history and tail is not None else None
+            prepared = await prepare_history(self, ref) if history and prepared_tail is None else None
             if not history:
                 await atranscript_target(self, ref)  # restores it off the loop; the locked part reads only the receipt
             # The last await before the viewer joins: a fresh launch's claim is taken back with no yield
@@ -427,7 +432,15 @@ class SessionAuthority:
                     # compaction: ``HistoryMoved``) is prepared again off the loop with nothing to undo.
                     with stage('lhist'):
                         try:
-                            if history:
+                            windowed = None
+                            if prepared_tail is not None:
+                                windowed = self.unless_deleted(ref, lambda: tail_history(self, ref, prepared_tail, *tail))
+                                if windowed is None:  # too short a read to show the window: the whole transcript
+                                    tail = None
+                                    continue
+                            if windowed is not None:
+                                rows, target = tuple(windowed[0]), None
+                            elif history:
                                 rows, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
                             else:
                                 rows, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False))
@@ -459,7 +472,9 @@ class SessionAuthority:
                     turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
                     snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, rows,
                                                 tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                                transcript_target=target, inflight_reply=inflight, inflight_turn=turn)
+                                                transcript_target=target, inflight_reply=inflight, inflight_turn=turn,
+                                                history_total=None if windowed is None else windowed[1],
+                                                history_windowed=windowed is not None and windowed[2])
             finally:
                 self._prefetched = None
             break
