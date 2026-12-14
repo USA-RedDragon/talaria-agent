@@ -1167,7 +1167,8 @@ def _step_done_how(step: GoalStep) -> str:
     if step.done_when:
         since = _fmt_time(step.newer_than or step.created_at)
         return (f"Hermes marks it done when {step.done_when} exists and is newer than {since} (it checks at "
-                f"your next edit), or the user marks it done by typing /goal step done {step.id}.")
+                f"each goal check: when a turn ends and when the plan is shown, and at an edit the step gates), "
+                f"or the user marks it done by typing /goal step done {step.id}.")
     return (f"The user marks it done by typing /goal step done {step.id}; ask them when it is finished. "
             "You cannot mark it done yourself.")
 
@@ -2175,10 +2176,49 @@ class GoalManager:
             return n
         return self._mutate_shared(_clear)
 
+    def check_step_artifacts(self) -> bool:
+        """Mark every open plan step done whose ``done_when`` artifact exists and is newer than its
+        threshold, in plan order, one stat each, and save. A later step may complete before an earlier
+        one; ``current_step`` stays the first step not done. Runs where the session's files live (the
+        device for a device chat); an artifact that cannot be read (device offline, missing) leaves the
+        step open. Returns whether any step changed. Blocking I/O: call it from a worker thread."""
+        state = self._state
+        if state is None or not any(s.done_when and s.status != "done" for s in state.plan):
+            return False
+        self._refresh_shared()
+        from hermes_cli import goal_session_env
+
+        found: dict[int, float] = {}
+        with goal_session_env.session_scope(self.session_id):
+            for step in state.plan:
+                if not step.done_when or step.status == "done":
+                    continue
+                try:
+                    mtime = _artifact_mtime(step.done_when, self.session_id)
+                except Exception as exc:
+                    logger.debug("goal %s: step %s artifact not checked: %s", self.session_id, step.id, exc)
+                    continue
+                if mtime is not None and mtime > (step.newer_than or step.created_at):
+                    found[step.id] = mtime
+        if not found:
+            return False
+
+        def _mark(fresh: GoalState) -> bool:
+            changed = False
+            for step in fresh.plan:
+                if step.id in found and step.status != "done":
+                    step.status, step.done_at = "done", time.time()
+                    step.done_evidence = f"artifact {step.done_when} modified {_fmt_time(found[step.id])}"
+                    changed = True
+            return changed
+
+        return bool(self._mutate_shared(_mark))
+
     def render_plan(self) -> str:
         """Public helper for /goal step."""
         if self._state is None or not self.has_goal():
             return "(no active goal)"
+        self.check_step_artifacts()
         self._refresh_shared()
         return render_goal(self._state) or "(no plan steps — add one with /goal step add <text>)"
 
@@ -2551,6 +2591,7 @@ class GoalManager:
         self._refresh_shared()
         state.turns_used += 1
         state.last_turn_at = time.time()
+        self.check_step_artifacts()  # a step's data may have arrived with no edit; the judge sees it
 
         # Gates run BEFORE the judge: a failing gate is deterministic evidence the goal is not done,
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).

@@ -73,9 +73,13 @@ def device(tmp_path, hermes_home, monkeypatch):
     monkeypatch.setattr(tt, "_container_aliases", {})
     monkeypatch.setattr("tools.approval.check_all_command_guards",
                         lambda *a, **k: {"approved": True, "message": None}, raising=False)
+    from tools.file_tools import clear_file_ops_cache
+
+    clear_file_ops_cache()  # a cached file-ops handle would still point at an earlier test's device
     token = set_session_cwd(DECLARED)
     yield dev
     reset_session_cwd(token)
+    clear_file_ops_cache()
 
 
 def _mgr(sid):
@@ -231,3 +235,90 @@ def test_container_backend_sessions_keep_running_gates_on_the_host(tmp_path, her
     finally:
         reset_session_cwd(token)
     assert decision["verdict"] == "done" and str(ws.resolve()) in mgr.state.gates[0].last_output_tail
+
+
+# ── a plan step's artifact is checked at every goal evaluation, gated or not ──
+
+def _gateless(sid, done_when="out/base.txt"):
+    mgr = GoalManager(sid)
+    mgr.set("make it fast")
+    mgr.add_step("Measure the baseline", done_when=done_when)  # no --blocks-edits
+    mgr.add_step("Fix the slowest stage")
+    return mgr
+
+
+def _artifact(root, mtime_offset):
+    (root / "out").mkdir(exist_ok=True)
+    art = root / "out" / "base.txt"
+    art.write_text("14.9 ms")
+    t = time.time() + mtime_offset
+    os.utime(art, (t, t))
+
+
+def test_gateless_step_with_a_newer_device_artifact_is_done_at_the_next_evaluation(device):
+    mgr = _gateless("dg-gateless")
+    _artifact(device.root, 5)
+    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more", False, None, False)):
+        decision = mgr.evaluate_after_turn("measured")
+    step = GoalManager("dg-gateless").state.plan[0]
+    assert step.status == "done" and step.done_evidence.startswith("artifact out/base.txt modified ")
+    assert any("stat" in c["command"] for c in device.calls)  # it ran on the device
+    assert not (Path(DECLARED) / "out").exists()
+    assert mgr.state.current_step().id == 2
+    assert "Fix the slowest stage" in decision["continuation_prompt"]
+
+
+def test_gateless_step_with_an_older_artifact_stays_open(device):
+    mgr = _gateless("dg-older")
+    _artifact(device.root, -3600)
+    old = mgr.state.plan[0].created_at - 60
+    os.utime(device.root / "out" / "base.txt", (old, old))
+    _evaluate(mgr)
+    assert GoalManager("dg-older").state.plan[0].status == "open"
+    assert mgr.state.current_step().id == 1
+
+
+def test_a_later_step_can_complete_before_an_earlier_one(device):
+    mgr = GoalManager("dg-order")
+    mgr.set("g")
+    mgr.add_step("first", done_when="out/first.txt")
+    mgr.add_step("second", done_when="out/base.txt")
+    _artifact(device.root, 5)
+    _evaluate(mgr)
+    plan = GoalManager("dg-order").state.plan
+    assert [s.status for s in plan] == ["open", "done"]
+    assert mgr.state.current_step().id == 1
+
+
+def test_offline_device_leaves_a_gateless_step_open_and_counts_nothing(device):
+    mgr = _gateless("dg-step-offline")
+    _artifact(device.root, 5)
+    device.offline = True
+    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more", False, None, False)):
+        mgr.evaluate_after_turn("measured")
+        assert GoalManager("dg-step-offline").state.plan[0].status == "open"
+        assert GoalManager("dg-step-offline").state.plan[0].done_evidence == ""
+        device.offline = False
+        mgr.evaluate_after_turn("measured")
+    assert GoalManager("dg-step-offline").state.plan[0].status == "done"
+
+
+def test_the_plan_view_checks_open_artifacts_too(device):
+    mgr = _gateless("dg-render")
+    _artifact(device.root, 5)
+    assert "done" in mgr.render_plan().splitlines()[1].lower() or mgr.state.plan[0].status == "done"
+    assert GoalManager("dg-render").state.plan[0].status == "done"
+
+
+def test_each_open_artifact_is_statted_once_per_evaluation(device):
+    mgr = _gateless("dg-once")
+    mgr.add_step("third", done_when="out/third.txt")
+    _evaluate(mgr)
+    stats = [c for c in device.calls if "stat" in c["command"]]
+    assert len(stats) == 2
+
+
+def test_step_done_how_says_when_hermes_checks():
+    step = goals.GoalStep(id=1, text="t", done_when="out/x.txt")
+    how = goals._step_done_how(step)
+    assert "next edit" not in how and "each goal check" in how

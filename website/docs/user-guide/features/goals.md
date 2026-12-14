@@ -156,7 +156,7 @@ A goal can carry an ordered plan. The current step is the first one not done. A 
 
 While step 1 is open, `patch` and `write_file` under `src/**` are refused before they run. The refusal quotes the rule, names the missing step and says how to clear it. Edits outside the globs are not affected.
 
-A step is done only from data: `--done-when` names an artifact, and Hermes marks the step done when that file exists and is newer than the step (or `--newer-than`), checked at the agent's next gated edit. Otherwise you mark it with `/goal step done 1`. The agent has no tool that marks steps.
+A step is done only from data: `--done-when` names an artifact, and Hermes marks the step done when that file exists and is newer than the step (or `--newer-than`), checked every time the goal is evaluated (when a turn ends, before the judge and the continuation are built), when you show the plan with `/goal step`, and at a gated edit. A step without `--blocks-edits` completes this way too, and a later step can finish before an earlier one; the current step is always the first one not done. A file that cannot be read (a device that is offline) leaves the step open. Otherwise you mark it with `/goal step done 1`. The agent has no tool that marks steps.
 
 When an edit is legitimately outside the plan (a build break, a test fix), the refusal tells the agent to ask you; you answer with `/goal allow once`, `/goal allow goal` or `/goal allow path <glob>`. Changing steps, gates and overrides needs the same authorization as `/goal gate add`.
 
