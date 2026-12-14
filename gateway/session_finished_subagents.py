@@ -16,6 +16,7 @@ import base64
 import binascii
 import json
 
+from persistence.conversation.messages import TranscriptRead
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
 from tools.delegate_tool_sessions import BRIEF_GOAL_KEY, SUBAGENT_ID_KEY
@@ -46,6 +47,7 @@ def _ledger_record(store, subagent_id):
 
 
 DEFAULT_PAGE = 50
+TITLE_CHARS = 160
 MAX_PAGE = 200
 
 
@@ -96,6 +98,21 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     return out, page.total, next_cursor
 
 
+def _first_line_of_brief(store, session_id):
+    """A short title for a child stored with no goal stamp: the first line of its first message (what it was asked),
+    cut to :data:`TITLE_CHARS`; '' when it has none."""
+    try:
+        rows = store.messages.read_transcript(session_id, TranscriptRead(limit=1))
+    except Exception:
+        return ''
+    text = rows[0].content if rows and rows[0].role == 'user' else ''
+    for line in (text if isinstance(text, str) else '').splitlines():
+        if line.strip():
+            line = line.strip()
+            return line if len(line) <= TITLE_CHARS else line[:TITLE_CHARS - 1].rstrip() + '\u2026'
+    return ''
+
+
 def _row(store, tip_id):
     """The roster row of the subagent whose last stored segment is *tip_id*, with its goal and how it ended."""
     rows = [store.sessions.get(sid) for sid in store.lineage.chain(SessionId(tip_id))]
@@ -110,6 +127,8 @@ def _row(store, tip_id):
         return None
     status, cause, reason = _outcome(tip, _ledger_record(store, subagent_id))
     goal = first.model_config.get(BRIEF_GOAL_KEY)
+    if not isinstance(goal, str) or not goal.strip():
+        goal = _first_line_of_brief(store, first.session_id)
     parent = store.sessions.get(first.parent_session_id) if first.parent_session_id else None
     parent_id = parent.model_config.get(SUBAGENT_ID_KEY) if parent is not None and parent.source == 'subagent' else None
     return {

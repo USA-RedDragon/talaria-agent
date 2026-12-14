@@ -168,3 +168,20 @@ async def test_retained_command_receipts_are_paged_with_a_cursor(tmp_path, monke
             ids += [r['session_id'] for r in page['processes']]
             cursor = page['finished_next']
         assert ids == [f'proc_m{i:03d}' for i in range(22, -1, -1)], ids
+        # A later page carries receipts only: the live registry's rows came with the first page.
+        assert all(i.startswith('proc_m') for i in ids)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_subagent_with_no_stored_goal_is_titled_by_its_first_message(tmp_path, monkeypatch):
+    from tests.fixtures.storage_seed import seed_messages
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, mine, _other, mine_sid, _other_sid):
+        store = authority_persistence(authority)
+        seed_session(store, 'c-nogoal', 'subagent', parent_session_id=mine_sid, model='m-1', end_reason='agent_close',
+                     model_config={'_delegate_from': mine_sid, '_subagent_id': 'sa-0-nogoal'})
+        seed_messages(store, 'c-nogoal', {'role': 'user', 'content': '\n  Port the scene mod to handheld mode.\nMore detail.'})
+        seed_session(store, 'c-empty', 'subagent', parent_session_id=mine_sid, model='m-1', end_reason='agent_close',
+                     model_config={'_delegate_from': mine_sid, '_subagent_id': 'sa-0-empty'})
+        rows = {r['subagent_id']: r for r in (await _list(connection, mine.session_id))['result']['finished']}
+        assert rows['sa-0-nogoal']['goal'] == 'Port the scene mod to handheld mode.', rows['sa-0-nogoal']
+        assert rows['sa-0-empty']['goal'] == ''

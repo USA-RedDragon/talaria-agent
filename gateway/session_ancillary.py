@@ -809,7 +809,8 @@ def process_snapshot(authority, ref, agent, records, params):
     module = sys.modules.get('tools.process_registry')
     keys, owners = _ownership(authority, ref, agent, records)
     rows = []
-    if module is not None:
+    # A later page is the receipts after the cursor: the registry's own rows came with the first.
+    if module is not None and not params.get('finished_after'):
         registry = module.process_registry
         # Keep ownership and output together.
         with registry._lock:
