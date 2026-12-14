@@ -503,6 +503,7 @@ tests/gateway/test_server_request_decline.py
 tests/gateway/test_server_request_resume_replay.py
 tests/gateway/test_session_ancillary_reads.py
 tests/gateway/test_session_api.py
+tests/gateway/test_session_authoring_commands.py
 tests/gateway/test_session_authority.py
 tests/gateway/test_session_authority_adopted_stop.py
 tests/gateway/test_session_authority_cancel_settlement.py
