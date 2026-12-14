@@ -2140,6 +2140,40 @@ def _check_not_truncated(stage: int, response: Any, system: str, user: str) -> N
 _TRUNCATED_RATIO = 0.6
 
 
+#: Transcript characters per user message of a self-hosted review (see ``user_turns``).
+TURN_CHARS = 2000
+
+
+def user_turns(user: str) -> list[str]:
+    """``user`` (a whole review's user turn) as consecutive user messages whose concatenation is ``user``: a new
+    message starts at the first transcript line that begins ``TURN_CHARS`` or more characters after the previous
+    start, up to the earlier calls listed after the recent entries; everything after that is the last message.
+
+    The judge is a hybrid recurrent model (Qwen3.6, llama-server): a slot resumes only from a saved checkpoint,
+    not at the first differing token, and the server saves one at the start of the last user message and 4 +
+    n_ubatch and 4 tokens before the prompt's end. As one message, the next review of the chat could resume only
+    at the rules: its prompt differs from the earlier calls naming the action's paths on, more than 1,028 tokens
+    from the end (2026-12-13, t90: 66 of 95 reviews re-read the whole ~9k-token transcript). Each cut depends on
+    the text before it alone, so the next review cuts at the same places and resumes at this one's last cut."""
+    head, sep, rest = user.partition("<transcript>\n")
+    if not sep:
+        return [user]
+    end = min((i for i in (rest.find("\n" + RELEVANT_EARLIER_HEADING), rest.find("\n</transcript>")) if i >= 0),
+              default=len(rest))
+    turns, start, at = [], 0, 0
+    while True:
+        nl = rest.find("\n", at, end)
+        if nl < 0:
+            break
+        at = nl + 1
+        if at - start >= TURN_CHARS:
+            turns.append(rest[start:at])
+            start = at
+    turns.append(rest[start:])
+    turns[0] = head + sep + turns[0]
+    return turns
+
+
 def _judge_slots(served: Any) -> tuple[str, int] | None:
     """(chat key, slot count) when reviews should be spread over a multi-slot self-hosted judge's slots
     (``approvals.judge_slots`` = its ``--parallel``); None when unset, invalid, hosted, or outside a chat."""
@@ -2164,10 +2198,11 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     if served is not None:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
     spread = _judge_slots(served)
+    turns = user_turns(user) if served is not None else [user]
     with approval_judge_slots.claim(*spread) if spread else contextlib.nullcontext() as slot:
         response = call_llm(
             task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            messages=[{"role": "system", "content": system}, *({"role": "user", "content": t} for t in turns)],
             reasoning_config=_verdict_reasoning(stage_of(max_tokens), _thinking()),
             **({"extra_body": {"id_slot": slot}} if slot is not None else {}), **route,
         )

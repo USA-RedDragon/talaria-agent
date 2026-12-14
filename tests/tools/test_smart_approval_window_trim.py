@@ -77,7 +77,7 @@ def test_oversized_prompt_is_trimmed_and_decided(wire, caplog):
     assert sent, "the judge was never called"
     for call in sent:
         msgs = call["messages"]
-        system, body = msgs[0]["content"], msgs[1]["content"]
+        system, body = msgs[0]["content"], "".join(m["content"] for m in msgs[1:])
         assert _tokens(system, body) + call["max_tokens"] <= WINDOW
     assert "trimmed" in caplog.text.lower()
 
@@ -88,7 +88,7 @@ def test_rules_action_and_consent_survive_trimming(wire):
     review = _big_review()
     A.review_input(review)
     last = sent[-1]["messages"]
-    system, body = last[0]["content"], last[1]["content"]
+    system, body = last[0]["content"], "".join(m["content"] for m in last[1:])
     assert system == A.system_prompt()
     assert f"<action>\n{review.action}\n</action>" in body
     assert "yes, delete the build dir /tmp/x-build" in body
@@ -106,7 +106,7 @@ def test_brief_bodies_shrink_after_transcript(wire):
     review = _big_review(other_words=4000)
     v = A.review_input(review)
     assert v.decision == "allow", v
-    body = sent[-1]["messages"][1]["content"]
+    body = "".join(m["content"] for m in sent[-1]["messages"][1:])
     assert "HEADOFOWNBRIEF" in body and "OTHERBRIEF" in body and "brief cut to fit" in body
     assert body.count("other ") < 4000
 
@@ -126,4 +126,4 @@ def test_fitting_prompt_is_untouched(wire):
     review = A.ReviewInput(lines=["User: hi"], action="{}")
     A.review_input(review)
     user = A.user_prompt(review)
-    assert sent and sent[-1]["messages"][1]["content"] in (A.staged(user, 1), A.staged(user, 2))
+    assert sent and "".join(m["content"] for m in sent[-1]["messages"][1:]) in (A.staged(user, 1), A.staged(user, 2))

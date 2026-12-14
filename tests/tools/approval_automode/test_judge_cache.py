@@ -56,7 +56,8 @@ def judge(monkeypatch):
     seen: list[tuple[int, int, str, str]] = []
 
     def call_llm(**kwargs):
-        system, user = (m["content"] for m in kwargs["messages"])
+        system, *users = (m["content"] for m in kwargs["messages"])
+        user = "".join(users)
         stage = 2 if kwargs["max_tokens"] == A.stage_budget(2) else 1
         seen.append((kwargs["extra_body"]["id_slot"], stage, system, user))
         reply = "<block>yes</block>" if stage == 1 else "<thinking>ok</thinking><block>no</block>"
