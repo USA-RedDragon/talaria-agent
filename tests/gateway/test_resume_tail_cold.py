@@ -21,7 +21,30 @@ from tests.gateway.test_session_stored_reads_bounds import _session
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
 
+BOUND = 0.03  # the longest loop step measures 5-6 ms warm; a read or build on the loop is 100 ms and up
 WINDOW = dict(tail_rows=1500, tail_bytes=512 * 1024)
+
+
+class _LoopSteps:
+    """The longest single step the event loop ran, in the loop thread's own CPU time.
+
+    A wall-clock ticker also counts the test process being descheduled (a loaded CI box, ``nice``, parallel
+    workers), which no code change can remove. The loop thread's CPU time inside each callback is what the
+    code holds the loop for, so a real on-loop read or build shows and a starved scheduler does not.
+    """
+
+    def __init__(self, monkeypatch):
+        self.longest = 0.0
+        steps = self
+        real = asyncio.events.Handle._run
+
+        def timed(handle):
+            start = time.thread_time()
+            try:
+                return real(handle)
+            finally:
+                steps.longest = max(steps.longest, time.thread_time() - start)
+        monkeypatch.setattr(asyncio.events.Handle, '_run', timed)
 
 
 def _cold():
@@ -96,21 +119,11 @@ async def test_the_tail_read_answers_what_the_whole_read_windowed(tmp_path, monk
 async def test_the_attach_holds_the_loop_only_briefly_on_a_30k_row_chat(tmp_path, monkeypatch):
     with _session(tmp_path, monkeypatch) as (db, _authority, owner, ref, target):
         _grow(db, target, ROWS)
-        lags, running = [], True
-
-        async def ticker():
-            last = time.perf_counter()
-            while running:
-                await asyncio.sleep(0.002)
-                now = time.perf_counter()
-                lags.append(now - last - 0.002)
-                last = now
+        await _resume(owner, ref, **WINDOW)  # the first resume imports and compiles modules once per process
+        steps = _LoopSteps(monkeypatch)
         _cold()
-        tick = asyncio.ensure_future(ticker())
         await asyncio.gather(*(_resume(owner, ref, **WINDOW) for _ in range(3)))
-        running = False
-        await tick
-        assert max(lags) < 0.25, max(lags)
+        assert steps.longest < BOUND, steps.longest
         await owner.close()
 
 
@@ -187,28 +200,17 @@ async def test_a_cold_tail_resume_of_a_compacted_30k_row_lineage_builds_only_the
         await _resume(owner, ref, **WINDOW)  # imports and the first projection are not the read's cost
         _cold()
         calls = _count_builds(monkeypatch)
-        lags, running = [], True
-
-        async def ticker():
-            last = time.perf_counter()
-            while running:
-                await asyncio.sleep(0.002)
-                now = time.perf_counter()
-                lags.append(now - last - 0.002)
-                last = now
-        tick = asyncio.ensure_future(ticker())
+        steps = _LoopSteps(monkeypatch)
         cpu = time.process_time()
         replies = await asyncio.gather(*(_resume(owner, ref, **WINDOW) for _ in range(3)))
         cpu = time.process_time() - cpu
-        running = False
-        await tick
         for reply in replies:
             assert 0 < len(reply['messages']) <= WINDOW['tail_rows']
             assert reply['messages_windowed'] is True and reply['message_count'] == 25_003
             assert reply['messages'][0].get('archived_truncated') is True
         assert len(calls) <= WINDOW['tail_rows'] + 16, len(calls)  # one shared read: never the 30k rows
         assert cpu < 0.3, cpu  # measured 0.08 s here; the whole lineage read cost 0.44 s and 25,003 builds
-        assert max(lags) < 0.25, max(lags)
+        assert steps.longest < BOUND, steps.longest
         await owner.close()
 
 
