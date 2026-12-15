@@ -1095,7 +1095,7 @@ class GatewayTurnProgressMixin:
             # bar from the agent's counters right then (the last call is covered at turn end).
             from gateway.session_usage import publish_usage
             publish_usage(self, ctx.agent_holder[0])
-        if not ctx._hooks_ref.loaded_hooks:
+        if ctx._hooks_ref is None or not ctx._hooks_ref.loaded_hooks:
             return
         # prev_tools may be list[str] or list[dict] with "name"/"result" keys. Normalise so
         # "tool_names" stays backward-compatible for user hooks that do ', '.join(tool_names).

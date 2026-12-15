@@ -247,9 +247,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     # controls snapshot. Class-level so every publish/snapshot seam can read it unconditionally.
     _approval_owner = None
 
-    def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
+    def __init__(self, runner: GatewayRunner, ctx: TurnContext, *, claim_owner=None) -> None:
         self._runner = runner
         self._ctx = ctx
+        if claim_owner is not None:
+            # A scheduler worker already has its exact admission. Never rediscover a newer claim.
+            self._approval_owner = claim_owner
+            return
         from gateway.session_authorities import active_authority
         authority = active_authority(runner)
         if authority is not None:
@@ -359,6 +363,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     stream_consumer.stream_deltas_enabled = consumer_stream_deltas
             except Exception as err:
                 logger.debug("Could not set up stream consumer: %s", err)
+        delta, interim = self._reply_callbacks(stream_consumer, stts)
+        return stream_consumer, delta, interim, want_interim_messages
+
+    def _reply_callbacks(self, stream_consumer=None, stts=None):
+        ctx = self._ctx
         # Deltas tee to the stream consumer (when text streaming is on) and to streaming TTS.
         delta_sinks = [
             sc for sc in (
@@ -432,8 +441,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             elif not already_streamed and ctx._status_adapter and str(text or "").strip():
                 self._send_status_text(text, ctx._status_thread_metadata, "interim_assistant_callback scheduling error")
 
-        return stream_consumer, stream_delta_cb, interim_assistant_cb, want_interim_messages
+        return stream_delta_cb, interim_assistant_cb
 
+
+    def wire_cron_viewer(self, agent):
+        """Only the viewer side of a turn. The scheduler still owns the agent and final delivery."""
+        self._ctx.agent_holder[0] = agent
+        agent.tool_start_callback = self.combined_tool_start_callback
+        agent.tool_complete_callback = self.combined_tool_complete_callback
+        agent.tool_progress_callback = self.progress_callback
+        agent.step_callback = self._step_callback_sync
+        if not stream_held():
+            agent.stream_delta_callback, agent.interim_assistant_callback = self._reply_callbacks()
 
     def _release_silence_hold(self) -> None:
         """Publish what the stream hold kept back that turned out to be reply text, then reset it.

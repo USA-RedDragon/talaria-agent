@@ -4,6 +4,7 @@ Public callers name a persisted job, never supply agent policy or arbitrary jobs
 The ordinary admission ledger owns execution; the scheduler owns final delivery.
 """
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 import json
@@ -18,6 +19,7 @@ from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 from persistence.core.errors import AuthorityRefusal
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
+_viewer_claim: ContextVar[tuple | None] = ContextVar('cron_viewer_claim', default=None)
 _owners = {}
 # The cron admissions ``execute`` runs in this process right now (admission ids). A restart carries them like a cron
 # run (``gateway.turn_carry``): they are claimed turns of their cron sessions whose agent is never adopted.
@@ -92,6 +94,28 @@ def deliver_to_local_chat(home, chat_id, text, *, diagnostic=False, wake=False):
 
 def current_execution():
     return _execution.get()
+
+
+@contextmanager
+def run_viewer(agent, owner_execution, config):
+    """Connect the scheduler's worker to the claiming loop, not to the delivery destination."""
+    claim = _viewer_claim.get()
+    if claim is None or claim[0] is not owner_execution:
+        yield
+        return
+    authority, sid, _, _ = owner_execution
+    _, generation, loop = claim
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
+    live = authority.sessions[sid]
+    ctx = TurnContext(source=live.source, session_id=sid, session_key=live.route, user_config=config,
+                      _loop_for_step=loop, _run_still_current=lambda: authority.executing.get(sid) == generation)
+    turn = TurnRunner(authority.runner, ctx, claim_owner=(authority, sid, generation))
+    turn.wire_cron_viewer(agent)
+    try:
+        yield
+    finally:
+        turn._release_silence_hold()
 
 
 def bind_execution(authority, session_id, job_id, execution_id):
@@ -322,6 +346,10 @@ async def execute(authority, ref, row, policy):
     # The frozen snapshot predates the fire's ledger row; the run's progress stamps need its id.
     job = dict(data['cron_job'], execution_id=execution_id)
     token = bind_execution(authority, ref.session_id, job['id'], execution_id)
+    # Capture the claim before crossing threads. Only a live gateway owns a viewer stream.
+    claim = ((current_execution(), row['generation'], asyncio.get_running_loop())
+             if getattr(authority, 'executing', {}).get(ref.session_id) == row['generation'] else None)
+    viewer_token = _viewer_claim.set(claim)
     _running.add(row['admission_id'])
     try:
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
@@ -347,5 +375,6 @@ async def execute(authority, ref, row, policy):
         _running.discard(row['admission_id'])
         from cron.scheduler_liveness import owner_progress
         owner_progress.pop(execution_id, None)
+        _viewer_claim.reset(viewer_token)
         _execution.reset(token)
         cancellations.pop(row['admission_id'], None)
