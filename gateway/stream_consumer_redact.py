@@ -22,7 +22,7 @@ import re
 from agent.redact import _PREFIX_SUBSTRINGS, _plugin_patterns, _redact_enabled, redact_sensitive_text
 from agent.redact_secret_sources import source_prefix_start
 from agent.redact_vault_values import vault_prefix_start
-from agent.redact_phone_policy import redact_assistant_reply
+from agent.redact_phone_policy import redact_assistant_reply, redaction_batch
 from gateway.response_filters import SilenceMarkerStreamHold
 from agent.redact_control_split import _strip_shadow
 from agent.redact_phone_policy import redact_for_chat_egress as redact_for_egress
@@ -316,13 +316,16 @@ class ReasoningStream:
 
     def __init__(self):
         self.raw = self.sent = ''
+        self._phone_policy = {}
 
     def feed(self, delta: str) -> str:
         self.raw += delta
-        return self._advance(settled_reply(self.raw))
+        with redaction_batch(self._phone_policy):
+            return self._advance(settled_reply(self.raw))
 
     def finish(self) -> str:
-        return self._advance(redact_assistant_reply(self.raw))
+        with redaction_batch(self._phone_policy):
+            return self._advance(redact_assistant_reply(self.raw))
 
     def _advance(self, visible: str) -> str:
         if not visible.startswith(self.sent):

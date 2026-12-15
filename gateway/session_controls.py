@@ -841,16 +841,19 @@ class AuthorityConnection:
             # transcript was a frame of tens of MB to encode and compress. Only the window's rows are sized.
             from gateway.session_local_recovery import tail_window
             window = tail_window(history, params.get('tail_rows'), params.get('tail_bytes'))
-        if params.get('display_projection'):
-            # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
-            # Main's TUI projection of every row (a long chat's runs for hundreds of ms): on a worker, never the loop.
-            with stage('project'):
-                display['display_messages'] = await asyncio.to_thread(
-                    display_projection, [row for row in (history if window is None else window[0])
-                                         if not model_only(row)], self.authority.profile_id)
-        with stage('transcript'):
-            transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit, window,
-                                                  snapshot.history_total)
+        from agent.redact_phone_policy import redaction_batch
+        # Both worker calls project the same snapshot under the same profile.
+        with redaction_batch():
+            if params.get('display_projection'):
+                # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
+                # Main's TUI projection of every row (a long chat's runs for hundreds of ms): on a worker, never the loop.
+                with stage('project'):
+                    display['display_messages'] = await asyncio.to_thread(
+                        display_projection, [row for row in (history if window is None else window[0])
+                                             if not model_only(row)], self.authority.profile_id)
+            with stage('transcript'):
+                transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit, window,
+                                                      snapshot.history_total)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',

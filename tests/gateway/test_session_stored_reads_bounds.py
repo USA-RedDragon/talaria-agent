@@ -11,6 +11,9 @@ from tests.gateway.test_session_mutation_model_busy import _owner
 from tests.gateway.test_session_stored_reads import _append, _call, _compact_carrying_tail, _flat, _pages, _summary
 
 
+pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # reasoning projection loads the relative 'owned' home
+
+
 @contextmanager
 def _session(tmp_path, monkeypatch):
     from gateway.session_local_recovery import transcript_target

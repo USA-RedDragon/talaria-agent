@@ -9,12 +9,43 @@ keep masking phone numbers.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 
 from agent.redact import redact_for_egress, redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 _WARNED: set[str] = set()
+
+
+# Snapshot only the phone opt-in, never vault values or dynamic secret scopes.
+# The next read revalidates the process config cache, including managed and env changes.
+_BATCH: ContextVar[dict | None] = ContextVar('phone_policy_batch', default=None)
+
+
+@contextmanager
+def redaction_batch(cache=None):
+    """Share one lazy policy lookup across a read, or successive ticks of a stream."""
+    if cache is None and _BATCH.get() is not None:
+        yield
+        return
+    token = _BATCH.set({} if cache is None else cache)
+    try:
+        yield
+    finally:
+        _BATCH.reset(token)
+
+
+def _keep_phones() -> bool:
+    batch = _BATCH.get()
+    if batch is None:
+        return chat_keeps_phone_numbers()
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    if home not in batch:
+        batch[home] = chat_keeps_phone_numbers()
+    return batch[home]
 
 
 def chat_keeps_phone_numbers() -> bool:
@@ -37,9 +68,9 @@ def chat_keeps_phone_numbers() -> bool:
 
 def redact_for_chat_egress(text: str) -> str:
     """``redact_for_egress`` for text sent to a chat platform, honouring the phone-number opt-in."""
-    return redact_for_egress(text, keep_phone_numbers=chat_keeps_phone_numbers())
+    return redact_for_egress(text, keep_phone_numbers=_keep_phones())
 
 
 def redact_assistant_reply(text: str) -> str:
     """The stored assistant reply's scrub (follows ``security.redact_secrets``), with the same opt-in."""
-    return redact_sensitive_text(text, keep_phone_numbers=chat_keeps_phone_numbers())
+    return redact_sensitive_text(text, keep_phone_numbers=_keep_phones())

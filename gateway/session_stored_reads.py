@@ -394,7 +394,9 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             return project_entries(entries, lambda marked: display_projection(
                 _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images,
                 tool_details=tool_details))
-        projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
+        from agent.redact_phone_policy import redaction_batch
+        with redaction_batch():
+            projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])
         if taken < len(items):

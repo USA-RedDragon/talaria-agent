@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-from agent.redact_phone_policy import redact_assistant_reply
+from agent.redact_phone_policy import redact_assistant_reply, redaction_batch
 
 
 _PRIVATE = ('reasoning_details', 'codex_reasoning_items', 'anthropic_content_blocks',
@@ -72,5 +72,5 @@ def owning_home(home):
 
 
 def public_history(rows, home=None):
-    with owning_home(home):
+    with owning_home(home), redaction_batch():
         return [public_message(row) for row in rows]

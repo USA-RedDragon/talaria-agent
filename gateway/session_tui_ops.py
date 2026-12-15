@@ -64,6 +64,9 @@ async def save_session(connection, ref, params):
     from gateway.session_ancillary import physical_target
     target = physical_target(authority, ref)
 
+    from agent.redact_phone_policy import redaction_batch
+
+    @redaction_batch()
     def write():
         from hermes_cli.session_export import load_save_snapshot, render_session_for_save
         from gateway.session_persistence import authority_persistence
@@ -105,6 +108,9 @@ async def export_session(connection, ref, params):
     from gateway.session_ancillary import physical_target
     target = physical_target(authority, ref)
 
+    from agent.redact_phone_policy import redaction_batch
+
+    @redaction_batch()
     def render():
         from hermes_cli.session_export import load_save_snapshot, render_session_for_save
         from gateway.session_persistence import authority_persistence

@@ -166,3 +166,45 @@ def test_completion_and_save_fallback():
     assert payload['reasoning'] == redact_assistant_reply(TEXT)
     snapshot = {'messages': [{'role': 'assistant', 'content': 'done', 'reasoning_details': [NATIVE]}]}
     assert EXACT not in render_session_for_save(snapshot, 'json')
+
+
+def test_one_phone_policy_lookup_per_read_or_stream(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from agent import redact_phone_policy as policy
+    from agent.reasoning_projection import public_history
+    from gateway.stream_consumer_redact import ReasoningStream
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    path = tmp_path / 'config.yaml'
+    phone = '+' + '12345678912'
+    rows = [{'role': 'assistant', 'reasoning': phone, 'reasoning_content': phone}] * 100
+    with patch.object(policy, 'chat_keeps_phone_numbers', wraps=policy.chat_keeps_phone_numbers) as resolve:
+        assert public_history([{'role': 'user', 'content': 'x'}])
+        assert resolve.call_count == 0
+        assert phone not in json.dumps(public_history(rows))
+        assert resolve.call_count == 1
+        path.write_text('security: {redact_phone_numbers: false}\n')
+        assert public_history(rows) == rows
+        assert resolve.call_count == 2
+        stream = ReasoningStream()
+        assert ''.join(stream.feed(c) for c in phone) + stream.finish() == phone
+        assert resolve.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_many_row_rpc_resolves_policy_once(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from agent import redact_phone_policy as policy
+    db, connection = await _native(tmp_path, monkeypatch)
+    sid = 'policy-reads'
+    seed_session(db, sid, 'tui', model='fake-model')
+    for i in range(20):
+        seed_messages(db, sid, {'role': 'user', 'content': 'question'},
+                      {'role': 'assistant', 'content': f'answer-{i}', 'reasoning': TEXT})
+    db.sessions.end(sid, 'tui_shutdown')
+    for method, options in [('session.resume', {}), ('session.resume', {'display_projection': True}),
+                            ('session.history', {}), ('session.export', {'format': 'json'})]:
+        with patch.object(policy, 'chat_keeps_phone_numbers', wraps=policy.chat_keeps_phone_numbers) as resolve:
+            reply = await connection.dispatch({'id': 1, 'method': method, 'params': {'session_id': sid, **options}})
+            assert 'answer-19' in json.dumps(reply['result'])
+            assert resolve.call_count == 1, (method, options, resolve.call_count)

@@ -2758,9 +2758,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         messages = await store.aio.messages.read_transcript(resolved_id, TranscriptRead(
             view=TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE, limit=limit, offset=offset,
             latest=latest_page, include_lineage=True))
+        from agent.redact_phone_policy import redaction_batch
+        with redaction_batch():
+            data = [self._message_response(m.as_wire_row()) for m in messages]
         return web.json_response({
             "object": "list", "session_id": resolved_id,
-            "data": [self._message_response(m.as_wire_row()) for m in messages],
+            "data": data,
             "pagination": {
                 "limit": limit, "offset": offset,
                 "order": order or ("latest" if default_page else "oldest"),

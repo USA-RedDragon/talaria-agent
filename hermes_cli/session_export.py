@@ -14,6 +14,7 @@ import itertools
 import json
 from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Tuple
 
+from agent.redact_phone_policy import redaction_batch
 from hermes_cli.timefmt import coerce_epoch
 from persistence.housekeeping.maintenance import SessionExport, SessionLineageExport
 from storage_limits import resolved_max_export_messages
@@ -262,6 +263,7 @@ def export_timings(messages: list[dict[str, Any]], session_id: Optional[str] = N
     }
 
 
+@redaction_batch()
 def to_legacy_export_dict(export: SessionExport | SessionLineageExport, *, session_id: Optional[str] = None) -> dict[str, Any]:
     """The export dict the CLI, TUI and gateway write: the session row with ``messages`` (stored row dicts) and
     ``timings``. A lineage is its tip's dict with ``segments``, ``lineage_session_ids``, ``message_count``,
