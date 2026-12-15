@@ -263,15 +263,23 @@ async def test_delegation_rechecks_cooldown(tmp_path, monkeypatch, age, caplog):
     assert "Codex quota probe" in caplog.text
 
 
-@pytest.mark.parametrize("pinned", [False, True])
-def test_delegation_quota_error_only_lists_runnable_options(tmp_path, monkeypatch, pinned):
+@pytest.mark.parametrize("pinned,zone,expected", [
+    (True, "America/Chicago", "Tue Dec 22, 12:26 AM CST"),
+    (False, None, "Tue Dec 22, 6:26 AM UTC"),
+])
+def test_delegation_quota_error_only_lists_runnable_options(tmp_path, monkeypatch, pinned, zone, expected):
     from datetime import UTC, datetime
     from tools import delegate_tool_routes as routes
 
+    now = datetime(2026, 12, 15, 6, 25, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
     store = _pool_only_rate_limited_store()
     row = store["credential_pool"]["openai-codex"][0]
     row["access_token"] = _jwt({"exp": time.time() + 3600})
-    reset = datetime.fromtimestamp(row["last_error_reset_at"], UTC)
+    monkeypatch.delenv("HERMES_TIMEZONE", raising=False)
+    if zone:
+        (tmp_path / "config.yaml").write_text(f"timezone: {zone}\n")
+    row["last_error_reset_at"] = datetime(2026, 12, 22, 6, 26, tzinfo=UTC).timestamp()
     _write_auth_store(tmp_path, store)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     calls = _patch_httpx(monkeypatch, _StubResponse(200, _usage_payload(0, 100)))
@@ -297,7 +305,7 @@ def test_delegation_quota_error_only_lists_runnable_options(tmp_path, monkeypatc
         assert not error
         message = result[0].error
         assert "quota exhausted" in message and "Credentials are still valid." in message
-        assert reset.strftime("%B %d, %Y at %H:%M UTC") in message
+        assert f"resets {expected}" in message
         assert "API key" not in message and "delegation.base_url" not in message and "openrouter" not in message
         assert message.endswith("Runnable routes: none." if pinned else "Runnable routes: working.")
     assert len(calls) == 1

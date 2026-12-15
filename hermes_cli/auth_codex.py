@@ -456,8 +456,10 @@ def _codex_quota_exhausted_error(retry_after: Optional[float]) -> AuthError:
     hint = "Retry after the usage limit resets."
     if retry_after is not None:
         with suppress(ValueError, OSError, OverflowError):
-            reset = datetime.fromtimestamp(time.time() + retry_after, UTC)
-            hint = f"Expected reset: {reset:%B %d, %Y at %H:%M UTC}."
+            from hermes_time import get_timezone, safe_strftime
+            reset = datetime.fromtimestamp(time.time() + retry_after, get_timezone() or UTC)
+            clock = safe_strftime(reset, "%I:%M %p %Z").lstrip("0")
+            hint = f"Quota resets {safe_strftime(reset, '%a %b')} {reset.day}, {clock}."
     return AuthError(f"Codex provider quota exhausted (429). Credentials are still valid. {hint}",
                      provider="openai-codex", code=CODEX_RATE_LIMITED_CODE, retry_after=retry_after)
 
