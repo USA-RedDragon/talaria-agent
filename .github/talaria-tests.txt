@@ -891,6 +891,7 @@ tests/hermes_cli/test_worktree_command.py
 tests/installation/test_installer_common.py
 tests/persistence_sqlite/authority/test_session_turn_lease.py
 tests/persistence_sqlite/conversation/test_system_prompt_storage.py
+tests/persistence_sqlite/conversation_store/test_compaction_authorship.py
 tests/persistence_sqlite/conversation_store/test_delegate_cascade.py
 tests/persistence_sqlite/conversation_store/test_empty_sweep_archived_transcript.py
 tests/persistence_sqlite/conversation_store/test_message_search.py

@@ -598,21 +598,47 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
 
-def _carry_stored_authorship(conn, session_id: str, msg: dict[str, Any]) -> None:
+def _authorship_donors(conn, session_id: str, messages: list[dict[str, Any]]) -> dict[str, int]:
+    """Find the newest eligible row per requested uid, including archived copies.
+
+    The uid index covers active rows only. Merge two descending (session_id, id) walks once
+    for the batch, stopping as soon as the tail is accounted for. Fetch large content by id only.
+    """
+    from session_rules.authorship import authorship_of
+    wanted = {uid for msg in messages if msg.get("role") == "user"
+              and (uid := message_uid_or_none(msg)) is not None and authorship_of(msg) is None}
+    donors: dict[str, int] = {}
+    if not wanted:
+        return donors
+    candidates = ("SELECT message_uid, id FROM messages WHERE role = 'user' "
+                  "AND display_metadata IS NOT NULL AND session_id = ")
+    try:
+        for uid, row_id in conn.execute(
+                candidates + "? UNION ALL " + candidates +
+                "(SELECT parent_session_id FROM sessions WHERE id = ?) ORDER BY id DESC",
+                (session_id, session_id)):
+            if uid in wanted:
+                donors[uid] = row_id
+                wanted.remove(uid)
+                if not wanted:
+                    break
+    except Exception:  # health: allow BLE001 -- best-effort like the per-row carry
+        logger.warning("Could not look up stored authorship donors", exc_info=True)
+    return donors
+
+
+def _carry_stored_authorship(conn, donor_id: int, msg: dict[str, Any]) -> None:
     """A user row re-inserted as a copy of a stored one (a compaction's carried tail, a rotation handoff) that
     arrives without authorship takes the stored original's ``display_kind`` and ``display_metadata`` (its keys
     only fill gaps), found by ``message_uid`` in this session or its parent. The gateway's replay view of a
     transcript drops both, and a copy without them shows Hermes' own text as the person's message. A typed
     original whose content the copy changed keeps the original words as ``typed_text``. Best-effort."""
     from session_rules.authorship import authorship_of, complete_typed_text
-    uid = message_uid_or_none(msg)
-    if uid is None or authorship_of(msg) is not None:
+    if authorship_of(msg) is not None:
         return
     try:
         row = conn.execute(
-            "SELECT display_kind, display_metadata, content FROM messages WHERE message_uid = ? AND role = 'user' "
-            "AND session_id IN (?, (SELECT parent_session_id FROM sessions WHERE id = ?)) "
-            "AND display_metadata IS NOT NULL ORDER BY id DESC LIMIT 1", (uid, session_id, session_id)).fetchone()
+            "SELECT display_kind, display_metadata, content FROM messages WHERE id = ?", (donor_id,)).fetchone()
         stored = _decode_display_metadata(row[1]) if row is not None else None
         if not stored or authorship_of({"display_metadata": stored}) is None:
             return
@@ -635,22 +661,26 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index: dict[str, str] = {}
+    donors = {} if imported else _authorship_donors(conn, session_id, messages)
     for msg in messages:
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
         message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
-        if role == "user" and not imported:
-            _carry_stored_authorship(conn, session_id, msg)
-        stored = settle_authorship(msg, fresh=not imported and message_uid_or_none(msg) is None
-                                   and "_row_id" not in msg) if role == "user" else None
+        stored = None
+        if role == "user":
+            existing_uid = message_uid_or_none(msg)
+            if existing_uid is not None and existing_uid in donors:
+                _carry_stored_authorship(conn, donors[existing_uid], msg)
+            stored = settle_authorship(msg, fresh=not imported and existing_uid is None and "_row_id" not in msg)
         # The durable per-message id: kept when the dict carries one (a copy of an already-stored
         # message), minted and stamped on the dict otherwise. Stamped BEFORE the bind so the row and
         # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
-        stamp_message_uid(msg)
+        uid = stamp_message_uid(msg)
         _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
-        cur = conn.execute(_INSERT_MESSAGE_SQL, _message_row_params(holder,
+        params = _message_row_params(holder,
             session_id, role, msg if stored is None else {**msg, "display_metadata": stored},
-            tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
+            tool_calls, message_timestamp, keep_reasoning=role == "assistant")
+        cur = conn.execute(_INSERT_MESSAGE_SQL, params)
         # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
         # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
         # the generated timestamp exists only in SQLite, every copy receives a new identity and renders
@@ -658,6 +688,9 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         msg["timestamp"] = message_timestamp
         if cur.lastrowid is not None:
             msg["_row_id"] = cur.lastrowid
+            # A later copy in this batch sees this insert, just as a fresh lookup would.
+            if role == "user" and not imported and params[_MESSAGE_WRITE_COLUMNS.index("display_metadata")] is not None:
+                donors[uid] = cur.lastrowid
         inserted += 1
         tool_calls_total += _tool_calls_count(tool_calls)
         now_ts = max(now_ts, message_timestamp) + 1e-6
