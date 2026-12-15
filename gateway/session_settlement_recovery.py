@@ -95,7 +95,12 @@ def completion_payload(row, settled, response, captured):
                                       'submission_id': row['request_id']}
     if isinstance(complete['text'], str) and complete['text']:
         from agent.redact_phone_policy import redact_assistant_reply
-        complete['text'] = complete['content'] = redact_assistant_reply(complete['text'])
+        from hermes_cli.active_sessions import ActiveSessionRefusal
+        original = complete['text']
+        shown = redact_assistant_reply(original)
+        if isinstance(original, ActiveSessionRefusal):
+            shown = ActiveSessionRefusal(shown, original.reason)
+        complete['text'] = complete['content'] = shown
     return complete
 
 

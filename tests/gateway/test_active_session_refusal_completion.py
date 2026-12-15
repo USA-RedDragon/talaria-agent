@@ -7,11 +7,19 @@ from hermes_cli.active_sessions import MAX_CONCURRENT_SESSIONS, ActiveSessionRef
 
 
 def test_refused_turn_publishes_completion_with_its_reason():
+    _check_refusal('Too many active sessions.')
+
+
+def test_redacted_refusal_keeps_its_reason():
+    _check_refusal('Refused: sk-' + 'example' * 6, redacted=True)
+
+
+def _check_refusal(message, redacted=False):
     stream = SessionEvents()
     received = []
     stream.observers.add(received.append)
     live = SimpleNamespace(controls=SimpleNamespace(snapshot=lambda *a: None), event_stream=stream)
-    refusal = ActiveSessionRefusal('Too many active sessions.', MAX_CONCURRENT_SESSIONS)
+    refusal = ActiveSessionRefusal(message, MAX_CONCURRENT_SESSIONS)
 
     _publish_completion(SimpleNamespace(runner=None), live, SimpleNamespace(session_id='s'),
                         {'admission_id': 'a1', 'request_id': 'r1'}, {'outcome': 'failed'}, refusal, None)
@@ -19,5 +27,9 @@ def test_refused_turn_publishes_completion_with_its_reason():
     [frame] = received
     payload = frame['params']['payload']
     assert frame['params']['type'] == 'message.complete'
-    assert payload['text'] == 'Too many active sessions.'
+    assert payload['text'] == payload['content']
+    if redacted:
+        assert message not in payload['text']
+    else:
+        assert payload['text'] == message
     assert payload['text'].reason == MAX_CONCURRENT_SESSIONS
