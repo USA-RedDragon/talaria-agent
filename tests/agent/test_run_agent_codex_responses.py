@@ -796,6 +796,70 @@ def test_consume_codex_stream_separates_commentary_from_analysis(monkeypatch):
     assert response.output == [commentary_item]
 
 
+def test_consume_codex_stream_flushes_commentary_paragraphs_incrementally():
+    from agent.codex_runtime import _consume_codex_event_stream
+
+    commentary_item = SimpleNamespace(
+        type="message", phase="commentary", status="completed", id="msg_c",
+        content=[SimpleNamespace(type="output_text", text="First step.\n\nSecond step.")],
+    )
+    seen_at_delta = []
+    commentary_messages = []
+
+    def events():
+        yield SimpleNamespace(type="response.output_item.added",
+                              item=SimpleNamespace(type="message", phase="commentary", id="msg_c"))
+        yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta="First step.")
+        yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta="\n\nSecond")
+        seen_at_delta.append(list(commentary_messages))  # first paragraph already sent
+        yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta=" step.")
+        yield SimpleNamespace(type="response.reasoning_text.delta", delta="private")
+        yield SimpleNamespace(type="response.output_item.done", item=commentary_item)
+        yield SimpleNamespace(type="response.completed", response=SimpleNamespace(status="completed"))
+
+    reasoning = []
+    streamed = []
+    _consume_codex_event_stream(
+        events(), model="gpt-5-codex", on_text_delta=streamed.append,
+        on_reasoning_delta=reasoning.append, on_commentary_message=lambda text, whole=None: commentary_messages.append(text),
+    )
+    assert seen_at_delta == [["First step."]]
+    assert commentary_messages == ["First step.", "Second step."]
+    assert reasoning == ["private"]
+    assert streamed == []
+
+
+def test_run_codex_stream_incremental_commentary_is_not_sent_twice(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    delivered = []
+    agent.interim_assistant_callback = lambda text, *, already_streamed=False: delivered.append(text)
+    full = "Reading the config.\n\nNow editing it."
+    item = SimpleNamespace(type="message", phase="commentary", status="completed",
+                           content=[SimpleNamespace(type="output_text", text=full)])
+    function_item = SimpleNamespace(type="function_call", id="fc_1", call_id="call_1", name="terminal",
+                                    arguments="{}")
+
+    def _fake_create(**kwargs):
+        return _FakeCreateStream([
+            SimpleNamespace(type="response.output_item.added",
+                            item=SimpleNamespace(type="message", phase="commentary")),
+            SimpleNamespace(type="response.output_text.delta", delta="Reading the config.\n\n"),
+            SimpleNamespace(type="response.output_text.delta", delta="Now editing it."),
+            SimpleNamespace(type="response.output_item.done", item=item),
+            SimpleNamespace(type="response.output_item.added", item=SimpleNamespace(type="function_call")),
+            SimpleNamespace(type="response.output_item.done", item=function_item),
+            SimpleNamespace(type="response.completed", response=SimpleNamespace(status="completed")),
+        ])
+
+    agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
+    response = agent._run_codex_stream(_codex_request_kwargs())
+    assert delivered == ["Reading the config.", "Now editing it."]
+    from agent.codex_responses_adapter import _normalize_codex_response
+    normalized, finish_reason = _normalize_codex_response(response)
+    agent._emit_interim_assistant_message(agent._build_assistant_message(normalized, finish_reason))
+    assert delivered == ["Reading the config.", "Now editing it."]
+
+
 def test_run_codex_stream_delivers_redacted_commentary_once(monkeypatch):
     from agent.codex_responses_adapter import _normalize_codex_response
 

@@ -936,6 +936,7 @@ class _CodexResponseAssembler:
     # An assistant answer message item was announced (output_item.added, not commentary/analysis): its text deltas
     # are real answer text even when its done event never arrives. Bare output_text deltas carry no such proof.
     saw_answer_item_added = False
+    commentary_sent_len = 0  # chars of the active commentary item already sent paragraph by paragraph
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
         self.model, self.on_text_delta, self.on_reasoning_delta = model, on_text_delta, on_reasoning_delta
@@ -964,6 +965,7 @@ class _CodexResponseAssembler:
             self.saw_answer_item_added = True
         if self.active_message_phase == "commentary":
             self.commentary_text_deltas = []
+            self.commentary_sent_len = 0
         # Record first-observed ordering for EVERY announced item; .done must reuse it or a mixed
         # announced/pending stream without output_index values reorders the calls.
         item_id = str(_event_field(item, "id", ""))
@@ -981,6 +983,22 @@ class _CodexResponseAssembler:
                     "output_index": announced_index, "sequence": announced_sequence,
                 }
 
+    def _flush_commentary_paragraphs(self) -> None:
+        """Send each completed ``\\n\\n``-terminated commentary paragraph as it streams (hub narration), not at item.done.
+        Held while any markup like a think block could be open, so private text is never split mid-tag."""
+        if self.on_commentary_message is None:
+            return
+        buffered = "".join(self.commentary_text_deltas)
+        if "<" in buffered:
+            return
+        end = buffered.rfind("\n\n")
+        if end < self.commentary_sent_len:
+            return
+        paragraph = buffered[self.commentary_sent_len:end].strip()
+        self.commentary_sent_len = end + 2
+        if paragraph:
+            self._safe(self.on_commentary_message, "on_commentary_message", paragraph)
+
     def _on_text_delta(self, event: Any, event_type: str) -> None:
         delta_text = _event_field(event, "delta", "")
         if not delta_text:
@@ -990,6 +1008,7 @@ class _CodexResponseAssembler:
         phase = self.message_phases.get(str(_event_field(event, "item_id", "") or ""), self.active_message_phase)
         if phase == "commentary":
             self.commentary_text_deltas.append(delta_text)
+            self._flush_commentary_paragraphs()
             # Legacy fallback when no first-class commentary consumer is installed.
             if self.on_commentary_message is None:
                 self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
@@ -1092,10 +1111,21 @@ class _CodexResponseAssembler:
         for pending_key in pending_keys:
             self.pending_function_calls.pop(pending_key, None)
         if _message_phase(done_item) == "commentary" and self.on_commentary_message is not None:
-            commentary_text = "".join(self.commentary_text_deltas).strip() or _output_text_of(done_item)
-            if commentary_text:
+            full_text = "".join(self.commentary_text_deltas)
+            commentary_text = full_text.strip() or _output_text_of(done_item)
+            sent = self.commentary_sent_len if full_text.strip() else 0
+            if sent and commentary_text:
+                # Earlier paragraphs already went out; send the rest, and tell the agent the whole message is delivered.
+                commentary_text = full_text[sent:].strip()
+                if commentary_text:
+                    self._safe(self.on_commentary_message, "on_commentary_message", commentary_text,
+                               full_text.strip())
+                else:
+                    self._safe(self.on_commentary_message, "on_commentary_message", "", full_text.strip())
+            elif commentary_text:
                 self._safe(self.on_commentary_message, "on_commentary_message", commentary_text)
             self.commentary_text_deltas = []
+            self.commentary_sent_len = 0
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
         self.saw_terminal = True
