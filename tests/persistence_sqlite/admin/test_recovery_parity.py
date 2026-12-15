@@ -133,9 +133,23 @@ def test_schema_unreadable_source_without_a_salvage_shell_refuses_the_same(tmp_p
 
 
 @pytest.mark.skipif(find_sqlite3_cli() is None, reason="sqlite3 CLI with sqlite_dbpage not on PATH")
-def test_lost_and_found_salvage_matches(tmp_path):
+def test_lost_and_found_salvage_matches(tmp_path, monkeypatch):
+    import datetime
+    import uuid
+    from types import SimpleNamespace
+
+    from persistence.sqlite import _holder, _schema
+
     source = tmp_path / "state.db"
     _make_schema_unreadable_source(source)
+    # With no source schema to copy, each output mints fresh store provenance.
+    # Supply both recoveries the same clock and IDs so every row still has to match.
+    now = datetime.datetime.now(datetime.UTC)
+    instance, generation = uuid.uuid4(), uuid.uuid4()
+    clock = SimpleNamespace(now=lambda tz: now.astimezone(tz))
+    monkeypatch.setattr(_schema, "datetime", SimpleNamespace(datetime=clock, UTC=datetime.UTC))
+    monkeypatch.setattr(_schema, "uuid", SimpleNamespace(uuid4=lambda: instance))
+    monkeypatch.setattr(_holder, "uuid", SimpleNamespace(uuid4=lambda: generation))
     report = _assert_same_recovery(tmp_path, source, allow_partial=True)
     assert report["mode"] == "lost_and_found_salvage"
 

@@ -112,7 +112,7 @@ def test_commit_during_projection_is_not_cached_as_a_stable_result(store, scope_
         def trace(sql):
             nonlocal changed
             statements.append(sql)
-            if not changed and "SELECT id,end_reason" in sql:
+            if not changed and "SELECTid,end_reasonFROMsessions" in "".join(sql.split()):
                 changed = True
                 _write("DELETE FROM state_meta WHERE key=?", (POLICY_PREFIX + "owner",), scope=scope_a)
         reader.set_trace_callback(trace)

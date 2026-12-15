@@ -25,6 +25,7 @@ from persistence.sqlite.conversation._store.messages import (
 )
 from persistence.sqlite.conversation._store.search import get_anchored_view
 from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from session_rules.authorship import SUBAGENT_RESULT, injected
 
 
 @pytest.fixture
@@ -329,7 +330,7 @@ class TestDisplayMetadataPersistence:
 
     def test_append_message_round_trips_display_fields(self, db):
         create_session(db, "s1", source="cli")
-        meta = {"task_count": 2, "delegation_id": "del-1"}
+        meta = {"authorship": injected(SUBAGENT_RESULT), "task_count": 2, "delegation_id": "del-1"}
         append_message(db,
             "s1", "user", "event text",
             display_kind="async_delegation_complete",
@@ -341,7 +342,8 @@ class TestDisplayMetadataPersistence:
 
     def test_replace_messages_preserves_display_metadata(self, db):
         create_session(db, "s1", source="cli")
-        meta = {"task_count": 3, "delegation_id": "del-2", "duration_seconds": 12.5}
+        meta = {"authorship": injected(SUBAGENT_RESULT), "task_count": 3,
+                "delegation_id": "del-2", "duration_seconds": 12.5}
         append_message(db,
             "s1", "user", "event",
             display_kind="async_delegation_complete",
@@ -364,6 +366,7 @@ class TestDisplayMetadataReadPaths:
     """
 
     META = {
+        "authorship": injected(SUBAGENT_RESULT),
         "delegation_id": "deleg_0d84d484",
         "task_count": 1,
         "completed_count": 1,

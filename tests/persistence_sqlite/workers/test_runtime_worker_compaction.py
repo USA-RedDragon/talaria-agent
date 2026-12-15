@@ -3,6 +3,7 @@ import pytest
 
 from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from session_rules.authorship import typed
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
@@ -13,7 +14,7 @@ def test_watermarked_compaction_preserves_foreign_tail_and_rejects_stale_holder(
     assert store.try_acquire_compression_lock('owned', 'holder')
     watermark = store.get_active_message_watermark('owned')
     append_messages_batch(holder, 'owned', [{'role': 'user', 'content': 'foreign tail', 'api_content': ' EXACT ',
-                                            'display_metadata': {'_accepted_input_id': 'input-tail'}}])
+                                            'display_metadata': {'authorship': typed(), '_accepted_input_id': 'input-tail'}}])
     seq = store.journal['next_sequence']
     from persistence.sqlite.workers._receipt import mutate_worker_execution
     with pytest.raises(Exception, match='lease'):
@@ -25,7 +26,7 @@ def test_watermarked_compaction_preserves_foreign_tail_and_rejects_stale_holder(
         model_config_patch={'_proactive_prune_rearm_tokens': 42}) == 3
     rows = store.get_messages_as_conversation('owned', include_row_ids=True)
     assert rows[-1]['content'] == 'foreign tail' and rows[-1]['api_content'] == ' EXACT '
-    assert rows[-1]['display_metadata'] == {'_accepted_input_id': 'input-tail'}
+    assert rows[-1]['display_metadata'] == {'authorship': typed(), '_accepted_input_id': 'input-tail'}
     assert holder._read_one("SELECT COUNT(*) FROM messages WHERE session_id='owned' AND compacted=1")[0] == 1
     assert store.get_session_model_config_value('owned', '_proactive_prune_rearm_tokens') == 42
 
@@ -37,7 +38,7 @@ def test_publication_replay_advances_assignment_once_and_keeps_markers(worker):
     assert store.try_acquire_compression_lock('owned', 'holder')
     watermark = store.get_active_message_watermark('owned')
     append_messages_batch(holder, 'owned', [{'role': 'user', 'content': 'foreign', 'api_content': ' exact tail ',
-                                            'display_metadata': {'_accepted_input_id': 'delivery'}}])
+                                            'display_metadata': {'authorship': typed(), '_accepted_input_id': 'delivery'}}])
     original = store.rpc
     def lost_ack(method, **params):
         original(method, **params)
@@ -56,7 +57,7 @@ def test_publication_replay_advances_assignment_once_and_keeps_markers(worker):
     rows = store.get_messages_as_conversation('child')
     assert [r['content'] for r in rows] == ['summary', 'foreign', 'after']
     assert rows[1]['api_content'] == ' exact tail '
-    assert rows[1]['display_metadata'] == {'_accepted_input_id': 'delivery'}
+    assert rows[1]['display_metadata'] == {'authorship': typed(), '_accepted_input_id': 'delivery'}
     assert store.get_compression_lineage('child') == ['owned', 'child']
     assert get_session(holder, 'child')['system_prompt'] == 'prefix'
 

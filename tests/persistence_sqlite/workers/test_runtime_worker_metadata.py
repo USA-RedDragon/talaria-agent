@@ -12,6 +12,7 @@ from persistence.sqlite.conversation._store.messages import (
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
 from persistence.sqlite.conversation._store.titles import get_next_title_in_lineage
 from persistence.sqlite.workers._receipt import mutate_worker_execution
+from session_rules.authorship import typed
 from tests.persistence_sqlite.workers._runtime_worker import setup_store
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
@@ -150,10 +151,10 @@ def test_a_row_rewrite_merges_display_metadata_through_the_worker_like_direct(wo
     create_session(holder, 'direct', 'cli')
     stored = {}
     for sid, rewrite in (('direct', lambda *a: set_user_message_content(holder, *a)), ('owned', store.set_user_message_content)):
-        row_id = append_message(holder, sid, 'user', 'look', display_metadata={'typed_ask': 'old', 'keep': 1})
+        row_id = append_message(holder, sid, 'user', 'look', display_metadata={'authorship': typed(), 'typed_ask': 'old', 'keep': 1})
         set_message_reaction(holder, sid, row_id, '👍')
         assert rewrite(sid, row_id, 'look', {'typed_ask': None, 'withheld_prompt': 'x'}) == 1
         meta = get_messages_as_conversation(holder, sid)[-1]['display_metadata']
         stored[sid] = {k: v for k, v in meta.items() if k != REACTIONS_METADATA_KEY}
         assert [r['emoji'] for r in meta[REACTIONS_METADATA_KEY]] == ['👍']
-    assert stored['owned'] == stored['direct'] == {'keep': 1, 'withheld_prompt': 'x'}
+    assert stored['owned'] == stored['direct'] == {'authorship': typed(), 'keep': 1, 'withheld_prompt': 'x'}
