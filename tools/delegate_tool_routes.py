@@ -297,7 +297,8 @@ def _undeclared_error(provider: DelegationProvider, index: int, names: list[str]
 
 
 def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
-               task: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+               task: Mapping[str, Any], config: Mapping[str, Any], *, session_id: str = "",
+               diagnostic: bool = False) -> dict[str, Any]:
     undeclared = sorted(name for name, value in task.items()
                         if value is not None and name not in declared and name not in RESERVED_TASK_PARAMETERS)
     if undeclared:
@@ -308,6 +309,10 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         if error:
             raise DelegationRouteError(error)
     payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index, **params}
+    if session_id:
+        payload["session_id"] = session_id
+    if diagnostic:
+        payload["diagnostic"] = True
     try:
         return _clean_route(provider.name, provider.route_task(payload, config))
     except DelegationRouteError as exc:
@@ -334,7 +339,7 @@ def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: Tas
                              f"not see this chat")
 
 
-def _runnable_options(provider, declared, config, parent_agent, cache, failed_provider, index):
+def _runnable_options(provider, declared, config, parent_agent, cache, failed_provider, index, session_id):
     """Check the backend's current choices, not a static list of provider names.
 
     A pin can map every option to the same failed route; a backend can also refuse a
@@ -345,7 +350,8 @@ def _runnable_options(provider, declared, config, parent_agent, cache, failed_pr
         if not isinstance(option, str):
             continue
         try:
-            candidate = _route_one(provider, declared, index, {"option": option}, config)
+            candidate = _route_one(provider, declared, index, {"option": option}, config,
+                                   session_id=session_id, diagnostic=True)
             candidate = follow_parent_claude(candidate, provider.name, config, parent_agent)
             if candidate.get("provider") == failed_provider or candidate.get("label", option) != option:
                 continue
@@ -376,9 +382,17 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
     declared = _declared_parameters(provider, config)
     cache: dict[str, TaskRoute] = {}
     routes: list[TaskRoute] = []
+    # The note uses the agent's own session, not the worker's ambient session.
+    # Nested delegates inherit the root conversation at construction.
+    session_id = getattr(parent_agent, "_inherited_conversation_id", None)
+    if not isinstance(session_id, str) or not session_id:
+        session_id = getattr(parent_agent, "session_id", None)
+    if not isinstance(session_id, str):
+        session_id = ""
     for i, task in enumerate(task_list):
+        route = {}
         try:
-            route = _route_one(provider, declared, i, task, config)
+            route = _route_one(provider, declared, i, task, config, session_id=session_id)
             route = follow_parent_claude(route, provider.name, config, parent_agent)
             _check_backend_effort(i, route, config)
             request = {name: task[name] for name in declared if task.get(name) is not None}
@@ -389,7 +403,10 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
             from hermes_cli.auth import is_rate_limited_auth_error
             message = str(exc)
             if is_rate_limited_auth_error(exc.__cause__) and "option" in declared:
-                choices = _runnable_options(provider, declared, config, parent_agent, cache, exc.__cause__.provider, i)
+                choices = _runnable_options(provider, declared, config, parent_agent, cache, exc.__cause__.provider,
+                                            i, session_id)
+                if pin := route.get("pinned_option"):
+                    message += f" Alternatives were not used because this chat is pinned to {pin}."
                 message += f" Runnable routes: {', '.join(choices) or 'none'}."
             routes.append(TaskRoute({}, {}, backend=provider.name, error=message))
     return routes, None

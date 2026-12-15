@@ -303,25 +303,39 @@ def test_delegation_quota_error_only_lists_runnable_options(tmp_path, monkeypatc
             return {"option": {"enum": ["astra", "working", "blocked", "broken"]}}
 
         def route_task(self, task, config):
-            option = "astra" if pinned else task["option"]
+            pin = pinned and task.get("session_id") == "chat" and not task.get("diagnostic")
+            option = "astra" if pin else task.get("option")
+            if not option:
+                return {}  # losing the chat identity silently inherits the parent's model
             if option == "astra":
-                return {"label": option, "provider": "openai-codex", "model": "gpt-6.3-astra"}
+                return {"label": option, "provider": "openai-codex", "model": "gpt-6.3-astra",
+                        **({"pinned_option": option, "fallback_providers": []} if pin else {})}
             if option == "blocked":
                 raise routes.DelegationRouteError("disabled")
             return {"label": option, "model": "test", "api_key": "test", "base_url": "http://localhost:9/v1",
                     "reasoning_effort": "typo" if option == "broken" else None}
 
     monkeypatch.setattr(routes, "_active_provider", lambda config: Routes())
-    for _ in range(2):
-        result, error = routes.resolve_task_routes([{"option": "astra", "goal": "test"}], {}, None)
+    parent = SimpleNamespace(session_id="chat")
+    task = {"goal": "test", "session_id": "spoofed", "diagnostic": True} if pinned else {"option": "astra"}
+    cfg = {"fallback_providers": [{"provider": "other"}]}
+    for request in ([{"goal": "test"}, task] if pinned else [task, task]):
+        result, error = routes.resolve_task_routes([request], cfg, parent)
         assert not error
         message = result[0].error
-        assert "quota exhausted" in message and "Credentials are still valid." in message
+        assert message and "quota exhausted" in message and "Credentials are still valid." in message
         assert f"resets {expected}" in message
         assert "API key" not in message and "delegation.base_url" not in message and "openrouter" not in message
-        assert message.endswith("Runnable routes: none." if pinned else "Runnable routes: working.")
+        assert message.endswith("Runnable routes: working.")
+        assert ("not used because this chat is pinned to astra" in message) is pinned
     assert len(calls) == 1
     assert auth_codex._codex_pool_rate_limit_status()
+    if pinned:
+        clear_codex_pool_quota_cooldowns()
+        result, error = routes.resolve_task_routes([{"goal": "test"}], cfg, parent)
+        assert not error and not result[0].error
+        assert result[0].label == "astra" and result[0].creds["model"] == "gpt-6.3-astra"
+        assert result[0].routing_cfg["fallback_providers"] == []
 
 
 @pytest.mark.parametrize("via_delegation", [True, False])
