@@ -30,3 +30,18 @@ def test_load_config_sees_replacement_with_pinned_mtime_and_size(tmp_path):
         assert config_mod._load_config_impl(want_deepcopy=False) is first  # unchanged file: cache hit
         _replace_pinning_mtime(cfg, "model:\n  default: bbbb-route\n")
         assert config_mod.load_config()["model"]["default"] == "bbbb-route"
+
+
+def test_missing_config_is_cached_until_created_or_recreated(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    path = tmp_path / 'config.yaml'
+    with patch.object(config_mod, 'ensure_hermes_home', wraps=config_mod.ensure_hermes_home) as ensure:
+        first = config_mod.load_config_readonly()
+        assert config_mod.load_config_readonly() is first
+        assert ensure.call_count == 1
+        path.write_text('model: {default: new-route}\n')
+        assert config_mod.load_config_readonly()['model']['default'] == 'new-route'
+        path.unlink()
+        missing = config_mod.load_config_readonly()
+        assert missing['model'] == first['model']
+        assert config_mod.load_config_readonly() is missing

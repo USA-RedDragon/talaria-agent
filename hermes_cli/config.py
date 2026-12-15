@@ -2008,7 +2008,7 @@ def apply_terminal_config_to_env(
 def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]], Optional[tuple[Any, ...]]]:
     """Return ``(user_sig, cache_sig)`` for ``_LOAD_CONFIG_CACHE`` (racy-clean guarded, see ``config_cache_version``).
     The managed config file's signature is folded in (zeros = none) so editing it invalidates
-    the merged result. ``cache_sig`` is None only when neither file exists (nothing to cache on)."""
+    the merged result. Cache defaults too, but never outlive a removed profile home."""
     try:
         user_sig: Optional[tuple[Any, ...]] = config_cache_version(config_path)
     except FileNotFoundError:
@@ -2019,7 +2019,12 @@ def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]]
     except OSError:
         managed_sig = (0, 0, 0, 0, "")
     if user_sig is None and managed_sig == (0, 0, 0, 0, ""):
-        return None, None
+        # A missing file has a stable signature until the first write. Do not bypass
+        # ensure_hermes_home after removal or for a tombstoned named profile.
+        from hermes_constants import assert_named_profile_home_live
+        assert_named_profile_home_live(config_path.parent)
+        if not config_path.parent.is_dir():
+            return None, None
     return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
 
 
