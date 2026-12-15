@@ -808,7 +808,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
     key, me = chat_key(agent), creator_id(agent)
     run = agent_run(agent)
     if run is None:
-        return {"ok": False, "error": "no backend to delete on", "deleted": [], "refused": {}, "unknown": []}
+        return {"ok": False, "error": "no backend to delete on", "deleted": [], "methods": {}, "refused": {}, "unknown": []}
     home, home_error = _home_probe(run)
     if home:
         remember_home(key, home)
@@ -827,6 +827,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
 
     settle_gone(agent, run)
     deleted: list[str] = []
+    methods: dict[str, str] = {}
     already_gone: list[str] = []
     refused: dict[str, str] = {}
     unknown: list[str] = []
@@ -900,11 +901,12 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 continue
             try:
                 if p.startswith(VOLUME_PREFIX):
+                    method = "docker volume rm"
                     code, out = run(f"docker volume rm -- {_q(p[len(VOLUME_PREFIX):])} >/dev/null 2>&1 "
                                     f"|| ! docker volume inspect -- {_q(p[len(VOLUME_PREFIX):])} >/dev/null 2>&1; "
                                     "echo GONE")
                 else:
-                    code, out = _delete_path(run, key, p)
+                    code, out, method = _delete_path(run, key, p)
             except Exception as exc:
                 refused[p] = str(exc) if isinstance(exc, DeviceRefused) else f"the delete failed: {exc}"
                 None if inside else _keep_refused(e, refused[p], me, data, now=time.time())
@@ -920,10 +922,11 @@ def delete(agent: Any, paths: list[str]) -> dict:
             _forget_inner(data, p)
             changed = True
             deleted.append(p)
+            methods[p] = method
         if deleted or changed:
             _save(key, data)
     out = {"ok": bool(deleted or already_gone) and not refused and not unknown, "deleted": deleted,
-           "refused": refused, "unknown": unknown}
+           "methods": methods, "refused": refused, "unknown": unknown}
     if already_gone:
         out["already_gone"] = already_gone
     return out
@@ -948,11 +951,12 @@ def _device_remove(session: str, path: str) -> Optional[bool]:
         raise DeviceRefused(f"the device refused the delete: {exc.message}"[:300]) from exc
 
 
-def _delete_path(run: Run, session: str, path: str) -> tuple[int, str]:
-    """The exit code and output of removing ``path``: through the device when it can, else with ``rm`` by a command."""
+def _delete_path(run: Run, session: str, path: str) -> tuple[int, str, str]:
+    """The exit code, output and method of removing ``path``: through the device when it can, else with ``rm`` by a command."""
     if _device_remove(session, path):
-        return 0, "GONE"
-    return run(f"set -- {_q(path)}; " + _DELETE_SCRIPT)
+        return 0, "GONE", "file_remove"
+    code, out = run(f"set -- {_q(path)}; " + _DELETE_SCRIPT)
+    return code, out, "rm"
 
 
 def _owned_roots(agent: Any, home: str) -> dict:

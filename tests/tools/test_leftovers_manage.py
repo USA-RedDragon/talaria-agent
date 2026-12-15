@@ -414,6 +414,7 @@ def test_delete_uses_the_devices_own_remove_when_no_command_can_start(home, monk
     monkeypatch.setattr(cp, "agent_run", lambda _agent: no_commands)
     out = tool(agent, "delete", [str(d)])
     assert out["deleted"] == [str(d)], out
+    assert out["methods"] == {str(d): "file_remove"}
     assert asked == [("chat-1", str(d))]
     assert not d.exists()
 
@@ -427,6 +428,7 @@ def test_a_device_that_cannot_remove_by_itself_falls_back_to_the_command(home, m
     monkeypatch.setitem(sys.modules, "hermes_device_core", types.SimpleNamespace(remove_for_session=lambda *_a: None))
     out = tool(agent, "delete", [str(d)])
     assert out["deleted"] == [str(d)], out
+    assert out["methods"] == {str(d): "rm"}
     assert not d.exists()
 
 
@@ -446,5 +448,6 @@ def test_a_device_refusing_the_remove_keeps_the_entry_with_its_reason(home, monk
     monkeypatch.setitem(sys.modules, "hermes_device_core", types.SimpleNamespace(remove_for_session=refuse, BindError=BindError))
     out = tool(agent, "delete", [str(d)])
     assert out["deleted"] == []
+    assert out["methods"] == {}
     assert "home folder" in out["refused"][str(d)], out
     assert d.exists()
