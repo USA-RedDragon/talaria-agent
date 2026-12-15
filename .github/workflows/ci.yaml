@@ -69,7 +69,8 @@ jobs:
         run: uv sync --locked --python 3.14 --extra all --extra anthropic --group dev --group test
 
       # The test files the Talaria commits add or change, and the upstream tests of the code they
-      # touch (.github/talaria-tests.txt). Each file runs in its own pytest process.
+      # touch (.github/talaria-tests.txt), plus all of tests/persistence_sqlite.
+      # Each file runs in its own pytest process.
       - name: Tests
         env:
           WORKERS: "4"

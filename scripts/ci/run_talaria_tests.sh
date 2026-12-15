@@ -3,7 +3,7 @@
 #
 #   scripts/ci/run_talaria_tests.sh [shard/shards]
 #
-# The list is .github/talaria-tests.txt. A file that fails and is named in
+# The list is .github/talaria-tests.txt plus all SQLite tests. A file that fails and is named in
 # .github/known-failures.txt (it fails on upstream's own tree too) is reported but does not fail the
 # run. WORKERS is the number of parallel processes (default: the CPUs); FILE_TIMEOUT is seconds per file.
 set -uo pipefail
@@ -30,8 +30,12 @@ run_one() {
 export -f run_one
 export python out
 
-grep -v '^#' .github/talaria-tests.txt | awk -v i="$index" -v n="$count" 'NR % n == i % n' |
-  xargs -P "${WORKERS:-$(nproc)}" -I{} bash -c 'run_one {}' >"$out/summary"
+# A schema migration affects every store. Discover the whole SQLite suite on each
+# checkout; deduplicate before sharding, including files already in the curated list.
+git ls-files -- ':(glob)tests/persistence_sqlite/**/test_*.py' ':(glob)tests/persistence_sqlite/**/*_test.py' >"$out/sqlite" || exit 1
+[[ -s "$out/sqlite" ]] || { echo 'No SQLite tests found' >&2; exit 1; }
+awk -v i="$index" -v n="$count" '!/^#/ && NF && !seen[$0]++ && ++file % n == i % n' .github/talaria-tests.txt "$out/sqlite" |
+  xargs -P "${WORKERS:-$(nproc)}" -I{} bash -c 'run_one {}' >"$out/summary" || exit 1
 
 # A file that failed under the load of the parallel run gets one more try on its own; a real failure
 # fails again.
