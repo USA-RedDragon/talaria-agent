@@ -984,6 +984,7 @@ tests/tools/approval_automode/test_judge_checkpoints.py
 tests/tools/approval_automode/test_llama_slot_sim.py
 tests/tools/test_always_approval_keeps_managed_config.py
 tests/tools/test_approval.py
+tests/tools/test_approval_applescript_documents.py
 tests/tools/test_approval_denied_ask.py
 tests/tools/test_approval_cancelled_attribution.py
 tests/tools/test_approval_denial_guidance.py
@@ -1002,6 +1003,9 @@ tests/tools/test_approval_own_provenance.py
 tests/tools/test_approval_plugin_hooks.py
 tests/tools/test_approval_provenance.py
 tests/tools/test_approval_revoke_listeners.py
+tests/tools/test_approval_scan_budget_prompt.py
+tests/tools/test_approval_scan_fallback_coverage.py
+tests/tools/test_approval_scan_incomplete_human_only.py
 tests/tools/test_approval_scope_enforced.py
 tests/tools/test_approval_timeout_is_retryable.py
 tests/tools/test_approval_unattended_presence.py
