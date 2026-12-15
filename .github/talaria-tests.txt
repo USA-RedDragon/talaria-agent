@@ -2,6 +2,9 @@
 # One path per line; see FORK.md
 tests/tools/test_delegate_finish_races_shutdown.py
 tests/hermes_cli/test_auth_codex_quota_probe.py
+tests/hermes_cli/test_config_cache_signature.py
+tests/gateway/test_reasoning_egress.py
+tests/tools/test_approval_source_operations.py
 tests/acp_adapter/test_catalog_read_only.py
 tests/acp_adapter/test_failed_turn_closure.py
 tests/acp_adapter/test_failed_turn_keeps_message.py
