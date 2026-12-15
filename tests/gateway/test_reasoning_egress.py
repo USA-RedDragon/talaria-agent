@@ -64,6 +64,52 @@ async def test_legacy_reads_and_replay(tmp_path, monkeypatch):
     assert replay['codex_reasoning_items'][0]['encrypted_content'] == 'sealed'
 
 
+async def _check_pool_snapshot(tmp_path, monkeypatch):
+    db, connection = await _native(tmp_path, monkeypatch)
+    sid = 'legacy-pool'
+    # Positive control at the actual persisted offsets. No registered values are
+    # needed at read time: a restart may have lost the old in-memory registry.
+    vault.clear_vault_redaction_values()
+    stored = conversation(db, sid)[-1]
+    detail = stored['reasoning_details'][0]
+    assert detail['messages'][0]['content'][1]['text'] == detail['projection']['content'] == TEXT
+    assert EXACT not in stored['content'] and SHAPE not in stored['content']
+    for method, params in [('session.resume', {'display_projection': True}),
+                           ('session.resume', {'tail_rows': 1}), ('session.history', {}),
+                           ('session.transcript', {}), ('session.export', {'format': 'json'})]:
+        reply = await connection.dispatch({'id': 1, 'method': method, 'params': {'session_id': sid, **params}})
+        assert 'result' in reply, reply
+        result = reply['result']
+        if method == 'session.export':
+            result = json.loads(result['content'])
+        assert stored['content'] in json.dumps(result, ensure_ascii=False), method
+        assert not any(value in json.dumps(result) for value in (EXACT, SHAPE, 'signed-by-provider')), method
+    assert conversation(db, sid)[-1]['reasoning_details'] == [NATIVE]
+
+
+@pytest.mark.asyncio
+async def test_t104_pool_row_after_restart(tmp_path, monkeypatch):
+    from agent import chat_completion_helpers as helpers
+    from persistence_assembly import open_persistence, profile_scope
+
+    # Freeze the t104 writer's treatment of this opaque carrier: mask the two
+    # plain mirrors and pass the entire native record through, unchanged.
+    def t104_mask(row):
+        for key in ('reasoning', 'reasoning_content'):
+            row[key] = redact_assistant_reply(row[key])
+
+    with monkeypatch.context() as writer:
+        writer.setenv('HERMES_HOME', str(tmp_path))
+        vault.register_vault_redaction_value(EXACT)
+        writer.setattr(helpers, 'redact_reasoning_fields', t104_mask)
+        row = build_assistant_message(_Agent(), _Msg(content=TEXT, reasoning=TEXT, reasoning_details=[NATIVE]), 'stop')
+        with open_persistence(profile_scope(home=tmp_path)) as db:
+            seed_session(db, 'legacy-pool', 'tui', model='claude-sonnet-5-5')
+            seed_messages(db, 'legacy-pool', {'role': 'user', 'content': 'question'}, row)
+            db.sessions.end('legacy-pool', 'tui_shutdown')
+    await _check_pool_snapshot(tmp_path, monkeypatch)
+
+
 def test_rewritten_projection_not_persisted():
     msg = build_assistant_message(_Agent(), _Msg(content=TEXT, reasoning=TEXT, reasoning_details=[NATIVE]), 'stop')
     assert msg['content'] == redact_assistant_reply(TEXT)
