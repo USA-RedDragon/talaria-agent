@@ -92,8 +92,8 @@ def test_smart_approval_never_decides_an_unread_command(command, gate, monkeypat
     result = check_all_command_guards(command, "local", approval_callback=callback)
     assert result["approved"] is False and not result.get("smart_approved")
     guardian.assert_not_called()
-    callback.assert_called_once()  # the human prompt, once/deny only
-    assert callback.call_args.kwargs.get("allow_session") is False
+    callback.assert_called_once()
+    assert callback.call_args.kwargs == {"allow_permanent": True}  # session is on by default
 
 
 def test_smart_approval_still_decides_an_ordinary_dangerous_command(gate, monkeypatch):

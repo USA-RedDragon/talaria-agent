@@ -1,7 +1,7 @@
 """What the budget-trip fallback must still refuse, and the scan-incomplete key no grant can cover.
 
 When benign padding runs the hardline scan out of budget, ``_hardline_fallback`` is the only
-thing between a later hardline verb and a human-only once/deny prompt. Spellings glued to a quote,
+thing between a later hardline verb and a human-only exact-command prompt. Spellings glued to a quote,
 to ``${...}`` or to ``$'...'`` must refuse there as they do in the full scan. Command strings are
 only passed to the detectors, never run.
 """
@@ -87,7 +87,7 @@ def test_a_stored_scan_incomplete_key_never_pre_approves(store, guard, gate):
     result = guard(GREP_500, "local", approval_callback=callback)
     assert result["approved"] is False
     callback.assert_called_once()  # a person was asked
-    assert callback.call_args.kwargs.get("allow_session") is False
+    assert callback.call_args.kwargs == {"allow_permanent": True}  # session is on by default
 
 
 def test_a_fallback_refusal_says_where_it_came_from_and_how_to_recover(gate):
@@ -113,4 +113,4 @@ def test_smart_approval_never_decides_a_scan_incomplete_finding(gate, monkeypatc
     assert result["approved"] is False and not result.get("smart_approved")
     guardian.assert_not_called()
     callback.assert_called_once()
-    assert callback.call_args.kwargs.get("allow_session") is False
+    assert callback.call_args.kwargs == {"allow_permanent": True}  # session is on by default

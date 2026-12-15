@@ -2,8 +2,8 @@
 
 Hardline refusals stay for the real limits (size, segment count, real ``$(`` nesting) and for any
 hardline rule, whether the full scan reached it or only the linear fallback did (see
-test_approval_scan_incomplete_human_only.py). An approval for an unread command covers that one
-run only: a session or always grant would wave every later unread command through.
+test_approval_scan_incomplete_human_only.py). Session and always grants cover only the exact
+command, never the general scan-incomplete finding.
 """
 from unittest.mock import MagicMock
 
@@ -53,23 +53,32 @@ def test_a_long_script_that_runs_out_of_scan_budget_still_prompts_for_its_danger
     callback.assert_called_once()
     _command, description = callback.call_args.args
     assert "recursive delete" in description and _SCAN_INCOMPLETE_DESCRIPTION in description
-    # Once or deny only: the prompt offers no scope that would remember an unread command.
-    assert callback.call_args.kwargs.get("allow_session") is False
-    assert callback.call_args.kwargs.get("allow_permanent") is False
+    # CLI callbacks receive allow_session only when it differs from the default (True).
+    assert callback.call_args.kwargs == {"allow_permanent": True}
 
 
-def test_an_unread_command_is_approved_one_run_at_a_time(manual_cli):
+@pytest.mark.parametrize("choice", ["once", "session", "always"])
+def test_an_unread_command_grant_never_covers_a_different_command(manual_cli, choice):
     command = "\n".join([*BEAR_800, "rm -rf build/"])
     # A grant for the dangerous line found in the read part does not cover the unread rest.
     approval.approve_session(SESSION, "recursive delete")
-    callback = MagicMock(return_value="session")
+    callback = MagicMock(return_value=choice)
     assert check_all_command_guards(command, "local", approval_callback=callback)["approved"] is True
     callback.assert_called_once()
-    # Even a "session" answer persists nothing: the same command asks again.
     assert not approval.is_approved(SESSION, _SCAN_INCOMPLETE_DESCRIPTION)
+    key = approval.override_key(command)
+    assert approval.is_approved(SESSION, key) is (choice != "once")
+    assert approval._is_permanently_approved(key) is (choice == "always")
     again = MagicMock(return_value="deny")
-    assert check_all_command_guards(command, "local", approval_callback=again)["approved"] is False
-    again.assert_called_once()
+    assert check_all_command_guards(command, "local", approval_callback=again)["approved"] is (choice != "once")
+    if choice == "once":
+        again.assert_called_once()
+    else:
+        again.assert_not_called()
+    changed = MagicMock(return_value="deny")
+    other = command.replace("rm -rf build/", "rm -rf dist/")
+    assert check_all_command_guards(other, "local", approval_callback=changed)["approved"] is False
+    changed.assert_called_once()
 
 
 @pytest.mark.parametrize("command", [TEKNIUM_175, GREP_500], ids=["teknium-175-lines", "grep-500"])
