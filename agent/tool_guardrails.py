@@ -1,6 +1,6 @@
-"""Pure tool-call loop guardrail primitives.
+"""Tool-call loop guardrail primitives.
 
-The controller is side-effect free: it tracks per-turn tool-call observations
+The controller tracks per-turn tool-call observations and measured progress
 and returns decisions. Runtime code decides whether a decision becomes warning
 guidance, a synthetic tool result, or a controlled turn halt.
 """
@@ -10,8 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Mapping
 
 from utils import safe_json_loads
 from agent.tool_result_classification import (
@@ -49,14 +49,6 @@ FAILURE_TOLERANT_TOOL_NAMES = frozenset({
     "terminal", "execute_code", "process_manage", "process", "browser_navigate", "web_extract",
 })
 
-# A successful call to one of these marks progress for every failing signature still counted
-# this turn: the next retry is a new experiment (edit -> re-run), not a replay.
-PROGRESS_RESET_TOOL_NAMES = frozenset({
-    "write_file", "patch", "terminal", "execute_code", "browser_click", "browser_type", "browser_press",
-    "browser_navigate", "process_manage", "process", "delegate_task", "send_message", "cronjob",
-    "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
-})
-
 _BOOL_FIELDS = ("warnings_enabled", "hard_stop_enabled", "non_interactive_hard_stop_enabled")
 # Threshold field -> (nested section, nested key). The flat legacy key is the field name itself.
 _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
@@ -67,9 +59,6 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
     "same_tool_failure_halt_after": ("hard_stop_after", "same_tool_failure"),
     "no_progress_block_after": ("hard_stop_after", "idempotent_no_progress"),
 }
-
-# Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
-_DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
 
 # Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
 # api_server has a live client) doing real edit -> re-run work keep the warn-only default.
@@ -89,20 +78,6 @@ def _is_non_interactive_platform(platform: str | None) -> bool:
 
 
 @dataclass(frozen=True)
-class LoopCapConfig:
-    """Web searches per turn, regardless of ``hard_stop_enabled``; 0 disables the cap."""
-
-    max_web_searches: int = _DEFAULT_MAX_WEB_SEARCHES_PER_TURN
-
-    @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> LoopCapConfig:
-        """Build config from the ``tool_loop_guardrails.loop_caps`` section."""
-        if not isinstance(data, Mapping):
-            return cls()
-        return cls(**{f.name: _int_at_least(data.get(f.name), f.default, 0) for f in fields(cls)})
-
-
-@dataclass(frozen=True)
 class ToolCallGuardrailConfig:
     """Thresholds for per-turn tool-call loop detection. Warnings never prevent execution; hard
     stops are opt-in on interactive platforms, default on for unattended gateway/cron platforms."""
@@ -117,7 +92,6 @@ class ToolCallGuardrailConfig:
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
-    loop_caps: LoopCapConfig = field(default_factory=LoopCapConfig)
 
     @classmethod
     def from_mapping(
@@ -137,7 +111,7 @@ class ToolCallGuardrailConfig:
             return _int_at_least(nested, getattr(d, name), 1)
 
         thresholds = {name: threshold(name, *src) for name, src in _THRESHOLD_SOURCES.items()}
-        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds)
+        return cls(**flags, **thresholds)
 
 
 @dataclass(frozen=True)
@@ -265,10 +239,6 @@ _DECISION_MESSAGES: dict[str, str] = {
         "arguments and identical results has run {count} times. Repeating the batch unchanged is not "
         "progress; use the results already provided or change strategy."
     ),
-    "loop_web_search_cap": (
-        "Blocked web_search: this turn has already made {cap} web searches, the per-turn limit. "
-        "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
-    ),
 }
 
 _IDENTICAL_CALL_NOTICE = (
@@ -296,17 +266,14 @@ class ToolCallGuardrailController:
     def reset_for_turn(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
-        # signature -> a mutating call succeeded since its last failure
-        self._progress_since_failure: dict[ToolCallSignature, bool] = {}
-        self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
+        self.progress_reader: Callable[[], bool] | None = None
         self._halt_decision: ToolGuardrailDecision | None = None
-        # Identical-call streak: CONSECUTIVE identical (tool, args, result) calls; any different call or
-        # result resets it, so re-reads after edits and varied polling are never flagged.
-        # Identical-call loop-breaker state (agent.stall_guards): tracks the CONSECUTIVE streak of identical
-        # (tool, canonical args) calls whose results were also identical. Per-turn, like everything else
-        # here. NOTE: open PR #85352 (patrykkopycinski) tracks no-progress loops ACROSS turns via a
-        # detection window — a different mechanism from this per-turn consecutive streak. Coordinate future
-        # work there.
+        self._persisted_result_paths: dict[str, str] = {}
+        self._last_results: dict[ToolCallSignature, str] = {}
+        self._reset_result_guards()
+
+    def _reset_result_guards(self) -> None:
+        self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._identical_streak_sig: ToolCallSignature | None = None
         self._identical_streak_result_hash: str = ""
         self._identical_streak_count: int = 0
@@ -315,9 +282,23 @@ class ToolCallGuardrailController:
         # (signature, result_hash, repeatable) for every observed call this turn, so a repeating
         # multi-call cycle (A,B,A,B,...) is caught even though it resets the consecutive streak above.
         self._call_history: deque[tuple[ToolCallSignature, str, bool]] = deque(maxlen=_STALL_GUARD_CYCLE_HISTORY)
-        # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
-        self._persisted_result_paths: dict[str, str] = {}
-        self._turn_web_search_count = 0
+
+    def _check_progress(self, *, wrote: bool = False) -> None:
+        if (self.progress_reader and self.progress_reader()) or wrote:
+            self._exact_failure_counts.clear()
+            self._same_tool_failure_counts.clear()
+            self._last_results.clear()
+            self._reset_result_guards()
+
+    def _track_result(self, signature: ToolCallSignature, result: str) -> str:
+        # Compare like with like: A and B having different outputs is not
+        # progress. A changing between laps resets even B's read counter,
+        # but must not forgive repeated failures with varying error details.
+        digest = _result_hash(result, signature.tool_name)
+        if signature in self._last_results and self._last_results[signature] != digest:
+            self._reset_result_guards()
+        self._last_results[signature] = digest
+        return digest
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -340,17 +321,14 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        # Search cap applies regardless of hard_stop_enabled. Delegation is bounded by
-        # live concurrency, never by how many children a turn has already launched.
-        if tool_name == "web_search":
-            cap = self.config.loop_caps.max_web_searches
-            if cap and self._turn_web_search_count >= cap:
-                return self._decide("block", "loop_web_search_cap", tool_name, self._turn_web_search_count, signature, cap=cap)
-            self._turn_web_search_count += 1
         if not self.config.hard_stop_enabled:
             return allow
-        # A mutation since this call last failed makes the retry a new experiment.
-        exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
+        # A job or child may have moved since the last result. Sample before a
+        # prospective refusal too, not just when results arrive.
+        if (self._exact_failure_counts.get(signature, 0) >= self.config.exact_failure_block_after
+                or self._no_progress.get(signature, ("", 0))[1] >= self.config.no_progress_block_after):
+            self._check_progress()
+        exact_count = self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
             return self._decide("block", "repeated_exact_failure_block", tool_name, exact_count, signature)
         record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
@@ -367,12 +345,10 @@ class ToolCallGuardrailController:
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
         warnings = self.config.warnings_enabled
+        self._check_progress(wrote=not failed and file_mutation_result_landed(tool_name, result))
+        result_hash = self._track_result(signature, result) if isinstance(result, str) else ""
 
         if failed:
-            # An identical failing call is only a REPLAY if nothing landed in between;
-            # a mutation since the last identical failure restarts the exact-args streak.
-            if self._progress_since_failure.pop(signature, False):
-                self._exact_failure_counts.pop(signature, None)
             # A throttled call retried after its cooldown is the correct move, not a replay:
             # keep it out of the exact-args streak and never give it that streak's "stop retrying
             # unchanged" warning, even after earlier ordinary failures with the same args.
@@ -412,16 +388,10 @@ class ToolCallGuardrailController:
 
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_counts.pop(tool_name, None)
-        # A successful mutation is progress for every failing signature still counted
-        # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
-        if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
-            self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
-            self._same_tool_failure_counts.clear()
         if not self._is_idempotent(tool_name):
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        result_hash = _result_hash(result, tool_name)
         previous = self._no_progress.get(signature)
         repeat_count = previous[1] + 1 if previous is not None and previous[0] == result_hash else 1
         self._no_progress[signature] = (result_hash, repeat_count)
@@ -445,7 +415,7 @@ class ToolCallGuardrailController:
         """
         is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
-        result_hash = _result_hash(result, tool_name) if is_plain_str else ""
+        result_hash = self._track_result(signature, result) if is_plain_str else ""
 
         if is_plain_str and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
             self._identical_streak_count += 1
@@ -619,7 +589,7 @@ def _as_bool(value: Any, default: bool) -> bool:
 
 
 def _int_at_least(value: Any, default: int, minimum: int) -> int:
-    """junk/None/below-minimum fall back to default (caps use minimum 0 so 0 = disabled)."""
+    """junk/None/below-minimum fall back to default."""
     try:
         parsed = int(value)
     except (TypeError, ValueError):

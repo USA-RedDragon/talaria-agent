@@ -2356,26 +2356,22 @@ tool_loop_guardrails:
     exact_failure: 5
     same_tool_failure: 8
     idempotent_no_progress: 5
-  loop_caps:
-    max_web_searches: 50       # max web_search calls per turn (0 = unlimited)
-
 ```
 
 `hard_stop_enabled` explicitly enables hard stops on every platform. When it remains `false`, `non_interactive_hard_stop_enabled` still enables them for unattended gateway/cron-style platforms while preserving warning-only behavior for CLI, TUI, Desktop, ACP, subagents, and `api_server` runs (supervised task loops with a live parent or client). Set `non_interactive_hard_stop_enabled: false` to opt an unattended deployment out. See also [Docker / unattended deployments](docker.md).
 
 Hard stops are designed to catch **replays** — the same call, unchanged, with nothing happening in between — not legitimate iteration:
 
-- **Edit → re-run is never a loop.** Any successful mutating call (`write_file`, `patch`, a green `terminal`/`execute_code`, a browser action, a job/message/cron mutation) marks progress for every failing call still being counted. The next identical retry (re-running a red test after a fix, re-snapshotting after a click) starts a fresh streak instead of accumulating toward a block.
-- **Distinct red commands are diagnosis, not a loop.** For tools whose non-zero exit is ordinary output (`terminal`, `execute_code`, process pollers, `browser_exec`, `web_extract`) the `same_tool_failure` threshold only warns and never halts. Only an exact-args replay with no intervening change, or an identical-result streak, can stop them.
-- **A halt ends the turn, not the session.** The agent replies with which guardrail fired and why; replying "continue" resumes with fresh per-turn counters.
-
-### Per-turn runaway-loop caps
-
-`loop_caps.max_web_searches` limits `web_search` calls per turn even when `hard_stop_enabled` is false. Set it to `0` to disable the search cap.
+- **Progress resets all five guards**, even without a goal: a confirmed file write or newly tracked path, a completed plan step, a child starting or reporting, or a background job producing output or exiting. A successful command or click by itself doesn't count.
+- **Changed results reset the three result-based guards** (read-only repeats, consecutive identical calls, and identical cycles). Hermes compares the same tool and arguments across calls. A changing error alone doesn't reset either failure counter.
+- **A halt fails the turn, not the session.** A new turn starts with fresh counters.
+- **Distinct red commands are diagnosis, not a loop.** For `terminal`, `execute_code`, `process_manage`, `process`, `browser_navigate`, and `web_extract`, `same_tool_failure` only warns. Exact replays and unchanged results can still stop them.
 
 `delegation.max_concurrent_children` limits simultaneous children, not total spawns. Independent `delegate_task` failures do not accumulate toward `same_tool_failure`; unchanged replays still trigger loop detection.
 
 ### Runtime anti-stall guards
+
+A repeated batch of 2–4 calls also counts as a loop when every call repeats its arguments and result in order. The guard checks the last 64 calls, gives notice at three identical laps, and halts at `hard_stop_after.idempotent_no_progress` laps (default five) when hard stops are enabled. A batch made entirely of exempt pollers is ignored.
 
 Complementing the failure-based guardrails above, `agent.stall_guards` (default `true`) enables two conservative runtime guards against wasted turns. First, an **identical-call loop breaker**: when the same tool is called 3+ consecutive times with identical arguments *and* returns an identical result, a short one-line notice is appended to that tool result telling the model not to repeat the call — in warning-only sessions it never blocks the call, and legitimately-repeatable pollers (`process_manage`, `*_get_result`, `*_poll`) are exempt. When hard stops are active (explicit `hard_stop_enabled`, or an unattended gateway/cron platform), the same streak also becomes a hard stop once it reaches `hard_stop_after.idempotent_no_progress` consecutive identical calls — for **any** tool, not just the read-only ones the `idempotent_no_progress` guardrail tracks — so a model replaying the same successful `terminal` or `skill_view` call is halted instead of running out the iteration budget (`identical_call_streak_halt`). Second, a **continue-intent recovery**: when the model ends a turn with no tool calls but its short reply trails off announcing an action ("Let me now update the file…"), Hermes re-prompts it to act via the same bounded continuation mechanism used for intent-ack recovery (max 2 re-prompts per turn). Both are cache-safe (notices are added at result construction, never retroactively) and can be disabled together:
 

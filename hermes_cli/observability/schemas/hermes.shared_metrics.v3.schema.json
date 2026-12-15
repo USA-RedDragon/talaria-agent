@@ -2726,8 +2726,7 @@
                 "identical_cycle",
                 "iteration_budget",
                 "same_tool_failure",
-                "subagent_cap",
-                "web_search_cap"
+                "subagent_cap"
               ]
             },
             "model": {

@@ -146,7 +146,7 @@ def test_loop_guards_count_once_per_turn_per_signal_and_detector(direct_runtime,
         harness.record_guardrail_decision(agent, "warn", "same_tool_failure_warning")
     harness.record_guardrail_decision(agent, "halt", "same_tool_failure_halt")
     harness.record_guardrail_decision(agent, "warn", "identical_call_streak")
-    harness.record_guardrail_decision(agent, "block", "loop_web_search_cap")
+    harness.record_guardrail_decision(agent, "block", "repeated_exact_failure_block")
     harness.record_guardrail_decision(agent, "allow", "allow")  # not a guard verdict
     harness.finish_turn(agent, "max_iterations_reached(90/90)", "", interrupted=False, failed=False)
     agent._harness_metrics_turn = None  # next turn: the latch resets
@@ -156,7 +156,7 @@ def test_loop_guards_count_once_per_turn_per_signal_and_detector(direct_runtime,
     assert _rows(tmp_path, contract.LOOP_GUARD_METRIC, "provider", "model", "signal", "detector") == sorted([
         ("openrouter", "anthropic/claude-sonnet", "iteration_cap", "iteration_budget", 1),
         ("openrouter", "anthropic/claude-sonnet", "loop_detected", "same_tool_failure", 1),
-        ("openrouter", "anthropic/claude-sonnet", "loop_detected", "web_search_cap", 1),
+        ("openrouter", "anthropic/claude-sonnet", "loop_detected", "exact_failure", 1),
         ("openrouter", "anthropic/claude-sonnet", "repeated_tool_call", "identical_call_streak", 1),
         ("openrouter", "anthropic/claude-sonnet", "repeated_tool_call", "same_tool_failure", 2),
     ])

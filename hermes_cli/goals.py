@@ -1947,6 +1947,90 @@ class _GoalSuperseded(Exception):
     """Another writer replaced or cleared the goal this manager was judging."""
 
 
+def _verified_step_artifacts(session_id: str, plan: list[GoalStep]) -> dict[int, float]:
+    """Read-only proof for open steps. Blocking: run on a worker, not the event loop."""
+    from hermes_cli import goal_session_env
+
+    found: dict[int, float] = {}
+    with goal_session_env.session_scope(session_id):
+        for step in plan:
+            if not step.done_when or step.status == "done":
+                continue
+            try:
+                mtime = _artifact_mtime(step.done_when, session_id)
+            except Exception as exc:
+                logger.warning("goal %s: step %s artifact %s could not be read: %s", session_id, step.id,
+                               step.done_when, exc)
+                continue
+            if mtime is not None and mtime > (step.newer_than or step.created_at):
+                found[step.id] = mtime
+    return found
+
+
+@dataclass
+class TurnProgress:
+    """Guard-only cursor. Never consume or persist a goal's between-turn baseline."""
+
+    progress_mark: float = field(default_factory=time.time)
+    job_outputs: dict[str, list] = field(default_factory=dict)
+    deleg_seen: list[int] = field(default_factory=list)
+    steps_done_seen: int = 0
+
+    def advanced(self, session_id: str) -> bool:
+        """Read session data on a worker, including when a synchronous callback runs on a loop."""
+        from agent.runtime_session_store import call_off_event_loop
+
+        try:
+            return call_off_event_loop(self._sample, session_id)
+        except Exception:
+            logger.debug("guard progress unavailable for %s", session_id, exc_info=True)
+            return False
+
+    def _sample(self, session_id: str) -> bool:
+        goal = load_goal(session_id)
+        plan = goal.plan if goal and goal.status == "active" else []
+        # Results prove writes directly during execution; don't reread the transcript
+        # (it includes proposed tool calls that may not even have run yet).
+        obs = observe_session_progress(session_id, self, plan)
+        # Unlike the goal's empty-wait detector, a guard counts even a silent exit once.
+        return bool(obs["progressed"] or obs["empty"])
+
+
+def observe_session_progress(session_id: str, state: GoalState | TurnProgress, plan: list[GoalStep]) -> dict[str, Any]:
+    """Measure file, verified step, child and job deltas and advance only the caller's cursor."""
+    now = time.time()
+    since, facts, empty_waits = state.progress_mark, None, 0
+    if isinstance(state, GoalState):
+        since = since or state.created_at
+        facts = _turn_facts(session_id, since)
+        empty_waits = state.empty_waits
+    files = _chat_files_since(session_id, since) + (facts or {}).get("file_writes", 0)
+    done = sum(1 for s in plan if s.status == "done")
+    # Goal evaluation already checked and saved artifacts. The guard must not
+    # write back a stale goal when the user changes it during a device stat.
+    if isinstance(state, TurnProgress) and any(s.done_when and s.status != "done" for s in plan):
+        done += len(_verified_step_artifacts(session_id, plan))
+    steps = max(0, done - state.steps_done_seen)
+    every, finished = _delegation_counts(session_id)
+    seen = (state.deleg_seen + [0, 0])[:2]
+    delegations = max(0, every - seen[0]) + max(0, finished - seen[1])
+    printed, empty, snapshot = [], [], {}
+    for sid, job in _own_job_outputs(session_id).items():
+        out, exited = int(job.get("output_chars") or 0), job.get("status") == "exited"
+        before = state.job_outputs.get(sid) or [0, False]
+        snapshot[sid] = [out, exited]
+        if out > int(before[0] or 0):
+            printed.append(_job_label(job))
+        elif exited and not before[1]:
+            empty.append(_job_label(job))
+    state.progress_mark, state.job_outputs = now, snapshot
+    state.steps_done_seen, state.deleg_seen = done, [every, finished]
+    progressed = bool(files or steps or delegations or printed)
+    return {"progressed": progressed, "files": files, "steps": steps, "delegations": delegations,
+            "printed": printed, "empty": empty, "by_user": (facts or {}).get("by_user"),
+            "empty_waits": empty_waits}
+
+
 class GoalManager:
     """Per-session goal state + continuation decisions.
 
@@ -2357,21 +2441,7 @@ class GoalManager:
         if state is None or not any(s.done_when and s.status != "done" for s in state.plan):
             return False
         self._refresh_shared()
-        from hermes_cli import goal_session_env
-
-        found: dict[int, float] = {}
-        with goal_session_env.session_scope(self.session_id):
-            for step in state.plan:
-                if not step.done_when or step.status == "done":
-                    continue
-                try:
-                    mtime = _artifact_mtime(step.done_when, self.session_id)
-                except Exception as exc:
-                    logger.warning("goal %s: step %s artifact %s could not be read: %s", self.session_id, step.id,
-                                   step.done_when, exc)
-                    continue
-                if mtime is not None and mtime > (step.newer_than or step.created_at):
-                    found[step.id] = mtime
+        found = _verified_step_artifacts(self.session_id, state.plan)
         if not found:
             return False
 
@@ -2721,35 +2791,7 @@ class GoalManager:
         return None
 
     def _observe_progress(self, state: GoalState) -> dict[str, Any]:
-        """What changed since the last evaluation that the plan can see, from data only: files the chat wrote
-        (file tools in the transcript) or created (created-paths record), plan steps completed (step artifacts
-        are checked first), subagents started or reporting, and each of the chat's own jobs that printed output
-        or exited having printed nothing. Never the wording of a reply and never the mere fact of a tool call.
-        Records the new baseline on ``state``."""
-        since = state.progress_mark or state.created_at
-        now = time.time()
-        facts = _turn_facts(self.session_id, since)
-        files = _chat_files_since(self.session_id, since) + (facts or {}).get("file_writes", 0)
-        done = sum(1 for s in state.plan if s.status == "done")
-        steps = max(0, done - state.steps_done_seen)
-        every, finished = _delegation_counts(self.session_id)
-        seen = (state.deleg_seen + [0, 0])[:2]
-        delegations = max(0, every - seen[0]) + max(0, finished - seen[1])
-        printed, empty, snapshot = [], [], {}
-        for sid, job in _own_job_outputs(self.session_id).items():
-            out, exited = int(job.get("output_chars") or 0), job.get("status") == "exited"
-            before = state.job_outputs.get(sid) or [0, False]
-            snapshot[sid] = [out, exited]
-            if out > int(before[0] or 0):
-                printed.append(_job_label(job))
-            elif exited and not before[1]:
-                empty.append(_job_label(job))
-        state.progress_mark, state.job_outputs = now, snapshot
-        state.steps_done_seen, state.deleg_seen = done, [every, finished]
-        progressed = bool(files or steps or delegations or printed)
-        return {"progressed": progressed, "files": files, "steps": steps, "delegations": delegations,
-                "printed": printed, "empty": empty, "by_user": (facts or {}).get("by_user"),
-                "empty_waits": state.empty_waits}
+        return observe_session_progress(self.session_id, state, state.plan)
 
     def park_look(self) -> Optional[tuple[str, tuple, tuple, Optional[tuple[int, int]]]]:
         """One look at a goal parked on a job of the chat's own, for the gateway's watcher, between evaluations:

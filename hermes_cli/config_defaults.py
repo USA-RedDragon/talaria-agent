@@ -565,10 +565,6 @@ DEFAULT_CONFIG = {
         "hard_stop_after": {
             "exact_failure": 5, "same_tool_failure": 8, "idempotent_no_progress": 5
         },
-        # Web search ceiling resets every turn, even with hard stops off. 0 = unlimited.
-        "loop_caps": {
-            "max_web_searches": 50,   # web_search calls per turn
-        },
     },
 
     "compression": {

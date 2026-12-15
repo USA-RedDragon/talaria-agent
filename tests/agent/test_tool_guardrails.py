@@ -234,26 +234,6 @@ def test_identical_call_streak_never_halts_when_hard_stop_disabled_or_for_poller
     assert hard.halt_decision is None
 
 
-
-
-
-
-# ── Per-turn runaway-loop caps (Claude Code v2.1.212, Week 29) ──────────────
-
-from agent.tool_guardrails import LoopCapConfig
-
-
-
-
-
-
-def test_loop_cap_zero_disables_and_junk_falls_back():
-    # 0 is a legitimate "unlimited" value; negatives / junk fall back to default.
-    assert LoopCapConfig.from_mapping({"max_web_searches": 0}).max_web_searches == 0
-    assert LoopCapConfig.from_mapping({"max_web_searches": -5}).max_web_searches == LoopCapConfig().max_web_searches
-    assert LoopCapConfig.from_mapping({"max_web_searches": "nope"}) == LoopCapConfig()
-
-
 def test_cron_distinct_delegation_failures_do_not_trigger_loop_detection():
     ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({}, platform="cron"))
     for i in range(34):
@@ -273,39 +253,21 @@ def test_cron_identical_delegation_replay_still_stops():
     assert ctl.before_call("delegate_task", args).code == "repeated_exact_failure_block"
 
 
-def test_web_search_cap_blocks_after_limit_regardless_of_hard_stop():
-    # Loop caps fire even with hard_stop_enabled=False (the per-turn loop
-    # detector's flag). Each distinct query avoids the loop detector so we know
-    # the block came from the loop cap, not exact-failure repetition.
-    controller = ToolCallGuardrailController(
-        ToolCallGuardrailConfig(
-            hard_stop_enabled=False,
-            loop_caps=LoopCapConfig(max_web_searches=3),
-        )
-    )
-    for i in range(3):
-        assert controller.before_call("web_search", {"query": f"q{i}"}).action == "allow"
-    decision = controller.before_call("web_search", {"query": "q4"})
-    assert decision.action == "block"
-    assert decision.code == "loop_web_search_cap"
-    assert decision.should_halt is True
-
-
-
-
-
-
-
-
-
-
+@pytest.mark.parametrize("platform", ["cron", "cli"])
+def test_distinct_web_searches_have_no_turn_limit(platform):
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({}, platform=platform))
+    for i in range(80):
+        args = {"query": f"q{i}"}
+        assert ctl.before_call("web_search", args).allows_execution
+        ctl.after_call("web_search", args, "[]")
+        ctl.observe_call("web_search", args, "[]")
+        assert ctl.halt_decision is None
 
 
 # ── Legitimate flows must survive hard stops (Teknium, Sep 2026) ────────────
 # Hard stops default ON for unattended platforms. These pin the flows that
 # must NEVER be cut off there: edit -> re-run loops, diagnostic sweeps of
-# distinct red commands, and browser retry-after-action — while the pure
-# replay (same call, nothing changed between attempts) is still stopped.
+# distinct red commands — while a pure replay is still stopped.
 
 _HARD = lambda: ToolCallGuardrailController(
     ToolCallGuardrailConfig(hard_stop_enabled=True)
@@ -368,14 +330,14 @@ def test_distinct_failing_terminal_commands_warn_but_never_halt():
     assert last.should_halt and last.code == "same_tool_failure_halt"
 
 
-def test_browser_retry_after_action_is_not_a_replay():
+def test_browser_click_alone_is_not_measured_progress():
     c = _HARD()
     nav = {"url": "https://example.test/app"}
-    for _ in range(8):
+    for _ in range(c.config.exact_failure_block_after):
         assert c.before_call("browser_navigate", nav).allows_execution
         c.after_call("browser_navigate", nav, '{"error": "timeout"}', failed=True)
         c.after_call("browser_click", {"selector": "#retry"}, '{"ok": true}', failed=False)
-    assert c.halt_decision is None
+    assert c.before_call("browser_navigate", nav).code == "repeated_exact_failure_block"
 
 
 def test_supervised_task_platforms_keep_warning_only_default():

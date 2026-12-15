@@ -318,7 +318,7 @@ _GUARD_DETECTORS = {
     **dict.fromkeys(("same_tool_failure_halt", "same_tool_failure_warning"), "same_tool_failure"),
     "identical_call_streak_halt": "identical_call_streak", "identical_call_streak": "identical_call_streak",
     "identical_cycle_halt": "identical_cycle", "identical_cycle": "identical_cycle",
-    "loop_web_search_cap": "web_search_cap", "loop_subagent_cap": "subagent_cap",
+    "loop_subagent_cap": "subagent_cap",
 }
 
 
