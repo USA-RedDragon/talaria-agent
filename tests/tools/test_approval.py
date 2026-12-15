@@ -118,7 +118,13 @@ class TestDetectDangerousRm:
                 )
 
     @pytest.mark.require_symlinks
-    def test_symlinked_temp_dir_only_exempts_canonical_target(self, tmp_path):
+    def test_symlinked_temp_dir_only_exempts_canonical_target(self, tmp_path, monkeypatch):
+        # A basetemp below the real HOME would fold both operands to ~/… before
+        # the absolute-path delete rule runs, independently of the exemption.
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
         real_temp = tmp_path / "real-temp"
         real_temp.mkdir()
         linked_temp = tmp_path / "linked-temp"
@@ -126,7 +132,9 @@ class TestDetectDangerousRm:
         basename = "hermes-verify-example.py"
 
         with mock_patch("tempfile.gettempdir", return_value=str(linked_temp)):
-            assert detect_dangerous_command(f"rm -f {linked_temp / basename}")[0] is True
+            assert detect_dangerous_command(f"rm -f {linked_temp / basename}") == (
+                True, "delete in root path", "delete in root path",
+            )
             assert detect_dangerous_command(f"rm -f {real_temp / basename}") == (
                 False,
                 None,
