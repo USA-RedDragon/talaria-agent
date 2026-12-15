@@ -93,6 +93,9 @@ def completion_payload(row, settled, response, captured):
     if isinstance(captured_result.get('persisted_turn'), dict):
         complete['persisted_turn'] = {**captured_result['persisted_turn'],
                                       'submission_id': row['request_id']}
+    if isinstance(complete['text'], str) and complete['text']:
+        from agent.redact_phone_policy import redact_assistant_reply
+        complete['text'] = complete['content'] = redact_assistant_reply(complete['text'])
     return complete
 
 

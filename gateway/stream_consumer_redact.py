@@ -19,7 +19,11 @@ from __future__ import annotations
 
 import re
 
-from agent.redact import _PREFIX_SUBSTRINGS
+from agent.redact import _PREFIX_SUBSTRINGS, _plugin_patterns, _redact_enabled, redact_sensitive_text
+from agent.redact_secret_sources import source_prefix_start
+from agent.redact_vault_values import vault_prefix_start
+from agent.redact_phone_policy import redact_assistant_reply
+from gateway.response_filters import SilenceMarkerStreamHold
 from agent.redact_control_split import _strip_shadow
 from agent.redact_phone_policy import redact_for_chat_egress as redact_for_egress
 
@@ -183,6 +187,12 @@ def _open_tail_start(text: str, end: int) -> int:
                 best = head.start() if best < 0 else min(best, head.start())
                 break
             lo = head.start() + 1
+    # KEY----- at the end of an armor footer is not a label awaiting
+    # its value. Holding it would also hold the entire completed block.
+    if best >= 0 and text.startswith('KEY-----', best):
+        footer = text.rfind('-----END', 0, best)
+        if footer >= 0 and _PEM_END_RE.fullmatch(text, footer, best + len('KEY-----')):
+            return -1
     return best
 
 
@@ -270,3 +280,58 @@ def redact_settled(text: str, redacted_prefix: str, *, done: bool) -> tuple[str,
         # in that changed context: hold until the segment ends and is redacted whole.
         return text, upto
     return text[:start] + redacted + text[settled:], start + len(redacted)
+
+
+# Quoted JSON can span whitespace or include escapes. Keep its contents
+# until the closing quote, including when a chunk ends on the escape.
+_QUOTED_TAIL = re.compile(r'''(?:[:=]|--?[\w-]+)\s*(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)\\?\Z''', re.DOTALL)
+
+
+def settled_reply(text: str, *, commentary: bool = False) -> str:
+    """Keep the last token and open multi-word matches out of the public prefix."""
+    # Plugins supply arbitrary regular expressions, not necessarily token patterns.
+    shapes = _redact_enabled()
+    if shapes and _plugin_patterns():
+        return ''
+    # A boundary chosen for a token must not cut through an exact secret
+    # (which can contain spaces), or vice versa. Recheck each shorter cut.
+    raw = text
+    while text:
+        end = min(settled_end(text) if shapes else len(text), vault_prefix_start(text), source_prefix_start(text))
+        opened = _QUOTED_TAIL.search(text)
+        if shapes and opened:
+            end = min(end, opened.start())
+        if end == len(text):
+            break
+        text = text[:end]
+    scrub = redact_sensitive_text if commentary else redact_assistant_reply
+    if commentary:
+        text = text.rstrip()
+    preview = scrub(text)
+    return preview if text == raw or scrub(raw).startswith(preview) else ''
+
+
+class ViewerReplyStream:
+    """One append-only reply segment, including the silence-marker gate."""
+
+    def __init__(self):
+        self.silence = SilenceMarkerStreamHold()
+        self.raw = self.sent = ''
+
+    def feed(self, delta: str) -> str:
+        shown = self.silence.feed(delta)
+        if not shown:
+            return ''
+        self.raw += shown
+        return self._advance(settled_reply(self.raw))
+
+    def finish(self) -> str:
+        self.raw += self.silence.finish()
+        return self._advance(redact_assistant_reply(self.raw))
+
+    def _advance(self, visible: str) -> str:
+        if not visible.startswith(self.sent):
+            return ''
+        delta = visible[len(self.sent):]
+        self.sent = visible
+        return delta

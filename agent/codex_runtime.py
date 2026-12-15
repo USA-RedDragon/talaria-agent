@@ -777,7 +777,7 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     user never saw) are typed hidden for every history load."""
     held = getattr(agent, "_hold_stream", False)
     if not turn.final_text or (turn.interrupted and not held):
-        return {"final_response": turn.final_text}
+        return {"final_response": redact_assistant_reply(turn.final_text)}
     from agent.turn_finalizer import apply_llm_output_transform, public_pre_transform
     final, transformed, pre_transform = apply_llm_output_transform(agent, turn.final_text, turn_id=turn_id)
     rows = [m for m in turn.projected_messages or [] if m.get("role") == "assistant" and m.get("content")]
@@ -787,7 +787,7 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     for message in rows if held else ():
         if message is not final_row and not message.get("display_kind"):
             message["display_kind"] = "hidden"
-    return {"final_response": final, "response_transformed": transformed,
+    return {"final_response": redact_assistant_reply(final), "response_transformed": transformed,
             "pre_transform_response": public_pre_transform(agent, pre_transform)}
 
 

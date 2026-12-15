@@ -26,7 +26,8 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
-from gateway.response_filters import SilenceMarkerStreamHold, is_intentional_silence_response
+from gateway.response_filters import is_intentional_silence_response
+from gateway.stream_consumer_redact import ViewerReplyStream
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -380,7 +381,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # The consumer above holds a marker back from a chat adapter; the execution stream a viewer
         # (the hub) reads is published here, so it holds the same way: a reply that is, or ends in,
         # a silence marker is never painted live and then retracted.
-        self._silence_hold = SilenceMarkerStreamHold()
+        self._silence_hold = ViewerReplyStream()
         if delta_sinks or self._approval_owner is not None:
             def stream_delta_cb(text: Optional[str]) -> None:
                 if not ctx._run_still_current():
@@ -463,7 +464,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if hold is None:
             return
         rest = hold.finish()
-        self._silence_hold = SilenceMarkerStreamHold()
+        self._silence_hold = ViewerReplyStream()
         if rest and self._ctx._run_still_current():
             self._publish_execution("message.delta", {"text": rest})
 

@@ -768,12 +768,17 @@ def _invoke_agent(
     # be a bare silence marker ("NO"->"NO_REPLY") or its last line a closing one
     # ("Paris.\n\nNO"), so a marker is never shown or spoken (the client keeps streamed text
     # when message.complete is "").
-    from gateway.response_filters import SilenceMarkerStreamHold
-    hold = SilenceMarkerStreamHold()
+    from gateway.stream_consumer_redact import ViewerReplyStream
+    hold = ViewerReplyStream()
 
     def _stream(delta):
+        nonlocal hold
         if getattr(agent, "_mute_notification_reply", False):
             return
+        if delta is None:
+            if rest := hold.finish():
+                _emit_delta(rest)
+            hold = ViewerReplyStream()
         if hold is not None and isinstance(delta, str):
             delta = hold.feed(delta)
             if not delta:
@@ -975,7 +980,8 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     # only the delivered copy drops a silence marker.
     receipt = _persisted_turn_receipt(st, raw, status)
     # A bare silence marker is no reply on any surface (the hub showed a `[SILENT]` bubble).
-    raw = _bot_mode_delivery_text(raw, successful=status == "complete")
+    from agent.redact_phone_policy import redact_assistant_reply
+    raw = redact_assistant_reply(_bot_mode_delivery_text(raw, successful=status == "complete"))
     payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
     if receipt:
         payload["persisted_turn"] = receipt

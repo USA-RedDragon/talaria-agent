@@ -81,6 +81,7 @@ def test_codex_reasoning_and_content_persist_redacted(tmp_path, monkeypatch):
     assert tool_call_row[2] and _SECRET not in tool_call_row[2]  # reasoning stashed on the tool round
     assert reply_row[2] and _SECRET not in reply_row[2]
     assert reply_row[1] and _SECRET not in reply_row[1]
+    assert result['final_response'] == reply_row[1]
     assert "gh auth status" in tool_call_row[3]  # tool-call arguments stay verbatim (#43083)
     assert not any(_SECRET in str(field) for row in rows for field in row)
     # The in-memory history the agent keeps is the stored copy too.
