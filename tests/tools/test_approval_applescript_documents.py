@@ -8,7 +8,7 @@ leaves the hole open:
   or run a shell is flagged, and so is every run whose program this command line does not show
   (script file, pipe, carrier, expansion). Read-only literal programs stay unflagged;
 * the gate: in smart mode those keys never reach the guardian LLM, even when it would APPROVE;
-* scope: the human answer covers one command, so "session" cannot pre-approve the next close.
+* scope: session and always cover only the exact command, never a different close.
 """
 
 import pytest
@@ -196,8 +196,8 @@ def test_content_selector_assignments_need_human(selector, smart_interactive):
     result = check_all_command_guards(command, "local", approval_callback=human)
     assert result["approved"] is False
     assert len(prompts) == 1
-    assert prompts[0]["allow_session"] is False
-    assert prompts[0]["allow_permanent"] is False
+    # The CLI omits allow_session when it has its default value (True).
+    assert prompts[0] == {"allow_permanent": True}
     assert smart_interactive == []
 
 
@@ -219,9 +219,12 @@ def smart_interactive(monkeypatch):
 
     monkeypatch.setattr(approval_module, "_smart_verdict", guardian)
     approval_module.clear_session(session_key)
+    saved = set(approval_module._permanent_approved)
     approval_module._permanent_approved.clear()
     yield guardian_calls
     approval_module.clear_session(session_key)
+    approval_module._permanent_approved.clear()
+    approval_module._permanent_approved.update(saved)
 
 
 @pytest.mark.parametrize("command", [
@@ -240,21 +243,30 @@ def test_smart_mode_asks_the_human_not_the_guardian(command, smart_interactive):
 
     assert smart_interactive == []  # the guardian was never asked
     assert len(prompts) == 1
-    assert prompts[0].get("allow_permanent") is False and prompts[0].get("allow_session") is False
+    assert prompts[0] == {"allow_permanent": True}
     assert result["approved"] is False
     assert not result.get("smart_approved")
 
 
-def test_a_session_answer_does_not_preapprove_the_next_close(smart_interactive):
-    answers = []
+@pytest.mark.parametrize("choice", ["once", "session", "always"])
+def test_a_grant_covers_at_most_the_exact_close(smart_interactive, choice, monkeypatch):
+    monkeypatch.setattr(approval_module, "save_permanent_allowlist", lambda *_: None)
+    prompts = []
 
     def human(cmd, desc, **kwargs):
-        answers.append(cmd)
-        return "session"  # an older client may still return a broader scope
+        prompts.append(cmd)
+        return choice if len(prompts) == 1 else "deny"
 
-    assert check_all_command_guards(REPORTED, "local", approval_callback=human)["approved"] is True
-    assert check_all_command_guards(REPORTED, "local", approval_callback=human)["approved"] is True
-    assert len(answers) == 2  # asked both times
+    def approved(command):
+        return check_all_command_guards(command, "local", approval_callback=human)["approved"]
+
+    assert approved(REPORTED) is True
+    key = approval_module.override_key(REPORTED)
+    assert approval_module._is_permanently_approved(key) is (choice == "always")
+    assert approved(REPORTED) is (choice != "once")
+    other = REPORTED.replace("traz", "other")
+    assert approved(other) is False
+    assert prompts == ([REPORTED, REPORTED, other] if choice == "once" else [REPORTED, other])
     assert smart_interactive == []
 
 
