@@ -2063,6 +2063,17 @@ def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
 def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """Normalize updates in place like create_job; invalid values raise BEFORE the merge. ``repeat``
     accepts the stored dict or a bare value (coerced, completed counter preserved)."""
+    # The hub claims a paused draft on preview or save. Check the current record under
+    # the store lock: concurrent claims must not transfer a job between hub users.
+    if "talaria_owner" in updates:
+        owner = updates["talaria_owner"]
+        if (not isinstance(owner, str) or not owner.strip() or owner != owner.strip()
+                or not owner.isprintable() or len(owner) > 256
+                or job.get("state") != "paused" or job.get("paused_reason") != "Talaria draft: not saved yet"
+                or job.get("talaria_owner") not in (None, owner)):
+            raise ValueError("Invalid Talaria draft owner")
+    if "talaria_results" in updates and updates["talaria_results"] not in ("hub", "general", "topic"):
+        raise ValueError("Invalid Talaria results destination")
     for key, norm in _UPDATE_FIELD_NORMALIZERS.items():
         if key in updates:
             updates[key] = norm(updates[key])

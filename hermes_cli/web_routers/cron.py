@@ -57,6 +57,8 @@ def _job_not_found() -> HTTPException:
 # bookkeeping (manual_run_prompt, run/fire claims, state, next_run_at, ...): update_job would
 # store it verbatim, and manual_run_prompt reaches the agent as extra_prompt unscanned.
 _DASHBOARD_UPDATABLE_FIELDS = frozenset({
+    # Hub bookkeeping, not cronjob tool arguments. Validated under the job store lock.
+    "talaria_owner", "talaria_results",
     "name", "prompt", "schedule", "deliver", "failure_deliver", "skills", "skill", "repeat",
     "enabled", "model", "provider", "base_url", "reasoning_effort", "pinned", "script",
     "monitor_script", "monitor_url", "interpreter", "context_from", "enabled_toolsets",
@@ -88,6 +90,10 @@ def _normalize_dashboard_cron_updates(updates: dict[str, Any], profile_home: Pat
     core functions already accept.
     """
     normalized = dict(updates or {})
+    # The hub's backend operator saves an already-paused draft, then calls resume (which
+    # clears paused_reason itself). Never expose paused_reason as an editable field.
+    if "talaria_owner" in normalized and normalized.get("paused_reason") is None:
+        normalized.pop("paused_reason", None)
     internal = sorted(set(normalized) - _DASHBOARD_UPDATABLE_FIELDS)
     if internal:
         raise HTTPException(
