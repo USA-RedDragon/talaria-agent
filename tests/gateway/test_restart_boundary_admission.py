@@ -78,6 +78,27 @@ async def _until(predicate, timeout=5.0):
 
 
 @pytest.mark.asyncio
+async def test_wedged_restart_wait_logs_waiters_then_stops(monkeypatch, caplog):
+    from gateway import run_shutdown
+    runner = _Runner(_Authority())
+    runner.config.restart_turn_handoff_per_turn = True
+    monkeypatch.setattr(run_shutdown, 'PROFILE_RELEASE_TIMEOUT_S', 0.05, raising=False)
+
+    async def wedged_record():
+        await asyncio.Event().wait()
+
+    runner._await_active_work_before_drain_restart = wedged_record
+    assert GatewayShutdownMixin.request_drain_restart(runner)
+    try:
+        await asyncio.wait_for(runner.stopped.wait(), 1)
+        assert 'wedged_record' in caplog.text
+        assert 'restart deadline' in caplog.text
+    finally:
+        runner._restart_task.cancel()
+        await asyncio.gather(runner._restart_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_new_turns_start_on_the_old_owner_until_running_turns_reach_their_boundary():
     authority = _Authority()
     old = authority.start("busy", "a-old", 1)  # a turn in a long foreground command

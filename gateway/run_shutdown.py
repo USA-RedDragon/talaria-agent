@@ -176,6 +176,44 @@ def _effective_watchdog_leash(runner: object) -> float:
     return effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(runner)))
 
 
+# Leave room for the ordinary stop/watchdog before the supervisor's takeover rescue.
+PROFILE_RELEASE_TIMEOUT_S = 60.0
+
+
+async def _bounded_restart_wait(runner) -> None:
+    """Bound the *whole* graceful wait, not just polling between individual awaits.
+
+    A carrier that already gave up ownership may finish its steps under the longer
+    carry ceiling. Until then it holds up the standby, including all device legs.
+    """
+    from gateway import stop_trace, turn_carry, turn_handoff
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    carrying = turn_carry.enabled(runner)
+    budget = PROFILE_RELEASE_TIMEOUT_S
+    if not carrying:
+        configured = (turn_handoff.wait_seconds(runner) if turn_handoff.enabled(runner)
+                      else getattr(runner, '_restart_after_turn_timeout', 0.0))
+        budget += float(configured or 0.0)
+    wait = asyncio.create_task(runner._await_active_work_before_drain_restart())
+    try:
+        done, _ = await asyncio.wait({wait}, timeout=budget)
+        if not done and carrying and turn_carry.released():
+            remaining = started + turn_carry.ceiling_seconds(runner) + budget - loop.time()
+            done, _ = await asyncio.wait({wait}, timeout=max(0.0, remaining))
+        if done:
+            await wait
+            return
+        logger.error('Graceful restart deadline exceeded after %.1fs; stopping now', loop.time() - started)
+        # Only code locations: task names/arguments may contain user input.
+        for task in asyncio.all_tasks(loop):
+            logger.error('Restart waiter %x: %s', id(task), ' > '.join(stop_trace._coro_chain(task.get_coro())))
+    finally:
+        if not wait.done():
+            wait.cancel()
+
+
 def _active_async_delegation_count() -> int:
     """Process-local async delegations that a graceful restart must not amputate. A module
     function, not a mixin method: every stop-path double gets it without a stub."""
@@ -1755,15 +1793,20 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
         async def _run_restart() -> None:
             try:
-                await self._await_active_work_before_drain_restart()
-            finally:
+                try:
+                    await _bounded_restart_wait(self)
+                except Exception:
+                    logger.exception("Graceful restart wait failed; stopping the gateway now")
                 begin_restart_drain(self)
-            # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
-            if detached:
-                with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
-                    await self._launch_detached_restart_command()
-            await asyncio.sleep(0.05)
-            await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+                # Only after the wait, or the helper's deadline fires mid-turn.
+                if detached:
+                    with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
+                        await self._launch_detached_restart_command()
+                await asyncio.sleep(0.05)
+            finally:
+                # Bootstrap releases the profile after stop signals shutdown. An exception
+                # in the carry must never leave a draining owner holding it indefinitely.
+                await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
 
         # NOT in _background_tasks: _stop_impl cancels those, which would cancel _run_restart while it
         # awaits _stop_task and skip _shutdown_event.set() / _exit_code = 75 (#12875). We still hold a strong reference in

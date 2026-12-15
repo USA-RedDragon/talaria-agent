@@ -357,16 +357,34 @@ async def carry_restart(runner) -> bool:
     # in a tool round (``_hand_off_processes_when_idle``): a device command and the next gateway cannot share one
     # device connection, and the process handoff ends it.
     try:
+        # Commit the ownership fence before mutating the delegation ledger or closing
+        # device legs. A busy writer can refuse this write; until it succeeds the old
+        # gateway is still the only one that can serve a reconnect.
+        await _record(carry)
         await _hand_off_background(runner)
-        await _hand_off_processes_when_idle(carry)
         await _stop_cron(runner)
         await _disconnect_messaging(runner)
-        await _record(carry)
         _mirror(carry)
+        await _hand_off_processes_when_idle(carry)
         await _release(carry)
         await _carry_turns(carry)
     finally:
-        _carrying = False  # released (requests go on to the next gateway) or the carry failed (the stop goes on)
+        _carrying = False
+        if not _released:
+            # Bootstrap still holds the profile. The fallback stop is not a carrier:
+            # the successor must not wait for a relay that will never start.
+            runner._turn_carry = None
+            try:
+                if carry.events is not None:
+                    for turn in carry.turns.values():
+                        stream = turn.live.event_stream
+                        with stream.lock:
+                            stream.mirror = None
+                    carry.events.close()
+            finally:
+                if carry.lock_fd is not None:
+                    os.close(carry.lock_fd)
+                    carry.lock_fd = None
     return True
 
 
@@ -582,8 +600,8 @@ async def _record(carry) -> None:
     path = lock_path(carry.home)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     # Never blocks the loop: ``_ineligible`` refused the carry while another carrier held it.
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held until this process exits
     carry.lock_fd = fd
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held until this process exits
     (Path(carry.home) / RELAY_DIR).mkdir(mode=0o700, exist_ok=True)
     for path in (events_path(carry.home, carry.epoch), control_path(carry.home, carry.epoch)):
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))

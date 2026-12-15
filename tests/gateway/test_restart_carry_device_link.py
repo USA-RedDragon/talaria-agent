@@ -35,6 +35,118 @@ def _clean(monkeypatch, tmp_path):
     monkeypatch.setattr(GatewayShutdownMixin, "_stop_hand_off_processes", staticmethod(noop))
 
 
+@pytest.mark.asyncio
+async def test_sigterm_under_writer_contention_still_stops_and_releases_profile(owner, tmp_path, monkeypatch):
+    import signal
+    from functools import partial
+    from gateway.run_bootstrap import _start_gateway_make_shutdown_signal_handler
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from tests.fixtures.storage_holder import raw_holder
+
+    ownership = _reserve_profile(tmp_path)
+    runner = _old_runner(owner, sigterm_restart_wait=True)
+    runner._running = True
+    runner._restart_task_started = False
+    runner.request_drain_restart = partial(GatewayShutdownMixin.request_drain_restart, runner)
+    runner._await_active_work_before_drain_restart = partial(turn_carry.carry_restart, runner)
+    stopped = asyncio.Event()
+    disconnected = []
+
+    async def stop(**kwargs):
+        assert kwargs['restart'] and kwargs['service_restart']
+        stopped.set()
+
+    async def hand_off(_runner):
+        disconnected.append(True)
+
+    runner.stop = stop
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(hand_off))
+    holder = raw_holder(owner.persistence)
+    monkeypatch.setattr(holder, '_WRITE_PATIENCE_S', 0.05)
+    try:
+        # The carry write is on a worker. Keep the real writer mutex through its timeout.
+        with holder._lock:
+            _start_gateway_make_shutdown_signal_handler(runner, [False])(signal.SIGTERM)
+            await asyncio.wait_for(runner._restart_task, 2)
+        assert stopped.is_set()
+        assert not disconnected, 'the device was cut before the carry record committed'
+        assert not turn_carry.carrier_alive(tmp_path)
+        # Use the bootstrap's actual release after stop, not the carrier's early release.
+        from gateway.run_bootstrap import _release_lock_after_handover
+        from gateway.status import release_gateway_runtime_lock
+        _release_lock_after_handover(release_gateway_runtime_lock)
+        assert not ownership.owns(tmp_path)
+    finally:
+        ownership.release(tmp_path)
+        if runner._turn_carry is not None and runner._turn_carry.lock_fd is not None:
+            os.close(runner._turn_carry.lock_fd)
+
+
+@pytest.mark.asyncio
+async def test_device_can_connect_while_the_carry_write_is_pending(owner, tmp_path, monkeypatch):
+    from gateway.run_api import GatewayRuntimeAPI
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocket
+
+    runner = _old_runner(owner, restart_wait_plugin_sockets=['device'])
+    runner._running = True
+    recording = asyncio.Event()
+    prepared = False
+
+    async def blocked_record(carry):
+        recording.set()
+        await asyncio.Event().wait()
+
+    async def prepare(_runner):
+        nonlocal prepared
+        prepared = True  # device.prepare refuses every later leg until process exit
+
+    async def device(scope, receive, send):
+        ws = WebSocket(scope, receive, send)
+        await ws.accept()
+        if prepared:
+            await ws.close(1013, 'gateway handoff in progress')
+        else:
+            await ws.send_json({'type': 'welcome'})
+            await ws.close()
+
+    def connect():
+        client = TestClient(GatewayRuntimeAPI(device, runner, None))
+        try:
+            with client.websocket_connect('/api/plugins/device/ws') as leg:
+                return leg.receive_json()
+        finally:
+            client.close()
+
+    monkeypatch.setattr(turn_carry, '_record', blocked_record)
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(prepare))
+    task = asyncio.create_task(turn_carry.carry_restart(runner))
+    try:
+        await asyncio.wait_for(recording.wait(), 2)
+        assert await asyncio.wait_for(asyncio.to_thread(connect), 2) == {'type': 'welcome'}
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_release_does_not_leave_writers_mirroring_into_a_closed_relay(owner, tmp_path, monkeypatch):
+    runner = _old_runner(owner)
+    _, live, _ = _claimed_turn(owner, 'failed-release')
+
+    async def fail(carry):
+        assert live.event_stream.mirror is not None
+        raise OSError('listener failed')
+
+    monkeypatch.setattr(turn_carry, '_release', fail)
+    with pytest.raises(OSError, match='listener failed'):
+        await turn_carry.carry_restart(runner)
+    assert not turn_carry.carrier_alive(tmp_path)
+    assert live.event_stream.mirror is None
+
+
 class _Provider:
     def __init__(self, released=None):
         self.targets = []
