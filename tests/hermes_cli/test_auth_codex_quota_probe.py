@@ -219,9 +219,9 @@ def _pool_only_rate_limited_store(now=None):
     }
 
 
-@pytest.mark.parametrize("age", [61, 6500])
+@pytest.mark.parametrize("age,known_reset", [(61, False), (213, True), (6500, True)])
 @pytest.mark.asyncio
-async def test_delegation_rechecks_cooldown(tmp_path, monkeypatch, age, caplog):
+async def test_delegation_rechecks_cooldown(tmp_path, monkeypatch, age, known_reset, caplog):
     import threading
     from agent.credential_pool import load_pool
     from tools.delegate_tool_config import _runtime_provider_credentials
@@ -234,33 +234,45 @@ async def test_delegation_rechecks_cooldown(tmp_path, monkeypatch, age, caplog):
     _write_auth_store(tmp_path, store)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     calls = []
-    response = _StubResponse(429, {})
+    reset = time.time() + 6 * 86400
+    # A real 429 triggers rotation, which immediately observes a full weekly
+    # window. A redeemed reset at T+200 cannot change that cached response.
+    response = _StubResponse(200, {"rate_limit": {"allowed": False, "primary_window": {
+        "used_percent": 100, "reset_at": reset}}}) if known_reset else _StubResponse(429, {})
     _patch_httpx(monkeypatch, response, calls)
     pool = load_pool("openai-codex")
     pool.mark_exhausted_and_rotate(status_code=429, credential_id=entry["id"],
-                                   error_context={"reset_at": time.time() + 576184})
+                                   error_context={"reset_at": reset, "message": "The usage limit has been reached"})
     assert auth_codex._codex_pool_rate_limit_status()
     assert len(calls) == 1
     key = auth_codex._codex_quota_probe_cache_key(token)
     from dataclasses import replace
     denial = auth_mod._codex_quota_probe_cache[key]
     assert denial.restored is False
+    if known_reset:
+        assert denial.reset_at == reset
     auth_mod._codex_quota_probe_cache[key] = replace(denial, checked=denial.checked - age)
     calls.clear()
     with pytest.raises(AuthError):
         resolve_codex_runtime_credentials(read_only=True)
     assert not calls
+    caplog.clear()
     threads = []
     def client(**kwargs):
         threads.append(threading.get_ident())
-        return _StubClient(calls, _StubResponse(200, _usage_payload(0, 0)))
+        return _StubClient(calls, _StubResponse(200, {"rate_limit": {"allowed": True,
+            "primary_window": {"used_percent": 0, "reset_at": time.time() + 7 * 86400}}}))
     monkeypatch.setattr(auth_mod.httpx, "Client", client)
     creds = _runtime_provider_credentials({"provider": "openai-codex", "model": "gpt-6.3-astra"}, None)
     assert creds["api_key"] == token
     assert [c["url"] for c in calls] == ["https://chatgpt.com/backend-api/wham/usage"]
     assert auth_codex._codex_pool_rate_limit_status() is None
     assert threading.get_ident() not in threads
-    assert "Codex quota probe" in caplog.text
+    import logging
+    from hermes_logging import COMPONENT_PREFIXES, _ComponentFilter
+    gateway = _ComponentFilter(COMPONENT_PREFIXES["gateway"])
+    assert any(record.levelno == logging.INFO and "restored=True" in record.getMessage()
+               and gateway.filter(record) for record in caplog.records)
 
 
 @pytest.mark.parametrize("pinned,zone,expected", [

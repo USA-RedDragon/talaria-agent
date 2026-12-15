@@ -33,6 +33,7 @@ if TYPE_CHECKING:  # annotation-only; the runtime import would be a cycle
 
 # Log-record parity with the origin module (caplog tests pin "hermes_cli.auth").
 logger = logging.getLogger("hermes_cli.auth")
+_quota_logger = logger.getChild("codex_quota")
 
 # ``{relogin}`` is filled at raise time with the profile-aware sign-in command: a bare
 # ``hermes auth`` from a named profile re-signs the ROOT store (93889b770da, #114012).
@@ -678,7 +679,7 @@ def resolve_codex_runtime_credentials(
             # days in the future while the account is already usable again. Never from a
             # read-only caller: the picker fingerprint resolves on every cache-only read.
             if not read_only and _probe_codex_pool_entry_quota_restored(pool_rate_limit):
-                logger.info("Codex quota restored upstream — clearing stale pool cooldown(s).")
+                _quota_logger.info("Codex quota restored upstream — clearing stale pool cooldown(s).")
                 clear_codex_pool_quota_cooldowns()
                 pool_token, pool_base = _pool_codex_credential()
                 if pool_token:
@@ -746,8 +747,9 @@ class _QuotaProbe:
         if self.reset_at is not None:
             if time.time() >= self.reset_at:
                 return False
-        elif not self.restored:
-            # Unknown window (e.g. HTTP 429 or a transport failure): retry sooner.
+        if not self.restored:
+            # Even a known weekly window can reopen early via a banked reset.
+            # Bound stale denials while still coalescing a burst of selectors.
             interval = min(interval, 30)
         return now - self.checked < interval
 
@@ -792,15 +794,15 @@ def _probe_codex_quota_restored(
     # Real Codex access tokens are JWTs. Refusing to probe non-JWT tokens avoids pointless
     # network calls for corrupt/placeholder entries (and keeps hermetic test fixtures offline).
     if not token or not _decode_jwt_claims(token):
-        logger.info("Codex quota probe skipped: missing or malformed access token")
+        _quota_logger.info("Codex quota probe skipped: missing or malformed access token")
         return None
     cache_key = _codex_quota_probe_cache_key(token)
     now = time.monotonic()
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(cache_key)
         if cached is not None and cached.fresh(now, min_interval_seconds):
-            logger.info("Codex quota probe throttled: cached restored=%s, age=%.1fs, reset_at=%s",
-                        cached.restored, now - cached.checked, cached.reset_at)
+            _quota_logger.info("Codex quota probe throttled: cached restored=%s, age=%.1fs, reset_at=%s",
+                               cached.restored, now - cached.checked, cached.reset_at)
             return cached.restored
         # Reserve the slot immediately so concurrent selectors don't stampede the endpoint.
         _codex_quota_probe_cache[cache_key] = _QuotaProbe(now)
@@ -846,10 +848,10 @@ def _fetch_codex_quota(token: str, base_url: Optional[str]) -> tuple[Optional[bo
                 result = worst_used < 100.0
         elif response.status_code == 429:
             result = False
-        logger.info("Codex quota probe: HTTP %s, highest window used_percent=%s, restored=%s, reset_at=%s",
-                    response.status_code, worst_used, result, reset_at)
+        _quota_logger.info("Codex quota probe: HTTP %s, highest window used_percent=%s, restored=%s, reset_at=%s",
+                           response.status_code, worst_used, result, reset_at)
     except Exception as exc:
-        logger.info("Codex quota probe failed: %s; keeping cooldown", type(exc).__name__)
+        _quota_logger.info("Codex quota probe failed: %s; keeping cooldown", type(exc).__name__)
         return None, None
     return result, reset_at
 
@@ -886,7 +888,7 @@ def _refresh_expired_codex_probe_token(
         from agent.runtime_session_store import call_off_event_loop
         return call_off_event_loop(refresh_codex_oauth_pure, token, refresh)
     except Exception as exc:
-        logger.info("Codex quota probe blocked: token refresh failed (%s)", type(exc).__name__)
+        _quota_logger.info("Codex quota probe blocked: token refresh failed (%s)", type(exc).__name__)
         with _codex_quota_probe_lock:
             _codex_quota_probe_cache[cache_key] = _QuotaProbe(now)
         return None
