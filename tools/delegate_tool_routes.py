@@ -334,6 +334,32 @@ def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: Tas
                              f"not see this chat")
 
 
+def _runnable_options(provider, declared, config, parent_agent, cache, failed_provider, index):
+    """Check the backend's current choices, not a static list of provider names.
+
+    A pin can map every option to the same failed route; a backend can also refuse a
+    disabled option. Never send the task text to a candidate or start a child here.
+    """
+    from agent.model_profiles import subagent_route_allowed
+    for option in declared.get("option", {}).get("enum", []):
+        if not isinstance(option, str):
+            continue
+        try:
+            candidate = _route_one(provider, declared, index, {"option": option}, config)
+            candidate = follow_parent_claude(candidate, provider.name, config, parent_agent)
+            if candidate.get("provider") == failed_provider or candidate.get("label", option) != option:
+                continue
+            if subagent_route_allowed(candidate.get("label"), candidate.get("provider"), parent_agent):
+                continue
+            _check_backend_effort(index, candidate, config)
+            resolved = _route_to_task_route(candidate, parent_agent, cache, config, provider.name)
+            _check_family_boundary(index, candidate, resolved, parent_agent)
+            if resolved.creds.get("provider") != failed_provider:
+                yield option
+        except ValueError:
+            continue
+
+
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,
                         ) -> tuple[list[TaskRoute], Optional[str]]:
     """One :class:`TaskRoute` per task from the backend the session's ``delegate_task`` was built from (else
@@ -360,7 +386,12 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
             _check_family_boundary(i, route, task_route, parent_agent)
             routes.append(replace(task_route, request=request))
         except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals
-            routes.append(TaskRoute({}, {}, backend=provider.name, error=str(exc)))
+            from hermes_cli.auth import is_rate_limited_auth_error
+            message = str(exc)
+            if is_rate_limited_auth_error(exc.__cause__) and "option" in declared:
+                choices = _runnable_options(provider, declared, config, parent_agent, cache, exc.__cause__.provider, i)
+                message += f" Runnable routes: {', '.join(choices) or 'none'}."
+            routes.append(TaskRoute({}, {}, backend=provider.name, error=message))
     return routes, None
 
 

@@ -17,6 +17,8 @@ import os
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from hermes_cli.auth_constants import (
@@ -450,14 +452,14 @@ def _codex_http_client(**kwargs: Any) -> httpx.Client:
     return client
 
 
-def _codex_quota_exhausted_error(retry_after: Optional[int]) -> AuthError:
-    message = (
-        f"Codex provider quota exhausted (429); retry after {retry_after}s. "
-        "Credentials are still valid."
-        if retry_after is not None else
-        "Codex provider quota exhausted (429). Credentials are still valid; "
-        "retry after the usage limit resets.")
-    return _codex_err(message, CODEX_RATE_LIMITED_CODE, relogin=False)
+def _codex_quota_exhausted_error(retry_after: Optional[float]) -> AuthError:
+    hint = "Retry after the usage limit resets."
+    if retry_after is not None:
+        with suppress(ValueError, OSError, OverflowError):
+            reset = datetime.fromtimestamp(time.time() + retry_after, UTC)
+            hint = f"Expected reset: {reset:%B %d, %Y at %H:%M UTC}."
+    return AuthError(f"Codex provider quota exhausted (429). Credentials are still valid. {hint}",
+                     provider="openai-codex", code=CODEX_RATE_LIMITED_CODE, retry_after=retry_after)
 
 
 def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
@@ -656,7 +658,7 @@ def resolve_codex_runtime_credentials(
             if imported:
                 data = {"tokens": imported, "last_refresh": imported.get("last_refresh")}
     if data is None:
-        pool_token, pool_base = _pool_codex_credential()
+        pool_token, pool_base = _pool_codex_credential(recheck=not read_only)
         if pool_token and force_refresh and not read_only:
             # Pool-only setup: a forced refresh must rotate the pool entry, not resend its token.
             from agent.credential_pool import load_pool
@@ -667,7 +669,7 @@ def resolve_codex_runtime_credentials(
             # paired with chatgpt.com leaks to every consumer of this result (#121486).
             return _codex_runtime_result(pool_token, source="credential_pool", last_refresh=None,
                                          base_url=_codex_pool_route_base_url(pool_base))
-        pool_rate_limit = _codex_pool_rate_limit_status()
+        pool_rate_limit = _codex_pool_rate_limit_status(recheck=not read_only)
         if pool_rate_limit:
             # Before surfacing the persisted cooldown, ask the usage endpoint whether the quota
             # reset early (banked reset redeemed, plan upgraded): ``last_error_reset_at`` can be
@@ -683,7 +685,7 @@ def resolve_codex_runtime_credentials(
                         base_url=_codex_pool_route_base_url(pool_base))
             reset_at = pool_rate_limit.get("reset_at")
             in_future = isinstance(reset_at, (int, float)) and reset_at > time.time()
-            raise _codex_quota_exhausted_error(int(reset_at - time.time()) if in_future else None)
+            raise _codex_quota_exhausted_error(reset_at - time.time() if in_future else None)
         if read_error is not None:
             raise read_error
         raise _codex_err(_NO_CREDENTIALS_MSG.format(relogin=_codex_relogin_command()),
@@ -729,13 +731,37 @@ def _entry_is_rate_limit_exhausted(entry: dict[str, Any]) -> bool:
 
 # Throttle for the live Codex quota probe. It runs on the hot credential-selection path while the
 # pool is exhausted, so without a floor a busy gateway would hammer the usage endpoint per call.
-CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS = 300  # 5 minutes
-_codex_quota_probe_cache: dict[str, tuple[float, Optional[bool]]] = {}
+CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class _QuotaProbe:
+    checked: float
+    restored: Optional[bool] = None
+    reset_at: Optional[float] = None
+
+    def fresh(self, now: float, interval: float) -> bool:
+        if self.reset_at is not None:
+            if time.time() >= self.reset_at:
+                return False
+        elif not self.restored:
+            # Unknown window (e.g. HTTP 429 or a transport failure): retry sooner.
+            interval = min(interval, 30)
+        return now - self.checked < interval
+
+
+_codex_quota_probe_cache: dict[str, _QuotaProbe] = {}
 _codex_quota_probe_lock = threading.Lock()
 
 
 def _codex_quota_probe_cache_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _codex_probe_reset(token: str) -> Optional[float]:
+    with _codex_quota_probe_lock:
+        cached = _codex_quota_probe_cache.get(_codex_quota_probe_cache_key(token))
+        return cached.reset_at if cached else None
 
 
 def _codex_usage_probe_url(base_url: Optional[str]) -> str:
@@ -764,16 +790,30 @@ def _probe_codex_quota_restored(
     # Real Codex access tokens are JWTs. Refusing to probe non-JWT tokens avoids pointless
     # network calls for corrupt/placeholder entries (and keeps hermetic test fixtures offline).
     if not token or not _decode_jwt_claims(token):
+        logger.info("Codex quota probe skipped: missing or malformed access token")
         return None
     cache_key = _codex_quota_probe_cache_key(token)
     now = time.monotonic()
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < min_interval_seconds:
-            return cached[1]
+        if cached is not None and cached.fresh(now, min_interval_seconds):
+            logger.info("Codex quota probe throttled: cached restored=%s, age=%.1fs, reset_at=%s",
+                        cached.restored, now - cached.checked, cached.reset_at)
+            return cached.restored
         # Reserve the slot immediately so concurrent selectors don't stampede the endpoint.
-        _codex_quota_probe_cache[cache_key] = (now, None)
+        _codex_quota_probe_cache[cache_key] = _QuotaProbe(now)
+    from agent.runtime_session_store import call_off_event_loop
+    result, reset_at = call_off_event_loop(_fetch_codex_quota, token, base_url)
+    with _codex_quota_probe_lock:
+        _codex_quota_probe_cache[cache_key] = _QuotaProbe(now, result, reset_at)
+    return result
+
+
+def _fetch_codex_quota(token: str, base_url: Optional[str]) -> tuple[Optional[bool], Optional[float]]:
+    from agent.credential_pool_timestamps import _parse_absolute_timestamp
+    reset_at = None
     result: Optional[bool] = None
+    worst_used: Optional[float] = None
     try:
         # Account/residency headers from the JWT (required for some account shapes).
         from agent.codex_headers import codex_account_headers
@@ -790,22 +830,26 @@ def _probe_codex_quota_restored(
                 extra.get("rate_limit") or {}
                 for extra in (payload.get("additional_rate_limits") or [])
                 if isinstance(extra, dict)]
-            worst_used: Optional[float] = None
             for rate_limit in windows:
                 for key in ("primary_window", "secondary_window"):
-                    used = (rate_limit.get(key) or {}).get("used_percent")
+                    window = rate_limit.get(key) or {}
+                    used = window.get("used_percent")
                     if isinstance(used, (int, float)):
                         worst_used = max(worst_used or 0.0, float(used))
+                        if used >= 100:
+                            reset = _parse_absolute_timestamp(window.get("reset_at"))
+                            if reset and reset > time.time():
+                                reset_at = min(reset_at or reset, reset)
             if worst_used is not None:
                 result = worst_used < 100.0
         elif response.status_code == 429:
             result = False
-    except Exception:
-        logger.debug("Codex quota probe failed", exc_info=True)
-        result = None
-    with _codex_quota_probe_lock:
-        _codex_quota_probe_cache[cache_key] = (now, result)
-    return result
+        logger.info("Codex quota probe: HTTP %s, highest window used_percent=%s, restored=%s, reset_at=%s",
+                    response.status_code, worst_used, result, reset_at)
+    except Exception as exc:
+        logger.info("Codex quota probe failed: %s; keeping cooldown", type(exc).__name__)
+        return None, None
+    return result, reset_at
 
 
 def _refresh_expired_codex_probe_token(
@@ -834,14 +878,15 @@ def _refresh_expired_codex_probe_token(
     now = time.monotonic()
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < min_interval_seconds:
+        if cached is not None and cached.fresh(now, min_interval_seconds):
             return None
     try:
-        return refresh_codex_oauth_pure(token, refresh)
-    except Exception:
-        logger.debug("Codex pre-probe token refresh failed", exc_info=True)
+        from agent.runtime_session_store import call_off_event_loop
+        return call_off_event_loop(refresh_codex_oauth_pure, token, refresh)
+    except Exception as exc:
+        logger.info("Codex quota probe blocked: token refresh failed (%s)", type(exc).__name__)
         with _codex_quota_probe_lock:
-            _codex_quota_probe_cache[cache_key] = (now, None)
+            _codex_quota_probe_cache[cache_key] = _QuotaProbe(now)
         return None
 
 
@@ -865,7 +910,12 @@ def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bo
     if not token:
         return None
     # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
-    return _probe_codex_quota_restored(token, base_url=_codex_pool_route_base_url(entry.get("base_url")))
+    result = _probe_codex_quota_restored(token, base_url=_codex_pool_route_base_url(entry.get("base_url")))
+    reset = _codex_probe_reset(token)
+    if result is False and reset and reset != entry.get("reset_at"):
+        _update_codex_pool_quota(token, reset)
+        entry["reset_at"] = reset
+    return result
 
 
 def clear_codex_pool_quota_cooldowns(access_token: Optional[str] = None) -> int:
@@ -877,9 +927,14 @@ def clear_codex_pool_quota_cooldowns(access_token: Optional[str] = None) -> int:
     rate-limited entry does (a redeemed banked reset restores the whole account; a still-exhausted
     entry just re-freezes with fresh metadata on its next 429).
     """
+    return _update_codex_pool_quota(access_token, None)
+
+
+def _update_codex_pool_quota(access_token: Optional[str], reset_at: Optional[float]) -> int:
+    """Apply the usage endpoint's reset (or clear a restored quota) at the pool owner."""
     from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
     from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
-    cleared = 0
+    changed = 0
     try:
         # Same owner rule as ``persist_pool_entries``: a profile with no Codex rows of its own
         # borrows the global-root pool, so the cooldown must clear where the rows actually live.
@@ -890,13 +945,16 @@ def clear_codex_pool_quota_cooldowns(access_token: Optional[str] = None) -> int:
                 if access_token and str(entry.get("access_token") or "") != access_token:
                     continue
                 if _entry_is_rate_limit_exhausted(entry):
-                    _clear_pool_entry_status(entry)
-                    cleared += 1
-            if cleared:
+                    if reset_at is None:
+                        _clear_pool_entry_status(entry)
+                    else:
+                        entry["last_error_reset_at"] = reset_at
+                    changed += 1
+            if changed:
                 _save_auth_store(auth_store, target_path=target)
     except Exception:
-        logger.debug("Failed to clear Codex pool quota cooldowns", exc_info=True)
-    return cleared
+        logger.warning("Failed to update Codex pool quota cooldowns", exc_info=True)
+    return changed
 
 
 def _codex_pool_dicts(entries: Optional[list[Any]]) -> Iterator[dict[str, Any]]:
@@ -905,7 +963,7 @@ def _codex_pool_dicts(entries: Optional[list[Any]]) -> Iterator[dict[str, Any]]:
             yield entry
 
 
-def _codex_pool_rate_limit_status() -> Optional[dict[str, Any]]:
+def _codex_pool_rate_limit_status(*, recheck: bool = False) -> Optional[dict[str, Any]]:
     """Return metadata for a pool-only Codex credential in quota cooldown.
 
     Reads through ``read_credential_pool`` so a named profile with no Codex rows of its own sees
@@ -919,7 +977,7 @@ def _codex_pool_rate_limit_status() -> Optional[dict[str, Any]]:
             if not _nonempty_str(token) or not _entry_is_rate_limit_exhausted(entry):
                 continue
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
-            if reset_at is None or reset_at > now:
+            if reset_at is None or reset_at > now or (recheck and _codex_probe_reset(token) == reset_at):
                 return {
                     "label": entry.get("label"), "last_refresh": entry.get("last_refresh"),
                     "reset_at": reset_at, "reason": entry.get("last_error_reason"),
@@ -938,7 +996,7 @@ def _pool_entries(auth_store: dict[str, Any], provider_id: str) -> Optional[list
     return entries if isinstance(entries, list) else None
 
 
-def _pool_codex_credential() -> tuple[str, str]:
+def _pool_codex_credential(*, recheck: bool = False) -> tuple[str, str]:
     """``(access_token, row base_url)`` of the first pool entry with a non-empty access_token that is
     not in an exhaustion cooldown window, so the caller routes the token to the host that row belongs
     to; ``("", "")`` when none is usable.
@@ -955,6 +1013,8 @@ def _pool_codex_credential() -> tuple[str, str]:
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
             in_cooldown = reset_at is not None and reset_at > time.time()
             if _nonempty_str(token) and not in_cooldown:
+                if recheck and reset_at and _entry_is_rate_limit_exhausted(entry) and _codex_probe_reset(token) == reset_at:
+                    continue  # Verify that no other window remains exhausted at the first reset.
                 return token.strip(), _stripped(entry.get("base_url"))
     except Exception:
         logger.debug("Codex pool fallback lookup failed", exc_info=True)

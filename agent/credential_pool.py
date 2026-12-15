@@ -1881,7 +1881,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         A Codex 429 persists a ``last_error_reset_at`` that can be days out
         (weekly windows), but the window can reopen before then (redeemed
         reset, plan upgrade, OpenAI reset) — issue #43747. Only fires for
-        429/quota-shaped errors; the probe is throttled per token (5 min) so
+        429/quota-shaped errors; the probe is throttled per token so
         it is safe on the hot selection path.
         """
         if self.provider != "openai-codex" or entry.last_status != STATUS_EXHAUSTED:
@@ -1909,9 +1909,14 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 self._sync_device_code_entry_to_auth_store(entry)
                 token = entry.access_token or token
             # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
-            from hermes_cli.auth_codex import _codex_pool_route_base_url
-            return bool(auth_mod._probe_codex_quota_restored(
-                token, base_url=_codex_pool_route_base_url(entry.base_url)))
+            from hermes_cli.auth_codex import _codex_pool_route_base_url, _codex_probe_reset
+            started = time.time()
+            restored = auth_mod._probe_codex_quota_restored(
+                token, base_url=_codex_pool_route_base_url(entry.base_url))
+            reset = _codex_probe_reset(token)
+            if restored is False and reset and reset != entry.last_error_reset_at:
+                self._adopt(entry, last_status_at=started, last_error_reset_at=reset)
+            return bool(restored)
         except Exception:
             logger.debug("Codex quota-restored probe failed", exc_info=True)
             return False
@@ -2041,17 +2046,22 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 exhausted_until = _exhausted_until(entry, sole_credential=sole_credential)
                 # Codex quota windows can reopen EARLY; a throttled live probe
                 # lifts a stale cooldown (issue #43747).
-                if (
-                    exhausted_until is not None
-                    and now < exhausted_until
-                    and not (clear_expired and self._codex_quota_restored_upstream(entry))
-                ):
+                cooling = exhausted_until is not None and now < exhausted_until
+                if not cooling and exhausted_until and self.provider == "openai-codex" and clear_expired:
+                    # At the first spent window's reset, another window can still be full.
+                    from hermes_cli.auth_codex import _codex_probe_reset
+                    cooling = _codex_probe_reset(entry.access_token or "") == exhausted_until
+                if cooling and not (clear_expired and self._codex_quota_restored_upstream(entry)):
                     continue
                 if clear_expired:
                     # The probe may have rotated this row's single-use token pair: clear the
                     # cooldown on the live row, not on this pre-probe copy.
                     entry = self._find(lambda e, i=entry.id: e.id == i) or entry
-                    entry = self._adopt(entry, persist=False, **_MARK_OK)
+                    # A positive probe is a newer observation than the persisted 429. Without a
+                    # timestamp _merge_disk_cooldown_state puts that 429 straight back. Use the
+                    # start of selection so a concurrent failure during the GET still wins.
+                    status = dict(_MARK_OK, last_status_at=now, status_cleared_at=now) if cooling else _MARK_OK
+                    entry = self._adopt(entry, persist=False, **status)
                     cleared_any = True
             if refresh and self._entry_needs_refresh(entry):
                 if self.provider in _TOKENS_SINGLETON_PROVIDERS:

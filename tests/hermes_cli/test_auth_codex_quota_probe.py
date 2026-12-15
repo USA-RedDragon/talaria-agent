@@ -219,6 +219,129 @@ def _pool_only_rate_limited_store(now=None):
     }
 
 
+@pytest.mark.parametrize("age", [61, 6500])
+@pytest.mark.asyncio
+async def test_delegation_rechecks_cooldown(tmp_path, monkeypatch, age, caplog):
+    import threading
+    from agent.credential_pool import load_pool
+    from tools.delegate_tool_config import _runtime_provider_credentials
+
+    store = _pool_only_rate_limited_store()
+    entry = store["credential_pool"]["openai-codex"][0]
+    token = _jwt({"exp": time.time() + 86400})
+    auth_codex._clear_pool_entry_status(entry)
+    entry.update(access_token=token, refresh_token="rf-test")
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = []
+    response = _StubResponse(429, {})
+    _patch_httpx(monkeypatch, response, calls)
+    pool = load_pool("openai-codex")
+    pool.mark_exhausted_and_rotate(status_code=429, credential_id=entry["id"],
+                                   error_context={"reset_at": time.time() + 576184})
+    assert auth_codex._codex_pool_rate_limit_status()
+    assert len(calls) == 1
+    key = auth_codex._codex_quota_probe_cache_key(token)
+    from dataclasses import replace
+    denial = auth_mod._codex_quota_probe_cache[key]
+    assert denial.restored is False
+    auth_mod._codex_quota_probe_cache[key] = replace(denial, checked=denial.checked - age)
+    calls.clear()
+    with pytest.raises(AuthError):
+        resolve_codex_runtime_credentials(read_only=True)
+    assert not calls
+    threads = []
+    def client(**kwargs):
+        threads.append(threading.get_ident())
+        return _StubClient(calls, _StubResponse(200, _usage_payload(0, 0)))
+    monkeypatch.setattr(auth_mod.httpx, "Client", client)
+    creds = _runtime_provider_credentials({"provider": "openai-codex", "model": "gpt-6.3-astra"}, None)
+    assert creds["api_key"] == token
+    assert [c["url"] for c in calls] == ["https://chatgpt.com/backend-api/wham/usage"]
+    assert auth_codex._codex_pool_rate_limit_status() is None
+    assert threading.get_ident() not in threads
+    assert "Codex quota probe" in caplog.text
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_delegation_quota_error_only_lists_runnable_options(tmp_path, monkeypatch, pinned):
+    from datetime import UTC, datetime
+    from tools import delegate_tool_routes as routes
+
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    row["access_token"] = _jwt({"exp": time.time() + 3600})
+    reset = datetime.fromtimestamp(row["last_error_reset_at"], UTC)
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = _patch_httpx(monkeypatch, _StubResponse(200, _usage_payload(0, 100)))
+
+    class Routes:
+        name = "model_map"
+
+        def task_parameters(self, config):
+            return {"option": {"enum": ["astra", "working", "blocked", "broken"]}}
+
+        def route_task(self, task, config):
+            option = "astra" if pinned else task["option"]
+            if option == "astra":
+                return {"label": option, "provider": "openai-codex", "model": "gpt-6.3-astra"}
+            if option == "blocked":
+                raise routes.DelegationRouteError("disabled")
+            return {"label": option, "model": "test", "api_key": "test", "base_url": "http://localhost:9/v1",
+                    "reasoning_effort": "typo" if option == "broken" else None}
+
+    monkeypatch.setattr(routes, "_active_provider", lambda config: Routes())
+    for _ in range(2):
+        result, error = routes.resolve_task_routes([{"option": "astra", "goal": "test"}], {}, None)
+        assert not error
+        message = result[0].error
+        assert "quota exhausted" in message and "Credentials are still valid." in message
+        assert reset.strftime("%B %d, %Y at %H:%M UTC") in message
+        assert "API key" not in message and "delegation.base_url" not in message and "openrouter" not in message
+        assert message.endswith("Runnable routes: none." if pinned else "Runnable routes: working.")
+    assert len(calls) == 1
+    assert auth_codex._codex_pool_rate_limit_status()
+
+
+@pytest.mark.parametrize("via_delegation", [True, False])
+def test_delegation_rechecks_at_earliest_exhausted_window(tmp_path, monkeypatch, via_delegation):
+    from tools.delegate_tool_config import _runtime_provider_credentials
+
+    now = time.time()
+    store = _pool_only_rate_limited_store(now)
+    row = store["credential_pool"]["openai-codex"][0]
+    row["access_token"] = _jwt({"exp": now + 3600})
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    payload = _usage_payload(100, 0)
+    payload["rate_limit"]["primary_window"]["reset_at"] = now + 40
+    payload["rate_limit"]["secondary_window"]["reset_at"] = now + 1
+    payload["additional_rate_limits"] = [
+        {"rate_limit": {"primary_window": {"used_percent": 100, "reset_at": now + 100}}}]
+    response = _StubResponse(200, payload)
+    calls = _patch_httpx(monkeypatch, response)
+    route = {"provider": "openai-codex", "model": "gpt-6.3-astra"}
+    def resolve():
+        if via_delegation:
+            return _runtime_provider_credentials(route, None)
+        return resolve_codex_runtime_credentials()
+
+    with pytest.raises((ValueError, AuthError), match="quota exhausted"):
+        resolve()
+    assert auth_codex._codex_pool_rate_limit_status()["reset_at"] == now + 40
+    response._payload = {"rate_limit": {"primary_window": {"used_percent": 0, "reset_at": now + 604840},
+                                        "secondary_window": None}, "additional_rate_limits": None}
+    monkeypatch.setattr(time, "time", lambda: now + 39)
+    with pytest.raises((ValueError, AuthError), match="quota exhausted"):
+        resolve()
+    assert len(calls) == 1
+    monkeypatch.setattr(time, "time", lambda: now + 41)
+    assert resolve()["api_key"] == row["access_token"]
+    assert len(calls) == 2
+    assert auth_mod.read_credential_pool("openai-codex")[0]["last_error_reset_at"] is None
+
+
 def test_resolver_recovers_when_probe_confirms_reset(tmp_path, monkeypatch):
     """The screenshot bug: pool-only cooldown raises `quota exhausted (429);
     retry after Ns` even though the upstream window already reset.  A positive

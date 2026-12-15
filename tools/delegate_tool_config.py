@@ -522,12 +522,12 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
         endpoint = {"explicit_base_url": explicit_base_url} if explicit_base_url else {}
         runtime = resolve_runtime_provider(requested=configured_provider, target_model=v["model"], **endpoint)
     except Exception as exc:
-        raise ValueError(
-            f"Cannot resolve delegation provider '{configured_provider}': {exc}. "
-            f"Check that the provider is configured (API key set, valid provider name), "
-            f"or set delegation.base_url/delegation.api_key for a direct endpoint. "
-            f"Available providers: openrouter, nous, zai, kimi-coding, minimax."
-        ) from exc
+        from hermes_cli.auth import is_rate_limited_auth_error
+        message = f"Cannot resolve delegation provider '{configured_provider}': {exc}"
+        if not is_rate_limited_auth_error(exc):
+            message = (message.rstrip(".") + ". Check that the provider is configured (API key set, valid provider "
+                       "name), or set delegation.base_url/delegation.api_key for a direct endpoint.")
+        raise ValueError(message) from exc
 
     api_key = runtime.get("api_key", "")
     if not api_key:
