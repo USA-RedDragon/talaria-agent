@@ -3,6 +3,7 @@
 durable transcript: no second user row, no synthetic text, no repeated model call or tool run."""
 import json
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -95,6 +96,150 @@ def _assert_one_clean_turn(rows):
     blob = json.dumps(rows)
     assert "Hermes restarted" not in blob and "Gateway restarting" not in blob
     assert not any(r.get("display_kind") == "failed_turn" for r in rows)
+
+
+def _carry_child(agent):
+    agent._delegate_restart_handoff = True
+    boundary.request(agent, tool_round=False)
+
+
+def test_child_ttfb_on_last_attempt_replays_on_successor(tmp_path, monkeypatch):
+    agent = _agent(_db(tmp_path), "s1")
+    agent._api_max_retries = 1
+    agent._auto_recovery_cycles = 0
+    agent.api_mode, agent.platform, agent.model = "codex_responses", "subagent", "gpt-6.3-astra"
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "0.4")
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kw: MagicMock())
+    release = threading.Event()
+    kills = []
+
+    def stall(*args, **kwargs):
+        release.wait(5)
+        raise TimeoutError("no first event")
+
+    def abort(client, *, reason):
+        # The watchdog wins the race with the restart poll on the final attempt.
+        kills.append(reason)
+        _carry_child(agent)
+        release.set()
+
+    monkeypatch.setattr(agent, "_run_codex_stream", stall)
+    monkeypatch.setattr(agent, "_abort_request_openai_client", abort)
+    result = _run(agent, "search something")
+    assert kills == ["codex_ttfb_kill"]
+    assert result.get("handed_off") and not result.get("failed"), result
+    from tools import async_delegation as ad
+    from tools.delegate_tool_child_run import _build_result_entry, _SchemaOutcome
+    entry = _build_result_entry(agent, result, 0, 1.0, _SchemaOutcome(None, None, [], 0))
+    assert (entry["status"], entry["exit_reason"]) == ("interrupted", "handed_off")
+    record = {"delegation_id": "deleg_stall", "task_indexes": [0], "_handoff_boundary": True}
+    with patch.object(ad, "_persist_handoff", return_value=True) as persist:
+        assert ad._hand_off_unit(record, {"results": [entry]})
+    persist.assert_called_once_with("deleg_stall", [], [0], {})  # resume, not a kept failure
+    assert [r["role"] for r in _rows(tmp_path)] == ["user"]
+    resumed, final, _ = _resume(tmp_path)
+    assert final["final_response"] == "done"
+    assert resumed.client.chat.completions.create.call_count == 1
+    _assert_one_clean_turn(_rows(tmp_path))
+
+
+def test_child_in_flight_aborts_only_its_request_before_ttfb(tmp_path, monkeypatch):
+    agent = _agent(_db(tmp_path), "s1")
+    agent.api_mode = "codex_responses"
+    agent.model = "gpt-6.3-astra"
+    agent.platform = "subagent"
+    agent._api_max_retries = 1
+    agent._auto_recovery_cycles = 0
+    shared = agent.client
+    request = MagicMock()
+    aborted = threading.Event()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kw: request)
+
+    def stall(*args, **kwargs):
+        _carry_child(agent)
+        aborted.wait(3)
+        raise TimeoutError("no first event")
+
+    def abort(client, *, reason):
+        assert client is request
+        aborted.set()
+
+    monkeypatch.setattr(agent, "_run_codex_stream", stall)
+    monkeypatch.setattr(agent, "_abort_request_openai_client", abort)
+    result = _run(agent, "search something")
+    assert aborted.is_set() and result.get("handed_off"), result
+    assert agent.client is shared and not shared.close.called
+    assert agent._active_codex_stream_request_token is None
+    assert [r["role"] for r in _rows(tmp_path)] == ["user"]
+    assert _resume(tmp_path)[1]["final_response"] == "done"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_child_inline_request_cancelled_during_carry(tmp_path, monkeypatch, streaming):
+    agent = _agent(_db(tmp_path), "s1")
+    agent.platform = "subagent"
+    agent._api_max_retries = 1
+    agent._auto_recovery_cycles = 0
+    request = MagicMock()
+    aborted = threading.Event()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kw: request)
+    monkeypatch.setattr(agent, "_abort_request_openai_client", lambda client, **kw: aborted.set())
+    monkeypatch.setattr(agent, "_has_stream_consumers", lambda: streaming)
+
+    def model(**kwargs):
+        _carry_child(agent)
+        aborted.wait(2)
+        raise TimeoutError("no first event")
+
+    request.chat.completions.create.side_effect = model
+    result = _run(agent, "search something")
+    assert aborted.is_set() and result.get("handed_off"), result
+    assert request.chat.completions.create.call_count == 1
+
+
+def test_child_permanent_failure_during_carry_still_fails(tmp_path):
+    agent = _agent(_db(tmp_path), "s1")
+
+    def model(**kwargs):
+        _carry_child(agent)
+        exc = ValueError("invalid_request_error: unsupported parameter 'invalid_option'")
+        exc.status_code = 400
+        raise exc
+
+    agent.client.chat.completions.create.side_effect = model
+    result = _run(agent, "search something")
+    assert result.get("failed") and not result.get("handed_off"), result
+    assert "invalid_option" in result["error"]
+    assert agent.client.chat.completions.create.call_count == 1
+
+
+def test_carry_during_backoff_hands_off_before_another_attempt(tmp_path, monkeypatch):
+    agent = _agent(_db(tmp_path), "s1")
+    agent.client.chat.completions.create.side_effect = TimeoutError("timed out")
+    waits = []
+
+    def backoff(*args, **kwargs):
+        _carry_child(agent)
+        return 1
+
+    monkeypatch.setattr("agent.turn_api_error.compute_error_backoff", backoff)
+    from agent import turn_recovery
+    clock = MagicMock(wraps=turn_recovery.time)
+    clock.sleep.side_effect = waits.append
+    clock.time.side_effect = iter([0, 0.1, 1.1])
+    monkeypatch.setattr(turn_recovery, "time", clock)
+    result = _run(agent, "search something")
+    assert not waits and result.get("handed_off"), result
+    assert agent.client.chat.completions.create.call_count == 1
+
+
+def test_gateway_release_alone_does_not_disable_retries(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.turn_carry._released", True)
+    agent = _agent(_db(tmp_path), "s1")
+    agent.client.chat.completions.create.side_effect = [TimeoutError("timeout"), _response("done")]
+    result = _run(agent, "search something")
+    assert result["final_response"] == "done"
+    assert agent.client.chat.completions.create.call_count == 2
 
 
 def test_boundary_after_the_model_call_runs_the_tools_once_on_the_next_gateway(tmp_path):

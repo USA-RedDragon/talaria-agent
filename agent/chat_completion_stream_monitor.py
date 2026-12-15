@@ -273,8 +273,14 @@ class StreamingWaitMonitor:
         self._lifetime = StreamLifetime(resolve_stream_max_lifetime(self._stream_stale_timeout))
         logger.debug("stream watchdog armed: stale=%.0fs cap=%.0fs model=%s", self._stream_stale_timeout,
                      self._lifetime.cap, self.api_kwargs.get("model", "unknown"))
+        from agent.turn_boundary_handoff import carrying_child
         while not self._call_done.is_set():
             self._call_done.wait(timeout=0.3)
+            if (carrying_child(self.agent) and not self._call_done.is_set()
+                    and self.result["response"] is None and self.result["error"] is None):
+                # Cancel the attempt without charging a restart to provider health.
+                self._abort_for_interrupt(0.0)
+                return
             if sleep_watch is not None:
                 self._skip_sleep(sleep_watch.slept())
             _hb_now = time.time()

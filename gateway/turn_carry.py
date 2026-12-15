@@ -509,10 +509,9 @@ def carries_subagents(runner) -> bool:
 
 async def _carry_subagents(carry) -> bool:
     """Carry the background subagents like the turns (``delegation.restart_handoff``): each runs on to its next step
-    boundary here, its model call and tool round included, then stops and goes to the next gateway, which resumes it
-    from its stored transcript. Stopping them at the release cut their model calls, so the next gateway made those
-    calls again. Runs alongside the carry; returns once every unit is recorded as handed off. False when there is
-    nothing to carry this way."""
+    boundary here. Finish started tool rounds; abort uncommitted model requests for replay on the next gateway
+    from the stored transcript. Runs alongside the carry; returns once every unit is recorded as handed off.
+    False when there is nothing to carry this way."""
     from tools.delegate_tool_config import _get_restart_handoff
     if not getattr(carry.runner, "_restart_requested", False) or not _get_restart_handoff():
         return False

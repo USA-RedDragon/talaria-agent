@@ -967,6 +967,10 @@ class _InlineRequest:
             raise TimeoutError(
                 f"Non-streaming API call timed out before request dispatch (threshold: {int(self.stale_timeout)}s)")
         self.agent._active_request_abort = self.abort_hook
+        # The restart may have checked for the hook during client creation.
+        from agent.turn_boundary_handoff import carrying_child
+        if carrying_child(self.agent):
+            raise InterruptedError("Model call handed off before dispatch")
         return client
 
     def mark_done(self) -> None:
@@ -3683,7 +3687,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 _stream_attempt += 1
                 stream_attempt_id = self._start_stream_attempt()
                 # Else /stop closes the socket and the retry opens a fresh one (a full read timeout each).
-                if self.agent._interrupt_requested:
+                if self.agent._interrupt_requested or self._request_cancelled["value"]:
                     self._cancel_current_stream_attempt("interrupt_before_stream_retry")
                     raise InterruptedError("Agent interrupted before stream retry")
                 try:

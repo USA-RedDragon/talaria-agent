@@ -36,10 +36,28 @@ def request(agent: Any, *, tool_round: bool = True) -> None:
     with no result reads as cut, so it stops where every call it made has its result."""
     agent._handoff_boundary_top_only = not tool_round
     agent._handoff_boundary = True
+    # Unlike worker-backed requests, direct_api_call has no interrupt poller.
+    # Only its request-local hook is safe here; never close the agent or its pool.
+    if carrying_child(agent):
+        abort = getattr(agent, "_active_request_abort", None)
+        if callable(abort):
+            try:
+                abort("restart_handoff")
+            except Exception:
+                logger.warning("Could not abort inline model call for restart", exc_info=True)
 
 
 def requested(agent: Any) -> bool:
     return getattr(agent, "_handoff_boundary", False) is True
+
+
+def carrying_child(agent: Any) -> bool:
+    """Only a child explicitly marked for restart can replay an uncommitted model call.
+
+    A foreground turn still finishes its call; a child inside tools finishes the round.
+    Neither a process shutdown nor an ordinary user interrupt requests a replay.
+    """
+    return getattr(agent, "_delegate_restart_handoff", False) is True and requested(agent)
 
 
 def withdrawn(agent: Any) -> bool:

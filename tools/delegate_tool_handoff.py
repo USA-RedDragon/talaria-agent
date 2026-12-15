@@ -329,9 +329,9 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
     (``_release_handed_off_child``).
 
     ``boundary_until`` (the per-turn carry, ``gateway.restart_turn_handoff_per_turn``): first carry each child in a
-    turn to its next step boundary, as the carry does for chat turns: its model call and its tool round finish here
-    and it stops at the top of its next iteration (``agent.turn_boundary_handoff.request(tool_round=False)``), so
-    the next gateway repeats no model call and finds no cut tool call. A child not in a turn is stopped at once, as
+    turn to its next step boundary: unfinished model requests transfer to the successor, but a started tool round
+    finishes here before the top of the next iteration (``agent.turn_boundary_handoff.request(tool_round=False)``),
+    so the next gateway finds no cut tool call. A child not in a turn is stopped at once, as
     before. Children that have not reached a boundary by then go on to the steps above."""
     def hand_off(deadline: float, state: dict, boundary_until: Optional[float] = None) -> None:
         pending = dict(children)

@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
-from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.error_classifier import RETRYABLE_CLIENT_REASONS, TRANSIENT_REASONS, FailoverReason, classify_api_error
 from agent.provider_user_message import plain_provider_failure_result, provider_resets_at, provider_user_message
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
@@ -32,7 +32,7 @@ logger = logging.getLogger("agent.conversation_loop")
 
 @dataclass
 class ApiErrorVerdict:
-    """``action``: ``"continue"`` (retry the API call), ``"break"`` (leave the retry loop:
+    """``action``: ``"handoff"`` (retry on the successor), ``"continue"`` (retry here), ``"break"`` (leave the retry loop:
     fallback armed / redirect pending) or ``"return"`` (``result`` is the turn's result dict);
     ``"fallthrough"`` never happens — the handler always ends in an exit. The other fields
     are the retry-loop locals the handler rebinds; ``_provider_overflow_recovery_pending`` is
@@ -136,6 +136,11 @@ def handle_api_error(
         classified.retryable, classified.should_compress,
         classified.should_rotate_credential, classified.should_fallback,
     )
+    # A watchdog may beat the restart poll, even on the last attempt. Transfer the
+    # retry before any terminal error is persisted; deterministic failures still settle.
+    from agent.turn_boundary_handoff import carrying_child
+    if classified.retryable and classified.reason in TRANSIENT_REASONS and carrying_child(agent):
+        return _verdict("handoff")
     # The provider's own words for the switch notice, should this error end in a fallback.
     summarize = getattr(agent, "_summarize_api_error", None)
     from agent.fallback_notice import record_fallback_trigger

@@ -1445,9 +1445,12 @@ def interruptible_backoff_sleep(
     On interrupt with ``_retry`` given and a redirect pending: preserve the redirect, arm
     ``_retry.restart_with_redirected_messages`` and return ``None`` (caller rebuilds the
     turn). Otherwise return the ``interrupted`` result dict. ``None`` when the wait completed."""
+    from agent.turn_boundary_handoff import carrying_child
     sleep_end = time.time() + wait_time
     _touch_counter = 0
     while time.time() < sleep_end:
+        if carrying_child(agent):
+            return None  # the retry loop hands off before dispatching another request
         if agent._interrupt_requested:
             if _retry is not None and agent.clear_interrupt(preserve_redirect=True):
                 _retry.restart_with_redirected_messages = True

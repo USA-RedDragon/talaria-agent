@@ -1513,7 +1513,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from agent import turn_boundary_handoff as boundary
     while s.retry_count < s.max_retries:
+        if boundary.carrying_child(agent):
+            return boundary.finish(agent, s)
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result
@@ -1529,10 +1532,14 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             if _rc.action == "break":
                 return None
         except InterruptedError:
+            if boundary.carrying_child(agent) and not agent._interrupt_requested:
+                return boundary.finish(agent, s)
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None
         except Exception as api_error:
             _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
+            if _ae.action == "handoff":
+                return boundary.finish(agent, s)
             if _ae.action == "return":
                 return _ae.result
             if _ae.action == "break":

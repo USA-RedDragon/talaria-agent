@@ -270,6 +270,7 @@ class _NonStreamRequest:
         raise InterruptedError("Agent interrupted during API call")
 
     def run(self):
+        from agent.turn_boundary_handoff import carrying_child
         agent, wd = self.agent, self.wd
         if wd.codex:
             # Reset before the worker starts so a marker left over from a previous
@@ -285,6 +286,14 @@ class _NonStreamRequest:
         poll_count = 0
         while t.is_alive():
             t.join(timeout=0.3)
+            # A completed response/error wins the race. Otherwise abandon only this
+            # attempt, before the TTFB watchdog or a retry can hold up the carry.
+            if (carrying_child(agent) and t.is_alive()
+                    and self.result["response"] is None and self.result["error"] is None):
+                self.cancelled = True
+                self._abort_request("restart_handoff")
+                h._join_worker_for_relay_teardown(t, label="Restart handoff")
+                raise InterruptedError("Model call handed off for restart")
             poll_count += 1
             # Keep the quiet gateway heartbeat; only silence warrants a notice.
             # Resumed events clear our notice on the next poll, not 30s later.
