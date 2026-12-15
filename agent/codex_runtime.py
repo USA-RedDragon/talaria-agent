@@ -936,9 +936,10 @@ class _CodexResponseAssembler:
     # An assistant answer message item was announced (output_item.added, not commentary/analysis): its text deltas
     # are real answer text even when its done event never arrives. Bare output_text deltas carry no such proof.
     saw_answer_item_added = False
-    commentary_sent_len = 0  # chars of the active commentary item already sent paragraph by paragraph
 
-    def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
+    def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta,
+                 on_commentary_delta=None):
+        self.on_commentary_delta = on_commentary_delta
         self.model, self.on_text_delta, self.on_reasoning_delta = model, on_text_delta, on_reasoning_delta
         self.on_commentary_message, self.on_first_delta = on_commentary_message, on_first_delta
         self.output_items: list[Any] = []
@@ -965,7 +966,6 @@ class _CodexResponseAssembler:
             self.saw_answer_item_added = True
         if self.active_message_phase == "commentary":
             self.commentary_text_deltas = []
-            self.commentary_sent_len = 0
         # Record first-observed ordering for EVERY announced item; .done must reuse it or a mixed
         # announced/pending stream without output_index values reorders the calls.
         item_id = str(_event_field(item, "id", ""))
@@ -983,21 +983,6 @@ class _CodexResponseAssembler:
                     "output_index": announced_index, "sequence": announced_sequence,
                 }
 
-    def _flush_commentary_paragraphs(self) -> None:
-        """Send each completed ``\\n\\n``-terminated commentary paragraph as it streams (hub narration), not at item.done.
-        Held while any markup like a think block could be open, so private text is never split mid-tag."""
-        if self.on_commentary_message is None:
-            return
-        buffered = "".join(self.commentary_text_deltas)
-        if "<" in buffered:
-            return
-        end = buffered.rfind("\n\n")
-        if end < self.commentary_sent_len:
-            return
-        paragraph = buffered[self.commentary_sent_len:end].strip()
-        self.commentary_sent_len = end + 2
-        if paragraph:
-            self._safe(self.on_commentary_message, "on_commentary_message", paragraph)
 
     def _on_text_delta(self, event: Any, event_type: str) -> None:
         delta_text = _event_field(event, "delta", "")
@@ -1008,7 +993,7 @@ class _CodexResponseAssembler:
         phase = self.message_phases.get(str(_event_field(event, "item_id", "") or ""), self.active_message_phase)
         if phase == "commentary":
             self.commentary_text_deltas.append(delta_text)
-            self._flush_commentary_paragraphs()
+            self._safe(self.on_commentary_delta, "on_commentary_delta", delta_text)
             # Legacy fallback when no first-class commentary consumer is installed.
             if self.on_commentary_message is None:
                 self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
@@ -1111,21 +1096,10 @@ class _CodexResponseAssembler:
         for pending_key in pending_keys:
             self.pending_function_calls.pop(pending_key, None)
         if _message_phase(done_item) == "commentary" and self.on_commentary_message is not None:
-            full_text = "".join(self.commentary_text_deltas)
-            commentary_text = full_text.strip() or _output_text_of(done_item)
-            sent = self.commentary_sent_len if full_text.strip() else 0
-            if sent and commentary_text:
-                # Earlier paragraphs already went out; send the rest, and tell the agent the whole message is delivered.
-                commentary_text = full_text[sent:].strip()
-                if commentary_text:
-                    self._safe(self.on_commentary_message, "on_commentary_message", commentary_text,
-                               full_text.strip())
-                else:
-                    self._safe(self.on_commentary_message, "on_commentary_message", "", full_text.strip())
-            elif commentary_text:
+            commentary_text = "".join(self.commentary_text_deltas).strip() or _output_text_of(done_item)
+            if commentary_text:
                 self._safe(self.on_commentary_message, "on_commentary_message", commentary_text)
             self.commentary_text_deltas = []
-            self.commentary_sent_len = 0
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
         self.saw_terminal = True
@@ -1214,7 +1188,7 @@ class _CodexResponseAssembler:
 
 def _consume_codex_event_stream(
     event_iter: Any, *, model: str, on_text_delta=None, on_reasoning_delta=None, on_commentary_message=None,
-    on_first_delta=None, on_event=None, interrupt_check=None,
+    on_first_delta=None, on_event=None, interrupt_check=None, on_commentary_delta=None,
 ) -> SimpleNamespace:
     """Consume a Codex Responses SSE stream into a Response-shaped ``SimpleNamespace`` (see
     :class:`_CodexResponseAssembler`; ``status`` is ``completed`` when the stream ended with content but no
@@ -1227,7 +1201,8 @@ def _consume_codex_event_stream(
     True breaks the loop and may raise ``TimeoutError`` / ``InterruptedError`` for request retirement that
     must not become a partial final response."""
     assembler = _CodexResponseAssembler(model=model, on_text_delta=on_text_delta, on_reasoning_delta=on_reasoning_delta,
-                                        on_commentary_message=on_commentary_message, on_first_delta=on_first_delta)
+                                        on_commentary_message=on_commentary_message, on_first_delta=on_first_delta,
+                                        on_commentary_delta=on_commentary_delta)
     for event in event_iter:
         if on_event is not None:
             try:
@@ -1461,7 +1436,6 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 agent._abort_request_openai_client(active_client, reason="codex_stream_close_failed")
     show_commentary = getattr(agent, "show_commentary", True)
     wants_commentary = getattr(agent, "interim_assistant_callback", None) is not None and show_commentary
-    on_commentary_message = _live(agent._fire_streamed_codex_commentary) if wants_commentary else None
     call_role = ("delegated" if getattr(agent, "is_subagent", False)
                  else "fallback" if int(getattr(agent, "_fallback_index", 0) or 0) > 0 else "primary")
     for attempt in range(max_stream_retries + 1):
@@ -1495,9 +1469,13 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                               "api_request_id": getattr(agent, "_current_api_request_id", None)},
                     defer_logical_completion=True,
                 )
+                from agent.commentary_stream import CommentaryStream
+                commentary = CommentaryStream(agent) if wants_commentary else None
                 final = _consume_codex_event_stream(
                     event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
-                    on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,
+                    on_commentary_delta=_live(commentary.feed) if commentary else None,
+                    on_reasoning_delta=_live(agent._fire_reasoning_delta),
+                    on_commentary_message=_live(commentary.finish) if commentary else None,
                     on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                     on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
                 )

@@ -145,6 +145,16 @@ def _registered(key: str) -> tuple[str, ...]:
     return entry
 
 
+def source_prefix_start(text: str) -> int:
+    """Keep partial exact matches private until they complete or diverge."""
+    if not _VALUES_BY_HOME:
+        return len(text)
+    from agent.redact_vault_values import exact_prefix_start
+    from hermes_constants import hermes_home_key
+
+    return exact_prefix_start(text, _registered(hermes_home_key()))
+
+
 def redact_secret_source_values(text: str) -> str:
     """Exact-substring scrub of the current profile's applied secret-source values."""
     if not _VALUES_BY_HOME or not isinstance(text, str) or not text:

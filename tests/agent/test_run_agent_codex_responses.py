@@ -796,7 +796,7 @@ def test_consume_codex_stream_separates_commentary_from_analysis(monkeypatch):
     assert response.output == [commentary_item]
 
 
-def test_consume_codex_stream_flushes_commentary_paragraphs_incrementally():
+def test_consume_codex_stream_sends_deltas_without_splitting_the_interim():
     from agent.codex_runtime import _consume_codex_event_stream
 
     commentary_item = SimpleNamespace(
@@ -805,13 +805,14 @@ def test_consume_codex_stream_flushes_commentary_paragraphs_incrementally():
     )
     seen_at_delta = []
     commentary_messages = []
+    chunks = []
 
     def events():
         yield SimpleNamespace(type="response.output_item.added",
                               item=SimpleNamespace(type="message", phase="commentary", id="msg_c"))
         yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta="First step.")
         yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta="\n\nSecond")
-        seen_at_delta.append(list(commentary_messages))  # first paragraph already sent
+        seen_at_delta.append(list(chunks))
         yield SimpleNamespace(type="response.output_text.delta", item_id="msg_c", delta=" step.")
         yield SimpleNamespace(type="response.reasoning_text.delta", delta="private")
         yield SimpleNamespace(type="response.output_item.done", item=commentary_item)
@@ -821,10 +822,11 @@ def test_consume_codex_stream_flushes_commentary_paragraphs_incrementally():
     streamed = []
     _consume_codex_event_stream(
         events(), model="gpt-5-codex", on_text_delta=streamed.append,
-        on_reasoning_delta=reasoning.append, on_commentary_message=lambda text, whole=None: commentary_messages.append(text),
+        on_reasoning_delta=reasoning.append, on_commentary_message=commentary_messages.append,
+        on_commentary_delta=chunks.append,
     )
-    assert seen_at_delta == [["First step."]]
-    assert commentary_messages == ["First step.", "Second step."]
+    assert seen_at_delta == [["First step.", "\n\nSecond"]]
+    assert commentary_messages == ["First step.\n\nSecond step."]
     assert reasoning == ["private"]
     assert streamed == []
 
@@ -853,11 +855,11 @@ def test_run_codex_stream_incremental_commentary_is_not_sent_twice(monkeypatch):
 
     agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
     response = agent._run_codex_stream(_codex_request_kwargs())
-    assert delivered == ["Reading the config.", "Now editing it."]
+    assert delivered == [full]
     from agent.codex_responses_adapter import _normalize_codex_response
     normalized, finish_reason = _normalize_codex_response(response)
     agent._emit_interim_assistant_message(agent._build_assistant_message(normalized, finish_reason))
-    assert delivered == ["Reading the config.", "Now editing it."]
+    assert delivered == [full]
 
 
 def test_run_codex_stream_delivers_redacted_commentary_once(monkeypatch):

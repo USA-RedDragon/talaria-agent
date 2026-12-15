@@ -236,23 +236,14 @@ class StreamDeliveryMixin:
         except Exception:
             logger.debug("interim_assistant_callback error", exc_info=True)
 
-    def _fire_streamed_codex_commentary(self, text: str, whole: str | None = None) -> None:
-        """Deliver live Codex commentary immediately: a paragraph, or the rest of a message whose earlier
-        paragraphs were already sent (``whole`` is then the full message, recorded so the completed-response
-        fallback does not send it again)."""
+    def _fire_streamed_codex_commentary(self, text: str, *, already_streamed: bool = False) -> None:
+        """Seal the live segment or deliver the whole message to a non-streaming adapter."""
         if getattr(self, "interim_assistant_callback", None) is None or not isinstance(text, str):
             return
         visible = self._visible_commentary(text)
-        record = [visible]
-        if whole is not None:
-            whole_visible = self._visible_commentary(whole)
-            if whole_visible:
-                record.append(whole_visible)
-        if visible and visible != "(empty)" and not self._interim_text_was_delivered(visible):
-            self._deliver_interim(visible, already_streamed=False, record=record)
-        elif whole is not None:
-            for part in record:
-                self._record_delivered_interim_text(part)
+        if not visible or visible == "(empty)" or self._interim_text_was_delivered(visible):
+            return
+        self._deliver_interim(visible, already_streamed=already_streamed, record=[visible])
 
     def _emit_interim_assistant_message(self, assistant_msg: dict[str, Any]) -> None:
         """Surface a real mid-turn assistant commentary message to the UI layer. Does NOT set

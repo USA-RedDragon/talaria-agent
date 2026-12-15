@@ -53,6 +53,26 @@ def clear_vault_redaction_values() -> None:
         _VAULT_REDACTION_VALUES.pop(_vault_scope(), None)
 
 
+def vault_prefix_start(text: str) -> int:
+    """Index before a suffix which a later delta could complete into a vault value."""
+    with _VAULT_REDACTION_LOCK:
+        values = tuple(_VAULT_REDACTION_VALUES.get(_vault_scope(), ()))
+    return exact_prefix_start(text, values)
+
+
+def exact_prefix_start(text: str, values: tuple[str, ...]) -> int:
+    cut = len(text)
+    for value in values:
+        # A word boundary alone is not enough: a registered secret can contain spaces.
+        at = text.find(value[0], max(0, len(text) - len(value) + 1), cut)
+        while at >= 0:
+            if value.startswith(text[at:]):
+                cut = at
+                break
+            at = text.find(value[0], at + 1, cut)
+    return cut
+
+
 def redact_registered_vault_values(text: str) -> str:
     """Exact-substring scrub of every vault secret value registered for the current profile."""
     if not isinstance(text, str) or not text:
