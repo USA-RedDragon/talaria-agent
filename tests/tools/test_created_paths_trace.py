@@ -230,7 +230,7 @@ def test_a_traced_path_is_deleted_by_its_own_chat_named_with_a_tilde(home, monke
     (made / "x").write_text("1")
     cp.record_command(agent, "mkdir x", _traced({"path": str(made), "dir": True}), _probe(home, "mkdir x"))
     out = json.loads(cp.leftovers_tool("delete", paths=["~/.cache/hx-check"], agent=agent))
-    assert out == {"ok": True, "deleted": [str(made)], "refused": {}, "unknown": []}
+    assert out == {"ok": True, "deleted": [str(made)], "methods": {str(made): "rm"}, "refused": {}, "unknown": []}
     assert not made.exists()
     # a second delete finds it gone and says so, instead of calling it unproven
     again = json.loads(cp.leftovers_tool("delete", paths=["~/.cache/hx-check", str(made), "$HOME/.cache/hx-check"],
