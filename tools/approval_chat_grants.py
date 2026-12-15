@@ -139,7 +139,7 @@ def url_source(ref: str, *, clone: bool = False, display: bool = False) -> str |
     if scheme not in ("http", "https", "ftp", "git", "ssh") or not host:
         return None
     host = host.lower().rstrip(".").removeprefix("www.")
-    if not _HOST_RE.fullmatch(host) or "." not in host:
+    if not _HOST_RE.fullmatch(host) or host == "localhost" or ".." in host:
         return None
     if port and port != {"http": 80, "https": 443, "ftp": 21, "git": 9418, "ssh": 22}[scheme]:
         host = f"{host}:{port}"
@@ -189,7 +189,7 @@ def judge_source(text: str) -> tuple[str, str] | None:
     if not isinstance(text, str):
         return None
     ref = text.strip()
-    if not ref or len(ref) > 200 or _JUDGE_BAD.search(ref.rstrip(".")):
+    if not ref or len(ref) > 200 or not card_identity(ref):
         return None
     image = image_source(ref)
     if image is not None:
@@ -257,21 +257,21 @@ def bare_image_source(text: str, commands: Iterable[str]) -> tuple[str, str] | N
     if not want or not re.fullmatch(r"[a-z0-9][\w.-]*(?:/[\w.-]+)*", want) or ".." in want:
         return None
     found: dict[str, str] = {}
+    from tools.approval_automode import _shell_units, _image_export
     for command in commands:
-        words = re.split(r"[\s;&|()]+", command or "")
-        for i, word in enumerate(words):
-            if os.path.basename(word) not in _IMAGE_TOOLS:
+        for words in _shell_units(command):
+            prog, args = os.path.basename(words[0]), words[1:]
+            if prog not in _IMAGE_TOOLS:
                 continue
-            for arg in words[i + 1:i + 12]:
-                if not arg or arg.startswith("-"):
-                    continue
-                cand = arg.strip("'\"")
-                if "/" not in cand.split(":", 1)[0] or "." not in cand.split("/", 1)[0]:
-                    cand = "docker.io/" + cand
-                hit = image_source(cand)
-                if hit and (hit[0].split("/", 1)[1] == want or hit[0].split("/", 1)[1] == "library/" + want):
-                    found[hit[0]] = hit[1]
+            export = _image_export(prog, args)
+            hit = image_source(export[0]) if export else _container_operand(prog, args)
+            if hit and hit[0].split("/", 1)[1] in (want, "library/" + want):
+                found[hit[0]] = hit[1]
     return next(iter(found.items())) if len(found) == 1 else None
+
+
+def shared_host(host: str) -> bool:
+    return host in _JUDGE_HOSTS or host in _REGISTRIES
 
 
 def forge_repo(url: str) -> str | None:
@@ -320,43 +320,107 @@ def covers(grants: Any, ref: str) -> bool:
     return bool(ids & set(grants))
 
 
-_CMD_URL = re.compile(
-    r"(?:git\+)?(?:https?|ssh|git|ftp)://[^\s'\"<>|;&`)(\\]+"
-    r"|\b[\w.-]+@[\w.-]+\.[a-z]{2,}:/?[\w.-]+/[\w.-]+"
-    r"|\b(?:github|gitlab|bitbucket|gist):[\w.-]+/[\w.-]+", re.IGNORECASE)
-_PKG_CMD = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|exec|dlx|x)\b|\bnpx\b|\bgo\s+(?:install|run|get)\b")
+_HTTP_VALUES = frozenset({
+    '-d', '--data', '--data-raw', '--data-ascii', '--data-binary', '--data-urlencode', '--json',
+    '-H', '--header', '-F', '--form', '--form-string', '-X', '--request', '-T', '--upload-file',
+    '-u', '--user', '-x', '--proxy', '-e', '--referer', '-A', '--user-agent', '-b', '--cookie',
+    '-c', '--cookie-jar', '--post-data', '--post-file', '--body-data', '--body-file', '--method',
+    '--output-dir', '--directory-prefix', '-P', '-o', '--output', '--output-document', '-K', '--config',
+})
 
 
-def command_sources(command: str) -> list[tuple[str, str | None]]:
-    """``(reference, identity)`` for each remote source a shell command or script names: URLs (``https``,
-    ``git+https``, ``ssh``, ``ftp``), ``git@host:owner/repo``, ``github:owner/repo``, and for ``npm install`` and
-    ``go install`` the ``owner/repo`` and ``host/owner/repo`` shorthands. Order of appearance, no repeats. The
-    identity is ``None`` when the reference names no source (a URL built from a variable)."""
-    out: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
+def _operands(args, values):
+    words = iter(args)
+    for word in words:
+        if word == '--':
+            yield from words
+            break
+        if word in values:
+            next(words, None)
+        elif not word.startswith('-'):
+            yield word
 
-    def add(ref: str, ident: str | None) -> None:
-        if ref not in seen:
-            seen.add(ref)
-            out.append((ref, ident))
 
-    text = command or ""
-    for m in _CMD_URL.finditer(text):
-        ref = m.group(0).rstrip(".,;:!?\"'")
-        add(ref, url_source(ref))
-    for segment in re.split(r"&&|\|\||;|\||\n", text):
-        golike = re.match(r"\s*go\s+(?:install|run|get)\b", segment)
-        if not (golike or _PKG_CMD.search(segment)):
-            continue
-        for word in (w.strip("'\"") for w in segment.split()):
-            if word.startswith(("-", ".", "/", "~", "$")) or "://" in word or ":" in word:
+def _container_operand(prog, args):
+    if prog not in ('docker', 'podman', 'nerdctl') or not args or args[0] not in ('run', 'create', 'pull'):
+        return None
+    values = {'--name', '--entrypoint', '-e', '--env', '--env-file', '-v', '--volume', '--mount',
+              '-p', '--publish', '--network', '-w', '--workdir', '-u', '--user', '--platform', '--pull'}
+    ref = next(_operands(args[1:], values), '')
+    if not ref or '://' in ref:
+        return None
+    if '/' not in ref or '.' not in ref.split('/')[0]:
+        ref = 'docker.io/' + ref
+    return image_source(ref)
+
+
+def download_urls(prog: str, args: list[str]) -> list[str]:
+    """Transfer operands only. An HTTP body, referrer, proxy, etc. is not a download target."""
+    values = _HTTP_VALUES | ({'-O'} if prog == 'wget' else set())
+    options = []
+    for word in args:
+        if prog == 'curl' and re.fullmatch(r'-[fsSLkIvq]+[dHFexuATocX]', word):
+            word = '-' + word[-1]  # short options clustered before a value-taking flag
+        options.append(word.removeprefix('--url='))
+    return [w for w in _operands(options, values) if re.match(r'(?:https?|ftp)://', w, re.IGNORECASE)]
+
+
+def command_sources(command: str, *, saved_only: set | None = None) -> list[tuple[str, str | None]]:
+    """Source operands of fetch/install operations. Unknown targets remain unknown for grant checks."""
+    from tools.approval_automode import (_shell_steps, _SHELLS, _CLONE_OPTS_WITH_VALUE,
+                                         _INSTALLERS, _INSTALL_VERBS, _VALUE_FLAGS)
+    out = {}
+    saved_refs, streamed = set(), set()
+    steps = list(_shell_steps(command))
+    for i, (words, op) in enumerate(steps):
+        prog, args = os.path.basename(words[0]), words[1:]
+        if prog in ('python', 'python3') and args[:2] == ['-m', 'pip']:
+            prog, args = 'pip', args[2:]
+        if prog in ('curl', 'wget'):
+            sink = steps[i + 1][0] if op == '|' and i + 1 < len(steps) else []
+            runs = sink and os.path.basename(sink[0]) in _SHELLS | {'python', 'python3', 'perl', 'ruby', 'node', 'tar'}
+            runs = runs and '-c' not in sink and not any(not w.startswith('-') for w in sink[1:])
+            saved = '>' in args or prog == 'wget' and not any(w.endswith('O-') for w in args) or any(
+                w in ('--output', '--output-document', '--remote-name') or w.startswith(('--output=', '--output-document='))
+                or re.fullmatch(r'-[a-zA-Z]*[oO]', w) for w in args)
+            if runs or saved:
+                for ref in download_urls(prog, args):
+                    (streamed if runs else saved_refs).add(ref)
+                    out[ref] = url_source(ref)
+        elif prog in ('git', 'gh'):
+            rest = _operands(args, _CLONE_OPTS_WITH_VALUE | {'-C', '--git-dir', '--work-tree', '--config-env'})
+            verb = next(rest, '')
+            if prog == 'gh':
+                if verb != 'repo' or next(rest, '') != 'clone':
+                    continue
+            elif verb not in ('clone', 'fetch', 'pull'):
                 continue
-            if golike:  # go install host/owner/repo/cmd@version
-                if re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[\w.-]+/[\w.-]+(?:/[\w./-]*)?(?:@[\w.-]+)?", word, re.IGNORECASE):
-                    add(word, url_source("https://" + word.split("@")[0], clone=True))
-            elif re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*(?:#[\w./-]+)?", word):  # npm: owner/repo is GitHub
-                add(word, source_identity("github.com/" + word.split("#")[0]))
-    return out
+            ref = next(rest, '')
+            if prog == 'gh' and source_identity(ref):
+                ref = 'https://github.com/' + ref if ref.count('/') == 1 else ref
+            if ref and (url_source(ref, clone=True) or '$' in ref or '://' in ref):
+                out[ref] = url_source(ref, clone=True)
+        elif prog in ('docker', 'podman', 'nerdctl'):
+            image = _container_operand(prog, args)
+            if image:
+                out['docker://' + image[1]] = image[0]
+        elif prog in _INSTALLERS:
+            if prog in ('npm', 'pnpm', 'yarn', 'bun') and args[:1] == ['run']:
+                continue
+            if prog not in ('npx', 'bunx', 'uvx'):
+                if not args or args[0] not in _INSTALL_VERBS:
+                    continue
+                args = args[2:] if args[0] in ('pip', 'tool') else args[1:]
+            for ref in _operands(args, _VALUE_FLAGS):
+                if '://' in ref or _NPM_SHORTHAND.fullmatch(ref) or ref.startswith('git@'):
+                    out[ref] = url_source(ref)
+                elif prog == 'go' and re.fullmatch(r'[\w.-]+\.[a-z]+/[\w.-]+/[\w./-]+(?:@[\w.-]+)?', ref):
+                    out[ref] = url_source('https://' + ref.split('@')[0], clone=True)
+                elif prog in ('npm', 'npx', 'pnpm', 'yarn', 'bun', 'bunx') and re.fullmatch(r'[\w-][\w.-]*/[\w-][\w.-]*(?:#[\w./-]+)?', ref):
+                    out[ref] = source_identity('github.com/' + ref.split('#')[0])
+    if saved_only is not None:
+        saved_only.update(saved_refs - streamed)
+    return list(out.items())
 
 
 def sources_in(text: str) -> list[str]:
@@ -494,19 +558,44 @@ def record_events(db, session_id: str, events: list[dict]) -> int:
 
 
 def card_identity(ref: str) -> str | None:
-    """The identity a card's source names: an identity already (``github.com/o/r``, ``dl.example.com``,
-    ``docker.io/o/i``), or a URL or ``owner/repo`` reference."""
+    """Parse one complete card identity, never an arbitrary URL prefix or a list."""
     if not isinstance(ref, str):
         return None
     ref = ref.strip()
-    image = image_source(ref)
-    if image is not None:
-        return image[0]
-    if not ref or any(c.isspace() for c in ref) or "," in ref:
+    if not ref or len(ref) > 300 or _JUDGE_BAD.search(ref) or '#' in ref or ref.count('://') > 1:
         return None
-    if "://" not in ref and "@" not in ref and ":" not in ref.split("/", 1)[0] and "." in ref.split("/", 1)[0]:
-        return ref.lower() if re.fullmatch(r"[a-z0-9][\w.@~+-]*(?::\d+)?(?:/[\w.@~+-]+)*", ref, re.IGNORECASE) else None
-    return url_source(ref) or source_identity(ref)
+    if ref.lower().endswith(('.insteadof', '.pushinsteadof')):
+        return None
+    if '://' in ref:
+        if not ref.startswith(('https://', 'http://', 'git://', 'ssh://', 'docker://', 'oci://')):
+            return None
+        ref = ref.split('://', 1)[1].rstrip('/')
+    if ref.startswith('git@'):
+        ref = ref[4:].replace(':', '/', 1)
+    host, *path = ref.lower().split('/')
+    if host in _REGISTRIES:
+        image = image_source(ref)
+        return image[0] if image and re.fullmatch(r'[\w./-]+(?::[\w.-]+)?(?:@sha256:[\da-f]{64})?', ref) else None
+    if '.' not in host and len(path) == 1:
+        return source_identity(ref) if re.fullmatch(r'[\w.-]+/[\w.-]+', ref) else None
+    name, sep, port = host.partition(':')
+    if sep and (not re.fullmatch(r'[0-9]{1,5}', port) or not 0 < int(port) <= 65535):
+        return None
+    if name == 'localhost' or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', s) for s in name.split('.')):
+        return None
+    if any(not re.fullmatch(r'[\w~+-][\w.~+-]*', part.removeprefix('@') if i == 0 and host in _PROJECT_HOSTS else part)
+           or part.endswith('.') for i, part in enumerate(path)):
+        return None
+    if host in _PROJECT_HOSTS:
+        if not path or len(path) != (2 if path[0].startswith('@') else 1):
+            return None
+    elif path or host in _JUDGE_HOSTS:
+        if len(path) != 2 and not (host == 'gitlab.com' and len(path) > 2):
+            return None
+        path[-1] = path[-1].removesuffix('.git')
+        if not path[-1]:
+            return None
+    return '/'.join([host, *path])
 
 
 def _card_words(src: str, where: str) -> str:
