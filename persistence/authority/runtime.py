@@ -217,7 +217,9 @@ class Compress(_Command):
 class Delete(_Command):
     """``delete``: retire the session and every row of its conversation."""
 
+    rollback: bool | None = None
     operation: ClassVar[str] = "delete"
+    _keys: ClassVar[tuple[str, ...]] = ("rollback",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +333,8 @@ def _parse_compress(operation: str, payload: dict[str, Any]) -> MutationCommand 
 
 
 def _parse_transcript(operation: str, payload: dict[str, Any]) -> MutationCommand | None:
+    if operation == "delete" and set(payload) == {"rollback"} and payload["rollback"] is True:
+        return Delete(rollback=True)
     if operation in {"delete", "reset"} and not payload:
         return Delete() if operation == "delete" else Reset()
     if operation == "import" and set(payload) == {"sessions"} and isinstance(payload["sessions"], list):

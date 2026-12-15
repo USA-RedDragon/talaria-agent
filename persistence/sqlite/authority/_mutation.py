@@ -92,7 +92,8 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         if operation == 'delete':
             # A trashed chat keeps its plugin copies (memory providers); only a purge tells them.
             gone = (None if projection.get('trashed') else
-                    SessionGone(tuple(projection.get('deleted_ids') or (session_id,)), 'delete'))
+                    SessionGone(tuple(projection.get('deleted_ids') or (session_id,)),
+                                'rollback' if payload.get('rollback') else 'delete'))
         elif payload.get('archived') is True and session is not None and not session['archived']:
             gone = SessionGone(tuple(affected) or (session_id,), 'archive')
         conn.executemany('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',

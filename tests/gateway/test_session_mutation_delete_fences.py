@@ -10,6 +10,30 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('payload, explicit', [({}, True), ({'rollback': True}, False)])
+async def test_only_user_delete_marks_hook_explicit(tmp_path, monkeypatch, payload, explicit):
+    events = []
+    monkeypatch.setattr('hermes_cli.lifecycle.invoke_hook',
+                        lambda name, **kw: events.append(kw) if name == 'on_session_delete' else None)
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, 's', 'test')
+        epoch = db.runtime.begin_epoch(instance_id='owner')
+        authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned', instance_id='owner',
+                                     epoch=epoch, persistence=storage_handle(tmp_path))
+        authority.sessions['s'] = LiveSession(None, 'route')
+        owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+        try:
+            response = await owner.dispatch({'id': 1, 'method': 'session.mutate', 'params': {'session_id': 's',
+                'request_id': 'delete', 'expected_revision': 0, 'expected_generation': 0,
+                'operation': 'delete', 'payload': payload}})
+            assert 'error' not in response
+            assert events[0]['reason'] == ('delete' if explicit else 'rollback')
+            assert [(e['session_id'], e.get('explicit_delete', False)) for e in events] == [('s', explicit)]
+        finally:
+            await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_delete_cannot_remove_a_live_delegate_without_a_claim(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')

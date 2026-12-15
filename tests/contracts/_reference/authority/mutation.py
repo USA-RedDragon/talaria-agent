@@ -143,7 +143,8 @@ class MutationMixin:
             authority = state.snapshot
             gone = None
             if parsed.operation == "delete":
-                gone = SessionGone(tuple(projection.get("deleted_ids") or (session_id,)), "delete")
+                gone = SessionGone(tuple(projection.get("deleted_ids") or (session_id,)),
+                                   "rollback" if payload.get("rollback") else "delete")
             elif payload.get("archived") is True and session is not None and not was_archived:
                 gone = SessionGone(tuple(affected) or (session_id,), "archive")
             for target in affected:
