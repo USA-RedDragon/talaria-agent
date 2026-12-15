@@ -91,8 +91,15 @@ class _Admin:
         return 0
 
 
-def _messages(caplog, *, debug=False):
-    return [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "hermes_state" and (debug or r.levelname != "DEBUG")]
+def _messages(caplog, *, debug=False, deletion=None):
+    messages = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "hermes_state" and (debug or r.levelname != "DEBUG")]
+    if deletion is not None:
+        # Check the audit record before the existing, exact maintenance log sequence.
+        # Only the outer test runner frames vary with the pytest environment.
+        level, audit = messages.pop(0)
+        assert level == "INFO"
+        assert audit.startswith(f"session deleted: {deletion} <- ")
+    return messages
 
 
 # ── after_sessions_removed and emit_session_deleted ─────────────────────────
@@ -153,7 +160,9 @@ def test_a_failing_hook_never_breaks_the_delete(monkeypatch, caplog, scope_a):
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     session_retention.emit_session_deleted(scope_a.profile_dir, ["s-j"], reason="delete", primary="s-j")
     # CONTRACT: the dispatch fails open with one warning.
-    assert _messages(caplog) == [("WARNING", "on_session_delete dispatch failed")]
+    deletion = ("reason=delete primary=s-j count=1 ids=s-j "
+                f"caller={__name__}:test_a_failing_hook_never_breaks_the_delete")
+    assert _messages(caplog, deletion=deletion) == [("WARNING", "on_session_delete dispatch failed")]
 
 
 # ── archive_sessions ──────────────────────────────────────────────────────────
@@ -238,7 +247,9 @@ def test_run_auto_prune_prunes_closes_and_vacuums(backend, scope_a, sessions_dir
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     result = _prune(store, scope_a, admin, retention_days=90, sessions_dir=sessions_dir, min_vacuum_freelist_ratio=-1.0)
     assert result == {"skipped": False, "pruned": 2, "closed": 1, "vacuumed": True, "freelist_ratio": 0.0}
-    assert _messages(caplog) == [("INFO", "state.db auto-maintenance: closed 1 stale open session(s), pruned 2 session(s) inactive for 90 days + VACUUM")]
+    deletion = ("reason=prune primary=s-old1 count=2 ids=s-old1,s-old2 "
+                f"caller={__name__}:_prune <- {__name__}:test_run_auto_prune_prunes_closes_and_vacuums")
+    assert _messages(caplog, deletion=deletion) == [("INFO", "state.db auto-maintenance: closed 1 stale open session(s), pruned 2 session(s) inactive for 90 days + VACUUM")]
     files = ["request_dump_s-old1_1.json", "s-old1.json", "s-old1.jsonl", "session_s-old1.json"]
     # CONTRACT: the prune's post-commit work in order, the transcript files last.
     assert events == [
@@ -282,7 +293,9 @@ def test_run_auto_prune_skips_vacuum(backend, scope_a, events, caplog, admin, ex
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     ratio = {"min_vacuum_freelist_ratio": -1.0} if admin.blockers else {}
     assert _prune(store, scope_a, admin, retention_days=90, **ratio) == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, **expected}
-    assert _messages(caplog, debug=True) == [("DEBUG", debug_line),
+    deletion = ("reason=prune primary=s-o count=1 ids=s-o "
+                f"caller={__name__}:_prune <- {__name__}:test_run_auto_prune_skips_vacuum")
+    assert _messages(caplog, debug=True, deletion=deletion) == [("DEBUG", debug_line),
                                              ("INFO", "state.db auto-maintenance: closed 0 stale open session(s), pruned 1 session(s) inactive for 90 days")]
     assert "vacuum" not in admin.calls
     assert store.state_meta.get("last_vacuum") is None
@@ -320,7 +333,9 @@ def test_run_auto_prune_survives_a_failing_vacuum(backend, scope_a, events, capl
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     result = _prune(store, scope_a, _Admin(vacuum_error=RuntimeError("vac boom")), retention_days=90, min_vacuum_freelist_ratio=-1.0)
     assert result == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, "freelist_ratio": 0.0}
-    assert _messages(caplog) == [("WARNING", "state.db VACUUM failed: vac boom"),
+    deletion = ("reason=prune primary=s-o count=1 ids=s-o "
+                f"caller={__name__}:_prune <- {__name__}:test_run_auto_prune_survives_a_failing_vacuum")
+    assert _messages(caplog, deletion=deletion) == [("WARNING", "state.db VACUUM failed: vac boom"),
                                  ("INFO", "state.db auto-maintenance: closed 0 stale open session(s), pruned 1 session(s) inactive for 90 days")]
     assert {key: store.state_meta.get(key) is not None for key in ("last_auto_prune", "last_vacuum")} == {"last_auto_prune": True, "last_vacuum": False}
 
