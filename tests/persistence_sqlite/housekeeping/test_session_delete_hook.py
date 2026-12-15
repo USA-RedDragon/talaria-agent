@@ -71,6 +71,18 @@ def _archived(store, sid, archived):
     return change.changed
 
 
+def test_only_the_explicit_api_delete_marks_the_requested_row(store, hook, tmp_path):
+    from gateway.platforms.api_server_store import delete_session
+
+    _, events = hook
+    for sid in ("api", "internal"):
+        create_session(store.holder(), sid, source="cli")
+    assert delete_session(store, "api", tmp_path)
+    _deleted(store, store.sessions.delete(SessionId("internal"), media_root=MEDIA_ROOT), "delete", primary="internal")
+    assert [(e["session_id"], e.get("explicit_delete"), e["row_after"]) for e in events] == [
+        ("api", True, None), ("internal", None, None)]
+
+
 def test_every_delete_and_archive_path_fires_once_after_commit(store, hook):
     _, events = hook
     holder = store.holder()

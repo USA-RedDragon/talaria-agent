@@ -41,7 +41,7 @@ def _delete_caller(depth: int = 6) -> str:
     return " <- ".join(out) or "unknown"
 
 
-def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None):
+def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None, explicit_delete=False):
     """Fire ``on_session_delete`` after a committed delete or deliberate archive.
 
     Call right after the write commits (before follow-up cleanup that can raise), with the ids it removed or, for ``reason="archive"``, hid. *primary* is the session the caller asked for; without it the first id stands in (bulk sweeps). ``deleted_ids`` rides along when more than one row went. Dispatch runs under the store's own profile home *store_home*, so a process touching another profile's store reaches THAT profile's plugins. Late-bound and fail-open: never breaks the delete.
@@ -61,6 +61,10 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         home = os.path.abspath(os.fspath(store_home))
         profile = profile_name_for_home(home)
         payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
+        # Internal discards and expired trash also report "delete". Never infer user
+        # intent from that reason, or transfer it to a cascade or a bulk sweep.
+        if explicit_delete and reason == "delete" and primary in ids:
+            payload["explicit_delete"] = True
         if len(ids) > 1:
             payload["deleted_ids"] = ids
         if sessions_dir is not None:
@@ -133,7 +137,7 @@ def collect_retired_media(store, store_home) -> None:
 
 
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
-                           sessions_dir: Optional[Path] = None) -> None:
+                           sessions_dir: Optional[Path] = None, explicit_delete: bool = False) -> None:
     """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*.
 
     A delete that moved chats to the trash (``TrashedIds``) removed nothing: plugins and memory providers hear only of the
@@ -143,7 +147,8 @@ def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, rea
         if not removed_ids.purged:
             return
         removed_ids, reason, primary = removed_ids.purged, "delete", None
-    emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+    emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir,
+                         explicit_delete=explicit_delete)
     collect_retired_media(store, store_home)
     for session_id in removed_ids:
         remove_session_files(sessions_dir, session_id)

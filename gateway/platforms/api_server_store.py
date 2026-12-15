@@ -61,7 +61,7 @@ def delete_session(store, session_id, sessions_dir) -> bool:
     from session_retention import after_sessions_removed
     removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=str(native_inputs_root()))
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
-                           sessions_dir=sessions_dir)
+                           sessions_dir=sessions_dir, explicit_delete=True)
     return bool(removed)
 
 

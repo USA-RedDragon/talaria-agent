@@ -299,7 +299,8 @@ def _discard_unfinished_runs(db, stored_ids: list[str], *, persistence=None) -> 
             advance(db, old, End("replaced"), persistence=persistence)
 
 
-def _delete_unfinished_chat(db, session_id: str, *, sessions_dir, media_root: str, persistence=None) -> bool:
+def _delete_unfinished_chat(db, session_id: str, *, sessions_dir, media_root: str, persistence=None,
+                            explicit_delete: bool = False) -> bool:
     """Delete *session_id* as ``session.delete`` does, refusing a chat under a live turn lease or compression lock;
     True when it existed. Through the writer handle beside *db*: the delete, then ``after_sessions_removed`` once it
     committed (the retired media under *media_root*, the transcript files under *sessions_dir*); else on *db*."""
@@ -310,7 +311,7 @@ def _delete_unfinished_chat(db, session_id: str, *, sessions_dir, media_root: st
     from session_retention import after_sessions_removed
     removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=media_root)
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
-                           sessions_dir=sessions_dir)
+                           sessions_dir=sessions_dir, explicit_delete=explicit_delete)
     return bool(removed)
 
 

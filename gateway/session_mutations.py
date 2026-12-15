@@ -308,7 +308,7 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
                     media_root=str(native_inputs_root()) if operation == 'delete' else None, owner=owner_rule())
                 if outcome.gone is not None:
                     emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids, reason=outcome.gone.reason,
-                                         primary=ref.session_id)
+                                         primary=ref.session_id, explicit_delete=operation == 'delete')
                 return outcome
             if operation == 'delete':
                 from gateway.session_onboarding import ending_run_on_delete

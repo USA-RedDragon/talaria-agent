@@ -160,7 +160,8 @@ def _mutate_offline_store(profile, actor, params):
                 media_root=str(native_inputs_root()) if params['operation'] == 'delete' else None, owner=owner_rule())
             if outcome.gone is not None:
                 emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids,
-                                     reason=outcome.gone.reason, primary=params['session_id'])
+                                     reason=outcome.gone.reason, primary=params['session_id'],
+                                     explicit_delete=params['operation'] == 'delete')
             return outcome.result
         finally:
             store.close()
