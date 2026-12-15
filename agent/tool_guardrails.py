@@ -70,7 +70,6 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
 
 # Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
 _DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
-_DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
 
 # Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
 # api_server has a live client) doing real edit -> re-run work keep the warn-only default.
@@ -91,11 +90,9 @@ def _is_non_interactive_platform(platform: str | None) -> bool:
 
 @dataclass(frozen=True)
 class LoopCapConfig:
-    """Per-turn hard ceilings on web_search calls / subagent spawns; count total calls (not
-    repeats), fire regardless of ``hard_stop_enabled``; ``0`` disables a cap."""
+    """Web searches per turn, regardless of ``hard_stop_enabled``; 0 disables the cap."""
 
     max_web_searches: int = _DEFAULT_MAX_WEB_SEARCHES_PER_TURN
-    max_subagents: int = _DEFAULT_MAX_SUBAGENTS_PER_TURN
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> LoopCapConfig:
@@ -272,10 +269,6 @@ _DECISION_MESSAGES: dict[str, str] = {
         "Blocked web_search: this turn has already made {cap} web searches, the per-turn limit. "
         "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
     ),
-    "loop_subagent_cap": (
-        "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
-        "This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."
-    ),
 }
 
 _IDENTICAL_CALL_NOTICE = (
@@ -291,12 +284,6 @@ _IDENTICAL_CYCLE_NOTICE = (
     "Do not repeat the batch — change arguments, use a different tool, or "
     "proceed with what you have.]"
 )
-
-# tool -> (LoopCapConfig field, controller counter attribute, decision code)
-_LOOP_CAPS: dict[str, tuple[str, str, str]] = {
-    "web_search": ("max_web_searches", "_turn_web_search_count", "loop_web_search_cap"),
-    "delegate_task": ("max_subagents", "_turn_subagent_count", "loop_subagent_cap"),
-}
 
 
 class ToolCallGuardrailController:
@@ -331,7 +318,6 @@ class ToolCallGuardrailController:
         # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
-        self._turn_subagent_count = 0
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -354,10 +340,15 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        # Loop caps apply regardless of hard_stop_enabled (which only governs the detector).
-        cap_block = self._check_loop_cap(tool_name, args, signature)
-        if cap_block is not None or not self.config.hard_stop_enabled:
-            return cap_block or allow
+        # Search cap applies regardless of hard_stop_enabled. Delegation is bounded by
+        # live concurrency, never by how many children a turn has already launched.
+        if tool_name == "web_search":
+            cap = self.config.loop_caps.max_web_searches
+            if cap and self._turn_web_search_count >= cap:
+                return self._decide("block", "loop_web_search_cap", tool_name, self._turn_web_search_count, signature, cap=cap)
+            self._turn_web_search_count += 1
+        if not self.config.hard_stop_enabled:
+            return allow
         # A mutation since this call last failed makes the retry a new experiment.
         exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
@@ -390,7 +381,11 @@ class ToolCallGuardrailController:
             exact_count = self._exact_failure_counts.get(signature, 0)
             if not throttled:
                 exact_count = self._exact_failure_counts[signature] = exact_count + 1
-            same_count = self._same_tool_failure_counts[tool_name] = self._same_tool_failure_counts.get(tool_name, 0) + 1
+            # Independent children can all fail for different reasons. Keep exact replay
+            # and identical-result detection, but never pool failures across goals.
+            same_count = 0
+            if tool_name != "delegate_task":
+                same_count = self._same_tool_failure_counts[tool_name] = self._same_tool_failure_counts.get(tool_name, 0) + 1
             self._no_progress.pop(signature, None)
             # same_tool_failure counts DIFFERENT args on one tool; for failure-tolerant
             # tools a run of distinct red commands is diagnosis, not a loop — warn, never halt.
@@ -546,22 +541,6 @@ class ToolCallGuardrailController:
             stub += f"\n[The referenced result was persisted to: {spill_path} — page through it with read_file if you need the full content.]"
         return stub
 
-    def _check_loop_cap(
-        self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
-    ) -> ToolGuardrailDecision | None:
-        """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
-        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
-        spec = _LOOP_CAPS.get(tool_name)
-        if spec is None:
-            return None
-        cap_field, count_attr, code = spec
-        cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
-        increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
-        if increment and cap and count >= cap:
-            return self._decide("block", code, tool_name, count, signature, cap=cap)
-        setattr(self, count_attr, count + increment)
-        return None
-
 
 def toolguard_synthetic_result(decision: ToolGuardrailDecision) -> str:
     """Build a synthetic role=tool content string for a blocked tool call."""
@@ -646,14 +625,6 @@ def _int_at_least(value: Any, default: int, minimum: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _subagent_spawn_count(args: Mapping[str, Any]) -> int:
-    """Subagents one delegate_task call spawns: ``len(tasks)`` for a non-empty batch, else 1; control actions 0."""
-    if str(args.get("action") or "").strip().lower() in ("list", "steer", "stop"):
-        return 0
-    tasks = args.get("tasks")
-    return len(tasks) if isinstance(tasks, list) and tasks else 1
 
 
 def _sha256(value: str) -> str:

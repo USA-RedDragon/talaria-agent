@@ -1,8 +1,6 @@
 """Shared classification of a non-failed iteration-cap turn (#102213).
 
-Cron delivery and the TUI ``/goal`` judge gate must agree on what a resumable
-``max_iterations_reached`` handoff is, so both read one predicate instead of
-parsing the exit reason independently.
+Cron must fail a resumable handoff even though the TUI goal judge may resume it.
 """
 
 import pytest
@@ -35,7 +33,8 @@ def test_only_a_non_failed_capped_turn_with_a_summary_is_a_handoff(override, exp
     assert is_max_iteration_handoff({**_HANDOFF, **override}) is expected
 
 
-def test_cron_delivers_exactly_the_handoffs_the_predicate_accepts():
-    assert _final_response_from_result(dict(_HANDOFF), "j", "job", object) == _HANDOFF["final_response"]
+def test_cron_does_not_mistake_a_checkpoint_for_completion():
+    with pytest.raises(RuntimeError, match="max_iterations_reached"):
+        _final_response_from_result(dict(_HANDOFF), "j", "job", object)
     with pytest.raises(RuntimeError):
         _final_response_from_result({**_HANDOFF, "failed": True}, "j", "job", object)

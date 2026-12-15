@@ -500,6 +500,7 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
         result = agent.run_conversation("search repeatedly")
 
     assert result["turn_exit_reason"] == "guardrail_halt"
+    assert result["failed"] and not result["completed"]
     halt_text = result["final_response"]
     assert halt_text
 

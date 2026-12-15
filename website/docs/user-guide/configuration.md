@@ -2358,7 +2358,7 @@ tool_loop_guardrails:
     idempotent_no_progress: 5
   loop_caps:
     max_web_searches: 50       # max web_search calls per turn (0 = unlimited)
-    max_subagents: 50          # max subagents spawned per turn (0 = unlimited)
+
 ```
 
 `hard_stop_enabled` explicitly enables hard stops on every platform. When it remains `false`, `non_interactive_hard_stop_enabled` still enables them for unattended gateway/cron-style platforms while preserving warning-only behavior for CLI, TUI, Desktop, ACP, subagents, and `api_server` runs (supervised task loops with a live parent or client). Set `non_interactive_hard_stop_enabled: false` to opt an unattended deployment out. See also [Docker / unattended deployments](docker.md).
@@ -2371,11 +2371,9 @@ Hard stops are designed to catch **replays** — the same call, unchanged, with 
 
 ### Per-turn runaway-loop caps
 
-Separate from the failure-based thresholds above, `loop_caps` sets hard ceilings on how many `web_search` calls and subagent spawns a single agent loop (turn) may make. The counters reset at the start of every turn, so a legitimate multi-turn session is never starved — but a single turn that spirals into an unbounded search or delegation loop is stopped. These are always on and fire regardless of `hard_stop_enabled`. A single turn issuing dozens of web searches or spawning dozens of subagents is already pathological, so the defaults are low. When a cap is reached, the offending tool call is blocked with an explanatory message and the turn stops cleanly instead of burning the rest of the budget. Set either value to `0` to disable that cap entirely.
+`loop_caps.max_web_searches` limits `web_search` calls per turn even when `hard_stop_enabled` is false. Set it to `0` to disable the search cap.
 
-A single `delegate_task` batch counts each task toward `max_subagents` (a batch of 3 spends 3), so the cap tracks real subagents spawned rather than `delegate_task` invocations.
-
-This mirrors Claude Code's per-session WebSearch and subagent caps (v2.1.212), which also default to 200 and reset on `/clear`.
+`delegation.max_concurrent_children` limits simultaneous children, not total spawns. Independent `delegate_task` failures do not accumulate toward `same_tool_failure`; unchanged replays still trigger loop detection.
 
 ### Runtime anti-stall guards
 

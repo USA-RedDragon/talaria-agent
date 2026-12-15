@@ -68,7 +68,7 @@ class _RecordingStore:
         pass
 
 
-def _run_booked_job(monkeypatch, tmp_path):
+def _run_booked_job(monkeypatch, tmp_path, *, stopped=False):
     import run_agent
 
     from persistence_assembly import profile_scope
@@ -110,6 +110,8 @@ def _run_booked_job(monkeypatch, tmp_path):
              "schedule_display": "manual"}, execution_id="verify-fire")
     finally:
         session_cron._execution.reset(token)
+    if stopped:
+        return result
     assert result[0] and result[2] == "done", result
     assert db.ended[0][0] == "verify-session"
     return [db]
@@ -121,6 +123,26 @@ def _clean_state():
     _RecordingStore.next_lifecycle = "complete"
     yield
     reset_session_vars()
+
+
+def test_guardrail_stop_records_failure_with_structured_reason(monkeypatch, tmp_path):
+    from cron import executions, jobs
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(_FakeCronAgent, "run_conversation", lambda *a, **kw: {
+        "completed": True, "failed": False, "turn_exit_reason": "guardrail_halt",
+        "guardrail": {"action": "block", "code": "loop_subagent_cap", "tool_name": "delegate_task"},
+        "final_response": "done",
+    })
+    outcome = _run_booked_job(monkeypatch, tmp_path, stopped=True)
+    monkeypatch.setattr(cron_scheduler, "run_job", lambda *a, **kw: outcome)
+    job = jobs.create_job(prompt="fixture", schedule="every 1h", deliver="local")
+    cron_scheduler.run_one_job(job)
+    saved = jobs.get_job(job["id"])
+    row = executions.latest_execution(job["id"])
+    assert saved["last_status"] == "error" and row["status"] == "failed"
+    for error in (saved["last_error"], row["error"]):
+        assert "guardrail_halt" in error and "loop_subagent_cap" in error and "delegate_task" in error
 
 
 def test_run_without_final_assistant_message_books_incomplete(monkeypatch, tmp_path):

@@ -251,7 +251,26 @@ def test_loop_cap_zero_disables_and_junk_falls_back():
     # 0 is a legitimate "unlimited" value; negatives / junk fall back to default.
     assert LoopCapConfig.from_mapping({"max_web_searches": 0}).max_web_searches == 0
     assert LoopCapConfig.from_mapping({"max_web_searches": -5}).max_web_searches == LoopCapConfig().max_web_searches
-    assert LoopCapConfig.from_mapping({"max_subagents": "nope"}).max_subagents == LoopCapConfig().max_subagents
+    assert LoopCapConfig.from_mapping({"max_web_searches": "nope"}) == LoopCapConfig()
+
+
+def test_cron_distinct_delegation_failures_do_not_trigger_loop_detection():
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({}, platform="cron"))
+    for i in range(34):
+        args = {"tasks": [{"goal": f"case {i}"}]}
+        result = f'{{"error": "case {i} unavailable"}}'
+        assert ctl.before_call("delegate_task", args).allows_execution
+        assert ctl.after_call("delegate_task", args, result, failed=True).action == "allow"
+        ctl.observe_call("delegate_task", args, result, failed=True)
+        assert ctl.halt_decision is None
+
+
+def test_cron_identical_delegation_replay_still_stops():
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({}, platform="cron"))
+    args = {"tasks": [{"goal": "same case"}]}
+    for _ in range(ctl.config.exact_failure_block_after):
+        ctl.after_call("delegate_task", args, '{"error":"unavailable"}', failed=True)
+    assert ctl.before_call("delegate_task", args).code == "repeated_exact_failure_block"
 
 
 def test_web_search_cap_blocks_after_limit_regardless_of_hard_stop():

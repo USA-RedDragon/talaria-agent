@@ -54,7 +54,6 @@ from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
-from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
@@ -2017,27 +2016,29 @@ def _run_agent_with_watchdog(
 
 
 def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgent) -> str:
-    """Deliverable final response from a ``run_conversation`` result. Raises RuntimeError on
-    `failed=True`/`completed=False`: the error text may sit in `final_response` and would otherwise
-    be delivered as the reply with the job marked ok."""
-    # If the agent itself reported failure (e.g. all retries exhausted on API errors, model abort, mid-run
-    # interrupt), do not silently mark the job as successful. run_agent populates
-    # `failed=True`/`completed=False` on these paths and may put the error into `final_response`, which
-    # would otherwise be delivered as if it were the agent's reply and the job's `last_status` set to "ok".
-    # Raise so the except handler below builds the proper failure tuple. (issue #17855)
-    turn_exit_reason = str(result.get("turn_exit_reason") or "")
-    final_response_text = (result.get("final_response") or "").strip()
-    max_iteration_summary = is_max_iteration_handoff(result)
-    if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
-        # Carries the result so a usage-limit / outage / network failure can be told from the
-        # job's own (cron/transient_catchup.py); still a RuntimeError for every other reader.
+    """Accept a normal model close, never a harness-generated fallback as a job result."""
+    # A turn can have visible text and completed=True even on an advisory exit.
+    # Only the ordinary text path (turn_final_response) is a successful agent close.
+    # Older runners without an exit reason still report explicit failure flags.
+    reason = result.get("turn_exit_reason")
+    guard = result.get("guardrail") or {}
+    cause = None
+    if reason == "guardrail_halt" or guard.get("action") in ("block", "halt"):
+        cause = ": ".join(filter(None, ("guardrail_halt", guard.get("code"), guard.get("tool_name"))))
+    elif reason and reason != "text_response(finish_reason=stop)":
+        cause = reason
+    elif result.get("interrupted"):
+        cause = "interrupted"
+    elif result.get("partial"):
+        cause = "partial"
+    elif result.get("failed") or result.get("completed") is False or result.get("failure_reason"):
+        cause = result.get("failure_reason") or "agent reported failure"
+    if cause:
         from cron.transient_catchup import CronAgentFailure
-        raise CronAgentFailure(result.get("error") or final_response_text or "agent reported failure", result)
-    if max_iteration_summary:
-        logger.warning(
-            "Job '%s' reached the iteration limit but produced a final fallback response; "
-            "delivering the response instead of failing the cron run",
-            job_name)
+
+        # Preserve provider diagnostics and the original result for transient catch-up.
+        error = result.get("error")
+        raise CronAgentFailure(f"{cause}: {error}" if error else cause, result)
 
     final_response = result.get("final_response", "") or ""
     # Repair model-mangled computer_use media paths before delivery (fail-open, as in gateway).
@@ -2046,38 +2047,6 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
 
         final_response = repair_explicit_computer_use_media_paths(
             final_response, result.get("messages", []))
-    if final_response.strip() == "(No response generated)":
-        final_response = ""
-    # The "⚠️ No reply" turn-completion explainer would be delivered as a cron warning; detect it
-    # via the same formatter and treat as empty so cron stays silent on abnormal empty turns.
-    if final_response.strip() and turn_exit_reason:
-        # Render every persistence-cause variant or cause-refined text slips through.
-        _explainer_variants = []
-        try:
-            from persistence.core.errors import PERSISTENCE_ERROR_CAUSES as _causes
-        except Exception:
-            _causes = ("locked", "disk", "unknown")
-        # The finalizer fills the model name into the explainer; render with the same name (and
-        # the bare form) or the comparison below misses and the warning is delivered.
-        _model = str(result.get("model") or "")
-        for _cause in (None, *_causes):
-            for _kwargs in ({"model": _model}, {}):
-                try:
-                    _variant = AIAgent._format_turn_completion_explanation(turn_exit_reason, _cause, **_kwargs)
-                except TypeError:
-                    try:
-                        _variant = AIAgent._format_turn_completion_explanation(turn_exit_reason)
-                    except Exception:
-                        _variant = ""
-                except Exception:
-                    _variant = ""
-                if _variant:
-                    _explainer_variants.append(_variant.strip())
-        if final_response.strip() in _explainer_variants:
-            logger.info(
-                "Job '%s': abnormal empty turn (%s) — suppressing explainer for cron delivery",
-                job_id, turn_exit_reason)
-            final_response = ""
     return final_response
 
 

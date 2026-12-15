@@ -738,32 +738,13 @@ def test_completion_notification_trims_subagent_output_wall():
 # ---------------------------------------------------------------------------
 
 
-def test_control_action_not_blocked_at_spawn_cap():
-    """Once the cap is hit, steer/stop must STILL work — that's when the
-    user most needs to rein children in."""
-    from agent.tool_guardrails import (
-        LoopCapConfig,
-        ToolCallGuardrailConfig,
-        ToolCallGuardrailController,
-    )
+def test_distinct_batches_and_controls_have_no_turn_spawn_limit():
+    from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
 
-    cfg = ToolCallGuardrailConfig(loop_caps=LoopCapConfig(max_subagents=1))
+    cfg = ToolCallGuardrailConfig.from_mapping({"loop_caps": {"max_subagents": 50}}, platform="cron")
     ctl = ToolCallGuardrailController(cfg)
-    # Exhaust the cap with a spawn
-    assert ctl.before_call("delegate_task", {"goal": "a"}).action == "allow"
-    # A second spawn is blocked
-    assert ctl.before_call("delegate_task", {"goal": "b"}).action == "block"
-    # Control actions still pass on a fresh controller after cap exhaustion
-    ctl2 = ToolCallGuardrailController(cfg)
-    assert ctl2.before_call("delegate_task", {"goal": "a"}).action == "allow"
-    assert (
-        ctl2.before_call(
-            "delegate_task", {"action": "stop", "subagent_id": "x"}
-        ).action
-        == "allow"
-    )
-    assert (
-        ctl2.before_call("delegate_task", {"action": "list"}).action == "allow"
-    )
-    # And spawns remain blocked afterwards — the control call didn't reset it
-    assert ctl2.before_call("delegate_task", {"goal": "c"}).action == "block"
+    for batch in range(12):
+        args = {"tasks": [{"goal": f"case {batch}-{i}"} for i in range(5)]}
+        assert ctl.before_call("delegate_task", args).allows_execution
+    for action in ("list", "steer", "stop"):
+        assert ctl.before_call("delegate_task", {"action": action, "subagent_id": "x"}).allows_execution

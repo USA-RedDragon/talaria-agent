@@ -172,6 +172,7 @@ _EXIT_REASON_FAILURES: tuple[tuple[str, str, bool, bool], ...] = (
     # #55316/#54756: the loop stopped on a tool tail with no follow-up text; the
     # finalizer synthesizes the visible close and fails the turn.
     ("pending_tool_result", "loop_error", True, True),
+    ("guardrail_halt", "loop_error", False, True),
     ("interpreter_shutdown", "interpreter_shutdown", False, True),
     # Advisory: a deterministic local bug is not a task failure for the kanban breaker.
     ("local_processing_error", "loop_error", False, False),
@@ -221,7 +222,7 @@ def exit_reason_failure(turn_exit_reason: Any) -> Optional[ExitFailure]:
 def is_max_iteration_handoff(result: Any) -> bool:
     """A non-failed, non-interrupted ``max_iterations_reached(N/N)`` result that still carries a
     summary. ``completed`` is False because the work did not finish in that turn, but the turn
-    itself is a resumable boundary — not a failure — so cron delivers the summary and an active
+    itself is a resumable boundary for interactive use (not cron completion), so an active
     ``/goal`` may judge it (#102213). Provider/API failures never match (cf. #63180)."""
     if not isinstance(result, dict):
         return False
