@@ -311,22 +311,17 @@ def settled_reply(text: str, *, commentary: bool = False) -> str:
     return preview if text == raw or scrub(raw).startswith(preview) else ''
 
 
-class ViewerReplyStream:
-    """One append-only reply segment, including the silence-marker gate."""
+class ReasoningStream:
+    """One append-only model text segment; only a successful end releases its tail."""
 
     def __init__(self):
-        self.silence = SilenceMarkerStreamHold()
         self.raw = self.sent = ''
 
     def feed(self, delta: str) -> str:
-        shown = self.silence.feed(delta)
-        if not shown:
-            return ''
-        self.raw += shown
+        self.raw += delta
         return self._advance(settled_reply(self.raw))
 
     def finish(self) -> str:
-        self.raw += self.silence.finish()
         return self._advance(redact_assistant_reply(self.raw))
 
     def _advance(self, visible: str) -> str:
@@ -335,3 +330,19 @@ class ViewerReplyStream:
         delta = visible[len(self.sent):]
         self.sent = visible
         return delta
+
+
+class ViewerReplyStream(ReasoningStream):
+    """Visible answers also pass through the silence-marker gate."""
+
+    def __init__(self):
+        super().__init__()
+        self.silence = SilenceMarkerStreamHold()
+
+    def feed(self, delta: str) -> str:
+        shown = self.silence.feed(delta)
+        return super().feed(shown) if shown else ''
+
+    def finish(self) -> str:
+        self.raw += self.silence.finish()
+        return super().finish()

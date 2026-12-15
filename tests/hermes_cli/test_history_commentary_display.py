@@ -87,7 +87,9 @@ def test_history_applies_live_stripping_and_redaction_without_changing_raw_items
         assert "<think>" not in projected["display_commentary"][0]
         assert "sk-demo0123456789abcdef" not in projected["display_commentary"][0]
         assert projected["display_reasoning"] == "Private summary."
-        assert projected["codex_message_items"] == row["codex_message_items"]
+        # Only the private source retains the exact Responses replay bytes.
+        assert raw not in str(projected)
+        assert row["codex_message_items"][0]["content"][0]["text"] == raw
 
 
 @pytest.mark.parametrize(

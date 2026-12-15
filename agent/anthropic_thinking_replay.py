@@ -159,7 +159,8 @@ def strip_rejected_thinking(message: Any, rejected: set[str] | None) -> int:
         from agent.redact import redact_sensitive_text
 
         # force=True too: a row masked before security.redact_secrets was turned off must still match.
-        mirrors = (mirror, redact_sensitive_text(mirror), redact_sensitive_text(mirror, force=True))
+        mirrors = (mirror, redact_sensitive_text(mirror), redact_sensitive_text(mirror, force=True),
+                   redact_sensitive_text(mirror, force=True, keep_phone_numbers=True))
         for key in ("reasoning", "reasoning_content"):
             if message.get(key) in mirrors:
                 message.pop(key, None)

@@ -70,7 +70,9 @@ async def save_session(connection, ref, params):
         from persistence.core.errors import ExportTooLarge
         try:
             store = authority_persistence(authority)
-            data = load_save_snapshot(store, target, 'json', persistence=store)
+            from agent.reasoning_projection import owning_home
+            with owning_home(_profile_home(authority)):
+                data = load_save_snapshot(store, target, 'json', persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
         if not data:
@@ -109,7 +111,9 @@ async def export_session(connection, ref, params):
         from persistence.core.errors import ExportTooLarge
         try:
             store = authority_persistence(authority)
-            data = load_save_snapshot(store, target, fmt, persistence=store)
+            from agent.reasoning_projection import owning_home
+            with owning_home(_profile_home(authority)):
+                data = load_save_snapshot(store, target, fmt, persistence=store)
         except ExportTooLarge as exc:
             raise AuthorityRefusal('export_too_large') from exc
         if not data:

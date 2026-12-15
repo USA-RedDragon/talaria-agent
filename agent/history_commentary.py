@@ -5,22 +5,11 @@ Only the projected fields may be used for public transcript text.
 """
 
 import json
-from contextlib import contextmanager
 from typing import Any
 
 from agent.redact import redact_sensitive_text
-from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from agent.reasoning_projection import owning_home, public_history
 from utils import is_truthy_value
-
-
-@contextmanager
-def _owning_home(home):
-    token = set_hermes_home_override(str(home)) if home is not None else None
-    try:
-        yield
-    finally:
-        if token is not None:
-            reset_hermes_home_override(token)
 
 
 # display_metadata flag on a ``hold_stream`` turn's published reply: its commentary items stay for
@@ -132,7 +121,6 @@ def _project_one(message: dict, *, enabled: bool) -> dict:
     reasoning = (
         message.get("reasoning")
         or message.get("reasoning_content")
-        or message.get("reasoning_details")
         or ""
     )
     if isinstance(reasoning, str):
@@ -162,8 +150,8 @@ def project_history_commentary(messages: list[dict], *, home: Any = None) -> lis
         isinstance(message, dict) and message.get("codex_message_items")
         for message in messages
     ):
-        return messages
-    with _owning_home(home):
+        return public_history(messages, home)
+    with owning_home(home):
         from hermes_cli.config import load_config
 
         try:
@@ -175,9 +163,5 @@ def project_history_commentary(messages: list[dict], *, home: Any = None) -> lis
             )
         except Exception:
             enabled = False  # unreadable policy must not publish raw provider items
-        return [
-            _project_one(message, enabled=enabled)
-            if isinstance(message, dict)
-            else message
-            for message in messages
-        ]
+        return public_history(_project_one(message, enabled=enabled) if isinstance(message, dict) else message
+                              for message in messages)

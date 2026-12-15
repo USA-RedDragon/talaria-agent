@@ -1,0 +1,122 @@
+"""Provider replay is private, even on reads of pre-redaction rows."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agent import redact_vault_values as vault
+from agent.anthropic_message_convert import convert_messages_to_anthropic
+from agent.chat_completion_helpers import build_assistant_message
+from agent.redact_phone_policy import redact_assistant_reply
+from agent.stream_delivery import StreamDeliveryMixin
+from agent.turn_response_intake import _relay_thinking
+from tests.agent.test_reasoning_persistence_redaction import _Agent, _Msg
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.test_canonical_resume_display_projection import _native
+
+EXACT = 'rare purple lantern'
+SHAPE = 'sk-' + 'a' * 40
+TEXT = f'Thinking about {EXACT} and {SHAPE} now.'
+SIGNED = {'type': 'thinking', 'thinking': TEXT, 'signature': 'signed-by-provider'}
+NATIVE = {'type': 'claude-subscription-directsdk-experimental.native_assistant', 'version': 1,
+          'messages': [{'role': 'assistant', 'content': [SIGNED, {'type': 'text', 'text': TEXT}]}],
+          'projection': {'content': TEXT}}
+
+
+@pytest.fixture(autouse=True)
+def secrets(monkeypatch):
+    monkeypatch.setattr('agent.redact._REDACT_ENABLED', True)
+    monkeypatch.setattr(vault, '_VAULT_REDACTION_VALUES', {})
+    vault.register_vault_redaction_value(EXACT)
+
+
+@pytest.mark.asyncio
+async def test_legacy_reads_and_replay(tmp_path, monkeypatch):
+    from hermes_cli.session_export import to_legacy_export_dict
+    from hermes_cli.web_routers.sessions import _project_for_display
+    db, connection = await _native(tmp_path, monkeypatch)
+    vault.register_vault_redaction_value(EXACT)  # _native switches to the session's profile
+    sid = 'old-tui'
+    seed_session(db, sid, 'tui', model='fake-model')
+    seed_messages(db, sid, {'role': 'user', 'content': 'question'})
+    seed_messages(db, sid, {'role': 'assistant', 'content': 'done', 'reasoning': TEXT, 'reasoning_content': TEXT,
+                             'reasoning_details': [SIGNED, NATIVE],
+                             'codex_reasoning_items': [{'encrypted_content': 'sealed', 'summary': [{'text': TEXT}]}],
+                             'codex_message_items': [{'role': 'assistant', 'type': 'message',
+                                                      'content': [{'text': TEXT[:19]}, {'text': TEXT[19:]}]}]})
+    db.sessions.end(sid, 'tui_shutdown')
+    views = {}
+    for method, params in [('session.resume', {'display_projection': True}), ('session.history', {}),
+                           ('session.transcript', {}), ('session.export', {})]:
+        reply = await connection.dispatch({'id': 1, 'method': method, 'params': {'session_id': sid, **params}})
+        assert 'result' in reply, reply
+        views[method] = reply['result']
+    views['export'] = to_legacy_export_dict(db.maintenance.export_session(sid))
+    views['desktop'] = _project_for_display([row.as_wire_row() for row in db.messages.read_transcript(sid)])
+    assert not [key for key, view in views.items() if any(v in json.dumps(view) for v in (EXACT, SHAPE, 'signed-by-provider', 'sealed'))]
+    assert views['session.resume']['messages'][-1]['reasoning'] == redact_assistant_reply(TEXT)
+    history = conversation(db, sid)
+    replay = history[-1]
+    _, wire = convert_messages_to_anthropic(history, model='claude-sonnet-5-5')
+    assert wire[-1]['content'][0] == SIGNED
+    assert replay['reasoning_details'][1] == NATIVE
+    assert replay['codex_reasoning_items'][0]['encrypted_content'] == 'sealed'
+
+
+def test_rewritten_projection_not_persisted():
+    msg = build_assistant_message(_Agent(), _Msg(content=TEXT, reasoning=TEXT, reasoning_details=[NATIVE]), 'stop')
+    assert msg['content'] == redact_assistant_reply(TEXT)
+    assert EXACT not in json.dumps(msg)
+    matching = {**NATIVE, 'projection': {'content': 'done'},
+                'messages': [{'role': 'assistant', 'content': [SIGNED, {'type': 'text', 'text': 'done'}]}]}
+    msg = build_assistant_message(_Agent(), _Msg(reasoning=TEXT, reasoning_details=[matching]), 'stop')
+    assert msg['reasoning_details'] == [matching]
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_reasoning_stream(monkeypatch, enabled):
+    monkeypatch.setattr('agent.redact._REDACT_ENABLED', enabled)
+    from tests.tui_gateway.test_show_reasoning_display_gate import _capture, _session, server
+    events = _capture(monkeypatch)
+    _session(monkeypatch, 'stream', show_reasoning=True, effort='high')
+    sinks = server._agent_cbs('stream')
+    agent = StreamDeliveryMixin()
+    agent.reasoning_callback = sinks['reasoning_callback']
+
+    def joined():
+        return ''.join(payload['text'] for kind, _, payload in events if kind == 'reasoning.delta')
+
+    agent._stream_reasoning_hooks_enabled = False
+    expected = redact_assistant_reply(TEXT)
+    for char in TEXT:
+        agent._fire_reasoning_delta(char)
+        assert expected.startswith(joined())
+    assert joined()
+    agent._emit_stream_end(final_text='done', finished=True, error=None)
+    assert joined() == expected
+    sinks['thinking_callback'](TEXT)
+    assert events[-1][0] == 'thinking.delta'
+    assert events[-1][2]['text'] == expected
+
+
+def test_progress_and_nonstream():
+    frames = []
+    agent = _Agent()
+    agent.reasoning_callback = frames.append
+    agent.tool_progress_callback = lambda *args: frames.append(args[2])
+    message = SimpleNamespace(reasoning=TEXT, content='done')
+    build_assistant_message(agent, message, 'stop')
+    _relay_thinking(agent, 'done', message)
+    assert frames == [redact_assistant_reply(TEXT)] * 2
+
+
+def test_completion_and_save_fallback():
+    from gateway.session_settlement_recovery import completion_payload
+    from hermes_cli.session_export import render_session_for_save
+    result = {'local_viewer': True, 'last_reasoning': TEXT}
+    payload = completion_payload({'admission_id': 'a', 'request_id': 'r'}, {'outcome': 'completed'},
+                                 'done', {'result': result})
+    assert payload['reasoning'] == redact_assistant_reply(TEXT)
+    snapshot = {'messages': [{'role': 'assistant', 'content': 'done', 'reasoning_details': [NATIVE]}]}
+    assert EXACT not in render_session_for_save(snapshot, 'json')

@@ -112,6 +112,7 @@ class StreamDeliveryMixin:
         ctx_scrubber = getattr(self, "_stream_context_scrubber", None)
         # Inline <think> text is forwarded to the reasoning pane only while no native reasoning delta
         # arrived for this model response (#89647).
+        self._reasoning_stream = None
         self._native_reasoning_streamed = False
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
@@ -356,7 +357,16 @@ class StreamDeliveryMixin:
         self._enqueue_stream_hook("on_stream_start")
 
     def _emit_stream_end(self, *, final_text: str, finished: bool, error: str | None) -> None:
+        self._finish_reasoning_stream(finished)
         self._enqueue_stream_hook("on_stream_end", final_text=final_text, finished=finished, error=error)
+
+    def _finish_reasoning_stream(self, finished: bool) -> None:
+        if self._stream_writer_superseded():
+            return
+        stream = getattr(self, "_reasoning_stream", None)
+        self._reasoning_stream = None
+        if stream is not None and finished:
+            self._deliver_reasoning(stream.finish())
 
     def _fire_stream_delta(self, text: str) -> None:
         """Fire all registered stream delta callbacks (display + TTS)."""
@@ -407,6 +417,14 @@ class StreamDeliveryMixin:
             # Single-writer guard (#65991): fence out a superseded stream's reasoning deltas the same way as
             # content deltas.
             self._note_dropped_stream_writer("_fire_reasoning_delta")
+            return
+        from gateway.stream_consumer_redact import ReasoningStream
+        if getattr(self, "_reasoning_stream", None) is None:
+            self._reasoning_stream = ReasoningStream()
+        self._deliver_reasoning(self._reasoning_stream.feed(text))
+
+    def _deliver_reasoning(self, text: str) -> None:
+        if not text:
             return
         self._call_quietly(self.reasoning_callback, text)
         # Resolve the opt-in once per stream, not per token: each lookup took _CONFIG_LOCK and

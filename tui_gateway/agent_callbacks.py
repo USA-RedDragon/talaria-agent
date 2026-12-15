@@ -128,7 +128,8 @@ def _agent_thinking_update(sid: str, text: str) -> None:
     # They are not reasoning blocks; display.show_reasoning must not swallow them.
     if not _agent_presentation_enabled(sid, diagnostic=isinstance(text, DiagnosticText)):
         return
-    _emit("thinking.delta", sid, {"text": text})
+    from agent.redact_phone_policy import redact_assistant_reply
+    _emit("thinking.delta", sid, {"text": redact_assistant_reply(text)})
 
 
 def _agent_notice_update(sid: str, notice) -> None:

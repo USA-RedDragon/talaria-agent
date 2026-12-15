@@ -87,14 +87,13 @@ def _redact_unsigned_detail(detail: Any) -> Any:
     text = detail.get(key) if key else None
     if not isinstance(text, str) or not text:
         return detail
-    from agent.redact import redact_sensitive_text
-    redacted = redact_sensitive_text(text)
+    from agent.redact_phone_policy import redact_assistant_reply
+    redacted = redact_assistant_reply(text)
     return detail if redacted == text else {**detail, key: redacted}
 
 
 def redact_reasoning_fields(msg: dict) -> None:
-    """Redact the mutable reasoning copies on an assistant storage dict (in place; no-op with
-    ``security.redact_secrets`` off).
+    """Mask the readable copies like the stored answer (exact values even with shapes off).
 
     ``reasoning`` / ``reasoning_content`` are unsigned plain text (must-echo providers check
     presence, not bytes) and unsigned detail text is a readable copy, so masking them is
@@ -102,11 +101,25 @@ def redact_reasoning_fields(msg: dict) -> None:
     native-carrier types) stay byte-exact: providers verify them on replay. Detail dicts are
     replaced, never mutated, because they may be the SDK response's own objects.
     """
-    from agent.redact import redact_sensitive_text
+    from agent.redact_phone_policy import redact_assistant_reply
     for key in ("reasoning", "reasoning_content"):
         value = msg.get(key)
         if isinstance(value, str) and value.strip():
-            msg[key] = redact_sensitive_text(value)
+            msg[key] = redact_assistant_reply(value)
     details = msg.get("reasoning_details")
     if isinstance(details, list):
-        msg["reasoning_details"] = [_redact_unsigned_detail(d) for d in details]
+        # DirectSDK compares the projection to the current answer before replay. A masked
+        # answer no longer matches: discard that stale transcript, never rewrite its
+        # projection to make it pass the guard (or edit a signed block inside it).
+        def stale_native(detail):
+            if not isinstance(detail, dict) or detail.get("type") != "claude-subscription-directsdk-experimental.native_assistant":
+                return False
+            projection = detail.get("projection")
+            text = projection.get("content") if isinstance(projection, dict) else None
+            return isinstance(text, str) and text.strip() != (msg.get("content") or "")
+
+        kept = [_redact_unsigned_detail(d) for d in details if not stale_native(d)]
+        if kept:
+            msg["reasoning_details"] = kept
+        else:
+            msg.pop("reasoning_details", None)

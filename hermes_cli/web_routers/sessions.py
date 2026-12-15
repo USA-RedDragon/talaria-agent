@@ -1028,12 +1028,13 @@ async def export_session_endpoint(session_id: str, profile: Optional[str] = None
             # Keyset pagination (id > last_seen): O(n) total over the
             # transcript, vs OFFSET's O(n²) on huge sessions. Every row with its
             # active/compacted flags, so re-importing restores compacted history as archived.
+            from agent.reasoning_projection import public_message
             last_id, first = 0, True
             while True:
                 messages = [row.as_wire_row() for row in store.messages.read_transcript(
                     sid, TranscriptRead(view=TranscriptView.ALL, limit=500, after_id=last_id))]
                 for message in messages:
-                    yield ("" if first else ",") + _compact_json(message)
+                    yield ("" if first else ",") + _compact_json(public_message(message))
                     first = False
                 last_id = messages[-1].get("id") if len(messages) == 500 else None
                 if last_id is None:  # short page, or cannot keyset without row ids

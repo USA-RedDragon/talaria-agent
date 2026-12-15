@@ -140,10 +140,10 @@ def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> 
     """Relay the model's output to the progress callback: a subagent sends its first line to the
     parent display; a top-level agent with a structured callback gets ``reasoning.available``
     carrying extracted reasoning only — never the visible reply (#132477)."""
-    _think_text = _REASONING_TAG_RE.sub('', (content or "").strip()).strip()
-    first_line = _think_text.split('\n')[0][:80] if _think_text else ""
-
+    from agent.redact_phone_policy import redact_assistant_reply
     if getattr(agent, '_delegate_depth', 0) > 0:
+        text = _REASONING_TAG_RE.sub('', (content or "").strip()).strip()
+        first_line = redact_assistant_reply(text).split('\n')[0][:80]
         # Subagent lane: an activity preview for the parent, never a reasoning block.
         if first_line:
             try:
@@ -162,7 +162,7 @@ def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> 
     if not reasoning_text:
         return
     try:
-        agent.tool_progress_callback("reasoning.available", "_thinking", reasoning_text[:500], None)
+        agent.tool_progress_callback("reasoning.available", "_thinking", redact_assistant_reply(reasoning_text)[:500], None)
     except Exception:
         pass
 

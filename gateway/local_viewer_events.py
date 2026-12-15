@@ -41,7 +41,8 @@ def wire(turn, agent) -> dict:
         publish("agent.print", {"text": str(kwargs.get("sep", " ")).join(str(a) for a in args)})
     agent._print_fn = print_fn
     # Kawaii spinner text ("" clears it) and hearts; neither changes what the provider is sent.
-    agent.thinking_callback = lambda text: publish("thinking.delta", {"text": str(text or "")})
+    from agent.redact_phone_policy import redact_assistant_reply
+    agent.thinking_callback = lambda text: publish("thinking.delta", {"text": redact_assistant_reply(str(text or ""))})
     agent.reaction_callback = lambda kind: publish("reaction", {"kind": str(kind or "")})
     owner = getattr(turn, "_approval_owner", None)
     if owner is not None:

@@ -167,6 +167,8 @@ async def _resume_transcript(authority, ref, snapshot, history, omit, window=Non
             todo_state = stored
         # ``window``: the rows the reply shows (a tail of *history*); the count and the plan are the chat's.
         shown = history if window is None else window[0]
+        from agent.reasoning_projection import public_history
+        shown = await asyncio.to_thread(public_history, shown, authority.profile_id)
         return {'messages': shown, 'message_count': len(history) if total is None else total, 'todo_state': todo_state,
                 **({'messages_windowed': True} if window is not None and window[1] else {})}
     from gateway.session_local_recovery import omitted_history_state

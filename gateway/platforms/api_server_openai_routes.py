@@ -246,7 +246,8 @@ def _turn_reasoning_text(
     parts = [m["reasoning"] for m in messages[start:]
              if isinstance(m, dict) and m.get("role") == "assistant"
              and isinstance(m.get("reasoning"), str) and m["reasoning"].strip()]
-    return "\n\n".join(parts)
+    from agent.redact_phone_policy import redact_assistant_reply
+    return redact_assistant_reply("\n\n".join(parts))
 
 
 def _trim_tool_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1611,7 +1612,8 @@ class OpenAICompatRoutesMixin:
             if isinstance(reasoning, str) and reasoning.strip():
                 # Precedes this message's function_call items, like the SSE writer closes a
                 # thinking burst before the next tool item opens (#99552).
-                items.append(_reasoning_item(reasoning))
+                from agent.redact_phone_policy import redact_assistant_reply
+                items.append(_reasoning_item(redact_assistant_reply(reasoning)))
             if role == "assistant" and msg.get("tool_calls"):
                 for tc in msg["tool_calls"]:
                     func = tc.get("function", {})

@@ -213,7 +213,8 @@ class HostedRoomAuthorityRPC:
             if row['status'] == 'terminal':
                 receipt = self._terminal(row, task, generation)
                 history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})
-        return history
+        from agent.reasoning_projection import public_history
+        return await asyncio.to_thread(public_history, history, self.authority.profile_id)
 
     async def _results(self, params):
         """Terminal receipts only, never the transcript: one bounded response line.

@@ -986,7 +986,7 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     if receipt:
         payload["persisted_turn"] = receipt
     if last_reasoning:
-        payload["reasoning"] = last_reasoning
+        payload["reasoning"] = redact_assistant_reply(last_reasoning)
     if status_note:
         payload["warning"] = status_note
     # A runtime that delivers its final message as an interim (the Codex app-server bridge routes every

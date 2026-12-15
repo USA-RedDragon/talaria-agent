@@ -267,11 +267,12 @@ def to_legacy_export_dict(export: SessionExport | SessionLineageExport, *, sessi
     ``timings``. A lineage is its tip's dict with ``segments``, ``lineage_session_ids``, ``message_count``,
     ``messages`` and ``timings`` replaced; *session_id* is the id the lineage was exported for, which its timings
     name in a corrupt-timestamp warning."""
+    from agent.reasoning_projection import public_message
     if isinstance(export, SessionExport):
-        messages = [message.as_wire_row() for message in export.messages]
+        messages = [public_message(message.as_wire_row()) for message in export.messages]
         return {**export.session.as_dict(), "messages": messages, "timings": export_timings(messages, export.session.id)}
     segments = [to_legacy_export_dict(segment) for segment in export.segments]
-    messages = [message.as_wire_row() for message in export.messages]
+    messages = [public_message(message.as_wire_row()) for message in export.messages]
     return {
         **segments[-1], "segments": segments,
         "lineage_session_ids": list(export.lineage_session_ids), "message_count": export.message_count,
@@ -367,6 +368,10 @@ def render_session_for_save(session: dict[str, Any], fmt: str) -> str:
     renderer = _SAVE_RENDERERS.get(fmt)
     if renderer is None:
         raise ValueError(f"Unknown save format: {fmt!r}")
+    # /save can fall back to live history when the stored row is unavailable.
+    if isinstance(session.get("messages"), list):
+        from agent.reasoning_projection import public_history
+        session = {**session, "messages": public_history(session["messages"])}
     return renderer(session)
 
 
