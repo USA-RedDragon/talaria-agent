@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from hermes_cli.auth_constants import (
     _decode_jwt_claims, AUTH_LOCK_TIMEOUT_SECONDS, AuthError,
     CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL,
-    CODEX_RATE_LIMITED_CODE, DEFAULT_CODEX_BASE_URL, _codex_err, httpx)
+    CODEX_ENDED_SESSION_CODES, CODEX_RATE_LIMITED_CODE, DEFAULT_CODEX_BASE_URL, _codex_err, httpx)
 from hermes_cli.version_info import hermes_user_agent
 from utils import env_float, normalize_proxy_env_vars
 
@@ -150,6 +150,9 @@ def _read_codex_tokens(*, _lock: bool = True) -> dict[str, Any]:
     if not _nonempty_str(tokens.get("refresh_token")):
         raise _codex_err(_MISSING_REFRESH_TOKEN_MSG.format(relogin=_codex_relogin_command()),
                          "codex_auth_missing_refresh_token", relogin=True)
+    # A terminal API 401 can mark the pool mirror dead before any refresh POST.
+    if _codex_token_rejected(_codex_pool_dicts(_pool_entries(auth_store, "openai-codex")), tokens["access_token"]):
+        raise _codex_signin_ended()
     return {"tokens": tokens, "last_refresh": state.get("last_refresh")}
 
 
@@ -223,6 +226,7 @@ def _save_codex_tokens(
         # tell legacy singleton-aliases (refresh) from independent ``auth add`` accounts (keep).
         previous_singleton_tokens = (
             state.get("tokens") if isinstance(state.get("tokens"), dict) else None)
+        state.pop("last_auth_error", None)
         state.update(tokens=tokens, last_refresh=last_refresh, auth_mode="chatgpt")
         if label and str(label).strip():
             state["label"] = str(label).strip()
@@ -465,6 +469,32 @@ def _codex_quota_exhausted_error(retry_after: Optional[float]) -> AuthError:
                      provider="openai-codex", code=CODEX_RATE_LIMITED_CODE, retry_after=retry_after)
 
 
+def _codex_signin_ended() -> AuthError:
+    return _codex_err(
+        f"Your ChatGPT sign-in ended. To sign in again, run `{_codex_relogin_command()} --no-browser`.",
+        "codex_signin_ended", relogin=True)
+
+
+def _codex_token_rejected(rows, token: str) -> bool:
+    return any(row.get("last_status") == "dead" and row.get("access_token") == token for row in rows)
+
+
+def codex_signin_required() -> bool:
+    """Read-only: distinguish a rejected grant from an unconfigured provider or a spent plan."""
+    from hermes_cli.auth import _load_provider_state, read_credential_pool
+    from agent.credential_pool import STATUS_DEAD
+    rows = list(_codex_pool_dicts(read_credential_pool("openai-codex")))
+    if any(row.get("access_token") and row.get("last_status") != STATUS_DEAD for row in rows):
+        return False
+    state = _load_provider_state(_load_auth_store_maybe_locked(False), "openai-codex") or {}
+    tokens = state.get("tokens")
+    if isinstance(tokens, dict) and tokens.get("access_token"):
+        return _codex_token_rejected(rows, tokens["access_token"])
+    error = state.get("last_auth_error")
+    return any(row.get("last_status") == STATUS_DEAD for row in rows) or bool(
+        isinstance(error, dict) and error.get("relogin_required"))
+
+
 def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
     """Decode a non-200 Codex token-refresh response into a shaped AuthError."""
     from hermes_cli.auth import _nonempty_str
@@ -498,10 +528,11 @@ def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
             f"then run `{_codex_relogin_command()}` to re-authenticate.")
     # A 401/403 from the token endpoint always means the refresh token is invalid/expired —
     # force relogin even if the body error code wasn't one of the known strings.
-    relogin_required = (
-        code in {"invalid_grant", "invalid_token", "invalid_request", "refresh_token_reused"}
-        or response.status_code in {401, 403})
-    return _codex_err(message, code, relogin=relogin_required)
+    if code in CODEX_ENDED_SESSION_CODES or (
+            response.status_code in {401, 403} and code not in {"invalid_grant", "invalid_token", "refresh_token_reused"}):
+        return _codex_signin_ended()
+    return _codex_err(message, code, relogin=code in {
+        "invalid_grant", "invalid_token", "invalid_request", "refresh_token_reused"})
 
 
 def refresh_codex_oauth_pure(
@@ -544,6 +575,24 @@ def refresh_codex_oauth_pure(
     return updated
 
 
+def _record_rejected_codex_grant(source: Optional[Path], refresh: str, code: str) -> None:
+    """Quarantine only the rejected singleton and its mirrors under the source transaction."""
+    from hermes_cli.auth import _load_auth_store, _save_auth_store, _utc_now_z
+    store = _load_auth_store(source)
+    state = store.get("providers", {}).get("openai-codex", {})
+    tokens = state.get("tokens") or {}
+    if tokens.get("refresh_token") != refresh:
+        return
+    tokens.pop("access_token", None)
+    tokens.pop("refresh_token", None)
+    state["last_auth_error"] = {"code": code, "relogin_required": True, "at": _utc_now_z()}
+    for row in _codex_pool_dicts(_pool_entries(store, "openai-codex")):
+        if row.get("refresh_token") == refresh:
+            _clear_pool_entry_status(row)
+            row.update(last_status="dead", last_status_at=time.time(), last_error_reason=code)
+    _save_auth_store(store, target_path=source)
+
+
 def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -> dict[str, str]:
     """Refresh Codex access token using the refresh token.
 
@@ -579,6 +628,10 @@ def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -
                 f"refresh_token rejected: {getattr(exc, 'code', None) or 'auth_error'}",
                 observed_access_token=stored_at or None)
             if not imported:
+                from hermes_cli.auth import _is_terminal_codex_oauth_refresh_error
+                if stored_at and stored_rt and _is_terminal_codex_oauth_refresh_error(exc):
+                    _record_rejected_codex_grant(_source, stored_rt, exc.code)
+                    raise _codex_signin_ended() from exc
                 raise
             return imported
         updated_tokens = {
@@ -689,6 +742,8 @@ def resolve_codex_runtime_credentials(
             reset_at = pool_rate_limit.get("reset_at")
             in_future = isinstance(reset_at, (int, float)) and reset_at > time.time()
             raise _codex_quota_exhausted_error(reset_at - time.time() if in_future else None)
+        if codex_signin_required():
+            raise _codex_signin_ended()
         if read_error is not None:
             raise read_error
         raise _codex_err(_NO_CREDENTIALS_MSG.format(relogin=_codex_relogin_command()),
@@ -718,11 +773,9 @@ def resolve_codex_runtime_credentials(
 
 def _is_codex_rate_limit_shaped(code: Any, reason: Any, message: Any) -> bool:
     """True when persisted pool-entry error metadata describes a 429/quota stop."""
-    reason_l, message_l = str(reason or "").lower(), str(message or "").lower()
-    return (
-        code == 429
-        or any(k in reason_l for k in ("rate_limit", "usage_limit", "quota"))
-        or any(k in message_l for k in ("rate limit", "usage limit", "quota")))
+    # Free-form provider prose can mention quota on an auth failure (and vice versa).
+    return code == 429 or (not code and reason in {
+        "rate_limit", "rate_limit_exceeded", "usage_limit_reached", "quota_exhausted", "insufficient_quota"})
 
 
 def _entry_is_rate_limit_exhausted(entry: dict[str, Any]) -> bool:
@@ -846,10 +899,14 @@ def _fetch_codex_quota(token: str, base_url: Optional[str]) -> tuple[Optional[bo
                                 reset_at = min(reset_at or reset, reset)
             if worst_used is not None:
                 result = worst_used < 100.0
+        elif response.status_code == 401:
+            raise _codex_err("ChatGPT rejected the usage request.", "codex_usage_unauthorized")
         elif response.status_code == 429:
             result = False
         _quota_logger.info("Codex quota probe: HTTP %s, highest window used_percent=%s, restored=%s, reset_at=%s",
                            response.status_code, worst_used, result, reset_at)
+    except AuthError:
+        raise
     except Exception as exc:
         _quota_logger.info("Codex quota probe failed: %s; keeping cooldown", type(exc).__name__)
         return None, None
@@ -857,7 +914,7 @@ def _fetch_codex_quota(token: str, base_url: Optional[str]) -> tuple[Optional[bo
 
 
 def _refresh_expired_codex_probe_token(
-    access_token: Any, refresh_token: Any, *,
+    access_token: Any, refresh_token: Any, *, force: bool = False,
     min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> Optional[dict[str, Any]]:
     """Refresh an EXPIRED stored access token so the quota probe can get a real answer.
 
@@ -876,18 +933,20 @@ def _refresh_expired_codex_probe_token(
     """
     from hermes_cli.auth import _codex_quota_probe_cache
     token, refresh = _stripped(access_token), _stripped(refresh_token)
-    if not token or not refresh or not _codex_access_token_is_expiring(token, 0):
+    if not token or not refresh or not (force or _codex_access_token_is_expiring(token, 0)):
         return None
     cache_key = _codex_quota_probe_cache_key(token)
     now = time.monotonic()
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(cache_key)
-        if cached is not None and cached.fresh(now, min_interval_seconds):
+        if not force and cached is not None and cached.fresh(now, min_interval_seconds):
             return None
     try:
         from agent.runtime_session_store import call_off_event_loop
         return call_off_event_loop(refresh_codex_oauth_pure, token, refresh)
     except Exception as exc:
+        if isinstance(exc, AuthError) and exc.relogin_required:
+            raise
         _quota_logger.info("Codex quota probe blocked: token refresh failed (%s)", type(exc).__name__)
         with _codex_quota_probe_lock:
             _codex_quota_probe_cache[cache_key] = _QuotaProbe(now)
@@ -896,30 +955,18 @@ def _refresh_expired_codex_probe_token(
 
 def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bool]:
     """``_probe_codex_quota_restored`` for a persisted pool entry, refreshing an expired token first."""
-    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
-    token = _stripped(entry.get("access_token"))
-    fresh = _refresh_expired_codex_probe_token(token, entry.get("refresh_token"))
-    if fresh:
-        token = fresh["access_token"]
-        try:
-            with _auth_store_lock():
-                auth_store = _load_auth_store()
-                for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
-                    if disk_entry.get("id") == entry.get("id"):
-                        disk_entry.update(fresh)
-                        _save_auth_store(auth_store)
-                        break
-        except Exception:
-            logger.debug("Failed to persist refreshed Codex pool tokens", exc_info=True)
-    if not token:
+    from agent.credential_pool import load_pool
+    pool = load_pool("openai-codex")
+    row = next((r for r in pool.entries() if r.id == entry.get("id")), None)
+    if not row:
         return None
-    # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
-    result = _probe_codex_quota_restored(token, base_url=_codex_pool_route_base_url(entry.get("base_url")))
-    reset = _codex_probe_reset(token)
-    if result is False and reset and reset != entry.get("reset_at"):
-        _update_codex_pool_quota(token, reset)
-        entry["reset_at"] = reset
-    return result
+    restored = pool._codex_quota_restored_upstream(row)
+    if codex_signin_required():
+        raise _codex_signin_ended()
+    for current in pool.entries():
+        if current.id == row.id:
+            entry["reset_at"] = current.last_error_reset_at
+    return restored
 
 
 def clear_codex_pool_quota_cooldowns(access_token: Optional[str] = None) -> int:
@@ -1012,10 +1059,12 @@ def _pool_codex_credential(*, recheck: bool = False) -> tuple[str, str]:
     try:
         for entry in _codex_pool_dicts(read_credential_pool("openai-codex")):
             token = entry.get("access_token")
+            if entry.get("last_status") == "dead":
+                continue
             # Same normaliser as ``_codex_pool_rate_limit_status``: a millisecond epoch compared
             # raw reads as far-future here and as elapsed there, hiding a usable entry (#103349).
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
-            in_cooldown = reset_at is not None and reset_at > time.time()
+            in_cooldown = (reset_at > time.time() if reset_at is not None else _entry_is_rate_limit_exhausted(entry))
             if _nonempty_str(token) and not in_cooldown:
                 if recheck and reset_at and _entry_is_rate_limit_exhausted(entry) and _codex_probe_reset(token) == reset_at:
                     continue  # Verify that no other window remains exhausted at the first reset.

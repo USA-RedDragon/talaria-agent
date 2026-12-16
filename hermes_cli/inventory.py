@@ -234,6 +234,17 @@ def build_model_options_payload(
     )
     _apply_limits(payload["providers"])
     _apply_usage(payload["providers"])
+    # A dead pool can be omitted entirely by the picker. Report the loss without
+    # offering any models or carrying over stale usage from the previous login.
+    from hermes_cli.auth_codex import codex_signin_required
+    try:
+        if "openai-codex" not in (ctx.excluded_providers or ()) and codex_signin_required():
+            rows = payload["providers"]
+            rows[:] = [row for row in rows if row.get("slug") != "openai-codex"]
+            rows.append({"slug": "openai-codex", "name": "ChatGPT", "models": [],
+                         "authenticated": False, "auth_state": "signin_required"})
+    except (OSError, TimeoutError, ValueError):
+        logging.getLogger(__name__).debug("Could not read ChatGPT sign-in state", exc_info=True)
     if not refresh:
         _prewarm_pricing_async(payload["providers"], current_provider=ctx.current_provider,
                                current_base_url=ctx.current_base_url)

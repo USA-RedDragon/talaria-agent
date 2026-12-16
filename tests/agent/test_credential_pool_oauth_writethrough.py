@@ -429,3 +429,29 @@ def test_manual_hermes_pkce_refresh_does_not_create_duplicate_singleton(
     assert matching[0].source == "manual:hermes_pkce"
     assert matching[0].refresh_token == "manual-rt-1"
 
+
+@pytest.mark.parametrize("probe", [True, False])
+def test_borrowed_codex_rotation_locks_pool_owner(profile_and_root, monkeypatch, probe):
+    profile, root = profile_and_root
+    monkeypatch.setattr(CP, "_global_auth_file_path", lambda: root)
+    _write_store(profile, {"version": 1, "providers": {}})
+    entry = _entry("openai-codex", id="borrowed", access_token="old", refresh_token="one-use").to_dict()
+    entry.update(source="manual:device_code")
+    _write_store(root, {"version": 1, "providers": {}, "credential_pool": {"openai-codex": [entry]}})
+    held = []
+
+    def rotate(*args, **kwargs):
+        held.append(getattr(A._auth_lock_holder_for(root), "depth", 0) > 0)
+        return {"access_token": "new", "refresh_token": "rotated"}
+
+    monkeypatch.setattr(A, "refresh_codex_oauth_pure", rotate)
+    monkeypatch.setattr(auth_codex, "refresh_codex_oauth_pure", rotate)
+    pool = load_pool("openai-codex")
+    if probe:
+        pool._refresh_codex_probe(pool.entries()[0], force=True)
+    else:
+        pool.try_refresh_matching(credential_id="borrowed")
+    assert held == [True]
+    assert _read_store(root)["credential_pool"]["openai-codex"][0]["access_token"] == "new"
+    assert not _read_store(profile).get("credential_pool")
+

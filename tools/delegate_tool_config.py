@@ -524,6 +524,8 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
     except Exception as exc:
         from hermes_cli.auth import is_rate_limited_auth_error
         message = f"Cannot resolve delegation provider '{configured_provider}': {exc}"
+        if getattr(exc, "code", None) == "codex_signin_ended":
+            raise ValueError(message) from exc
         if not is_rate_limited_auth_error(exc):
             message = (message.rstrip(".") + ". Check that the provider is configured (API key set, valid provider "
                        "name), or set delegation.base_url/delegation.api_key for a direct endpoint.")

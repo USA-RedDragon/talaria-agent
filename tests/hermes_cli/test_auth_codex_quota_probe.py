@@ -636,3 +636,215 @@ def test_probe_counts_additional_rate_limits(monkeypatch):
     _patch_httpx(monkeypatch, _StubResponse(200, payload))
 
     assert _probe_codex_quota_restored(_jwt({"exp": time.time() + 3600})) is False
+
+
+@pytest.mark.parametrize("status,code", [(401, "new_provider_code"), (400, "invalid_grant"),
+                                         (400, "refresh_token_reused"), (400, "session_expired")])
+def test_ended_codex_signin_is_not_quota(tmp_path, monkeypatch, status, code):
+    from agent.credential_pool import load_pool
+    from tools.delegate_tool_config import _runtime_provider_credentials
+
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    auth_codex._clear_pool_entry_status(row)
+    row.update(source="manual:device_code", refresh_token="test-refresh")
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def reject(*args, **kwargs):
+        raise auth_codex._codex_refresh_failure_error(
+            _StubResponse(status, {"error": {"code": code, "message": "unrelated copy"}}))
+
+    monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", reject)
+    assert load_pool("openai-codex").try_refresh_matching(credential_id=row["id"]) is None
+    saved = json.loads((tmp_path / "auth.json").read_text())["credential_pool"]["openai-codex"][0]
+    assert saved["last_status"] == "dead"
+    with pytest.raises(ValueError) as caught:
+        _runtime_provider_credentials({"provider": "openai-codex", "model": "gpt-6.3-astra"}, None)
+    message = str(caught.value)
+    assert "ChatGPT sign-in ended" in message and "sign in again" in message
+    assert "hermes auth add openai-codex --type oauth" in message
+    assert "quota" not in message and "API key" not in message
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_ended_session_supersedes_real_429(tmp_path, monkeypatch, expired):
+    from tools.delegate_tool_config import _runtime_provider_credentials
+
+    store = _expired_jwt_pool_store(time.time())
+    row = store["credential_pool"]["openai-codex"][0]
+    row["source"] = "manual:device_code"
+    if not expired:
+        row["access_token"] = _jwt({"exp": time.time() + 720000})
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    response = _StubResponse(429, {})
+    _patch_httpx(monkeypatch, response)
+    route = {"provider": "openai-codex", "model": "gpt-6.3-astra"}
+    if not expired:
+        with pytest.raises(ValueError, match="quota exhausted"):
+            _runtime_provider_credentials(route, None)
+        auth_mod._codex_quota_probe_cache.clear()
+    response.status_code = 401
+
+    def reject(*args, **kwargs):
+        raise auth_codex._codex_refresh_failure_error(_StubResponse(401, {}))
+
+    monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", reject)
+    monkeypatch.setattr(auth_codex, "refresh_codex_oauth_pure", reject)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="ChatGPT sign-in ended"):
+            _runtime_provider_credentials(route, None)
+        saved = auth_mod.read_credential_pool("openai-codex")[0]
+        assert saved["last_status"] == "dead" and not saved.get("last_error_reset_at")
+
+
+@pytest.mark.parametrize("first", ["pool", "probe", "resolver"])
+def test_stale_codex_pool_does_not_replay_rotation(tmp_path, monkeypatch, first):
+    from agent.credential_pool import load_pool
+
+    store = _expired_jwt_pool_store(time.time())
+    row = store["credential_pool"]["openai-codex"][0]
+    row["source"] = "manual:device_code"
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = []
+    _fake_refresh(monkeypatch, _jwt({"exp": time.time() + 3600}), calls)
+    _patch_httpx(monkeypatch, _StubResponse(429, {}))
+    winner, waiter = load_pool("openai-codex"), load_pool("openai-codex")
+    if first == "pool":
+        assert winner.try_refresh_matching(credential_id=row["id"])
+        waiter.select()
+    elif first == "probe":
+        assert winner.select() is None
+        assert waiter.select() is None
+    else:
+        with pytest.raises(AuthError, match="quota exhausted"):
+            resolve_codex_runtime_credentials()
+        waiter.try_refresh_matching(api_key_hint=row["access_token"])
+    assert len(calls) == 1
+
+
+def test_delegation_recovers_after_relogin_without_restart(tmp_path, monkeypatch):
+    from agent.credential_pool import PooledCredential, load_pool
+    from hermes_cli import inventory
+    from tools import delegate_tool_routes as routes
+
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    row.update(source="manual:device_code", last_status="dead", last_error_reason="invalid_grant")
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(inventory, "build_models_payload", lambda *a, **kw: {"providers": []})
+    ctx = inventory.ConfigContext("other", "test", "", {}, [])
+    backend = SimpleNamespace(name="model_map", task_parameters=lambda cfg: {"option": {"enum": ["astra"]}},
+                              route_task=lambda task, cfg: {"label": "astra", "provider": "openai-codex",
+                                                           "model": "gpt-6.3-astra"})
+    monkeypatch.setattr(routes, "_active_provider", lambda cfg: backend)
+    parent = SimpleNamespace(session_id="synthetic", provider="claude-account1", model="claude-sonnet-5-5",
+                             platform="gateway", _delegate_depth=0)
+
+    def delegate():
+        results, error = routes.resolve_task_routes([{"option": "astra"}], {}, parent)
+        assert not error
+        return results[0]
+
+    from tools.delegate_tool import delegate_task
+    failure = json.loads(delegate_task(tasks=[{"goal": "Review changes", "option": "astra"}], parent_agent=parent))
+    assert failure["error"] == ("Cannot resolve delegation provider 'openai-codex': Your ChatGPT sign-in ended. "
+                                "To sign in again, run `hermes auth add openai-codex --type oauth --no-browser`.")
+    options = inventory.build_model_options_payload(ctx, refresh=True)
+    assert options["providers"] == [{"slug": "openai-codex", "name": "ChatGPT", "models": [],
+                                     "authenticated": False, "auth_state": "signin_required"}]
+    # Same pool add as `auth add`; no removal of the rejected row or cache reset.
+    fresh = _jwt({"exp": time.time() + 720000})
+    load_pool("openai-codex").add_entry(PooledCredential.from_dict("openai-codex", {
+        "id": "new", "source": "manual:device_code", "auth_type": "oauth", "access_token": fresh,
+        "refresh_token": "test-new", "label": "fresh", "priority": 1}))
+    assert delegate().creds["api_key"] == fresh
+    assert not inventory.build_model_options_payload(ctx, refresh=True)["providers"]
+
+
+def test_refresh_429_keeps_quota_and_reopens_after_reset(tmp_path, monkeypatch):
+    from agent.credential_pool import load_pool
+    from tools.delegate_tool_config import _runtime_provider_credentials
+
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    auth_codex._clear_pool_entry_status(row)
+    row.update(source="manual:device_code", refresh_token="test-refresh", access_token=_jwt({"exp": time.time() + 86400}))
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    def limited(*args, **kwargs):
+        raise auth_codex._codex_quota_exhausted_error(120)
+
+    monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", limited)
+    _patch_httpx(monkeypatch, _StubResponse(429, {}))
+    load_pool("openai-codex").try_refresh_matching(credential_id=row["id"])
+    assert auth_mod.read_credential_pool("openai-codex")[0]["last_error_code"] == 429
+    route = {"provider": "openai-codex", "model": "gpt-6.3-astra"}
+    with pytest.raises(ValueError, match="quota exhausted"):
+        _runtime_provider_credentials(route, None)
+    now += 121
+    assert _runtime_provider_credentials(route, None)["api_key"] == row["access_token"]
+
+
+def test_singleton_refresh_rejection_survives_next_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "absent"))
+    tokens = {"access_token": _jwt({"exp": time.time() + 86400}), "refresh_token": "test"}
+    auth_mod._save_codex_tokens(tokens)
+
+    def reject(*args, **kwargs):
+        raise auth_codex._codex_refresh_failure_error(_StubResponse(400, {"error": "invalid_grant"}))
+
+    monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", reject)
+    for force in (True, False):
+        with pytest.raises(AuthError, match="ChatGPT sign-in ended"):
+            resolve_codex_runtime_credentials(force_refresh=force)
+        assert auth_codex.codex_signin_required()
+    auth_mod._save_codex_tokens({**tokens, "refresh_token": "new"})
+    assert not auth_codex.codex_signin_required()
+
+
+def test_auth_status_does_not_read_prose():
+    assert not _is_codex_rate_limit_shaped(401, "session_expired", "quota reached")
+    assert not _is_codex_rate_limit_shaped(None, None, "quota reached")
+    assert _is_codex_rate_limit_shaped(429, None, "session has ended")
+    error = auth_codex._codex_refresh_failure_error(
+        _StubResponse(503, {"error": {"message": "Your session has ended"}}))
+    assert not auth_mod._is_terminal_codex_oauth_refresh_error(error)
+
+
+@pytest.mark.parametrize("reason", ["session_expired", "refresh_token_invalidated"])
+@pytest.mark.parametrize("singleton", [True, False])
+def test_codex_terminal_api_401_is_not_a_quota_hold(tmp_path, monkeypatch, reason, singleton):
+    from agent.credential_pool import load_pool
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    auth_codex._clear_pool_entry_status(row)
+    row.update(source="device_code" if singleton else "manual:device_code", refresh_token="test-refresh")
+    if singleton:
+        store["providers"]["openai-codex"] = {"tokens": {
+            "access_token": row["access_token"], "refresh_token": row["refresh_token"]}}
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    load_pool("openai-codex").mark_exhausted_and_rotate(
+        status_code=401, credential_id=row["id"], error_context={"reason": reason, "message": "quota"})
+    assert auth_codex.codex_signin_required()
+    with pytest.raises(AuthError, match="ChatGPT sign-in ended"):
+        resolve_codex_runtime_credentials()
+
+
+def test_401_after_429_without_refresh_grant_requires_signin(tmp_path, monkeypatch):
+    store = _pool_only_rate_limited_store()
+    row = store["credential_pool"]["openai-codex"][0]
+    row.update(source="manual:device_code", access_token=_jwt({"exp": time.time() + 86400}))
+    _write_auth_store(tmp_path, store)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _patch_httpx(monkeypatch, _StubResponse(401, {}))
+    with pytest.raises(AuthError, match="ChatGPT sign-in ended"):
+        resolve_codex_runtime_credentials()
+    assert auth_codex.codex_signin_required()
