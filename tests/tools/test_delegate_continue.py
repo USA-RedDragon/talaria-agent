@@ -473,21 +473,100 @@ def test_timeout_continue_waits_for_worker_close_and_resource_cleanup(monkeypatc
                 _completion(attempted["delegation_id"])
 
 
-def test_durable_record_without_a_route_request_re_routes_on_the_backend_default(monkeypatch):
-    """A record written by a child resumed after a restart (before the handoff kept the request) has no
-    ``route_request``: continue re-routes it by its stored model instead of refusing."""
+def test_incomplete_restart_identity_never_borrows_the_default_provider():
     from tools import delegate_tool_continue as cont
-    seen = []
-
-    def fake_resolve(tasks, config, parent):
-        seen.extend(tasks)
-        return [SimpleNamespace(error=None, creds={"model": "m"})], None
-
-    monkeypatch.setattr("tools.delegate_tool_routes.resolve_task_routes", fake_resolve)
-    monkeypatch.setattr(cont.delegate_tool_config, "_load_config", dict)
     record = {"goal": "g", "session_id": "s-1", "model": "m", "endpoint": [], "route_request": None}
-    spec, err = cont._durable_spec("sa-1", record, object())
-    assert err is None and spec["route"].creds == {"model": "m"}
-    assert seen == [{"goal": "g"}]
-    spec, err = cont._durable_spec("sa-1", {**record, "session_id": None}, object())
-    assert spec is None and "cannot be rebuilt" in err
+    spec, err = cont._durable_spec("sa-1", record, _parent())
+    assert spec is None and "route" in err and "Spawn a new task" in err
+
+
+@pytest.mark.parametrize("change", ["pin", "removed", "replaced", "quota"])
+def test_continue_validates_saved_route_without_following_a_new_pin(monkeypatch, change):
+    from tools import delegate_tool_continue as cont, delegate_tool_routes as routes
+    from tools.delegate_tool_resumable import endpoint_identity, _spec
+    parent = _parent()
+    parent._inherited_conversation_id = "root"
+    url = "https://codex.invalid"
+    endpoint = endpoint_identity("openai-codex", url)
+    astra = {"model": "gpt-6.3-astra", "provider": "openai-codex", "label": "astra"}
+    saved = routes.TaskRoute({**astra, "base_url": url}, astra, label="astra", backend="model_map", request={})
+    child = SimpleNamespace(_delegate_resume={"route": saved, "endpoint": endpoint, "goal": "g"},
+                            session_id="s", model=astra["model"])
+    record = json.loads(json.dumps(_spec(child)))
+
+    class Backend:
+        name = "model_map"
+
+        def task_parameters(self, config):
+            return {"option": {"enum": ["other"] if change == "removed" else ["astra", "other"]}}
+
+        def route_task(self, task, config):
+            assert task["session_id"] == "root"
+            if task.get("option") == "astra" and change == "pin":
+                assert task.get("continuing") is True
+            if task.get("diagnostic") and task.get("option") == "astra":
+                return {**astra, "model": "different"} if change == "replaced" else astra
+            if change == "removed":  # the provider is still healthy; only this option was removed
+                return {"label": "other", "provider": "openai-codex", "model": "another-model"}
+            return {"label": "other", "provider": "claude-pool", "model": "sonnet"}
+
+    def credentials(route, parent):
+        if change == "quota" and route["provider"] == "openai-codex":
+            raise ValueError("quota exhausted")
+        return {**route, "base_url": url}
+
+    monkeypatch.setattr(routes, "_active_provider", lambda config: Backend())
+    monkeypatch.setattr(routes, "_resolve_delegation_credentials", credentials)
+    spec, err = cont._durable_spec("sa", record, parent)
+    if change == "pin":
+        assert not err, err
+        route = spec["route"]
+        assert (route.label, route.creds["model"], route.creds["provider"]) == ("astra", "gpt-6.3-astra", "openai-codex")
+        assert route.routing_cfg["fallback_providers"] == []
+    else:
+        assert not spec and "Runnable routes: other." in err
+        if change == "quota":
+            assert "quota exhausted" in err
+
+
+def test_live_continue_rechecks_quota_before_building(monkeypatch):
+    from tools import delegate_tool_routes as routes
+    from tools.delegate_tool import delegate_task
+    model, parent = _ScriptedModel(), _parent()
+    backend = SimpleNamespace(name="model_map", task_parameters=lambda cfg: {"option": {"enum": ["astra"]}},
+                              route_task=lambda task, cfg: {"label": "astra", "model": "astra", "provider": "codex"})
+    monkeypatch.setattr(routes, "_active_provider", lambda config: backend)
+    with patch("run_agent.AIAgent", side_effect=model), patch("hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "codex", "api_key": "test", "base_url": "https://codex.invalid"}) as provider:
+        sid, _ = _spawn(parent, "write the parser")
+        provider.side_effect = ValueError("quota exhausted")
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        if "delegation_id" in out:
+            _completion(out["delegation_id"])
+        assert "quota exhausted" in out.get("error", "") and len(model.builds) == 1
+
+
+def test_legacy_empty_request_does_not_certify_a_previously_mixed_pair(monkeypatch):
+    from tools import delegate_tool_continue as cont, delegate_tool_routes as routes
+    from tools.delegate_tool_resumable import endpoint_identity
+    parent = _parent()
+    parent.provider = "claude-pool"
+    backend = SimpleNamespace(name="model_map", task_parameters=lambda cfg: {}, route_task=lambda task, cfg: {})
+    monkeypatch.setattr(routes, "_active_provider", lambda config: backend)
+    record = {"session_id": "s", "model": "gpt-6.3-astra", "route_request": {},
+              "endpoint": endpoint_identity(parent.provider, parent.base_url)}
+    spec, err = cont._durable_spec("sa", record, parent)
+    assert spec is None and "stored route" in err
+
+
+def test_continue_keeps_inherited_model_in_the_next_restart_handoff():
+    from tools import delegate_tool_continue as cont
+    from tools.delegate_tool_handoff import _route_spec
+    from tools.delegate_tool_resumable import endpoint_identity
+    parent = _parent()
+    record = {"session_id": "s", "model": "old-model", "route_request": {}, "route_backend": "default",
+              "endpoint": endpoint_identity(parent.provider, parent.base_url)}
+    spec, err = cont._durable_spec("sa", record, parent)
+    assert not err
+    assert _route_spec(spec["route"])["route"]["model"] == "old-model"

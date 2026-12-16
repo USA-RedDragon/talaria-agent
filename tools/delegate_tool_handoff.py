@@ -735,10 +735,14 @@ class _ResumedUnit:
                 ident["delegation_id"] = live
         self._carry_progress(child, spec, history)
         # No stored turn means the child never started its conversation: it starts on its goal.
-        child._delegate_resume = {"cwd": spec.get("cwd"), **({"history": history, "message": RESUME_MESSAGE}
-                                                              if history else {})}
+        # A handoff turn is transient. Never overwrite the builder's continue spec or retain history in it.
+        if isinstance(getattr(child, "_delegate_resume", None), dict):
+            child._delegate_resume["route"] = route
+        child._delegate_handoff_turn = {"cwd": spec.get("cwd")}
+        if history:
+            child._delegate_handoff_turn.update(history=history, message=RESUME_MESSAGE)
         if parked and history:
-            child._delegate_resume["pending_calls"] = True  # its last step's calls run again (``resume_turn_args``)
+            child._delegate_handoff_turn["pending_calls"] = True  # replay its last step's calls
         from tools.delegate_tool_wait import restore
         restore(child, spec.get("waits"))
         from tools.delegate_tool_subunits import restore as restore_children

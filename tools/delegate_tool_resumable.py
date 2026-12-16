@@ -255,16 +255,22 @@ def _owner_identity() -> dict[str, Any]:
     return {"owner_pid": os.getpid(), "owner_started_at": started}
 
 
+def route_identity(build: dict[str, Any], model: Any) -> dict[str, Any]:
+    """Safe for both the durable record and session metadata: no credentials or raw URLs."""
+    route = build.get("route")
+    return {"endpoint": list(build.get("endpoint") or ()), "model": model,
+            "route_request": getattr(route, "request", None), "route_backend": getattr(route, "backend", None),
+            "route_label": getattr(route, "label", None)}
+
+
 def _spec(child: Any) -> Optional[dict[str, Any]]:
-    """The rebuild spec without live objects or secrets: the route is kept as the request that re-routes it."""
+    """The rebuild spec without live objects or secrets."""
     build = getattr(child, "_delegate_resume", None)
     session_id = getattr(child, "session_id", None)
     if not isinstance(build, dict) or not isinstance(session_id, str) or not session_id:
         return None
-    route = build.get("route")
     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
-            "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
-            "session_id": session_id, "route_request": getattr(route, "request", None)}
+            "session_id": session_id, **route_identity(build, getattr(child, "model", None))}
 
 
 def record_start(run: Any) -> None:

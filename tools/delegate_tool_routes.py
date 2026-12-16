@@ -298,7 +298,7 @@ def _undeclared_error(provider: DelegationProvider, index: int, names: list[str]
 
 def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
                task: Mapping[str, Any], config: Mapping[str, Any], *, session_id: str = "",
-               diagnostic: bool = False) -> dict[str, Any]:
+               diagnostic: bool = False, continuing: bool = False) -> dict[str, Any]:
     undeclared = sorted(name for name, value in task.items()
                         if value is not None and name not in declared and name not in RESERVED_TASK_PARAMETERS)
     if undeclared:
@@ -313,6 +313,8 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         payload["session_id"] = session_id
     if diagnostic:
         payload["diagnostic"] = True
+    if continuing:
+        payload["continuing"] = True
     try:
         return _clean_route(provider.name, provider.route_task(payload, config))
     except DelegationRouteError as exc:
@@ -339,7 +341,8 @@ def _check_family_boundary(index: int, route: Mapping[str, Any], task_route: Tas
                              f"not see this chat")
 
 
-def _runnable_options(provider, declared, config, parent_agent, cache, failed_provider, index, session_id):
+def _runnable_options(provider, declared, config, parent_agent, cache, failed_provider, index, session_id,
+                      failed_label=None):
     """Check the backend's current choices, not a static list of provider names.
 
     A pin can map every option to the same failed route; a backend can also refuse a
@@ -347,26 +350,76 @@ def _runnable_options(provider, declared, config, parent_agent, cache, failed_pr
     """
     from agent.model_profiles import subagent_route_allowed
     for option in declared.get("option", {}).get("enum", []):
-        if not isinstance(option, str):
+        if not isinstance(option, str) or option == failed_label:
             continue
         try:
             candidate = _route_one(provider, declared, index, {"option": option}, config,
                                    session_id=session_id, diagnostic=True)
             candidate = follow_parent_claude(candidate, provider.name, config, parent_agent)
-            if candidate.get("provider") == failed_provider or candidate.get("label", option) != option:
+            if (failed_provider and candidate.get("provider") == failed_provider) or candidate.get("label", option) != option:
                 continue
             if subagent_route_allowed(candidate.get("label"), candidate.get("provider"), parent_agent):
                 continue
             _check_backend_effort(index, candidate, config)
             resolved = _route_to_task_route(candidate, parent_agent, cache, config, provider.name)
             _check_family_boundary(index, candidate, resolved, parent_agent)
-            if resolved.creds.get("provider") != failed_provider:
+            if not failed_provider or resolved.creds.get("provider") != failed_provider:
                 yield option
         except ValueError:
             continue
 
 
+def _saved_route(provider, declared, config, session_id, saved, parent_agent):
+    """Check availability by the effective option, not the original request (a pin can replace it).
+    A diagnostic lookup uses the spawn backend's chat policy without selecting the chat's new pin.
+    Never let a missing option become a request for today's default.
+    """
+    endpoint = saved.get("endpoint")
+    if not endpoint or len(endpoint) != 2 or not endpoint[0] or not saved.get("model"):
+        raise ValueError("Missing stored model or provider endpoint")
+    if saved.get("route_backend") not in (None, provider.name):
+        raise ValueError("The stored delegation backend is unavailable")
+    request = dict(saved.get("route_request") or {})
+    label = saved.get("route_label")
+    if label and "option" in declared and label in declared["option"].get("enum", []):
+        request["option"] = label
+    if not label and not request and provider.name == "model_map":
+        # Older broken handoffs wrote an empty request and a mixed pair back over the original.
+        # Only a stamped inherited route proves that the original dispatch chose no option.
+        if not saved.get("route_backend"):
+            raise ValueError("The original route was not recorded")
+    route = _route_one(provider, declared, 0, request, config, session_id=session_id,
+                       diagnostic=True, continuing=True)
+    if (label or "route_label" in saved) and route.get("label") != label:
+        raise ValueError(f"Stored route '{label or 'inherited'}' is unavailable")
+    # An API-key chat may have paid for this Claude route at spawn. Only accept that mapping
+    # when it leads to the saved account; a later parent switch cannot redirect the child.
+    if route.get("provider") != endpoint[0]:
+        followed = follow_parent_claude(route, provider.name, config, parent_agent)
+        if followed.get("provider") == endpoint[0]:
+            route = followed
+    return route, request
+
+
+def _exact_route(resolved, saved, parent_agent):
+    """Bind the original pair only after checking the fresh credential bundle, including inherited endpoints."""
+    from tools.delegate_tool_config import _inherit_parent_endpoint
+    from tools.delegate_tool_resumable import endpoint_identity
+    creds = resolved.creds
+    provider = creds.get("provider") or getattr(parent_agent, "provider", None)
+    url = creds.get("base_url")
+    if not creds.get("provider") and not url:
+        url, _ = _inherit_parent_endpoint(parent_agent, getattr(parent_agent, "base_url", None), None)
+    model = saved["model"]
+    if (endpoint_identity(provider, url) != tuple(saved["endpoint"]) or
+            (creds.get("model") and creds["model"] != model)):
+        raise ValueError(f"Stored route {model} via {saved['endpoint'][0]} now has a different endpoint, provider or model")
+    return replace(resolved, creds={**creds, "model": model},
+                   routing_cfg={**resolved.routing_cfg, "model": model, "fallback_providers": []})
+
+
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,
+                        *, saved: Optional[dict[str, Any]] = None,
                         ) -> tuple[list[TaskRoute], Optional[str]]:
     """One :class:`TaskRoute` per task from the backend the session's ``delegate_task`` was built from (else
     ``delegation.backend``), or ``([], error)`` when that backend cannot run (fails closed, never another backend).
@@ -392,22 +445,31 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
     for i, task in enumerate(task_list):
         route = {}
         try:
-            route = _route_one(provider, declared, i, task, config, session_id=session_id)
-            route = follow_parent_claude(route, provider.name, config, parent_agent)
+            if saved is not None:
+                route, request = _saved_route(provider, declared, config, session_id, saved, parent_agent)
+                route = {**route, "fallback_providers": []}
+            else:
+                route = _route_one(provider, declared, i, task, config, session_id=session_id)
+                route = follow_parent_claude(route, provider.name, config, parent_agent)
+                request = {name: task[name] for name in declared if task.get(name) is not None}
             _check_backend_effort(i, route, config)
-            request = {name: task[name] for name in declared if task.get(name) is not None}
             task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
+            if saved is not None:
+                task_route = _exact_route(task_route, saved, parent_agent)
             _check_family_boundary(i, route, task_route, parent_agent)
             routes.append(replace(task_route, request=request))
         except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals
             from hermes_cli.auth import is_rate_limited_auth_error
             message = str(exc)
-            if is_rate_limited_auth_error(exc.__cause__) and "option" in declared:
-                choices = _runnable_options(provider, declared, config, parent_agent, cache, exc.__cause__.provider,
-                                            i, session_id)
+            limited = is_rate_limited_auth_error(exc.__cause__)
+            if saved is not None or (limited and "option" in declared):
+                # Quota blocks the provider. A removed route need not block its siblings on the same provider.
+                failed = exc.__cause__.provider if limited else None
+                choices = _runnable_options(provider, declared, config, parent_agent, cache, failed, i, session_id,
+                                            (saved or {}).get("route_label"))
                 if pin := route.get("pinned_option"):
                     message += f" Alternatives were not used because this chat is pinned to {pin}."
-                message += f" Runnable routes: {', '.join(choices) or 'none'}."
+                message = message.rstrip(".") + f". Runnable routes: {', '.join(choices) or 'none'}."
             routes.append(TaskRoute({}, {}, backend=provider.name, error=message))
     return routes, None
 

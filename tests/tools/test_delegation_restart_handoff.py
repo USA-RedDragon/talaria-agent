@@ -366,7 +366,7 @@ def test_child_resumes_its_stored_session_on_its_recorded_route(resume_seams):
     assert resume_seams["parent_agent"].session_id == PARENT and resume_seams["goal"] == "task 1"
     assert resume_seams["context"] == "ctx"
     assert db.sessions.get("child-1").ended_at is None  # reopened for the continue turn
-    resume = child._delegate_resume
+    resume = child._delegate_handoff_turn
     assert resume["message"] == handoff.RESUME_MESSAGE and resume["cwd"] == "/work/one"
     assert [m.get("tool_call_id") for m in resume["history"] if m["role"] == "tool"] == ["call_a", "call_b"]
     assert child._delegate_route == {"backend": "model_map", "label": "quick"}
@@ -430,7 +430,7 @@ def test_child_run_continues_the_stored_transcript(tmp_path):
     history = [{"role": "user", "content": "task 1"}, {"role": "assistant", "content": "working"}]
 
     class Child:
-        _delegate_resume = {"history": history, "message": handoff.RESUME_MESSAGE, "cwd": str(tmp_path)}
+        _delegate_handoff_turn = {"history": history, "message": handoff.RESUME_MESSAGE, "cwd": str(tmp_path)}
 
         def run_conversation(self, user_message, **kw):
             seen.update(kw, user_message=user_message)
@@ -696,4 +696,20 @@ def test_handoff_record_from_before_the_request_was_kept_still_resumes(resume_se
     unit = handoff._ResumedUnit(_resume_unit())
     parent = handoff._ResumeParent(unit.spec["parent"], _session_db())
     rebuilt = unit._route(1, unit.spec["children"]["1"], parent, {})
-    assert rebuilt.request is None  # the older record had none: continue falls back (test_delegate_continue)
+    assert rebuilt.request is None  # older handoffs lack the request but still carry the effective label
+
+
+def test_restart_keeps_continue_route_and_endpoint_through_record_start(resume_seams, monkeypatch):
+    from tools.delegate_tool_resumable import _spec
+    db = _session_db()
+    _stored_child(db, cut=True)
+    unit = handoff._ResumedUnit(_resume_unit())
+    spec = unit.spec["children"]["1"]
+    spec["route"]["request"] = {"option": "quick"}
+    parent = handoff._ResumeParent(unit.spec["parent"], db)
+    child = SimpleNamespace(session_id="child-1", model="qwen", _progress_identity_ref={},
+                            _delegate_resume={"endpoint": ("custom", "digest"), "goal": "task 1"})
+    monkeypatch.setattr("tools.delegate_tool_results._build_child_preserving_parent_tools", lambda **kw: child)
+    record = _spec(unit._build(1, spec, parent, db))
+    assert record["route_request"] == {"option": "quick"}
+    assert record["endpoint"] == ["custom", "digest"] and record["goal"] == "task 1"

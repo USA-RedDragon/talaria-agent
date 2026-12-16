@@ -6,13 +6,12 @@ on, which the rebuild must resolve to again), its history is loaded from its sav
 next user turn. It keeps its subagent_id AND its session id (the transcript
 appends, like ``--resume``), and runs as a new one-task call through the normal delegate_task dispatch, so delivery,
 the stale monitor and restart recovery are the spawn path's. After a restart or crash the registry is empty and the
-durable record (``delegate_tool_resumable``) is the source: the route is re-resolved from the task's own routing
-request and must land on the same endpoint. Either way the child resumes in the cwd and worktree it stopped in.
+durable record (``delegate_tool_resumable``) is the source. The backend checks availability; only the original
+model and endpoint may run. Either way the child resumes in the cwd and worktree it stopped in.
 A continue is a normal dispatch: closed-chat refusal, capacity, depth and the spawn pause all apply.
 
 A finished child of this conversation with neither record (spawned before records existed, or one that could not be
-written) is rebuilt from its stored session (``_stored_spec``): only a session that is gone or holds no conversation
-cannot be continued."""
+written) is rebuilt from its stored session (``_stored_spec``) only when it carries the route identity."""
 
 from __future__ import annotations
 
@@ -110,19 +109,15 @@ def _refusal(parent_agent: Any) -> Optional[str]:
 
 
 def _durable_spec(sid: str, record: dict[str, Any], parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    """A resume spec from the durable record: its route re-resolved from the task's own routing request."""
+    """Validate the saved identity with the same backend, credential and policy checks as spawn."""
     from tools.delegate_tool_routes import resolve_task_routes
-    request = record.get("route_request")
     if not record.get("session_id"):
-        return None, (f"Subagent '{sid}' ran on a route that cannot be rebuilt after a restart. "
-                      "Spawn a new task instead.")
-    # A record without a request (written by a child resumed after a restart, before the handoff kept it) is
-    # re-routed on the backend's default route; the child still runs on the record's own model.
-    request = request if isinstance(request, dict) else {}
-    routes, err = resolve_task_routes([{"goal": record.get("goal"), **request}], delegate_tool_config._load_config(), parent_agent)
+        return None, f"Subagent '{sid}' cannot be rebuilt. Spawn a new task instead."
+    routes, err = resolve_task_routes([{}], delegate_tool_config._load_config(), parent_agent, saved=record)
     if err or not routes or routes[0].error:
-        return None, err or (routes[0].error if routes else "no route")
-    return {**record, "route": routes[0], "endpoint": tuple(record.get("endpoint") or ()) or None}, None
+        why = err or (routes[0].error if routes else "no route")
+        return None, f"Subagent '{sid}' cannot continue on its stored route: {why.rstrip('.')}. Spawn a new task instead."
+    return {**record, "route": routes[0], "endpoint": tuple(record["endpoint"])}, None
 
 
 def _claim(sid: str, parent_agent: Any, auto: bool = False,
@@ -146,11 +141,25 @@ def _claim(sid: str, parent_agent: Any, auto: bool = False,
         if spec is not None:
             _release_resume(sid, spec)
         return None, None, durable_err
-    if spec is None and record is not None:
-        spec, err = _durable_spec(sid, record, parent_agent)
+    if spec is not None or record is not None:
+        # The live registry is not a credential cache: recheck quota and route availability here too.
+        from tools.delegate_tool_resumable import release, route_identity
+        live = spec
+        if live is not None and live["route"].request is None:
+            # Internal explicit routes have no backend request. Keep the original bundle and endpoint guard.
+            from tools.delegate_tool_routes import _exact_route
+            try:
+                spec = {**live, "route": _exact_route(live["route"], live, parent_agent)}
+            except ValueError as exc:
+                spec, err = None, f"{exc}. Spawn a new task instead."
+        else:
+            saved = {**live, **route_identity(live, live["model"])} if live is not None else record
+            spec, err = _durable_spec(sid, saved, parent_agent)
         if spec is None:
-            from tools.delegate_tool_resumable import release
-            release(parent_agent, sid, record)
+            if live is not None:
+                _release_resume(sid, live)
+            if record is not None:
+                release(parent_agent, sid, record)
             return None, None, err
     if spec is None and record is None and not auto and err == _NOT_FOUND.format(sid=sid):
         spec, stored_err = _stored_spec(sid, parent_agent)
@@ -200,8 +209,7 @@ def _worktree_workspace(sid: str, parent_agent: Any) -> Optional[dict[str, Any]]
 def _stored_spec(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """A continue spec rebuilt from the child's stored session, for a finished child with no in-process and no durable
     record (spawned before records existed, or its record could not be written): its brief (or first user message),
-    its model, and the parent's current route. ``(None, None)`` when no child of this conversation has that id."""
-    from tools.delegate_tool_routes import resolve_task_routes
+    and its stamped route. ``(None, None)`` when no child of this conversation has that id."""
     from tools.delegate_tool_sessions import stored_child_brief, stored_child_session
     with _transcript_store(parent_agent) as store:
         if store is None:
@@ -217,12 +225,12 @@ def _stored_spec(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]],
         if not goal:  # spawned before the brief was stamped: the first thing it was asked
             first = next((m.get("content") for m in _conversation(store, session_id) if m.get("role") == "user"), None)
             goal = first if isinstance(first, str) and first.strip() else "(goal not recorded)"
-    routes, err = resolve_task_routes([{"goal": goal}], delegate_tool_config._load_config(), parent_agent)
-    if err or not routes or routes[0].error:
-        return None, err or (routes[0].error if routes else "no route")
-    return {"goal": goal, "context": context, "toolsets": None, "session_id": session_id, "route": routes[0],
-            "model": getattr(row, "model", None) or None, "endpoint": None,
-            "workspace": _worktree_workspace(sid, parent_agent)}, None
+    identity = (row.model_config or {}).get("_delegate_route") if row else None
+    spec, err = _durable_spec(sid, {**(identity if isinstance(identity, dict) else {}), "goal": goal,
+                                    "context": context, "toolsets": None, "session_id": session_id}, parent_agent)
+    if spec is not None:
+        spec["workspace"] = _worktree_workspace(sid, parent_agent)
+    return spec, err
 
 
 def _segment_tip(db: Any, sid: str, session_id: str) -> str:
@@ -263,14 +271,14 @@ def _start(
         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
         live_home = _parent_live_home(parent_agent)
         live_id, writers, paths = create_live_transcripts(
-            task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
+            task_list, None, model=route.creds["model"], provider=spec["endpoint"][0], home=live_home,
         )
         origin = _capture_origin()  # before the build: child construction clobbers the session-id binding
         children, err = _build_children(
             [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role="leaf",
             max_iterations=_configured_max_iterations(delegate_tool_config._load_config()), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
-            rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
+            rebuild=[{"toolsets": spec.get("toolsets") or None,
                       "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint")}],
         )
         if err:

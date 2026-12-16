@@ -996,7 +996,7 @@ class _ChildRun:
         resumed = getattr(self.child, "_delegate_continue_workspace", None)
         resumed = resumed if isinstance(resumed, dict) else None
         # A child resumed after a gateway restart continues in the directory it had reached.
-        resume = getattr(self.child, "_delegate_resume", None)
+        resume = getattr(self.child, "_delegate_handoff_turn", None)
         resume = resume if isinstance(resume, dict) else None
         with _quiet("Child cwd seed failed: %s"):
             from tools.terminal_tool import get_task_session_cwd, record_session_cwd, register_container_alias
@@ -1045,7 +1045,7 @@ class _ChildRun:
         from tools.delegate_tool_subunits import pending, start_restored
         from tools.delegate_tool_wait import waits_of
         start_restored(self.child)  # its own children handed over by the restart run on under it
-        resume = getattr(self.child, "_delegate_resume", None)
+        resume = getattr(self.child, "_delegate_handoff_turn", None)
         waiting_on_children = pending(self.child) and getattr(self.child, "_restored_waiting", False) is True
         if isinstance(resume, dict) and (waits_of(self.child) or waiting_on_children):
             return {"final_response": "", "completed": True, "interrupted": False, "api_calls": 0,
@@ -1196,7 +1196,7 @@ class _ChildRun:
         task_text = self.goal if resume else _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
         # Resumed after a gateway restart: continue the stored transcript instead of starting the goal again.
-        handoff = getattr(child, "_delegate_resume", None)
+        handoff = getattr(child, "_delegate_handoff_turn", None)
         handoff = handoff if isinstance(handoff, dict) else {}
         if handoff.get("history"):
             resume = {"conversation_history": handoff["history"]}

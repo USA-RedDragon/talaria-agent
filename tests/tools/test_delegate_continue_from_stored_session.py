@@ -19,20 +19,30 @@ CHILD = "child-stored"
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, seams):
+    from tools.delegate_tool_registry import _recent_subagents
+    from tools.delegate_tool_config import _resolve_delegation_credentials
     from hermes_constants import get_hermes_home
+    # Every fixture uses the same public id; a previous test's live record must not shadow this session.
+    with _active_subagents_lock:
+        _recent_subagents.pop(SID, None)
+    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials", _resolve_delegation_credentials)
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope(home=get_hermes_home())) as handle:
         yield handle
 
 
 def _stored_only_child(store, sid=SID, session=CHILD, parent=PARENT, *, goal="fix the parser",
-                       context="repo at ~/src", ended=True, messages=True, model="qwen"):
+                       context="repo at ~/src", ended=True, messages=True, model="qwen", stamped=True):
     """A child as it sits in state.db with no record at all."""
     from tests.fixtures.storage_seed import seed_messages, seed_session
     if store.sessions.get(parent) is None:
         seed_session(store, parent, "telegram")
     config = {"_delegate_from": parent, "_subagent_id": sid}
+    if stamped:
+        from tools.delegate_tool_resumable import endpoint_identity
+        config["_delegate_route"] = {"endpoint": endpoint_identity("custom", _Parent().base_url),
+                                     "model": model, "route_request": {}, "route_backend": "default"}
     if goal:
         config["_delegate_goal"] = goal
     if context:
@@ -157,3 +167,10 @@ def test_child_of_another_chat_cannot_be_continued(store, seams):
     result = _continue(_parent(store))
     assert "error" in result and "Spawn a new task" in result["error"]
     assert _completions() == []
+
+
+def test_missing_route_cannot_mix_a_session_model_with_the_parent_provider(store, seams):
+    _stored_only_child(store, model="gpt-6.3-astra", stamped=False)
+    seams(_fake_child())
+    result = _continue(_parent(store))
+    assert "stored route" in result.get("error", "")

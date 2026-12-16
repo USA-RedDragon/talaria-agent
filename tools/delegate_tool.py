@@ -604,7 +604,7 @@ def _build_children(
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
-    gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults."""
+    gives per-task builder kwargs (toolsets, subagent_id, session_id, expect_endpoint) that replace the spawn defaults."""
     from tools.delegation_live_log import wrap_progress_callback
     from tools.delegation_output_schema import append_output_contract
     children = []
@@ -622,7 +622,7 @@ def _build_children(
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
-                **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
+                model=route.creds["model"], **{"toolsets": None, **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.
@@ -633,6 +633,9 @@ def _build_children(
         pin_child_service_tier(child, route.creds)
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
+            if isinstance(config := getattr(child, "_session_init_model_config", None), dict):
+                from tools.delegate_tool_resumable import route_identity
+                config["_delegate_route"] = route_identity(child._delegate_resume, child.model)
         if _task_schema is not None:
             with _quiet("Could not attach output schema to child %d", i):
                 child._delegate_output_schema = _task_schema
