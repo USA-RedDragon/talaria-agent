@@ -137,18 +137,31 @@ async def test_a_ready_gateway_never_holds():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/api/health", "/health"])
-async def test_health_answers_at_once_while_a_held_start_runs(path):
+async def test_health_answers_at_once_while_a_held_start_runs(path, monkeypatch):
     """A gateway that holds requests while it starts (it took over from a predecessor whose pod is going away)
     answered nothing for its whole start, so the readiness probe (1 s) failed and the pod left the Service for a
     moment. Health is answered at once; every other request still waits for READY."""
+    import httpx
+    from hermes_cli.web_server import app
+
+    # A stub that returns 200 for every path misses the dashboard's redirect to
+    # /login, which is itself held until READY. Exercise the real sign-in gate.
+    monkeypatch.setattr(app.state, "auth_required", True, raising=False)
+    monkeypatch.setattr(app.state, "bound_host", "localhost", raising=False)
+    monkeypatch.setattr(app.state, "bound_port", 9120, raising=False)
     runner = _starting_runner(30)
-    api, reached = _api(runner)
-    started = time.monotonic()
-    assert await asyncio.wait_for(_get(api, path), 1) == 200
-    assert time.monotonic() - started < 0.2
-    other = asyncio.ensure_future(_get(api, "/api/sessions"))
-    await asyncio.sleep(0.1)
-    assert not other.done()
-    runner.session_runtime_descriptor["state"] = "ready"
-    assert await asyncio.wait_for(other, 2) == 200
-    assert reached == [path, "/api/sessions"]
+    api = GatewayRuntimeAPI(app, runner, app)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),
+                                 base_url="http://localhost:9120", follow_redirects=False) as client:
+        started = time.monotonic()
+        response = await asyncio.wait_for(client.get(path), 1)
+        assert response.status_code == 200
+        assert time.monotonic() - started < 0.2
+        assert response.json()["ok"] is True
+        assert response.json()["auth_required"] is True
+        other = asyncio.create_task(client.get("/health/private"))
+        await asyncio.sleep(0.1)
+        assert not other.done()
+        runner.session_runtime_descriptor["state"] = "ready"
+        assert (await asyncio.wait_for(other, 2)).status_code == 302
+        assert (await client.get(path)).json() == response.json()

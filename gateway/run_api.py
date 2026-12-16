@@ -725,6 +725,10 @@ class GatewayRuntimeAPI:
         self.successor_ready = False
 
     async def __call__(self, scope, receive, send):
+        # The gateway promises both health spellings, but the dashboard serves
+        # only /api/health. A /login redirect would wait behind the start hold.
+        if scope['type'] == 'http' and scope.get('method') == 'GET' and scope.get('path') == '/health':
+            scope = dict(scope, path='/api/health', raw_path=b'/api/health')
         task = asyncio.current_task()
         self.inflight.add(task)
         self.scopes[task] = scope

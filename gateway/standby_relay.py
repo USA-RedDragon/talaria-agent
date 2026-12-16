@@ -378,10 +378,10 @@ class StandbyRelay:
                 self._active_stopped = True
                 self._mark_released()
                 logger.info("Standby: the active gateway at %s relays here; it stopped serving", peer[0])
-            if port == self._health_port and path in _HEALTH_PATHS and self._released():
+            health = port == self._health_port and path in _HEALTH_PATHS
+            if health and self._released():
                 await self._answer_taking_over(writer)
                 return
-            health = port == self._health_port and path == HEALTH_PATH
             # Health is the active gateway's answer, now: without one the pod is not ready. Anything else
             # waits for an active gateway or the takeover instead of failing.
             upstream = await self._connect(port, wait=0.0 if health else self._hold)

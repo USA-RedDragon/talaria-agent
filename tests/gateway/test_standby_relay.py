@@ -146,13 +146,14 @@ async def test_health_is_the_active_gateways_answer(health):
 
 
 @pytest.mark.asyncio
-async def test_without_an_active_gateway_health_answers_503_at_once():
+@pytest.mark.parametrize("path", [b"/api/health", b"/health"])
+async def test_without_an_active_gateway_health_answers_503_at_once(path):
     sock, port = _listening()
     relay = _relay([], port, 1)
     await relay.start({port: sock})
     try:
         started = time.monotonic()
-        status, body = await _get(port, b"/api/health")
+        status, body = await _get(port, path, timeout=1.0)
         assert status == 503
         assert json.loads(body)["status"] == "standby"
         assert time.monotonic() - started < 3.0
