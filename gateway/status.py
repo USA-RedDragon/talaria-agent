@@ -1498,9 +1498,18 @@ def remove_pid_file() -> None:
     atexit can fire AFTER the new process wrote its own record."""
     with contextlib.suppress(Exception):
         path = _get_pid_path()
-        file_pid = _pid_from_record(_read_json_file(path))
-        if file_pid is not None and file_pid != os.getpid():
-            return  # Belongs to a different process — leave it alone.
+        record = _read_json_file(path)
+        if not record or record.get("pid") != os.getpid() or "pidns" not in record:
+            return
+        # Pods sharing this home can have the same PID. Require exact ownership,
+        # not the tolerant start-time comparison used for liveness checks.
+        from process_identity import pid_namespace_id
+        namespace = pid_namespace_id()
+        if namespace is None and sys.platform == "linux":
+            return  # lookup failed; non-Linux writers record an explicit null
+        started = _get_process_start_time(os.getpid())
+        if started is None or record.get("start_time") != started or record["pidns"] != namespace:
+            return
         path.unlink(missing_ok=True)
         _clear_running_pid_cache()
 

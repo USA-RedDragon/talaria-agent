@@ -1,11 +1,31 @@
 """Exit-state persistence is not the end of canonical writer lifetime."""
 import asyncio
+import json
 import os
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.mark.parametrize('change', [None, {'pid': -1}, {'pidns': '202'}, {'start_time': 1001},
+                                    {'pidns': None}, {'start_time': None}, 'partial'])
+def test_exit_only_removes_own_pid_record(tmp_path, monkeypatch, change):
+    """A late atexit may see the next pod's same numeric PID on the shared volume."""
+    from gateway import status
+
+    path = tmp_path / 'gateway.pid'
+    monkeypatch.setattr(status, '_get_pid_path', lambda: path)
+    monkeypatch.setattr('process_identity.pid_namespace_id', lambda: '101')
+    monkeypatch.setattr(status, '_get_process_start_time', lambda pid: 1000)
+    status.write_pid_file()
+    if change == 'partial':
+        path.write_text('{')  # successor has created the file but not finished writing
+    elif change:
+        path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    status.remove_pid_file()
+    assert path.exists() == (change is not None)
 
 
 @pytest.mark.platforms("linux")
