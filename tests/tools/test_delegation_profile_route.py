@@ -29,6 +29,9 @@ def two_profiles(tmp_path, monkeypatch):
     coder = launch / "profiles" / "coder"
     _write_profile(coder, host="coder.invalid", model="coder-model", key="coder-key", secret="coder-secret",
                    effort="low", soul="I am the coder profile.")
+    # Room policy reads gateway.run's import-time launch home. Bind it before changing the
+    # environment, so neither a previous import nor the next test inherits a fixture's home.
+    monkeypatch.setattr("gateway.run._hermes_home", launch)
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
     # The launch profile's secrets live in the process env, as after a normal dotenv load.
