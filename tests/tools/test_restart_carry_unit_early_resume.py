@@ -21,6 +21,7 @@ def test_a_unit_at_its_boundary_is_resumed_while_another_is_still_carried(ledger
     carried.start()
     wait_until(lambda: ad.handed_off_units() == {fast}, what="the fast unit handed over on its own")
     assert slow not in ad.handed_off_units()
+    assert ad.pending_handoff_count() == 1
 
     seen = []
 

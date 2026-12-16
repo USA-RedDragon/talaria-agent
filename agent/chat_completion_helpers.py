@@ -3043,7 +3043,15 @@ class _StreamingCall(StreamingWaitMonitor):
                 if self._attempt_request_client is not None:
                     self.agent._abort_request_openai_client(self._attempt_request_client, reason=reason)
 
+        from agent.turn_boundary_handoff import carrying_child
         for chunk in _iter_provider_stream_chunks(stream, response=lambda: self._attempt_stream_response):
+            # An inline reader can have buffered chunks even after the monitor
+            # aborts its socket. Do not redact or deliver a discarded attempt.
+            if carrying_child(self.agent):
+                self._request_cancelled["value"] = True
+                self._monitor_interrupted["yes"] = True
+                _close_half_read_stream("restart_stream_close_failed")
+                raise InterruptedError("Model stream handed off for restart")
             is_progress = self._take_chunk(_diag, chunk, llamacpp)
             if self.agent._interrupt_requested:
                 _close_half_read_stream("interrupt_stream_close_failed")

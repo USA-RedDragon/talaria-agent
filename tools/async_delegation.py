@@ -1555,6 +1555,13 @@ def stage_handed_off_delegations() -> None:
             stage(reader.coordination.list_inflight_delegations(handed_off=True), reader)
 
 
+def pending_handoff_count() -> int:
+    """Local delegation units still settling for the per-turn carry, not past handoffs."""
+    with _records_lock:
+        return sum(1 for r in _records.values() if r.get("_handoff_boundary")
+                   and r.get("status") in _LIVE_STATES and not r.get("_handed_unsettled"))
+
+
 def handed_off_units() -> set[str]:
     """The per-turn carry: the units this process carried to their step boundaries and handed over since (recorded as
     handed off), while it may still carry others. The next gateway resumes each of these at once."""

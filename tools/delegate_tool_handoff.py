@@ -370,8 +370,12 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
 
                 def at_boundary(i=index, c=child, e=event) -> None:
                     c._handoff_capturing = True  # its stop may wait for its own subagents' boundaries
-                    stop(i, c)
-                    e.set()
+                    try:
+                        stop(i, c)
+                    finally:
+                        # Cleanup suppresses capture errors. The run has ended even
+                        # then; never strand the waiter behind _handoff_capturing.
+                        e.set()
                 child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
                 boundary.request(child, tool_round=False)
                 reached[index] = event

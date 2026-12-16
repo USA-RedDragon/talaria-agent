@@ -971,13 +971,16 @@ async def _carry_turns(carry) -> None:
         await _announce_handed_units(carry)
         _publish_subagents(carry)
         await _hand_off_processes_when_idle(carry)
-        for turn in turn_boundary._turns(runner):
-            if turn.admission_id in carry.turns and turn_boundary._parked_prompts(turn):
+        # Admission is sealed. No need to walk the entire session registry
+        # while only background handoffs remain.
+        remaining = carry.turns.keys() - carry.done
+        for turn in turn_boundary._turns(runner) if remaining else ():
+            if turn.admission_id in remaining and turn_boundary._parked_prompts(turn):
                 try:
                     await turn_boundary._withdraw(turn)
                 except Exception:
                     logger.warning("Could not hand off the parked turn of %s", turn.session_id, exc_info=True)
-        for aid in list(set(carry.turns) - carry.done):
+        for aid in remaining:
             row = admission_row(await asyncio.to_thread(
                 authority_persistence(carry.authority).admissions.get, admission_id=aid))
             if row is None or row["status"] != "started" or row["owner_epoch"] != carry.epoch:
@@ -995,21 +998,28 @@ async def _carry_turns(carry) -> None:
         subagents = subagents_carried(carry)
         outside = len(_outside_runs(runner, carry.turns.values()))
         now = time.monotonic()
-        if not left and not api and not cron and not subagents and not outside:
+        foreground = bool(left or api or cron or outside)
+        if not foreground and not subagents:
             break
-        if now >= deadline:
-            # A cron run still running goes to the stop's cron drain, which interrupts it as before the carry.
-            logger.warning("Restart: %d carried turn(s), %d API run(s) and %d cron run(s) still running at the ceiling "
-                           "of %.0fs; stopping them (gateway.restart_turn_carry_ceiling_seconds)", len(left), api,
-                           cron + outside, ceiling_seconds(runner))
-            for aid in left:
-                boundary.cancel(carry.turns[aid].agent)
-            break
-        if now - last_log >= 30.0:
-            logger.info("Restart: carrying %d turn(s), %d API run(s) and %d cron run(s) to their ends", len(left),
-                        api, cron + outside)
+        if now >= deadline or now - last_log >= 30.0:
+            from tools.async_delegation import pending_handoff_count
+            pending = (f"{len(left)} turn(s), {api} API run(s), {cron} cron run(s), {outside} outside run(s), "
+                       f"{int(subagents)} subagent handoff task(s) "
+                       f"({pending_handoff_count() if subagents else 0} pending delegation(s))")
+            if now >= deadline:
+                logger.warning("Restart: %s still running at the ceiling of %.0fs; stopping them "
+                               "(gateway.restart_turn_carry_ceiling_seconds)", pending, ceiling_seconds(runner))
+                for aid in left:
+                    boundary.cancel(carry.turns[aid].agent)
+                break
+            logger.info("Restart: carrying %s", pending)
             last_log = now
-        await asyncio.sleep(POLL_S)
+        if not foreground:
+            # Wake immediately on handoff completion. Otherwise service controls,
+            # roster changes and process relays at the background relay cadence.
+            await asyncio.wait({carry.subagents}, timeout=min(RELAY_CHECK_S, deadline - now))
+        else:
+            await asyncio.sleep(POLL_S)
     carry.done.update(carry.turns)
     if not subagents_carried(carry):
         await _end_subagent_carry(carry)
@@ -1021,6 +1031,8 @@ async def _carry_turns(carry) -> None:
     # client routed here before the new pod is ready still reaches it; the API port relays as long.
     listener = getattr(runner, "_carry_listener_task", None)
     if listener is not None:
+        if not listener.done():
+            logger.info("Restart: carry ended; waiting for 1 listener relay task")
         try:
             await listener
         except Exception:

@@ -197,6 +197,32 @@ def test_child_inline_request_cancelled_during_carry(tmp_path, monkeypatch, stre
     assert request.chat.completions.create.call_count == 1
 
 
+def test_carried_child_stops_consuming_reasoning_on_the_next_chunk(tmp_path, monkeypatch):
+    agent = _agent(_db(tmp_path), "s1")
+    agent.platform = "subagent"
+    request = MagicMock()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kw: request)
+    monkeypatch.setattr(agent, "_has_stream_consumers", lambda: True)
+    seen = []
+    monkeypatch.setattr(agent, "_fire_reasoning_delta", seen.append)
+
+    def chunks(**kwargs):
+        assert kwargs["stream"]
+        for n in range(5):
+            if n == 1:
+                _carry_child(agent)
+            delta = SimpleNamespace(reasoning_content=str(n), content=None, tool_calls=None)
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)], model="test/model")
+        raise TimeoutError("provider did not finish")
+
+    request.chat.completions.create.side_effect = chunks
+    result = _run(agent, "search something")
+    assert seen == ["0"]  # no more callback/redaction work on the abandoned request
+    assert result.get("handed_off"), result
+    assert request.chat.completions.create.call_count == 1
+    assert [r["role"] for r in _rows(tmp_path)] == ["user"]
+
+
 def test_child_permanent_failure_during_carry_still_fails(tmp_path):
     agent = _agent(_db(tmp_path), "s1")
 
