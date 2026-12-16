@@ -1231,8 +1231,6 @@ def start_watch(runner) -> bool:
         logger.info("Carrying gateway (epoch %d) still runs %d turn(s); relaying them here "
                     "(gateway.restart_turn_handoff_per_turn)", remote.epoch, len(remote.open))
         return True
-    if getattr(runner, "_deferred_delegations", False):
-        _adopt_delegations()  # the startup left them for a watch that has nothing to watch
     return False
 
 
@@ -1256,10 +1254,10 @@ async def _watch(remote: _Remote) -> None:
             if (adopt_all or pending) and _adoption_due(remote, loop.time()):
                 if adopt_all:
                     adopt_all, pending = False, set()
-                    _adopt_delegations()
+                    await asyncio.to_thread(_adopt_delegations)
                 else:
                     units, pending = pending, set()
-                    _adopt_delegations(units)
+                    await asyncio.to_thread(_adopt_delegations, units)
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 _relay_frames(remote)
@@ -1497,7 +1495,7 @@ async def _finish(remote: _Remote) -> None:
     await _reattach_processes(runner)
     from tools.delegate_tool_carried import clear
     clear(str(remote.epoch))  # it runs no subagent any more; those it handed over resume here
-    _adopt_delegations()
+    await asyncio.to_thread(_adopt_delegations)
     with contextlib.suppress(OSError):
         relay_dir(remote.home, remote.epoch).rmdir()  # once its relayed processes were read (they remove their files)
     await asyncio.to_thread(authority_persistence(authority).runtime.end_turn_carry, epoch=remote.epoch)

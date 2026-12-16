@@ -1210,13 +1210,13 @@ class GatewayStartupMixin:
         # (gateway.restart_turn_handoff_per_turn) may hand its processes over later: they wait for those.
         from gateway import turn_carry
         if turn_carry.defers_delegations(self, _hermes_home):
-            self._deferred_delegations = True  # turn_carry.start_watch adopts them if it finds no carrier
+            self._deferred_delegations = True  # adopt after startup recovery if no carrier is left
             logger.info("Handed-off background delegations resume once the carrying gateway handed over its "
                         "processes (gateway.restart_turn_handoff_per_turn)")
         else:
             with _log_suppressed(logging.WARNING, "Could not resume handed-off background delegations: %s"):
                 from tools.delegate_tool_handoff import resume_handed_off_delegations
-                if resumed := resume_handed_off_delegations():
+                if resumed := await asyncio.to_thread(resume_handed_off_delegations):
                     logger.info("Resumed %d background delegation(s) handed off by the previous gateway", resumed)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
@@ -1620,7 +1620,8 @@ class GatewayStartupMixin:
         # and resume each the moment it is handed over.
         from gateway import turn_carry
         with _log_suppressed(logging.WARNING, "Relay of the carrying gateway's turns failed to start: %s"):
-            turn_carry.start_watch(self)
+            if not turn_carry.start_watch(self) and getattr(self, "_deferred_delegations", False):
+                await asyncio.to_thread(turn_carry._adopt_delegations)
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
         await self._send_session_db_warning_notifications()

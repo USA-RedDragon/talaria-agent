@@ -260,3 +260,48 @@ async def test_a_unit_the_carrier_handed_over_resumes_on_the_next_gateway_while_
         watch.cancel()
     finally:
         os.close(fd)
+
+
+@pytest.mark.asyncio
+async def test_watch_keeps_loop_responsive_during_ledger_contention(tmp_path, monkeypatch):
+    import asyncio
+    import contextlib
+    import threading
+
+    from tools import async_delegation as ad
+
+    remote, _ = _next_gateway(tmp_path)
+    remote.units = {"deleg_fast"}
+    claimed = []
+
+    def claim(**kwargs):
+        claimed.extend(kwargs["delegation_ids"])
+        return []
+
+    async def noop(*args):
+        pass
+
+    store = SimpleNamespace(coordination=SimpleNamespace(claim_handed_off_delegations=claim))
+    monkeypatch.setattr(ad, "_ledger_exists", lambda: True)
+    monkeypatch.setattr(ad, "_ledger", lambda: contextlib.nullcontext(store))
+    monkeypatch.setattr(ad, "require_ledger_owner", lambda: None)
+    monkeypatch.setattr(turn_carry, "_reattach_processes", noop)
+    monkeypatch.setattr(turn_carry, "_pick_up", noop)
+    monkeypatch.setattr(turn_carry, "_finish", noop)
+    monkeypatch.setattr(turn_carry, "carrier_alive", lambda home: False)
+    # The orphan sweep holds this lock while waiting for SQLite's writer.
+    lock = threading.Lock()
+    monkeypatch.setattr(ad, "_DB_LOCK", lock)
+    lock.acquire()
+    timer = threading.Timer(0.5, lock.release)
+    loop = asyncio.get_running_loop()
+    heartbeat = loop.create_future()
+    started = loop.time()
+    timer.start()
+    loop.call_later(0.02, lambda: heartbeat.set_result(loop.time() - started))
+    try:
+        await turn_carry._watch(remote)
+        assert claimed == ["deleg_fast"]
+        assert await heartbeat < 0.25
+    finally:
+        timer.cancel()
