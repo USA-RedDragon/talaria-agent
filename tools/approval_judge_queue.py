@@ -9,7 +9,10 @@ is added to its review's deadline (``Waited``) so only generation counts against
 re-check once the judge has room again.
 
 Order: first come, first served within a chat, and chats take turns, so one chat's burst cannot hold up the others.
-Counted in this process; another instance's requests are not visible to it.
+Instances sharing one judge each cap themselves, so together they could still overfill it. A call therefore also
+waits, with a short jittered backoff, until the server's own ``/slots`` shows an idle slot (``idle_slots``), which
+counts every instance's requests; what this process sent in the last ``GRACE_S`` is subtracted, as the server may
+not show it yet. A server without ``/slots`` (hosted API) is gated by the in-process cap alone.
 """
 
 from __future__ import annotations
@@ -17,20 +20,21 @@ from __future__ import annotations
 import collections
 import contextvars
 import json
+import random
 import threading
 import time
 import urllib.request
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 #: Default for ``approvals.judge_queue_wait_s``: the longest a review waits for a judge slot before it asks the user.
 QUEUE_WAIT_S = 120.0
 
-_lock = threading.Lock()
-_active = 0
-_cap = 0  # the slot count of the last call, for ``is_free``
-_waiting: dict[str, collections.deque] = {}
-_order: collections.deque = collections.deque()  # chats with waiting tickets, in turn order
+#: How long a dispatched request is assumed not yet visible in the server's ``/slots``.
+GRACE_S = 0.3
+BACKOFF_S = (0.03, 0.1)
+
+Gate = Callable[[], Optional[int]]  # idle slots on the server right now; None when it does not say
 
 
 class QueueTimeout(RuntimeError):
@@ -74,108 +78,183 @@ class Waited:
 current_waited: contextvars.ContextVar[Optional[Waited]] = contextvars.ContextVar("approval_judge_waited", default=None)
 
 
-def reset() -> None:
-    global _active, _cap
-    with _lock:
-        _active, _cap = 0, 0
-        _waiting.clear()
-        _order.clear()
+class Queue:
+    """One process's admission queue: fair order and a cap of ``slots`` requests in flight from this process."""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._cap = 0
+        self._waiting: dict[str, collections.deque] = {}
+        self._order: collections.deque = collections.deque()
+        self._sent: list[float] = []
 
-def _grant() -> None:
-    """Hand free capacity to waiting tickets, chats in turn (caller holds ``_lock``)."""
-    global _active
-    while _active < _cap and _order:
-        chat = _order.popleft()
-        queue = _waiting[chat]
-        ticket = queue.popleft()
-        if queue:
-            _order.append(chat)
-        else:
-            del _waiting[chat]
-        ticket.granted = True
-        _active += 1
-        ticket.event.set()
+    def reset(self) -> None:
+        with self._lock:
+            self._active = self._cap = 0
+            self._waiting.clear()
+            self._order.clear()
+            self._sent.clear()
 
+    def _grant(self) -> None:
+        while self._active < self._cap and self._order:
+            chat = self._order.popleft()
+            queue = self._waiting[chat]
+            ticket = queue.popleft()
+            if queue:
+                self._order.append(chat)
+            else:
+                del self._waiting[chat]
+            ticket.granted = True
+            self._active += 1
+            ticket.event.set()
 
-def _acquire(chat: str, cap: int, bound: float) -> None:
-    global _active, _cap
-    ticket = _Ticket()
-    with _lock:
-        _cap = cap
-        if _active < cap and not _order:
-            _active += 1
+    def _acquire(self, chat: str, cap: int, deadline: float) -> None:
+        ticket = _Ticket()
+        with self._lock:
+            self._cap = cap
+            if self._active < cap and not self._order:
+                self._active += 1
+                return
+            if chat not in self._waiting:
+                self._waiting[chat] = collections.deque()
+                self._order.append(chat)
+            self._waiting[chat].append(ticket)
+            self._grant()
+        ticket.event.wait(max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            if ticket.granted:
+                return
+            queue = self._waiting.get(chat)
+            if queue is not None and ticket in queue:
+                queue.remove(ticket)
+                if not queue:
+                    del self._waiting[chat]
+                    self._order.remove(chat)
+        raise QueueTimeout("no judge slot was free in time")
+
+    def _release(self) -> None:
+        with self._lock:
+            self._active -= 1
+            self._grant()
+
+    def _take_idle(self, gate: Gate) -> bool:
+        """True (and the dispatch noted) when the server has an idle slot beyond what this process just sent."""
+        idle = gate()
+        with self._lock:
+            now = time.monotonic()
+            self._sent = [t for t in self._sent if now - t < GRACE_S]
+            if idle is not None and idle - len(self._sent) <= 0:
+                return False
+            self._sent.append(now)
+            return True
+
+    def _await_idle(self, gate: Gate, deadline: float) -> None:
+        if self._take_idle(gate):
             return
-        if chat not in _waiting:
-            _waiting[chat] = collections.deque()
-            _order.append(chat)
-        _waiting[chat].append(ticket)
-        _grant()
-    waited = current_waited.get()
-    if waited is not None:
-        waited.begin()
-    try:
-        ticket.event.wait(bound)
-    finally:
+        waited = current_waited.get()
         if waited is not None:
-            waited.end()
-    with _lock:
-        if ticket.granted:
-            return
-        queue = _waiting.get(chat)
-        if queue is not None and ticket in queue:
-            queue.remove(ticket)
-            if not queue:
-                del _waiting[chat]
-                _order.remove(chat)
-    raise QueueTimeout(f"no judge slot was free within {bound:.0f} s")
+            waited.begin()
+        try:
+            while not self._take_idle(gate):
+                if time.monotonic() >= deadline:
+                    raise QueueTimeout("the judge had no idle slot in time")
+                time.sleep(random.uniform(*BACKOFF_S))
+        finally:
+            if waited is not None:
+                waited.end()
+
+    @contextmanager
+    def admit(self, chat: str, slots: int, bound: float = QUEUE_WAIT_S, gate: Optional[Gate] = None) -> Iterator[None]:
+        """Hold one of ``slots`` places for the block. Waits (up to ``bound`` s in all) while this process's places
+        are taken, then, with a ``gate``, until the server itself has an idle slot (other instances count)."""
+        deadline = time.monotonic() + bound
+        waited = current_waited.get()
+        if waited is not None:
+            waited.begin()
+        try:
+            self._acquire(chat, slots, deadline)
+        finally:
+            if waited is not None:
+                waited.end()
+        try:
+            if gate is not None:
+                self._await_idle(gate, deadline)
+            yield
+        finally:
+            self._release()
+
+    def is_free(self) -> bool:
+        with self._lock:
+            return self._cap == 0 or (self._active < self._cap and not self._order)
+
+    def queued(self) -> int:
+        with self._lock:
+            return sum(len(q) for q in self._waiting.values())
 
 
-def _release() -> None:
-    global _active
-    with _lock:
-        _active -= 1
-        _grant()
+_default = Queue()
 
 
-@contextmanager
-def admit(chat: str, slots: int, bound: float = QUEUE_WAIT_S) -> Iterator[None]:
-    """Hold one of ``slots`` places on the judge for the block; waits (up to ``bound`` s) while all are taken."""
-    _acquire(chat, slots, bound)
-    try:
-        yield
-    finally:
-        _release()
+def reset() -> None:
+    _default.reset()
+    _idle.clear()
 
 
-def is_free() -> bool:
-    """True when a new request would be served at once: a place is free and nobody waits."""
-    with _lock:
-        return _cap == 0 or (_active < _cap and not _order)
-
-
-def queued() -> int:
-    with _lock:
-        return sum(len(q) for q in _waiting.values())
+admit = _default.admit
+is_free = _default.is_free
+queued = _default.queued
 
 
 _probed: dict[str, tuple[float, Optional[int]]] = {}
 _PROBE_OK_S, _PROBE_FAIL_S = 300.0, 30.0
 
 
+def _root(base_url: str) -> str:
+    return base_url.rstrip("/").removesuffix("/v1")
+
+
+def _get_json(url: str, api_key: str):
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
+    with urllib.request.urlopen(req, timeout=2) as resp:
+        return json.load(resp)
+
+
+_idle: dict[str, tuple[float, Optional[int]]] = {}
+_IDLE_TTL_S, _SLOTS_FAIL_S = 0.05, 30.0
+
+
+def idle_slots(base_url: str, api_key: str = "") -> Optional[int]:
+    """How many slots of a llama-server are not processing (its ``/slots`` ``is_processing``), whoever sent the
+    requests; None when it does not say (hosted API, ``--no-slots``). Read at most every ``_IDLE_TTL_S``; a failed
+    read is retried after ``_SLOTS_FAIL_S``."""
+    root = _root(base_url)
+    now = time.monotonic()
+    hit = _idle.get(root)
+    if hit and now < hit[0]:
+        return hit[1]
+    value: Optional[int] = None
+    try:
+        data = _get_json(root + "/slots", api_key)
+        if isinstance(data, list) and data:
+            value = sum(1 for slot in data if isinstance(slot, dict) and not slot.get("is_processing"))
+    except Exception:
+        value = None
+    _idle[root] = (now + (_IDLE_TTL_S if value is not None else _SLOTS_FAIL_S), value)
+    return value
+
+
 def probe_slots(base_url: str, api_key: str = "") -> Optional[int]:
-    """The ``--parallel`` of a llama-server (its ``/props`` ``total_slots``); None when it does not say."""
-    root = base_url.rstrip("/")
-    root = root.removesuffix("/v1")
+    """The ``--parallel`` of a llama-server (its ``/props`` ``total_slots``); None when it does not say. Cached;
+    a failed read is tried again after ``_PROBE_FAIL_S``."""
+    root = _root(base_url)
     now = time.monotonic()
     hit = _probed.get(root)
     if hit and now < hit[0]:
         return hit[1]
     value: Optional[int] = None
     try:
-        req = urllib.request.Request(root + "/props", headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            total = json.load(resp).get("total_slots")
+        total = _get_json(root + "/props", api_key).get("total_slots")
         value = total if isinstance(total, int) and not isinstance(total, bool) and total > 0 else None
     except Exception:
         value = None

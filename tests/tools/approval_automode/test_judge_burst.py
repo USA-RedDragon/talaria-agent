@@ -28,10 +28,16 @@ class FakeJudge:
     """llama-server in miniature: ``slots`` requests generate at once, the rest wait for a slot."""
 
     def __init__(self, slots: int = SLOTS, generation_s: float = GENERATION_S, error: Exception | None = None):
+        self.slots, self.busy, self.peak = slots, 0, 0
         self.free = threading.Semaphore(slots)
         self.generation_s, self.error = generation_s, error
         self.lock = threading.Lock()
         self.started: list[tuple[str, int]] = []  # (chat, n) in the order a slot began serving
+
+    def idle(self) -> int:
+        """What ``/slots`` shows: the slots not generating."""
+        with self.lock:
+            return max(0, self.slots - min(self.busy, self.slots))
 
     def __call__(self, **kwargs):
         if self.error is not None:
@@ -39,10 +45,17 @@ class FakeJudge:
         from tools.approval_context import get_current_session_key
         text = " ".join(m["content"] for m in kwargs["messages"])
         n = int(re.findall(r"echo (\d+)", text)[-1])
-        with self.free:
+        with self.lock:
+            self.busy += 1
+            self.peak = max(self.peak, self.busy)
+        try:
+            with self.free:
+                with self.lock:
+                    self.started.append((get_current_session_key(default=""), n))
+                time.sleep(self.generation_s)
+        finally:
             with self.lock:
-                self.started.append((get_current_session_key(default=""), n))
-            time.sleep(self.generation_s)
+                self.busy -= 1
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="<block>no</block>"))],
                                usage=None)
 
@@ -54,6 +67,7 @@ def server(monkeypatch):
     fake = FakeJudge()
     monkeypatch.setattr(aux, "call_llm", fake)
     monkeypatch.setattr(A, "_config", lambda: {"judge_slots": SLOTS})
+    monkeypatch.setattr(A, "_self_hosted_target", lambda route: None)
     monkeypatch.setattr(A, "_served_window", lambda route: ("m", 786432))
     monkeypatch.setattr(A, "_stage_route", lambda stage: {"provider": "custom", "model": "m", "base_url": "http://j/v1"})
     monkeypatch.setattr(A, "_check_not_truncated", lambda *a, **k: None)
@@ -193,3 +207,67 @@ def test_a_held_card_of_any_other_kind_does_not_poll_the_judge(monkeypatch, serv
         assert watch.tick() is False
         time.sleep(0.02)
     assert not calls
+
+
+def _serve(monkeypatch, fake, *, props_slots=SLOTS):
+    """No ``approvals.judge_slots`` at all: the judge is a self-hosted llama-server whose /props and /slots are fake."""
+    from tools import approval_judge_queue as Q
+
+    monkeypatch.setattr(A, "_config", dict)
+    monkeypatch.setattr(A, "_self_hosted_target", lambda route: ("http://judge:8080/v1", "m", "", "custom"))
+    Q._probed.clear()
+
+    def get_json(url, api_key):
+        if url.endswith("/props"):
+            return {"total_slots": props_slots}
+        if url.endswith("/slots"):
+            return [{"id": i, "is_processing": i >= fake.idle()} for i in range(props_slots)]
+        raise OSError(url)
+
+    monkeypatch.setattr(Q, "_get_json", get_json)
+
+
+def test_with_no_config_the_slot_count_comes_from_the_servers_props(monkeypatch, server, caplog):
+    caplog.set_level("WARNING")
+    _serve(monkeypatch, server)
+    verdicts = _burst([(f"chat-{i % 3}", i) for i in range(40)])
+    assert [v.decision for v in verdicts] == ["allow"] * 40
+    assert not [r for r in caplog.records if "no verdict within" in r.getMessage()]
+    assert server.peak <= SLOTS
+
+
+def test_a_server_that_does_not_say_gets_the_conservative_default(monkeypatch, server):
+    from tools import approval_judge_queue as Q
+
+    monkeypatch.setattr(A, "_config", dict)
+    monkeypatch.setattr(A, "_self_hosted_target", lambda route: None)
+    monkeypatch.setattr(Q, "_get_json", lambda *a: (_ for _ in ()).throw(OSError("no /props")))
+    assert A._judge_capacity({}, None) == (A.DEFAULT_JUDGE_PARALLEL, False)
+    assert A._judge_capacity({}, ("http://x/v1", "m", "", "custom")) == (A.DEFAULT_JUDGE_PARALLEL, False)
+    monkeypatch.setattr(A, "_config", lambda: {"judge_slots": 4})
+    assert A._judge_capacity({}, None) == (4, False)
+    assert A._judge_capacity({}, ("http://x/v1", "m", "", "custom")) == (4, True)
+
+
+def test_two_instances_sharing_one_16_slot_judge_never_overfill_it(monkeypatch, server):
+    """Jacob's and Katelyn's gateways: each its own queue (cap 16 apiece) on one judge. The server's /slots
+    keeps the sum at 16, so no request waits inside the server and none is a card."""
+    from tools import approval_judge_queue as Q
+
+    queues = [Q.Queue(), Q.Queue()]
+    gate = lambda: server.idle()
+    verdicts, lock = [], threading.Lock()
+
+    def one(i):
+        with queues[i % 2].admit(f"chat-{i % 3}", SLOTS, 30, gate=gate):
+            server(messages=[{"content": f"echo {i}"}])
+        with lock:
+            verdicts.append(i)
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(40)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(verdicts) == 40
+    assert server.peak <= SLOTS, server.peak

@@ -2302,10 +2302,9 @@ def user_turns(user: str) -> list[str]:
     return turns
 
 
-def _judge_slots(served: Any) -> tuple[str, int] | None:
+def _judge_slots(served: Any, slots: int | None = None) -> tuple[str, int] | None:
     """(chat key, slot count) when reviews should be spread over a multi-slot self-hosted judge's slots
     (``approvals.judge_slots`` = its ``--parallel``); None when unset, invalid, hosted, or outside a chat."""
-    slots = _config().get("judge_slots")
     if served is None or not isinstance(slots, int) or isinstance(slots, bool) or slots < 1:
         return None
     from tools.approval_context import get_current_session_key
@@ -2313,20 +2312,30 @@ def _judge_slots(served: Any) -> tuple[str, int] | None:
     return (approval_judge_slots.slot_key(key, _review_goal.get()), slots) if key else None
 
 
-def _judge_capacity(route: dict) -> int | None:
-    """How many requests the self-hosted judge serves at once: ``approvals.judge_slots`` (an int, or ``"auto"`` for
-    the server's own ``/props`` ``total_slots``); None when unset, invalid, or hosted (no admission queue)."""
+#: How many judge requests are in flight at once when the server does not say (a hosted API, a server without
+#: ``/props``) and the route has no ``auxiliary.approval.max_concurrency``: a burst still queues.
+DEFAULT_JUDGE_PARALLEL = 8
+
+
+def _judge_capacity(route: dict, target: tuple | None) -> tuple[int, bool]:
+    """How many judge requests may be in flight from this process. ``approvals.judge_slots`` as an int is used
+    as is. Otherwise ("auto", the default): a self-hosted server's own ``total_slots`` (``/props``), else the
+    route's ``auxiliary.approval.max_concurrency``, else ``DEFAULT_JUDGE_PARALLEL``. The flag is True when the
+    count is the server's (an int setting or ``total_slots``), so reviews may be pinned to its slots."""
     slots = _config().get("judge_slots")
-    if isinstance(slots, int) and not isinstance(slots, bool):
-        return slots if slots >= 1 else None
-    if isinstance(slots, str) and slots.strip().lower() == "auto":
-        try:
-            target = _self_hosted_target(route)
-        except Exception as exc:
-            logger.debug("Smart approval (provenance): judge server unknown (%s)", exc)
-            return None
-        return approval_judge_queue.probe_slots(target[0], target[2]) if target else None
-    return None
+    if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 1:
+        return slots, target is not None
+    if target is not None:
+        probed = approval_judge_queue.probe_slots(target[0], target[2])
+        if probed:
+            return probed, True
+    try:
+        from agent.auxiliary_client import _get_task_max_concurrency
+        limit = _get_task_max_concurrency("approval")
+    except Exception as exc:
+        logger.debug("Smart approval (provenance): approval max_concurrency unknown (%s)", exc)
+        limit = None
+    return limit or DEFAULT_JUDGE_PARALLEL, False
 
 
 def _queue_bound() -> float:
@@ -2349,14 +2358,18 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     served = _served_window(route)
     if served is not None:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
-    spread = _judge_slots(served)
     turns = user_turns(user) if served is not None else [user]
-    capacity = _judge_capacity(route) if served is not None else None
-    if capacity:  # more reviews than slots wait here, not in the server's queue inside the review's deadline
-        from tools.approval_context import get_current_session_key
-        admission = approval_judge_queue.admit(get_current_session_key(default=""), capacity, _queue_bound())
-    else:
-        admission = contextlib.nullcontext()
+    # More reviews than the judge has slots wait here, not in the server's queue inside the review's deadline.
+    try:
+        target = _self_hosted_target(route) if served is not None else None
+    except Exception:
+        target = None
+    from tools.approval_context import get_current_session_key
+    capacity, exact = _judge_capacity(route, target)
+    spread = _judge_slots(served, capacity if exact else None)
+    admission = approval_judge_queue.admit(
+        get_current_session_key(default=""), capacity, _queue_bound(),
+        gate=(lambda: approval_judge_queue.idle_slots(target[0], target[2])) if target else None)
     with admission, approval_judge_slots.claim(*spread) if spread else contextlib.nullcontext() as slot:
         response = call_llm(
             task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
