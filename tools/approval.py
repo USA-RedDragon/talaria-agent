@@ -1494,7 +1494,8 @@ def _provenance_decision(spec: _GateSpec, tool_name: str, args: dict, *, command
 
     watch = None
     try:
-        watch = _automode.HeldReview(tool_name, args, agent=agent, cwd=cwd)
+        watch = _automode.HeldReview(tool_name, args, agent=agent, cwd=cwd,
+                                     recheck_when_free=verdict.detail.get("unavailable") == "queue")
     except Exception as exc:
         logger.debug("Smart approval (provenance): no held-card re-review: %s", exc)
     from tools.approval_gateway_wait import held_review

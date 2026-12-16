@@ -52,7 +52,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 from tools import approval_automode_rules as _rules
-from tools import approval_judge_route, approval_judge_slots
+from tools import approval_judge_queue, approval_judge_route, approval_judge_slots
 from tools.approval_judge_stage import STAGE1_RETRY, STAGE1_SUFFIX, STAGE2_RETRY, STAGE2_SUFFIX, staged
 
 logger = logging.getLogger("tools.approval")
@@ -2313,6 +2313,30 @@ def _judge_slots(served: Any) -> tuple[str, int] | None:
     return (approval_judge_slots.slot_key(key, _review_goal.get()), slots) if key else None
 
 
+def _judge_capacity(route: dict) -> int | None:
+    """How many requests the self-hosted judge serves at once: ``approvals.judge_slots`` (an int, or ``"auto"`` for
+    the server's own ``/props`` ``total_slots``); None when unset, invalid, or hosted (no admission queue)."""
+    slots = _config().get("judge_slots")
+    if isinstance(slots, int) and not isinstance(slots, bool):
+        return slots if slots >= 1 else None
+    if isinstance(slots, str) and slots.strip().lower() == "auto":
+        try:
+            target = _self_hosted_target(route)
+        except Exception as exc:
+            logger.debug("Smart approval (provenance): judge server unknown (%s)", exc)
+            return None
+        return approval_judge_queue.probe_slots(target[0], target[2]) if target else None
+    return None
+
+
+def _queue_bound() -> float:
+    """``approvals.judge_queue_wait_s``: the longest a review waits for a judge slot."""
+    value = _config().get("judge_queue_wait_s")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    return approval_judge_queue.QUEUE_WAIT_S
+
+
 def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     """One judge call on ``stage``'s route (its configured model). The prompt says which stage is asked: a
     fallback runs the stage-2 prompt on the stage-1 route. An override gets the route as its ``stage``."""
@@ -2327,7 +2351,13 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
     spread = _judge_slots(served)
     turns = user_turns(user) if served is not None else [user]
-    with approval_judge_slots.claim(*spread) if spread else contextlib.nullcontext() as slot:
+    capacity = _judge_capacity(route) if served is not None else None
+    if capacity:  # more reviews than slots wait here, not in the server's queue inside the review's deadline
+        from tools.approval_context import get_current_session_key
+        admission = approval_judge_queue.admit(get_current_session_key(default=""), capacity, _queue_bound())
+    else:
+        admission = contextlib.nullcontext()
+    with admission, approval_judge_slots.claim(*spread) if spread else contextlib.nullcontext() as slot:
         response = call_llm(
             task="approval", temperature=0, max_tokens=max_tokens, timeout=_get_task_timeout("approval"),
             messages=[{"role": "system", "content": system}, *({"role": "user", "content": t} for t in turns)],
@@ -2361,8 +2391,9 @@ _CONNECTION_TEXT = re.compile(r"connection (?:error|reset|refused|aborted|closed
 # What the card says per kind; a PoolExhausted's own message (the pool's plain words) is used when it has one.
 _UNAVAILABLE_WORDS = {"pool": "all Claude accounts are at their limit", "limit": "it is at its usage limit",
                       "timeout": "it did not answer in time",
+                      "queue": "its review queue stayed full for too long; this is checked again once it has room",
                       "transient": "the provider was overloaded or could not be reached"}
-_UNAVAILABLE_RANK = ("pool", "limit", "transient", "timeout")
+_UNAVAILABLE_RANK = ("pool", "limit", "transient", "timeout", "queue")
 
 
 class JudgeUnavailable(RuntimeError):
@@ -2383,12 +2414,14 @@ def _chain(exc: BaseException):
 
 def _unavailable_kind(exc: BaseException) -> str:
     """"pool" (every pool account at its limit), "limit" (429, plan or usage limit), "timeout", "transient"
-    (overloaded, 5xx, connection) or "" for any other failure, which is not retried."""
+    (overloaded, 5xx, connection), "queue" (no judge slot free within the queue bound) or "" for any other failure, which is not retried."""
     if isinstance(exc, (JudgeWindowError, JudgeUnavailable)):
         return ""
     for link in _chain(exc):
         if type(link).__name__ == "PoolExhausted":
             return "pool"
+        if isinstance(link, approval_judge_queue.QueueTimeout):
+            return "queue"
     reason = ""
     try:
         from agent.error_classifier import classify_api_error
@@ -2450,6 +2483,8 @@ def _complete_or_move(stage: int, system: str, user: str, max_tokens: int) -> st
 LOCAL_DEADLINE_S = 8.0
 #: The shortest a local call is given, so a review that started late still tries the local judge.
 _LOCAL_MIN_S = 1.0
+#: How often a bounded wait on a judge thread re-reads its deadline, which moves out while the call is queued.
+_POLL_S = 0.05
 #: When the current review started (``time.monotonic``), for the local deadline.
 _review_started: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
     "approval_review_started", default=None)
@@ -2473,9 +2508,7 @@ def _local_falls_back() -> bool:
 def _local_call(route: int, system: str, user: str, max_tokens: int) -> str:
     """``_complete_or_move`` on a self-hosted route, given only what is left of ``LOCAL_DEADLINE_S`` in this
     review. A late call is abandoned (its thread ends on its own) and raises ``LocalJudgeTimeout``."""
-    started = _review_started.get()
-    left = LOCAL_DEADLINE_S - (time.monotonic() - started) if started is not None else LOCAL_DEADLINE_S
-    left = max(_LOCAL_MIN_S, left)
+    t_call = time.monotonic()
     box: list[str] = []
     errors: list[BaseException] = []
     ctx = contextvars.copy_context()
@@ -2488,7 +2521,15 @@ def _local_call(route: int, system: str, user: str, max_tokens: int) -> str:
 
     worker = threading.Thread(target=run, name="approval-local-judge", daemon=True)
     worker.start()
-    worker.join(left)
+    # Time queued for a judge slot is not the judge's: the deadline moves out by what the review has waited.
+    left = _LOCAL_MIN_S
+    while worker.is_alive():
+        started, waited = _review_started.get(), approval_judge_queue.current_waited.get()
+        spent = (time.monotonic() - started) if started is not None else 0.0
+        left = max(_LOCAL_MIN_S, LOCAL_DEADLINE_S - spent + (waited.seconds() if waited else 0.0))
+        if time.monotonic() - t_call >= left:
+            break
+        worker.join(_POLL_S)
     if box:
         return box[0]
     if errors:
@@ -2527,9 +2568,12 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
     #   at once, so the review is not spent waiting on it again.
     local_down = hosted and own != HOSTED_ROUTE and _self_hosted_judge(own) \
         and any(r != HOSTED_ROUTE and _self_hosted_judge(r) for r in down)
+    if "queue" in down.values() and not hosted and own != HOSTED_ROUTE and _self_hosted_judge(own):
+        # no slot was free within the queue bound a moment ago: the next stage does not wait that long again
+        raise JudgeUnavailable("queue", _UNAVAILABLE_WORDS["queue"])
     reply = None if local_down else attempt(own)
     local_failed = local_down or (reply is None and hosted and own != HOSTED_ROUTE and _self_hosted_judge(own))
-    if reply is None and not local_failed and fixed is None and down[own] not in ("pool", "timeout"):
+    if reply is None and not local_failed and fixed is None and down[own] not in ("pool", "timeout", "queue"):
         reply = attempt(own)  # the same model again; the pool picks its next account
     if reply is None and not local_failed and fixed is None and stage == 2 and 1 not in down \
             and _routes_differ() and not (_self_hosted_judge(1) and not _self_hosted_judge(2)):
@@ -2579,11 +2623,13 @@ def _review_attempt(review: ReviewInput, level: str) -> Verdict:
     gives way (the late answer is dropped) with an ``unsure`` verdict marked ``unavailable: timeout``."""
     box: list[Verdict] = []
     errors: list[BaseException] = []
-    token = _review_thinking.set(level)
+    waited = approval_judge_queue.Waited()
+    token, wtoken = _review_thinking.set(level), approval_judge_queue.current_waited.set(waited)
     try:
         ctx = contextvars.copy_context()
     finally:
         _review_thinking.reset(token)
+        approval_judge_queue.current_waited.reset(wtoken)
 
     def run() -> None:
         try:
@@ -2594,14 +2640,16 @@ def _review_attempt(review: ReviewInput, level: str) -> Verdict:
     t0 = time.monotonic()
     worker = threading.Thread(target=run, name="approval-review", daemon=True)
     worker.start()
-    worker.join(REVIEW_BUDGET_S)
+    # The deadline is for the judge. Time spent queued for one of its slots (``approval_judge_queue``) moves it out.
+    while worker.is_alive() and time.monotonic() - t0 - waited.seconds() < REVIEW_BUDGET_S:
+        worker.join(_POLL_S)
     if box:
         return box[0]
     if errors:
         raise errors[0]
-    waited = int((time.monotonic() - t0) * 1000)
+    spent = int((time.monotonic() - t0) * 1000)
     logger.warning("Smart approval (provenance): no verdict within %.0f s", REVIEW_BUDGET_S)
-    return Verdict("unsure", reason=f"it did not answer within {REVIEW_BUDGET_S:.0f} s", stage=1, stage1_ms=waited,
+    return Verdict("unsure", reason=f"it did not answer within {REVIEW_BUDGET_S:.0f} s", stage=1, stage1_ms=spent,
                    detail={"unavailable": "timeout"})
 
 
@@ -3548,8 +3596,14 @@ class HeldReview:
     from the approval wait loop and never blocks it."""
 
     INTERVAL = 2.0
+    #: With ``recheck_when_free`` (the card is up because the judge's queue stayed full): how often the judge is
+    #: looked at; the action is reviewed again as soon as it has room, with no message from the user needed.
+    RECHECK_S = 5.0
 
-    def __init__(self, tool_name: str, args: dict, agent=None, cwd: str | None = None):
+    def __init__(self, tool_name: str, args: dict, agent=None, cwd: str | None = None, *,
+                 recheck_when_free: bool = False):
+        self.recheck_when_free = recheck_when_free
+        self._next_free = 0.0
         self.tool_name, self.args = tool_name, dict(args or {})
         self.agent = agent if agent is not None else _current_agent()
         self.cwd = cwd if cwd is not None else _cwd()
@@ -3593,6 +3647,10 @@ class HeldReview:
                 self.cleared = result
                 return True
         now = time.monotonic()
+        if self.recheck_when_free and now >= self._next_free and approval_judge_queue.is_free():
+            self._next_free = now + self.RECHECK_S
+            logger.info("Smart approval (provenance): the judge has room again; reviewing the held %s", self.tool_name)
+            return self._start()
         if now < self._next:
             return False
         self._next = now + self.INTERVAL
@@ -3607,8 +3665,9 @@ class HeldReview:
         self._texts = texts
         if not new:
             return False
-        import contextvars
-        import threading
+        return self._start()
+
+    def _start(self) -> bool:
         ctx = contextvars.copy_context()
         self._thread = threading.Thread(target=ctx.run, args=(self._run,), name="smart-approval-rereview",
                                         daemon=True)
