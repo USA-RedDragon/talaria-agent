@@ -65,6 +65,15 @@ def test_steer_active_reaches_a_running_child(child):
     assert child.steered == ["look at disk too"]
 
 
+def test_agent_message_checks_the_target_session_at_delivery(child):
+    deliver = SubagentLifecycleService.deliver_active
+    assert not deliver("sa-active-1", "previous-session", "stale")
+    assert deliver("sa-active-1", child.session_id, "for this child")
+    _close_subagent_steering("sa-active-1", child)
+    assert not deliver("sa-active-1", child.session_id, "too late")
+    assert child.steered == ["for this child"]
+
+
 def test_steer_active_refuses_closed_unknown_and_empty(child):
     assert SubagentLifecycleService.steer_active("sa-active-1", "   ") is False
     assert SubagentLifecycleService.steer_active("sa-missing", "hi") is False

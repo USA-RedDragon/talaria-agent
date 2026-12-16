@@ -338,6 +338,33 @@ def test_agent_message_waits_for_handed_child_registration(tmp_path):
     assert peers.list_active()[0].session_id == "child-session"
 
 
+def test_sibling_message_during_handoff_reaches_the_restored_wait():
+    from agent.interrupt_control import InterruptControlMixin
+    from agent.subagent_lifecycle import SubagentLifecycleService as peers
+    from tools import delegate_tool_carried as carried, delegate_tool_wait as wait
+
+    sid = "sa-0-carried"
+    old = _Child()
+    wait.watch_agent(old, "", "", 86400)
+    state = dict(subagent_id=sid, session_id=old.session_id, waits=wait.state_waits(old))
+    unit = SimpleNamespace(delegation_id="deleg_1", parent_session_id=PARENT_SID, dispatched_at=1000,
+                           task={"handoff": {"children": {"0": state}}}, result=None)
+    carried.stage([unit], None)
+    text = "[Agent message am_0123456789abcdef from subagent sa-1-sibling]\nready"
+    assert peers.deliver_active(sid, old.session_id, text)
+
+    child = InterruptControlMixin()
+    child.session_id = old.session_id
+    child._handoff_unit_id = unit.delegation_id
+    wait.restore(child, state["waits"])
+    _register_subagent(_child_record(child))
+    # Only the first pass may run: the replayed steer must be ready on entry.
+    checks = iter([False, True])
+    assert text in wait.await_exit(child, sid, lambda: next(checks))
+    assert not wait.waits_of(child)
+    assert not child._drain_pending_steer()
+
+
 def test_carried_helper_keeps_its_own_mailbox_and_owner(tmp_path):
     from agent.subagent_lifecycle import SubagentLifecycleService as peers
     from tools import delegate_tool_carried as carried

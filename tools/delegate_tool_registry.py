@@ -226,6 +226,7 @@ def steer_subagent(subagent_id: str, text: str, **authority: Any) -> bool:
 def steer_outcome(
     subagent_id: str, text: str, *, owner_session_id: Optional[str] = None, owner_transport: Any = None,
     owner_session_record: Any = None, authorship: Optional[dict[str, Any]] = None,
+    target_session_id: Optional[str] = None,
 ) -> str:
     """Queue steering text into a running subagent without stopping it, or wake a subagent that waits on its
     background job (patch 0092) with the text as its next input: ``"queued"``, ``"woke"``, or ``""`` when refused.
@@ -241,6 +242,8 @@ def steer_outcome(
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
         if not record or not record.get("accepting_steer", False):
+            return ""
+        if target_session_id is not None and getattr(record.get("agent"), "session_id", None) != target_session_id:
             return ""
         if owner_session_id is not None and (
             record.get("owner_session_id") != owner_session_id

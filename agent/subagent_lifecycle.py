@@ -421,6 +421,19 @@ class SubagentLifecycleService:
         )
 
     @staticmethod
+    def deliver_active(subagent_id: str, session_id: str, text: str) -> bool:
+        """Deliver a peer message to exactly the listed child, including during a handoff.
+
+        Unlike a tool-result inbox, steering wakes a waiter and survives the transition into a wait.
+        Recheck the snapshot's session under the same lock as delivery in case the id was reused.
+        """
+        if not session_id or not isinstance(text, str):
+            return False
+        from agent.authorship import AGENT_MESSAGE, injected
+        from tools.delegate_tool_registry import steer_subagent
+        return steer_subagent(subagent_id, text, target_session_id=session_id, authorship=injected(AGENT_MESSAGE))
+
+    @staticmethod
     def steer_active(subagent_id: str, text: str, authorship: Optional[dict[str, Any]] = None) -> bool:
         """Queue text for a running child listed by :meth:`list_active`, by id and without a handle.
         This is the in-process contract of ``delegate_task``'s own steering: the caller authorizes it.
