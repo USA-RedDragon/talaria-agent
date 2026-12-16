@@ -18,6 +18,7 @@ lookback is re-redacted per tick, so a long reply costs linear redaction work, n
 from __future__ import annotations
 
 import re
+from time import monotonic
 
 from agent.redact import _PREFIX_SUBSTRINGS, _plugin_patterns, _redact_enabled, redact_sensitive_text
 from agent.redact_secret_sources import source_prefix_start
@@ -317,13 +318,33 @@ class ReasoningStream:
     def __init__(self):
         self.raw = self.sent = ''
         self._phone_policy = {}
+        self._next_preview = 0.0
+        self._pending = []
 
     def feed(self, delta: str) -> str:
-        self.raw += delta
+        # Previewing each token re-scans the entire reply twice, starving SQLite
+        # workers of the GIL across concurrent streams. Keep the first words
+        # immediate; then batch at most ten previews/s, backing off further when
+        # a full-context scrub is expensive. Never cut the redactor's context:
+        # exact values, plugin patterns and quoted matches can span any boundary.
+        self._pending.append(delta)
+        started = monotonic()
+        if started < self._next_preview:
+            return ''
+        self._flush_pending()
         with redaction_batch(self._phone_policy):
-            return self._advance(settled_reply(self.raw))
+            shown = self._advance(settled_reply(self.raw))
+        if len(self.raw) >= 64:
+            finished = monotonic()
+            self._next_preview = finished + max(0.1, 12 * (finished - started))
+        return shown
+
+    def _flush_pending(self):
+        self.raw += ''.join(self._pending)
+        self._pending.clear()
 
     def finish(self) -> str:
+        self._flush_pending()
         with redaction_batch(self._phone_policy):
             return self._advance(redact_assistant_reply(self.raw))
 
@@ -347,5 +368,5 @@ class ViewerReplyStream(ReasoningStream):
         return super().feed(shown) if shown else ''
 
     def finish(self) -> str:
-        self.raw += self.silence.finish()
+        self._pending.append(self.silence.finish())
         return super().finish()
