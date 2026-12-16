@@ -288,7 +288,7 @@ def redact_settled(text: str, redacted_prefix: str, *, done: bool) -> tuple[str,
 _QUOTED_TAIL = re.compile(r'''(?:[:=]|--?[\w-]+)\s*(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)\\?\Z''', re.DOTALL)
 
 
-def settled_reply(text: str, *, commentary: bool = False) -> str:
+def _settled_text(text: str) -> str:
     """Keep the last token and open multi-word matches out of the public prefix."""
     # Plugins supply arbitrary regular expressions, not necessarily token patterns.
     shapes = _redact_enabled()
@@ -296,7 +296,6 @@ def settled_reply(text: str, *, commentary: bool = False) -> str:
         return ''
     # A boundary chosen for a token must not cut through an exact secret
     # (which can contain spaces), or vice versa. Recheck each shorter cut.
-    raw = text
     while text:
         end = min(settled_end(text) if shapes else len(text), vault_prefix_start(text), source_prefix_start(text))
         opened = _QUOTED_TAIL.search(text)
@@ -305,6 +304,12 @@ def settled_reply(text: str, *, commentary: bool = False) -> str:
         if end == len(text):
             break
         text = text[:end]
+    return text
+
+
+def settled_reply(text: str, *, commentary: bool = False) -> str:
+    raw = text
+    text = _settled_text(raw)
     scrub = redact_sensitive_text if commentary else redact_assistant_reply
     if commentary:
         text = text.rstrip()
@@ -320,28 +325,53 @@ class ReasoningStream:
         self._phone_policy = {}
         self._next_preview = 0.0
         self._pending = []
+        self._pending_size = 0
 
     def feed(self, delta: str) -> str:
         # Previewing each token re-scans the entire reply twice, starving SQLite
         # workers of the GIL across concurrent streams. Keep the first words
         # immediate; then batch at most ten previews/s, backing off further when
-        # a full-context scrub is expensive. Never cut the redactor's context:
-        # exact values, plugin patterns and quoted matches can span any boundary.
+        # the unfinished line is expensive. Only retire complete settled lines:
+        # exact values, plugin patterns and quoted matches can span newlines.
         self._pending.append(delta)
+        self._pending_size += len(delta)
+        # When no safe line break arrives, grow preview sizes geometrically.
+        # Summed over the stream, even an unterminated value costs O(n).
+        if len(self.raw) >= _LOOKBACK and self._pending_size < len(self.raw) // 24:
+            return ''
         started = monotonic()
         if started < self._next_preview:
             return ''
         self._flush_pending()
         with redaction_batch(self._phone_policy):
-            shown = self._advance(settled_reply(self.raw))
-        if len(self.raw) >= 64:
+            visible = settled_reply(self.raw)
+            shown = self._advance(visible)
+            size = len(self.raw)
+            if visible and visible == self.sent and '\n' in self.raw:
+                self._retire_lines()
+        if size >= 64:
             finished = monotonic()
             self._next_preview = finished + max(0.1, 12 * (finished - started))
         return shown
 
+    def _retire_lines(self):
+        # Cutting mid-line would create a new anchor for header/assignment
+        # patterns. A newline alone is not safe either: check the proposed
+        # prefix independently (including exact secrets and open key blocks),
+        # and prove the split preserves the full scrub before discarding it.
+        cut = self.raw.rfind('\n') + 1
+        prefix, tail = self.raw[:cut], self.raw[cut:]
+        if _settled_text(prefix) != prefix:
+            return
+        public = redact_assistant_reply(prefix)
+        if self.sent.startswith(public) and public + settled_reply(tail) == self.sent:
+            self.raw = tail
+            self.sent = self.sent[len(public):]
+
     def _flush_pending(self):
         self.raw += ''.join(self._pending)
         self._pending.clear()
+        self._pending_size = 0
 
     def finish(self) -> str:
         self._flush_pending()
