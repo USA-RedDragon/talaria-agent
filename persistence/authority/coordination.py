@@ -652,8 +652,8 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """``failed`` rows stamped exactly to ``owner``; ``owner.started_at`` None returns () without a read."""
         ...
 
-    def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
-        """One read: every ``running`` delegation row."""
+    def list_inflight_delegations(self, *, handed_off: bool = False) -> tuple[InflightDelegation, ...]:
+        """One read: every ``running`` row, or only ``handed_off`` rows when staging a restart."""
         ...
 
     def mark_delegations_handed_off(self, *, delegation_ids: Sequence[DelegationId], now: float) -> None:

@@ -305,3 +305,71 @@ async def test_watch_keeps_loop_responsive_during_ledger_contention(tmp_path, mo
         assert await heartbeat < 0.25
     finally:
         timer.cancel()
+
+
+def test_agent_message_waits_for_handed_child_registration(tmp_path):
+    from agent.subagent_lifecycle import SubagentLifecycleService as peers
+    from tools import delegate_tool_carried as carried
+
+    _carry, _old, rows = _carried_rows(tmp_path)
+    store = SimpleNamespace(db_path=str(tmp_path / "state.db"))
+    spec = {"parent": {"session_id": PARENT_SID}, "children": {
+        "0": {"subagent_id": "sa-0-carried", "session_id": "child-session", "goal": "work"},
+        "1": {"subagent_id": "sa-1-done", "session_id": "done-session", "goal": "done"}}}
+    unit = SimpleNamespace(delegation_id="deleg_1", parent_session_id=PARENT_SID, dispatched_at=1000,
+                           task={"handoff": spec}, result={"results": [{"task_index": 1}]})
+    carried.stage([unit], store)
+    _relay_roster(tmp_path, rows)
+    assert peers.list_active()[0].status == "waiting"  # retain the carrier's live progress
+    _relay_roster(tmp_path, [])  # the carrier reached its boundary
+    carried.clear(str(EPOCH))  # the worker may still be rebuilding even now
+    (peer,) = peers.list_active()
+    assert peer.parent_session_id == PARENT_SID and peer.session_id == "child-session" and peer.steerable
+    assert not peers.steer_active("sa-1-done", "too late")
+    assert peers.steer_active("sa-0-carried", "first")
+    assert peers.steer_active("sa-0-carried", "second")
+    assert not turn_carry.control_path(tmp_path, EPOCH).read_text()
+    child = _Child()
+    child._handoff_unit_id = "deleg_1"
+    _register_subagent(_child_record(child))
+    assert peers.steer_active("sa-0-carried", "third")
+    assert child.steered == ["first", "second", "third"]
+    carried.discard_pending("deleg_1")
+    assert peers.list_active()[0].session_id == "child-session"
+
+
+def test_carried_helper_keeps_its_own_mailbox_and_owner(tmp_path):
+    from agent.subagent_lifecycle import SubagentLifecycleService as peers
+    from tools import delegate_tool_carried as carried
+
+    helper = {"subagent_id": "sa-1-helper", "session_id": "helper-session"}
+    nested = {"delegation_id": "deleg_nested", "spec": {
+        "parent": {"subagent_id": "sa-0-carried", "session_id": "child-session"}, "children": {"0": helper}}}
+    child = {"subagent_id": "sa-0-carried", "session_id": "child-session", "units": [nested]}
+    unit = SimpleNamespace(delegation_id="deleg_1", parent_session_id=PARENT_SID, dispatched_at=1000,
+                           task={"handoff": {"children": {"0": child}}}, result=None)
+    carried.stage([unit], SimpleNamespace(db_path=str(tmp_path / "state.db")))
+    assert peers.steer_active("sa-1-helper", "reply to your parent")
+    assert not carried.retire_if_idle("deleg_nested", "sa-1-helper")
+    resumed = _Child("helper-session")
+    resumed._handoff_unit_id = "deleg_nested"
+    _register_subagent(_child_record(resumed, subagent_id="sa-1-helper", owner_agent_session_id="child-session"))
+    assert resumed.steered == ["reply to your parent"]
+    assert carried.retire_if_idle("deleg_1", "sa-0-carried")
+    assert not peers.steer_active("sa-0-carried", "already finished")
+
+
+@pytest.mark.parametrize("unit_id,owner", [("other-unit", PARENT_SID), ("deleg_1", "another-parent")])
+def test_reused_id_cannot_take_pending_agent_messages(tmp_path, unit_id, owner):
+    from agent.subagent_lifecycle import SubagentLifecycleService as peers
+    from tools import delegate_tool_carried as carried
+
+    child = {"subagent_id": "sa-0-carried", "session_id": "child-session"}
+    unit = SimpleNamespace(delegation_id="deleg_1", parent_session_id=PARENT_SID, dispatched_at=1000,
+                           task={"handoff": {"children": {"0": child}}}, result=None)
+    carried.stage([unit], SimpleNamespace(db_path=str(tmp_path / "state.db")))
+    assert peers.steer_active("sa-0-carried", "private")
+    other = _Child()
+    other._handoff_unit_id = unit_id
+    _register_subagent(_child_record(other, owner_agent_session_id=owner))
+    assert not other.steered

@@ -1209,6 +1209,12 @@ class GatewayStartupMixin:
         # their background processes were reattached above (delegation.restart_handoff). A carrier
         # (gateway.restart_turn_handoff_per_turn) may hand its processes over later: they wait for those.
         from gateway import turn_carry
+        # Even if the carrier has already exited, claiming the units only schedules their paced rebuilds.
+        with _log_suppressed(logging.WARNING, "Could not stage handed-off subagents: %s"):
+            from tools.async_delegation import stage_handed_off_delegations
+            from tools.delegate_tool_config import _get_restart_handoff
+            if _get_restart_handoff():
+                await asyncio.to_thread(stage_handed_off_delegations)
         if turn_carry.defers_delegations(self, _hermes_home):
             self._deferred_delegations = True  # adopt after startup recovery if no carrier is left
             logger.info("Handed-off background delegations resume once the carrying gateway handed over its "

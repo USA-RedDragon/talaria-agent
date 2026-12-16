@@ -777,12 +777,12 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             for (delegation_id, session_key, origin_ui, parent_id, dispatched_at, task_json, origin_sid,
                  result_json) in rows)
 
-    def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
+    def list_inflight_delegations(self, *, handed_off: bool = False) -> tuple[InflightDelegation, ...]:
         def _read(conn):
             return conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
                           parent_session_id, dispatched_at, owner_pid,
                           owner_started_at, task_json, origin_session_id, result_json, state, updated_at
-                   FROM async_delegations WHERE state='running'""").fetchall()
+                   FROM async_delegations WHERE state=?""", ("handed_off" if handed_off else "running",)).fetchall()
         with translated():
             rows = self._ledger_read(_read)
         return tuple(InflightDelegation(

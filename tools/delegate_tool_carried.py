@@ -81,12 +81,95 @@ class CarriedAgent:
     interrupt = hard_interrupt
 
 
+class PendingAgent(CarriedAgent):
+    """The carrier can drop a child before the successor even sees its first roster.
+    Queue locally until registration, not on the relay the carrier is about to close.
+    Only the registry lock protects this inbox; it never appears in a public record.
+    """
+
+    def __init__(self, sid, session_id, unit_id, store):
+        self.inbox = []
+        super().__init__(sid, self.inbox.append, store)
+        self.session_id = session_id
+        self.unit_id = unit_id
+        self.relay = None
+        self.relay_key = None
+
+    def hard_interrupt(self, message: Optional[str] = None) -> bool:
+        # Stop both the still-running carrier and its eventual replacement.
+        if self.relay is not None:
+            self.relay({"op": "subagent_stop", "subagent_id": self.subagent_id})
+        return super().hard_interrupt(message)
+
+    interrupt = hard_interrupt
+
+
+def stage(units, store) -> None:
+    """Seed the successor from the restart ledger before its parent chats run.
+    A pending record is independent of the carrier's roster and survives its exit.
+    """
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+
+    def stage_unit(unit_id, spec, owner, started, kept, root):
+        parent = spec.get("parent") or {}
+        owner = parent.get("session_id") or owner
+        for index, child in (spec.get("children") or {}).items():
+            sid, session_id = child.get("subagent_id"), child.get("session_id")
+            if not (sid and session_id and owner) or str(index) in kept:
+                continue
+            agent = PendingAgent(sid, session_id, unit_id, store)
+            agent.root_unit = root
+            agent._live_transcript_path = child.get("transcript")
+            record = dict(subagent_id=sid, agent=agent, carried=True, accepting_steer=True,
+                          parent_id=parent.get("subagent_id"), owner_agent_session_id=owner,
+                          depth=parent.get("delegate_depth", 0), goal=child.get("goal"),
+                          delegation_id=spec.get("live_deleg_id") or unit_id,
+                          started_at=child.get("started_at") or started,
+                          status="waiting" if child.get("waits") or child.get("waiting") else "running")
+            with _active_subagents_lock:
+                _active_subagents.setdefault(sid, record)
+            for sub in child.get("units") or []:
+                if not sub.get("done") and sub.get("spec") and sub.get("delegation_id"):
+                    stage_unit(sub["delegation_id"], sub["spec"], session_id, sub.get("dispatched_at") or started,
+                               sub.get("kept") or {}, root)
+
+    for unit in units:
+        kept = {str(r.get("task_index")) for r in (unit.result or {}).get("results") or [] if isinstance(r, dict)}
+        stage_unit(unit.delegation_id, (unit.task or {}).get("handoff") or {}, unit.parent_session_id,
+                   unit.dispatched_at, kept, unit.delegation_id)
+
+
+def retire_if_idle(unit_id, sid) -> bool:
+    """A stored final answer settles the child only if no new message won the race."""
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    with _active_subagents_lock:
+        agent = (_active_subagents.get(sid) or {}).get("agent")
+        if isinstance(agent, PendingAgent) and agent.unit_id == unit_id:
+            if agent.inbox:
+                return False
+            del _active_subagents[sid]
+        return True
+
+
+def discard_pending(unit_id) -> None:
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    with _active_subagents_lock:
+        for sid, record in list(_active_subagents.items()):
+            agent = record.get("agent")
+            if isinstance(agent, PendingAgent) and agent.root_unit == unit_id:
+                del _active_subagents[sid]
+
+
 def sync(key: str, rows: list[dict[str, Any]], send: Callable[[dict], None], store: Any) -> None:
     """The next gateway's side: mirror the carrier *key*'s latest roster into the registry."""
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("subagent_id"), str) and r["subagent_id"]]
     with _lock, _active_subagents_lock:
         listed = {r["subagent_id"] for r in rows}
+        for sid, record in _active_subagents.items():
+            agent = record.get("agent")
+            if isinstance(agent, PendingAgent) and agent.relay_key == key and sid not in listed:
+                agent.relay = None
         for sid in _mirrored.get(key, set()) - listed:
             record = _active_subagents.get(sid)
             if record is not None and record.get("carried_by") == key:
@@ -95,6 +178,14 @@ def sync(key: str, rows: list[dict[str, Any]], send: Callable[[dict], None], sto
         for row in rows:
             sid = row["subagent_id"]
             record = _active_subagents.get(sid)
+            if record is not None and isinstance(record.get("agent"), PendingAgent):
+                # Keep the live progress, but never replace a staged inbox with a disappearing relay.
+                if record.get("owner_agent_session_id") == row.get("owner_agent_session_id"):
+                    record.update({k: row[k] for k in ("status", "waiting_on", "model", "tool_count", "last_tool",
+                                                       "last_preview", "started_at") if k in row})
+                    record["agent"].relay_key = key
+                    record["agent"].relay = send
+                continue
             if record is not None and record.get("carried_by") != key:
                 continue  # this process runs it (resumed here): its own record wins
             agent = record["agent"] if record is not None else CarriedAgent(sid, send, store)

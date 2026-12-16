@@ -1187,6 +1187,9 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         record["progress_fn"] = None  # stop stale-monitor sampling
         record.pop("handoff_fn", None)
         snapshot = dict(record)
+    if snapshot.get("_adopted"):
+        from tools.delegate_tool_carried import discard_pending
+        discard_pending(delegation_id)  # a child already answered, failed to rebuild or never started
     lease = snapshot.get("_approval_lease")
     if lease is not None:
         lease.release()
@@ -1544,6 +1547,14 @@ def _handoff_fallback_result(record: dict[str, Any], kept: dict, error: str) -> 
                                         "api_calls": 0, "duration_seconds": 0} for i in indexes]}
 
 
+def stage_handed_off_delegations() -> None:
+    """Expose handed children before their parents reconnect, without claiming or running the units."""
+    from tools.delegate_tool_carried import stage
+    if _ledger_exists():
+        with _ledger_reader() as reader:
+            stage(reader.coordination.list_inflight_delegations(handed_off=True), reader)
+
+
 def handed_off_units() -> set[str]:
     """The per-turn carry: the units this process carried to their step boundaries and handed over since (recorded as
     handed off), while it may still carry others. The next gateway resumes each of these at once."""
@@ -1593,7 +1604,7 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple], only: Opt
             "slot_key": spec.get("slot_key") or delegation_id, "handoff": spec,
             **({"task_transcripts": dict(task["task_transcripts"])} if task.get("task_transcripts") else {}),
             **({"task_indexes": list(task["task_indexes"])} if task.get("task_indexes") is not None else {}),
-            "_finished_children": dict(kept), "_context": contextvars.copy_context(),
+            "_adopted": True, "_finished_children": dict(kept), "_context": contextvars.copy_context(),
             "_progress_token": None, "_progress_ts": now, "_interrupted_at": None,
             "_home": hermes_home_key(get_hermes_home())}
         try:

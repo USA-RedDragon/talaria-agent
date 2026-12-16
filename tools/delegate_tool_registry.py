@@ -53,8 +53,23 @@ def _register_subagent(record: dict[str, Any]) -> None:
     if not sid:
         return
     record.setdefault("accepting_steer", True)
+    stop_pending = False
     with _active_subagents_lock:
+        previous = _active_subagents.get(sid)
         _active_subagents[sid] = record
+        if previous and previous.get("carried"):
+            from tools.delegate_tool_carried import PendingAgent
+            pending, child = previous.get("agent"), record.get("agent")
+            if (isinstance(pending, PendingAgent) and pending.unit_id == getattr(child, "_handoff_unit_id", None)
+                    and previous.get("owner_agent_session_id") == record.get("owner_agent_session_id")):
+                # No newer steer may overtake the inbox. Restored waits drain this same buffer on entry.
+                for op in pending.inbox:
+                    if op["op"] == "subagent_steer":
+                        steer_record_locked(record, op["text"], op.get("authorship"))
+                    else:
+                        stop_pending = True
+    if stop_pending:
+        interrupt_subagent(sid)
 
 def register_queued_children(records: list[dict[str, Any]]) -> None:
     """List the children of a queued background unit (``status`` "queued"): list, steer and stop reach them before

@@ -371,3 +371,12 @@ def test_claim_of_handed_off_units_can_be_limited_to_named_ones(backend, scope_a
     assert (claimed.delegation_id, claimed.owner_pid, claimed.state) == (first, 5151, "running")
     assert coord.claim_handed_off_delegations(owner=later, now=NOW + 3, delegation_ids=[]) == ()
     assert [r.delegation_id for r in coord.claim_handed_off_delegations(owner=later, now=NOW + 4)] == [second]
+
+
+def test_handoff_roster_read_does_not_claim_the_unit(backend, scope_a):
+    coord = backend.open(scope_a).coordination
+    handed = dispatch(coord, "d-handoff")
+    running = dispatch(coord, "d-running")
+    coord.mark_delegations_handed_off(delegation_ids=[handed], now=NOW)
+    assert [r.delegation_id for r in coord.list_inflight_delegations(handed_off=True)] == [handed]
+    assert [r.delegation_id for r in coord.list_inflight_delegations()] == [running]

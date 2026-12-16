@@ -678,6 +678,9 @@ class _ResumedUnit:
         text = flatten_message_text(tail.get("content")).strip()
         if not text or text == "Operation interrupted.":
             return None
+        from tools.delegate_tool_carried import retire_if_idle
+        if not retire_if_idle(self.delegation_id, subagent_id):
+            return None
         started = spec.get("started_at")
         duration = round(time.time() - started, 2) if isinstance(started, (int, float)) and started > 0 else 0
         return {"task_index": index, "status": "completed", "exit_reason": "completed", "summary": text,
@@ -720,6 +723,7 @@ class _ResumedUnit:
             task_count=int(self.spec.get("task_count") or 1), parent_agent=parent,
             role=_normalize_role(spec.get("role") or self.spec.get("top_role")),
             resume_session_id=session_id, subagent_id=subagent_id, **_route_overrides(route))
+        child._handoff_unit_id = self.delegation_id
         pin_child_service_tier(child, route.creds)
         if isinstance(schema, dict):
             child._delegate_output_schema = schema

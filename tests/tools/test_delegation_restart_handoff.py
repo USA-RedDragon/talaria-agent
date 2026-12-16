@@ -157,6 +157,9 @@ def test_finished_children_are_kept_and_the_rest_resume_on_the_next_gateway():
     assert ad.recover_abandoned_delegations() == 0
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
     assert ad.sweep_orphaned_completions(queue.Queue(), now=time.time() + 3600) == 0
+    from agent.subagent_lifecycle import SubagentLifecycleService as peers
+    ad.stage_handed_off_delegations()
+    assert {p.session_id for p in peers.list_active() if p.parent_session_id == PARENT} == {"child-1b", "child-2"}
     assert _row(delegation_id)["state"] == "handed_off"
 
     make_runner, seen = _resume_with(lambda i: _entry(i, "completed", f"resumed {i}"))
@@ -173,6 +176,7 @@ def test_finished_children_are_kept_and_the_rest_resume_on_the_next_gateway():
         (0, "early result"), (1, "resumed 1"), (2, "resumed 2")]
     wait_until(lambda: _row(delegation_id)["state"] == "completed", what="the durable completion")
     assert _row(delegation_id)["delivery_state"] == "pending"
+    assert not any(p.parent_session_id == PARENT for p in peers.list_active())
     assert ad.claim_completion_delivery(delegation_id, "first") is True
     assert ad.claim_completion_delivery(delegation_id, "second") is False
     assert _completions(delegation_id) == []

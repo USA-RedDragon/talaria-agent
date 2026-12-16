@@ -209,13 +209,14 @@ class DelegationLedger:
         rows = sorted((row for row in self._ledger().values() if _orphan_candidate(row, now)), key=_replay_order)
         return tuple(OrphanCompletion(delegation_id=DelegationId(row["delegation_id"]), owner=_owner(row), updated_at=row["updated_at"]) for row in rows)
 
-    def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
+    def list_inflight_delegations(self, *, handed_off: bool = False) -> tuple[InflightDelegation, ...]:
         return tuple(InflightDelegation(
             delegation_id=DelegationId(row["delegation_id"]), origin_session=row["origin_session"],
             origin_ui_session_id=row["origin_ui_session_id"], parent_session_id=row["parent_session_id"],
             dispatched_at=row["dispatched_at"], owner_pid=row.get("owner_pid"), owner_started_at=row.get("owner_birth"),
             task=copy.deepcopy(row["task"]), origin_session_id=row["origin_session_id"], result=copy.deepcopy(row["result"]),
-            state=row["state"], updated_at=row["updated_at"]) for row in self._ledger().values() if row["state"] == "running")
+            state=row["state"], updated_at=row["updated_at"]) for row in self._ledger().values()
+            if row["state"] == ("handed_off" if handed_off else "running"))
 
     def mark_delegations_handed_off(self, *, delegation_ids: Sequence[DelegationId], now: float) -> None:
         for delegation_id in delegation_ids:
