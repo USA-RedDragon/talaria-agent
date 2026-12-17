@@ -1414,7 +1414,9 @@ def list_sessions_rich(
     rows to those surfaces before LIMIT/OFFSET. ``workspace_key``: the ``hermes -c`` folder rule."""
     from gateway.rpc_latency import note_count, note_stage  # a request's stages (the slow-rpc lines)
     flush_started = time.perf_counter()
-    holder.flush_for_read()  # rows carry token/cost totals
+    pack = picker_columns and compact_rows and not with_preview and not include_pinned
+    if not pack:
+        holder.flush_for_read()  # rows carry token/cost totals
     note_stage("flush", time.perf_counter() - flush_started)
     where_clauses, params = _session_filter_where(
         exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
@@ -1438,7 +1440,6 @@ def list_sessions_rich(
     where_sql = _where_sql(where_clauses)
     # Shared projection head of the three list queries (whitespace is part of the SQL text).
     preview_col = _sql_preview_raw() if with_preview else "'' AS _preview_raw"
-    pack = picker_columns and compact_rows and not with_preview and not include_pinned
     if pack:
         from persistence.sqlite.conversation._store.session_list import PICKER_COLUMNS, picker_rows
         columns = ", ".join(f"s.{name}" for name in PICKER_COLUMNS)
@@ -1570,7 +1571,7 @@ def list_sessions_rich(
                 sessions.append(s)
     if project_compression_tips and not include_children:
         from persistence.sqlite.conversation._store.session_list import project_compression_tips
-        sessions = project_compression_tips(holder, sessions, compact_rows)
+        sessions = project_compression_tips(holder, sessions, compact_rows, picker=pack)
     if heads:
         from persistence.sqlite.conversation._store.local import annotate_local_lineages
         sessions = annotate_local_lineages(sessions, heads)

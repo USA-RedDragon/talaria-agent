@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 from persistence.sqlite.conversation._store.compression import get_compression_chain
 from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch
-from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
+from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders, _sql_session_last_active
 
 
 # Keep the full route and origin for legacy checks, including on a projected compression root.
@@ -34,7 +34,16 @@ def picker_rows(conn, query, params, columns):
         return [{name: row[name] for name in columns} for row in conn.execute(query, params)]
 
 
-def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: bool) -> list[dict[str, Any]]:
+def _picker_tips(db, ids):
+    tips = {}
+    for chunk in _id_chunks(ids):
+        sql = (f"SELECT {', '.join(PICKER_COLUMNS)}, {_sql_session_last_active('s')} AS last_active "
+               f"FROM sessions s WHERE s.id IN ({_placeholders(chunk)})")
+        tips.update((row["id"], dict(row)) for row in db._read_all(sql, chunk))
+    return tips
+
+
+def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: bool, *, picker=False) -> list[dict[str, Any]]:
     """Replace each compression root's surfaced fields with its live tip's (root ``started_at`` kept
     for stable ordering), one batched query. ``_lineage_ids`` carries every chain id (a tile may
     hold a MIDDLE segment's id)."""
@@ -44,11 +53,10 @@ def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: b
             chain = get_compression_chain(db, s["id"])
             if chain and chain[-1] != s["id"]:
                 chain_by_root[s["id"]] = chain
-    tip_rows = (
-        _get_session_rich_rows_batch(db,
-            {chain[-1] for chain in chain_by_root.values()}, compact_rows=compact_rows,
-        ) if chain_by_root else {}
-    )
+    if not chain_by_root:
+        return sessions
+    ids = {chain[-1] for chain in chain_by_root.values()}
+    tip_rows = _picker_tips(db, ids) if picker else _get_session_rich_rows_batch(db, ids, compact_rows=compact_rows)
     # An untitled tip inherits the nearest titled segment's name, not only the root's: a lineage
     # titled after its first rotation keeps that title on a MIDDLE segment, so the tip read '—'.
     untitled = sorted({i for c in chain_by_root.values() if not (tip_rows.get(c[-1]) or {}).get("title") for i in c[:-1]})

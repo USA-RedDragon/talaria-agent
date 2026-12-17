@@ -87,6 +87,26 @@ class TestCompressionChainProjection:
         db._conn.commit()
         return ("root1", "delegate1", "mid1", "tip1")
 
+    def test_picker_does_not_wait_for_usage_or_read_preview_on_a_compressed_chat(self, db, monkeypatch):
+        self._build_compression_chain(db, time.time() - 3600)
+        waits = []
+        monkeypatch.setattr(db, "flush_token_counts", lambda *a, **kw: waits.append(kw))
+        rows = list_sessions_rich(db, compact_rows=True, picker_columns=True, with_preview=False,
+                                  order_by_last_active=True)
+        tip = next(row for row in rows if row["id"] == "tip1")
+        assert not waits
+        assert not tip.get("preview")
+        assert tip["_lineage_ids"] == ["root1", "mid1", "tip1"]
+
+    def test_lineage_does_not_materialize_delegates_or_wait_for_usage(self, db, monkeypatch):
+        self._build_compression_chain(db, time.time() - 3600)
+        db._conn.execute("UPDATE sessions SET model_config=? WHERE id='delegate1'", ('{"_delegate_from":"root1"}',))
+        db._conn.commit()
+        waits = []
+        monkeypatch.setattr(db, "flush_token_counts", lambda *a, **kw: waits.append(kw))
+        assert get_compression_lineage(db, "tip1") == ["root1", "mid1", "tip1"]
+        assert not waits
+
     def test_get_compression_tip_walks_full_chain(self, db):
         import time as _time
         self._build_compression_chain(db, _time.time() - 3600)

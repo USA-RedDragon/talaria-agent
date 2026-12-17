@@ -710,20 +710,20 @@ def _is_compression_child_row(holder: StoreHolder, child: dict[str, Any]) -> boo
     # A reset fork of a compression-ended parent is its own conversation, not the continuation (#114271).
     if not parent_id or _is_explicit_fork_child_row(holder, child, include_reset=True):
         return False
-    parent = get_session(holder, parent_id)
+    parent = get_session(holder, parent_id, compact=True)
     return bool(parent and parent.get("end_reason") == "compression")
 
 
 def get_compression_lineage(holder: StoreHolder, session_id: str) -> list[str]:
     """Return compression ancestors through tip in chronological order."""
     from persistence.sqlite.conversation._store.sessions import get_session
-    session = get_session(holder, session_id)
+    session = get_session(holder, session_id, compact=True)
     if not session or _is_explicit_fork_child_row(holder, session):
         return [session_id] if session else []
     root = session
     ancestors = {root["id"]}
     while _is_compression_child_row(holder, root):
-        parent = get_session(holder, root["parent_session_id"])
+        parent = get_session(holder, root["parent_session_id"], compact=True)
         if not parent or parent["id"] in ancestors:
             break
         root = parent
@@ -732,18 +732,15 @@ def get_compression_lineage(holder: StoreHolder, session_id: str) -> list[str]:
     seen = {root["id"]}
     current = root
     while current.get("end_reason") == "compression":
-        rows = holder._read_all(
-            """
-                SELECT * FROM sessions
-                WHERE parent_session_id = ?
-                ORDER BY started_at ASC
-                """, (current["id"],))
-        next_child = next((dict(row) for row in rows if _is_compression_child_row(holder, dict(row))), None)
+        next_child = holder._read_one(
+            "SELECT id, end_reason FROM sessions WHERE parent_session_id = ? "
+            + _non_continuation_child_sql(parent="parent_session_id")
+            + " ORDER BY started_at ASC LIMIT 1", (current["id"],))
         if not next_child or next_child["id"] in seen:
             break
         lineage.append(next_child["id"])
         seen.add(next_child["id"])
-        current = next_child
+        current = dict(next_child)
     # Later tips are included only when the requested session itself was compacted.
     return lineage if session_id in lineage else [session_id]
 
