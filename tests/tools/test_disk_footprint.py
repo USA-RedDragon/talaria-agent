@@ -48,6 +48,31 @@ def settings(monkeypatch, **kw):
     monkeypatch.setattr(df, "settings", lambda: df.Settings(**base))
 
 
+def test_rollup_matches_pairwise_coverage():
+    paths = ['/a', '/a/b', '/ab', '/a/', '/b/', '/b//c', '/b', '/c', '/c', 'rel/parent', 'rel/parent/f']
+    entries = [{'path': path} for path in paths] + [{'path': '/', 'exists': False}]
+    data = {'entries': entries}
+    expected = [e for e in entries if e.get('exists', True) and not cp._covered(e, data)]
+    assert cp.uncovered_entries(entries) == expected
+
+
+def test_many_siblings_take_one_path_walk_per_entry(home, monkeypatch):
+    settings(monkeypatch, step_bytes=1)
+    entries = [{'by': f'child-{i}', 'path': f'/work/{i}', 'size': 1} for i in range(100)]
+    data = {'chat': 'root', 'tree': {e['by']: 'root' for e in entries}, 'entries': entries}
+    monkeypatch.setattr(cp, 'load', lambda _: data)
+    calls = 0
+    orig = cp.lineage
+    def count(data, by):
+        nonlocal calls
+        calls += 1
+        return orig(data, by)
+    monkeypatch.setattr(cp, 'lineage', count)
+    note = df.step_note(Agent('root'), kick=False)
+    assert note and 'child-0' in note
+    assert calls <= 2 * len(entries)
+
+
 def make(home: Path, name: str, size: int) -> Path:
     p = home / name
     p.mkdir(parents=True, exist_ok=True)

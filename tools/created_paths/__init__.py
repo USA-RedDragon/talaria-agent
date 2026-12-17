@@ -538,6 +538,27 @@ def settled(e: dict) -> bool:
                 and not _work_product(d.get("reason")))
 
 
+def uncovered_entries(entries: list[dict]) -> list[dict]:
+    """Existing entries not nested in another existing path, in input order."""
+    live = [e for e in entries if isinstance(e, dict) and e.get('exists', True)]
+    parents = {}
+    for entry in live:
+        path = entry.get('path')
+        if isinstance(path, str):
+            parents.setdefault(path.rstrip('/'), set()).add(path)
+
+    def covered(path):
+        if not isinstance(path, str):
+            return False
+        for slash in re.finditer('/', path):
+            matches = parents.get(path[:slash.start()])
+            if matches and (len(matches) > 1 or path not in matches):
+                return True
+        return False
+
+    return [entry for entry in live if not covered(entry.get('path'))]
+
+
 def _covered(e: dict, data: dict) -> bool:
     """Inside another existing entry of the chat: that one stands for it."""
     p = e.get("path")
@@ -644,9 +665,7 @@ def pending(agent: Any, data: Optional[dict] = None) -> list[dict]:
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
     out = []
-    for e in data["entries"]:
-        if not isinstance(e, dict) or not e.get("exists", True) or _covered(e, data):
-            continue
+    for e in uncovered_entries(data["entries"]):
         if settled(e) and not _revisit(e, data, me, finished, session):
             continue
         chain = lineage(data, str(e.get("by") or ""))
@@ -1422,8 +1441,7 @@ def review_request(chat: str) -> Optional[dict]:
     when the chat has nothing left to review. Every existing item is listed, decided or not: the user asked."""
     from agent.authorship import LEFTOVERS_REVIEW
     data = load(chat)
-    items = [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)
-             and e.get("user") != "keep" and not _covered(e, data)]
+    items = [e for e in uncovered_entries(data["entries"]) if e.get("user") != "keep"]
     if not items:
         return None
     items.sort(key=lambda e: -(e.get("size") or 0))

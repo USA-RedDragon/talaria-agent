@@ -205,9 +205,16 @@ def _save_state(key: str, state: dict) -> None:
 
 # --- the note ---------------------------------------------------------------------------------------------
 
-def _lane(data: dict, me: str) -> list[dict]:
-    return [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) and cp.in_lane(data, e, me)
-            and not cp._covered(e, data)]
+def _lane_sizes(data: dict, me: str, cache: Optional[dict]) -> tuple[list[dict], dict[str, int]]:
+    lane, totals = [], {}
+    for entry in cp.uncovered_entries(data["entries"]):
+        chain = cp._chain(data, entry, me)
+        if me in chain:
+            lane.append(entry)
+        size = _size(entry, cache)
+        for owner in chain:
+            totals[owner] = totals.get(owner, 0) + size
+    return lane, totals
 
 
 def _size(e: dict, cache: Optional[dict]) -> int:
@@ -270,8 +277,8 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             state = _load_state(key)
             warned = state.setdefault("warned", {})
             home = (cache or {}).get("home", "")
-            lane = _lane(data, me)
-            total = sum(_size(e, cache) for e in lane)
+            lane, totals = _lane_sizes(data, me, cache)
+            total = totals.get(me, 0)
             parts: list[str] = []
 
             idx = int(total // s.step_bytes) if s.step_bytes > 0 else 0
@@ -289,7 +296,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             for child, parent in sorted((data.get("tree") or {}).items()):
                 if parent != me or child == me:
                     continue
-                ctotal = sum(_size(e, cache) for e in _lane(data, child))
+                ctotal = totals.get(child, 0)
                 cidx = int(ctotal // s.step_bytes) if s.step_bytes > 0 else 0
                 ck = f"child:{child}"
                 if cidx > warned.get(ck, 0):
