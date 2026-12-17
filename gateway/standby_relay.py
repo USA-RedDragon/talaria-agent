@@ -37,7 +37,6 @@ HOLD_S = 30.0
 # up (a second or two; a probe with a 1 s timeout must not fail meanwhile). Past it, a listener that never came
 # is reported: 503.
 TAKEOVER_HEALTH_S = 30.0
-_HEALTH_PATHS = (HEALTH_PATH, b"/health")
 # In one network namespace every client and the active gateway reach a standby from this address: it tells nothing.
 _SHARED_LOOPBACK = ("127.0.0.1", "::1")
 _TAKING_OVER_BODY = json.dumps({"status": "taking_over", "detail": "this gateway owns the profile; its listener is starting"})
@@ -378,7 +377,10 @@ class StandbyRelay:
                 self._active_stopped = True
                 self._mark_released()
                 logger.info("Standby: the active gateway at %s relays here; it stopped serving", peer[0])
-            health = port == self._health_port and path in _HEALTH_PATHS
+            # The listener's /api/health is readiness, but the API server's /health
+            # is liveness. Once the standby marker disappears both must answer
+            # during the same bounded takeover, not queue behind store recovery.
+            health = path == b"/health" or (port == self._health_port and path == HEALTH_PATH)
             if health and self._released():
                 await self._answer_taking_over(writer)
                 return

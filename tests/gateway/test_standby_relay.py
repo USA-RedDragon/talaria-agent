@@ -314,6 +314,51 @@ async def test_between_the_takeover_and_its_own_listener_health_answers_at_once(
 
 
 @pytest.mark.asyncio
+async def test_takeover_answers_api_liveness_while_both_ports_wait_for_recovery(monkeypatch):
+    """The supervisor probes /health on the API port, not the readiness listener.
+    After release the old pod also forwards here, and the standby marker has gone.
+    Neither probe can wait for recovery; normal API traffic still must.
+    """
+    web, web_port = _listening()
+    api, api_port = _listening()
+    relay = _relay([], web_port, 1)
+    await relay.start({web_port: web, api_port: api})
+    try:
+        relay.take_over()
+        for port, path in ((web_port, b"/api/health"), (api_port, b"/health")):
+            code, body = await _get(port, path, timeout=1.0)
+            assert code == 200 and json.loads(body)["status"] == "taking_over"
+        # Non-probes arriving via the carrier and directly at the successor
+        # must still reach the real API server, not receive a synthetic 200.
+        from gateway.listener_relay import relay_api_listener
+        old, old_port = _listening()
+        stop = asyncio.Event()
+        carrier = asyncio.create_task(relay_api_listener(
+            old, ("127.0.0.1", api_port), stop, connect_timeout=2, drain_seconds=1))
+        try:
+            pending = [asyncio.create_task(_get(p, b"/v1/models")) for p in (old_port, api_port)]
+            # Both requests are held at the standby while recovery finishes.
+            async with asyncio.timeout(2):
+                while len(relay._tasks) < 2:
+                    await asyncio.sleep(0.01)
+            assert not any(task.done() for task in pending)
+            # A stuck takeover must not make either probe succeed forever.
+            monkeypatch.setattr(standby_relay, "TAKEOVER_HEALTH_S", 0)
+            assert (await _get(api_port, b"/health", timeout=1.0))[0] == 503
+            relay.serving(api_port)
+            async with await asyncio.start_server(lambda r, w: _answer(r, w, b"own"), sock=api):
+                assert await asyncio.gather(*pending) == [(200, b"own"), (200, b"own")]
+        finally:
+            stop.set()
+            await carrier
+            await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        await relay.aclose()
+        web.close()
+        api.close()
+
+
+@pytest.mark.asyncio
 async def test_a_connection_the_active_gateway_relays_here_is_never_relayed_back():
     """The gateway being replaced stops serving and relays its listener here before it lets go of the profile. A
     standby that relayed such a connection back to it made a loop until the client's timeout (a failed health

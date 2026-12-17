@@ -1121,9 +1121,9 @@ def _cmd_optimize(args, *, persistence=None):
     if admin is None:
         return
     before_mb = _size_mb(db_path)
-    print("Optimizing session store (FTS merge + VACUUM)…")
+    print("Optimizing session store (FTS merge + VACUUM + transcript indexes)…")
     try:
-        n = admin.vacuum()  # merges FTS5 segments then VACUUMs; returns indexes merged
+        n = admin.vacuum(optimize_transcripts=True)
     except Exception as e:
         print(f"Error: optimization failed: {e}")
         return 1

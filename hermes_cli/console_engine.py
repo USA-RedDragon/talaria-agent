@@ -718,7 +718,7 @@ def _sessions_optimize(_engine: HermesConsoleEngine, args: list[str]) -> None:
         command="optimize", force_hint="`sessions optimize --force`")
     if refusal:
         raise ConsoleCommandError(refusal)
-    print(f"Optimized {admin.vacuum() if supported else 0} FTS index(es).")
+    print(f"Optimized {admin.vacuum(optimize_transcripts=True) if supported else 0} FTS index(es).")
 
 
 @_captured

@@ -25,7 +25,7 @@ from .._schema import (
 )
 from .._schema_ddl import (
     FTS_SQL, FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_SQL, SCHEMA_VERSION, fts_layout_current,
-    fts_layout_drift,
+    TRANSCRIPT_INDEX_SQL, fts_layout_drift,
 )
 from ..conversation._store.search import (
     _BASE_BOUNDARY_SWEEP_SQL, _CHUNK_INSERT_SQL, _HOLDER_SCAN_INTERVAL_S, _OPTIMIZE_CHUNK_ATTEMPTS,
@@ -623,7 +623,7 @@ class MaintenanceAdmin(AdminFile):
     """VACUUM, page statistics, the auto-maintenance lock, the FTS storage rewrite and layout probe, and declarative
     schema drift on the handle's file."""
 
-    def vacuum(self) -> int:
+    def vacuum(self, *, optimize_transcripts: bool = False) -> int:
         """VACUUM to reclaim space after large deletes (SQLite never shrinks on its own).
         Takes an exclusive lock: callers must ensure no other writers are active. FTS5
         segments are merged first (``'optimize'``) so their pages are reclaimed too;
@@ -646,11 +646,17 @@ class MaintenanceAdmin(AdminFile):
                 # process; a TRUNCATE reset here would race a live gateway writer.
                 _try_checkpoint(holder, "PASSIVE", "WAL checkpoint (PASSIVE) before VACUUM failed: %s")
                 holder._conn.execute("VACUUM")
-                # VACUUM rewrites every page THROUGH the WAL; without this TRUNCATE a 3 GB DB leaves a 3 GB -wal.
-                _try_checkpoint(holder, "TRUNCATE", "WAL checkpoint (TRUNCATE) after VACUUM failed: %s")
-                # TRUNCATE may replace the WAL inode; adopt the new sidecars so the
-                # write-path generation guard does not halt this connection.
-                holder._record_db_file_identity()
+                try:
+                    # Explicit sessions optimize, never startup auto-retention.
+                    # Build after VACUUM so it doesn't rebuild each new index.
+                    if optimize_transcripts:
+                        for statement in TRANSCRIPT_INDEX_SQL:
+                            holder._conn.execute(statement)
+                finally:
+                    # VACUUM rewrites every page through the WAL. Truncate even if an index build failed,
+                    # then adopt any new WAL inode so the generation guard does not halt this connection.
+                    _try_checkpoint(holder, "TRUNCATE", "WAL checkpoint (TRUNCATE) after VACUUM failed: %s")
+                    holder._record_db_file_identity()
             return optimized
 
     def _page_pragmas(self, names: tuple[str, ...], fail_msg: str) -> Optional[list]:

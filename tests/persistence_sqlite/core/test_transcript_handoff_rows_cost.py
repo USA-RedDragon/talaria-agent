@@ -99,6 +99,33 @@ def test_one_page_checks_handoffs_without_scanning_the_archive(tmp_path):
         store.close()
 
 
+def test_removed_handoff_copies_before_maintenance_do_not_rescan_the_segment_per_uid(tmp_path):
+    from persistence.sqlite.conversation._store.stored_reads import transcript_handoffs_shown_before
+
+    store = _open(tmp_path)
+    holder = raw_holder(store)
+    try:
+        seed_session(store, 's', 'cli')
+        # Removed summary originals followed by a long archive, then their unwrapped copies.
+        # The successor cannot build the optional all-copies index during a live takeover.
+        def seed(conn):
+            conn.execute('DROP INDEX idx_messages_uid_copies')
+            conn.executemany('INSERT INTO messages(session_id, role, content, timestamp, active, compacted, '
+                             'message_uid, display_order) VALUES (\'s\', \'assistant\', ?, ?, ?, ?, ?, ?)',
+                             [(SUMMARY_PREFIX + ' old', i, 0, 0, f'u{i}', i) for i in range(40)] +
+                             [('archive', i, 0, 1, f'a{i}', i) for i in range(40, 3040)] +
+                             [('unwrapped', i, 1, 0, f'u{i}', 3040 + i) for i in range(40)])
+
+        holder._execute_write(seed)
+        wanted = [(f'u{i}', SUMMARY_PREFIX + ' old') for i in range(40)]
+        rows, steps = _steps(store, lambda: transcript_handoffs_shown_before(holder, 's', 3070, wanted))
+        assert [row['id'] for row in rows] == list(range(1, 31))
+        # A scan of the segment, not one scan per removed copy (over 1.6 million steps).
+        assert steps < 150, steps
+    finally:
+        store.close()
+
+
 def test_the_handoff_lookup_for_every_row_of_a_long_segment_stays_linear(tmp_path):
     store = _open(tmp_path)
     holder = raw_holder(store)

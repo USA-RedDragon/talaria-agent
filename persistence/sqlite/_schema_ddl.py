@@ -451,6 +451,15 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
 """
 
+# Optional access paths, never required by INDEXED BY. Each missing index scans
+# all messages under SQLite's only writer: build on an empty store or during
+# exclusive maintenance, not when a rolling successor opens a populated store.
+TRANSCRIPT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_messages_removed ON messages(session_id) WHERE active = 0 AND compacted = 0",
+    "CREATE INDEX IF NOT EXISTS idx_messages_live ON messages(session_id, id) WHERE active = 1",
+    "CREATE INDEX IF NOT EXISTS idx_messages_uid_copies ON messages(message_uid, session_id)",
+)
+
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
 # (session_admissions / worker_executions, ON DELETE RESTRICT) first, so only a release that predates the
@@ -576,12 +585,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_active_null
 -- Logical-identity recovery (agent.transcript_repair._active_logical_message_row) runs inside the write lock.
 CREATE INDEX IF NOT EXISTS idx_messages_session_uid
     ON messages(session_id, message_uid) WHERE active = 1;
-CREATE INDEX IF NOT EXISTS idx_messages_removed
-    ON messages(session_id) WHERE active = 0 AND compacted = 0;
-CREATE INDEX IF NOT EXISTS idx_messages_live
-    ON messages(session_id, id) WHERE active = 1;
-CREATE INDEX IF NOT EXISTS idx_messages_uid_copies
-    ON messages(message_uid, session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_session_key
     ON sessions(session_key, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_gateway_peer

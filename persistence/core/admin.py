@@ -151,8 +151,9 @@ class StoreAdmin(Protocol):
         """What the optimize-storage notice reads, on one read-only connection that never creates or migrates the file: ``drift`` (as :meth:`fts_layout_drift`), ``legacy_inline`` (whether the index still stores message text inline) and ``interrupted`` (whether an optimize or its trash tables were left unfinished). Read errors raise the typed store errors."""
         ...
 
-    def vacuum(self) -> int:
-        """Rewrite the file to reclaim free pages; returns the number of search indexes optimized first."""
+    def vacuum(self, *, optimize_transcripts: bool = False) -> int:
+        """Rewrite the file, optionally building transcript indexes during explicit maintenance only.
+        Returns the number of search indexes optimized first."""
         ...
 
     def freelist_ratio(self) -> Optional[float]:

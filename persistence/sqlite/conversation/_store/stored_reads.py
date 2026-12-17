@@ -35,7 +35,8 @@ from persistence.sqlite.conversation._store.sql_common import (
 # display dedupe shows one copy and the older handoff would be lost). The caller confirms each.
 # Read in a fixed number of indexed lookups per call, never one per shown row: the shown rows by primary
 # key, then the copies of their uids (including archived, removed and legacy NULL-active rows) on
-# idx_messages_uid_copies. Each copy is paired with the shown rows after it in Python.
+# idx_messages_uid_copies when present, otherwise one scan of the selected segments. Each copy
+# is paired with the shown rows after it in Python.
 _HANDOFF_ROW_SQL = (" g.role IN ('user', 'assistant') AND (g._compressed_summary = 1"
                     " OR instr(g.content, '[CONTEXT COMPACTION') > 0 OR instr(g.content, '[CONTEXT SUMMARY]') > 0)")
 _SHOWN_ROWS_SQL = (
@@ -49,16 +50,19 @@ _HANDOFF_COPIES_SQL = (
     " AND g.message_uid IN (SELECT value FROM json_each(:uids)) AND g.id < :below AND" + _HANDOFF_ROW_SQL)
 
 # The handoff rows (as ``transcript_handoff_rows`` finds them) that a shown row of :sid before slot :before holds:
-# look up both the handoff and the rows that can hold it by uid, not by scanning the whole segment in
-# id order (+g.id). A legacy row without a uid matches only itself. EXISTS emits each handoff once.
+# a copy qualifies up to the last shown id of its uid. Partition only the matching rows, isolating each
+# legacy row without a uid. On a populated upgrade before `sessions optimize`, the optional uid index
+# may be absent: a correlated EXISTS over the copies then rescanned the segment per removed handoff.
 _HANDOFF_SHOWN_BEFORE_SQL = (
-    "SELECT g.* FROM messages g WHERE g.session_id = :sid AND ({match}) AND" + _HANDOFF_ROW_SQL +
-    " AND EXISTS (SELECT 1 FROM messages w WHERE w.session_id = g.session_id AND w.message_uid IS g.message_uid"
-    " AND w.id >= g.id AND (w.id = g.id OR (g.message_uid IS NOT NULL AND g.message_uid <> ''))"
-    " AND w.display_order < :before AND w.id = (SELECT candidate.id FROM messages AS candidate"
-    " WHERE candidate.session_id = :sid AND candidate.display_order = w.display_order"
+    "WITH copies AS (SELECT g.id, MAX(g.id) FILTER (WHERE g.display_order < :before"
+    " AND g.id = (SELECT candidate.id FROM messages AS candidate"
+    " WHERE candidate.session_id = :sid AND candidate.display_order = g.display_order"
     " AND (candidate.active = 1 OR candidate.compacted = 1){visible}{later}"
-    " ORDER BY candidate.active DESC, candidate.id DESC LIMIT 1)) ORDER BY +g.id")
+    " ORDER BY candidate.active DESC, candidate.id DESC LIMIT 1))"
+    " OVER (PARTITION BY g.message_uid, CASE WHEN g.message_uid IS NULL OR g.message_uid = '' THEN g.id END)"
+    " AS last_shown FROM messages g WHERE g.session_id = :sid AND ({match}))"
+    " SELECT g.* FROM messages g WHERE g.id IN (SELECT id FROM copies WHERE id <= last_shown)"
+    " AND" + _HANDOFF_ROW_SQL + " ORDER BY g.id")
 
 # The current display slot of the message whose first durable row is :durable: the newest shown copy of
 # its identity (the live one first; a carried tail's copy when the original is removed), else the shown

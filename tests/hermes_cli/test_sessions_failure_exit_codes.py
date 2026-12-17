@@ -54,7 +54,7 @@ def _legacy_inline_fts_store(db_path):
 def _vacuum_fails(monkeypatch):
     from persistence.sqlite.admin import SQLiteStoreAdmin
 
-    def vacuum(self):
+    def vacuum(self, *, optimize_transcripts=False):
         raise sqlite3.OperationalError("database is locked")
     monkeypatch.setattr(SQLiteStoreAdmin, "vacuum", vacuum)
 

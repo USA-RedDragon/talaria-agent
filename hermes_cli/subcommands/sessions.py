@@ -182,7 +182,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
 
     sessions_optimize = sessions_subparsers.add_parser(
-        "optimize", help="Reclaim disk space: merge FTS5 segments + VACUUM (no data change)")
+        "optimize", help="Merge FTS5 segments, VACUUM and build missing transcript indexes (no data change)")
     _flag(sessions_optimize, "--force",
         help="Run even while another Hermes process (gateway, Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped")
 
