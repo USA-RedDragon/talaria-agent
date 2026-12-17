@@ -33,7 +33,7 @@ from persistence.sqlite._state.holders import _read_proc_argv
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
-    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, TRANSCRIPT_INDEX_SQL,
+    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, TRANSCRIPT_INDEX_SQL, TRANSCRIPT_INDEXES,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
     _ephemeral_child_sql, _sql_json_extract, base_index_recognised, base_source_view_is_stale,
@@ -1058,6 +1058,32 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
 
 # ── _init_schema ───────────────────────────────────────────────────────
 
+def _ensure_empty_transcript_indexes(cursor: sqlite3.Cursor) -> None:
+    """Never take the writer on a populated or already indexed store."""
+    probe = "SELECT 1 FROM messages LIMIT 1"
+    if cursor.execute(probe).fetchone() is not None:
+        return
+    present = {row[1] for row in cursor.execute("PRAGMA index_list(messages)")}
+    if TRANSCRIPT_INDEXES.keys() <= present:
+        return
+
+    # A bulk import can win after the probe. Recheck under the same write
+    # transaction that covers every CREATE, not once per autocommitted index.
+    owns_transaction = not cursor.connection.in_transaction
+    if owns_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
+    try:
+        if cursor.execute(probe).fetchone() is None:
+            for statement in TRANSCRIPT_INDEX_SQL:
+                cursor.execute(statement)
+        if owns_transaction:
+            cursor.connection.commit()
+    except BaseException:
+        if owns_transaction:
+            cursor.connection.rollback()
+        raise
+
+
 def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
@@ -1113,9 +1139,7 @@ def _init_schema(holder: StoreHolder):
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
-    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None:
-        for statement in TRANSCRIPT_INDEX_SQL:
-            cursor.execute(statement)
+    _ensure_empty_transcript_indexes(cursor)
 
     # Heal NULL ``active`` rows on every startup: older reconciler builds added ``active``
     # without NOT NULL DEFAULT 1, so ``WHERE active = 1`` loaders hid whole histories. A

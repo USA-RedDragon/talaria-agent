@@ -454,10 +454,13 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # Optional access paths, never required by INDEXED BY. Each missing index scans
 # all messages under SQLite's only writer: build on an empty store or during
 # exclusive maintenance, not when a rolling successor opens a populated store.
-TRANSCRIPT_INDEX_SQL = (
-    "CREATE INDEX IF NOT EXISTS idx_messages_removed ON messages(session_id) WHERE active = 0 AND compacted = 0",
-    "CREATE INDEX IF NOT EXISTS idx_messages_live ON messages(session_id, id) WHERE active = 1",
-    "CREATE INDEX IF NOT EXISTS idx_messages_uid_copies ON messages(message_uid, session_id)",
+TRANSCRIPT_INDEXES = {
+    "idx_messages_removed": "messages(session_id) WHERE active = 0 AND compacted = 0",
+    "idx_messages_live": "messages(session_id, id) WHERE active = 1",
+    "idx_messages_uid_copies": "messages(message_uid, session_id)",
+}
+TRANSCRIPT_INDEX_SQL = tuple(
+    f"CREATE INDEX IF NOT EXISTS {name} ON {definition}" for name, definition in TRANSCRIPT_INDEXES.items()
 )
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
