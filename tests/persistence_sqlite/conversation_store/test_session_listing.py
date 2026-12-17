@@ -56,6 +56,19 @@ def media_root(tmp_path):
 class TestListSessionsRich:
     """Tests for enhanced session listing with preview and last_active."""
 
+    @pytest.mark.parametrize('branch', ['topic/🦊', b'legacy-branch'])
+    def test_picker_preserves_epoch_precision_and_legacy_cells(self, db, branch):
+        create_session(db, 'listed', 'cli')
+        stamp = 1700000000.1234567
+        db._execute_write(lambda conn: conn.execute(
+            'UPDATE sessions SET git_branch=?, started_at=?, last_activity_at=? WHERE id=?',
+            (branch, stamp, stamp, 'listed')))
+        [row] = list_sessions_rich(db, order_by_last_active=True, compact_rows=True,
+                                   with_preview=False, picker_columns=True)
+        assert row['started_at'] == row['last_active'] == stamp
+        assert row['git_branch'] == branch
+        assert '_effective_last_active' not in row and '_preview_raw' not in row
+
     def test_preview_from_first_user_message(self, db):
         create_session(db, "s1", "cli")
         append_message(db, "s1", "system", "You are a helpful assistant.")

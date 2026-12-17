@@ -995,6 +995,7 @@ class SQLiteSessionRepository:
                 include_hidden=query.include_hidden, include_subagents=query.include_subagents,
                 local_created_sources=_optional_list(query.local_created_sources), workspace_key=query.workspace_key,
                 with_preview=query.previews, row_memo=_row_memo(holder) if query.reuse_rows else None,
+                picker_columns=query.picker_columns,
             )
         if not query.reuse_rows:
             return tuple(_list_entry(holder, row, compact=compact_rows) for row in rows)

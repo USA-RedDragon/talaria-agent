@@ -528,6 +528,9 @@ class SessionQuery:
     #: True: an entry whose stored row is unchanged since an earlier listing of this store is that listing's
     #: entry object, so the caller must treat entries as read-only (their ``model_config`` dict included).
     reuse_rows: bool = False
+    #: Only the stored picker needs this projection: identity and legacy ownership, title, source, model,
+    #: start and activity times, end reason, count, branch and pin. Other record fields may be absent.
+    picker_columns: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -266,7 +266,7 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
     # and the picker reads its page's previews itself (``fill_picker_fields``).
     listing = SessionQuery(exclude_sources=(*_excluded_sources(), *never), exclude_ownerless_sources=ownerless,
                            order=SessionOrder.LAST_ACTIVE, include_hidden=include_hidden, workspace_key=workspace,
-                           search_text=query, previews=False, reuse_rows=True)
+                           search_text=query, previews=False, reuse_rows=True, picker_columns=True)
     seen, platforms = set(), {}
     memo = _verdict_memo(authority) if check is not None else None
     batch, start = first_batch, offset

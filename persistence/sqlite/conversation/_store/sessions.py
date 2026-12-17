@@ -1404,7 +1404,7 @@ def list_sessions_rich(
     include_pinned: bool = False, session_key: str | None = None, include_hidden: bool = False,
     include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
     workspace_key: str | None = None, with_preview: bool = True, row_memo: Any = None,
-    exclude_ownerless_sources: list[str] | None = None,
+    exclude_ownerless_sources: list[str] | None = None, picker_columns: bool = False,
 ) -> list[dict[str, Any]]:
     """List sessions with preview (``with_preview=False``: empty) and ``last_active`` in one query. ``order_by_last_active`` sorts
     by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
@@ -1438,8 +1438,14 @@ def list_sessions_rich(
     where_sql = _where_sql(where_clauses)
     # Shared projection head of the three list queries (whitespace is part of the SQL text).
     preview_col = _sql_preview_raw() if with_preview else "'' AS _preview_raw"
+    pack = picker_columns and compact_rows and not with_preview and not include_pinned
+    if pack:
+        from persistence.sqlite.conversation._store.session_list import PICKER_COLUMNS, picker_rows
+        columns = ", ".join(f"s.{name}" for name in PICKER_COLUMNS)
+    else:
+        columns = _compact_session_cols(holder.db_path.parent) if compact_rows else 's.*'
     select_head = (
-        f"SELECT {_compact_session_cols(holder.db_path.parent) if compact_rows else 's.*'}"
+        f"SELECT {columns}"
         + ("" if compact_rows else ", COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved")
         + f",\n                    {preview_col},\n                    "
     )
@@ -1521,11 +1527,17 @@ def list_sessions_rich(
         params.extend([limit, offset])
     # ``row_memo``: a ``_RowMemo`` that rebuilds only rows it has not seen with these exact values.
     sql_started, sql_cpu = time.perf_counter(), time.thread_time()
-    fetched = holder._read_all(query, params)
+    if pack:
+        fetched = holder._read_retrying_ioerr(
+            lambda conn: picker_rows(conn, query, params, (*PICKER_COLUMNS, "last_active")))
+    else:
+        fetched = holder._read_all(query, params)
     note_stage("sql", time.perf_counter() - sql_started)
     note_stage("sqlcpu", time.thread_time() - sql_cpu)
     note_count("rows", len(fetched))
-    sessions = [_list_row(row) if row_memo is None else row_memo.row(row, _list_row) for row in fetched]
+    # Packed rows already are dicts without preview or ordering columns. The entry memo still applies.
+    sessions = fetched if pack else [
+        _list_row(row) if row_memo is None else row_memo.row(row, _list_row) for row in fetched]
     # Pinned back-fill runs BEFORE compression projection so a back-filled root
     # projects to its tip like any other row. Do not inherit the archived
     # constraint: the sidebar lists with include_archived=False, and a pin

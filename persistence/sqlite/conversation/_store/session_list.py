@@ -2,10 +2,36 @@
 
 
 from __future__ import annotations
+import json
+import sqlite3
 from typing import Any
 from persistence.sqlite.conversation._store.compression import get_compression_chain
 from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
+
+
+# Keep the full route and origin for legacy checks, including on a projected compression root.
+PICKER_COLUMNS = ("id", "source", "user_id", "session_key", "chat_id", "origin_json", "profile_name",
+                  "title", "model", "started_at", "end_reason", "message_count", "git_branch", "pinned")
+
+
+def picker_rows(conn, query, params, columns):
+    """Read an ordered picker batch with one SQLite result row. Even fetchall releases the GIL at each
+    sqlite3_step: a competing Python thread can turn 1,500 steps into seconds. Only pack the picker projection,
+    not model configs or prompts. Column names and the inner SELECT are store constants, never request values.
+    """
+    # Older SQLite JSON renders REALs with only 15 significant digits, losing microseconds at epoch scale.
+    values = ", ".join(
+        f"CASE WHEN typeof({name}) = 'real' THEN json(printf('%!0.26g', {name})) ELSE {name} END"
+        if name in ("started_at", "last_active") else name for name in columns)
+    try:
+        packed = conn.execute(f"SELECT json_group_array(json_array({values})) FROM ({query})", params).fetchone()[0]
+        return [dict(zip(columns, row, strict=True)) for row in json.loads(packed)]
+    except sqlite3.OperationalError as exc:
+        if "JSON cannot hold BLOB values" not in str(exc):
+            raise
+        # Legacy BLOB cells cannot be JSON encoded. Preserve the driver's original types on these pages.
+        return [{name: row[name] for name in columns} for row in conn.execute(query, params)]
 
 
 def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: bool) -> list[dict[str, Any]]:

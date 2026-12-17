@@ -1,6 +1,7 @@
 """The stored session listing on a store shaped like a busy owner's: hundreds of local chats with large stored
 system prompts beside thousands of delegate rows. A page must not resolve prompt text per row, and its reads
 per row stay bounded (the hub polls it from every open page)."""
+import collections
 import contextlib
 import json
 import time
@@ -84,6 +85,47 @@ def test_a_page_reads_no_prompt_text_and_few_statements_per_row(busy, monkeypatc
     assert len(page['sessions']) == 100
     assert not [sql for sql in seen if 'system_prompts' in sql], 'a listing page resolved stored prompt text'
     assert len(seen) <= 100 * 10 + 20, f'{len(seen)} statements for 100 rows'
+
+
+def test_a_post_commit_page_crosses_sqlite_in_batches(busy, monkeypatch):
+    """Even one fetchall drops the GIL for each sqlite3_step. Count result rows, not statements or wall time."""
+    from gateway.session_listing import stored_picker_sessions
+    from tests.fixtures.storage_holder import raw_holder
+
+    authority, peer, ids = busy
+    first = stored_picker_sessions(authority, peer, limit=200, picker=True)
+    assert len(first['sessions']) == LOCAL
+    title = 'new 🦊 "title"\nwith punctuation, [null]'
+    raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute(
+        'UPDATE sessions SET title=? WHERE id=?', (title, ids[3])))
+    next(row for row in first['sessions'] if row['id'] == ids[3])['title'] = title
+    returned = collections.Counter()
+    original = holder_type()._read_ctx
+    active = set()
+
+    @contextlib.contextmanager
+    def counting(self, *args, **kwargs):
+        with original(self, *args, **kwargs) as conn:
+            if conn is None or conn in active:  # nested reads reuse the snapshot's connection
+                yield conn
+                return
+            factory = conn.row_factory
+
+            def counted(cursor, values):
+                returned[cursor.description[0][0][:50]] += 1
+                return factory(cursor, values) if factory else values
+
+            active.add(conn)
+            conn.row_factory = counted
+            try:
+                yield conn
+            finally:
+                conn.row_factory = factory
+                active.remove(conn)
+
+    monkeypatch.setattr(holder_type(), '_read_ctx', counting)
+    assert stored_picker_sessions(authority, peer, limit=200, picker=True) == first
+    assert sum(returned.values()) < 30, returned
 
 
 def test_a_page_by_ids_costs_a_few_statements_per_id(busy, monkeypatch):

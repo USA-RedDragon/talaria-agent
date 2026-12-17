@@ -318,18 +318,19 @@ def picker_session_facts(holder: StoreHolder, root_ids: Iterable[str], unlisted_
     """``(roots, unlisted, last replies)`` in one store checkout. *roots*: ``{id: {id, cwd, git_repo_root}}``.
     *unlisted*: ``{id: {id, git_branch, pinned, _preview_raw, last_active}}``. *last replies*: ``{segment: the
     last reply text or None}`` from each segment's newest assistant rows with text (at most 8)."""
+    from persistence.sqlite.conversation._store.session_list import picker_rows
     unlisted_ids, segment_ids = list(unlisted_ids), set(segment_ids)
     memo = _message_reads(holder)
     with holder._read_ctx() as conn:
-        roots = {row["id"]: dict(row) for row in conn.execute(
+        roots = {row["id"]: row for row in picker_rows(conn,
             "SELECT id, cwd, git_repo_root FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-            (_ids(root_ids),)).fetchall()}
+            (_ids(root_ids),), ("id", "cwd", "git_repo_root"))}
         # Read before the messages, on the same connection: a revision vouches only for what it saw.
         revisions = _listing_revisions(conn, set(unlisted_ids) | segment_ids)
-        unlisted = {row["id"]: dict(row) for row in conn.execute(
+        unlisted = {row["id"]: row for row in picker_rows(conn,
             f"SELECT s.id, s.git_branch, s.pinned, {_sql_session_last_active('s')} "
             "AS last_active FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))",
-            (_ids(unlisted_ids),)).fetchall()} if unlisted_ids else {}
+            (_ids(unlisted_ids),), ("id", "git_branch", "pinned", "last_active"))} if unlisted_ids else {}
         previews = {sid: memo.get(('preview', sid, revisions[sid])) if revisions is not None else None
                     for sid in unlisted}
         unread = [sid for sid, preview in previews.items() if preview is None]
