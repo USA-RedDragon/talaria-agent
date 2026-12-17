@@ -143,23 +143,32 @@ def _lineage_window(store, target, latest, after, count, lineage):
     resume shows it), keyed by first durable id. The page starts next to the row the cursor names,
     wherever a compaction since moved it. The last part is the rows before the window."""
     generations = store.messages.display_generations(target, lineage)
-    rows = [paged.message.as_openai_message() for paged in generations]
-    keys = [(int(paged.durable_id),) * 2 for paged in generations]
-    durable = [key[1] for key in keys]
+    durable = [int(paged.durable_id) for paged in generations]
     exact = None if after is None else next((index for index, key in enumerate(durable) if key == after[1]), None)
     inclusive = int(after is not None and len(after) > 2)
     if exact is not None:
         exact += inclusive if latest else -inclusive
     if latest:
-        end = len(keys) if after is None else exact if exact is not None else next(
-            (index for index, key in enumerate(durable) if key >= after[1]), len(keys))
+        end = len(durable) if after is None else exact if exact is not None else next(
+            (index for index, key in enumerate(durable) if key >= after[1]), len(durable))
         start = max(0, end - count)
-        window = keys[start:end]
-        return rows[start:end], window, start > 0, window[0] if window else None, rows[:start]
-    start = 0 if after is None else exact + 1 if exact is not None else next(
-        (index for index, key in enumerate(durable) if key > after[1]), len(keys))
-    window = keys[start:start + count]
-    return rows[start:start + count], window, start + count < len(rows), window[-1] if window else None, rows[:start]
+    else:
+        start = 0 if after is None else exact + 1 if exact is not None else next(
+            (index for index, key in enumerate(durable) if key > after[1]), len(durable))
+        end = start + count
+    rows = [paged.message.as_openai_message() for paged in generations[start:end]]
+    window = [(key, key) for key in durable[start:end]]
+    edge = window[0 if latest else -1] if window else None
+    return rows, window, start > 0 if latest else end < len(durable), edge, generations[:start]
+
+
+def _earlier_occurrences(store, prior, lineage, candidates):
+    # A handoff is held only by its own row or by a later copy with the same uid. For a legacy
+    # uid-less occurrence, check every uid-less row (the occurrence key then uses content alone).
+    uids = {message.get('message_uid') or None for message in candidates}
+    ids = [paged.message.row_id for paged in prior if (paged.message.message_uid or None) in uids
+           and type(paged.message.row_id) is int]
+    return shown_occurrences(message for messages in handoff_rows(store, ids, lineage).values() for message in messages)
 
 
 def _segment_window(store, segment, latest, after, count):
@@ -220,9 +229,7 @@ def _window(store, target, latest, after, count, lineage, whole=None):
         whole = _whole_lineage(store, target, lineage)
     if whole:
         *window, prior = _lineage_window(store, target, latest, after, count, lineage)
-        ids = [row['_row_id'] for row in prior if type(row.get('_row_id')) is int]
-        return (*window, lineage, lambda candidates: shown_occurrences(
-            message for messages in handoff_rows(store, ids, lineage).values() for message in messages))
+        return (*window, lineage, lambda candidates: _earlier_occurrences(store, prior, lineage, candidates))
     *window, start = _segment_window(store, target, latest, after, count)
     return (*window, [target], lambda candidates: set() if start is None else shown_occurrences(
         row.as_wire_row() for row in store.messages.transcript_handoffs_shown_before(

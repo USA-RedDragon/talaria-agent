@@ -48,6 +48,109 @@ def _resume_count(db, session_id, *, tip_only=False):
 # get_messages pagination (salvage follow-up for #60347)
 # =========================================================================
 
+@pytest.mark.parametrize("view", ["window", "whole", "live", "tail"])
+def test_resume_batches_sqlite_rows_without_losing_replay_data(db, view):
+    """Each row sqlite3 returns drops and reacquires the GIL. A busy sibling can take milliseconds
+    each time. Count those crossings, not wall time, and compare with a native SQLite read."""
+    from persistence.sqlite.conversation._store.display_window import read_display_window
+    from persistence.sqlite.conversation._store.messages import _rows_to_conversation
+    from session_rules.authorship import typed
+
+    create_session(db, session_id="s", source="cli")
+    append_messages_batch(db, "s", [dict(role="user" if i % 2 == 0 else "assistant",
+        content=f"{i} \x00 🪶", timestamp=1784331111.4444447 + i,
+        display_metadata={"authorship": typed()}, api_content='["verbatim"]') for i in range(600)])
+    with db.transcript_read_snapshot():
+        conn = db._pinned_read_conn()
+        native = conn.execute("SELECT * FROM messages WHERE session_id = 's' ORDER BY id").fetchall()
+        factory, crossings = conn.row_factory, []
+
+        def count(cursor, values):
+            crossings.append(1)
+            return factory(cursor, values)
+
+        conn.row_factory = count
+        try:
+            if view == "window":
+                actual, exact = read_display_window(db, "s", newest_bytes=16000)
+                assert exact is not None and 100 < len(actual) < len(native)
+            elif view == "tail":
+                from persistence.sqlite.conversation._store.display_window import read_live_tail
+                actual, complete, archive, _ = read_live_tail(db, "s", max_rows=320, max_bytes=None)
+                assert not complete and not archive and 320 <= len(actual) < len(native)
+            else:
+                actual = get_messages_as_conversation(db, "s", include_ancestors=view == "whole",
+                                                      include_compacted=view == "whole", include_row_ids=True)
+                assert len(actual) == len(native)
+        finally:
+            conn.row_factory = factory
+    expected = _rows_to_conversation(db, native, session_id="s", include_ancestors=True,
+                                     repair_alternation=False, include_row_ids=True)
+    assert actual == expected[-len(actual):]
+    assert len(crossings) < 50, len(crossings)
+
+
+def test_resume_does_not_require_a_whole_batch_to_fit_in_one_sqlite_value(db):
+    import sqlite3
+
+    create_session(db, session_id="s", source="cli")
+    # Each row fits SQLite's value limit; aggregating the opaque API sidecars would exceed it.
+    sidecar = "x" * 100_000
+    append_messages_batch(db, "s", [{"role": "assistant", "content": str(i), "api_content": sidecar}
+                                   for i in range(20)])
+    with db.transcript_read_snapshot():
+        conn = db._pinned_read_conn()
+        previous = conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 500_000)
+        try:
+            rows = get_messages_as_conversation(db, "s", include_compacted=True, include_row_ids=True)
+        finally:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous)
+    assert len(rows) == 20 and all(row["api_content"] == sidecar for row in rows)
+
+
+def test_compaction_copies_do_not_require_one_sqlite_handoff_per_removed_row(db):
+    create_session(db, session_id="s", source="cli")
+    append_messages_batch(db, "s", [{"role": "assistant", "content": f"removed {i}"} for i in range(300)])
+    db._execute_write(lambda conn: conn.execute("UPDATE messages SET active = 0 WHERE session_id = 's'"))
+    append_message(db, "s", "assistant", "kept")
+    with db.transcript_read_snapshot():
+        conn = db._pinned_read_conn()
+        factory, crossings = conn.row_factory, []
+
+        def count(cursor, values):
+            crossings.append(1)
+            return factory(cursor, values)
+
+        conn.row_factory = count
+        try:
+            actual = get_messages_as_conversation(db, "s", include_compacted=True, include_row_ids=True)
+        finally:
+            conn.row_factory = factory
+    assert [row["content"] for row in actual] == ["kept"]
+    assert len(crossings) < 15, len(crossings)
+
+
+def test_a_small_resume_window_does_not_walk_the_compaction_archive(db):
+    from persistence.sqlite.conversation._store.display_window import read_display_window
+
+    create_session(db, session_id="s", source="cli")
+    append_messages_batch(db, "s", [{"role": "assistant", "content": f"old {i}"} for i in range(3000)])
+    archive_and_compact(db, "s", [{"role": "assistant", "content": "summary"}])
+    append_messages_batch(db, "s", [{"role": "user", "content": f"latest {i}"} for i in range(6)])
+    steps = [0]
+    with db.transcript_read_snapshot():
+        conn = db._pinned_read_conn()
+        conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 1000)
+        try:
+            rows, exact = read_display_window(db, "s", newest_bytes=12)
+            live = get_messages_as_conversation(db, "s", include_row_ids=True)
+        finally:
+            conn.set_progress_handler(None, 0)
+    assert exact is not None and rows[-1] == live[-1] and len(live) == 7
+    # Scanning past every archived row to find live rows or removed identities costs >15k steps each.
+    assert steps[0] < 10, steps
+
+
 class TestGetMessagesPagination:
     """get_messages(limit=, offset=) pages in insertion order; the default
     (limit=None) returns the full transcript unchanged."""

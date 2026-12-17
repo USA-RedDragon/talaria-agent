@@ -21,6 +21,7 @@ from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.display_batches import PAGE_COLUMNS, REMOVED_COLUMNS, display_rows_by_id
 from persistence.sqlite.conversation._store.identity import (
     _absorbed_uids_json, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
     _tool_call_uids_json, _uid_list,
@@ -1366,19 +1367,19 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
 
 
 def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = None,
-                            offset: int = 0, latest: bool = False, after: Optional[int] = None):
+                            offset: int = 0, latest: bool = False, after: Optional[int] = None,
+                            replay_page: bool = False):
     """One display-history projection for normal reads and transactional verification. *after*: keyset
     paging past that ``display_order`` (before it when *latest*)."""
     direction = "DESC" if latest else "ASC"
     keyset = "" if after is None else f" AND display_order {'<' if latest else '>'} {int(after)}"
-    return conn.execute(
-        f"""WITH page AS (
+    sql = f"""WITH page AS (
                    SELECT display_order FROM messages
                    WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
                    GROUP BY display_order ORDER BY display_order {direction}
                    LIMIT ? OFFSET ?
                )
-               SELECT chosen.* FROM page
+               SELECT chosen.{"id" if replay_page else "*"} FROM page
                JOIN messages AS chosen ON chosen.id = (
                    SELECT candidate.id FROM messages AS candidate
                    WHERE candidate.session_id = ?
@@ -1386,9 +1387,11 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
                      AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("candidate")}
                    ORDER BY candidate.active DESC, candidate.id DESC LIMIT 1
                )
-               ORDER BY page.display_order ASC""",
-        (session_id, -1 if limit is None else limit, offset, session_id),
-    ).fetchall()
+               ORDER BY page.display_order ASC"""
+    params = (session_id, -1 if limit is None else limit, offset, session_id)
+    if replay_page:
+        return display_rows_by_id(conn, sql, params, columns=PAGE_COLUMNS)
+    return conn.execute(sql, params).fetchall()
 
 
 def display_message_count(holder: StoreHolder, session_id: str) -> int:
@@ -1546,22 +1549,25 @@ def resolve_resume_session_id(holder: StoreHolder, session_id: str) -> str:
 
 
 def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active_clause: str, *, with_session_id: bool,
-                             with_compacted: bool = False):
+                             with_compacted: bool = False, batch_live: bool = False):
     """``_CONVERSATION_ROW_COLUMNS`` rows for *session_ids* ORDER BY id (timestamps are not monotonic
     and would break tool-call adjacency). ``with_compacted``: the display set (``active_clause`` is
     ignored) with the ``compacted`` column, plus the removed rows' identities for ``drop_removed``."""
-    sql = (f"SELECT {'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
-           f"{_CONVERSATION_ROW_COLUMNS} "
-           f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
-           f"{_DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause} ORDER BY id")
-    return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
+    source = f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
+    if with_compacted or batch_live:
+        ids_sql = f"SELECT id {source}{_DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause}"
+
+        def read(conn):
+            if batch_live:
+                return display_rows_by_id(conn, ids_sql, tuple(session_ids), columns=_CONVERSATION_ROW_COLUMNS)
+            rows = display_rows_by_id(conn, ids_sql, tuple(session_ids))
+            return _with_removed_identities(holder, rows, session_ids, conn)
+        return _in_one_read(holder, read)
+    sql = f"SELECT {'session_id, ' if with_session_id else ''}{_CONVERSATION_ROW_COLUMNS} {source}{active_clause} ORDER BY id"
+    return holder._read_all(sql, tuple(session_ids))
 
 
-_REMOVED_IDENTITIES_SQL = (
-    "SELECT session_id, id, role, timestamp, tool_call_id, tool_calls, tool_name, display_kind, display_metadata, "
-    "message_uid, absorbed_message_uids, display_identity, active, compacted, "
-    "CASE WHEN display_identity IS NULL THEN content END AS content "
-    "FROM messages WHERE session_id IN ({ids}) AND active = 0 AND compacted = 0 ORDER BY id")
+_REMOVED_SOURCE = "FROM messages WHERE session_id IN ({ids}) AND active = 0 AND compacted = 0"
 
 
 def _with_removed_identities(holder: StoreHolder, rows, session_ids: list[str], conn=None) -> list[Any]:
@@ -1570,8 +1576,11 @@ def _with_removed_identities(holder: StoreHolder, rows, session_ids: list[str], 
     to show: no body (a legacy row without a stored display identity keeps its content for the key).
     *conn*: read on the caller's transaction, else on a read of its own (*holder* is a store holder or a
     worker's compression view)."""
-    sql = _REMOVED_IDENTITIES_SQL.format(ids=_placeholders(session_ids))
-    removed = conn.execute(sql, tuple(session_ids)).fetchall() if conn is not None else holder._read_all(sql, tuple(session_ids))
+    source = _REMOVED_SOURCE.format(ids=_placeholders(session_ids))
+    if conn is None:
+        removed = holder._read_all(f"SELECT {REMOVED_COLUMNS} {source}", tuple(session_ids))
+    else:
+        removed = display_rows_by_id(conn, f"SELECT id {source}", tuple(session_ids), columns=REMOVED_COLUMNS)
     return sorted([*rows, *removed], key=lambda row: row["id"]) if removed else list(rows)
 
 
@@ -1596,7 +1605,8 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
     display = include_compacted and not include_inactive  # removed rows too: see drop_removed
     rows = _fetch_conversation_rows(holder,
         _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id],
-        _active_clause(include_inactive, include_compacted), with_session_id=False, with_compacted=display)
+        _active_clause(include_inactive, include_compacted), with_session_id=False, with_compacted=display,
+        batch_live=include_row_ids and not (include_compacted or include_inactive or include_ancestors or repair_alternation))
     if include_compacted:
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,

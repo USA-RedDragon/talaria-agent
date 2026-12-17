@@ -18,10 +18,12 @@ read whole (``exact_from`` None).
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.core import _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.display_batches import DISPLAY_COLUMNS, display_rows_by_id
 from persistence.sqlite.conversation._store.messages import (
     _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
     get_messages_as_conversation,
@@ -34,20 +36,21 @@ from persistence.sqlite.conversation._store.sql_common import _in_one_read, _pla
 # never more than its projection's JSON, so slots that hold the bytes asked for hold at least that much JSON. Read lazily on the slot index: the
 # caller stops at the slot it needs, and older rows are never read.
 _SLOTS_SQL = (
+    "SELECT json_group_array(json_array(display_order, user_slot, size)) FROM ("
     "SELECT display_order, MAX(role = 'user') AS user_slot, MAX("
     "COALESCE(length(content), 0) + COALESCE(length(tool_calls), 0) + COALESCE(length(reasoning), 0)"
     " + COALESCE(length(reasoning_content), 0) + COALESCE(length(reasoning_details), 0)"
     " + COALESCE(length(display_metadata), 0)) AS size"
     " FROM messages"
     " WHERE session_id = ? AND (active = 1 OR compacted = 1)"
-    " GROUP BY display_order ORDER BY display_order DESC")
+    "{before} GROUP BY display_order ORDER BY display_order DESC LIMIT ?)")
+_SLOT_BATCH = 128
 
-_WINDOW_COLUMNS = f"session_id, compacted, display_order, {_CONVERSATION_ROW_COLUMNS}"
-_WINDOW_ROWS_SQL = (f"SELECT {_WINDOW_COLUMNS} FROM messages WHERE session_id = ?"
-                    f"{_DISPLAY_ACTIVE_CLAUSE} AND display_order >= ? ORDER BY id")
+_WINDOW_IDS_SQL = ("SELECT id FROM messages WHERE session_id = ?"
+                   f"{_DISPLAY_ACTIVE_CLAUSE} AND display_order >= ? ORDER BY id")
 # The archived originals a window's tool copies may yield to (``later_tool_copy_ids``): same uid and
 # timestamp, an older slot. Found by timestamp on idx_messages_session_active, the uid checked in Python.
-_TOOL_ORIGINALS_SQL = (f"SELECT {_WINDOW_COLUMNS} FROM messages WHERE session_id = ? AND active = 0"
+_TOOL_ORIGINALS_SQL = (f"SELECT {DISPLAY_COLUMNS} FROM messages WHERE session_id = ? AND active = 0"
                        " AND timestamp IN ({stamps}) AND role = 'tool' AND compacted = 1 AND display_order < ?")
 _STAMPS_PER_READ = 900  # bound as REALs (exact), under SQLite's variable ceiling
 
@@ -56,8 +59,11 @@ def _window_slots(conn, session_id: str, newest_bytes: int) -> Optional[tuple[in
     """``(first slot read, first exact slot)``: the user slot one whole turn before the user slot at or past
     which the slots newest first hold *newest_bytes*. None when the slots run out first (read it whole)."""
     held, exact = 0, None
-    slots = conn.execute(_SLOTS_SQL, (session_id,))
-    try:
+    before = None
+    while True:
+        sql = _SLOTS_SQL.format(before="" if before is None else " AND display_order < ?")
+        params = (session_id, _SLOT_BATCH) if before is None else (session_id, before, _SLOT_BATCH)
+        slots = json.loads(conn.execute(sql, params).fetchone()[0])
         for slot, user_slot, size in slots:
             if exact is None:
                 held += int(size or 0)
@@ -65,9 +71,9 @@ def _window_slots(conn, session_id: str, newest_bytes: int) -> Optional[tuple[in
                     exact = int(slot)
             elif user_slot:
                 return int(slot), exact
-    finally:
-        slots.close()
-    return None
+        if len(slots) < _SLOT_BATCH:
+            return None
+        before = slots[-1][0]
 
 
 def read_display_window(holder: StoreHolder, session_id: str, newest_bytes: int) -> tuple[list[dict[str, Any]], Optional[int]]:
@@ -90,7 +96,7 @@ def read_display_window(holder: StoreHolder, session_id: str, newest_bytes: int)
         if slots is None:
             return None
         start, exact = slots
-        rows = conn.execute(_WINDOW_ROWS_SQL, (session_id, start)).fetchall()
+        rows = display_rows_by_id(conn, _WINDOW_IDS_SQL, (session_id, start))
         tools = sorted({row["timestamp"] for row in rows if row["role"] == "tool" and row["message_uid"]
                         and row["timestamp"] is not None})
         uids = {row["message_uid"] for row in rows if row["role"] == "tool" and row["message_uid"]}
@@ -134,8 +140,7 @@ _ROW_JSON_FLOOR = 60
 _STORED_SIZE = ("COALESCE(length(content), 0) + COALESCE(length(tool_calls), 0) + COALESCE(length(reasoning), 0)"
                 " + COALESCE(length(reasoning_content), 0) + COALESCE(length(reasoning_details), 0)"
                 " + COALESCE(length(display_metadata), 0)")
-_TAIL_ROWS_SQL = (f"SELECT {_CONVERSATION_ROW_COLUMNS}, {_STORED_SIZE} + {_ROW_JSON_FLOOR} AS stored_size"
-                  " FROM messages WHERE session_id = ? AND active = 1 AND id < ? ORDER BY id DESC LIMIT ?")
+_TAIL_IDS_SQL = "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id < ? ORDER BY id DESC LIMIT ?"
 _OLDER_SIZES_SQL = (f"SELECT COALESCE(SUM(size), 0), COUNT(*), COALESCE(MIN(id), 0) FROM (SELECT id, {_STORED_SIZE}"
                     f" + {_ROW_JSON_FLOOR} AS size FROM messages WHERE session_id = ? AND active = 1 AND id < ?"
                     " ORDER BY id DESC LIMIT 5000)")
@@ -164,13 +169,14 @@ def read_live_tail(holder: StoreHolder, session_id: str, max_rows: Optional[int]
         while True:
             # Never more rows than the row bound still needs (the byte bound may ask for more: next chunk).
             want = _TAIL_CHUNK if max_rows is None else max(1, min(_TAIL_CHUNK, max_rows + _TAIL_MARGIN - len(rows)))
-            chunk = conn.execute(_TAIL_ROWS_SQL, (session_id, before, want)).fetchall()
-            rows.extend(chunk)
+            chunk = display_rows_by_id(conn, _TAIL_IDS_SQL, (session_id, before, want),
+                                       columns=_CONVERSATION_ROW_COLUMNS, size_sql=f"{_STORED_SIZE} + {_ROW_JSON_FLOOR}")
+            rows.extend(reversed(chunk))
             state["total"] += sum(int(row["stored_size"]) for row in chunk)
             if len(chunk) < want:
                 return True
             state["held"] += sum(int(row["stored_size"]) for row in chunk)
-            before = chunk[-1]["id"]
+            before = chunk[0]["id"]
             enough_rows = max_rows is not None and len(rows) >= max_rows + _TAIL_MARGIN
             enough_bytes = max_bytes is not None and state["held"] >= max_bytes + _TAIL_MARGIN_BYTES
             if enough_rows or enough_bytes:

@@ -42,6 +42,63 @@ def _steps(store, fn):
             conn.set_progress_handler(None, 0)
 
 
+def test_a_transcript_page_batches_rows_and_handoff_checks(tmp_path):
+    from persistence.conversation.messages import NewMessage
+
+    store = _open(tmp_path)
+    holder = raw_holder(store)
+    try:
+        seed_session(store, 's', 'cli')
+        store.messages.append_batch('s', [NewMessage(role='assistant', content=f'answer {i}') for i in range(300)])
+        with store.messages.read_snapshot():
+            conn = holder._pinned_read_conn()
+            factory, crossings = conn.row_factory, []
+
+            def count(cursor, values):
+                crossings.append(1)
+                return factory(cursor, values)
+
+            conn.row_factory = count
+            try:
+                page = store.messages.transcript_segment_page('s', latest=True, after=None, count=200)
+                ids = [row.message.row_id for row in page.messages]
+                assert store.messages.transcript_handoff_rows(ids, ['s']) == {}
+            finally:
+                conn.row_factory = factory
+        assert [row.message.content for row in page.messages] == [f'answer {i}' for i in range(100, 300)]
+        # Every sqlite3 result row hands the GIL to a competing worker. Neither the body read nor the
+        # handoff check should hand it off once per shown row.
+        assert len(crossings) < 20, len(crossings)
+    finally:
+        store.close()
+
+
+def test_one_page_checks_handoffs_without_scanning_the_archive(tmp_path):
+    from persistence.conversation.messages import NewMessage
+    from persistence.sqlite.conversation._store.stored_reads import transcript_handoffs_shown_before
+
+    store = _open(tmp_path)
+    holder = raw_holder(store)
+    try:
+        seed_session(store, 's', 'cli')
+        store.messages.append_batch('s', [NewMessage.from_live({'role': 'assistant', 'content': f'answer {i}'})
+                                          for i in range(3000)])
+        store.messages.compact('s', [NewMessage.from_live({'role': 'assistant', 'content': SUMMARY_PREFIX + ' old'})])
+        row = holder._read_one("SELECT id, message_uid FROM messages WHERE session_id = 's' AND active = 1")
+        shown = _append(store, 's', 'assistant', 'unwrapped')
+        holder._execute_write(lambda conn: conn.execute('UPDATE messages SET message_uid = ? WHERE id = ?',
+                                                        (row['message_uid'], shown)))
+        found, copies = _steps(store, lambda: transcript_handoff_rows(holder, [shown], ['s']))
+        assert [message['id'] for message in found[shown]] == [row['id']]
+        prior, earlier = _steps(store, lambda: transcript_handoffs_shown_before(
+            holder, 's', shown, [(row['message_uid'], found[shown][0]['content'])]))
+        assert [message['id'] for message in prior] == [row['id']]
+        # Each lookup costs <1k VM steps by uid, tens of thousands walking all inactive rows.
+        assert max(copies, earlier) < 5, (copies, earlier)
+    finally:
+        store.close()
+
+
 def test_the_handoff_lookup_for_every_row_of_a_long_segment_stays_linear(tmp_path):
     store = _open(tmp_path)
     holder = raw_holder(store)

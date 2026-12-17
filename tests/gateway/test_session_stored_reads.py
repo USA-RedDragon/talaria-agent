@@ -262,6 +262,29 @@ def _legacy_owner(tmp_path, monkeypatch):
     return store, db, runner
 
 
+def test_a_rotated_page_does_not_reread_unrelated_prior_rows_for_handoffs(tmp_path, monkeypatch):
+    from gateway import session_stored_reads as reads
+
+    store, db, _ = _legacy_owner(tmp_path, monkeypatch)
+    try:
+        db.messages.append_batch('tui-tip', [NewMessage(role='assistant', content=f'old {i}')
+                                             for i in range(reads._TOOL_RUN + 100)])
+        _append(db, 'tui-tip', 'user', _summary('latest handoff', 42))
+        requested = []
+        real = reads.handoff_rows
+
+        def capture(store, ids, lineage):
+            requested.extend(ids)
+            return real(store, ids, lineage)
+
+        monkeypatch.setattr(reads, 'handoff_rows', capture)
+        rows, _, _ = reads.read_page(db, 'tui-tip', 'latest', None, 2, profile_home=tmp_path)
+        assert any(row['row_kind'] == 'compaction' and row['text'] == 'latest handoff' for row in rows)
+        assert requested == []  # no earlier row has this handoff's uid
+    finally:
+        store.close_all_db_handles()
+
+
 def _native(authority, tmp_path, user):
     from gateway.session_controls import AuthorityConnection
     return AuthorityConnection(authority, object(), {'provider': 'local', 'user_id': user,
