@@ -265,6 +265,48 @@ async def test_admission_reserved_on_the_old_route_commits_on_the_fresh_session(
 
 
 @pytest.mark.asyncio
+async def test_preflight_timeout_keeps_the_existing_conversation(native):
+    from agent.conversation_loop import _preflight_timeout_result
+
+    runner = native.runner
+    _, receipt = await _admit(native, "A")
+    route = native.authority.sessions[receipt.ref.session_id].route
+    entry = runner.session_store.lookup_by_session_key(route)
+    result = _preflight_timeout_result(SimpleNamespace(), TimeoutError("retry compression"), [])
+    response, kept = await runner._hmwa_compression_exhaustion_reset(
+        result, result["final_response"], entry, route, native.source)
+    assert runner.session_store.lookup_by_session_key(route).session_id == receipt.ref.session_id
+    assert kept.session_id == receipt.ref.session_id
+    assert response == result["final_response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authority_cwd_in_tmp")
+async def test_local_chat_keeps_history_on_preflight_timeout(native, tmp_path):
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_local import create_local_session
+    from tests.fixtures.storage_seed import seed_messages
+
+    runner, owner = native.runner, native.authority
+    connection = AuthorityConnection(owner, object(), {"user_id": "owner"})
+    try:
+        ref = create_local_session(owner, connection.actor, {
+            "request_id": "create", "source": "cli", "cwd": str(tmp_path), "model": "fixture", "toolsets": []})
+        live = owner.sessions[ref.session_id]
+        seed_messages(owner.persistence, ref.session_id, {"role": "user", "content": "earlier"})
+        entry = runner.session_store.lookup_by_session_key(live.route)
+        result = {"failed": True, "compression_exhausted": True, "turn_exit_reason": "context_compression_timeout"}
+        await runner._hmwa_compression_exhaustion_reset(result, "timeout", entry, live.route, live.source)
+        assert runner.session_store.lookup_by_session_key(live.route).session_id == ref.session_id
+        resumed = await connection.dispatch({"id": 1, "method": "session.resume",
+                                             "params": {"session_id": ref.session_id}})
+        assert "result" in resumed, resumed
+        assert resumed["result"]["messages"][-1]["content"] == "earlier"
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
 async def test_exhaustion_reset_keeps_the_adapter_queue_for_the_fresh_session(native):
     """A /queue chain deferred behind the exhausted turn (head in the adapter slot, rest in the
     overflow) survives the reset's conversation-scope clear, in order, for the post-handler drain."""

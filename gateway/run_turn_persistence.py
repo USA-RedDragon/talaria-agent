@@ -413,6 +413,8 @@ class GatewayTurnPersistenceMixin:
         # When compression is exhausted, the session is permanently too large to process. (#9893) Never wipe
         # the session for that — retry-next-message semantics apply (#69870 lock-skip consumer; salvaged
         # from #49874).
+        if agent_result.get("turn_exit_reason") == "context_compression_timeout":
+            return response, session_entry
         if agent_result.get("compression_deferred"):
             logger.info(
                 "Compression deferred for session %s — the compression "
