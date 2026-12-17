@@ -286,13 +286,14 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
                                                  [entry.session.session_id for entry in rows])
             judge = (marks, memo, check, rule)
             note_stage('marks', time.perf_counter() - listed)
+        live_facts = _live_facts(authority, store, (entry.session.chat_id for entry in rows))
         for entry in rows:
             offset += 1
             if walk is not None:
                 walk['consumed'] = offset - start
             last = short and offset == end
             offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge,
-                               platforms)
+                               platforms, live_facts=live_facts)
             if offered is not None:
                 yield *offered, offset, last
         if short:
@@ -305,16 +306,21 @@ def _asked_candidates(authority, actor, store, session_ids, rule=None):
     own_profile = _own_profile(store)
     rule = owner_rule() if rule is None else rule
     seen = set()
-    for sid in dict.fromkeys(session_ids):
-        row = store.sessions.get(sid, compact=True)
-        if row is None:
-            continue
-        offered = _offered(authority, actor, store, row, None, own_profile, rule, seen)
+    rows = [row for sid in dict.fromkeys(session_ids) if (row := store.sessions.get(sid, compact=True)) is not None]
+    live_facts = _live_facts(authority, store, (row.chat_id for row in rows))
+    for row in rows:
+        offered = _offered(authority, actor, store, row, None, own_profile, rule, seen, live_facts=live_facts)
         if offered is not None:
             yield *offered, 0, False
 
 
-def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None):
+def _live_facts(authority, store, owners):
+    from gateway.session_live_listing import _store_facts
+    ids = list(dict.fromkeys(owner for owner in owners if owner and owner in authority.sessions))
+    return _store_facts(store, ids) if ids else ({}, {})
+
+
+def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None, *, live_facts):
     """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
     *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read.
     *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``.
@@ -362,7 +368,7 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             seen.add(root)
             return _picker_row(root, row, tip, root), (root, sid, entry)
         return None
-    closed = _closed_local_session(authority, actor, row, tip)
+    closed = _closed_local_session(authority, actor, row, tip, live_facts)
     if closed is not None:
         if closed['id'] in seen:
             return None
@@ -635,23 +641,24 @@ def _judged_by_its_marks(store, sid, has_receipt):
     return (receipt.entry or {}).get('session_id') == sid and tuple(receipt.lineage) == (sid,)
 
 
-def _closed_local_session(authority, actor, row, tip):
+def _closed_local_session(authority, actor, row, tip, live_facts):
     """A canonical local session (created here, or adopted from main) its last viewer closed: main's
     picker listed it as resumable. None for anything else, including a session another principal owns."""
-    from gateway.session_contract import SessionRef
-    from gateway.session_local_close import closed_and_unviewed
+    from gateway.session_live_listing import _execution_state, _masked_pending, _readable
+    from gateway.session_local_close import closed_idle_unviewed
     owner = tip.chat_id
     live = authority.sessions.get(owner) if owner else None
     if live is None:
         if not owner or not _stored_closed(authority, actor, owner):
             return None
     else:
-        try:
-            handle = authority._handle(SessionRef(authority.profile_id, owner))
-            authority.authorize(actor, handle.ref, 'session:read')
-        except AuthorityRefusal:
+        rows, pending = live_facts
+        if owner not in rows:
+            rows, pending = _live_facts(authority, authority_persistence(authority), [owner])
+        if owner not in rows or not _readable(authority, actor, owner) or authority.sessions.get(owner) is not live:
             return None
-        if not closed_and_unviewed(authority, owner, handle):
+        state = _execution_state(_masked_pending(live, pending.get(owner, [])))
+        if not closed_idle_unviewed(live, state, rows[owner]['target_ended_at']):
             return None
     return {'id': owner, 'session_id': owner, 'resolved_id': owner, 'title': tip.title or row.title or '',
             'source': tip.source, 'started_at': row.started_at,

@@ -40,7 +40,7 @@ def busy(tmp_path, monkeypatch):
         ref = create_local_session(authority, actor, {'request_id': f'chat-{i}', 'source': 'gui', 'cwd': str(tmp_path),
                                                       'model': 'frozen', 'toolsets': []})
         db.sessions.update_system_prompt(ref.session_id, PROMPT + str(i))
-        authority.sessions.pop(ref.session_id)
+        authority.__dict__.setdefault("_test_live", {})[ref.session_id] = authority.sessions.pop(ref.session_id)
         ids.append(ref.session_id)
     for i in range(SUBAGENTS):
         seed_session(db, f'sub-{i}', 'subagent', parent_session_id=ids[i % len(ids)],
@@ -74,6 +74,26 @@ def _statements(monkeypatch):
     monkeypatch.setattr(holder_type(), '_read_ctx', traced)
     yield seen
     monkeypatch.undo()
+
+
+def test_live_owners_in_stored_pages_are_checked_in_bulk(busy, monkeypatch):
+    from gateway.session_listing import stored_picker_sessions
+    authority, peer, ids = busy
+    authority.sessions.update(authority._test_live)
+    for sid in ids:
+        authority.persistence.sessions.end(sid, 'tui_close')
+    authority.sessions[ids[0]].subscribers['viewer'] = object()
+    authority.sessions[ids[1]].settling['masked'] = {'status': 'started', 'admission_id': 'masked', 'seq': 1}
+    foreign = SessionActor('someone-else', authority.profile_id, _CAPS, 'foreign')
+    authority._native_legacy_transports[foreign.transport_id] = foreign
+    with _statements(monkeypatch) as seen:
+        actual = _listed(authority, peer)
+    assert actual == set(ids[2:])
+    assert not _listed(authority, foreign)
+    assert not any('system_prompts' in sql for sql in seen)
+    assert len(seen) < 30
+    page = stored_picker_sessions(authority, peer, limit=10, session_ids=ids[:5])
+    assert [r['id'] for r in page['sessions']] == ids[2:5]
 
 
 def test_a_page_reads_no_prompt_text_and_few_statements_per_row(busy, monkeypatch):
@@ -241,9 +261,9 @@ def test_a_judged_row_is_judged_again_once_it_goes_live(busy, monkeypatch):
     judged = []
     original = session_listing._closed_local_session
 
-    def spy(authority_, actor, row, tip):
+    def spy(authority_, actor, row, tip, live_facts):
         judged.append(row.session_id)
-        return original(authority_, actor, row, tip)
+        return original(authority_, actor, row, tip, live_facts)
     monkeypatch.setattr(session_listing, '_closed_local_session', spy)
     monkeypatch.setitem(authority.sessions, ids[5], object())  # a live handle: the live branch judges it
     with contextlib.suppress(Exception):
