@@ -651,7 +651,7 @@ def test_status_falls_through_to_generic_dispatcher_for_catalog_only_provider():
         "logged_in": True,
         "provider": "some-future-oauth",
         "name": "Future OAuth Provider",
-        "access_token": "sk-future-secret-token-xyz",
+        "access_token": "«redacted:sk-…»",
         "expires_at": "2026-12-01T00:00:00Z",
         "has_refresh_token": True,
     }
@@ -662,7 +662,7 @@ def test_status_falls_through_to_generic_dispatcher_for_catalog_only_provider():
     assert out["source"] == "some-future-oauth"
     assert out["source_label"] == "Future OAuth Provider"
     # Token is previewed, never returned whole.
-    assert out["token_preview"] and "sk-future-secret-token-xyz" not in out["token_preview"]
+    assert out["token_preview"] and "«redacted:sk-…»" not in out["token_preview"]
     assert out["expires_at"] == "2026-12-01T00:00:00Z"
     assert out["has_refresh_token"] is True
 
@@ -737,3 +737,69 @@ def test_dashboard_poller_saves_only_into_the_profile_the_login_started_in(tmp_p
         _web_server_oauth._oauth_sessions.pop(sid, None)
 
     assert saved_into == ([] if event == "cancel" else [str(coder_home)])
+
+
+def test_codex_dashboard_login_replaces_a_spent_suppressed_account(tmp_path, monkeypatch):
+    import base64
+    from agent.credential_pool import load_pool
+    from hermes_cli import auth as auth_mod
+
+    def token(account):
+        def part(data):
+            return base64.urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=").decode()
+        claims = {"sub": account, "exp": int(time.time()) + 3600,
+                  "https://api.openai.com/auth": {"chatgpt_account_id": account}}
+        return f"{part({'alg': 'none'})}.{part(claims)}.sig"
+
+    old, new = token("spent"), token("fresh")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text(json.dumps({
+        "version": 1, "active_provider": "openai-codex",
+        "providers": {"openai-codex": {"tokens": {"access_token": old, "refresh_token": "old-rt"}}},
+        "suppressed_sources": {"openai-codex": ["device_code", "manual:device_code"]},
+        "credential_pool": {"openai-codex": [{
+            "id": "old", "label": "old", "source": "manual:device_code", "auth_type": "oauth",
+            "priority": 0, "access_token": old, "refresh_token": "old-rt",
+            "last_status": "exhausted", "last_status_at": time.time(), "last_error_code": 429,
+            "last_error_reason": "usage_limit_reached", "last_error_reset_at": time.time() + 3600,
+        }]},
+    }))
+
+    class Response:
+        def __init__(self, payload):
+            self.status_code, self.payload = 200, payload
+
+        def json(self):
+            return self.payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, **kwargs):
+            if url.endswith("/deviceauth/usercode"):
+                return Response({"device_auth_id": "device", "interval": 0, "user_code": "CODEX"})
+            if url.endswith("/deviceauth/token"):
+                return Response({"authorization_code": "code", "code_verifier": "verifier"})
+            return Response({"access_token": new, "refresh_token": "new-rt"})
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    session_id = "codex-replace-spent"
+    _web_server_oauth._oauth_sessions[session_id] = {"session_id": session_id, "provider": "openai-codex",
+                                                     "flow": "device_code", "created_at": time.time(),
+                                                     "status": "pending"}
+    try:
+        _rt_oauth._codex_full_login_worker(session_id)
+        assert _web_server_oauth._oauth_sessions[session_id]["status"] == "approved"
+    finally:
+        _web_server_oauth._oauth_sessions.pop(session_id, None)
+
+    assert not auth_mod.is_source_suppressed("openai-codex", "device_code")
+    selected = load_pool("openai-codex").select()
+    assert selected is not None and selected.access_token == new

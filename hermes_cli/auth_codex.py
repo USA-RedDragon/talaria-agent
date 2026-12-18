@@ -1109,6 +1109,8 @@ def _login_openai_codex(args, pconfig: ProviderConfig, *, force_new_login: bool 
     print()
     creds = codex_oauth_login(args)
     _save_codex_tokens(creds["tokens"], creds.get("last_refresh"))
+    from hermes_cli.auth import unsuppress_credential_source
+    unsuppress_credential_source("openai-codex", "device_code")
     config_path = _update_config_for_provider(
         "openai-codex", creds.get("base_url", DEFAULT_CODEX_BASE_URL))
     _print_login_success("openai-codex", config_path, show_auth_state=True)

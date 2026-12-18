@@ -464,3 +464,16 @@ def test_pool_only_force_refresh_rotates_the_pool_entry(tmp_path, monkeypatch):
     assert resolved["api_key"] == "pool-fresh"
     assert resolved["source"] == "credential_pool"
     assert hints == ["pool-revoked"]
+
+
+def test_cli_codex_login_clears_singleton_suppression(tmp_path, monkeypatch):
+    from hermes_cli import auth as auth_mod
+    from hermes_cli import auth_codex, auth_codex_browser
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    auth_mod.suppress_credential_source("openai-codex", "device_code")
+    monkeypatch.setattr(auth_codex_browser, "codex_oauth_login",
+                        lambda args: {"tokens": {"access_token": "new", "refresh_token": "rt"}})
+    monkeypatch.setattr(auth_mod, "_update_config_for_provider", lambda *a, **k: tmp_path / "config.yaml")
+    monkeypatch.setattr(auth_mod, "_print_login_success", lambda *a, **k: None)
+    auth_codex._login_openai_codex(SimpleNamespace(), None, force_new_login=True)
+    assert not auth_mod.is_source_suppressed("openai-codex", "device_code")
