@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator, Optional
 from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyError, SessionRecoverySourceError
 
 from .._holder import StoreHolder
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from .._schema_ddl import DELEGATION_RESULT_TRIGGER_NAMES, DELEGATION_RESULT_TRIGGERS_SQL, FTS_STORAGE_VERSION, SCHEMA_VERSION
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -40,6 +40,8 @@ _AUXILIARY_TABLE_SCHEMAS: dict[str, Callable[[sqlite3.Connection], None]] = {
     "delivery_obligations": _ensure_obligations_table,
 }
 _AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
+# Present only on newer source schemas, already declared on the destination.
+_OPTIONAL_CANONICAL_TABLES = ("delegation_result_inbox",)
 # Salvage is a transcript output, not a runnable clone of accepted work. Copying
 # only part of this ledger could replay already-started effects or adopt workers
 # from another owner. Inventory and report the exclusions rather than losing them
@@ -47,7 +49,7 @@ _AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
 # ordinary full backup/restore instead preserves the complete ledger for startup
 # reconciliation (started -> unknown; never blindly replay started work).
 _RUNTIME_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
-_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_RUNTIME_TABLES)
+_INVENTORY_TABLES = (*_CANONICAL_TABLES, *_OPTIONAL_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_RUNTIME_TABLES)
 
 # Derived-index / optional-schema markers: a fresh destination regenerates these, never copies them.
 _GENERATED_META_KEYS = frozenset({
@@ -1237,8 +1239,16 @@ def _recover_session_database_output(
             destination_conn = _fresh_destination(
                 output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
             )
+            inbox = inspection["tables"]["delegation_result_inbox"]
+            # Copying ledger history isn't a new completion. For a source that
+            # has an inbox, recover its exact receipts, including an empty inbox.
+            # Only a legacy source uses the pending-completion backfill policy.
+            preserve_inbox = inbox["available"] or bool(inbox.get("error"))
+            if preserve_inbox:
+                for trigger in DELEGATION_RESULT_TRIGGER_NAMES:
+                    destination_conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             copy_report: dict[str, dict[str, Any]] = {}
-            for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES):
+            for table in (*_CANONICAL_TABLES, *_OPTIONAL_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES):
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
                     continue
@@ -1248,6 +1258,8 @@ def _recover_session_database_output(
                     source_conn, destination_conn, table, salvage=allow_partial, chunk_size=chunk_size,
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
+            if preserve_inbox:
+                destination_conn.executescript(DELEGATION_RESULT_TRIGGERS_SQL)
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
@@ -1256,7 +1268,7 @@ def _recover_session_database_output(
                 destination_conn.close()
         expected_counts = {
             table: inspection["tables"][table].get("rows")
-            for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES)
+            for table in (*_CANONICAL_TABLES, *_OPTIONAL_CANONICAL_TABLES, *_AUXILIARY_TABLES)
             if table in _CANONICAL_TABLES or inspection["tables"].get(table, {}).get("available")
         }
         verification = _verify_recovered_database(
