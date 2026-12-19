@@ -280,8 +280,12 @@ def compress_after_tool_results(
     # figure as pressure. The whole-request rough estimate is the last resort (usage-less
     # provider, post-disconnect, gateway restart), kept route-aware (#96995/#97602).
     from agent.usage_anchor import anchored_context_tokens
+    from agent.delegation_reminder import read_pending_reminder, reminder_tokens
 
-    _anchored = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
+    inbox_tokens = reminder_tokens(read_pending_reminder(agent))
+    _anchored = anchored_context_tokens(
+        messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
+    )
     if _anchored is not None:
         _real_tokens = _anchored
     elif _compressor.last_prompt_tokens > 0:
@@ -294,7 +298,7 @@ def compress_after_tool_results(
         _real_tokens = _midturn_request_pressure_tokens(
             agent, messages, active_system_prompt or "",
             estimate_request_tokens_rough(messages, tools=agent.tools or None),
-        )
+        ) + inbox_tokens
 
     if agent.compression_enabled and compression_attempts < max_compression_attempts:
         ensure_compression_feasibility_checked(agent, _real_tokens)

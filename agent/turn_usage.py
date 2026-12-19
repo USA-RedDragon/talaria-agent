@@ -167,6 +167,7 @@ def with_write_tier(usage: Any, tier: str | None) -> Any:
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
+    delegation_reminder_tokens: int = 0,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). No-usage responses only
@@ -242,9 +243,13 @@ def record_response_usage(
     # prompt_tokens with replayed thinking. Display-only; compression math uses real usage.
     # The provider just priced this request exactly: if the delta since the previous anchor
     # introduced images, the residual is their real per-image cost (learned before re-anchoring).
-    calibrate_from_usage(agent, messages, context_prompt_tokens or aggregator_usage.prompt_tokens)
+    calibrate_from_usage(
+        agent, messages, context_prompt_tokens or aggregator_usage.prompt_tokens,
+        delegation_reminder_tokens=delegation_reminder_tokens,
+    )
     _new_anchor = capture_usage_anchor(
-        context_prompt_tokens or aggregator_usage.prompt_tokens, aggregator_usage.output_tokens, messages
+        context_prompt_tokens or aggregator_usage.prompt_tokens, aggregator_usage.output_tokens, messages,
+        delegation_reminder_tokens=delegation_reminder_tokens,
     )
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)

@@ -41,6 +41,7 @@ class ApiCallVerdict:
     response: Any
     thinking_spinner: Any
     interrupted: Any
+    delegation_reminder_tokens: int = 0
 
 
 def _should_stream(agent: Any) -> bool:
@@ -77,11 +78,12 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
+    delegation_reminder_tokens = 0
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
             action=action, response=response, thinking_spinner=thinking_spinner,
-            interrupted=interrupted,
+            interrupted=interrupted, delegation_reminder_tokens=delegation_reminder_tokens,
         )
 
     def _stop_spinner():
@@ -91,6 +93,21 @@ def perform_api_call(
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):
+        nonlocal delegation_reminder_tokens
+        # Injection happens in the execution continuation, not the request builder: hooks,
+        # transcript/trajectory writers, and cache warming all keep the unmodified request.
+        from agent.delegation_reminder import append_wire_reminder, read_pending_reminder, reminder_tokens
+
+        reminder = read_pending_reminder(agent)
+        prepared = next_api_kwargs.get("_moa_prepared_request")
+        if reminder and agent.provider == "moa" and isinstance(prepared, dict):
+            # The acting model uses the prepared messages, and plans its own destination's
+            # cache. Pass a request-local sidecar, not a change to the prepared transcript.
+            projected = {**next_api_kwargs, "_moa_prepared_request": {**prepared, "delegation_reminder": reminder}}
+        else:
+            projected = append_wire_reminder(next_api_kwargs, agent.api_mode, reminder)
+        delegation_reminder_tokens = reminder_tokens(reminder) if projected is not next_api_kwargs else 0
+        next_api_kwargs = projected
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
 

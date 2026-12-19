@@ -147,6 +147,7 @@ def assemble_api_request(
         estimate_native_anthropic_messages_tokens_rough,
         estimate_tokens_rough,
     )
+    from agent.delegation_reminder import read_pending_reminder, reminder_tokens
 
     api_messages, effective_system = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx,
@@ -280,9 +281,16 @@ def assemble_api_request(
     request_pressure_tokens = _midturn_request_pressure_tokens(
         agent, api_messages, effective_system or "", approx_tokens
     )
+    # This is a snapshot for preflight. Each execution re-reads the inbox so an
+    # ack or completion racing a retry doesn't replay stale instructions.
+    inbox_tokens = reminder_tokens(read_pending_reminder(agent))
+    approx_tokens += inbox_tokens
+    request_pressure_tokens += inbox_tokens
     # Usage-anchored override: real prompt_tokens (incl. system + tool schemas) +
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.
-    _anchored_pressure = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
+    _anchored_pressure = anchored_context_tokens(
+        messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
+    )
     agent._request_pressure_anchored = _anchored_pressure is not None
     if _anchored_pressure is not None:
         request_pressure_tokens = _anchored_pressure + estimate_tokens_rough(_empty_retry_suffix)

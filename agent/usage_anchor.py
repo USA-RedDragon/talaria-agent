@@ -64,7 +64,9 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def capture_usage_anchor(
+    prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]], *, delegation_reminder_tokens: int = 0,
+) -> Optional[dict[str, Any]]:
     """Build a usage anchor from provider-reported usage, or None when usage is unusable."""
     try:
         pt = int(prompt_tokens or 0)
@@ -81,6 +83,7 @@ def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: l
         "base_last_role": last.get("role") if isinstance(last, dict) else None,
         "base_last_fp": message_fingerprint(last),
         "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages)),
+        **({"delegation_reminder_tokens": delegation_reminder_tokens} if delegation_reminder_tokens else {}),
     }
 
 
@@ -105,15 +108,22 @@ def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> b
     )
 
 
-def anchored_context_tokens(messages: list[dict[str, Any]], anchor: Optional[dict[str, Any]], *, charge_stale_thinking: bool = True) -> Optional[int]:
+def anchored_context_tokens(
+    messages: list[dict[str, Any]], anchor: Optional[dict[str, Any]], *, charge_stale_thinking: bool = True,
+    delegation_reminder_tokens: Optional[int] = None,
+) -> Optional[int]:
     """Anchored prompt+completion tokens plus a rough estimate of ONLY the messages appended since;
     None when the anchor is missing or stale. The anchored response's own reply is skipped (already
-    in completion_tokens). ``charge_stale_thinking`` is forwarded to the delta estimate."""
+    in completion_tokens). ``charge_stale_thinking`` is forwarded to the delta estimate.
+    If projecting the next request (rather than displaying observed usage), replace the
+    previous request's transient delegation reminder estimate with the current one."""
     if not isinstance(anchor, dict) or not isinstance(messages, list) or not _anchor_matches(messages, anchor):
         return None
     from agent.model_metadata import estimate_messages_tokens_rough
 
     total = int(anchor["prompt_tokens"]) + int(anchor.get("completion_tokens") or 0)
+    if delegation_reminder_tokens is not None:
+        total += delegation_reminder_tokens - min(int(anchor["prompt_tokens"]), anchor.get("delegation_reminder_tokens", 0))
     from agent.todo_receipts import wire_receipts
     delta = wire_receipts(messages[int(anchor["base_count"]):])
     if delta and isinstance(delta[0], dict) and delta[0].get("role") == "assistant":
@@ -141,9 +151,11 @@ def _serialize(anchor: Any) -> Optional[dict[str, Any]]:
         or not prefix_fp
     ):
         return None
+    reminder = anchor.get("delegation_reminder_tokens")
     return {"prompt_tokens": pt, "completion_tokens": max(0, ct), "base_count": base_count,
             "base_last_role": role if isinstance(role, str) else None, "base_last_fp": fp,
-            "base_prefix_fp": prefix_fp}
+            "base_prefix_fp": prefix_fp,
+            **({"delegation_reminder_tokens": reminder} if type(reminder) is int and 0 < reminder <= pt else {})}
 
 
 def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:

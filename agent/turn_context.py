@@ -53,7 +53,12 @@ def _preflight_request_tokens(
 ) -> int:
     """Token estimate for automatic preflight compression: a valid provider usage anchor,
     else the checkpoint-pruned native wire payload, else the generic estimator."""
-    anchored = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
+    from agent.delegation_reminder import read_pending_reminder, reminder_tokens
+
+    inbox_tokens = reminder_tokens(read_pending_reminder(agent))
+    anchored = anchored_context_tokens(
+        messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
+    )
     agent._request_pressure_anchored = anchored is not None
     if anchored is not None:
         return anchored
@@ -65,7 +70,7 @@ def _preflight_request_tokens(
             agent, messages, system_prompt=system_prompt or "", tools=tools
         )
         if isinstance(native, int) and not isinstance(native, bool) and native >= 0:
-            return native
+            return native + inbox_tokens
     except Exception:
         logger.debug(
             "native Responses preflight estimate unavailable; "
@@ -92,11 +97,11 @@ def _preflight_request_tokens(
             apply_rejected_thinking_suppression(agent, estimate_messages)
             return estimate_native_anthropic_request_tokens_rough(
                 estimate_messages, system_prompt=system_prompt or "", tools=tools
-            )
+            ) + inbox_tokens
     return estimate_request_tokens_rough(
         estimate_messages, system_prompt=system_prompt or "", tools=tools,
         charge_stale_thinking=charge_stale_thinking,
-    )
+    ) + inbox_tokens
 
 
 def _agent_stale_thinking_on_wire(agent: Any) -> bool:

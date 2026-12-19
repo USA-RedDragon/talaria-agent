@@ -1256,9 +1256,19 @@ class MoAChatCompletions:
             reasoning_config=_aggregator_reasoning_config(aggregator),  # same policy as direct create()
             **stream_kwargs, **agg_runtime,
         )
+
+        def send_to_aggregator(messages):
+            # This is still the logical Chat envelope; call_llm converts it to the actual
+            # destination. Advisors, cache planning and the MoA trace keep the original.
+            from agent.delegation_reminder import append_wire_reminder
+
+            wire = append_wire_reminder({"messages": messages}, "chat_completions",
+                                        prepared.get("delegation_reminder", ""))
+            return send(messages=wire["messages"])
+
         self.last_aggregator_attempt = attempt_facts({"messages": agg_messages, "tools": tools, "extra_body": agg_extra_body})
         try:
-            agg_response = send(messages=agg_messages)
+            agg_response = send_to_aggregator(agg_messages)
         except Exception as exc:
             # Strict-alternation template rejected ``user(task), user(guidance)``: merge the pair for
             # THIS destination only and retry once; remember it so later iterations pre-merge.
@@ -1273,9 +1283,9 @@ class MoAChatCompletions:
             agg_messages = retry_messages
             self.last_aggregator_attempt = attempt_facts({"messages": agg_messages, "tools": tools,
                                                           "extra_body": agg_extra_body})
-            agg_response = send(messages=agg_messages)
+            agg_response = send_to_aggregator(agg_messages)
         if trace is not None:
-            # Trace the exact aggregator INPUT as sent (persisted copy redacted; live input raw).
+            # Trace the aggregator input without the request-only inbox reminder (persisted copy redacted).
             trace["aggregator_input_messages"] = (
                 _redact_trace_messages([dict(m) for m in agg_messages]) if getattr(self, "_privacy_mode", "") else agg_messages
             )

@@ -1472,6 +1472,7 @@ class _LoopState:
     _llm_middleware_trace: Any = None
     api_duration: Any = None
     assistant_message: Any = None
+    delegation_reminder_tokens: int = 0
 
 
 # _LoopState fields seeded from TurnContext (same name minus the leading underscore).

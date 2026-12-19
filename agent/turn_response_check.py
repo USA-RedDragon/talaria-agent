@@ -98,6 +98,7 @@ def check_api_response(
     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
     _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
+    delegation_reminder_tokens: int = 0,
 ) -> ResponseCheckVerdict:
     """Verify ``response`` in the original order. The retry buffer is NOT cleared on success
     (bytes back != usable content); ``_preflight_compression_blocked``/``_last_preflight_pressure``
@@ -201,7 +202,7 @@ def check_api_response(
     _usage_outcome = record_response_usage(
         agent, response, messages=messages, api_call_count=api_call_count,
         api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts,
+        max_compression_attempts=max_compression_attempts, delegation_reminder_tokens=delegation_reminder_tokens,
     )
     compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:

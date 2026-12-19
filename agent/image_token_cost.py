@@ -100,7 +100,9 @@ def count_images(messages: list[dict[str, Any]]) -> int:
     return sum(_count_image_tokens(m, 1) for m in messages if isinstance(m, dict))
 
 
-def calibrate_from_usage(agent: Any, messages: list[dict[str, Any]], prompt_tokens: Any) -> Optional[int]:
+def calibrate_from_usage(
+    agent: Any, messages: list[dict[str, Any]], prompt_tokens: Any, *, delegation_reminder_tokens: int = 0,
+) -> Optional[int]:
     """Learn the per-image cost from the response that just priced ``messages``.
 
     Requires the PREVIOUS anchor (real count of the prior request) to still match: the residual
@@ -124,7 +126,7 @@ def calibrate_from_usage(agent: Any, messages: list[dict[str, Any]], prompt_toke
     if n_images <= 0:
         return None
     with image_cost_context(0):
-        text_only = anchored_context_tokens(messages, anchor)
+        text_only = anchored_context_tokens(messages, anchor, delegation_reminder_tokens=delegation_reminder_tokens)
     if text_only is None:
         return None
     per_image = (real - text_only) // n_images

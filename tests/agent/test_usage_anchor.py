@@ -172,7 +172,8 @@ class TestAnchorInvalidation:
         edited[-1] = dict(edited[-1], content="different last message")
         assert anchored_context_tokens(edited, anchor) is None
 
-    def test_persist_and_restore_across_processes(self, tmp_path):
+    @pytest.mark.parametrize("reminder_tokens", [0, 175])
+    def test_persist_and_restore_across_processes(self, tmp_path, reminder_tokens):
         """A fresh agent (desktop per-turn ``serve``, ``--resume``) adopts the persisted anchor
         while the durable transcript still matches, and clears it once it does not."""
         from persistence_assembly import open_persistence, profile_scope
@@ -188,13 +189,15 @@ class TestAnchorInvalidation:
         durable = conversation(db, sid)
         live = SimpleNamespace(session_id=sid, _session_db=db, persistence=db, _persist_disabled=False,
                                _usage_anchor=None)
-        set_usage_anchor(live, capture_usage_anchor(10_000, 20, durable))
+        set_usage_anchor(live, capture_usage_anchor(10_000, 20, durable, delegation_reminder_tokens=reminder_tokens))
 
         fresh = SimpleNamespace(session_id=sid, _session_db=db, persistence=db, _persist_disabled=False,
                                 _usage_anchor=None)
         restore_usage_anchor(fresh, conversation(db, sid))
         assert fresh._usage_anchor is not None
         assert anchored_context_tokens(conversation(db, sid), fresh._usage_anchor) == 10_020
+        # Observed usage above is unchanged. A new request after ack no longer budgets the old tail.
+        assert anchored_context_tokens(durable, fresh._usage_anchor, delegation_reminder_tokens=0) == 10_020 - reminder_tokens
 
         set_usage_anchor(live, None)  # compaction / reset clears the row too
         stale = SimpleNamespace(session_id=sid, _session_db=db, persistence=db, _persist_disabled=False,
