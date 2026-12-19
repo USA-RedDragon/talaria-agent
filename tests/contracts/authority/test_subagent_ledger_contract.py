@@ -440,8 +440,11 @@ def test_give_up_records_one_failed_completion(coord):
     assert (row.document["auto_gave_up"], row.document["auto_off"], row.document["auto_note"], row.owed) == ("gave up: x", "gave up: x", "gave up: x", False)
     failed = coord.get_delegation(delegation_id=DelegationId("u-1:auto:sa-1"))
     assert (failed.state, failed.delivery_state, failed.origin_session, failed.completed_at) == ("failed", DeliveryState.PENDING, "sk", T0 + 9)
+    (receipt,) = coord.pending_delegation_results(parent_session_id=SessionId("p-1"))
+    assert (receipt.delegation_id, receipt.state, receipt.result) == ("u-1:auto:sa-1", "failed", {"status": "failed"})
     # CONTRACT: no longer owed, a second give-up writes nothing.
     assert coord.give_up_auto_resume(subagent_id="sa-1", reason="again", completion=completion, now=T0 + 11) is GiveUpOutcome.NOT_OWED
+    assert coord.pending_delegation_results(parent_session_id=SessionId("p-1")) == [receipt]
 
 
 def test_give_up_without_a_route_marks_only(coord):

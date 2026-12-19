@@ -363,6 +363,7 @@ class SubagentRecords:
     def _insert_gave_up(self, completion: GaveUpCompletion, event: dict[str, Any], result: Any, now: float) -> None:
         """Insert-or-ignore the failed completion on its own ledger row, in the shape the dispatch writes."""
         from ..workers.delegations import _dispatch_row
+        from ._delegation_results import record_delegation_result
 
         ledger = self._table("async_delegations")
         delegation_id = str(event["delegation_id"])
@@ -374,6 +375,7 @@ class SubagentRecords:
                    owner_pid=completion.owner_pid, owner_birth=completion.owner_started_at,
                    task={k: event.get(k) for k in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch")})
         ledger[delegation_id] = row
+        record_delegation_result(self._table("delegation_result_inbox"), row)
 
     def supersede_subagents_for_session(self, *, note: str, session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "", promised_only: bool = False) -> int:
         selectors = [(column, value) for column, value in (("origin_session", session_key), ("origin_ui_session_id", origin_ui_session_id),

@@ -414,6 +414,19 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     origin_session_id TEXT NOT NULL DEFAULT ''
 );
 
+-- A completion snapshot outlives replacement or pruning of its async_delegations row.
+CREATE TABLE IF NOT EXISTS delegation_result_inbox (
+    inbox_order INTEGER PRIMARY KEY,
+    receipt_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+    parent_session_id TEXT NOT NULL,
+    delegation_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    completed_at REAL NOT NULL,
+    result_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_result_inbox_parent_order
+    ON delegation_result_inbox(parent_session_id, completed_at, delegation_id, inbox_order);
+
 -- Durable subagent records (persistence.authority.subagents): what delegate_task(action='continue') rebuilds a
 -- child from after a restart or crash, and the worktree pin the startup sweep honours (``pinned``).
 CREATE TABLE IF NOT EXISTS resumable_subagents (
@@ -449,6 +462,35 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
+"""
+
+# One predicate for the upgrade backfill and the triggers. At completion time
+# 'delivered' means every child waits on a promised auto-resume, not a result.
+_DELEGATION_RESULT_IN_FLIGHT_SQL = "('running','handed_off','stalling')"
+DELEGATION_RESULT_ELIGIBLE_SQL = f"""
+    new.state NOT IN {_DELEGATION_RESULT_IN_FLIGHT_SQL} AND new.delivery_state = 'pending'
+    AND new.parent_session_id <> '' AND new.completed_at IS NOT NULL
+"""
+DELEGATION_RESULT_INSERT_SQL = """
+    INSERT INTO delegation_result_inbox (parent_session_id, delegation_id, state, completed_at, result_json)
+    SELECT new.parent_session_id, new.delegation_id, new.state, new.completed_at, COALESCE(new.result_json, '{}')
+"""
+# Installed atomically with the first backfill, after reconciling legacy columns.
+# The triggers also cover old writer processes during a rolling upgrade and the
+# receipted worker completion on the authority connection.
+DELEGATION_RESULT_TRIGGERS_SQL = f"""
+CREATE TRIGGER IF NOT EXISTS async_delegations_result_inbox_update
+AFTER UPDATE OF state ON async_delegations
+WHEN old.state IN {_DELEGATION_RESULT_IN_FLIGHT_SQL} AND {DELEGATION_RESULT_ELIGIBLE_SQL}
+BEGIN
+    {DELEGATION_RESULT_INSERT_SQL};
+END;
+CREATE TRIGGER IF NOT EXISTS async_delegations_result_inbox_insert
+AFTER INSERT ON async_delegations
+WHEN {DELEGATION_RESULT_ELIGIBLE_SQL}
+BEGIN
+    {DELEGATION_RESULT_INSERT_SQL};
+END;
 """
 
 # Optional access paths, never required by INDEXED BY. Each missing index scans

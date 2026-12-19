@@ -25,11 +25,12 @@ _COOLDOWN_ROW_SQL = (
 )
 
 
-_CHAIN_STEP_SQL = f"""
+def _chain_step_sql(parent_id_sql: str) -> str:
+    return f"""
                     SELECT child.id
                     FROM sessions parent
                     JOIN sessions child ON child.parent_session_id = parent.id
-                    WHERE parent.id = ?
+                    WHERE parent.id = {parent_id_sql}
                       AND parent.end_reason = 'compression'
                       AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
                       AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
@@ -46,6 +47,22 @@ _CHAIN_STEP_SQL = f"""
                       child.id DESC
                     LIMIT 1
                     """
+
+_CHAIN_STEP_SQL = _chain_step_sql("?")
+
+# Use the same preferred continuation when following an ownership chain backwards.
+# UNION terminates even if a damaged database contains a parent cycle.
+COMPRESSION_ANCESTOR_IDS_SQL = f"""
+    WITH RECURSIVE ancestors(id) AS (
+        SELECT ?
+        UNION
+        SELECT predecessor.id FROM ancestors
+        JOIN sessions segment ON segment.id = ancestors.id
+        JOIN sessions predecessor ON predecessor.id = segment.parent_session_id
+        WHERE segment.id = ({_chain_step_sql('predecessor.id')})
+    )
+    SELECT id FROM ancestors
+"""
 
 
 def _cooldown_row(exists: bool, cooldown_until, error) -> dict[str, Any]:

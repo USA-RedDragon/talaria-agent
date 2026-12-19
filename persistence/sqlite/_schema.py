@@ -33,6 +33,7 @@ from persistence.sqlite._state.holders import _read_proc_argv
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
+    DELEGATION_RESULT_ELIGIBLE_SQL, DELEGATION_RESULT_INSERT_SQL, DELEGATION_RESULT_TRIGGERS_SQL,
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, TRANSCRIPT_INDEX_SQL, TRANSCRIPT_INDEXES,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
@@ -401,6 +402,29 @@ def _execute_ddl_script_transactional(cursor: sqlite3.Cursor, ddl: str) -> None:
             statement = ""
     if statement.strip():
         raise sqlite3.OperationalError("incomplete FTS DDL statement")
+
+
+def _initialize_delegation_result_inbox(cursor: sqlite3.Cursor) -> None:
+    """Seed legacy terminal pending results once, then capture new completions on the writer transaction."""
+    key = "delegation_result_inbox_backfilled"
+    if _meta_row(cursor, key) is not None:
+        _execute_ddl_script_transactional(cursor, DELEGATION_RESULT_TRIGGERS_SQL)
+        return
+    # Serialize HERMES/Gateway openers without taking a lock on the settled path.
+    # A SAVEPOINT works for both an autocommit open and the raw repair callers
+    # already owning a transaction. The backfill and capture hand off atomically.
+    cursor.execute("SAVEPOINT init_delegation_result_inbox")
+    try:
+        if cursor.execute("INSERT OR IGNORE INTO state_meta(key,value) VALUES (?, '1')", (key,)).rowcount:
+            cursor.execute(f"""{DELEGATION_RESULT_INSERT_SQL}
+                FROM async_delegations AS new WHERE {DELEGATION_RESULT_ELIGIBLE_SQL}
+                ORDER BY new.completed_at, new.delegation_id""")
+        _execute_ddl_script_transactional(cursor, DELEGATION_RESULT_TRIGGERS_SQL)
+    except BaseException:
+        cursor.execute("ROLLBACK TO init_delegation_result_inbox")
+        raise
+    finally:
+        cursor.execute("RELEASE init_delegation_result_inbox")
 
 
 def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, *, legacy: bool) -> None:
@@ -1115,6 +1139,7 @@ def _init_schema(holder: StoreHolder):
 
     # Column reconciliation, then the two table-shape repairs ADD COLUMN cannot express.
     _reconcile_columns(cursor, holder.db_path.parent)
+    _initialize_delegation_result_inbox(cursor)
     _heal_gateway_routing_pk(holder, cursor)
     # Rebuild session_model_usage if its PRIMARY KEY lacks the ``task`` column (5-column PK on installs
     # already at v22+ when the column landed — the version-gated rebuild is unreachable there, #73823).
@@ -1969,6 +1994,7 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     _reconcile_columns(cursor, home)
     _execute_ddl_script_transactional(cursor, SCHEMA_SQL)
     _reconcile_columns(cursor, home)
+    _initialize_delegation_result_inbox(cursor)
 
 
 def reconcile_state_schema(conn: sqlite3.Connection, home: Path) -> None:
