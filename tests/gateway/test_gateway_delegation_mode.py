@@ -16,6 +16,7 @@ driven by the base adapter's own ``_process_message_background`` (typing loop + 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import time
@@ -85,8 +86,18 @@ def _model(child_reply):
     def respond(request):
         if GOAL in _first_user_text(request):  # the child's own conversation
             return child_reply
-        last = request["body"]["messages"][-1]
-        if last.get("role") == "tool":
+        messages = request["body"]["messages"]
+        last = messages[-1]
+        content = str(last.get("content"))
+        if last.get("role") == "user" and "[Unacknowledged subagent results" in content:
+            receipts = [json.loads(line) for line in content.splitlines() if line.startswith('{"receipt_id":')]
+            assert receipts and all(FINDING in row["excerpt"] for row in receipts)
+            return ToolCall("delegate_task", {"action": "ack", "receipt_ids": [r["receipt_id"] for r in receipts]})
+        if last.get("role") == "tool" and '"acknowledged"' in content:
+            assert json.loads(content)["acknowledged"]
+            if any(m.get("role") == "tool" and '"dispatched"' in str(m.get("content")) for m in messages):
+                return Text(PAUSE)
+        elif last.get("role") == "tool":
             return Text(ANSWER if FINDING in str(last.get("content")) else PAUSE)
         return ToolCall("delegate_task", {"tasks": [{"goal": GOAL, "context": "Repo at /srv/billing."}]})
 
@@ -317,8 +328,6 @@ async def _two_turns(monkeypatch, config: dict, *, first_heartbeat: bool, restar
     agent) and a real store in the temp HERMES_HOME (the tools[] pin is persisted). ``restart_between`` drops
     the cache between the turns, so the second turn builds a fresh agent that restores the session's pin.
     Returns (chat, the delegate_task definition of each parent request, the persisted pin)."""
-    import json
-
     import gateway.run as gateway_run
     from gateway.run import _SESSION_DB_UNPINNED
     from tools import async_delegation
