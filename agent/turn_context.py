@@ -682,9 +682,11 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     agent._turn_file_mutation_paths = set()
     agent._tool_guardrails.reset_for_turn()
     if getattr(agent, "session_id", None):
+        from agent.runtime_session_store import RuntimeSessionStore
         from hermes_cli.goals import TurnProgress
 
-        progress = TurnProgress()
+        store = getattr(agent, "_session_db", None)
+        progress = TurnProgress(worker_store=store if isinstance(store, RuntimeSessionStore) else None)
         # Follow the live session if compaction moves the turn to a continuation.
         agent._tool_guardrails.progress_reader = lambda: progress.advanced(agent.session_id)
     _reset_consol = getattr(agent._memory_store, "reset_consolidation_failures", None)

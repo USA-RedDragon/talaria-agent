@@ -12,6 +12,7 @@ from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.core.identity import JsonValue, SessionId
 from persistence.workers.compression_reads import WorkerLineageView
 from persistence.workers.executions import WorkerExecutionId
+from persistence.workers.goal_progress import active_goal_progress_plan
 
 from .receipt import Handler, Step, denied, refuse, require_fields, text
 
@@ -51,6 +52,15 @@ def _lineage(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     return {"readable_ids": readable_ids(step.store, step.session_id), "lineage": list(lineage.lineage(sid)), "root": lineage.conversation_root(sid),
             "tip": lineage.tip(sid), "resume": lineage.resolve_resume_target(sid), "identity": identity,
             "tool_root": lineage.tool_rotation_root(sid)}
+
+
+def _goal_progress(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
+    require_fields(payload, ())
+    sid = SessionId(step.session_id)
+    lineage = step.store.lineage.lineage(sid)
+    raw = step.store.state_meta.get(f"goal:{sid}")
+    return {"goal_progress": {"plan": active_goal_progress_plan(raw),
+                              "compression_root": lineage[0] if lineage else sid}}
 
 
 def _history(step: Step, payload: dict[str, Any]) -> dict[str, Any]:

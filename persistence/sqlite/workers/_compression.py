@@ -179,6 +179,17 @@ def worker_lineage(holder, conn, sid, payload):
             'tool_root': get_tool_rotation_root(view, target)}
 
 
+def worker_goal_progress(holder, conn, sid, payload):
+    """Read just the assigned session's active steps and compression root, with no caller-selected key."""
+    from persistence.workers.goal_progress import active_goal_progress_plan
+    from ..conversation._store.compression import get_compression_lineage
+    _fields(payload, ())
+    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (f'goal:{sid}',)).fetchone()
+    lineage = get_compression_lineage(_ReceiptView(conn), sid)
+    return {'goal_progress': {'plan': active_goal_progress_plan(row[0] if row else None),
+                              'compression_root': lineage[0] if lineage else sid}}
+
+
 def worker_boundary(holder, conn, sid, payload):
     _fields(payload, ('session_key', 'source'))
     from ..conversation._store.messages import latest_conversation_boundary
@@ -468,6 +479,7 @@ WORKER_COMPRESSION_HANDLERS = {
     'compression.publish': worker_publish,
     'compression.context': worker_lineage_context,
     'compression.lineage': worker_lineage,
+    'goal.progress': worker_goal_progress,
     'compression.boundary': worker_boundary,
     'compression.history': worker_history,
     **{'compression.lock.' + action: partial(worker_compression_lock, action=action)

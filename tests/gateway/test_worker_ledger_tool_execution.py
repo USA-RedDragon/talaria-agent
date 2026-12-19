@@ -12,6 +12,7 @@ import threading
 
 import pytest
 
+from hermes_cli.goals import GoalState, GoalStep
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 
 
@@ -51,7 +52,8 @@ class Model(BaseHTTPRequestHandler):
 
 
 @pytest.mark.platforms("linux")
-def test_real_tool_enabled_worker_never_opens_canonical_database(tmp_path):
+@pytest.mark.parametrize('goal_active', [False, True], ids=['no-goal', 'active-goal'])
+def test_real_tool_enabled_worker_never_opens_canonical_database(tmp_path, goal_active):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
@@ -65,7 +67,7 @@ def test_real_tool_enabled_worker_never_opens_canonical_database(tmp_path):
         'model': {'provider': 'custom', 'default': 'worker-model', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}}))
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TZ') if key in os.environ}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root), TMPDIR=str(tmp_path),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     async def create(desc):
         async with websocket(home, desc) as ws:
@@ -76,6 +78,12 @@ def test_real_tool_enabled_worker_never_opens_canonical_database(tmp_path):
     try:
         with daemon(root, home, env, barrier=False) as (_, desc):
             sid = asyncio.run(create(desc))
+            if goal_active:
+                artifact = tmp_path / 'proof.txt'
+                artifact.write_text('completed')
+                goal = GoalState(goal='Synthetic goal', plan=[GoalStep(1, 'Artifact step', done_when=str(artifact))])
+                with closing(sqlite3.connect(home / 'state.db')) as db, db:
+                    db.execute('INSERT INTO state_meta (key, value) VALUES (?, ?)', (f'goal:{sid}', goal.to_json()))
             receipt = tmp_path / 'receipt.json'
             worker = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/ledger_tool_worker.py')],
                 cwd=root, env=env, input=json.dumps({'home': str(home), 'url': url, 'session_id': sid,
@@ -85,10 +93,14 @@ def test_real_tool_enabled_worker_never_opens_canonical_database(tmp_path):
             proof = json.loads(receipt.read_text())
             assert not proof['failed'] and proof['result'] == 'WORKER_TOOL_LEDGER_OK', proof
             assert proof['opens'] == [] and proof['fds'] == [], proof
+            assert proof['progress'] == [goal_active], proof
             with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
                 tools = db.execute("SELECT content FROM messages WHERE session_id=? AND role='tool'", (sid,)).fetchall()
                 assert len(tools) == 1 and 'WORKER_TOOL_LEDGER_OK' in tools[0][0], tools
                 assert db.execute('SELECT COUNT(*) FROM session_turn_leases').fetchone()[0] == 0
+                if goal_active:
+                    raw = db.execute('SELECT value FROM state_meta WHERE key=?', (f'goal:{sid}',)).fetchone()[0]
+                    assert GoalState.from_json(raw).plan[0].status == 'open'  # guard progress is read-only
             assert len(peer.requests) == 2
             assert any(tool['function']['name'] == 'terminal' for tool in peer.requests[0]['tools'])
             print(json.dumps(proof | {'inference_requests': len(peer.requests), 'tool_rows': tools}))

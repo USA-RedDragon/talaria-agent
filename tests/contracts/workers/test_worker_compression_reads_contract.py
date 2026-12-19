@@ -139,6 +139,29 @@ def test_lineage_view_replays_the_recorded_view(backend, scope_a):
     assert _call(store, epoch, 2, "compression_lineage_view", target_session_id=SESSION).tip == CHILD
 
 
+def test_goal_progress_only_reads_the_assigned_sessions_active_plan(backend, scope_a):
+    store, epoch = _reader(backend, scope_a)
+    store.state_meta.set(f"goal:{ROOT}", json.dumps({"status": "active", "plan": [{"id": 9, "status": "done"}]}))
+    step = {"id": 1, "status": "open", "done_when": "proof.txt", "newer_than": T1}
+    store.state_meta.set(f"goal:{SESSION}", json.dumps({"goal": "not on the wire", "plan": [step | {"text": "private"}]}))
+
+    def read(sequence, payload):
+        return _call(store, epoch, sequence, "persist_operation", operation="goal.progress", payload=payload)
+
+    with refused("invalid_params"):
+        read(1, {"target": ROOT})
+    with refused("permission_denied"):
+        store.worker_executions.persist_operation(**ident(epoch, session_id=ROOT), operation="goal.progress", payload={})
+    first = read(1, {})
+    assert first == {"goal_progress": {"plan": [step], "compression_root": SESSION}}
+    store.state_meta.set(f"goal:{SESSION}", json.dumps({"status": "paused", "plan": [step]}))
+    assert read(1, {}) == first
+    assert read(2, {}) == {"goal_progress": {"plan": [], "compression_root": SESSION}}
+    _call(store, epoch, 3, "finish")
+    with refused("stale_generation"):
+        read(1, {})
+
+
 # ── compression_history ───────────────────────────────────────────────────────
 
 

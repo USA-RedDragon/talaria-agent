@@ -21,10 +21,13 @@ import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
+
+if TYPE_CHECKING:
+    from agent.runtime_session_store import RuntimeSessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -1856,19 +1859,20 @@ def _turn_facts(session_id: str, since: float) -> Optional[dict[str, Any]]:
     return {"by_user": by_user, "file_writes": writes}
 
 
-def _chat_files_since(session_id: str, since: float) -> int:
+def _chat_files_since(session_id: str, since: float, *, compression_root: str | None = None) -> int:
     """Paths the chat (or its subagents) created at or after ``since``: the created-paths record (file tools,
     commands' own words, traced writes). 0 when it cannot be read."""
     try:
         from tools import created_paths
 
         keys = {str(session_id)}
-        db = _get_session_db()
-        if db is not None:
-            from agent.prompt_cache_scope import _lineage_root
-            root = _lineage_root(str(session_id), db, persistence=db)
-            if root:
-                keys.add(str(root))
+        if compression_root is None:
+            db = _get_session_db()
+            if db is not None:
+                from agent.prompt_cache_scope import _lineage_root
+                compression_root = _lineage_root(str(session_id), db, persistence=db)
+        if compression_root:
+            keys.add(str(compression_root))
         return sum(1 for key in keys for e in created_paths.load(key)["entries"]
                    if isinstance(e, dict) and float(e.get("time") or 0.0) >= since)
     except Exception as exc:
@@ -1975,6 +1979,7 @@ class TurnProgress:
     job_outputs: dict[str, list] = field(default_factory=dict)
     deleg_seen: list[int] = field(default_factory=list)
     steps_done_seen: int = 0
+    worker_store: RuntimeSessionStore | None = None
 
     def advanced(self, session_id: str) -> bool:
         """Read session data on a worker, including when a synchronous callback runs on a loop."""
@@ -1987,16 +1992,31 @@ class TurnProgress:
             return False
 
     def _sample(self, session_id: str) -> bool:
-        goal = load_goal(session_id)
-        plan = goal.plan if goal and goal.status == "active" else []
+        from agent.runtime_session_store import is_worker_process
+
+        compression_root = None
+        if self.worker_store is not None or is_worker_process():
+            # Without the owner, still count this session's files and jobs; never open its DB.
+            compression_root, plan = session_id, []
+            if self.worker_store is not None:
+                try:
+                    view = self.worker_store.read_goal_progress(session_id)
+                    compression_root = view['compression_root']
+                    plan = [GoalStep.from_dict(step) for step in view['plan']]
+                except Exception:
+                    logger.debug("owner goal progress unavailable for %s", session_id, exc_info=True)
+        else:
+            goal = load_goal(session_id)
+            plan = goal.plan if goal and goal.status == "active" else []
         # Results prove writes directly during execution; don't reread the transcript
         # (it includes proposed tool calls that may not even have run yet).
-        obs = observe_session_progress(session_id, self, plan)
+        obs = observe_session_progress(session_id, self, plan, compression_root=compression_root)
         # Unlike the goal's empty-wait detector, a guard counts even a silent exit once.
         return bool(obs["progressed"] or obs["empty"])
 
 
-def observe_session_progress(session_id: str, state: GoalState | TurnProgress, plan: list[GoalStep]) -> dict[str, Any]:
+def observe_session_progress(session_id: str, state: GoalState | TurnProgress, plan: list[GoalStep], *,
+                             compression_root: str | None = None) -> dict[str, Any]:
     """Measure file, verified step, child and job deltas and advance only the caller's cursor."""
     now = time.time()
     since, facts, empty_waits = state.progress_mark, None, 0
@@ -2004,7 +2024,8 @@ def observe_session_progress(session_id: str, state: GoalState | TurnProgress, p
         since = since or state.created_at
         facts = _turn_facts(session_id, since)
         empty_waits = state.empty_waits
-    files = _chat_files_since(session_id, since) + (facts or {}).get("file_writes", 0)
+    files = (_chat_files_since(session_id, since) if compression_root is None else
+             _chat_files_since(session_id, since, compression_root=compression_root)) + (facts or {}).get("file_writes", 0)
     done = sum(1 for s in plan if s.status == "done")
     # Goal evaluation already checked and saved artifacts. The guard must not
     # write back a stale goal when the user changes it during a device stat.

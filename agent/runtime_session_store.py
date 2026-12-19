@@ -312,6 +312,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
+    def read_goal_progress(self, session_id):
+        self._session(session_id)
+        return self._apply('goal.progress', {})['goal_progress']
+
     def _apply(self, operation, payload):
         with self.lock:
             if self.failure:

@@ -3,9 +3,11 @@ import json
 import os
 from pathlib import Path
 import sys
+import traceback
 
 import psutil
 
+from hermes_cli.goals import TurnProgress
 from hermes_cli.process_identity import worker_birth
 from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
 from tests.gateway.fixtures.agent_persistence_worker import writable_fds
@@ -17,8 +19,17 @@ def main():
     opens = []
     def audit(event, args):
         if event == 'sqlite3.connect' and 'state.db' in str(args[0]):
-            opens.append(str(args[0]))
+            opens.append({'path': str(args[0]), 'stack': traceback.format_stack(limit=30)[:-1]})
     sys.addaudithook(audit)
+    progress = []
+    advanced = TurnProgress.advanced
+
+    def observe(cursor, session_id):
+        result = advanced(cursor, session_id)
+        progress.append(result)
+        return result
+
+    TurnProgress.advanced = observe
     rpc = WorkerRPC(home)
     scope = dict(profile_id=str(home), session_id=command['session_id'], execution_id='tool-worker', generation=0,
                  pid=os.getpid(), birth=worker_birth(psutil.Process()), secret='private-tool-worker')
@@ -35,7 +46,8 @@ def main():
         result = agent.run_conversation('Run the inert terminal marker, then report it.')
         finished = store.finish()
         Path(command['receipt']).write_text(json.dumps({'result': result['final_response'],
-            'failed': result.get('failed'), 'opens': opens, 'fds': writable_fds(), 'finished': finished}))
+            'failed': result.get('failed'), 'opens': opens, 'fds': writable_fds(), 'finished': finished,
+            'progress': progress}))
     finally:
         agent._end_session_on_close = False
         agent.close()

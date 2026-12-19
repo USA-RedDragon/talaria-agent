@@ -158,6 +158,7 @@ OPERATION_HANDLERS: dict[str, receipt.Handler] = {
     "compression.publish": compaction._publish,
     "compression.context": compression_reads._context,
     "compression.lineage": compression_reads._lineage,
+    "goal.progress": compression_reads._goal_progress,
     "compression.boundary": compression._boundary,
     "compression.history": compression_reads._history,
     **{"compression.lock." + action: compression._lock(action) for action in ("acquire", "renew", "holder")},

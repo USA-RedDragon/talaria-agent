@@ -34,7 +34,7 @@ RETIRED_RECEIPT = {"retired": True}
 READ_ONLY = frozenset({
     "compression.context", "compression.lineage", "compression.history", "compression.watermark", "compression.lock.holder",
     "compression.boundary", "session.lifecycle", "session.tail_role", "session.row_role", "session.next_title", "delegation.read",
-    "delegation.pending_results",
+    "delegation.pending_results", "goal.progress",
 })
 
 
@@ -209,7 +209,7 @@ def apply(store: Any, operation: str, payload: Any, handler: Handler, *, epoch: 
 
 
 def compact_terminal_receipts(authority: dict[str, Any], tables: dict[str, Any], execution_id: str) -> None:
-    """Retire the live descendants, shrink this execution's read receipts (results carrying ``messages``, ``session`` or ``inbox_read``) to the retired marker, and end a child's own session row."""
+    """Retire the live descendants, shrink this execution's read copies, and end a child's own session row."""
     low = execution_id + CHILD_SEPARATOR
     for child in [row for eid, row in authority["workers"].items() if eid.startswith(low) and row["status"] != "terminal"]:
         child["status"] = "terminal"
@@ -223,7 +223,7 @@ def compact_terminal_receipts(authority: dict[str, Any], tables: dict[str, Any],
 def _compact(authority: dict[str, Any], execution_id: str) -> None:
     for (eid, _sequence), receipt in authority["receipts"].items():
         result = receipt["result"]
-        if eid == execution_id and isinstance(result, dict) and ("messages" in result or "session" in result or "inbox_read" in result):
+        if eid == execution_id and isinstance(result, dict) and {"messages", "session", "inbox_read", "goal_progress"} & result.keys():
             receipt["result"] = dict(RETIRED_RECEIPT)
 
 
