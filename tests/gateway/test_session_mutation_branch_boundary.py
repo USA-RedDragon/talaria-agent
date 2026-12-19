@@ -2,7 +2,7 @@
 
 Desktop branches from a chosen message; the canonical branch used to clone every active parent
 row, so later instructions and answers the user meant to leave behind rode into the child. The
-boundary is a physical row id (``through_message_id``), validated against the parent's active
+boundary is a physical row id (``through_message_id``), validated against the parent's stored
 transcript inside the receipt transaction and part of the retry identity.
 """
 from types import SimpleNamespace
@@ -35,7 +35,7 @@ async def test_branch_through_a_middle_message_excludes_later_and_concurrent_row
     ref = create_local_session(authority, owner.actor, dict(request_id='branch-boundary', source='cli',
                                                               cwd=str(tmp_path), model='m', toolsets=[]))
     sid = ref.session_id
-    seed_messages(db, sid, {'role': 'user', 'content': 'KEEP question'})
+    first, = seed_messages(db, sid, {'role': 'user', 'content': 'KEEP question'})
     call = [{'id': 'c1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]
     boundary, = seed_messages(db, sid, {'role': 'assistant', 'content': 'KEEP reading', 'tool_calls': call})
     seed_messages(db, sid, {'role': 'tool', 'content': 'KEEP tool result', 'tool_call_id': 'c1'})
@@ -69,5 +69,27 @@ async def test_branch_through_a_middle_message_excludes_later_and_concurrent_row
         session = session_row(db, sid)
         refused = await mutate('foreign', {'through_message_id': foreign})
         assert refused['error']['message'] == 'invalid_params', refused
+
+        from persistence.conversation.messages import NewMessage
+        db.messages.compact(sid, [NewMessage.from_live({'role': 'user', 'content': 'later summary',
+                                                        '_compressed_summary': True})])
+        session = session_row(db, sid)
+        archived = await mutate('archive', {'through_message_id': boundary})
+        assert 'result' in archived, archived
+        fork = archived['result']['branched_session_id']
+        assert [m['content'] for m in conversation(db, fork)] == [
+            'KEEP question', 'KEEP reading', 'KEEP tool result']
+        assert [m['content'] for m in conversation(db, sid)] == ['later summary']
+        session = session_row(db, sid)
+        empty = await mutate('first', {'before_message_id': first})
+        assert 'result' in empty, empty
+        assert not conversation(db, empty['result']['branched_session_id'])
+        queued, _ = db.admissions.admit(epoch=authority.epoch, principal_id='human', session_id=sid,
+                                        request_id='pending', payload={'text': 'not part of the fork'})
+        session = session_row(db, sid)
+        while_busy = await mutate('busy', {'through_message_id': boundary})
+        assert 'result' in while_busy, while_busy
+        assert while_busy['result']['copied_messages'] == 3
+        db.admissions.cancel(epoch=authority.epoch, admission_id=queued.admission_id)
     finally:
         await owner.close()

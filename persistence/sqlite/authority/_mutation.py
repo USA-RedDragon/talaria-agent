@@ -82,7 +82,7 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
             from ._runtime_picks import local_snapshot
             snapshot = local_snapshot(holder, conn, session_id)
             if operation == 'branch':
-                # The branch commit's own idle rule (queued input too), before the owner starts servers.
+                # Only editor server discovery needs this gate; plain snapshots launch nothing.
                 from ._runtime_guards import require_idle
                 require_idle(holder, conn, list({session_id, snapshot['target']}))
             return {'snapshot': snapshot}, None, False

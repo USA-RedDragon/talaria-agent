@@ -143,10 +143,11 @@ class ModelPick(_Command):
 
 @dataclass(frozen=True, slots=True)
 class Branch(_Command):
-    """``branch``: an independent local route copying the active transcript through ``through_message_id``."""
+    """``branch``: an independent local route copying a prefix through or before a stored message."""
 
     title: str | None = None
     through_message_id: int | None = None
+    before_message_id: int | None = None
     mcp_servers_fingerprint: str | None = None
     operation: ClassVar[str] = "branch"
 
@@ -156,6 +157,8 @@ class Branch(_Command):
             out["title"] = self.title
         if self.through_message_id is not None:
             out["through_message_id"] = self.through_message_id
+        if self.before_message_id is not None:
+            out["before_message_id"] = self.before_message_id
         if self.mcp_servers_fingerprint is not None:
             out["mcp_servers"] = {"fingerprint": self.mcp_servers_fingerprint}
         return out
@@ -299,7 +302,7 @@ def _parse_model(operation: str, payload: dict[str, Any]) -> MutationCommand | N
 
 
 def _parse_branch(operation: str, payload: dict[str, Any]) -> MutationCommand | None:
-    if set(payload) - {"title", "through_message_id", "mcp_servers"}:
+    if set(payload) - {"title", "through_message_id", "before_message_id", "mcp_servers"}:
         return None
     fingerprint = _editor_fingerprint(payload["mcp_servers"]) if "mcp_servers" in payload else None
     if "mcp_servers" in payload and fingerprint is None:
@@ -309,7 +312,11 @@ def _parse_branch(operation: str, payload: dict[str, Any]) -> MutationCommand | 
     through = payload.get("through_message_id")
     if "through_message_id" in payload and not (type(through) is int and through > 0):
         return None
-    return Branch(title=payload.get("title"), through_message_id=through, mcp_servers_fingerprint=fingerprint)
+    before = payload.get("before_message_id")
+    if "before_message_id" in payload and (through is not None or type(before) is not int or before <= 0):
+        return None
+    return Branch(title=payload.get("title"), through_message_id=through, before_message_id=before,
+                  mcp_servers_fingerprint=fingerprint)
 
 
 def _parse_policy(operation: str, payload: dict[str, Any]) -> MutationCommand | None:

@@ -11,6 +11,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 
 VALID = [
+    ("branch", {"before_message_id": 3}, rt.Branch(before_message_id=3)),
     ("model", {"model": "gpt", "provider": "openai", "reasoning": "high"}, rt.ModelPick("gpt", provider="openai", reasoning="high")),
     ("branch", {"title": "b", "through_message_id": 3, "mcp_servers": {"fingerprint": "f"}}, rt.Branch(title="b", through_message_id=3, mcp_servers_fingerprint="f")),
     ("reasoning", {"effort": None}, rt.ReasoningPick(None)),
@@ -30,6 +31,7 @@ VALID = [
 
 INVALID = [
     ("model", {"model": " "}), ("model", {"model": "m", "reasoning": "hgih"}), ("model", {"model": "m", "extra": "x"}),
+    ("branch", {"before_message_id": 0}), ("branch", {"through_message_id": 1, "before_message_id": 2}),
     ("branch", {"through_message_id": 0}), ("branch", {"mcp_servers": {"fingerprint": 1}}), ("reasoning", {"effort": "loud"}),
     ("workspace", {"cwd": "  "}), ("edit_policy", {"policy": "never"}), ("compress", {"keep_last": 2}), ("compress", {"preview": 1}),
     ("delete", {"x": 1}), ("import", {"sessions": {}}), ("rewind", {"target_message_id": True}), ("rename", {"title": 1}),
@@ -175,13 +177,15 @@ def test_a_rewind_receipt_carries_the_typed_text_of_a_withheld_prompt(backend, s
     epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
     store.sessions.create(NewSession(session_id="s-held", source="cli"))
     placeholder = "[Message withheld: a pre_llm_call policy hook blocked it.]"
-    target = store.messages.append("s-held", NewMessage(role="user", content=placeholder, display_metadata={"withheld_prompt": "the typed ask"}))
+    from session_rules.authorship import typed
+    metadata = {"withheld_prompt": "the typed ask", "authorship": typed("the typed ask")}
+    target = store.messages.append("s-held", NewMessage(role="user", content=placeholder, display_metadata=metadata))
     store.messages.append("s-held", NewMessage(role="assistant", content="blocked"))
     row = store.sessions.get("s-held")
     outcome = store.runtime.mutate(epoch, principal_id="p", session_id="s-held", request_id="rw-held", expected_revision=row.runtime_revision,
                                    command=rt.Rewind(int(target)), expected_generation=row.runtime_generation, owner=None)
     assert outcome.result["target_message"]["content"] == "the typed ask"
-    assert outcome.result["target_message"]["display_metadata"] == {"withheld_prompt": "the typed ask"}
+    assert outcome.result["target_message"]["display_metadata"] == metadata
 
 
 def test_import_creates_absent_rows_and_refuses_a_deleted_id(backend, scope_a):

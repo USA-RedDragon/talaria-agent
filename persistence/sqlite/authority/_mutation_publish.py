@@ -62,26 +62,46 @@ def compress_in_transaction(holder, conn, session_id, payload, prepared):
                    'summary': prepared.get('summary')}
 
 
-def _branch_boundary(conn, target, through):
-    """Highest row id the branch copies. ``through`` must name an active row of the physical
-    target (after compression that is the continuation, whose ids the viewer was shown); rows
-    appended later, even in this same commit window, have larger ids and stay out. The tool
-    results that directly follow an assistant boundary answer its calls, so they belong to it."""
-    if through is None:
-        return conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id=? AND active=1',
-                            (target,)).fetchone()[0]
-    row = conn.execute('SELECT role FROM messages WHERE id=? AND session_id=? AND active=1',
-                       (through, target)).fetchone()
-    if row is None:
-        raise AuthorityRefusal('invalid_params')
-    if row['role'] == 'assistant':
-        following = conn.execute('SELECT id, role FROM messages WHERE session_id=? AND active=1 AND id>? '
-                                 'ORDER BY id', (target, through))
-        for later in following:
-            if later['role'] != 'tool':
-                break
-            through = later['id']
-    return through
+def _branch_rows(holder, conn, saved, target, payload):
+    from ..conversation._store.messages import _tail_rows_after_watermark
+
+    before = payload.get('before_message_id')
+    through = before or payload.get('through_message_id')
+    where = 'session_id=? AND active=1'
+    args = [target]
+    if through is not None:
+        row = conn.execute('SELECT session_id, role, active FROM messages WHERE id=? AND (active=1 OR compacted=1)',
+                           (through,)).fetchone()
+        if row is None:
+            raise AuthorityRefusal('invalid_params')
+        source = row['session_id']
+        if source != target:
+            for ancestor in reversed(saved.get('lineage', [])[:-1]):
+                if conn.execute('SELECT end_reason FROM sessions WHERE id=?', (ancestor,)).fetchone()[0] != 'compression':
+                    raise AuthorityRefusal('invalid_params')
+                if ancestor == source:
+                    break
+            else:
+                raise AuthorityRefusal('invalid_params')
+        args = [source]
+        if not row['active']:
+            # Replay the historical model window, never a newer summary containing later turns.
+            where = ('session_id=? AND compacted=1 AND id>=COALESCE((SELECT MAX(id) FROM messages '
+                     'WHERE session_id=? AND compacted=1 AND _compressed_summary=1 AND id<=?),0)')
+            args.extend([source, through])
+        if before is not None:
+            if row['role'] != 'user':
+                raise AuthorityRefusal('invalid_params')
+            through -= 1
+        elif row['role'] == 'assistant':
+            for later in conn.execute(f'SELECT id, role FROM messages WHERE {where} AND id>? ORDER BY id',
+                                      [*args, through]):
+                if later['role'] != 'tool':
+                    break
+                through = later['id']
+        where += ' AND id<=?'
+        args.append(through)
+    return _tail_rows_after_watermark(holder, conn, f'SELECT id,tool_calls FROM messages WHERE {where} ORDER BY id', args)
 
 
 def _child_policy(policy, child, prepared):
@@ -111,7 +131,8 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
         raise AuthorityRefusal('runtime_coordination_required')
     saved = json.loads(row[0])
     target = validate_local_lineage(conn, saved)
-    require_idle(holder, conn, list({session_id, target}))
+    if prepared is not None or saved['policy'].get('editor_mcp_json'):
+        require_idle(holder, conn, list({session_id, target}))
     request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex
     child = local_session_id(saved['profile_id'], saved['principal_id'], request_id)
     policy = _child_policy(saved['policy'], child, prepared)
@@ -130,10 +151,8 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
         cwd=policy['cwd'], profile_name=parent['profile_name'])
     conn.execute('UPDATE sessions SET session_key=?,chat_id=?,origin_json=?,system_prompt_hash=? WHERE id=?',
                  (route, child, _json(source.to_dict()), parent['system_prompt_hash'], child))
-    from ..conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
-    ids, tools = _tail_rows_after_watermark(holder, conn,
-        'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 AND id<=? ORDER BY id',
-        [target, _branch_boundary(conn, target, payload.get('through_message_id'))])
+    from ..conversation._store.messages import _clone_message_rows
+    ids, tools = _branch_rows(holder, conn, saved, target, payload)
     _clone_message_rows(holder, conn, ids, session_id=child)
     conn.execute('UPDATE sessions SET message_count=?,tool_call_count=? WHERE id=?', (len(ids), tools, child))
     from ..conversation._store.titles import _set_session_title_in_transaction
