@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Literal, Mapping, Optional, Sequence, Unpack
 
 from persistence.authority.admissions import AdmissionId
+from persistence.authority.coordination import DelegationResultReceipt
 from persistence.authority.vocabulary import OwnerRule
 from persistence.conversation.messages import ConversationPeer
 from persistence.conversation.sessions import SessionLifecycleStatus, TitleSource
@@ -403,6 +404,16 @@ class SQLiteWorkerExecutionRepository:
 
     def _delivery(self, action: str, claim: WorkerDelegationClaim | WorkerDelegationPayload, *identity: Any) -> bool:
         return bool(self._ledger('delegation.' + action, delegation_payload(claim), *identity))
+
+    def pending_delegation_results(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, limit: int | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> list[DelegationResultReceipt]:
+        payload = limit.payload if isinstance(limit, WorkerDelegationPayload) else {'parent_session_id': session_id, 'limit': limit}
+        value = self._ledger('delegation.pending_results', payload, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)
+        return [DelegationResultReceipt(**row) for row in value]
+
+    def ack_delegation_result(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, receipt_id: str | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:
+        payload = receipt_id.payload if isinstance(receipt_id, WorkerDelegationPayload) else {'parent_session_id': session_id, 'receipt_id': receipt_id}
+        value = self._ledger('delegation.ack_result', payload, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)
+        return bool(value)
 
     def claim_delegation_delivery(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, claim: WorkerDelegationClaim | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:
         return self._delivery('claim', claim, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)

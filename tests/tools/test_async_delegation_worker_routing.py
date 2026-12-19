@@ -55,6 +55,25 @@ def test_worker_ledger_paths_are_closed_and_process_scoped(monkeypatch):
     assert store.calls[0][1]['task'] == {'goal': 'inert'}
 
 
+def test_worker_inbox_refuses_other_parents_before_journaling(monkeypatch):
+    from tools import async_delegation_worker as worker
+    monkeypatch.setattr(runtime_session_store, '_worker_process', True)
+    store = Store()
+    monkeypatch.setattr(worker, '_store', store)
+    inbox = worker.worker_ledger()
+    for parent in ('other', '', None):
+        with pytest.raises(runtime_session_store.WorkerPersistenceError, match='permission_denied'):
+            inbox.pending_results(parent, 10)
+        with pytest.raises(runtime_session_store.WorkerPersistenceError, match='permission_denied'):
+            inbox.ack_result(parent, 'receipt')
+    for invalid in (True, None, '', 'x' * 513):
+        with pytest.raises(runtime_session_store.WorkerPersistenceError, match='invalid_params'):
+            inbox.ack_result('parent', invalid)
+        with pytest.raises(runtime_session_store.WorkerPersistenceError, match='invalid_params'):
+            inbox.pending_results('parent', invalid)
+    assert store.calls == []
+
+
 def test_unbound_worker_refuses_before_persistence_and_dispatch_state(monkeypatch):
     from tools import async_delegation_worker as worker
     monkeypatch.setattr(runtime_session_store, '_worker_process', True)

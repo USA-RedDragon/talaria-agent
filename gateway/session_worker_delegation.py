@@ -56,6 +56,10 @@ def persist_worker_delegation(store, *, epoch, execution_id, session_id, generat
         return {'value': None}
     if name == 'read':
         return {'value': asdict(workers.read_delegation(**receipt, delegation_id=sent))}
+    if name == 'pending_results':
+        return {'value': [asdict(row) for row in workers.pending_delegation_results(**receipt, limit=sent)]}
+    if name == 'ack_result':
+        return {'value': workers.ack_delegation_result(**receipt, receipt_id=sent)}
     if name == 'unscheduled':
         workers.withdraw_delegation(**receipt, delegation_id=sent)
         return {'value': None}

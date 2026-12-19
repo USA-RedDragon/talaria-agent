@@ -88,8 +88,8 @@ def _end_child_row(conn, execution_id):
 def compact_terminal_receipts(conn, execution_id):
     """Every terminal transition calls this, so it also retires the execution's delegated children.
     Once an execution is terminal its read receipts are dead weight: a ``compression.history``
-    read stores the whole transcript and a context read a full session row, so keeping them leaves
-    one full-history copy per managed turn and ``state.db`` grows quadratically. They shrink to a
+    read stores the whole transcript, an inbox read its pending results, and a context read a full
+    session row. Keeping every copy can grow ``state.db`` quadratically. They shrink to a
     marker in the closing transaction (an exact late replay is refused ``stale_generation``, as
     after retirement); ``payload_digest`` stays, so a late duplicate with other content still
     conflicts. Mutation acknowledgements (counts, row annotations, assignments) stay replayable."""
@@ -104,7 +104,8 @@ def compact_terminal_receipts(conn, execution_id):
 def _compact(conn, execution_id):
     conn.execute("UPDATE worker_receipts SET result_json=? WHERE execution_id=? AND json_valid(result_json) "
                  "AND (json_type(result_json, '$.messages') IS NOT NULL "
-                 "OR json_type(result_json, '$.session') IS NOT NULL)",
+                 "OR json_type(result_json, '$.session') IS NOT NULL "
+                 "OR json_type(result_json, '$.inbox_read') IS NOT NULL)",
                  (json.dumps(RETIRED_RECEIPT), execution_id))
 
 

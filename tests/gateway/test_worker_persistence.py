@@ -47,6 +47,7 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
                 sid = asyncio.run(create(desc))
                 first = command('start', home=str(home), session_id=sid)
                 assert first['registered'], first
+                assert first['inbox'] == ['deleg_inbox', 'completed', {'summary': 'inbox-marker'}]
                 assert first['rows'] == 3 and first['lost_ack_replayed']
                 assert first['wrong_session'] == 'permission_denied'
                 assert first['wrong_profile'] == 'profile_mismatch'

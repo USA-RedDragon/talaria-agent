@@ -145,6 +145,7 @@ CASES = [
          _ledger("record_delegation_child", child=WorkerDelegationChild(delegation_id=DELEGATION, entry={"task_index": 0, "status": "ok"})),
          store_seed=_store_dispatch, sequence=2),
     Case("read_delegation", _ledger("read_delegation", delegation_id=DELEGATION), store_seed=_store_completed, sequence=3),
+    Case("pending_delegation_results", _ledger("pending_delegation_results", limit=10), store_seed=_store_completed, sequence=3),
     Case("claim_delegation_delivery",
          _ledger("claim_delegation_delivery", claim=WorkerDelegationClaim(delegation_id=DELEGATION, claim_id="c1")),
          store_seed=_store_completed, sequence=3),
@@ -195,3 +196,14 @@ def test_verb_is_one_transaction(backend, scope_a, frozen, case):
     idn = ident(epoch, case.sequence)
     rolls_back(store, path, lambda: case.call(store, idn), *case.fail_at)
     one_transaction(store, lambda: case.call(store, idn))
+
+
+def test_worker_inbox_ack_is_atomic_with_its_receipt(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = seed_store(store, extra=_store_completed)
+    [row] = store.coordination.pending_delegation_results(parent_session_id=SESSION)
+    ack = _ledger("ack_delegation_result", receipt_id=row.receipt_id)
+    rolls_back(store, store_path(scope_a), lambda: ack(store, ident(epoch, 3)))
+    assert store.coordination.pending_delegation_results(parent_session_id=SESSION) == [row]
+    assert one_transaction(store, lambda: ack(store, ident(epoch, 3))) is True
+    assert store.coordination.pending_delegation_results(parent_session_id=SESSION) == []

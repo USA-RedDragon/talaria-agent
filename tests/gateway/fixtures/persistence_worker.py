@@ -74,7 +74,22 @@ for line in sys.stdin:
             assert original('worker.persist', **saved) == recovered[0]
             store.queue_token_counts(sid, input_tokens=11, model='inert-model', api_call_count=1)
             assert store.flush_token_counts()
+            # Read on a running loop (as in Relay), then lose the owner before
+            # explicit acknowledgement. The worker must never open state.db.
+            import asyncio
+            import time
+            from tools.async_delegation_worker import worker_ledger
+            ledger = worker_ledger()
+            route = dict(parent_session_id=sid, session_key=store.get_session(sid).get('session_key') or '',
+                         origin_session_id='', origin_ui_session_id='', delegation_id='deleg_inbox')
+            ledger.dispatch(dict(route, goal='inert', dispatched_at=time.time()))
+            ledger.complete(dict(route, type='async_delegation', status='completed', completed_at=time.time()),
+                            {'summary': 'inbox-marker'})
+            async def pending():
+                return ledger.pending_results(sid, limit=1)
+            [row] = asyncio.run(pending())
             output = {'registered': True, 'rows': 3, 'lost_ack_replayed': True,
+                'inbox': [row.delegation_id, row.state, row.result],
                 'epoch': scope['epoch'], 'pid': os.getpid(),
                 'conflict': reason(lambda: original('worker.persist', **(saved | {'payload': {'messages': []}}))),
                 'wrong_session': reason(lambda: original('worker.persist', **(saved | {'session_id': 'foreign'}))),
@@ -95,6 +110,15 @@ for line in sys.stdin:
             assert reason(lambda: transport('worker.adopt', **{k: v for k, v in bad.items() if k != 'epoch'})) == 'permission_denied'
             store.adopt(adopted['owner_epoch'])
             assert len(store.retry_pending()) == 1
+            assert asyncio.run(pending()) == [row]
+            async def acknowledge():
+                return ledger.ack_result(sid, row.receipt_id)
+            store.rpc = lose_ack
+            assert reason(lambda: asyncio.run(acknowledge())) == 'lost_ack'
+            store.rpc = original
+            assert store.retry_pending() == [{'value': True}]
+            assert not asyncio.run(acknowledge())
+            assert asyncio.run(pending()) == []
             store.refresh_session_turn_lease(sid, 'owned-worker-lease')
             store.release_session_turn_lease(sid, 'owned-worker-lease')
             assert store.finish()['status'] == 'terminal'

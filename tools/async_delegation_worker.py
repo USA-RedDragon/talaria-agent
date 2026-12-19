@@ -63,6 +63,27 @@ class WorkerDelegationLedger:
     def read(self, delegation_id):
         return self.store._apply('delegation.read', {'delegation_id': delegation_id})['value']
 
+    def _inbox(self, parent_session_id, operation, **payload):
+        if not parent_session_id or parent_session_id != self.store.scope['session_id']:
+            raise WorkerPersistenceError('permission_denied')
+        # Echo the expected parent so a rotation between this check and the
+        # outbox write cannot silently redirect the operation to another inbox.
+        return call_off_event_loop(self.store._apply, operation,
+                                   {'parent_session_id': parent_session_id, **payload})['value']
+
+    def pending_results(self, parent_session_id, limit=10):
+        if type(limit) is not int:
+            raise WorkerPersistenceError('invalid_params')
+        rows = self._inbox(parent_session_id, 'delegation.pending_results', limit=limit)
+        from persistence.authority.coordination import DelegationResultReceipt
+        return [DelegationResultReceipt(**row) for row in rows]
+
+    def ack_result(self, parent_session_id, receipt_id):
+        # A rejected RPC leaves a pending receipt, blocking every later write.
+        if not isinstance(receipt_id, str) or not 1 <= len(receipt_id) <= 512:
+            raise WorkerPersistenceError('invalid_params')
+        return self._inbox(parent_session_id, 'delegation.ack_result', receipt_id=receipt_id)
+
     def claim(self, delegation_id, claim_id):
         return self.store._apply('delegation.claim', {'delegation_id': delegation_id, 'claim_id': claim_id})['value']
 
