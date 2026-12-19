@@ -327,6 +327,29 @@ def _unscheduled(holder, conn, session_id, payload, *, execution_id):
     return {'value': None}
 
 
+# The inbox follows the verified parent, not the execution that originally
+# dispatched the work. Use the receipt transaction's connection for both verbs.
+def _pending_results(holder, conn, session_id, payload):
+    _shape(payload, {'parent_session_id', 'limit'})
+    if payload['parent_session_id'] != session_id:
+        raise AuthorityRefusal('permission_denied')
+    if type(payload['limit']) is not int:
+        raise AuthorityRefusal('invalid_params')
+    from dataclasses import asdict
+    from ..authority._delegation_results import pending_delegation_results
+    rows = pending_delegation_results(conn, parent_session_id=session_id, limit=payload['limit'])
+    return {'value': [asdict(row) for row in rows], 'inbox_read': True}
+
+
+def _ack_result(holder, conn, session_id, payload):
+    _shape(payload, {'parent_session_id', 'receipt_id'})
+    if payload['parent_session_id'] != session_id:
+        raise AuthorityRefusal('permission_denied')
+    _text(payload['receipt_id'])
+    from ..authority._delegation_results import ack_delegation_result
+    return {'value': ack_delegation_result(conn, parent_session_id=session_id, receipt_id=payload['receipt_id'])}
+
+
 # The ``delegation.*`` handler table, bound to one verified worker process.
 def worker_delegation_handlers(execution_id, worker_pid, worker_birth, owner_started_at, probe_refused):
     """Register these handlers only after gateway worker identity verification."""
@@ -337,6 +360,7 @@ def worker_delegation_handlers(execution_id, worker_pid, worker_birth, owner_sta
     handlers = {name: partial(fn, execution_id=execution_id) for name, fn in {
         'complete': _complete, 'child': _child, 'read': _read, 'claim': _claim,
         'unscheduled': _unscheduled}.items()}
+    handlers.update(pending_results=_pending_results, ack_result=_ack_result)
     handlers['dispatch'] = partial(_dispatch, execution_id=execution_id, worker_pid=worker_pid,
                                    owner_started_at=owner_started_at, probe_refused=probe_refused)
     handlers.update({name: partial(_delivery, execution_id=execution_id, action=name) for name in _DELIVERY_UPDATES})

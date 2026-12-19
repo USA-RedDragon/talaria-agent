@@ -4,7 +4,7 @@ A compute worker that dispatches background delegations keeps their rows on its 
 
 Every receipted verb takes the worker's verified process identity, ``worker_pid`` and ``worker_birth`` (the claim's ``pid`` and ``birth``), apart from the payload, and checks it first (gateway/session_worker_delegation.py:176-181): ``execution_id`` a non-empty string of at most 512 characters, ``worker_pid`` a positive int, ``worker_birth`` a finite non-negative int or float, each else ``invalid_params``, before the payload's mapping check, the receipt fences and the replay of a stored receipt.
 
-Ownership, the first step of every verb but ``dispatch_delegation``: ``delegation_id`` a non-empty string of at most 512 characters (``invalid_params``); an unknown id ``not_found``; a delegation of another session or another execution ``permission_denied``. The delivery attempt cap is ``DELEGATION_MAX_DELIVERY_ATTEMPTS`` and the claim staleness ``DELEGATION_CLAIM_STALE_SECONDS`` (``persistence/authority/coordination.py``).
+The parent inbox (``pending_results`` and ``ack_result``) belongs to the verified session, across worker executions; an echoed parent different from that session is ``permission_denied``. For the remaining verbs except ``dispatch_delegation``, ownership is checked first: ``delegation_id`` a non-empty string of at most 512 characters (``invalid_params``); an unknown id ``not_found``; a delegation of another session or another execution ``permission_denied``. The delivery attempt cap is ``DELEGATION_MAX_DELIVERY_ATTEMPTS`` and the claim staleness ``DELEGATION_CLAIM_STALE_SECONDS`` (``persistence/authority/coordination.py``).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from ..core.fences import AuthorityEpoch, ExecutionGeneration
 from ..core.identity import JsonValue, SessionId
 
 if TYPE_CHECKING:
+    from ..authority.coordination import DelegationResultReceipt
     from .executions import WorkerExecutionId
 
 __all__ = [
@@ -118,6 +119,14 @@ class WorkerDelegationLedger(Protocol):
 
     def read_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, delegation_id: str | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> WorkerDelegationView:
         """``delegation.read`` (:124-129): ownership, then the view."""
+        ...
+
+    def pending_delegation_results(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, limit: int | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> list[DelegationResultReceipt]:
+        """``delegation.pending_results``: read the verified parent's unacknowledged completion snapshots without consuming them."""
+        ...
+
+    def ack_delegation_result(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, receipt_id: str | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:
+        """``delegation.ack_result``: acknowledge one pending receipt of the verified parent; not a transport delivery ack."""
         ...
 
     def claim_delegation_delivery(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, claim: WorkerDelegationClaim | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:

@@ -104,7 +104,7 @@ def test_no_verb_sends_a_retired_operation(backend, scope_a, monkeypatch):
         with pytest.raises(_Sent):
             getattr(workers, name)(**kwargs)
     # Every receipted verb sends its own operation, and none sends a retired one.
-    assert len(receipted) == len(sent) == len(set(sent)) == 54
+    assert len(receipted) == len(sent) == len(set(sent)) == 56
     assert not set(sent) & set(RETIRED)
 
 
@@ -131,7 +131,7 @@ def _dummy(name: str, param: inspect.Parameter) -> Any:
         "max_spawn_depth": 1, "task": "t", "worker_pid": 1, "worker_birth": 1.0, "owner_started_at": None, "delegation_id": "d",
         "dispatch": WorkerDelegationDispatch(delegation_id="d", task={}, dispatched_at=1.0, session_key="",
                                              parent_session_id=SESSION, origin_ui_session_id="", origin_session_id=""),
-        "completion": WorkerDelegationCompletion(event={}, result={}),
+        "completion": WorkerDelegationCompletion(event={}, result={}), "receipt_id": "r", "limit": 10,
         "child": WorkerDelegationChild(delegation_id="d", entry={}), "claim": WorkerDelegationClaim(delegation_id="d", claim_id="c"),
     }
     return values[name]

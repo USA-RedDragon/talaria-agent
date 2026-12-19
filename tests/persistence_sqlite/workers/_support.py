@@ -23,7 +23,7 @@ SECRET = "adoption-secret-0123456789abcdef"
 #: The clock :func:`frozen` pins.
 NOW = 1_700_000_000.25
 #: Every table a worker operation writes.
-WORKER_TABLES = (*AUTHORITY_TABLES, "async_delegations", "compression_locks", "session_turn_leases", "system_prompts",
+WORKER_TABLES = (*AUTHORITY_TABLES, "async_delegations", "delegation_result_inbox", "compression_locks", "session_turn_leases", "system_prompts",
                  "session_model_usage", "conversation_generations")
 
 

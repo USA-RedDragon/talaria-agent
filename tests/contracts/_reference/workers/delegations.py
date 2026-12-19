@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import math
 import time
+from dataclasses import asdict
 from typing import Any, Literal, Mapping, Optional
 
 from persistence.authority.coordination import (
@@ -19,6 +20,7 @@ from persistence.authority.coordination import (
     DELEGATION_ORIGIN_SOURCES,
     DELEGATION_ROUTE_KEYS,
     DELEGATION_TASK_KEYS,
+    DelegationResultReceipt,
 )
 from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.core.identity import JsonValue, SessionId
@@ -33,6 +35,9 @@ from persistence.workers.delegations import (
 )
 from persistence.workers.executions import WorkerExecutionId
 
+from ..authority._delegation_results import (
+    ack_delegation_result, delegation_result_parent_ids, pending_delegation_results, record_delegation_result,
+)
 from .receipt import Handler, Step, denied, refuse
 
 __all__ = ["InMemoryWorkerDelegationLedger", "_dispatch_row"]
@@ -129,6 +134,7 @@ def _complete(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     if row["state"] != "running":
         refuse("admission_conflict")
     row.update(state=event["status"], completed_at=event["completed_at"], updated_at=time.time(), event=event, result=payload["result"], delivery_state=delivery)
+    record_delegation_result(step.tables.setdefault("delegation_result_inbox", {}), row)
     return {"value": None}
 
 
@@ -210,6 +216,30 @@ def _unscheduled(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     return {"value": None}
 
 
+def _pending_results(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
+    _shape(payload, {"parent_session_id", "limit"})
+    if payload["parent_session_id"] != step.session_id:
+        raise denied("session", step.session_id)
+    if type(payload["limit"]) is not int:
+        refuse("invalid_params")
+    parent = SessionId(step.session_id)
+    rows = pending_delegation_results(
+        step.tables.get("delegation_result_inbox", {}), parent_session_id=parent, limit=payload["limit"],
+        parent_session_ids=delegation_result_parent_ids(step.store, step.scope, step.sessions, parent))
+    return {"value": [asdict(row) for row in rows], "inbox_read": True}
+
+
+def _ack_result(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
+    _shape(payload, {"parent_session_id", "receipt_id"})
+    if payload["parent_session_id"] != step.session_id:
+        raise denied("session", step.session_id)
+    _text(payload["receipt_id"])
+    parent = SessionId(step.session_id)
+    return {"value": ack_delegation_result(
+        step.tables.get("delegation_result_inbox", {}), parent_session_id=parent, receipt_id=payload["receipt_id"],
+        parent_session_ids=delegation_result_parent_ids(step.store, step.scope, step.sessions, parent))}
+
+
 class InMemoryWorkerDelegationLedger:
     """Host: ``InMemoryWorkerExecutionRepository`` (``_backend``, ``_apply``)."""
 
@@ -239,6 +269,16 @@ class InMemoryWorkerDelegationLedger:
     def _delivery_op(self, action: str, claim: WorkerDelegationClaim | WorkerDelegationPayload, *identity: Any) -> bool:
         handler = _claim if action == "claim" else _delivery(action)
         return bool(self._ledger_op("delegation." + action, delegation_payload(claim), handler, *identity))
+
+    def pending_delegation_results(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, limit: int | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> list[DelegationResultReceipt]:
+        payload = limit.payload if isinstance(limit, WorkerDelegationPayload) else {'parent_session_id': session_id, 'limit': limit}
+        value = self._ledger_op('delegation.pending_results', payload, _pending_results, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)
+        return [DelegationResultReceipt(**row) for row in value]
+
+    def ack_delegation_result(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, receipt_id: str | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:
+        payload = receipt_id.payload if isinstance(receipt_id, WorkerDelegationPayload) else {'parent_session_id': session_id, 'receipt_id': receipt_id}
+        value = self._ledger_op('delegation.ack_result', payload, _ack_result, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)
+        return bool(value)
 
     def claim_delegation_delivery(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, claim: WorkerDelegationClaim | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> bool:
         return self._delivery_op("claim", claim, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)

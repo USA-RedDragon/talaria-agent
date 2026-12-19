@@ -59,6 +59,12 @@ def test_bridge_publishes_committed_completion_and_rejects_another_principal(tmp
             row = conn.execute('SELECT event_json FROM async_delegations').fetchone()
             assert json.loads(row[0]) == event
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 2
+        for operation, argument in [('delegation.pending_results', {'limit': 1}),
+                                    ('delegation.ack_result', {'receipt_id': 'receipt'})]:
+            redirected = scope | dict(epoch=epoch, sequence=3, operation=operation,
+                                      payload={'parent_session_id': 'foreign', **argument})
+            with pytest.raises(AuthorityRefusal, match='permission_denied'):
+                asyncio.run(worker_delegation_request(connection, ref, redirected))
         actor.subject = 'mallory'
         with pytest.raises(AuthorityRefusal, match='permission_denied'):
             asyncio.run(worker_delegation_request(connection, ref, params))
