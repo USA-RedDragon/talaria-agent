@@ -25,6 +25,7 @@ from persistence.authority.coordination import (
     DELEGATION_RETENTION_SECONDS,
     DelegationRecord,
     DelegationRecovery,
+    DelegationResultReceipt,
     DeliveryState,
     FinishedDelegationRow,
     InflightDelegation,
@@ -36,12 +37,14 @@ from persistence.authority.coordination import (
 from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 
 from ..workers.delegations import _dispatch_row
+from . import _delegation_results
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["DelegationLedger"]
 
 _IN_FLIGHT = ("running", "handed_off")
+_NOT_TERMINAL = (*_IN_FLIGHT, "stalling")
 
 
 def _json_value(value: Any) -> Any:
@@ -95,6 +98,19 @@ class DelegationLedger:
     def _ledger(self) -> dict[str, dict[str, Any]]:
         return self._table("async_delegations")
 
+    def _receipt_parent_ids(self, parent_session_id: SessionId) -> set[str]:
+        raise NotImplementedError
+
+    def pending_delegation_results(self, *, parent_session_id: SessionId, limit: int = 10) -> list[DelegationResultReceipt]:
+        return _delegation_results.pending_delegation_results(
+            self._table("delegation_result_inbox"), parent_session_id=parent_session_id, limit=limit,
+            parent_session_ids=self._receipt_parent_ids(parent_session_id))
+
+    def ack_delegation_result(self, *, parent_session_id: SessionId, receipt_id: str) -> bool:
+        return _delegation_results.ack_delegation_result(
+            self._table("delegation_result_inbox"), parent_session_id=parent_session_id, receipt_id=receipt_id,
+            parent_session_ids=self._receipt_parent_ids(parent_session_id))
+
     def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str, origin_ui_session_id: str, parent_session_id: Optional[SessionId], dispatched_at: float, owner: OwnerStamp, task: JsonValue, origin_session_id: str = '') -> None:
         stored_task = _json_value(task)
         row = _dispatch_row(str(delegation_id), origin_session, origin_session_id, dispatched_at)
@@ -130,8 +146,11 @@ class DelegationLedger:
         stored_event, stored_result = _json_value(event), _json_value(result)
         row = self._ledger().get(str(delegation_id))
         if row is not None:
+            was_active = row["state"] in _NOT_TERMINAL
             row.update(state=state, completed_at=completed_at, updated_at=time.time(), event=stored_event,
                        result=stored_result, delivery_state=delivery)
+            if was_active:
+                _delegation_results.record_delegation_result(self._table("delegation_result_inbox"), row)
 
     def record_unit_child(self, *, delegation_id: DelegationId, entry: JsonValue) -> None:
         stored_entry = _json_value(entry)
@@ -155,8 +174,11 @@ class DelegationLedger:
             row = ledger.get(str(recovery.delegation_id))
             if row is None or row["state"] != recovery.expected_state or row["updated_at"] != recovery.expected_updated_at:
                 continue
+            was_active = row["state"] in _NOT_TERMINAL
             row.update(state="unknown", completed_at=recovery.completed_at, updated_at=now, event=event, result=result,
                        delivery_state=recovery.delivery)
+            if was_active:
+                _delegation_results.record_delegation_result(self._table("delegation_result_inbox"), row)
             written += 1
         return written
 

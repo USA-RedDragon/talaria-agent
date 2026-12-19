@@ -30,6 +30,7 @@ from persistence.core.errors import MUTATION_GUARD_REFUSALS, AuthorityRefusal, H
 from .._authority import authority_state
 from .._lineage_intent import direct_lineage_kind
 from ..backend import InMemoryBackend, register_repository
+from ._delegation_results import delegation_result_parent_ids
 from .coordination_delegations import DelegationLedger
 from .coordination_obligations import ObligationLedger
 from .coordination_subagents import SubagentRecords
@@ -147,6 +148,9 @@ class InMemoryCoordinationRepository(SubagentRecords, DelegationLedger, Obligati
 
     def _key(self, session_id: str) -> str:
         return conversation_key(self._backend, self._backend.scope, session_id)
+
+    def _receipt_parent_ids(self, parent_session_id: SessionId) -> set[str]:
+        return delegation_result_parent_ids(self._backend, self._backend.scope, self._table("sessions"), parent_session_id)
 
     # ── compression lock ─────────────────────────────────────────────────
 

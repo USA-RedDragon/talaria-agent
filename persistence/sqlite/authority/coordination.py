@@ -25,7 +25,7 @@ from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_FAILURE_WINDOW_SECONDS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_MAX_DURABLE_PENDING, DELEGATION_MAX_RETAINED_TERMINAL,
     DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS,
-    TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
+    TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DelegationResultReceipt, DeliveryState, FinishedDelegationRow,
     HandoffState, HandoffStatus, InflightDelegation, OrphanCompletion, OwnerStamp, PendingCompletion, PendingHandoff,
     RecordedOwner,
 )
@@ -37,6 +37,7 @@ from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.compression import _session_turn_lease_key_on_conn
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._delivery_ledger import LEDGER_PATIENCE_S, DeliveryObligationVerbs
+from . import _delegation_results
 from .subagents import KEEP_WAITING_UNITS_SQL, SubagentLedgerVerbs, recover_subagents
 
 __all__ = ["SQLiteCoordinationRepository"]
@@ -433,7 +434,17 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             return self._store.holder()._read_one(
                 "SELECT 1 FROM sessions WHERE handoff_state = 'pending' LIMIT 1") is not None
 
-    # ── delegation ledger ───────────────────────────────────────────────────
+    # ── delegation ledger ────────────────────────────────────────────────────
+
+    def pending_delegation_results(self, *, parent_session_id: SessionId, limit: int = 10) -> list[DelegationResultReceipt]:
+        with translated():
+            return self._ledger_read(lambda conn: _delegation_results.pending_delegation_results(
+                conn, parent_session_id=parent_session_id, limit=limit))
+
+    def ack_delegation_result(self, *, parent_session_id: SessionId, receipt_id: str) -> bool:
+        with translated():
+            return self._ledger_write(lambda conn: _delegation_results.ack_delegation_result(
+                conn, parent_session_id=parent_session_id, receipt_id=receipt_id))
 
     # A dispatch replaces any earlier row of its id: running, its delivery pending, no attempts spent.
     def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str,

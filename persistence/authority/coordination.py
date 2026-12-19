@@ -36,6 +36,7 @@ __all__ = [
     "DELEGATION_MAX_DELIVERY_ATTEMPTS",
     "DELEGATION_MAX_DURABLE_PENDING",
     "DELEGATION_MAX_RETAINED_TERMINAL",
+    "DELEGATION_RESULT_MAX_LIMIT",
     "DELEGATION_ORIGIN_SOURCES",
     "DELEGATION_ORPHAN_STALE_SECONDS",
     "DELEGATION_REPLAY_MAX_AGE_SECONDS",
@@ -53,6 +54,7 @@ __all__ = [
     "CoordinationRepository",
     "DelegationRecord",
     "DelegationRecovery",
+    "DelegationResultReceipt",
     "DelegationState",
     "DeliveryState",
     "FailedObligationRow",
@@ -90,6 +92,8 @@ DELEGATION_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DELEGATION_MAX_RETAINED_TERMINAL = 50
 #: Terminal rows with a pending delivery kept by the prune.
 DELEGATION_MAX_DURABLE_PENDING = 1000
+#: Maximum number of rows the parent result inbox returns in one read.
+DELEGATION_RESULT_MAX_LIMIT = 100
 #: How far back ``list_finished_delegations`` reads.
 DELEGATION_FAILURE_WINDOW_SECONDS = 24 * 3600.0
 #: Session sources whose workers may dispatch delegations.
@@ -345,6 +349,16 @@ class DelegationRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class DelegationResultReceipt:
+    """An unacknowledged snapshot of one terminal async delegation, separate from event delivery."""
+
+    receipt_id: str
+    delegation_id: str
+    result: dict[str, Any]
+    state: str
+
+
+@dataclass(frozen=True, slots=True)
 class PendingCompletion:
     """A completion to offer: the stored event (parsed ``event_json``) with its completion and dispatch times."""
 
@@ -584,6 +598,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """Delete the row unconditionally."""
         ...
 
+    def ack_delegation_result(self, *, parent_session_id: SessionId, receipt_id: str) -> bool:
+        """Consume this exact receipt owned by the parent or an ancestor in its compression chain. True only when removed; no effect on event delivery."""
+        ...
+
     # ── delivery obligations (gateway/delivery_ledger.py) ──
 
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp) -> None:
@@ -642,6 +660,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def get_delegation(self, *, delegation_id: DelegationId) -> Optional[DelegationRecord]:
         """The ledger row, or None."""
+        ...
+
+    def pending_delegation_results(self, *, parent_session_id: SessionId, limit: int = 10) -> list[DelegationResultReceipt]:
+        """Unacknowledged completions of this parent and its compression ancestors (not forks or resets), oldest first with no age cutoff. Clamp ``limit`` to 0..100."""
         ...
 
     def list_finished_delegations(self, *, origin_ui_session_id: str = '', parent_session_id: str = '', limit: int = 20, now: Optional[float] = None) -> tuple[FinishedDelegationRow, ...]:
