@@ -383,15 +383,13 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
 
 _BACKGROUND_NOTES = {
     "one": (
-        "Subagent is running in the background; its full result re-enters the conversation as a new message when it "
-        "finishes. Results are delivered only after you END YOUR TURN: do anything that does not depend on it, then "
-        "stop with a one-line status. Do not poll its transcript or artifacts to wait for it."
+        "Subagent is running in the background. Its result may follow a tool result or arrive as a new message. "
+        "Do independent work, then END YOUR TURN with a one-line status. Do not poll its transcript or artifacts."
     ),
     "many": (
-        "{n} subagents are running in parallel in the background as {k} completion unit(s); each unit's results "
-        "re-enter the conversation as their own new message when THAT unit finishes. Results are delivered only "
-        "after you END YOUR TURN: do anything that does not depend on them, then stop with a one-line status. Do not "
-        "poll transcripts or artifacts to wait for them."
+        "{n} subagents are running in parallel in the background as {k} completion unit(s). Results may follow "
+        "a tool result or arrive as new messages. Do independent work, then END YOUR TURN with a one-line status. "
+        "Do not poll transcripts or artifacts."
     ),
     "queued": (
         "Nothing is blocked: {limit}, so this call is QUEUED. It starts on its own when one of them finishes "
@@ -404,7 +402,7 @@ _BACKGROUND_NOTES = {
     ),
     "control_hint": (
         "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "
-        "children, action='steer' with subagent_id + message to redirect one, action='stop' with subagent_id to end "
+        "children and recent_results, action='steer' with subagent_id + message to redirect one, action='stop' with subagent_id to end "
         "one early."
     ),
     "live_transcripts_hint": (

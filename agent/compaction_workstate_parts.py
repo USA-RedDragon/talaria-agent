@@ -132,10 +132,31 @@ def _completion_lines(text: str, delegation: str) -> list[str]:
     return [_clip(text, RESULT_MAX_CHARS)]
 
 
-def from_messages(messages: list[dict[str, Any]]) -> Parts:
+def _attached_results(messages: list[dict[str, Any]], parent_agent: Any) -> dict[str, list[str]]:
+    from agent.background_notices import NOTICE_LEAD
+
+    if parent_agent is None or not any(isinstance(m, dict) and m.get("role") == "tool" and NOTICE_LEAD in _text(m)
+                                for m in messages):
+        return {}
+    from tools.async_delegation import recent_task_results
+    try:
+        rows = recent_task_results(parent_agent, limit=MAX_RESULTS)
+    except Exception:  # health: allow BLE001 -- missing receipts must not lose the rest of the handoff
+        import logging
+        logging.getLogger(__name__).warning("Could not recover attached subagent results", exc_info=True)
+        return {}
+    by_id: dict[str, list[str]] = {}
+    for r in rows:
+        key = f"{r['subagent_id']} {r['delegation_id']} task_index={r['task_index']} {r['status']}"
+        by_id.setdefault(r["delegation_id"], []).append(f"{key}: {r['summary']}")
+    return by_id
+
+
+def from_messages(messages: list[dict[str, Any]], *, parent_agent: Any = None) -> Parts:
     """The parts as the transcript *messages* states them (newest wins)."""
     import json
 
+    attached = _attached_results(messages, parent_agent)
     parts = Parts()
     built: dict[str, str] = {}
     later_user = False
@@ -165,6 +186,14 @@ def from_messages(messages: list[dict[str, Any]]) -> Parts:
                 path = str(args.get("path") or "").strip()
                 if path and path not in built and len(built) < BUILT_MAX:
                     built[path] = _purpose(str(args.get("content") or ""))
+        elif role == "tool" and attached and len(parts.results) < MAX_RESULTS:
+            from agent.background_notices import NOTICE_LEAD
+            tail = _text(msg).partition(NOTICE_LEAD)[2]
+            for line in reversed(tail.splitlines()):
+                if match := _DELEGATION.match(line):
+                    for result in reversed(attached.get(match[1], [])):
+                        if result not in parts.results and len(parts.results) < MAX_RESULTS:
+                            parts.results.insert(0, result)
         elif role == "user":
             if _is_subagent_result(msg):
                 if len(parts.results) < MAX_RESULTS:

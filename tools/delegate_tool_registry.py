@@ -403,7 +403,19 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     """Synchronous control plane for delegate_task: list/steer/stop. Runs in-turn (never backgrounded) over the same
     registry the TUI overlay drives, scoped so a conversation can only control its own spawn tree."""
     if action == "list":
-        return json.dumps(_list_payload(parent_agent), ensure_ascii=False)
+        from tools.async_delegation import recent_task_results
+        payload = _list_payload(parent_agent)
+        try:
+            recent = recent_task_results(parent_agent)
+        except Exception:
+            logger.warning("Could not read finished subagent results", exc_info=True)
+            payload["note"] = "Finished results unavailable. This list only covers live workers."
+        else:
+            if recent:
+                payload["recent_results"] = recent
+                payload["note"] = ("count and subagents cover live workers only. Recent results are excerpts, newest "
+                                   "first. Use action='transcript' with subagent_id for the full work.")
+        return json.dumps(payload, ensure_ascii=False)
 
     # steer / stop need a resolvable, owned target.
     sid = (subagent_id or "").strip()

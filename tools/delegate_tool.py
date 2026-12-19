@@ -873,9 +873,9 @@ def _build_top_level_description() -> str:
 _DESCRIPTION_DELIVERY = (
     "Sessions without a later-result consumer (including one-shot CLI and cron) join parallel children "
     "and return results in this tool call. "
-    "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
-    "as a new message when each subagent finishes. Background results are delivered only "
-    "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
+    "Otherwise dispatch returns live transcript paths. Results can arrive after a tool result during your turn "
+    "or as a new message between turns. If a worker disappears, action='list' includes recent_results for "
+    "finished workers, separate from live subagents. Finish independent work, then give a one-line status and END YOUR TURN. Never "
     "wait or poll on transcripts, artifact files, or CI for a child. "
     "While children run, `action` (list/steer/stop) controls them live; `action='transcript'` reads a child's steps, "
     "running or finished.\n\n"

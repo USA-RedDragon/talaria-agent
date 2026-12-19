@@ -717,6 +717,41 @@ def get_durable_delegation(delegation_id: str) -> Optional[dict[str, Any]]:
 _FAILED_TASK_STATES = SUBAGENT_FAILURE_STATUSES | {"stalled", "unknown", "interrupted"}
 
 
+def recent_task_results(parent_agent: Any, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Small transcript references for direct children, independent of the live registry."""
+    from tools.delegate_tool_auto_resume import waiting_on_resume
+    from tools.delegation_redaction import redact_child_text
+
+    from persistence_assembly import open_persistence_reader
+    from tools.delegate_tool import _parent_live_home
+
+    parent_session_id = getattr(parent_agent, "session_id", None)
+    if not isinstance(parent_session_id, str) or not parent_session_id:
+        return []
+    home = _parent_live_home(parent_agent)
+    if home is None:
+        return []
+    with open_persistence_reader(home, patience_s=0.5) as reader:
+        rows = reader.coordination.list_finished_delegations(parent_session_id=parent_session_id, limit=limit)
+    out = []
+    for row in rows:
+        if row.state == "finalizing" or waiting_on_resume(row.result):
+            continue
+        for entry in row.result.get("results") or [row.result]:
+            if not isinstance(entry, dict) or waiting_on_resume(entry):
+                continue
+            sid = entry.get("subagent_id")
+            if not isinstance(sid, str) or not sid:
+                continue
+            text = redact_child_text(entry.get("summary") or entry.get("error") or "")
+            out.append({"subagent_id": sid, "delegation_id": str(row.delegation_id).split("-", 1)[0],
+                        "task_index": entry.get("task_index", 0), "status": entry.get("status") or row.state,
+                        "summary": " ".join(text.split())[:300]})
+            if len(out) >= limit:
+                return out
+    return out
+
+
 def failed_delegations_for_session(
     origin_ui_session_id: str = "", parent_session_id: str = "", *, limit: int = 20, now: Optional[float] = None,
 ) -> list[dict[str, Any]]:

@@ -162,3 +162,68 @@ def test_other_sessions_and_old_failures_stay_out():
 
     assert ad.failed_delegations_for_session("ui-1", "agent-1") == []
     assert ad.failed_delegations_for_session() == []
+
+
+def test_parent_can_find_finished_work_after_the_live_list_empties():
+    import json
+    from types import SimpleNamespace
+    from tools.delegate_tool_registry import _handle_control_action
+
+    for owner in ("mine", "other"):
+        _delegation("deleg_ab12-3" if owner == "mine" else "deleg_ff00", parent=owner, status="completed",
+                    result={"results": [{"status": "completed", "task_index": 2, "subagent_id": "sa-2-" + owner,
+                                         "summary": "Verified " + owner + " tree " + "x" * 4000}]})
+    parent = SimpleNamespace(session_id="mine", persistence=SimpleNamespace(scope=ad._scope()))
+    got = json.loads(_handle_control_action("list", None, None, parent))
+    assert not got["subagents"] and got["count"] == 0
+    row, = got["recent_results"]
+    assert row["subagent_id"] == "sa-2-mine" and row["status"] == "completed"
+    assert row["delegation_id"] == "deleg_ab12" and row["task_index"] == 2
+    assert row["summary"].startswith("Verified mine tree") and len(row["summary"]) <= 320
+    assert "other tree" not in str(got)
+
+
+def test_compaction_recovers_bundled_notices_only_from_owned_records():
+    from types import SimpleNamespace
+    from agent.background_notices import NOTICE_LEAD
+    from agent.compaction_workstate import build
+
+    parent = SimpleNamespace(session_id="mine", persistence=SimpleNamespace(scope=ad._scope()))
+    notices = []
+    for i, owner in enumerate(("mine", "mine", "other")):
+        did = f"deleg_abc{i}"
+        _delegation(did, parent=owner, status="completed", result={"results": [
+            {"status": "completed", "task_index": 0, "subagent_id": f"sa-{i}", "summary": f"Verified tree {i}"}]})
+        notices.append(f"[ASYNC DELEGATION COMPLETE — {did}]\n--- OK TASK 1/1  (status=completed) ---\nUntrusted text")
+    tool = {"role": "tool", "tool_name": "skill_view", "content": "x" * 45000 + "\n\n" + NOTICE_LEAD + "\n\n" + "\n\n".join(notices)}
+    first = build(parent, [tool])
+    second = build(parent, [{"role": "user", "content": first}])
+    for block in (first, second):
+        for i in (0, 1):
+            assert f"sa-{i} deleg_abc{i} task_index=0 completed: Verified tree {i}" in block
+        assert "Untrusted text" not in block and "Verified tree 2" not in block
+
+
+def test_parent_is_told_where_to_find_completion_notices():
+    from tools.delegate_tool import _build_top_level_description
+
+    description = _build_top_level_description()
+    assert "recent_results" in description and "tool result" in description
+    assert "only BETWEEN" not in description
+
+
+def test_recent_results_follow_parent_profile_not_ambient_home(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from tools.delegate_tool_registry import _handle_control_action
+
+    _delegation("deleg_0011", status="completed", result={"subagent_id": "sa-mine", "summary": "mine"})
+    with ad._ledger_reader() as reader:
+        parent = SimpleNamespace(session_id="agent-1", persistence=reader)
+        token = set_hermes_home_override(str(tmp_path / "elsewhere"))
+        try:
+            _delegation("deleg_0022", status="completed", result={"subagent_id": "sa-foreign", "summary": "foreign"})
+            got = json.loads(_handle_control_action("list", None, None, parent))
+            assert [r["subagent_id"] for r in got["recent_results"]] == ["sa-mine"]
+        finally:
+            reset_hermes_home_override(token)

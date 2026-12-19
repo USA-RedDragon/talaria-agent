@@ -109,7 +109,7 @@ def build(agent: Any, messages: list[dict[str, Any]], kept: list[dict[str, Any]]
     if last:
         lines.append("Your last message before the compaction (its next step is yours to carry out):\n"
                      + _clip(last, LAST_MESSAGE_MAX_CHARS))
-    lines += _parts(messages, kept_text, results_only=small)
+    lines += _parts(messages, kept_text, results_only=small, parent_agent=agent)
     for label, getter, render in (
         ("Background processes still running (poll or wait on them; do not start them again)",
          _running_processes, _render_process),
@@ -148,12 +148,12 @@ def previous_block(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-def _parts(messages: list[dict[str, Any]], kept_text: str, *, results_only: bool) -> list[str]:
+def _parts(messages: list[dict[str, Any]], kept_text: str, *, results_only: bool, parent_agent: Any) -> list[str]:
     from agent import compaction_workstate_parts as wp
 
     try:
         old = previous_block(messages)
-        parts = wp.merge(wp.from_messages(messages), wp.parse(old) if old else wp.Parts())
+        parts = wp.merge(wp.from_messages(messages, parent_agent=parent_agent), wp.parse(old) if old else wp.Parts())
         if results_only:
             parts = wp.Parts(results=parts.results)
         return wp.drop_kept(parts, kept_text).render()
