@@ -2654,6 +2654,8 @@ def estimate_request_tokens_rough(
     provably strips stale thinking (``message_sanitization.stale_thinking_reaches_wire``)."""
     total = estimate_tokens_rough(system_prompt) if system_prompt else 0
     if messages:
+        from agent.todo_receipts import wire_receipts
+        messages = wire_receipts(messages)
         # Positional call: test seams and plugin engines monkeypatch estimate_messages_tokens_rough with (messages)-only signatures.
         total += estimate_messages_tokens_rough(messages) if charge_stale_thinking else estimate_messages_tokens_rough(messages, charge_stale_thinking=False)
     if tools:

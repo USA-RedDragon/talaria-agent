@@ -367,7 +367,7 @@ TODO_SCHEMA = {
         "(only the fields you pass) and adds new ones; without it the whole list is replaced. "
         "list='parent' (in a subagent) reads your parent's list and, with todos, updates the items "
         "it assigned to you. subagent_id reads one of your subagents' lists, running or finished. "
-        "Always returns the full list."
+        "Large saved updates return a receipt with counts and updated IDs. Read without todos for the full list."
     ),
     "parameters": {
         "type": "object",

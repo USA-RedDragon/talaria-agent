@@ -114,7 +114,8 @@ def anchored_context_tokens(messages: list[dict[str, Any]], anchor: Optional[dic
     from agent.model_metadata import estimate_messages_tokens_rough
 
     total = int(anchor["prompt_tokens"]) + int(anchor.get("completion_tokens") or 0)
-    delta = messages[int(anchor["base_count"]):]
+    from agent.todo_receipts import wire_receipts
+    delta = wire_receipts(messages[int(anchor["base_count"]):])
     if delta and isinstance(delta[0], dict) and delta[0].get("role") == "assistant":
         delta = delta[1:]
     if delta:
