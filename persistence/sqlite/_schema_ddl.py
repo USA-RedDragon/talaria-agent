@@ -478,14 +478,15 @@ DELEGATION_RESULT_INSERT_SQL = """
 # Installed atomically with the first backfill, after reconciling legacy columns.
 # The triggers also cover old writer processes during a rolling upgrade and the
 # receipted worker completion on the authority connection.
+DELEGATION_RESULT_TRIGGER_NAMES = ("async_delegations_result_inbox_update", "async_delegations_result_inbox_insert")
 DELEGATION_RESULT_TRIGGERS_SQL = f"""
-CREATE TRIGGER IF NOT EXISTS async_delegations_result_inbox_update
+CREATE TRIGGER IF NOT EXISTS {DELEGATION_RESULT_TRIGGER_NAMES[0]}
 AFTER UPDATE OF state ON async_delegations
 WHEN old.state IN {_DELEGATION_RESULT_IN_FLIGHT_SQL} AND {DELEGATION_RESULT_ELIGIBLE_SQL}
 BEGIN
     {DELEGATION_RESULT_INSERT_SQL};
 END;
-CREATE TRIGGER IF NOT EXISTS async_delegations_result_inbox_insert
+CREATE TRIGGER IF NOT EXISTS {DELEGATION_RESULT_TRIGGER_NAMES[1]}
 AFTER INSERT ON async_delegations
 WHEN {DELEGATION_RESULT_ELIGIBLE_SQL}
 BEGIN

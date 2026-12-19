@@ -7,6 +7,7 @@ import pytest
 
 from persistence import SessionId
 from persistence.sqlite._schema import reconcile_state_schema
+from persistence.sqlite.admin import SQLiteStoreAdmin
 from persistence_assembly import open_persistence, profile_scope
 from tests.contracts.authority.test_delegation_ledger_contract import complete, dispatch
 
@@ -71,3 +72,23 @@ def test_inbox_snapshot_rolls_back_with_delegation_completion(tmp_path):
                     raise RuntimeError("abort")
         assert coord.get_delegation(delegation_id=did).state == "running"
         assert coord.pending_delegation_results(parent_session_id=PARENT) == []
+
+
+def test_schema_recovery_preserves_inbox_without_recreating_acked_results(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    with open_persistence(profile_scope(home=home)) as store:
+        coord = store.coordination
+        complete(coord, dispatch(coord, "acked"), at=100.0)
+        (acked,) = coord.pending_delegation_results(parent_session_id=PARENT)
+        assert coord.ack_delegation_result(parent_session_id=PARENT, receipt_id=acked.receipt_id)
+        complete(coord, dispatch(coord, "still-owed"), at=200.0)
+        assert coord.mark_delegation_delivered(delegation_id="still-owed")
+        (owed,) = coord.pending_delegation_results(parent_session_id=PARENT)
+
+    output_home = tmp_path / "recovered"
+    output_home.mkdir()
+    report = SQLiteStoreAdmin.recover_transcripts(home / "state.db", output_home / "state.db")
+    assert report["verified"]
+    with open_persistence(profile_scope(home=output_home)) as store:
+        assert store.coordination.pending_delegation_results(parent_session_id=PARENT) == [owed]
