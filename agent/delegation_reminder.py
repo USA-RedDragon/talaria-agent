@@ -15,11 +15,6 @@ def read_pending_reminder(agent: Any) -> str:
 
         text = pending_reminder(agent)
         return _sanitize_surrogates(text.strip()) if isinstance(text, str) else ""
-    except ModuleNotFoundError as exc:
-        # The inbox and its consumer can be wired/rolled out independently.
-        if exc.name != "tools.delegation_inbox":
-            logger.debug("Delegation inbox unavailable", exc_info=True)
-        return ""
     except Exception:
         logger.debug("Delegation reminder lookup failed", exc_info=True)
         return ""

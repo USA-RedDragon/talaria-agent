@@ -1,8 +1,7 @@
 """Delegation receipts are late model input, not user messages or tool output."""
 
 from copy import deepcopy
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,10 +18,10 @@ TOOL = {"type": "function", "function": {
 
 @pytest.fixture
 def inbox(monkeypatch):
-    module = ModuleType("tools.delegation_inbox")
-    module.pending_reminder = MagicMock(return_value=REMINDER)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    return module.pending_reminder
+    from tools import delegation_inbox
+    reminder = MagicMock(return_value=REMINDER)
+    monkeypatch.setattr(delegation_inbox, "pending_reminder", reminder)
+    return reminder
 
 
 @pytest.fixture
