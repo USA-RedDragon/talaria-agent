@@ -15,6 +15,8 @@ import logging
 import time
 from typing import Any
 
+from session_rules.turns import is_compaction_summary_message
+
 logger = logging.getLogger("agent.compaction_workstate")
 
 WORKSTATE_HEADING = "[Where the work stood when the context was compacted — copied by Hermes from the live state]"
@@ -47,16 +49,9 @@ def _running_processes(agent: Any) -> list:
 
 def _open_subagents(agent: Any) -> list[dict[str, Any]]:
     """Subagents of this chat that still run."""
-    from tools.delegate_tool_registry import _owns_subagent_record, list_active_subagents
+    from tools.delegate_tool_registry import _list_payload
 
-    out = []
-    for record in list_active_subagents():
-        try:
-            if _owns_subagent_record(record, agent):
-                out.append(record)
-        except Exception:  # an unreadable record is left out, never a failed compaction
-            logger.debug("Subagent record skipped", exc_info=True)
-    return out
+    return _list_payload(agent)["subagents"]
 
 
 def _last_user_request(messages: list[dict[str, Any]]) -> str:
@@ -78,7 +73,7 @@ def _last_agent_message(messages: list[dict[str, Any]]) -> str:
     from agent.conversation_compression import _message_text
 
     for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and not is_compaction_summary_message(msg):
             text = _message_text(msg).strip()
             if text:
                 return text
@@ -114,8 +109,7 @@ def build(agent: Any, messages: list[dict[str, Any]], kept: list[dict[str, Any]]
     if last:
         lines.append("Your last message before the compaction (its next step is yours to carry out):\n"
                      + _clip(last, LAST_MESSAGE_MAX_CHARS))
-    if not small:
-        lines += _parts(messages, kept_text)
+    lines += _parts(messages, kept_text, results_only=small)
     for label, getter, render in (
         ("Background processes still running (poll or wait on them; do not start them again)",
          _running_processes, _render_process),
@@ -128,7 +122,7 @@ def build(agent: Any, messages: list[dict[str, Any]], kept: list[dict[str, Any]]
             logger.warning("Reading %s failed; left out of the work state", label.split(" (")[0], exc_info=True)
             continue
         if items:
-            shown = items[:MAX_ITEMS]
+            shown = items if render is _render_subagent else items[:MAX_ITEMS]
             extra = f"\n- … and {len(items) - len(shown)} more" if len(items) > len(shown) else ""
             lines.append(label + ":\n" + "\n".join(render(i) for i in shown) + extra)
     goal = _goal_block(agent)
@@ -154,12 +148,14 @@ def previous_block(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-def _parts(messages: list[dict[str, Any]], kept_text: str) -> list[str]:
+def _parts(messages: list[dict[str, Any]], kept_text: str, *, results_only: bool) -> list[str]:
     from agent import compaction_workstate_parts as wp
 
     try:
         old = previous_block(messages)
         parts = wp.merge(wp.from_messages(messages), wp.parse(old) if old else wp.Parts())
+        if results_only:
+            parts = wp.Parts(results=parts.results)
         return wp.drop_kept(parts, kept_text).render()
     except Exception:  # health: allow BLE001 -- the work state must never cost a compaction
         logger.warning("Reading the plan, open items and built tools failed; left out of the work state",
@@ -214,9 +210,11 @@ def _render_process(session: Any) -> str:
 
 
 def _render_subagent(record: dict[str, Any]) -> str:
-    return (f"- {record.get('subagent_id')} (depth {record.get('depth', '?')}, {record.get('status', 'running')}, "
-            f"{record.get('tool_count', 0)} tool calls, model {record.get('model') or 'default'}): "
-            f"{_clip(str(record.get('goal') or ''), 300)}")
+    goal = " ".join(str(record.get("goal") or "").split())
+    current = (record.get("todo") or {}).get("current") or []
+    if current:
+        goal = " ".join(str(current[0].get("content") or goal).split())
+    return f"- {record.get('subagent_id')} ({record.get('status') or 'running'}): {_clip(goal, 100)}"
 
 
 def strip(content: Any) -> Any:

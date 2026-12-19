@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from session_rules.turns import is_compaction_summary_message
+
 PLAN_MAX_CHARS = 3000
 OPEN_MAX_CHARS = 2000
 QUESTION_MAX_CHARS = 500
@@ -21,7 +23,7 @@ MAX_QUESTIONS = 3
 BUILT_MAX = 12
 PURPOSE_MAX_CHARS = 200
 RESULT_MAX_CHARS = 500
-MAX_RESULTS = 5
+MAX_RESULTS = 40
 
 L_PLAN = ("Your plan as you last wrote it out (verbatim; its current step and its gates still bind you unless "
           "you changed them later):")
@@ -97,6 +99,39 @@ def _is_subagent_result(msg: dict[str, Any]) -> bool:
     return bool(found) and found.get("kind") == SUBAGENT_RESULT
 
 
+_DELEGATION = re.compile(r"^\[ASYNC DELEGATION COMPLETE — (deleg_[0-9a-f]+)(?:-\d+)?\]")
+_TASK = re.compile(r"^--- [^\n ]+ TASK (\d+)/\d+.*?  \(status=([^,)]+)([^\n]*)\) ---\n", re.MULTILINE | re.DOTALL)
+
+
+def _result_lines(text: str) -> list[str]:
+    chunks = re.split(r"(?m)(?=^\[ASYNC DELEGATION COMPLETE — )", text)
+    lines = []
+    for chunk in chunks:
+        if match := _DELEGATION.match(chunk):
+            lines.extend(_completion_lines(chunk, match[1]))
+    return lines or [_clip(text, RESULT_MAX_CHARS)]
+
+
+def _completion_lines(text: str, delegation: str) -> list[str]:
+    tasks = list(_TASK.finditer(text))
+    lines = []
+    for i, task in enumerate(tasks):
+        end = tasks[i + 1].start() if i + 1 < len(tasks) else len(text)
+        body = re.sub(r"^Ran on [^\n]+\n", "", text[task.end():end])
+        body = body.partition("\nFull live transcript (")[0]
+        status = "truncated" if "TRUNCATED" in task[3] else task[2]
+        owner = re.search(r", owner=([\w-]+)", task[3])
+        prefix = f"{owner[1]} " if owner else ""
+        key = f"{prefix}{delegation} task_index={int(task[1]) - 1} {status}"
+        lines.append(f"{key}: " + _clip(" ".join(body.split()), 300))
+    if lines:
+        return lines
+    before, sep, result = text.partition("--- RESULT ---")
+    if sep:
+        return [f"{delegation} {before.splitlines()[-1]}: " + _clip(" ".join(result.split()), 300)]
+    return [_clip(text, RESULT_MAX_CHARS)]
+
+
 def from_messages(messages: list[dict[str, Any]]) -> Parts:
     """The parts as the transcript *messages* states them (newest wins)."""
     import json
@@ -108,7 +143,7 @@ def from_messages(messages: list[dict[str, Any]]) -> Parts:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        if role == "assistant":
+        if role == "assistant" and not is_compaction_summary_message(msg):
             text = _text(msg)
             if text:
                 if not parts.plan and is_plan(text):
@@ -133,7 +168,9 @@ def from_messages(messages: list[dict[str, Any]]) -> Parts:
         elif role == "user":
             if _is_subagent_result(msg):
                 if len(parts.results) < MAX_RESULTS:
-                    parts.results.insert(0, _clip(_text(msg), RESULT_MAX_CHARS))
+                    for result in reversed(_result_lines(_text(msg))):
+                        if result not in parts.results and len(parts.results) < MAX_RESULTS:
+                            parts.results.insert(0, result)
             else:
                 from agent.conversation_compression import _is_real_user_message
 
