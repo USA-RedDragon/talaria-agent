@@ -26,6 +26,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 import weakref
 from typing import Any, Optional
 
@@ -60,6 +61,8 @@ class Unit:
         self.dispatched_at = time.time()
         self.result: Optional[dict] = None
         self.done = threading.Event()
+        self.receipt_id = uuid.uuid4().hex
+        self.acknowledged = False
         self.delivered = False
         self.handed_off = False
         self.stop_fn: Any = None
@@ -106,6 +109,45 @@ def take_ready(agent: Any) -> list:
         for u in ready:
             u.delivered = True
     return ready
+
+
+def outstanding(agent: Any, limit: int) -> list:
+    from types import SimpleNamespace
+    rows = []
+    for unit in units_of(agent):
+        if unit.done.is_set() and not (unit.handed_off or unit.carried or unit.acknowledged):
+            result = unit.result or {}
+            entries = result.get("results") or [result]
+            state = entries[0].get("status", "finished") if len(entries) == 1 else "finished"
+            rows.append(SimpleNamespace(receipt_id=unit.receipt_id, delegation_id=unit.delegation_id,
+                                        state=state, result=result))
+            if len(rows) == limit:
+                break
+    return rows
+
+
+def report_unacknowledged(agent: Any, entry: dict) -> None:
+    from tools.delegation_redaction import redact_child_text
+    children = []
+    for unit in units_of(agent):
+        if not unit.delivered or unit.acknowledged or unit.handed_off:
+            continue
+        for result in (unit.result or {}).get("results") or []:
+            if isinstance(result, dict):
+                children.append({"unit": unit.delegation_id, "subagent_id": result.get("subagent_id"),
+                                 "task_index": result.get("task_index"), "status": result.get("status"),
+                                 "summary": redact_child_text(result.get("summary") or result.get("error") or "")[:_SUMMARY_CHARS]})
+    if children:
+        entry["unacknowledged_children"] = children
+
+
+def acknowledge(agent: Any, receipt_id: str) -> bool:
+    with _LOCK:
+        for unit in vars(agent).get(UNITS_ATTR) or []:
+            if (unit.receipt_id == receipt_id and unit.done.is_set() and not unit.handed_off and not unit.carried):
+                unit.acknowledged = unit.delivered = True
+                return True
+    return False
 
 
 def capacity_error(parent: Any, requested: int, cap: int) -> Optional[str]:
@@ -363,7 +405,7 @@ def hand_off(agent: Any) -> list:
     from tools.delegate_tool_handoff import _child_state
     records = []
     for unit in units_of(agent):
-        if unit.delivered or unit.handed_off:
+        if unit.acknowledged or unit.handed_off:
             continue
         carried = unit.done.is_set() and _carried_off(unit)
         done = unit.done.is_set() and not carried
@@ -389,7 +431,7 @@ def hand_off(agent: Any) -> list:
         records.append({"delegation_id": unit.delegation_id, "goals": unit.goals, "task_indexes": unit.indexes,
                         "subagent_ids": unit.subagent_ids, "context": unit.context, "role": unit.role,
                         "model": unit.model, "dispatched_at": unit.dispatched_at, "spec": spec, "kept": kept,
-                        "done": done})
+                        "done": done, "receipt_id": unit.receipt_id, "delivered": unit.delivered})
     return records
 
 
@@ -418,6 +460,9 @@ def start_restored(agent: Any) -> None:
                     list(rec.get("subagent_ids") or []), rec.get("context"), rec.get("role") or "leaf",
                     rec.get("model"), rec.get("spec"), [])
         unit.dispatched_at = float(rec.get("dispatched_at") or time.time())
+        if rec.get("done"):
+            unit.receipt_id = rec.get("receipt_id") or unit.receipt_id
+            unit.delivered = bool(rec.get("delivered"))
         _add(agent, unit)
         kept = {int(k): v for k, v in (rec.get("kept") or {}).items()}
         if rec.get("done") or not isinstance(rec.get("spec"), dict):

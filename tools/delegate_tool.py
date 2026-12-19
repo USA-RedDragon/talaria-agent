@@ -552,6 +552,8 @@ def _run_single_child(
 
         duration = run.elapsed()
         entry = _build_result_entry(child, result, task_index, duration, schema)
+        from tools.delegate_tool_subunits import report_unacknowledged
+        report_unacknowledged(child, entry)
         run.append_sibling_write_reminder(entry)
         run.account_background_processes(entry)
         run.emit_complete(result, entry, duration)
@@ -720,7 +722,7 @@ def delegate_task(
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None, delegation_id: Optional[str] = None,
     task_index: Optional[int] = None, limit: Optional[int] = None, after: Optional[int] = None,
-    max_chars: Optional[int] = None,
+    max_chars: Optional[int] = None, receipt_ids: Optional[list[str]] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -733,6 +735,9 @@ def delegate_task(
         return tool_error(refusal)
 
     normalized_action = (action or "").strip().lower()
+    if normalized_action in ("inbox", "ack"):
+        from tools.delegation_inbox import control
+        return json.dumps(control(parent_agent, normalized_action, receipt_ids, after), ensure_ascii=False)
     if normalized_action == "continue":
         from tools.delegate_tool_continue import continue_subagent
         return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
@@ -745,7 +750,7 @@ def delegate_task(
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, continue, or transcript.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, inbox, ack, steer, stop, continue, or transcript.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
@@ -1005,7 +1010,13 @@ DELEGATE_TASK_SCHEMA = {
                 "a child's steps (assistant text, tool calls and cut results, times), running or finished: "
                 "subagent_id, or delegation_id + task_index; newest `limit` entries unless `after` is set. "
                 "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue", "transcript"],
+                enum=["spawn", "list", "inbox", "ack", "steer", "stop", "continue", "transcript"],
+            ),
+            "receipt_ids": _p(
+                "array", "action='inbox' lists outstanding results; pass one receipt ID for details, after=next_after "
+                "to continue. action='ack' requires exact receipt IDs (up to 10). Acknowledge only after accounting "
+                "for every task in each result, including failures. Reading never acknowledges.",
+                items={"type": "string"},
             ),
             "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list'); for action='transcript' it names the child."),
             "delegation_id": _p("string", "For action='transcript' without subagent_id: the delegation_id of the spawn response."),
@@ -1030,7 +1041,7 @@ DELEGATE_TASK_SCHEMA = {
 
 
 _LIVE_CONTROL_PARAMS = frozenset({
-    "action", "subagent_id", "message", "delegation_id", "task_index", "limit", "after", "max_chars"})
+    "action", "receipt_ids", "subagent_id", "message", "delegation_id", "task_index", "limit", "after", "max_chars"})
 
 
 def oneshot_delegate_function(function: dict) -> dict:
@@ -1105,7 +1116,7 @@ registry.register(
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
         parent_agent=kw.get("parent_agent"), delegation_id=args.get("delegation_id"), task_index=args.get("task_index"),
-        limit=args.get("limit"), after=args.get("after"), max_chars=args.get("max_chars"),
+        limit=args.get("limit"), after=args.get("after"), max_chars=args.get("max_chars"), receipt_ids=args.get("receipt_ids"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

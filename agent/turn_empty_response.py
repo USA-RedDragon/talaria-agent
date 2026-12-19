@@ -294,6 +294,10 @@ def recover_empty_response(
         final_response = _recovered
         return _verdict("break")
 
+    from tools.delegation_inbox import needs_review
+    if finish_reason != "tool_calls" and needs_review(agent):
+        return _verdict("continue")
+
     if _machinery_quiet_exit(agent, assistant_message, finish_reason, messages):
         _turn_exit_reason = NOTIFICATION_NO_REPLY_EXIT
         final_response = ""

@@ -168,6 +168,7 @@ def test_subagent_children_run_in_background_and_wake_it(lab):
     assert entry["status"] == "completed"
     assert entry["summary"].startswith("ORCH-DONE") and "LEAF-A-RESULT" in entry["summary"]
     assert "LEAF-B-RESULT" in entry["summary"]
+    assert {r["summary"] for r in entry["unacknowledged_children"]} == {"LEAF-A-RESULT", "LEAF-B-RESULT"}
 
 
 def test_stopping_a_waiting_subagent_stops_its_children_and_reports_them(lab):

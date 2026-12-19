@@ -318,6 +318,13 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
         return verdict
+    from tools.delegation_inbox import needs_review
+    if needs_review(agent):
+        final_msg["finish_reason"] = "verification_required"
+        _append_interim_answer(agent, final_msg, messages, conversation_history, "inbox interim flush failed")
+        return _continue(
+            "Before finishing, review outstanding delegate_task results. Acknowledge only results you have "
+            "accounted for. If you cannot, report what remains unresolved.", "_verification_stop_synthetic")
     _leftovers = _leftovers_notice(agent)
     if _leftovers:
         final_msg["finish_reason"] = "leftovers_required"

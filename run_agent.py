@@ -1410,7 +1410,7 @@ class AIAgent(
             tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),
             max_iterations=function_args.get("max_iterations"), role=function_args.get("role"),
             background=True, images=function_args.get("images"),
-            action=function_args.get("action"),
+            action=function_args.get("action"), receipt_ids=function_args.get("receipt_ids"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
             delegation_id=function_args.get("delegation_id"), task_index=function_args.get("task_index"),
             limit=function_args.get("limit"), after=function_args.get("after"), max_chars=function_args.get("max_chars"),
