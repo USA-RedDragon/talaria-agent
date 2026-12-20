@@ -42,6 +42,17 @@ def test_host_rules_dashboard_requires_auth_and_writes_with_expected_revision(mo
     assert deleted.json() == {"version": 1, "revision": 2, "rules": {}}
 
 
+def test_host_rule_write_lock_timeout_returns_typed_unavailable(monkeypatch, tmp_path):
+    client, headers = _connect(monkeypatch, tmp_path)
+    monkeypatch.setattr("pm.filesystem.lock_fd", lambda *args, **kwargs: False)
+    response = client.put(RULE_PATH, headers=headers, json={
+        "release_id": "release-1", "expected_revision": 0, "rule": None,
+    })
+    assert response.status_code == 503
+    assert response.json() == {"error": "host_rules_unavailable", "message": "Model host rules are unavailable"}
+    assert client.get(RULE_PATH, headers=headers).json()["revision"] == 0
+
+
 def test_host_rules_dashboard_lists_only_sanitized_public_catalog_and_refuses_no_host(monkeypatch, tmp_path):
     from contextlib import contextmanager
     import httpx

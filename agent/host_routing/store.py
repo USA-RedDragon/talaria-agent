@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import re
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from hermes_cli.active_sessions import _FileLock
@@ -172,7 +172,11 @@ class HostRuleStore:
         if rule is not None:
             validate_rule(rule)
         self.home.mkdir(parents=True, exist_ok=True)
-        with _FileLock(self.lock_path, timeout=3) as guard:
+        with ExitStack() as stack:
+            try:
+                guard = stack.enter_context(_FileLock(self.lock_path, timeout=3))
+            except (OSError, RuntimeError) as exc:
+                raise HostRuleStateUnavailable() from exc
             state = self.read()
             if expected_revision != state["revision"]:
                 raise RevisionConflict(expected_revision, state["revision"])
