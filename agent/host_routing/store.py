@@ -7,6 +7,8 @@ from hermes_cli.active_sessions import _FileLock
 from hermes_constants import get_routing_process_hermes_home
 from utils import atomic_write_bytes
 
+from .base import HostRoutingError
+
 WEIGHT_FORMATS = frozenset({"fp4", "fp6", "fp8", "mxfp8", "bf16", "fp16", "fp32", "int4", "int8"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:/+\-]{0,255}")
 
@@ -53,7 +55,7 @@ class RevisionConflict(ValueError):
         super().__init__(f"Expected revision {expected}; found {actual}")
 
 
-class HostRuleStateUnavailable(RuntimeError):
+class HostRuleStateUnavailable(HostRoutingError):
     def __init__(self):
         super().__init__("Model host rules are unavailable. No request was sent.")
 

@@ -161,6 +161,8 @@ class ProviderProfile:
     # ── Auth & endpoints ─────────────────────────────────────
     env_vars: tuple = ()
     base_url: str = ""
+    routing_driver: str = field(default="unsupported", kw_only=True)
+    host_routing_model_pins: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict, kw_only=True)
     models_url: str = ""  # explicit models endpoint; falls back to {base_url}/models
     auth_type: str = "api_key"   # api_key|oauth_device_code|oauth_external|external_process|aws_sdk|plugin-defined
     # None preserves transport defaults (external-process clients default to non-streaming).

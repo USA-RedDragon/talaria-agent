@@ -2634,9 +2634,22 @@ def _provider_callback_async(create: Callable[[dict[str, Any]], Any], judged: li
     return call
 
 
+_HOST_AUX_ROUTE = contextvars.ContextVar("host_aux_route", default=(None, None, None))
+
+
+def _prepare_aux_wire(client: Any, request: dict, *, provider: str | None = None) -> tuple:
+    from agent.host_routing.policy import prepare_wire
+
+    route_provider, api_mode, logical_model = _HOST_AUX_ROUTE.get()
+    resolved = _fallback_provider_from_label(_effective_provider_for_client(client, route_provider or provider or ""))
+    return prepare_wire(client, request, provider=resolved, endpoint=getattr(client, "base_url", ""),
+                        mode=api_mode or "chat_completions", model=logical_model)
+
+
 def _relay_sync_completion(
     client: Any, kwargs: dict[str, Any], *, provider: str | None = None,
     api_mode: str | None = None, create: Callable[[dict[str, Any]], Any] | None = None,
+    logical_model: str | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
 
@@ -2649,8 +2662,16 @@ def _relay_sync_completion(
     task = relay_context.get("task")
     relay_context["stream_provider"] = provider or relay_context.get("provider")
     judged: list[_ClassifiedAttempt] = []
-    callback = _provider_callback(
-        create or (lambda request: _create_with_progress(client, request, task, provider=provider or "")), judged)
+    def send(request):
+        token = _HOST_AUX_ROUTE.set((provider, api_mode, logical_model))
+        try:
+            if create is not None:
+                return create(request)
+            return _create_with_progress(client, request, task, provider=provider or "")
+        finally:
+            _HOST_AUX_ROUTE.reset(token)
+
+    callback = _provider_callback(send, judged)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     # Isolate only the provider callback so the owning thread can unwind its lease/DB
     # transaction on hard cancel without touching the shared client.
@@ -2680,14 +2701,23 @@ def _relay_sync_completion(
 async def _relay_async_completion(
     client: Any, kwargs: dict[str, Any], *, provider: str | None = None,
     api_mode: str | None = None, create: Callable[[dict[str, Any]], Any] | None = None,
+    logical_model: str | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
 
     kwargs = prepare_chat_messages(client, kwargs)
     # Async twin of the seam default above (#98466).
     judged: list[_ClassifiedAttempt] = []
-    callback = _provider_callback_async(
-        create or (lambda request: _acreate_with_progress(client, request, provider=provider or "")), judged)
+    async def send(request):
+        token = _HOST_AUX_ROUTE.set((provider, api_mode, logical_model))
+        try:
+            if create is not None:
+                return await create(request)
+            return await _acreate_with_progress(client, request, provider=provider or "")
+        finally:
+            _HOST_AUX_ROUTE.reset(token)
+
+    callback = _provider_callback_async(send, judged)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
         return await callback(kwargs)
@@ -2712,14 +2742,21 @@ async def _relay_async_completion(
 
 
 def _relay_sync_stream(
-    client: Any, kwargs: dict[str, Any], *, provider: str | None = None, api_mode: str | None = None
+    client: Any, kwargs: dict[str, Any], *, provider: str | None = None, api_mode: str | None = None,
+    logical_model: str | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
 
     kwargs = prepare_chat_messages(client, kwargs)
     # The bypass runs inside the provider callback, AFTER Relay has seen (and possibly
     # rewritten) the real conversation; applying it to `kwargs` would hand Relay an empty one.
-    create = lambda request: client.chat.completions.create(**bypass_chat_sdk_request_transform(request, client))
+    def create(request):
+        token = _HOST_AUX_ROUTE.set((provider, api_mode, logical_model))
+        try:
+            wire_client, request = _prepare_aux_wire(client, request)
+            return wire_client.chat.completions.create(**bypass_chat_sdk_request_transform(request, wire_client))
+        finally:
+            _HOST_AUX_ROUTE.reset(token)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
         return create(kwargs)
@@ -4001,7 +4038,7 @@ def _call_fallback_candidate_sync(
     def _send(client: Any, request_kwargs: dict[str, Any], dest: _FallbackDestination) -> Any:
         return _validate_llm_response(
             _relay_sync_completion(
-                client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
+                client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode, logical_model=dest.model,
                 create=lambda request: _create_with_progress(
                     client, request, task, provider=provider,
                     force_stream=_provider_requires_stream(dest.provider, dest.base_url),
@@ -4040,7 +4077,7 @@ async def _call_fallback_candidate_async(
         return await asyncio.to_thread(
             _validate_llm_response,
             await _relay_async_completion(client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
-                                          create=lambda request: _acreate_with_progress(client, request, provider=provider)),
+                                          logical_model=dest.model, create=lambda request: _acreate_with_progress(client, request, provider=provider)),
             task,
         )
     from agent.auxiliary_fallback_recovery import send_with_parameter_rungs_async
@@ -6928,6 +6965,9 @@ def _create_with_progress(
     try:
         return _create_with_progress_once(client, kwargs, task, force_stream=force_stream, provider=provider)
     except Exception as exc:
+        from agent.host_routing.policy import has_host_rule, wire_models
+        if has_host_rule(_HOST_AUX_ROUTE.get()[2], *wire_models(kwargs)):
+            raise
         affordable = _affordable_max_tokens_from_error(exc)
         if affordable is None:
             raise
@@ -6981,6 +7021,9 @@ def _create_with_progress_once(
     ``force_stream``, where a stream-only provider rejects the plain call by definition, so the original
     error is surfaced to the normal recovery chains instead.
     """
+    wire_client, kwargs = _prepare_aux_wire(client, kwargs, provider=provider)
+    host_ruled = wire_client is not client
+    client = wire_client
     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
     _notify_aux_dispatch()
     # Dispatch alone is not forward progress: a 401/retry/fallback dispatch must not
@@ -6998,7 +7041,7 @@ def _create_with_progress_once(
     except Exception as exc:
         # Genuine provider failures aren't streaming's fault: surface them (classified) for the
         # recovery ladder, as a plain call would.
-        if force_stream:
+        if force_stream or host_ruled:
             raise
         failure = _classify_failure(exc, provider, client, kwargs.get("model"))
         if aux_errors.stream_negotiation_reraises(failure.verdict):
@@ -7219,6 +7262,9 @@ async def _acreate_with_progress(
 ) -> Any:
     """Async :func:`_create_with_progress`: stream + re-aggregate (ticking the hook per substantive
     chunk) when a progress hook is active or the provider is stream-only; plain create otherwise."""
+    wire_client, kwargs = _prepare_aux_wire(client, kwargs, provider=provider)
+    host_ruled = wire_client is not client
+    client = wire_client
     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
     _notify_aux_dispatch()
     # Same contract as the sync twin (#114938): dispatch alone is not progress.
@@ -7234,7 +7280,7 @@ async def _acreate_with_progress(
         # Only a rejected stream NEGOTIATION falls back to a plain call (mirrors the sync wrapper); a
         # failure mid-consumption below reaches the classified recovery ladder instead of silently
         # re-sending the whole prompt non-streaming.
-        if force_stream:
+        if force_stream or host_ruled:
             raise
         failure = _classify_failure(exc, provider, client, kwargs.get("model"))
         if aux_errors.stream_negotiation_reraises(failure.verdict):
@@ -8097,7 +8143,8 @@ def _call_llm_impl(
             # Responses-shim clients consume the stream internally and return a completed
             # object Relay's managed stream would iterate; the MoA facade wraps it as one chunk.
             return client.chat.completions.create(**kwargs)
-        return _relay_sync_stream(client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode)
+        return _relay_sync_stream(client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode,
+                                  logical_model=req.final_model)
 
     def _primary() -> Any:
         # Retry on the same provider for a transient transport blip (connection reset / streaming-close /
@@ -8113,7 +8160,7 @@ def _call_llm_impl(
         # transient retry every auxiliary task shares. (PR #16587)
         return _validate_llm_response(
             _relay_sync_completion(
-                client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode,
+                client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, logical_model=req.final_model,
                 create=lambda request: _create_with_progress(
                     client, request, task, provider=request_provider,
                     force_stream=_provider_requires_stream(
@@ -8273,7 +8320,8 @@ async def _async_call_llm_impl(
     async def _primary() -> Any:
         import asyncio
         return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(
-            client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, create=_acreate),
+            client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode,
+            logical_model=req.final_model, create=_acreate),
             task, provider=request_provider, base_url=req.base_info, client=client)
     # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
     resp, exc = await _aoutcome(_primary())

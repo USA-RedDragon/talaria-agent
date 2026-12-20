@@ -1,0 +1,117 @@
+from collections.abc import Mapping
+
+from .base import HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
+from .registry import new_host_routing_adapter, resolve_host_routing_connection
+from .sdk import seal_chat_client
+from .store import HostRuleStore
+
+
+_ROUTE_BODY = frozenset({"model", "modelId", "models", "route", "plugins", "routing", "providerOptions"})
+_ROUTE_HEADERS = frozenset({"host", "authorization", "proxy-authorization", "x-api-key", "openai-organization", "openai-project"})
+
+
+def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
+    exact_models = {model for model in models if isinstance(model, str) and model}
+    matching = []
+    bound = []
+    for rule in rules.values():
+        for entry in rule["targets"] + rule.get("bindings", []):
+            if entry["model"] not in exact_models:
+                continue
+            if entry["connection_id"] == connection_id and rule not in bound:
+                bound.append(rule)
+            if rule not in matching:
+                matching.append(rule)
+    return bound or matching
+
+
+def has_host_rule(*models: str | None) -> bool:
+    return bool(_matching_rules(HostRuleStore().read()["rules"], models))
+
+
+def legacy_preferences(model: str, agent=None) -> dict:
+    from hermes_cli.config import load_config_readonly
+    from hermes_constants import resolve_per_model_provider_routing
+
+    config = load_config_readonly().get("provider_routing") or {}
+    if not isinstance(config, Mapping):
+        raise NoEligibleHost()
+    names = {"only": "providers_allowed", "ignore": "providers_ignored", "order": "providers_order",
+        "sort": "provider_sort", "require_parameters": "provider_require_parameters", "data_collection": "provider_data_collection"}
+    flat = {key: value for key, value in config.items() if key != "models"}
+    for key, name in names.items():
+        value = getattr(agent, name, None)
+        if isinstance(value, (bool, list, tuple, str)) and (value or key not in flat):
+            flat[key] = value
+    return {**flat, **resolve_per_model_provider_routing(model, config.get("models"))}
+
+
+def wire_models(kwargs: Mapping) -> tuple:
+    body = kwargs.get("extra_body")
+    body = body if isinstance(body, Mapping) else {}
+    models = []
+    for fields in (kwargs, body):
+        models.extend((fields.get("model"), fields.get("modelId")))
+        if isinstance(fields.get("models"), (list, tuple)):
+            models.extend(fields["models"])
+    return tuple(models)
+
+
+def refuse_unconverted(surface: str, *models: str | None) -> None:
+    if has_host_rule(*models):
+        raise HostRuleUnsupported(f"Host rules are not supported on {surface}. No request was sent.")
+
+
+def _checked_body(kwargs: dict) -> Mapping:
+    body = kwargs.get("extra_body") or {}
+    headers = kwargs.get("extra_headers") or {}
+    if (not isinstance(body, Mapping) or _ROUTE_BODY.intersection(body)
+            or _ROUTE_BODY.intersection(kwargs.keys() - {"model", "modelId"})
+            or kwargs.get("extra_query") or not isinstance(headers, Mapping)
+            or any(str(name).lower() in _ROUTE_HEADERS for name in headers)):
+        raise HostRuleUnsupported("The request contains another model or routing override. No request was sent.")
+    return body
+
+
+def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: str,
+                 model: str | None = None, legacy=None) -> tuple:
+    wire_model = kwargs.get("model") or kwargs.get("modelId")
+    model = model or wire_model
+    rules = HostRuleStore().read()["rules"]
+    candidates = (model, *wire_models(kwargs))
+    if not _matching_rules(rules, candidates):
+        return client, kwargs
+    connection = resolve_host_routing_connection(provider, endpoint, mode)
+    adapter = new_host_routing_adapter(connection)
+    expected, _, _ = connection.model_pin(model)
+    if expected != model and expected == wire_model and adapter.capabilities(model, mode).selector_scope != "none":
+        candidates = (model, *wire_models({key: item for key, item in kwargs.items() if key != "model"}))
+    matches = _matching_rules(rules, candidates, connection_id=connection.connection_id)
+    if not matches:
+        return client, kwargs
+    if len(matches) != 1:
+        raise NoEligibleHost()
+    rule = matches[0]
+    body = _checked_body(kwargs)
+    targets = tuple(HostTarget(**entry) for entry in rule["targets"] if entry["connection_id"] == connection.connection_id)
+    targets = targets if rule["try_next"] else targets[:1]
+    targets = tuple(target for target in targets if target.model == model)
+    if not targets:
+        raise NoEligibleHost()
+    context = RequestContext(model=model, wire_model=wire_model, surface=mode,
+        legacy=legacy() if legacy else legacy_preferences(model), body=body)
+    attempts = adapter.plan(RuleSlice(targets, rule["try_next"], tuple(rule["formats"])), context)
+    if len(attempts) != 1:
+        raise NoEligibleHost()
+    attempt = attempts[0]
+    return seal_chat_client(client, attempt.endpoint), attempt.apply(kwargs)
+
+
+def prepare_agent_wire(agent, client, kwargs: dict) -> tuple:
+    model = getattr(agent, "model", None) or kwargs.get("model")
+    primary = getattr(agent, "_primary_runtime", None)
+    if getattr(agent, "_fallback_activated", False) is True and isinstance(primary, Mapping) and primary.get("model") != model:
+        refuse_unconverted("legacy model fallback", primary.get("model"))
+    return prepare_wire(client, kwargs, provider=getattr(agent, "provider", ""),
+        endpoint=getattr(agent, "base_url", ""), mode=getattr(agent, "api_mode", ""),
+        model=model, legacy=lambda: legacy_preferences(model, agent))
