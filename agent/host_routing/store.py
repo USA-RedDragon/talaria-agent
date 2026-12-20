@@ -181,6 +181,18 @@ class HostRuleStore:
             if rule is None:
                 state["rules"].pop(release_id, None)
             else:
+                previous = state["rules"].get(release_id)
+                if previous is not None:
+                    def pairs(entries):
+                        return ((entry["connection_id"], entry["model"]) for entry in entries)
+
+                    bindings = list(rule.get("bindings", []))
+                    current_pairs = set(pairs(rule["targets"] + bindings))
+                    previous_pairs = dict.fromkeys(pairs(previous["targets"] + previous.get("bindings", [])))
+                    bindings.extend({"connection_id": connection, "model": model}
+                                    for connection, model in previous_pairs if (connection, model) not in current_pairs)
+                    if bindings:
+                        rule = {**rule, "bindings": bindings}
                 state["rules"][release_id] = rule
             _validate_releases(state["rules"])
             state["revision"] += 1

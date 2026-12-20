@@ -133,6 +133,24 @@ def test_fixed_deepinfra_can_pin_connection_but_not_upstream_host_or_precision(w
     assert "provider" not in captured[0][1]
 
 
+def test_replacing_targets_does_not_unbind_the_previously_ruled_model(wire):
+    from agent.host_routing.base import NoEligibleHost
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    updated = store.write("release-1", {
+        "targets": [{"connection_id": "deepinfra", "model": "owner/direct-release", "selector": None}],
+        "formats": [], "try_next": False,
+    }, expected_revision=1)
+    assert updated["rules"]["release-1"].get("bindings") == [{"connection_id": "openrouter", "model": MODEL}]
+    with pytest.raises(NoEligibleHost):
+        _send(wire, {})
+    assert captured == []
+    store.write("release-1", None, expected_revision=2)
+    _send(wire, {})
+    assert len(captured) == 1
+
+
 def test_openrouter_display_name_and_url_substring_cannot_enable_host_policy(wire):
     from agent.host_routing.base import HostRuleUnsupported
 
