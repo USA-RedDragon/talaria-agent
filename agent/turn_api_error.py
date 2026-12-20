@@ -81,6 +81,23 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import has_host_rule, wire_models
+    try:
+        host_ruled = (isinstance(api_error, HostRoutingError) or getattr(agent, "_host_routing_attempted", False) is True
+                      or has_host_rule(getattr(agent, "model", None), *wire_models(api_kwargs)))
+    except HostRoutingError as policy_error:
+        api_error, host_ruled = policy_error, True
+    if host_ruled:
+        refused = isinstance(api_error, HostRoutingError)
+        summary = str(api_error) if refused else "The request on the allowed host route failed. No other model or connection was tried."
+        result = plain_provider_failure_result(agent, api_error, None, summary, messages=messages,
+            conversation_history=conversation_history, api_call_count=api_call_count)
+        result["failure_reason"] = "host_rule_refused" if refused else "allowed_host_attempt_failed"
+        if not refused and (delivered := settle_delivered_partial(agent, messages, current_turn_user_idx)):
+            result.update(final_response=f"{delivered}\n\n{summary}", partial=True)
+        return _verdict("return", result)
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,

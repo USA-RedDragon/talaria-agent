@@ -260,6 +260,8 @@ class GatewayTurnPrepareMixin:
                 # so; the persisted override is kept, so the next turn retries it.
                 logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc,
                                exc_info=True)
+                from agent.host_routing.policy import refuse_legacy_fallback
+                refuse_legacy_fallback(override_model)
                 unavailable_override, override = override, None
             else:
                 if managed_oauth:

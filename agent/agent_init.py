@@ -772,6 +772,8 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     # An exhausted single-entry pool (typically ``openrouter`` under free-tier daily quotas) must still
     # reach the chain instead of dying at init with a misleading "No LLM provider configured" error. See
     # #17929.
+    from agent.host_routing.policy import refuse_legacy_fallback
+    refuse_legacy_fallback(agent.model)
     _explicit = (agent.provider or "").strip().lower()
     _refused_entries = []
     for _fb in _fallback_entries(fallback_model):

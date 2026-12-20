@@ -1730,6 +1730,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         if not (is_auth or is_transient_net):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
+        from agent.host_routing.policy import refuse_legacy_fallback
+        refuse_legacy_fallback(model)
         chain = _job_fallback_chain(job, jc.cfg) or []
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
@@ -3671,11 +3673,13 @@ def _launch_external_cron_worker(job: dict) -> bool:
         pass
     fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
+        from agent.host_routing.store import get_host_rules_home
         with os.fdopen(fd, "w", encoding="utf-8") as payload_file:
             json.dump(
                 {
                     "job": job,
                     "profile_home": str(_get_hermes_home().resolve()),
+                    "host_rules_home": str(get_host_rules_home().resolve()),
                     "multiplex_active": multiplex_active,
                 },
                 payload_file,
@@ -3935,7 +3939,10 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
             old_external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
             os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution_id
             try:
-                completed = run_one_job(job, adapters=None, loop=None, verbose=False)
+                from agent.host_routing.store import get_host_rules_home, isolated_worker_policy_home
+
+                with isolated_worker_policy_home(payload.get("host_rules_home", get_host_rules_home())):
+                    completed = run_one_job(job, adapters=None, loop=None, verbose=False)
                 # Successful return: the worker recorded its outcome. If it raises,
                 # retain fd 2's pathname until the waiter consumes the traceback.
                 with contextlib.suppress(OSError):

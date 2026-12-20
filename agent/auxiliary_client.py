@@ -7318,6 +7318,9 @@ def _resolve_call_client(
 ) -> _ResolvedAuxRoute:
     """Resolve the client for one aux call: vision chain, or cached text client with the
     explicit-provider fallback_chain / auto-chain rescue; RuntimeError when nothing is configured."""
+    from agent.host_routing.policy import refuse_legacy_fallback
+
+    intended_model = resolved_model or model
     effective_provider = resolved_provider
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
@@ -7326,6 +7329,7 @@ def _resolve_call_client(
             api_key=resolved_api_key or api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
         if client is None and resolved_provider != "auto" and not resolved_base_url:
+            refuse_legacy_fallback(intended_model)
             logger.warning("Vision provider %s unavailable, falling back to auto vision backends",
                            resolved_provider)
             effective_provider, client, final_model = resolve_vision_provider_client(
@@ -7340,6 +7344,7 @@ def _resolve_call_client(
             task=task)
         effective_provider = _effective_provider_for_client(client, resolved_provider)
         if client is None:
+            refuse_legacy_fallback(intended_model)
             # Explicit provider with no credentials: honor the task fallback_chain before
             # raising (fallback entries may use OAuth / credential-pool auth).
             _explicit = (resolved_provider or "").strip().lower()
@@ -7367,6 +7372,8 @@ def _resolve_call_client(
     if client is None:
         raise AuxiliaryClientUnavailable(f"No LLM provider configured for task={task} "
                                          f"provider={resolved_provider}. Run: hermes setup")
+    if intended_model and final_model != intended_model:
+        refuse_legacy_fallback(intended_model)
     return _ResolvedAuxRoute(client, final_model, resolved_provider, effective_provider)
 
 
@@ -8080,6 +8087,19 @@ def _should_retry_same_provider(task: Optional[str], failure: aux_errors.Failure
     return True
 
 
+def _aux_has_host_rule(req: _PreparedAuxRequest) -> bool:
+    from agent.host_routing.policy import has_host_rule, wire_models
+
+    return has_host_rule(req.final_model, req.resolved_model, *wire_models(req.kwargs))
+
+
+def _raise_host_rule_failure(req: _PreparedAuxRequest, exc: Exception, was_ruled: bool) -> None:
+    from agent.host_routing.base import HostRoutingError
+
+    if was_ruled or isinstance(exc, HostRoutingError) or _aux_has_host_rule(req):
+        raise exc.failure.error if isinstance(exc, _ClassifiedAttempt) else exc
+
+
 def _primary_failure(req: _PreparedAuxRequest, exc: Exception) -> aux_errors.Failure:
     return _classify_failure(exc, req.resolved_provider, req.client, req.final_model,
                              req.base_info or req.resolved_base_url)
@@ -8133,6 +8153,7 @@ def _call_llm_impl(
         extra_headers=extra_headers, api_mode=api_mode, route_info=route_info,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+    host_ruled = _aux_has_host_rule(req)
     # Streaming path (MoA aggregator): return the raw SDK stream, skipping validation and
     # the fallback chain (they assume a complete response); the caller owns reassembly/fallback.
     if stream:
@@ -8140,6 +8161,8 @@ def _call_llm_impl(
         if stream_options:
             kwargs["stream_options"] = stream_options
         if task == "moa_aggregator" and isinstance(client, CodexAuxiliaryClient):
+            from agent.host_routing.policy import refuse_unconverted, wire_models
+            refuse_unconverted("MoA Responses stream", req.final_model, *wire_models(kwargs))
             # Responses-shim clients consume the stream internally and return a completed
             # object Relay's managed stream would iterate; the MoA facade wraps it as one chunk.
             return client.chat.completions.create(**kwargs)
@@ -8171,6 +8194,7 @@ def _call_llm_impl(
     resp, exc = _outcome(_primary)
     if exc is None:
         return resp
+    _raise_host_rule_failure(req, exc, host_ruled)
     failure = _primary_failure(req, exc)
     # Bounded same-provider retry (backoff, auxiliary.transient_retries) for transient blips before fallback:
     # a dropped connection shouldn't abandon a healthy provider (matters for pinned MoA advisors).
@@ -8185,6 +8209,7 @@ def _call_llm_impl(
             resp, exc = _outcome(_primary)
             if exc is None:
                 return resp
+            _raise_host_rule_failure(req, exc, host_ruled)
             failure = _primary_failure(req, exc)
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
@@ -8311,6 +8336,7 @@ async def _async_call_llm_impl(
         extra_headers=None, api_mode=None, route_info=route_info,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+    host_ruled = _aux_has_host_rule(req)
     _force_stream_async = _provider_requires_stream(request_provider, req.base_info or req.resolved_base_url)
 
     async def _acreate(_kwargs: dict[str, Any]) -> Any:
@@ -8327,6 +8353,7 @@ async def _async_call_llm_impl(
     resp, exc = await _aoutcome(_primary())
     if exc is None:
         return resp
+    _raise_host_rule_failure(req, exc, host_ruled)
     failure = _primary_failure(req, exc)
     # The async Codex adapter wraps the sync stream via to_thread: same TimeoutError here.
     if _should_retry_same_provider(task, failure, " (async)"):
@@ -8335,6 +8362,7 @@ async def _async_call_llm_impl(
         resp, exc = await _aoutcome(_primary())
         if exc is None:
             return resp
+        _raise_host_rule_failure(req, exc, host_ruled)
         failure = _primary_failure(req, exc)
 
     async def _perform(step: _LadderStep) -> Any:

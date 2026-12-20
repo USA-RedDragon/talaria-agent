@@ -8,10 +8,9 @@ from pathlib import Path
 
 import httpx
 
-from hermes_constants import get_routing_process_hermes_home
 from utils import atomic_write_bytes
 
-from .store import WEIGHT_FORMATS
+from .store import WEIGHT_FORMATS, get_host_rules_home
 
 
 OPENROUTER_CATALOG_SOURCE = "openrouter_public"
@@ -42,7 +41,7 @@ class CatalogSnapshot:
 
 def _cache_path(model: str) -> Path:
     tag = hashlib.sha256(model.encode("utf-8")).hexdigest()
-    return get_routing_process_hermes_home() / "cache" / "model-host-catalog" / f"openrouter-{tag}.json"
+    return get_host_rules_home() / "cache" / "model-host-catalog" / f"openrouter-{tag}.json"
 
 
 def _price(value) -> str | None:

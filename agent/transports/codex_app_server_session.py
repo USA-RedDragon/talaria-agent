@@ -262,6 +262,9 @@ class CodexAppServerSession:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
         the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
         starts a fresh thread on the same handshaken client."""
+        from agent.host_routing.policy import refuse_unconverted
+
+        refuse_unconverted("Codex app-server", self._model)
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
@@ -468,6 +471,9 @@ class CodexAppServerSession:
         reason for minutes without emitting a single event while the app-server still answers RPCs
         (#112928). Only subprocess death or ``turn_timeout`` retires the session.
         """
+        from agent.host_routing.policy import refuse_unconverted
+
+        refuse_unconverted("Codex app-server", self._model, model)
         result = TurnResult()
         if self._start_for(result):
             # Do not clear first: a hard stop arriving during ensure_started() must
@@ -628,6 +634,9 @@ class CodexAppServerSession:
         ``thread/compact/start`` returns immediately with no turn id; progress streams
         as normal turn/item notifications, so wait for the matching ``turn/completed``.
         """
+        from agent.host_routing.policy import refuse_unconverted
+
+        refuse_unconverted("Codex app-server compaction", self._model)
         result = TurnResult()
         if not self._start_for(result):
             return result

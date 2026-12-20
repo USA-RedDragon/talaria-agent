@@ -455,6 +455,9 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
 
     def _generate_summary(self, content: str, metrics: TrajectoryMetrics) -> str:
         """Summarize ``content`` with retries; returns a fallback summary after the last failure."""
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
         prompt = self._summary_prompt(content)
         for attempt in range(self.config.max_retries):
             try:
@@ -464,8 +467,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
                     from agent.auxiliary_client import call_llm
                     response = call_llm(provider=self._llm_provider, temperature=temperature, **kwargs)
                 else:
+                    refuse_unconverted("trajectory summarization", *wire_models(kwargs))
                     response = self.client.chat.completions.create(**kwargs)
                 return self._finish_summary(response)
+            except HostRoutingError:
+                raise
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:
@@ -474,6 +480,9 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
 
     async def _generate_summary_async(self, content: str, metrics: TrajectoryMetrics) -> str:
         """Async twin of ``_generate_summary``."""
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
         prompt = self._summary_prompt(content)
         for attempt in range(self.config.max_retries):
             try:
@@ -483,8 +492,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
                     from agent.auxiliary_client import async_call_llm
                     response = await async_call_llm(provider=self._llm_provider, temperature=temperature, **kwargs)
                 else:
+                    refuse_unconverted("asynchronous trajectory summarization", *wire_models(kwargs))
                     response = await self._get_async_client().chat.completions.create(**kwargs)
                 return self._finish_summary(response)
+            except HostRoutingError:
+                raise
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:

@@ -802,6 +802,13 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         from agent.conversation_compression_checkpoint import _checkpoint_blocked
         raise _checkpoint_blocked("codex_app_server owns the authoritative thread and compacts it "
                                   "without a truthful pre-compaction transcript boundary")
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_unconverted
+
+    try:
+        refuse_unconverted("Codex app-server", getattr(agent, "model", None))
+    except HostRoutingError as exc:
+        return _turn_result((False, None), messages, api_calls=0, completed=False, error=str(exc), final_response=str(exc))
     _ensure_codex_session(agent, messages)
     agent._reasoning_stream = None
     try:
@@ -1248,6 +1255,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     import httpx as _httpx
     from openai import APIConnectionError as _APIConnectionError
     from agent import relay_llm
+    from agent.host_routing.policy import refuse_unconverted, wire_models
+
+    refuse_unconverted("Responses stream", getattr(agent, "model", None), *wire_models(api_kwargs))
     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
@@ -1329,6 +1339,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
 
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
         from hermes_cli.providers import is_actual_route
+
+        refuse_unconverted("Responses stream", getattr(agent, "model", None), *wire_models(next_api_kwargs))
 
         if is_actual_route(
             getattr(agent, "provider", ""),

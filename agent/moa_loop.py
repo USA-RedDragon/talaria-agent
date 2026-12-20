@@ -1460,6 +1460,9 @@ class MoAChatCompletions:
         return None
 
     def create(self, **api_kwargs: Any) -> Any:
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
+        refuse_unconverted("MoA virtual model", self.preset_name, *wire_models(api_kwargs))
         prepared_request = api_kwargs.pop("_moa_prepared_request", None)
         if prepared_request is not None:
             if not isinstance(prepared_request, dict):

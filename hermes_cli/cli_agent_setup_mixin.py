@@ -379,6 +379,8 @@ class CLIAgentSetupMixin:
         from hermes_cli.runtime_provider import resolve_runtime_provider
         if not isinstance(primary_exc, AuthError):
             return None
+        from agent.host_routing.policy import refuse_legacy_fallback
+        refuse_legacy_fallback(getattr(self, "model", None))
         _fb_chain = self._fallback_model if isinstance(self._fallback_model, list) else []
         for _fb in _fb_chain:
             _fb_provider = (_fb.get("provider") or "").strip().lower()

@@ -1361,7 +1361,10 @@ def call_converse(
 ) -> SimpleNamespace:
     """Non-streaming Converse call → OpenAI-compatible response. Retries once without a rejected cachePoint
     placement; evicts the cached client on stale-connection errors."""
+    from agent.host_routing.policy import refuse_unconverted
     from agent.prompt_caching import is_one_shot_request
+
+    refuse_unconverted("Bedrock Converse", model)
     client = _get_bedrock_runtime_client(region, model)
     # Auxiliary-only entry point: a one-shot's cachePoint is a write no later call reads.
     # Converse rejects toolUse/toolResult without toolConfig: a tools-free aux request sends that history as text.
@@ -1549,7 +1552,11 @@ def probe_bedrock_context_length(model_id: str, region: str) -> Optional[int]:
     """Discover a model's real context window by provoking a length error — the only authoritative source
     ("prompt is too long: 1300032 tokens > 1000000 maximum"); length validation runs before inference so the
     probe costs nothing. An accepted tier is a safe lower bound; None (no creds/network/unparseable) → static table."""
+    from agent.host_routing.policy import has_host_rule
     from agent.model_metadata import parse_context_limit_from_error
+
+    if has_host_rule(model_id):
+        return None
     try:
         client = _get_bedrock_runtime_client(region, model_id)
     except Exception as exc:  # boto3 missing / credential resolution failure

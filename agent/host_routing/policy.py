@@ -57,6 +57,11 @@ def wire_models(kwargs: Mapping) -> tuple:
     return tuple(models)
 
 
+def refuse_legacy_fallback(*models: str | None) -> None:
+    if has_host_rule(*models):
+        raise NoEligibleHost()
+
+
 def refuse_unconverted(surface: str, *models: str | None) -> None:
     if has_host_rule(*models):
         raise HostRuleUnsupported(f"Host rules are not supported on {surface}. No request was sent.")

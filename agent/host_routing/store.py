@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import re
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from hermes_cli.active_sessions import _FileLock
@@ -85,9 +85,29 @@ def _replace(path: Path, data: bytes) -> None:
     atomic_write_bytes(path, data, mode=0o600, fsync_dir=True)
 
 
+_WORKER_POLICY_HOME: Path | None = None
+
+
+def get_host_rules_home() -> Path:
+    return _WORKER_POLICY_HOME if _WORKER_POLICY_HOME is not None else get_routing_process_hermes_home()
+
+
+@contextmanager
+def isolated_worker_policy_home(home: str | Path):
+    global _WORKER_POLICY_HOME
+    home = Path(home)
+    if not home.is_absolute():
+        raise HostRuleStateUnavailable()
+    previous, _WORKER_POLICY_HOME = _WORKER_POLICY_HOME, home
+    try:
+        yield
+    finally:
+        _WORKER_POLICY_HOME = previous
+
+
 class HostRuleStore:
     def __init__(self, home: Path | None = None):
-        self.home = home if home is not None else get_routing_process_hermes_home()
+        self.home = home if home is not None else get_host_rules_home()
         self.path = self.home / "model-host-rules.json"
         self.lock_path = self.path.with_suffix(".lock")
         self.last_good_path = self.path.with_suffix(".last-good.json")

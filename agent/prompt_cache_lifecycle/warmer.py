@@ -722,6 +722,9 @@ class PromptCacheWarmer:
         logger.info("%sprompt cache warming disabled for session: keep-alive missed", self._prefix())
 
     def _send(self, run: _Run) -> Any:
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
+        refuse_unconverted("prompt-cache warming", run.model, *wire_models(run.api_kwargs))
         client = run.client
         with_options = getattr(client, "with_options", None)
         if callable(with_options):

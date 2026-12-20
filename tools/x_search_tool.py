@@ -248,6 +248,9 @@ def x_search_tool(
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
             "User-Agent": hermes_xai_user_agent(),
         }
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
+        refuse_unconverted("xAI X Search", *wire_models(payload))
         data = _post_with_retries(f"{base_url}/responses", headers, payload).json()
         citations = list(data.get("citations") or [])
         inline_citations = _extract_inline_citations(data)

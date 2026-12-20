@@ -25,7 +25,7 @@ import time
 logger = logging.getLogger(__name__)
 
 MAX_FRAME = 4 * 1024 * 1024
-BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
+BOOTSTRAP_FIELDS = {'version', 'home', 'host_rules_home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
                     'turn_author', 'safe_mode', 'ignore_user_config'}
 # The bounded run_conversation fields a turn receipt keeps (outcome, exit reason, tokens, cost,
 # model): what the in-process projection commits and ``-z --usage-file`` reads.
@@ -115,6 +115,7 @@ def validate_bootstrap(frame):
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
     if (not isinstance(scope, dict) or set(scope) != fields or scope['pid'] != os.getpid()
             or scope['profile_id'] != frame['home'] or not Path(frame['home']).is_absolute()
+            or not isinstance(frame['host_rules_home'], str) or not Path(frame['host_rules_home']).is_absolute()
             or not isinstance(frame['policy'], dict)
             or any(not isinstance(frame[k], str) for k in ('text', 'route', 'user_id', 'chat_id'))
             or type(frame['safe_mode']) is not bool or type(frame['ignore_user_config']) is not bool
@@ -533,6 +534,12 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def bootstrap_host_rule_scope(frame):
+    from agent.host_routing.store import isolated_worker_policy_home
+
+    return isolated_worker_policy_home(frame['host_rules_home'])
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -545,7 +552,8 @@ def main():
     try:
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
-        execute(frame, channel)
+        with bootstrap_host_rule_scope(frame):
+            execute(frame, channel)
     except Exception:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')

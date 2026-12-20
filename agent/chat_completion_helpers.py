@@ -738,6 +738,9 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
     from agent.bedrock_adapter import (_get_bedrock_runtime_client, invalidate_runtime_client,
         is_stale_connection_error, is_streaming_access_denied_error, normalize_converse_response,
         recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection)
+    from agent.host_routing.policy import refuse_unconverted, wire_models
+
+    refuse_unconverted("Bedrock Converse", *wire_models(api_kwargs))
     region = api_kwargs.pop("__bedrock_region__", "us-east-1")
     api_kwargs.pop("__bedrock_converse__", None)
     client = _get_bedrock_runtime_client(region, api_kwargs.get("modelId"))  # the active model's timeout
@@ -795,7 +798,9 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         return agent.client.chat.completions.create(**api_kwargs)
     request_client = make_client("chat_completion_request")
     from agent.host_routing.policy import prepare_agent_wire
-    request_client, api_kwargs = prepare_agent_wire(agent, request_client, api_kwargs)
+    wire_client, api_kwargs = prepare_agent_wire(agent, request_client, api_kwargs)
+    agent._host_routing_attempted = wire_client is not request_client
+    request_client = wire_client
     # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
@@ -2915,7 +2920,9 @@ class _StreamingCall(StreamingWaitMonitor):
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("waiting for provider response (streaming)")
         from agent.host_routing.policy import prepare_agent_wire
-        request_client, stream_kwargs = prepare_agent_wire(self.agent, request_client, stream_kwargs)
+        wire_client, stream_kwargs = prepare_agent_wire(self.agent, request_client, stream_kwargs)
+        self._host_rule_attempt = self.agent._host_routing_attempted = wire_client is not request_client
+        request_client = wire_client
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
@@ -3376,6 +3383,8 @@ class _StreamingCall(StreamingWaitMonitor):
         accumulator = relay_llm.AnthropicStreamAccumulator()
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
+            from agent.host_routing.policy import refuse_unconverted, wire_models
+            refuse_unconverted("Anthropic Messages stream", getattr(self.agent, "model", None), *wire_models(next_api_kwargs))
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
             manager = request_client.messages.stream(**final_kwargs)
@@ -3549,6 +3558,10 @@ class _StreamingCall(StreamingWaitMonitor):
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
+            return False
+        from agent.host_routing.base import HostRoutingError
+        if getattr(self, "_host_rule_attempt", False) or isinstance(e, HostRoutingError):
+            self.result["error"] = e
             return False
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))

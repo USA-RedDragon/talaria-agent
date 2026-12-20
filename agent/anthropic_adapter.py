@@ -909,6 +909,9 @@ def create_anthropic_message(
     streaming path: ``on_stream_event(event)`` lets liveness watchdogs see forward progress;
     ``on_response(httpx_response)`` exposes headers the parsed Message drops (Nous Portal's
     ``x-nous-credits-*`` balance family)."""
+    from agent.host_routing.policy import refuse_unconverted, wire_models
+
+    refuse_unconverted("Anthropic Messages", *wire_models(api_kwargs))
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
     messages_api = getattr(client, "messages", None)
     stream_fn = getattr(messages_api, "stream", None)
