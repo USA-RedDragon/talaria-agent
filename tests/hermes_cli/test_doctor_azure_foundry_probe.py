@@ -59,3 +59,15 @@ def test_foundry_base_url_falls_back_to_config_and_404_stays_visible(monkeypatch
     assert calls[0][1] == _AZURE_BASE + "/v1/messages" and res.issues == []
     res, _ = _run_probe(monkeypatch, 404, base_url_in_env=True)
     assert "HTTP 404" in res.lines[0][2]
+
+
+def test_foundry_probe_refuses_a_ruled_model_without_transmitting(monkeypatch, tmp_path):
+    from agent.host_routing.store import HostRuleStore
+
+    store = HostRuleStore(tmp_path)
+    store.write("release-1", {"targets": [{"connection_id": "deepinfra", "model": "claude-sonnet-5", "selector": None}],
+                            "formats": [], "try_next": False}, expected_revision=0)
+    monkeypatch.setattr("agent.host_routing.store.get_host_rules_home", lambda: tmp_path)
+    res, calls = _run_probe(monkeypatch, 200, base_url_in_env=True)
+    assert calls == []
+    assert "No request was sent" in res.lines[0][2]
