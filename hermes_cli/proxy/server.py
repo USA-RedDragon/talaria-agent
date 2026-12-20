@@ -126,26 +126,34 @@ def _filter_headers(headers, drop: frozenset = _HOP_BY_HOP_HEADERS) -> dict:
     return {key: value for key, value in headers.items() if key.lower() not in drop}
 
 
-async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred: UpstreamCredential):
-    """Send the request upstream with ``cred``; returns ``(session, response)`` or
-    ``(error_response, None)``."""
+def _host_rule_refusal(request: web.Request, rel_path: str, body: bytes):
     from agent.host_routing.base import HostRoutingError, HostRuleUnsupported
     from agent.host_routing.policy import refuse_unconverted, wire_models
     from agent.host_routing.store import HostRuleStore
 
-    if request.method not in {"GET", "HEAD"}:
-        try:
-            if HostRuleStore().read()["rules"]:
-                import json
-                try:
-                    payload = json.loads(body)
-                except (ValueError, RecursionError):
-                    payload = None
-                if not isinstance(payload, dict) or not isinstance(payload.get("model"), str) or request.query_string:
-                    raise HostRuleUnsupported("The local proxy cannot identify the exact inference route. No request was sent.")
-                refuse_unconverted("the local credential relay", *wire_models(payload))
-        except HostRoutingError as exc:
-            return _json_error(422, str(exc), code="host_rule_refused"), None
+    if rel_path == "/models" and request.method in {"GET", "HEAD"} and not body and not request.query_string:
+        return None
+    try:
+        if HostRuleStore().read()["rules"]:
+            import json
+            try:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
+                payload = None
+            if (not isinstance(payload, dict) or not isinstance(payload.get("model"), str)
+                    or not payload["model"].strip() or request.query_string or request.method != "POST"):
+                raise HostRuleUnsupported("The local proxy cannot identify the exact inference route. No request was sent.")
+            refuse_unconverted("the local credential relay", *wire_models(payload))
+    except HostRoutingError as exc:
+        return _json_error(422, str(exc), code="host_rule_refused")
+    return None
+
+
+async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred: UpstreamCredential):
+    """Send the request upstream with ``cred``; returns ``(session, response)`` or
+    ``(error_response, None)``."""
+    if (refusal := _host_rule_refusal(request, rel_path, body)) is not None:
+        return refusal, None
     upstream_url = f"{cred.base_url.rstrip('/')}{rel_path}"
     if request.query_string:  # preserved verbatim
         upstream_url = f"{upstream_url}?{request.query_string}"
@@ -254,14 +262,14 @@ def create_app(adapter: UpstreamAdapter, bound_host: str = DEFAULT_HOST) -> web.
             return _json_error(
                 404, f"Path /v1{rel_path} is not forwarded by this proxy. Allowed: {allowed}", code="path_not_allowed"
             )
+        body = await request.read()
+        if (refusal := _host_rule_refusal(request, rel_path, body)) is not None:
+            return refusal
         try:
             cred = await asyncio.to_thread(adapter.get_credential)
         except Exception as exc:
             logger.warning("proxy: credential resolution failed: %s", exc)
             return _json_error(401, str(exc), code="upstream_auth_failed")
-        # Body read into memory once (chat/embeddings payloads are small); switch to streaming
-        # if large multipart uploads ever need forwarding.
-        body = await request.read()
         session, upstream_resp = await _open_upstream(request, rel_path, body, cred)
         if upstream_resp is None:
             return session

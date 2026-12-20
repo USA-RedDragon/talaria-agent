@@ -357,6 +357,31 @@ def _build_retrying_fake_upstream(captured: dict[str, Any]) -> web.Application:
 
 
 
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_relay_refuses_ruled_model_before_resolving_credentials(tmp_path, monkeypatch, method):
+    from agent.host_routing.store import HostRuleStore
+
+    store = HostRuleStore(tmp_path)
+    model = "example/exact-release"
+    store.write("release-1", {"targets": [{"connection_id": "deepinfra", "model": model, "selector": None}],
+                            "formats": [], "try_next": False}, expected_revision=0)
+    monkeypatch.setattr("agent.host_routing.store.get_host_rules_home", lambda: tmp_path)
+
+    async def run():
+        adapter = FakeAdapter("http://127.0.0.1:1/v1", raise_on_credential=True)
+        runner, proxy = await _start_runner(create_app(adapter))
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.request(method, f"{proxy}/v1/chat/completions", json={"model": model}) as resp:
+                    assert resp.status == 422
+                    assert (await resp.json())["error"]["code"] == "host_rule_refused"
+            assert adapter.calls == 0
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
 def test_server_strips_client_auth_header():
     """The client's Authorization header MUST NOT reach the upstream."""
     async def run():
