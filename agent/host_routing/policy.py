@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 
-from .base import HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
+from .base import HostRoutingError, HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
 from .registry import new_host_routing_adapter, resolve_host_routing_connection
 from .sdk import seal_chat_client
 from .store import HostRuleStore
@@ -27,6 +27,44 @@ def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
 
 def has_host_rule(*models: str | None) -> bool:
     return bool(_matching_rules(HostRuleStore().read()["rules"], models))
+
+
+def auto_host_route(model: str | None, resolve):
+    matches = _matching_rules(HostRuleStore().read()["rules"], (model,))
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise NoEligibleHost()
+    rule = matches[0]
+    targets = [HostTarget(**entry) for entry in rule["targets"]]
+    targets = targets if rule["try_next"] else targets[:1]
+    from itertools import groupby
+    from hermes_cli.auth import AuthError
+    from providers import get_provider_profile
+
+    for (connection_id, candidate_model), group in groupby(targets, key=lambda target: (target.connection_id, target.model)):
+        if candidate_model != model:
+            continue
+        profile = get_provider_profile(connection_id)
+        if profile is None or profile.name != connection_id:
+            continue
+        subset = tuple(group)
+        try:
+            declared = resolve_host_routing_connection(connection_id, profile.base_url, profile.api_mode)
+            expected, _, _ = declared.model_pin(model)
+            rule_slice = RuleSlice(subset, rule["try_next"], tuple(rule["formats"]))
+            context = RequestContext(model, expected, declared.api_mode, legacy=legacy_preferences(model))
+            if not new_host_routing_adapter(declared).plan(rule_slice, context):
+                continue
+            runtime = resolve(connection_id, model)
+            resolved = resolve_host_routing_connection(runtime.get("provider", ""), runtime.get("base_url", ""),
+                                                       runtime.get("api_mode", ""))
+            if not runtime.get("api_key") or resolved != declared:
+                continue
+            return {**runtime, "requested_provider": "auto"}
+        except (AuthError, HostRoutingError):
+            continue
+    raise NoEligibleHost()
 
 
 def legacy_preferences(model: str, agent=None) -> dict:

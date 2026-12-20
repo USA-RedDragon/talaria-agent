@@ -179,3 +179,32 @@ def test_trajectory_summary_does_not_call_an_unconverted_client(wire):
     with pytest.raises(HostRuleUnsupported):
         compressor._generate_summary("private", SimpleNamespace(summarization_api_calls=0))
     assert captured == []
+
+
+def test_auto_chooses_first_eligible_approved_connection_before_disclosure(wire, monkeypatch):
+    from hermes_cli import runtime_provider
+
+    store, _, _ = wire
+    store.write("release-1", {
+        "targets": [
+            {"connection_id": "deepinfra", "model": MODEL, "selector": None},
+            {"connection_id": "openrouter", "model": MODEL, "selector": "deepinfra"},
+        ], "try_next": True, "formats": [],
+    }, expected_revision=0)
+    attempts = []
+
+    def ladder(provider, _key, _url, model):
+        attempts.append((provider, model))
+        assert provider != "auto", "legacy auto can pick an unapproved connection"
+        endpoint = "https://api.deepinfra.com/v1/openai" if provider == "deepinfra" else OPENROUTER
+        yield {"provider": provider, "api_mode": "chat_completions", "base_url": endpoint, "api_key": "fixture"}
+
+    monkeypatch.setattr(runtime_provider, "_ladder_rungs", ladder)
+    monkeypatch.setattr(runtime_provider, "_get_model_config", dict)
+    runtime = runtime_provider.resolve_runtime_provider(requested="auto", target_model=MODEL)
+    assert runtime["provider"] == "deepinfra"
+    assert attempts == [("deepinfra", MODEL)]
+    attempts.clear()
+    runtime = runtime_provider.resolve_runtime_provider(requested="openrouter", target_model=MODEL)
+    assert runtime["provider"] == "openrouter"
+    assert attempts == [("openrouter", MODEL)]

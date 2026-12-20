@@ -1250,6 +1250,12 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
     requested_provider = resolve_requested_provider(requested)
+    if requested_provider == "auto" and not explicit_api_key and not explicit_base_url:
+        from agent.host_routing.policy import auto_host_route
+        auto_model = target_model or _get_model_config().get("default")
+        if auto_model and (routed := auto_host_route(auto_model, lambda provider, model: resolve_runtime_provider(
+                requested=provider, target_model=model))) is not None:
+            return routed
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
