@@ -1,4 +1,5 @@
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -7,15 +8,26 @@ from openai import OpenAI
 
 from agent.chat_completion_helpers import _dispatch_nonstreaming_api_request
 from agent.host_routing.store import HostRuleStore
+from agent.host_routing.catalog import _cache_path
 
 
 MODEL = "owner/release-2026-12-14"
 OPENROUTER = "https://openrouter.ai/api/v1"
 
 
+def _cache_catalog(model, rows, *, age=0):
+    path = _cache_path(model)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"observed_at": int(time.time()) - age, "hosts": [
+        {"selector": tag, "reported_format": fmt} for tag, fmt in rows
+    ]}))
+
+
 @pytest.fixture
 def wire(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _cache_catalog(MODEL, [("deepinfra", "fp8"), ("siliconflow", "bf16"), ("fireworks", "bf16")])
+    _cache_catalog("openai/gpt-6-astra", [("openai/fast", "bf16"), ("openai/flex", "bf16"), ("azure", "bf16")])
     captured = []
 
     def record(request):
@@ -287,3 +299,42 @@ def test_auxiliary_raw_stream_uses_same_guard(wire):
         with _relay_sync_stream(client, {"model": MODEL, "messages": [], "stream": True}, provider="openrouter"):
             pass
     assert captured[0][1]["provider"] == {"only": ["deepinfra"], "allow_fallbacks": False}
+
+
+@pytest.mark.parametrize("age, rows", [(3601, [("deepinfra", "fp8"), ("siliconflow", "fp8")]), (0, [("siliconflow", "fp8")]),
+                                       (0, [("deepinfra", None), ("siliconflow", "fp8")])])
+def test_reject_stale_removed_or_unknown_first_host_without_network(wire, monkeypatch, age, rows):
+    from agent.host_routing.base import NoEligibleHost
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra", "siliconflow", formats=("fp8",))
+    _cache_catalog(MODEL, rows, age=age)
+    monkeypatch.setattr("agent.host_routing.catalog._fetch_openrouter_catalog", lambda *_: pytest.fail("catalog fetch during dispatch"))
+    with pytest.raises(NoEligibleHost):
+        _send(wire, {})
+    assert captured == []
+
+
+def test_try_next_can_skip_a_removed_first_host_without_broadening(wire):
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra", "siliconflow", try_next=True, formats=("fp8",))
+    _cache_catalog(MODEL, [("siliconflow/fp8", "fp8"), ("fireworks", "fp8")])
+    _send(wire, {})
+    assert captured[0][1]["provider"] == {"only": ["siliconflow"], "allow_fallbacks": False, "quantizations": ["fp8"]}
+
+
+def test_background_refresh_fetches_a_due_ruled_catalog_but_not_on_every_tick(wire, monkeypatch):
+    from agent.host_routing.catalog import CatalogHost, read_openrouter_catalog
+    from agent.host_routing.settings import refresh_one_saved_catalog
+
+    store, _, _ = wire
+    _write_rule(store, "deepinfra")
+    _cache_catalog(MODEL, [("deepinfra", "fp8")], age=3601)
+    calls = []
+    monkeypatch.setattr("agent.host_routing.catalog._fetch_openrouter_catalog",
+        lambda model: calls.append(model) or (CatalogHost("siliconflow", "bf16"),))
+    refresh_one_saved_catalog()
+    refresh_one_saved_catalog()
+    assert calls == [MODEL]
+    snapshot = read_openrouter_catalog(MODEL)
+    assert snapshot.fresh and snapshot.hosts == (CatalogHost("siliconflow", "bf16"),)

@@ -14,7 +14,7 @@ class FixedConnectionRouting:
         self.connection = connection
 
     def capabilities(self, model: str, surface: str) -> HostCapabilities:
-        return HostCapabilities("connection", False, False)
+        return HostCapabilities("connection", False, False, "connection_registration")
 
     def plan(self, rule_slice: RuleSlice, request_context: RequestContext) -> tuple[WireAttempt, ...]:
         if rule_slice.formats:

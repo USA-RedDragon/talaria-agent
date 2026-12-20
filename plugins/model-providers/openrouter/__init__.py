@@ -204,11 +204,17 @@ class OpenRouterProfile(ProviderProfile):
         return extra_body, top_level
 
 
+def _discover_host_catalog(model: str, refresh: bool):
+    from agent.host_routing.catalog import discover_openrouter_catalog
+
+    return discover_openrouter_catalog(model, refresh)
+
+
 openrouter = OpenRouterProfile(
     name="openrouter", aliases=("or",), env_vars=("OPENROUTER_API_KEY",), display_name="OpenRouter",
     description="OpenRouter — unified API for 200+ models", signup_url="https://openrouter.ai/keys",
     base_url="https://openrouter.ai/api/v1", models_url="https://openrouter.ai/api/v1/models", routing_driver="openrouter",
-    host_routing_model_pins=OPENROUTER_ENDPOINT_PINS,
+    host_routing_model_pins=OPENROUTER_ENDPOINT_PINS, host_routing_discovery=_discover_host_catalog,
     fallback_models=(
         "anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "deepseek/deepseek-chat", "google/gemini-3.8-flash",
         "google/gemini-3.7-flash", "qwen/qwen3-plus",

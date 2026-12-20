@@ -10,7 +10,8 @@ import contextvars
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_config import (
@@ -123,6 +124,39 @@ def _refuse_managed_default(profile: Optional[str]) -> None:
     from hermes_cli import dashboard_managed
     if _managed_default_info(profile):
         raise HTTPException(status_code=dashboard_managed.CONFLICT, detail=dashboard_managed.default_refusal())
+
+
+def _host_rules_api(request: Request, operation, *args):
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.store import HostRuleStateUnavailable, RevisionConflict
+
+    if getattr(request.state, "native_http_principal", None) is not None:
+        return JSONResponse({"error": "permission_denied", "message": "Host rules require a dashboard operator"}, status_code=403)
+    try:
+        return JSONResponse(operation(*args), headers={"Cache-Control": "no-store"})
+    except RevisionConflict as exc:
+        return JSONResponse({"error": "revision_conflict", "message": str(exc), "revision": exc.actual_revision}, status_code=409)
+    except (HostRuleStateUnavailable, OSError):
+        return JSONResponse({"error": "host_rules_unavailable", "message": "Model host rules are unavailable"}, status_code=503)
+    except HostRoutingError as exc:
+        return JSONResponse({"error": "no_eligible_host", "message": str(exc)}, status_code=422)
+    except ValueError as exc:
+        return JSONResponse({"error": "invalid_host_rule", "message": str(exc)}, status_code=400)
+
+
+@router.get("/api/model/host-rules")
+async def get_model_host_rules(request: Request, connection_id: str | None = None, model: str | None = None,
+                               refresh: bool = False):
+    from agent.host_routing.settings import read_host_rules
+
+    return await asyncio.to_thread(_host_rules_api, request, read_host_rules, connection_id, model, refresh)
+
+
+@router.put("/api/model/host-rules")
+async def put_model_host_rule(request: Request, payload: dict):
+    from agent.host_routing.settings import write_host_rule
+
+    return await asyncio.to_thread(_host_rules_api, request, write_host_rule, payload)
 
 
 @router.get("/api/model/info")

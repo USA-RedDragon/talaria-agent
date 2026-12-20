@@ -45,6 +45,7 @@ class HostCapabilities:
     selector_scope: str
     weight_formats: bool
     ordered_group: bool
+    catalog_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ class RequestContext:
     surface: str
     legacy: Mapping[str, Any] = field(default_factory=dict)
     body: Mapping[str, Any] = field(default_factory=dict)
+    known_endpoints: tuple[tuple[str, str | None], ...] | None = None
 
 
 @dataclass(frozen=True)
