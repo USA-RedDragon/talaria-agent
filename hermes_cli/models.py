@@ -140,14 +140,12 @@ def _custom_provider_ssl_context(base_url: str):
 # Process-lifetime picker lists refreshed from the live catalogs (see fetch_*_models).
 _openrouter_catalog_cache: list[tuple[str, str]] | None = None
 
-# The in-memory ``_openrouter_catalog_cache`` is per-process, so without a disk cache every cold
-# picker open re-downloads the full ~686KB /api/v1/models catalog. The *curated* result
-# (post-filter) is persisted under the same TTL the catalog manifest uses, so both layers go
-# stale together.
+# The picker result is persisted under the same TTL the manifest uses, so cold processes don't
+# download the full OpenRouter catalog on every open.
 
 
 def _openrouter_catalog_disk_ttl() -> float:
-    """Same TTL as the catalog manifest this list is filtered from (honours ``model_catalog.ttl_minutes``)."""
+    """Same TTL as the curated manifest (honours ``model_catalog.ttl_minutes``)."""
     from hermes_cli.model_catalog import refresh_interval_seconds
 
     return refresh_interval_seconds()
@@ -160,7 +158,7 @@ def _openrouter_catalog_disk_path() -> Path:
 
 
 def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[str, str]] | None:
-    """Fresh curated catalog from disk, or None (missing, corrupt, expired, or empty).
+    """Fresh OpenRouter picker catalog from disk, or None (missing, obsolete, corrupt, expired, or empty).
 
     ``allow_stale`` ignores the TTL — the cache-only read path prefers a stale copy over a live GET."""
     obj = _read_json_cache(_openrouter_catalog_disk_path())
@@ -171,20 +169,20 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
             return None
     except (TypeError, ValueError):
         return None
-    items = obj.get("curated")
+    items = obj.get("models")
     if not isinstance(items, list):
         return None
     out = [(str(it[0]), str(it[1])) for it in items if isinstance(it, (list, tuple)) and len(it) == 2]
     return out or None
 
 
-def _write_openrouter_catalog_disk(curated: list[tuple[str, str]]) -> None:
+def _write_openrouter_catalog_disk(models: list[tuple[str, str]]) -> None:
     try:
         _write_json_cache(
             _openrouter_catalog_disk_path(),
-            {"fetched_at": time.time(), "curated": [list(c) for c in curated]})
+            {"fetched_at": time.time(), "models": models})
     except Exception as exc:
-        logger.debug("openrouter curated catalog disk write failed: %s", exc)
+        logger.debug("openrouter picker catalog disk write failed: %s", exc)
 _ai_gateway_catalog_cache: list[tuple[str, str]] | None = None
 
 
@@ -647,11 +645,10 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
 
 def fetch_openrouter_models(
     timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
-    """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
+    """Return live tool-capable OpenRouter models, with curated picks first.
 
     ``cache_only`` never opens a socket: memory, then disk (stale accepted), then the in-repo snapshot."""
-    # The curated list is filtered from this profile's manifest (``model_catalog.*`` config, its
-    # ``<home>/cache`` copy), so a routed profile keeps its own slot instead of the module one.
+    # The catalog order depends on this profile's manifest, so use the routed profile's cache slot.
     from hermes_cli.models_profile_cache import profile_slot_get, profile_slot_set
     _me = sys.modules[__name__]
     cached = profile_slot_get(_me, "_openrouter_catalog_cache")
@@ -690,29 +687,30 @@ def fetch_openrouter_models(
     if _openrouter_reasoning_caps_cache is None and seeded is not None:
         _openrouter_reasoning_caps_cache = seeded
 
+    remaining = {mid: item for mid, item in live_by_id.items() if _openrouter_model_supports_tools(item)}
     curated: list[tuple[str, str]] = []
     silent_default = get_preferred_silent_default_model("openrouter")
     for preferred_id, _ in fallback:
-        live_item = live_by_id.get(preferred_id)
-        # Hide models without tool-calling support — selecting one fails at the first tool call.
-        if live_item is None or not _openrouter_model_supports_tools(live_item):
+        live_item = remaining.pop(preferred_id, None)
+        if live_item is None:
             continue
-        # Hide models that don't advertise tool-calling support — hermes-agent requires it and surfacing
-        # them leads to immediate runtime failures when the user selects them. Ported from
-        # Kilo-Org/kilocode#9068.
         if preferred_id == silent_default:
-            desc = "default"  # keep the silent-default badge through the live refresh
+            desc = "default"
         else:
             desc = "free" if _openrouter_model_is_free(live_item.get("pricing")) else ""
         curated.append((preferred_id, desc))
 
-    if not curated:
-        return list(cached or fallback)
-    if not curated[0][1]:
+    if curated and not curated[0][1]:
         curated[0] = (curated[0][0], "recommended")
-    profile_slot_set(_me, "_openrouter_catalog_cache", curated)
-    _write_openrouter_catalog_disk(curated)
-    return list(curated)
+    catalog = curated + [
+        (mid, "free" if _openrouter_model_is_free(remaining[mid].get("pricing")) else "")
+        for mid in sorted(remaining)
+    ]
+    if not catalog:
+        return list(cached or fallback)
+    profile_slot_set(_me, "_openrouter_catalog_cache", catalog)
+    _write_openrouter_catalog_disk(catalog)
+    return list(catalog)
 
 
 def model_ids(*, force_refresh: bool = False) -> list[str]:
@@ -1849,7 +1847,7 @@ def _provider_models_cache_path() -> Path:
 
 
 def _credential_fingerprint(provider: str) -> str:
-    """Short hash of the credentials ``provider_model_ids(provider)`` would see right now.
+    """Fingerprint for the cached results of ``provider_model_ids(provider)``.
 
     API-key providers include their configured values and credential-file mtimes. Codex uses the
     stable principal selected by its read-only resolver: routine token and pool-state writes must
@@ -1943,7 +1941,8 @@ def _credential_fingerprint(provider: str) -> str:
     blob = "|".join(parts).encode("utf-8", errors="replace")
     # blake2b, not sha256: fingerprint only (collisions = a harmless cache miss), and CodeQL's
     # weak-sensitive-data-hashing rule flags sha256 over env vars named *API_KEY*/*TOKEN*.
-    return hashlib.blake2b(blob, digest_size=8).hexdigest()
+    fingerprint = hashlib.blake2b(blob, digest_size=8).hexdigest()
+    return f"openrouter-v2:{fingerprint}" if provider == "openrouter" else fingerprint
 
 
 def _load_provider_models_cache() -> dict:

@@ -32,6 +32,33 @@ class TestFetchOpenRouterModels:
 
         assert models == OPENROUTER_MODELS
 
+    @pytest.mark.parametrize("with_curated", [True, False], ids=["curated-first", "unlisted-only"])
+    def test_appends_unlisted_tool_models_in_id_order(self, monkeypatch, with_curated):
+        curated = [("z/recommended", "recommended"), ("a/default", "default"), ("z/free", "free")]
+
+        def row(model_id, *, price="1", supports_tools=True):
+            return {
+                "id": model_id,
+                "supported_parameters": ["tools"] if supports_tools else ["temperature"],
+                "pricing": {"prompt": price, "completion": price},
+            }
+
+        data = [
+            row("moonshotai/kimi-k3.1-pro"),
+            row("a/extra", price="0"),
+            row("a/non-tool", supports_tools=False),
+        ]
+        if with_curated:
+            data.extend([row("a/default"), row("z/free", price="0"), row("z/recommended")])
+        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
+        monkeypatch.setattr(_models_mod, "_openrouter_reasoning_caps_cache", None)
+        monkeypatch.setattr(_models_mod, "get_preferred_silent_default_model", lambda _: "a/default")
+        monkeypatch.setattr("hermes_cli.model_catalog.get_curated_openrouter_models", lambda: curated)
+        monkeypatch.setattr(_models_mod, "_get_json", lambda *args, **kwargs: {"data": data})
+
+        expected = (curated if with_curated else []) + [("a/extra", "free"), ("moonshotai/kimi-k3.1-pro", "")]
+        assert fetch_openrouter_models(force_refresh=True) == expected
+
     def test_filters_out_models_without_tool_support(self, monkeypatch):
         """Models whose supported_parameters omits 'tools' must not appear in the picker.
 
@@ -1454,8 +1481,7 @@ class TestLocalOllamaModelDiscovery:
 
 
 class TestOpenRouterCatalogDiskCache:
-    """A cold process must serve the curated OpenRouter picker list from disk within the TTL and
-    fall through to the live fetch when the snapshot is expired or corrupt."""
+    """Fresh OpenRouter picker catalogs survive restarts; expired or corrupt ones refresh live."""
 
     @pytest.fixture(autouse=True)
     def _reset(self, monkeypatch):
@@ -1487,6 +1513,23 @@ class TestOpenRouterCatalogDiskCache:
         assert fetch_openrouter_models() == first
         assert calls == []
 
+    def test_legacy_snapshot_does_not_hide_unlisted_live_models(self, monkeypatch):
+        path = _models_mod._openrouter_catalog_disk_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"fetched_at": time.time(), "curated": [["a/one", "free"]]}))
+        live = [
+            {"id": "a/one", "supported_parameters": ["tools"], "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "moonshotai/kimi-k3.1-pro", "supported_parameters": ["tools"]},
+        ]
+        monkeypatch.setattr(_models_mod, "_openrouter_reasoning_caps_cache", None)
+        monkeypatch.setattr(_models_mod, "_get_json", lambda *args, **kwargs: {"data": live})
+        monkeypatch.setattr("hermes_cli.model_catalog.get_curated_openrouter_models", lambda: [("a/one", "free")])
+
+        expected = [("a/one", "free"), ("moonshotai/kimi-k3.1-pro", "")]
+        assert fetch_openrouter_models() == expected
+        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
+        assert fetch_openrouter_models(cache_only=True) == expected
+
     def test_expired_or_corrupt_snapshot_falls_through_to_fetch(self, monkeypatch, tmp_path):
         calls = []
         self._install_network(monkeypatch, calls)
@@ -1494,7 +1537,9 @@ class TestOpenRouterCatalogDiskCache:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         stale = time.time() - _models_mod._openrouter_catalog_disk_ttl() - 1
-        path.write_text(json.dumps({"fetched_at": stale, "curated": [["old/model", ""]]}))
+        path.write_text(json.dumps({"fetched_at": stale, "models": [["old/model", ""]]}))
+        assert fetch_openrouter_models(cache_only=True) == [("old/model", "")]
+        assert calls == []
         assert fetch_openrouter_models() == [("a/one", "free")]
         assert len(calls) == 1
 

@@ -724,9 +724,9 @@ _OPENAI_ULTRAFAST_MODELS: frozenset[str] = frozenset({"gpt-6-astra", "gpt-6.1-so
 
 # Providers where models.dev is authoritative: the curated list is an offline fallback plus custom
 # additions the registry lacks, merged fresh-first (curated-only names appended) for both the CLI
-# and the gateway /model picker. DELIBERATELY EXCLUDED: "openrouter" (curated list is a hand-picked
-# agentic subset of 400+ models — merging would dump everything), "nous" (curated list + Portal
-# /models are the subscription-tier source of truth), and providers with dedicated live-endpoint
+# and the gateway /model picker. DELIBERATELY EXCLUDED: "openrouter" (its own live catalog supplies
+# tool-capable models), "nous" (curated list + Portal /models are the subscription-tier source of
+# truth), and providers with dedicated live-endpoint
 # branches or a profile catalog hook (anthropic, ai-gateway, ollama-cloud, custom, stepfun, openai-codex).
 _MODELS_DEV_PREFERRED: frozenset[str] = frozenset({
     "opencode-go", "opencode-zen", "kilocode", "fireworks", "mistral", "togetherai", "cohere",

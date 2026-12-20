@@ -88,3 +88,30 @@ def test_explicit_refresh_still_probes_providers(monkeypatch, tmp_path):
     assert _DEAD_PROVIDER in live_calls, "an explicit refresh must still probe provider catalogs"
     assert "live-model" in _row(payload, _DEAD_PROVIDER)["models"]
     _drain_background_warms()
+
+
+def test_model_options_refreshes_legacy_openrouter_provider_cache(monkeypatch):
+    slug = "openrouter"
+    kimi = "moonshotai/kimi-k3.1-pro"
+    model_ids = ["vendor/curated"] + [f"vendor/model-{i:03d}" for i in range(418)] + [kimi]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr("hermes_cli.inventory._prewarm_pricing_async", lambda *a, **kw: None)
+    monkeypatch.setattr("hermes_cli.inventory._apply_usage", lambda _: None)
+    monkeypatch.setattr("hermes_cli.inventory._reasoning_catalog_reader", lambda _: None)
+    monkeypatch.setattr(models_mod, "provider_model_ids", lambda *a, **kw: model_ids)
+    credential_fingerprint = models_mod._credential_fingerprint
+    fingerprint = credential_fingerprint(slug)
+    monkeypatch.setattr(models_mod, "_credential_fingerprint",
+                        lambda provider: fingerprint if provider == slug else credential_fingerprint(provider))
+    requested = []
+    monkeypatch.setattr(models_mod, "_spawn_swr_refresh", requested.append)
+    legacy_fp = fingerprint.rpartition(":")[2]
+    models_mod._save_provider_models_cache({slug: models_mod._cache_entry(legacy_fp, model_ids[:1])})
+
+    ctx = load_picker_context()
+    build_model_options_payload(ctx)
+    assert slug in requested
+    models_mod.cached_provider_model_ids(slug, force_refresh=True)
+    row = _row(build_model_options_payload(ctx), slug)
+    assert row["models"] == model_ids
+    assert row["total_models"] == len(model_ids)

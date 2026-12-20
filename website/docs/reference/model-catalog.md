@@ -6,9 +6,9 @@ description: Remotely-hosted manifest driving curated model picker lists for Ope
 
 # Model Catalog
 
-Hermes fetches curated model lists for **OpenRouter** and **Nous Portal** from a JSON manifest hosted alongside the docs site. This lets maintainers update picker lists without shipping a new `hermes-agent` release.
+Hermes fetches curated model lists for **OpenRouter** and **Nous Portal** from a JSON manifest hosted alongside the docs site. The OpenRouter picker shows curated picks that support tools first, followed by the other tool-capable models from OpenRouter’s live catalog in ID order. The manifest sets the featured order; it is not an allowlist.
 
-When the manifest is unreachable (offline, network blocked, hosting failure), Hermes silently falls back to the in-repo snapshot that ships with the CLI. The manifest never breaks the picker — worst case you see whatever list was bundled with your installed version.
+If the manifest is unreachable, Hermes uses the bundled list for curation. If the live OpenRouter catalog is unreachable, the picker falls back to its cached list, then to the curated list.
 
 ## Live manifest URL
 

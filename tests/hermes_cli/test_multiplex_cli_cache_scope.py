@@ -151,16 +151,14 @@ def test_model_catalog_in_process_copy_is_bound_to_its_cache_file(homes, monkeyp
         assert mc.get_default_model_from_cache("openrouter") == "vendor/b-model"
 
 
-def test_openrouter_curated_list_is_per_profile(homes, monkeypatch):
+def test_openrouter_picker_cache_is_per_profile(homes, monkeypatch):
     a, b = homes
     from hermes_cli import models
 
-    for home in (a, b):
-        (home / "config.yaml").write_text("model_catalog:\n  ttl_minutes: 600\n", encoding="utf-8")
-    now = time.time()
     for home, mid in ((a, "vendor/a-model"), (b, "vendor/b-model")):
-        (home / "cache" / "openrouter_curated_catalog.json").write_text(
-            json.dumps({"fetched_at": now, "curated": [[mid, "free"]]}), encoding="utf-8")
+        (home / "config.yaml").write_text("model_catalog:\n  ttl_minutes: 600\n", encoding="utf-8")
+        with _Scoped(home):
+            models._write_openrouter_catalog_disk([(mid, "free")])
     monkeypatch.setattr(models, "_openrouter_catalog_cache", None)
     with _Scoped(a):
         assert [m for m, _ in models.fetch_openrouter_models()] == ["vendor/a-model"]

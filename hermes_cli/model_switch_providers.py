@@ -20,9 +20,8 @@ from utils import base_url_host_matches, same_base_url_origin
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.model_switch")
 
-# Rows never capped by max_models: aggregators whose full catalogs (70+ models) must stay visible, and
-# rows that are already a curated list (Nous = curated + Portal picks, OpenRouter = curated ∩ live),
-# where the cap only cut the bottom "Free tier" block and the Portal's appended recommendations.
+# Rows never capped by max_models: aggregators whose available catalogs must stay visible,
+# including the OpenRouter live catalog and the Portal's appended recommendations.
 _UNCAPPED_PICKER_PROVIDERS: frozenset[str] = frozenset({"opencode-zen", "opencode-go", "nous", "openrouter"})
 
 
@@ -1394,9 +1393,9 @@ def list_picker_providers(
     probe_current_custom_provider: bool = False) -> list[dict]:
     """Interactive-picker variant of :func:`list_authenticated_providers`.
 
-    OpenRouter's list is replaced with :func:`hermes_cli.models.fetch_openrouter_models` (curated
-    snapshot filtered against the live catalog) and rows left with no models are dropped — except
-    custom endpoints, where the user may supply their own model set through config.
+    OpenRouter uses :func:`hermes_cli.models.fetch_openrouter_models` (the live tool-capable catalog,
+    curated picks first). Rows left with no models are dropped except custom endpoints, where the
+    user may supply their own model set through config.
     ``non_blocking_catalogs`` makes every catalog read cache-only: provider catalogs warm in the
     background, OpenRouter's stale disk copy is served as-is; the ``probe_*`` flags are forwarded."""
     from hermes_cli.model_switch import list_authenticated_providers
