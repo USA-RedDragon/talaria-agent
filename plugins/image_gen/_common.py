@@ -252,6 +252,17 @@ class HttpFailure:
     response: Any = None
 
 
+def host_rule_refusal(fail, *models):
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_unconverted
+
+    try:
+        refuse_unconverted("image generation", *models)
+    except HostRoutingError as exc:
+        return fail(str(exc), "host_rule_refused")
+    return None
+
+
 def record_token_usage(usage: Any, *, model: str, provider: str, base_url: Optional[str] = None) -> None:
     """Record a token-billed image call against the ambient session as task ``image_generation``.
 

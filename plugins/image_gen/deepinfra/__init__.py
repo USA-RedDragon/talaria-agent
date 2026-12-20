@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 from agent.secret_scope import get_secret
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from plugins.image_gen._common import (
-    StaticImageGenProvider, error_factory, import_openai, load_image_gen_config, materialize_image,
+    StaticImageGenProvider, error_factory, host_rule_refusal, import_openai, load_image_gen_config, materialize_image,
     prompt_required_error, size_for)
 
 logger = logging.getLogger(__name__)
@@ -112,6 +112,9 @@ class DeepInfraImageGenProvider(StaticImageGenProvider):
                 "DEEPINFRA_IMAGE_MODEL, or check connectivity to "
                 "api.deepinfra.com so the live catalog can be fetched.",
                 "no_model_available", prompt=prompt)
+        fail = error_factory("deepinfra", aspect, model=model_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, model_id):
+            return refusal
         size = size_for(aspect)
         from hermes_cli.models import deepinfra_base_url
 
@@ -119,7 +122,6 @@ class DeepInfraImageGenProvider(StaticImageGenProvider):
         openai, err = import_openai("deepinfra", aspect)
         if err:
             return err
-        fail = error_factory("deepinfra", aspect, model=model_id, prompt=prompt)
         client = openai.OpenAI(api_key=api_key, base_url=deepinfra_base_url(di_cfg))
         try:
             response = client.images.generate(model=model_id, prompt=prompt, size=size, n=1)
