@@ -1,6 +1,9 @@
 from collections.abc import Mapping
 from itertools import groupby
 
+from hermes_constants import openrouter_variant_base
+from hermes_cli.model_normalize import _strip_matching_provider_prefix
+
 from .base import HostRoutingError, HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
 from .registry import new_host_routing_adapter, resolve_host_routing_connection
 from .sdk import seal_chat_client
@@ -12,23 +15,38 @@ _ROUTE_HEADERS = frozenset({"host", "authorization", "proxy-authorization", "x-a
 _VIRTUAL_MODELS = frozenset({"openrouter/auto", "openrouter/free", "openrouter/pareto-code"})
 
 
+def _alternate_spelling(candidate: str, model: str, connection_id: str) -> bool:
+    if candidate.casefold() == model.casefold():
+        return True
+    candidate = _strip_matching_provider_prefix(candidate, connection_id)
+    if connection_id == "openrouter":
+        candidate = openrouter_variant_base(candidate) or candidate
+    return candidate.casefold() == model.casefold()
+
+
 def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
-    exact_models = {model for model in models if isinstance(model, str) and model}
+    candidates = {model for model in models if isinstance(model, str) and model}
+    entries = [(rule, entry) for rule in rules.values()
+               for entry in rule["targets"] + rule.get("bindings", [])]
+    exact = {entry["model"] for _, entry in entries if entry["model"] in candidates}
+    unresolved = candidates - exact
     matching = []
     bound = []
-    for rule in rules.values():
-        for entry in rule["targets"] + rule.get("bindings", []):
-            if entry["model"] not in exact_models:
-                continue
-            if entry["connection_id"] == connection_id and rule not in bound:
-                bound.append(rule)
-            if rule not in matching:
-                matching.append(rule)
+    for rule, entry in entries:
+        model = entry["model"]
+        if model not in exact and not any(_alternate_spelling(candidate, model, entry["connection_id"])
+                                           for candidate in unresolved):
+            continue
+        if entry["connection_id"] == connection_id and rule not in bound:
+            bound.append(rule)
+        if rule not in matching:
+            matching.append(rule)
     return bound or matching
 
 
 def _indeterminate_model(models) -> bool:
-    return any(isinstance(model, str) and (model in _VIRTUAL_MODELS or "@preset/" in model) for model in models)
+    return any(isinstance(model, str) and (model.casefold() in _VIRTUAL_MODELS or "@preset/" in model.casefold())
+               for model in models)
 
 
 def has_host_rule(*models: str | None) -> bool:
