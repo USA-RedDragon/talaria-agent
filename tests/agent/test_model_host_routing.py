@@ -97,6 +97,27 @@ def test_openrouter_ordered_fallback_intersects_legacy_hosts_and_formats(wire):
 DEEPINFRA = "https://api.deepinfra.com/v1/openai"
 
 
+def test_auto_dispatch_uses_later_viable_group_of_the_same_connection(wire):
+    from agent.host_routing.policy import auto_host_route
+
+    store, captured, _ = wire
+    store.write("release-1", {
+        "targets": [
+            {"connection_id": "openrouter", "model": MODEL, "selector": "removed"},
+            {"connection_id": "deepinfra", "model": MODEL, "selector": None},
+            {"connection_id": "openrouter", "model": MODEL, "selector": "siliconflow"},
+        ], "formats": ["bf16"], "try_next": True,
+    }, expected_revision=0)
+    resolved = auto_host_route(MODEL, lambda provider, model: {
+        "provider": provider, "api_mode": "chat_completions", "base_url": OPENROUTER, "api_key": "fixture",
+    })
+    assert resolved["provider"] == "openrouter"
+    _send(wire, {}, requested_provider=resolved["requested_provider"])
+    assert captured[0][1]["provider"] == {
+        "only": ["siliconflow"], "allow_fallbacks": False, "quantizations": ["bf16"],
+    }
+
+
 def test_auto_does_not_group_hosts_across_an_intervening_connection(wire):
     store, captured, _ = wire
     store.write("release-1", {

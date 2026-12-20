@@ -156,8 +156,20 @@ def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: st
     targets = tuple(HostTarget(**entry) for entry in rule["targets"])
     if automatic:
         targets = targets if rule["try_next"] else targets[:1]
-        targets = next((tuple(group) for scope, group in _target_groups(targets)
-                        if scope == (connection.connection_id, model)), ())
+        groups = [tuple(group) for scope, group in _target_groups(targets)
+                  if scope == (connection.connection_id, model)]
+        targets = groups[0] if groups else ()
+        if len(groups) > 1:
+            preflight = RequestContext(model, expected, mode, legacy=legacy_preferences(model))
+            for group in groups:
+                try:
+                    if adapter.plan(RuleSlice(group, True, tuple(rule["formats"])), preflight):
+                        targets = group
+                        break
+                except NoEligibleHost:
+                    continue
+            else:
+                raise NoEligibleHost()
     else:
         targets = tuple(target for target in targets if target.connection_id == connection.connection_id)
         targets = targets if rule["try_next"] else targets[:1]
