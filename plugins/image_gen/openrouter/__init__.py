@@ -754,7 +754,16 @@ class OpenRouterCompatImageProvider(ImageGenProvider):
         image_url: Optional[str] = None, reference_image_urls: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import refuse_unconverted
+
         fail = error_factory(self._name, aspect_ratio)
+        model_chain = self._resolve_model_chain(kwargs.get("model"))
+        try:
+            if model_chain:
+                refuse_unconverted("OpenRouter-compatible image generation", model_chain[0])
+        except HostRoutingError as exc:
+            return fail(str(exc), "host_rule_refused")
         try:
             api_key, base_url = self._credentials()
         except Exception as exc:
@@ -765,7 +774,6 @@ class OpenRouterCompatImageProvider(ImageGenProvider):
                 f"Configure {self._display} in `hermes tools` → Image Generation.",
                 "missing_api_key")
 
-        model_chain = self._resolve_model_chain(kwargs.get("model"))
         aspect = resolve_aspect_ratio(aspect_ratio)
         # ``reference_images`` (pet generator, local paths) + the generic ``image_url`` surface.
         references = [str(ref) for ref in kwargs.get("reference_images") or []]
@@ -781,6 +789,11 @@ class OpenRouterCompatImageProvider(ImageGenProvider):
 
         last_error: Optional[dict[str, Any]] = None
         for i, model_id in enumerate(model_chain):
+            try:
+                refuse_unconverted("OpenRouter-compatible image generation", model_id)
+            except HostRoutingError as exc:
+                message = str(exc) if i == 0 else "Host policy refused the image fallback; the fallback request was not sent."
+                return fail(message, "host_rule_refused")
             # Image API and chat models are not interchangeable: this is routing, not preference.
             surface = "chat"
             if self._supports_image_api:

@@ -62,6 +62,46 @@ def _openrouter():
 # ---------------------------------------------------------------------------
 
 
+def test_image_generation_refuses_ruled_model_before_resolving_credentials(tmp_path, monkeypatch):
+    from agent.host_routing.store import HostRuleStore
+
+    model = "owner/image-model"
+    store = HostRuleStore(tmp_path)
+    store.write("release-1", {"targets": [{"connection_id": "openrouter", "model": model, "selector": "host"}],
+                            "formats": [], "try_next": False}, expected_revision=0)
+    monkeypatch.setattr("agent.host_routing.store.get_host_rules_home", lambda: tmp_path)
+    provider = _openrouter()
+    monkeypatch.setattr(provider, "_credentials", lambda: pytest.fail("credentials considered for a ruled model"))
+    result = provider.generate("private", model=model)
+    assert not result["success"]
+    assert result["error_type"] == "host_rule_refused"
+    assert "No request was sent" in result["error"]
+
+
+def test_image_generation_does_not_fall_back_to_a_ruled_model(tmp_path, monkeypatch):
+    from agent.host_routing.store import HostRuleStore
+
+    model = "owner/ruled-image-fallback"
+    store = HostRuleStore(tmp_path)
+    store.write("release-1", {"targets": [{"connection_id": "openrouter", "model": model, "selector": "host"}],
+                            "formats": [], "try_next": False}, expected_revision=0)
+    monkeypatch.setattr("agent.host_routing.store.get_host_rules_home", lambda: tmp_path)
+    provider = _openrouter()
+    monkeypatch.setattr(provider, "_resolve_model_chain", lambda *_: ["owner/primary", model])
+    monkeypatch.setattr(provider, "_credentials", lambda: ("fixture", "https://openrouter.ai/api/v1"))
+    sent = []
+
+    def attempt(**kwargs):
+        sent.append(kwargs["model_id"])
+        return {"success": False, "error": "unavailable"}, "unavailable"
+
+    monkeypatch.setattr(provider, "_generate_via_chat", attempt)
+    result = provider.generate("private")
+    assert sent == ["owner/primary"]
+    assert result["error_type"] == "host_rule_refused"
+    assert "fallback request was not sent" in result["error"]
+
+
 class TestProviderClass:
 
 
