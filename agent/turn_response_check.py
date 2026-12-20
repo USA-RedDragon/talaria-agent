@@ -130,8 +130,11 @@ def check_api_response(
         resp_model = getattr(response, 'model', 'N/A') if response else 'N/A'
         logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
 
+    host_attempt = getattr(agent, "_host_routing_attempted", False) is True
     response_invalid, error_details = validate_response_shape(agent, response)
     if response_invalid:
+        if host_attempt:
+            raise RuntimeError("The allowed host route returned an invalid response.")
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
             thinking_spinner=thinking_spinner, messages=messages, api_messages=api_messages,
@@ -158,6 +161,9 @@ def check_api_response(
     finish_reason = _derive_finish_reason(agent, response, messages)
     from hermes_cli.observability.shared_metrics_harness import record_reply_finish
     record_reply_finish(agent, response, finish_reason)
+
+    if host_attempt and finish_reason in {"content_filter", "length"}:
+        raise RuntimeError("The allowed host route did not complete the response.")
 
     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
     if finish_reason == "content_filter":

@@ -83,6 +83,31 @@ def test_stream_drop_after_a_ruled_dispatch_does_not_enter_recovery(wire):
     assert captured == []
 
 
+@pytest.mark.parametrize("state", ["malformed", "truncated_tool", "content_filter"])
+def test_ruled_response_failures_do_not_enter_response_replay(monkeypatch, state):
+    from agent.turn_response_check import check_api_response
+
+    def replay(*_args, **_kwargs):
+        pytest.fail("an already dispatched ruled request entered a replay path")
+
+    agent = SimpleNamespace(quiet_mode=True, verbose_logging=False, thinking_callback=None,
+                            _host_routing_attempted=True)
+    monkeypatch.setattr("agent.turn_recovery.validate_response_shape", lambda *_: (state == "malformed", []))
+    monkeypatch.setattr("agent.turn_usage.note_response_reasoning_tokens", lambda *_: None)
+    monkeypatch.setattr("hermes_cli.observability.shared_metrics_harness.record_reply_finish", lambda *_: None)
+    monkeypatch.setattr("agent.turn_response_check._derive_finish_reason",
+                        lambda *_: "length" if state == "truncated_tool" else state)
+    for function in ("retry_invalid_response", "handle_content_policy_refusal", "recover_from_truncation"):
+        monkeypatch.setattr(f"agent.turn_response_check.{function}", replay)
+    with pytest.raises(RuntimeError, match="allowed host route"):
+        check_api_response(agent, response=SimpleNamespace(), _retry=None, thinking_spinner=None,
+            messages=[], api_messages=[], api_kwargs={}, active_system_prompt=None, conversation_history=[],
+            finish_reason=None, retry_count=0, max_retries=2, compression_attempts=0, max_compression_attempts=0,
+            length_continue_retries=0, truncated_response_parts=[], truncated_tool_call_retries=0,
+            current_turn_user_idx=0, api_call_count=1, api_request_id="api", api_start_time=0,
+            effective_task_id="task", turn_id="turn", _preflight_compression_blocked=False, _last_preflight_pressure=0)
+
+
 def test_main_route_error_never_enters_credential_or_model_recovery(wire, monkeypatch):
     from agent.turn_api_error import handle_api_error
 
