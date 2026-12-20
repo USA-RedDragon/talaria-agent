@@ -102,6 +102,19 @@ class OpenRouterHostRouting:
             provider["order"] = slugs.copy()
         if formats:
             provider["quantizations"] = list(formats)
+        prices = {}
+        for pref in preferences:
+            caps = pref.get("max_price")
+            if caps is None:
+                continue
+            if not isinstance(caps, Mapping):
+                raise NoEligibleHost()
+            for unit, limit in caps.items():
+                if type(limit) not in (int, float) or not 0 <= limit < float("inf"):
+                    raise NoEligibleHost()
+                prices[unit] = min(prices.get(unit, limit), limit)
+        if prices:
+            provider["max_price"] = prices
         ignored = list(dict.fromkeys(slug for pref in preferences for slug in _strings(pref.get("ignore"))))
         if ignored:
             provider["ignore"] = ignored

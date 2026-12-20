@@ -79,6 +79,19 @@ def test_first_selected_host_filtered_by_legacy_policy_sends_nothing(wire):
     assert captured == []
 
 
+def test_openrouter_preserves_strictest_price_per_unit(wire, monkeypatch):
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {
+        "provider_routing": {"max_price": {"prompt": 0.2, "completion": 2, "request": 0}},
+    })
+    _send(wire, {"provider": {"max_price": {"prompt": 0.5, "completion": 1, "image": 0.1}}})
+    assert captured[0][1]["provider"] == {
+        "only": ["deepinfra"], "allow_fallbacks": False,
+        "max_price": {"prompt": 0.2, "completion": 1, "request": 0, "image": 0.1},
+    }
+
+
 def test_openrouter_ordered_fallback_intersects_legacy_hosts_and_formats(wire):
     store, captured, _ = wire
     _write_rule(store, "deepinfra", "siliconflow", "fireworks", try_next=True, formats=("fp8", "bf16"))
