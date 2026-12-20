@@ -330,6 +330,15 @@ def recover_empty_response(
         final_response = final
         return _verdict("break")
 
+    if getattr(agent, "_host_routing_attempted", False) is True:
+        from agent.provider_user_message import plain_provider_failure_result
+
+        summary = "The allowed host route returned no usable reply. No other model or connection was tried."
+        result = plain_provider_failure_result(agent, None, None, summary, messages=messages,
+            conversation_history=conversation_history, api_call_count=api_call_count)
+        result["failure_reason"] = "allowed_host_attempt_failed"
+        return _verdict("return", result)
+
     # Post-tool-call empty (no prior content, or only mid-task narration): nudge once.
     _prior_was_tool = any(m.get("role") == "tool" for m in messages[-5:])
     # Ollama puts <think> in content, not reasoning_content, so _has_structured misses

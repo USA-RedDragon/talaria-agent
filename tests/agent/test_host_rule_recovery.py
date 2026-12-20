@@ -108,6 +108,23 @@ def test_ruled_response_failures_do_not_enter_response_replay(monkeypatch, state
             effective_task_id="task", turn_id="turn", _preflight_compression_blocked=False, _last_preflight_pressure=0)
 
 
+def test_rule_does_not_retry_empty_completion(monkeypatch):
+    from agent.turn_empty_response import recover_empty_response
+
+    monkeypatch.setattr("agent.turn_empty_response._partial_stream_reply", lambda _: None)
+    monkeypatch.setattr("agent.turn_empty_response._machinery_quiet_exit", lambda *_: False)
+    monkeypatch.setattr("agent.turn_empty_response.take_housekeeping_reply_line", lambda _: None)
+    monkeypatch.setattr("tools.delegation_inbox.needs_review", lambda _: False)
+    agent = SimpleNamespace(_host_routing_attempted=True, _strip_think_blocks=lambda text: text,
+                            _persist_session=lambda *_: None, _buffer_diagnostic_status=lambda *_: None)
+    verdict = recover_empty_response(agent, SimpleNamespace(), None, "stop", final_response="",
+        messages=[{"role": "tool", "content": "completed action"}], api_messages=[], conversation_history=[],
+        active_system_prompt=None, api_call_count=1, turn_exit_reason=None, preflight_compression_blocked=False)
+    assert verdict.action == "return"
+    assert verdict.result["failure_retryable"] is False
+    assert verdict.result["failure_reason"] == "allowed_host_attempt_failed"
+
+
 def test_main_route_error_never_enters_credential_or_model_recovery(wire, monkeypatch):
     from agent.turn_api_error import handle_api_error
 
