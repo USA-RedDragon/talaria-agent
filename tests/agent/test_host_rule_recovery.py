@@ -223,6 +223,30 @@ def test_trajectory_summary_does_not_call_an_unconverted_client(wire):
     assert captured == []
 
 
+@pytest.mark.parametrize("scenario", ["auto", "auth_error"])
+def test_absent_host_rules_do_not_probe_local_models_before_legacy_resolution(tmp_path, monkeypatch, scenario):
+    from hermes_cli import runtime_provider
+    from hermes_cli.auth import AuthError
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(runtime_provider, "load_config", lambda: {"model": {"base_url": "http://localhost:11434"}})
+    probes = []
+    monkeypatch.setattr(runtime_provider, "_auto_detect_local_model", lambda url: probes.append(url))
+
+    def fail(*args, **kwargs):
+        raise AuthError("no credential", provider="openrouter")
+
+    if scenario == "auto":
+        monkeypatch.setattr(runtime_provider, "_ladder_rungs", fail)
+        with pytest.raises(AuthError):
+            runtime_provider.resolve_runtime_provider(requested="auto")
+    else:
+        monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", fail)
+        with pytest.raises(AuthError):
+            runtime_provider.resolve_runtime_with_fallback({}, requested="openrouter")
+    assert probes == []
+
+
 def test_auto_chooses_first_eligible_approved_connection_before_disclosure(wire, monkeypatch):
     from hermes_cli import runtime_provider
 

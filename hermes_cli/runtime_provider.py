@@ -1231,6 +1231,13 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
+def _host_rule_model(target_model: Optional[str]) -> Optional[str]:
+    if target_model:
+        return target_model
+    from agent.host_routing.store import HostRuleStore
+    return _get_model_config().get("default") if HostRuleStore().read()["rules"] else None
+
+
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
@@ -1252,7 +1259,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     requested_provider = resolve_requested_provider(requested)
     if requested_provider == "auto" and not explicit_api_key and not explicit_base_url:
         from agent.host_routing.policy import auto_host_route
-        auto_model = target_model or _get_model_config().get("default")
+        auto_model = _host_rule_model(target_model)
         if auto_model and (routed := auto_host_route(auto_model, lambda provider, model: resolve_runtime_provider(
                 requested=provider, target_model=model))) is not None:
             return routed
@@ -1373,7 +1380,8 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
         from agent.host_routing.policy import refuse_legacy_fallback
-        refuse_legacy_fallback(target_model or _get_model_config().get("default"))
+        if primary_model := _host_rule_model(target_model):
+            refuse_legacy_fallback(primary_model)
         from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
         for entry in get_fallback_chain(config):
             provider = (entry.get("provider") or "").strip().lower()
