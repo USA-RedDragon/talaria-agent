@@ -151,6 +151,20 @@ def test_replacing_targets_does_not_unbind_the_previously_ruled_model(wire):
     assert len(captured) == 1
 
 
+@pytest.mark.parametrize("model", ["openrouter/auto", "@preset/automatic", "owner/other@preset/automatic"])
+def test_virtual_openrouter_model_refuses_if_any_release_is_ruled(wire, model):
+    from agent.host_routing.base import HostRuleUnsupported
+
+    store, captured, _ = wire
+    _send(wire, {}, model=model)
+    assert len(captured) == 1
+    captured.clear()
+    _write_rule(store, "deepinfra")
+    with pytest.raises(HostRuleUnsupported, match="cannot prove the exact model release"):
+        _send(wire, {}, model=model)
+    assert captured == []
+
+
 def test_openrouter_display_name_and_url_substring_cannot_enable_host_policy(wire):
     from agent.host_routing.base import HostRuleUnsupported
 

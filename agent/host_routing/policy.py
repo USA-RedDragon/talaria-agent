@@ -9,6 +9,7 @@ from .store import HostRuleStore
 
 _ROUTE_BODY = frozenset({"model", "modelId", "models", "route", "plugins", "routing", "providerOptions"})
 _ROUTE_HEADERS = frozenset({"host", "authorization", "proxy-authorization", "x-api-key", "openai-organization", "openai-project"})
+_VIRTUAL_MODELS = frozenset({"openrouter/auto", "openrouter/free", "openrouter/pareto-code"})
 
 
 def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
@@ -26,8 +27,13 @@ def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
     return bound or matching
 
 
+def _indeterminate_model(models) -> bool:
+    return any(isinstance(model, str) and (model in _VIRTUAL_MODELS or "@preset/" in model) for model in models)
+
+
 def has_host_rule(*models: str | None) -> bool:
-    return bool(_matching_rules(HostRuleStore().read()["rules"], models))
+    rules = HostRuleStore().read()["rules"]
+    return bool(rules and (_indeterminate_model(models) or _matching_rules(rules, models)))
 
 
 def _target_groups(targets):
@@ -35,7 +41,10 @@ def _target_groups(targets):
 
 
 def auto_host_route(model: str | None, resolve):
-    matches = _matching_rules(HostRuleStore().read()["rules"], (model,))
+    rules = HostRuleStore().read()["rules"]
+    if rules and _indeterminate_model((model,)):
+        raise HostRuleUnsupported("The virtual route cannot prove the exact model release. No request was sent.")
+    matches = _matching_rules(rules, (model,))
     if not matches:
         return None
     if len(matches) != 1:
@@ -128,6 +137,8 @@ def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: st
     model = model or wire_model
     rules = HostRuleStore().read()["rules"]
     candidates = (model, *wire_models(kwargs))
+    if rules and _indeterminate_model(candidates):
+        raise HostRuleUnsupported("The virtual route cannot prove the exact model release. No request was sent.")
     if not _matching_rules(rules, candidates):
         return client, kwargs
     connection = resolve_host_routing_connection(provider, endpoint, mode)
