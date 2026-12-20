@@ -62,3 +62,29 @@ def test_invalid_policy_is_not_saved(tmp_path, mutation):
     with pytest.raises(ValueError):
         store.write("release-1", rule | mutation, expected_revision=0)
     assert store.read() == {"version": 1, "revision": 0, "rules": {}}
+
+
+def test_cannot_bind_same_connection_model_to_different_exact_releases(tmp_path):
+    from agent.host_routing.store import HostRuleStore
+
+    store = HostRuleStore(tmp_path)
+    target = {"connection_id": "openrouter", "model": "owner/release", "selector": "host"}
+    rule = {"targets": [target], "try_next": False, "formats": []}
+    store.write("release-1", rule, expected_revision=0)
+    with pytest.raises(ValueError, match="already bound"):
+        store.write("release-2", {**rule, "targets": [target | {"selector": "other"}]}, expected_revision=1)
+    assert store.read()["revision"] == 1
+
+
+def test_missing_policy_files_with_lock_history_refuse_instead_of_resetting(tmp_path):
+    from agent.host_routing.store import HostRuleStore, HostRuleStateUnavailable
+
+    store = HostRuleStore(tmp_path)
+    store.write("release-1", {
+        "targets": [{"connection_id": "openrouter", "model": "owner/release", "selector": "host"}],
+        "try_next": False, "formats": [],
+    }, expected_revision=0)
+    for path in (store.path, store.revision_path, store.last_good_path):
+        path.unlink()
+    with pytest.raises(HostRuleStateUnavailable):
+        HostRuleStore(tmp_path).read()

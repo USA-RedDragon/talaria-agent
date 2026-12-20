@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import re
+from contextlib import suppress
 from pathlib import Path
 
 from hermes_cli.active_sessions import _FileLock
@@ -49,6 +51,17 @@ def validate_rule(rule: object) -> None:
         raise ValueError("Invalid weight formats")
 
 
+def _validate_releases(rules: dict) -> None:
+    releases = {}
+    for release_id, rule in rules.items():
+        validate_identifier(release_id, "release_id")
+        validate_rule(rule)
+        for entry in rule["targets"] + rule.get("bindings", []):
+            key = (entry["connection_id"], entry["model"])
+            if releases.setdefault(key, release_id) != release_id:
+                raise ValueError("Connection and model are already bound to another exact release")
+
+
 class RevisionConflict(ValueError):
     def __init__(self, expected: int, actual: int):
         self.actual_revision = actual
@@ -80,32 +93,53 @@ class HostRuleStore:
         self.last_good_path = self.path.with_suffix(".last-good.json")
         self.revision_path = self.path.with_suffix(".revision.json")
 
+    def _has_history(self) -> bool:
+        for path in (self.path, self.last_good_path, self.lock_path):
+            try:
+                stat = path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if path != self.lock_path or stat.st_size:
+                return True
+        return False
+
     def read(self) -> dict:
         try:
-            marker = json.loads(self.revision_path.read_bytes())
+            return self._read_snapshot()
+        except HostRuleStateUnavailable:
+            return self._read_snapshot()
+
+    def _read_snapshot(self) -> dict:
+        try:
+            with self.revision_path.open("rb") as stream:
+                marker = json.loads(stream.read(1024))
         except FileNotFoundError:
-            if not self.path.exists() and not self.last_good_path.exists():
+            if not self._has_history():
                 return _empty()
             raise HostRuleStateUnavailable() from None
-        except (OSError, UnicodeError, ValueError):
+        except (OSError, UnicodeError, ValueError, RecursionError):
             raise HostRuleStateUnavailable() from None
-        if not isinstance(marker, dict) or set(marker) != {"revision", "sha256"}:
+        if (not isinstance(marker, dict) or set(marker) != {"revision", "sha256"}
+                or type(marker["revision"]) is not int or marker["revision"] < 1
+                or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])):
             raise HostRuleStateUnavailable()
         for path in (self.path, self.last_good_path):
             try:
-                payload = path.read_bytes()
-                if hashlib.sha256(payload).hexdigest() != marker["sha256"]:
+                with path.open("rb") as stream:
+                    payload = stream.read(2_097_153)
+                if len(payload) > 2_097_152 or hashlib.sha256(payload).hexdigest() != marker["sha256"]:
                     continue
                 state = json.loads(payload)
-            except (OSError, UnicodeError, ValueError):
+            except (OSError, UnicodeError, ValueError, RecursionError):
                 continue
-            if (isinstance(state, dict) and state.get("version") == 1
-                    and state.get("revision") == marker["revision"]
-                    and isinstance(state.get("rules"), dict)):
+            if (isinstance(state, dict) and state.keys() == {"version", "revision", "rules"}
+                    and type(state["version"]) is int and state["version"] == 1
+                    and type(state["revision"]) is int and state["revision"] == marker["revision"]
+                    and isinstance(state["rules"], dict)):
                 try:
-                    for release_id, rule in state["rules"].items():
-                        validate_identifier(release_id, "release_id")
-                        validate_rule(rule)
+                    _validate_releases(state["rules"])
                 except ValueError:
                     continue
                 return state
@@ -118,7 +152,7 @@ class HostRuleStore:
         if rule is not None:
             validate_rule(rule)
         self.home.mkdir(parents=True, exist_ok=True)
-        with _FileLock(self.lock_path):
+        with _FileLock(self.lock_path, timeout=3) as guard:
             state = self.read()
             if expected_revision != state["revision"]:
                 raise RevisionConflict(expected_revision, state["revision"])
@@ -128,10 +162,18 @@ class HostRuleStore:
                 state["rules"].pop(release_id, None)
             else:
                 state["rules"][release_id] = rule
+            _validate_releases(state["rules"])
             state["revision"] += 1
             data = _encode(state)
+            if len(data) > 2_097_152:
+                raise ValueError("Model host rule store is full")
+            if state["revision"] == 1:
+                guard._fh.write(b"1")
+                guard._fh.flush()
+                os.fsync(guard._fh.fileno())
             marker = _encode({"revision": state["revision"], "sha256": hashlib.sha256(data).hexdigest()})
             _replace(self.last_good_path, data)
             _replace(self.revision_path, marker)
-            _replace(self.path, data)
-            return state
+            with suppress(OSError):
+                _replace(self.path, data)
+            return self.read()
