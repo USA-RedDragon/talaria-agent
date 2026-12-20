@@ -67,7 +67,7 @@ def auto_host_route(model: str | None, resolve):
     raise NoEligibleHost()
 
 
-def legacy_preferences(model: str, agent=None) -> dict:
+def legacy_preferences(model: str, agent=None) -> tuple[Mapping, ...]:
     from hermes_cli.config import load_config_readonly
     from hermes_constants import resolve_per_model_provider_routing
 
@@ -76,12 +76,14 @@ def legacy_preferences(model: str, agent=None) -> dict:
         raise NoEligibleHost()
     names = {"only": "providers_allowed", "ignore": "providers_ignored", "order": "providers_order",
         "sort": "provider_sort", "require_parameters": "provider_require_parameters", "data_collection": "provider_data_collection"}
-    flat = {key: value for key, value in config.items() if key != "models"}
+    per_model = resolve_per_model_provider_routing(model, config.get("models"))
+    current = {key: value for key, value in config.items() if key != "models"}
+    frozen = {}
     for key, name in names.items():
         value = getattr(agent, name, None)
-        if isinstance(value, (bool, list, tuple, str)) and (value or key not in flat):
-            flat[key] = value
-    return {**flat, **resolve_per_model_provider_routing(model, config.get("models"))}
+        if isinstance(value, (bool, list, tuple, str)):
+            frozen[key] = value
+    return ({**current, **per_model}, {**frozen, **per_model})
 
 
 def wire_models(kwargs: Mapping) -> tuple:

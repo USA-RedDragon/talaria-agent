@@ -85,7 +85,7 @@ class OpenRouterHostRouting:
         body_preferences = request_context.body.get("provider", {})
         if not isinstance(body_preferences, Mapping):
             raise NoEligibleHost()
-        preferences = (request_context.legacy, body_preferences, {"only": built_in_only, "ignore": built_in_ignore})
+        preferences = (*request_context.legacy, body_preferences, {"only": built_in_only, "ignore": built_in_ignore})
         try_next = rule_slice.try_next and all(pref.get("allow_fallbacks") is not False for pref in preferences)
         formats = _restrict_formats(rule_slice.formats, preferences)
         known = request_context.known_endpoints
@@ -111,4 +111,5 @@ class OpenRouterHostRouting:
         if any(pref.get("data_collection") == "deny" for pref in preferences):
             provider["data_collection"] = "deny"
         return (WireAttempt(request_context.wire_model, self.connection.endpoint,
-            body={"provider": provider}, excluded_body=frozenset({"session_id"})),)
+            headers={"X-OpenRouter-Cache": "false"}, body={"provider": provider},
+            excluded_body=frozenset({"session_id"})),)

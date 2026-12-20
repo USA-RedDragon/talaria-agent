@@ -650,6 +650,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Lets a Docker container handle Matrix E2EE while the agent runs on the host with full
         access to local files, memory, skills, and a unified session store."""
         from gateway.run import _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS
+        from agent.host_routing.base import HostRoutingError, HostRuleUnsupported
+        from agent.host_routing.store import HostRuleStore
+        try:
+            if HostRuleStore().read()["rules"]:
+                raise HostRuleUnsupported("The remote gateway proxy does not identify the exact model or host. No request was sent.")
+        except HostRoutingError as exc:
+            return {**self._proxy_error_result(str(exc)), "error": str(exc), "failed": True, "completed": False}
         try:
             from aiohttp import ClientSession as _AioClientSession, ClientTimeout
         except ImportError:

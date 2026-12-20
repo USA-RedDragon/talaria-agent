@@ -67,7 +67,7 @@ class RequestContext:
     model: str
     wire_model: str
     surface: str
-    legacy: Mapping[str, Any] = field(default_factory=dict)
+    legacy: tuple[Mapping[str, Any], ...] = ()
     body: Mapping[str, Any] = field(default_factory=dict)
     known_endpoints: tuple[tuple[str, str | None], ...] | None = None
 

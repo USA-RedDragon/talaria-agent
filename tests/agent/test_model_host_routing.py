@@ -258,6 +258,17 @@ def test_openrouter_exact_speed_tier_uses_trusted_rewrite_and_intersects_legacy(
     assert len(captured) == 1
 
 
+def test_frozen_legacy_restrictions_and_current_config_are_both_respected(wire, monkeypatch):
+    from agent.host_routing.base import NoEligibleHost
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra", "siliconflow", try_next=True)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"provider_routing": {"only": ["deepinfra"]}})
+    with pytest.raises(NoEligibleHost):
+        _send(wire, {}, providers_allowed=["siliconflow"])
+    assert captured == []
+
+
 def test_auxiliary_sync_completion_applies_the_rule_at_its_network_boundary(wire):
     from agent.auxiliary_client import _relay_sync_completion
 
@@ -287,6 +298,16 @@ def test_auxiliary_async_completion_refuses_an_unapproved_connection_without_a_c
 
     asyncio.run(run())
     assert captured == []
+
+
+def test_openrouter_projects_connector_data_use_requirements():
+    from providers import get_provider_profile
+
+    profile = get_provider_profile("openrouter")
+    assert profile.build_extra_body(model=MODEL, provider_preferences={"only": ["deepinfra"]},
+                                    data_use={"no_training", "zero_retention"})["provider"] == {
+        "only": ["deepinfra"], "data_collection": "deny", "zdr": True,
+    }
 
 
 def test_auxiliary_raw_stream_uses_same_guard(wire):

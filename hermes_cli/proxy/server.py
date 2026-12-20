@@ -129,6 +129,23 @@ def _filter_headers(headers, drop: frozenset = _HOP_BY_HOP_HEADERS) -> dict:
 async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred: UpstreamCredential):
     """Send the request upstream with ``cred``; returns ``(session, response)`` or
     ``(error_response, None)``."""
+    from agent.host_routing.base import HostRoutingError, HostRuleUnsupported
+    from agent.host_routing.policy import refuse_unconverted, wire_models
+    from agent.host_routing.store import HostRuleStore
+
+    if request.method not in {"GET", "HEAD"}:
+        try:
+            if HostRuleStore().read()["rules"]:
+                import json
+                try:
+                    payload = json.loads(body)
+                except (ValueError, RecursionError):
+                    payload = None
+                if not isinstance(payload, dict) or not isinstance(payload.get("model"), str) or request.query_string:
+                    raise HostRuleUnsupported("The local proxy cannot identify the exact inference route. No request was sent.")
+                refuse_unconverted("the local credential relay", *wire_models(payload))
+        except HostRoutingError as exc:
+            return _json_error(422, str(exc), code="host_rule_refused"), None
     upstream_url = f"{cred.base_url.rstrip('/')}{rel_path}"
     if request.query_string:  # preserved verbatim
         upstream_url = f"{upstream_url}?{request.query_string}"

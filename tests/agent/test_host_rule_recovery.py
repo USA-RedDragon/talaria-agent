@@ -208,3 +208,16 @@ def test_auto_chooses_first_eligible_approved_connection_before_disclosure(wire,
     runtime = runtime_provider.resolve_runtime_provider(requested="openrouter", target_model=MODEL)
     assert runtime["provider"] == "openrouter"
     assert attempts == [("openrouter", MODEL)]
+
+
+def test_gateway_opaque_proxy_refuses_ruled_model_before_sending(wire):
+    import asyncio
+    from gateway.run_turn import GatewayTurnMixin
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    runner = SimpleNamespace(_get_proxy_url=lambda: captured.append("proxy considered"),
+                             _proxy_error_result=GatewayTurnMixin._proxy_error_result)
+    answer = asyncio.run(GatewayTurnMixin._run_agent_via_proxy(runner, "private", "", [], None, "sid"))
+    assert "No request was sent" in answer["final_response"]
+    assert captured == []
