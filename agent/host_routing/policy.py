@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from itertools import groupby
 
 from .base import HostRoutingError, HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
 from .registry import new_host_routing_adapter, resolve_host_routing_connection
@@ -29,6 +30,10 @@ def has_host_rule(*models: str | None) -> bool:
     return bool(_matching_rules(HostRuleStore().read()["rules"], models))
 
 
+def _target_groups(targets):
+    return groupby(targets, key=lambda target: (target.connection_id, target.model))
+
+
 def auto_host_route(model: str | None, resolve):
     matches = _matching_rules(HostRuleStore().read()["rules"], (model,))
     if not matches:
@@ -38,11 +43,10 @@ def auto_host_route(model: str | None, resolve):
     rule = matches[0]
     targets = [HostTarget(**entry) for entry in rule["targets"]]
     targets = targets if rule["try_next"] else targets[:1]
-    from itertools import groupby
     from hermes_cli.auth import AuthError
     from providers import get_provider_profile
 
-    for (connection_id, candidate_model), group in groupby(targets, key=lambda target: (target.connection_id, target.model)):
+    for (connection_id, candidate_model), group in _target_groups(targets):
         if candidate_model != model:
             continue
         profile = get_provider_profile(connection_id)
@@ -119,7 +123,7 @@ def _checked_body(kwargs: dict) -> Mapping:
 
 
 def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: str,
-                 model: str | None = None, legacy=None) -> tuple:
+                 model: str | None = None, legacy=None, automatic: bool = False) -> tuple:
     wire_model = kwargs.get("model") or kwargs.get("modelId")
     model = model or wire_model
     rules = HostRuleStore().read()["rules"]
@@ -138,9 +142,15 @@ def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: st
         raise NoEligibleHost()
     rule = matches[0]
     body = _checked_body(kwargs)
-    targets = tuple(HostTarget(**entry) for entry in rule["targets"] if entry["connection_id"] == connection.connection_id)
-    targets = targets if rule["try_next"] else targets[:1]
-    targets = tuple(target for target in targets if target.model == model)
+    targets = tuple(HostTarget(**entry) for entry in rule["targets"])
+    if automatic:
+        targets = targets if rule["try_next"] else targets[:1]
+        targets = next((tuple(group) for scope, group in _target_groups(targets)
+                        if scope == (connection.connection_id, model)), ())
+    else:
+        targets = tuple(target for target in targets if target.connection_id == connection.connection_id)
+        targets = targets if rule["try_next"] else targets[:1]
+        targets = tuple(target for target in targets if target.model == model)
     if not targets:
         raise NoEligibleHost()
     context = RequestContext(model=model, wire_model=wire_model, surface=mode,
@@ -159,4 +169,5 @@ def prepare_agent_wire(agent, client, kwargs: dict) -> tuple:
         refuse_unconverted("legacy model fallback", primary.get("model"))
     return prepare_wire(client, kwargs, provider=getattr(agent, "provider", ""),
         endpoint=getattr(agent, "base_url", ""), mode=getattr(agent, "api_mode", ""),
-        model=model, legacy=lambda: legacy_preferences(model, agent))
+        model=model, legacy=lambda: legacy_preferences(model, agent),
+        automatic=getattr(agent, "requested_provider", None) == "auto")

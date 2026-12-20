@@ -97,6 +97,23 @@ def test_openrouter_ordered_fallback_intersects_legacy_hosts_and_formats(wire):
 DEEPINFRA = "https://api.deepinfra.com/v1/openai"
 
 
+def test_auto_does_not_group_hosts_across_an_intervening_connection(wire):
+    store, captured, _ = wire
+    store.write("release-1", {
+        "targets": [
+            {"connection_id": "openrouter", "model": MODEL, "selector": "deepinfra"},
+            {"connection_id": "deepinfra", "model": MODEL, "selector": None},
+            {"connection_id": "openrouter", "model": MODEL, "selector": "siliconflow"},
+        ], "formats": [], "try_next": True,
+    }, expected_revision=0)
+    _send(wire, {}, requested_provider="auto")
+    assert captured[-1][1]["provider"] == {"only": ["deepinfra"], "allow_fallbacks": False}
+    _send(wire, {}, requested_provider="openrouter")
+    assert captured[-1][1]["provider"] == {
+        "only": ["deepinfra", "siliconflow"], "order": ["deepinfra", "siliconflow"], "allow_fallbacks": True,
+    }
+
+
 @pytest.mark.parametrize("selector,formats,allowed", [(None, [], True), ("deepinfra", [], False), (None, ["fp8"], False)])
 def test_fixed_deepinfra_can_pin_connection_but_not_upstream_host_or_precision(wire, selector, formats, allowed):
     from agent.host_routing.base import HostRoutingError
