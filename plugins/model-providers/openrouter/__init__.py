@@ -137,8 +137,10 @@ class OpenRouterProfile(ProviderProfile):
         if pin and not (pin[0] == context.get("model") and (prefs or {}).get("only")):
             prefs = {**(prefs or {}), "only": list(pin[1])}
         if data_use := context.get("data_use"):
-            prefs = {**(prefs or {}), "data_collection": "deny",
-                     **({"zdr": True} if "zero_retention" in data_use else {})}
+            from agent.host_routing.policy import has_host_rule
+            if has_host_rule(context.get("model")):
+                prefs = {**(prefs or {}), "data_collection": "deny",
+                         **({"zdr": True} if "zero_retention" in data_use else {})}
         if prefs:
             body["provider"] = prefs
         # Pareto Code router plugin is only meaningful for openrouter/pareto-code.

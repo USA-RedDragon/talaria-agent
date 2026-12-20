@@ -383,12 +383,15 @@ def test_auxiliary_async_completion_refuses_an_unapproved_connection_without_a_c
     assert captured == []
 
 
-def test_openrouter_projects_connector_data_use_requirements():
+def test_openrouter_projects_connector_data_use_requirements_only_for_ruled_models(wire):
     from providers import get_provider_profile
 
     profile = get_provider_profile("openrouter")
-    assert profile.build_extra_body(model=MODEL, provider_preferences={"only": ["deepinfra"]},
-                                    data_use={"no_training", "zero_retention"})["provider"] == {
+    context = {"provider_preferences": {"only": ["deepinfra"]}, "data_use": {"no_training", "zero_retention"}}
+    assert profile.build_extra_body(model=MODEL, **context)["provider"] == {"only": ["deepinfra"]}
+    _write_rule(wire[0], "deepinfra")
+    assert profile.build_extra_body(model="owner/another", **context)["provider"] == {"only": ["deepinfra"]}
+    assert profile.build_extra_body(model=MODEL, **context)["provider"] == {
         "only": ["deepinfra"], "data_collection": "deny", "zdr": True,
     }
 
