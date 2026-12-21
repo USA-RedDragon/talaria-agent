@@ -27,12 +27,27 @@ def _alternate_spelling(candidate: str, model: str, connection_id: str, provider
             or (provider == "openrouter" and (openrouter_variant_base(stripped) or "").casefold() == model.casefold()))
 
 
+def _alias_targets(models: set[str], provider: str | None) -> set[str]:
+    if not models:
+        return set()
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.model_switch import _load_direct_aliases
+
+    aliases = _load_direct_aliases(load_config_readonly())
+    names = {model.lower() for model in models}
+    if provider:
+        names.update(_strip_matching_provider_prefix(model, provider).lower() for model in models)
+    return {entry.model for name in names if (entry := aliases.get(name)) and isinstance(entry.model, str)}
+
+
 def _matching_rules(rules, models, *, connection_id=None, provider=None) -> list[dict]:
+    if not rules:
+        return []
     candidates = {model for model in models if isinstance(model, str) and model}
     entries = [(rule, entry) for rule in rules.values()
                for entry in rule["targets"] + rule.get("bindings", [])]
     exact = {entry["model"] for _, entry in entries if entry["model"] in candidates}
-    unresolved = candidates - exact
+    unresolved = (candidates - exact) | _alias_targets(candidates - exact, provider)
     matching = []
     bound = []
     for rule, entry in entries:

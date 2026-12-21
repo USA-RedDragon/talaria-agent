@@ -52,6 +52,20 @@ def test_known_local_connection_does_not_treat_an_ollama_tag_as_openrouter_routi
     assert "provider" not in captured[0][1]
 
 
+@pytest.mark.parametrize("alias", ["fixture-alias", "FIXTURE-ALIAS"])
+def test_unresolved_configured_alias_cannot_escape_its_release_rule(wire, monkeypatch, alias):
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {
+        "model_aliases": {"fixture-alias": {"model": MODEL, "provider": "openrouter"}},
+    })
+    try:
+        _send(wire, {}, model=alias)
+    except HostRoutingError:
+        pass
+    assert captured == []
+
+
 def test_deepinfra_image_api_refuses_ruled_model(wire, monkeypatch):
     from plugins.image_gen import deepinfra
 
