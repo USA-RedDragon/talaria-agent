@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 366
+   "undecided": 368
   },
   "rpc": {
    "authority": 115,
@@ -140,6 +140,7 @@
   {"current_path": "hermes_cli.web_routers.messaging:get_telegram_onboarding_status", "decision": "undecided", "handler": "GET /api/messaging/telegram/onboarding/{pairing_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.messaging:get_whatsapp_onboarding_status", "decision": "undecided", "handler": "GET /api/messaging/whatsapp/onboarding/{pairing_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_auxiliary_models", "decision": "undecided", "handler": "GET /api/model/auxiliary", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.models:get_model_host_rules", "decision": "undecided", "handler": "GET /api/model/host-rules", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_model_info", "decision": "undecided", "handler": "GET /api/model/info", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_moa_models", "decision": "undecided", "handler": "GET /api/model/moa", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_model_options", "decision": "undecided", "handler": "GET /api/model/options", "kind": "http", "ref": ""},
@@ -375,6 +376,7 @@
   {"current_path": "hermes_cli.web_routers.ops:set_memory_provider", "decision": "undecided", "handler": "PUT /api/memory/provider", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.memory_providers:update_memory_provider_config", "decision": "undecided", "handler": "PUT /api/memory/providers/{name}/config", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.messaging:update_messaging_platform", "decision": "undecided", "handler": "PUT /api/messaging/platforms/{platform_id}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.models:put_model_host_rule", "decision": "undecided", "handler": "PUT /api/model/host-rules", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:set_moa_models", "decision": "undecided", "handler": "PUT /api/model/moa", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.profiles:update_profile_description_endpoint", "decision": "undecided", "handler": "PUT /api/profiles/{name}/description", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.profiles:update_profile_model_endpoint", "decision": "undecided", "handler": "PUT /api/profiles/{name}/model", "kind": "http", "ref": ""},
