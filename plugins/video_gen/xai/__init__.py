@@ -257,7 +257,13 @@ async def _mutate_xai_video_async(*, api_key: str, base_url: str, prompt: str, v
 async def _submit_xai_video_payload(api_key: str, base_url: str, endpoint: str, payload: dict[str, Any], *, modality: str, operation: str,
                                     aspect_ratio: str, duration: int, resolution: Optional[str] = None) -> dict[str, Any]:
     """POST ``payload`` to ``/videos/{endpoint}``, poll ``/videos/{request_id}`` to a terminal status, shape the response."""
+    from agent.video_gen_provider import video_host_rule_refusal
+
     prompt, resolved_model = payload["prompt"], payload["model"]
+    if refusal := video_host_rule_refusal(
+        lambda error, kind: _xai_error(error, kind, prompt, model=resolved_model), resolved_model
+    ):
+        return refusal
     try:
         from tools.xai_http import build_xai_storage_options, maybe_mark_xai_storage_notice_seen, read_xai_imagine_storage_config
         storage_options = build_xai_storage_options("video_gen", filename_prefix="hermes-xai-video", extension="mp4")

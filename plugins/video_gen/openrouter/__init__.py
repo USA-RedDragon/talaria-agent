@@ -294,6 +294,10 @@ class OpenRouterVideoGenProvider(VideoGenProvider):
 
         if not prompt:
             return fail("prompt is required", "invalid_request")
+        from agent.video_gen_provider import video_host_rule_refusal
+
+        if refusal := video_host_rule_refusal(fail, model_id):
+            return refusal
         try:
             api_key, base_url = self._credentials()
         except Exception as exc:

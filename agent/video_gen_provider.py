@@ -136,6 +136,17 @@ def error_response(
     }
 
 
+def video_host_rule_refusal(fail, *models):
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_unconverted
+
+    try:
+        refuse_unconverted("video generation", *models)
+    except HostRoutingError as exc:
+        return fail(str(exc), "host_rule_refused")
+    return None
+
+
 class OpenAICompatibleVideoGenProvider(VideoGenProvider):
     """Generic text/image-to-video over the OpenAI ``client.videos`` API.
 
@@ -215,6 +226,9 @@ class OpenAICompatibleVideoGenProvider(VideoGenProvider):
                 error=error, error_type=error_type, provider=self.name, model=model_id, prompt=prompt,
                 aspect_ratio=aspect_ratio,
             )
+
+        if refusal := video_host_rule_refusal(fail, model_id):
+            return refusal
 
         # Fields ``videos.create`` doesn't name natively ride in ``extra_body``.
         extra_body = {

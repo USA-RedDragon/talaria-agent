@@ -275,6 +275,11 @@ def _get_managed_fal_video_client(managed_gateway):
 
 def _submit_fal_video_request(endpoint: str, arguments: dict[str, Any]):
     """Submit via direct credentials or the managed queue gateway; ``wait_fal_queue_result`` blocks."""
+    from agent.host_routing.policy import refuse_unconverted
+
+    families = (name for name, family in FAL_FAMILIES.items()
+                if endpoint in (family.get("image_endpoint"), family.get("text_endpoint")))
+    refuse_unconverted("FAL video generation", endpoint, *families)
     client = _load_fal_client()
     headers = {"x-idempotency-key": str(uuid.uuid4())}
     managed_gateway = _resolve_managed_fal_video_gateway()

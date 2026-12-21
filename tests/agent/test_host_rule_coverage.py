@@ -202,3 +202,87 @@ def test_fal_model_submit_refuses_before_direct_or_managed_queue(wire, monkeypat
     except HostRoutingError:
         pass
     assert captured == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["deepinfra", "openrouter", "xai-generations", "xai-edits", "xai-extensions", "fal"])
+async def test_video_inference_refuses_ruled_model(wire, monkeypatch, backend):
+    store, captured, transport = wire
+    _write_rule(store, "deepinfra")
+    endpoint = "https://fixture.invalid/v1"
+    if backend == "deepinfra":
+        import openai
+        from agent import process_bootstrap
+        from plugins.video_gen.deepinfra import DeepInfraVideoGenProvider
+
+        monkeypatch.setattr(DeepInfraVideoGenProvider, "_api_key", lambda self: "test-key")
+        monkeypatch.setattr(DeepInfraVideoGenProvider, "_base_url", lambda self: endpoint)
+        monkeypatch.setattr(process_bootstrap, "build_keepalive_http_client", lambda _: None)
+
+        def record(request):
+            captured.append((str(request.url), request.content))
+            return httpx.Response(400, json={"error": "fixture"})
+
+        monkeypatch.setattr(openai, "OpenAI", lambda **kw: OpenAI(**kw, max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(record))))
+        result = DeepInfraVideoGenProvider().generate("private input", model=MODEL)
+    elif backend == "openrouter":
+        from plugins.video_gen.openrouter import OpenRouterVideoGenProvider
+
+        provider = OpenRouterVideoGenProvider()
+        monkeypatch.setattr(provider, "_credentials", lambda: ("test-key", endpoint))
+        monkeypatch.setattr(provider, "_entry", lambda *_: {})
+        with httpx.Client(transport=transport) as client:
+            monkeypatch.setattr(provider, "_session", lambda: client)
+            result = provider.generate("private input", model=MODEL)
+    elif backend.startswith("xai-"):
+        from plugins.video_gen.xai import _submit_xai_video_payload
+
+        async def record(request):
+            await transport.handle_async_request(request)
+            return httpx.Response(400, json={"error": "fixture"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+        result = await _submit_xai_video_payload("test-key", endpoint, backend.removeprefix("xai-"),
+            {"model": MODEL, "prompt": "private input"}, modality="text", operation="generate",
+            aspect_ratio="16:9", duration=5)
+        await client.aclose()
+    else:
+        from plugins.video_gen import fal
+        from tools import fal_common
+
+        def submit(endpoint, *, arguments, headers):
+            captured.append((endpoint, arguments))
+
+        monkeypatch.setattr(fal, "_load_fal_client", lambda: None)
+        monkeypatch.setattr(fal, "_resolve_managed_fal_video_gateway", lambda: None)
+        monkeypatch.setattr(fal_common, "direct_fal_client", lambda _: SimpleNamespace(submit=submit))
+        try:
+            fal._submit_fal_video_request(MODEL, {"prompt": "private input"})
+        except HostRoutingError as exc:
+            result = {"error_type": "host_rule_refused", "error": str(exc)}
+        else:
+            result = {}
+    assert captured == []
+    assert result["error_type"] == "host_rule_refused"
+
+
+def test_live_webrtc_session_cannot_send_history_to_an_unconverted_model(wire, monkeypatch):
+    from tools import voice_live
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    monkeypatch.setattr(voice_live, "_resolve_credentials", lambda _: ("test-key", "https://fixture.invalid"))
+    monkeypatch.setattr(voice_live, "_live_section", lambda *_: {"model": MODEL})
+
+    def send(req, **_):
+        captured.append((req.full_url, req.data))
+        return nullcontext(BytesIO(b"{}"))
+
+    monkeypatch.setattr(voice_live.urllib.request, "urlopen", send)
+    try:
+        voice_live.create_webrtc_session("fixture offer", [{"role": "user", "content": "private history"}])
+    except HostRoutingError:
+        pass
+    assert captured == []

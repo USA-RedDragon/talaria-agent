@@ -170,8 +170,12 @@ def create_webrtc_session(sdp_offer: str, history: Optional[list] = None) -> dic
     api_key, base_url = _resolve_credentials(live)
     if not api_key:
         raise ValueError("GPT-Live needs an OpenAI API key (OPENAI_API_KEY or voice.gpt_live.api_key)")
+    from agent.host_routing.policy import refuse_unconverted
+
+    session = build_session_config(history)
+    refuse_unconverted("GPT-Live WebRTC", session["model"])
     body = json.dumps({
-        "session": build_session_config(history),
+        "session": session,
         "transport": {"type": "webrtc", "sdp": sdp_offer},
     }).encode("utf-8")
     req = urllib.request.Request(
