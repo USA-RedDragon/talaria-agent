@@ -48,6 +48,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from tools.created_paths.cache_paths import (
+    absolute_path, backend_cache_env, cache_roots, command_cache_roots, discover_caches, shell_batches,
+)
 from tools.created_paths.command_text import command_candidates, resolve, split_words
 
 logger = logging.getLogger(__name__)
@@ -152,6 +155,9 @@ def load(key: str) -> dict:
     data.setdefault("names", {})
     data["chat"] = key
     data["entries"], _ = _proven_entries(data["entries"])
+    home = data.get("home") or ""
+    roots = cache_roots(home) if isinstance(home, str) else set()
+    data["entries"] = [e for e in data["entries"] if not _cached_trace(e, roots)]
     for e in data["entries"]:
         if isinstance(e, dict) and isinstance(e.get("decision"), dict) and \
                 e["decision"].get("reason") == "the agent finished without deciding":
@@ -660,12 +666,48 @@ def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> 
         return False
 
 
-def pending(agent: Any, data: Optional[dict] = None) -> list[dict]:
+def _cached_trace(entry: dict, roots: set[str]) -> bool:
+    path = entry.get("path")
+    return entry.get("source") == "trace" and isinstance(path, str) and any(_within(path, root) for root in roots)
+
+
+def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
+    candidates = [e for e in lane_entries(agent, data) if e.get("source") == "trace"
+                  and e.get("exists", True) and _valid_path(e.get("path"))]
+    if not candidates:
+        return data
+    run = run if run is not None else agent_run(agent)
+    if run is None:
+        return data
+    env = backend_cache_env(run)
+    home = env.pop("HOME", "")
+    if not absolute_path(home):
+        home = _home(run) or data.get("home") or ""
+    if not absolute_path(home):
+        return data
+    home = posixpath.normpath(home)
+    cwd = env.pop("PWD", "")
+    roots = cache_roots(home, env, cwd)
+    dirs = (_cache_probe_dir(e) for e in candidates if not _cached_trace(e, roots))
+    roots.update(discover_caches(run, dirs, home, roots, set()))
+    retired = {(e["path"], e.get("time")) for e in candidates
+               if _cached_trace(e, roots) or _cached_trace(e, command_cache_roots(e.get("command") or "", home))}
+    if not retired:
+        return data
+    key = chat_key(agent)
+    with _LOCK:
+        current = load(key)
+        current["entries"] = [e for e in current["entries"] if (e.get("path"), e.get("time")) not in retired]
+        _save(key, current)
+    return {**data, "entries": [e for e in data["entries"] if (e.get("path"), e.get("time")) not in retired]}
+
+
+def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = None) -> list[dict]:
     """Existing entries that ``agent`` or a finished subagent below it created and that need its decision:
     undecided ones, ones a finished subagent below it only kept, and keeps a day old. A subagent counts as
     finished only once its final result was given; until then its paths are its own gate's."""
     key = chat_key(agent)
-    data = data if data is not None else load(key)
+    data = _retire_caches(agent, data if data is not None else load(key), run)
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
@@ -746,18 +788,26 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         run = agent_run(agent)
         home = _home(run) if run is not None else ""
     wanted = {posixpath.normpath(expand_home(p, home)) for p in paths if isinstance(p, str) and p}
-    done, unknown = [], []
+    directories = {p for p in wanted if _valid_path(p)}
+    done, matched = [], set()
     with _LOCK:
         data = load(key)
         for e in data["entries"]:
-            if e.get("path") in wanted and e.get("exists", True) and in_lane(data, e, me):
+            if not (isinstance(e.get("path"), str) and e.get("exists", True) and in_lane(data, e, me)):
+                continue
+            path = e["path"]
+            matches = directories.intersection(_ancestors(path)) if posixpath.isabs(path) else set()
+            if path in wanted:
+                matches.add(path)
+            if matches:
+                matched.update(matches)
                 # The same decision again renews it: its time and session are what say it is current.
                 e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
                                  "time": time.time(), "session": str(getattr(agent, "session_id", "") or "")}
                 if action == "hand_over":
                     e["decision"]["handed_over"] = True
                 done.append(e["path"])
-        unknown = sorted(wanted - set(done))
+        unknown = sorted(wanted - matched)
         if done:
             _remember_lane(agent, data)
             _save(key, data)
@@ -823,13 +873,75 @@ def _keep_refused(e: dict, why: str, me: str, data: dict, now: float) -> None:
                      "handed_over": True}
 
 
+_BULK_DELETE_SCRIPT = r'''
+while [ "$#" -ge 2 ]; do
+    p=$1; kind=$2; shift 2
+    parent=${p%/*}; name=${p##*/}; parent=${parent:-/}
+    if (
+        cd -P -- "$parent" && [ "$(pwd -P)" = "$parent" ] || exit 1
+        if [ "$kind" = d ]; then
+            [ ! -L "./$name" ] && rmdir -- "./$name"
+        else
+            [ ! -d "./$name" ] || [ -L "./$name" ] || exit 1
+            rm -f -- "./$name"
+        fi
+    ) 2>/dev/null; then printf 'GONE\t%s\n' "$p"; fi
+done
+'''
+
+
+def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str) -> tuple[list[str], set[str]]:
+    eligible = {root for root in wanted if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root)}
+    bulk = set()
+    for e in data["entries"]:
+        path = e.get("path")
+        if not _valid_path(path):
+            continue
+        ancestors = eligible.intersection(_ancestors(path))
+        if not ancestors:
+            continue
+        if path in index and in_lane(data, e, me):
+            bulk.update(ancestors)
+            bulk.add(path)
+        else:
+            bulk.update(ancestors.intersection(index))
+    return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
+
+
+def _other_chat_paths(key: str, paths: set[str]) -> set[str]:
+    foreign = set()
+    for other in chats():
+        if other == key:
+            continue
+        for entry in load(other)["entries"]:
+            path = entry.get("path")
+            if not _valid_path(path) or not entry.get("exists", True):
+                continue
+            foreign.update(p for p in paths if _within(path, p) or _within(p, path))
+    return foreign
+
+
+def _bulk_unlink(run: Run, items: list[tuple[str, str]]) -> set[str]:
+    deleted = set()
+    for batch, args in shell_batches(items):
+        try:
+            code, out = run(f"(\nset -- {args}\n{_BULK_DELETE_SCRIPT}\n)")
+        except Exception:
+            continue
+        if code == 0:
+            confirmed = {row[5:] for row in out.splitlines() if row.startswith("GONE\t")}
+            deleted.update(path for path, _ in batch if path in confirmed)
+    return deleted
+
+
 def delete(agent: Any, paths: list[str]) -> dict:
     """Delete ``paths`` of the agent's own lane (its chat's own and its subagents', recorded as made by an agent
     of the chat) and record them as gone, in one step and without an approval card. Never a path of another
     lane or chat, one the user kept, one a live subagent still works in, one that was only reported along with
     other paths, a path that holds another lane's item, nor $HOME and the folders above it. A root-owned traced
     path (``sudo``, or uid 0 on a backend that is not root) is refused without a decision: the tool never runs
-    sudo; the agent runs ``sudo rm -rf -- <path>`` itself or hands it over."""
+    sudo; the agent runs ``sudo rm -rf -- <path>`` itself or hands it over. When the request covers individually
+    tracked descendants, remove only those paths, and remove directories only if now empty."""
     key, me = chat_key(agent), creator_id(agent)
     run = agent_run(agent)
     if run is None:
@@ -865,13 +977,20 @@ def delete(agent: Any, paths: list[str]) -> dict:
         gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
                 and in_lane(data, e, me)}
         owned: Optional[dict] = None
-        for p in wanted:
+        planned, bulk = _bulk_plan(wanted, index, data, me, home)
+        outside_chat = _other_chat_paths(key, bulk) if bulk else set()
+        device_denial = _bulk_device_check(key) if bulk else None
+        bulk_entries = {}
+        for p in planned:
             if p not in index and p in gone and _absent(run, p):
                 # Deleted by an earlier call of this lane and still gone: say so, do not call it unproven.
                 already_gone.append(p)
                 continue
             e = index.get(p)
             inside = False
+            synthetic = p in bulk and e is None
+            if synthetic:
+                e = {"path": p, "by": me, "dir": True}
             if e is None and _valid_path(p):
                 # Ownership flows down: a path inside a folder of the lane is the lane's, the same rule
                 # ``record`` uses when it skips a new path inside an existing entry as covered.
@@ -909,20 +1028,38 @@ def delete(agent: Any, paths: list[str]) -> dict:
             elif p == home or _within(home, p):
                 why = "it is, or holds, the home folder"
             else:
-                held = [o for o in index.values() if o is not e and _within(str(o.get("path")), p)
-                        and not in_lane(data, o, me)]
-                if held:
-                    why = f"it holds {held[0]['path']}, which is not in your lane"
-                elif e.get("sudo") is True or (e.get("uid") == 0 and backend_uid() != 0):
-                    # Never sudo here, and no keep: it stays undecided until the agent deletes or hands it over.
-                    refused[p] = (f"root-owned, needs sudo: run `sudo rm -rf -- {_q(p)}` yourself (your own path, "
-                                  "no approval card), or hand it over" if _sudo_ok(p, [home])
-                                  else "root-owned and outside your home: hand it over, never sudo it")
+                held = any(o is not e and o.get("exists", True) and _within(str(o.get("path")), p)
+                           and not in_lane(data, o, me) for o in index.values())
+                if held or p in outside_chat:
+                    why = "it overlaps a tracked path outside your lane"
+                elif p in bulk:
+                    above = (index[q] for q in _ancestors(p) if q in index)
+                    for parent in above:
+                        parent_chain = _chain(data, parent, me)
+                        if me not in parent_chain:
+                            why = "it is inside a tracked path outside your lane"
+                            break
+                        if parent.get("user") == "keep" or live.intersection(parent_chain[:parent_chain.index(me)]):
+                            why = "a containing directory is kept by the user or used by a running subagent"
+                            break
+                    if not why and device_denial is not None:
+                        why = device_denial(p)
+                if not why and (e.get("sudo") is True or (e.get("uid") == 0 and backend_uid() != 0)):
+                    if p in bulk:
+                        refused[p] = "root-owned: bulk deletion cannot remove it; hand it over"
+                    else:
+                        refused[p] = (f"root-owned, needs sudo: run `sudo rm -rf -- {_q(p)}` yourself (your own path, "
+                                      "no approval card), or hand it over" if _sudo_ok(p, [home])
+                                      else "root-owned and outside your home: hand it over, never sudo it")
                     continue
             if why:
                 refused[p] = why
-                None if inside else _keep_refused(e, why, me, data, now=time.time())
-                changed = True
+                if not inside and not synthetic:
+                    _keep_refused(e, why, me, data, now=time.time())
+                    changed = True
+                continue
+            if p in bulk:
+                bulk_entries[p] = e
                 continue
             try:
                 if p.startswith(VOLUME_PREFIX):
@@ -948,6 +1085,21 @@ def delete(agent: Any, paths: list[str]) -> dict:
             changed = True
             deleted.append(p)
             methods[p] = method
+        if bulk_entries:
+            removed = _bulk_unlink(run, [(p, "d" if e.get("dir") else "f") for p, e in bulk_entries.items()])
+            for p, e in bulk_entries.items():
+                if p not in removed:
+                    refused[p] = ("directory kept: it has remaining contents or could not be safely removed"
+                                  if e.get("dir") else "the tracked path could not be safely removed")
+                    if p in index:
+                        _keep_refused(e, refused[p], me, data, now=time.time())
+                        changed = True
+                    continue
+                if p in index:
+                    e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
+                _forget_inner(data, p)
+                deleted.append(p)
+                methods[p] = "rmdir" if e.get("dir") else "rm"
         if deleted or changed:
             _save(key, data)
     out = {"ok": bool(deleted or already_gone) and not refused and not unknown, "deleted": deleted,
@@ -959,6 +1111,29 @@ def delete(agent: Any, paths: list[str]) -> dict:
 
 class DeviceRefused(Exception):
     """The device plugin refused to remove a path, or could not."""
+
+
+def _bulk_device_check(session: str) -> Optional[Callable[[str], str]]:
+    core = sys.modules.get("hermes_device_core")
+    check = getattr(core, "device_write_denial", None)
+    if check is None:
+        return None
+    try:
+        res = core.upload_resolution(session)
+    except core.BindError as exc:
+        message = exc.message
+        return None if exc.code == "runs_on_pod" else lambda _: message
+    conn = core.hub().device(res.binding.device_id)
+    if conn is None:
+        return lambda _: "the device is not connected"
+    bound = res.binding.dir
+
+    def denial(path: str) -> str:
+        if bound and _within(bound, path):
+            return "it is, or holds, the chat's bound folder"
+        return check(conn, path) or ""
+
+    return denial
 
 
 def _device_remove(session: str, path: str) -> Optional[bool]:
@@ -1143,9 +1318,25 @@ class CommandProbe:
         self.run = run
         self.bound = bound
         self.home = ""
+        self._cache_roots: Optional[set[str]] = None
+        self._checked_cache_dirs: set[str] = set()
         self.missing: dict[str, str] = {}
         self.volumes: list[str] = []
         self.active = bool(self.cands["paths"] or self.cands["mktemp"] or self.cands["volumes"])
+
+    def caches(self, candidates: Iterable[dict]) -> set[str]:
+        roots = self._cache_roots
+        if roots is None:
+            env = backend_cache_env(self.run)
+            home = env.pop("HOME", "")
+            if not absolute_path(home):
+                home = self.home if absolute_path(self.home) else _home(self.run)
+            self.home = posixpath.normpath(home) if absolute_path(home) else ""
+            cwd = env.pop("PWD", "") or self.cwd or ""
+            roots = self._cache_roots = cache_roots(self.home, env, cwd) | command_cache_roots(self.command, self.home, cwd)
+        dirs = (_cache_probe_dir(e) for e in candidates if not _trace_excluded(e["path"], self.home, roots))
+        roots.update(discover_caches(self.run, dirs, self.home, roots, self._checked_cache_dirs))
+        return roots
 
     def _full(self, kind: str, p: str) -> str:
         return p if kind == "abs" else (posixpath.join(self.home, p) if self.home else "")
@@ -1212,20 +1403,25 @@ class CommandProbe:
 
 
 MAX_TRACE_ITEMS = 500
-_TRACE_CACHE_DIRS = (
-    ".cache/go-build", "go/pkg/mod", ".cargo/registry", ".cargo/git", ".rustup", ".npm", ".cache/pip",
-    ".cache/uv", ".cache/pnpm", ".local/share/pnpm", ".cache/ccache", ".cache/zig", ".cache/tinygo",
-    ".gradle/caches", ".m2/repository", ".cache/mozilla", ".config/talaria/tmp",
-)
 _TRACE_TEMP_ROOTS = ("/tmp", "/var/tmp")  # no-tmp: ok — shared roots excluded from tracking
 
 
-def _trace_excluded(path: str, home: str) -> bool:
+def _trace_excluded(path: str, home: str, roots: Optional[set[str]] = None) -> bool:
     path = posixpath.normpath(path)
     in_home = bool(home) and _within(path, home)
-    return (not in_home and any(_within(path, root) for root in _TRACE_TEMP_ROOTS)) or (
-        bool(home) and any(_within(path, posixpath.join(home, d)) for d in _TRACE_CACHE_DIRS)
+    return (not in_home and any(_within(path, root) for root in _TRACE_TEMP_ROOTS)) or any(
+        _within(path, root) for root in (cache_roots(home) if roots is None else roots)
     )
+
+
+def _cache_probe_dir(entry: dict) -> str:
+    path = posixpath.normpath(entry["path"])
+    return path if entry.get("dir") is True else posixpath.dirname(path)
+
+
+def _trace_candidates(raw: list) -> list[dict]:
+    return [item for item in raw[:MAX_TRACE_ITEMS]
+            if isinstance(item, dict) and item.get("source") == "trace" and _valid_path(item.get("path"))]
 
 
 def _trace_allowed_owners(run: Run, paths: list[str]) -> set[str]:
@@ -1270,17 +1466,16 @@ def traced_items(result: dict, probe: CommandProbe) -> list[dict]:
     raw = result.get("created_paths")
     if not isinstance(raw, list) or not raw:
         return []
-    home = probe.home or _home(probe.run)
-    if not home:
+    candidates = _trace_candidates(raw)
+    roots = probe.caches(candidates)
+    if not probe.home:
         return []
-    home = posixpath.normpath(home)
+    home = posixpath.normpath(probe.home)
     out = []
-    for item in raw[:MAX_TRACE_ITEMS]:
-        if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
-            continue
+    for item in candidates:
         path = posixpath.normpath(item["path"])
         uid, sudo = _trace_uid(item.get("uid")), item.get("sudo", False)
-        if uid < 0 or not isinstance(sudo, bool) or _within(home, path) or _trace_excluded(path, home):
+        if uid < 0 or not isinstance(sudo, bool) or _within(home, path) or _trace_excluded(path, home, roots):
             continue
         out.append({"path": path, "dir": item.get("dir") is True, "exact": True,
                     "size": item.get("size"), "uid": uid, "sudo": sudo})
@@ -1295,18 +1490,17 @@ def vanished_items(result: dict, probe: CommandProbe) -> list[dict]:
     raw = result.get("vanished_paths")
     if not isinstance(raw, list) or not raw:
         return []
-    home = probe.home or _home(probe.run)
-    if not home:
+    candidates = _trace_candidates(raw)
+    roots = probe.caches(candidates)
+    if not probe.home:
         return []
-    home = posixpath.normpath(home)
+    home = posixpath.normpath(probe.home)
     named = [p if kind == "abs" else posixpath.join(home, p)
              for kind, p in probe.cands["paths"] + _word_paths(probe.command, probe.cwd)]
     out = []
-    for item in raw[:MAX_TRACE_ITEMS]:
-        if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
-            continue
+    for item in candidates:
         path = posixpath.normpath(item["path"])
-        if not _trace_excluded(path, home) and any(_within(n, path) for n in named):
+        if not _trace_excluded(path, home, roots) and any(_within(n, path) for n in named):
             out.append({"path": path, "dir": False, "exact": True, "size": 0, "gone": True,
                         "uid": _trace_uid(item.get("uid")), "sudo": False})
     return out
@@ -1328,12 +1522,13 @@ def _trace_overflow(trace: dict, raw: Any) -> int:
     )
 
 
-def _untraced_fallback(items: list[dict], raw: Any, home: str) -> list[dict]:
+def _untraced_fallback(items: list[dict], raw: Any, probe: CommandProbe) -> list[dict]:
     """An incomplete trace permits fallback for missing paths, not for ones the trace already reported."""
     seen = {posixpath.normpath(item["path"]) for item in raw[:MAX_TRACE_ITEMS]
             if isinstance(item, dict) and item.get("source") == "trace" and _valid_path(item.get("path"))
             } if isinstance(raw, list) else set()
-    return [item for item in items if not _trace_excluded(item["path"], home)
+    roots = probe.caches(items) if items else set()
+    return [item for item in items if not _trace_excluded(item["path"], probe.home, roots)
             and not any(_within(item["path"], path) or _within(path, item["path"]) for path in seen)]
 
 
@@ -1344,12 +1539,12 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
     device's inotify report of what appeared while it ran is never used: it names no process."""
     if agent is None or not isinstance(result, dict) or probe is None:
         return
-    if probe.home:
-        remember_home(chat_key(agent), probe.home)
     trace = result.get("trace")
     raw = result.get("created_paths")
     if isinstance(trace, dict):
         found = traced_items(result, probe)
+        if probe.home:
+            remember_home(chat_key(agent), probe.home)
         omitted = _trace_overflow(trace, raw)
         if found or omitted:
             record(agent, found, "terminal", command, source="trace", trace_paths_omitted=omitted)
@@ -1361,11 +1556,13 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
             if ok and probe.volumes:  # docker's daemon makes a volume, not the command's processes
                 _record_volumes(agent, [{"path": f"{VOLUME_PREFIX}{v}"} for v in probe.volumes], command)
             return
+    elif probe.home:
+        remember_home(chat_key(agent), probe.home)
     items = probe.after(result)
     volumes = [i for i in items if i["path"].startswith(VOLUME_PREFIX)]
     items = [i for i in items if not i["path"].startswith(VOLUME_PREFIX)]
     if isinstance(trace, dict):
-        items = _untraced_fallback(items, raw, probe.home)
+        items = _untraced_fallback(items, raw, probe)
     if items:
         record(agent, items, "terminal", command)
     if volumes:
@@ -1447,6 +1644,7 @@ def notice_text(items: list[dict], me: str, names: Optional[dict] = None, attemp
                   "calls, before any other text.", ""]
     lines += [
              "Before you report done, decide each item below:",
+             "A directory path can decide its tracked descendants in one call.",
              "- delete it: leftovers(action=\"delete\", paths=[...]) (no approval; it works for what your subagents "
              "made too),",
              "- keep it: leftovers(action=\"keep\", paths=[...], reason=\"one line why\"),",
@@ -1692,8 +1890,9 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         return json.dumps({"ok": False, "error": "no chat to read"})
     action = (action or "list").strip().lower()
     if action == "list":
-        settle_gone(agent)
-        data = load(key)
+        data = _retire_caches(agent, load(key))
+        if settle_gone(agent):
+            data = load(key)
         me, names = creator_id(agent), data.get("names") or {}
         rows = []
         for e in lane_entries(agent, data):

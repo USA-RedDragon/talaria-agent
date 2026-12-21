@@ -16,7 +16,8 @@ LEFTOVERS_SCHEMA = {
         "report done, delete what you no longer need (action delete: no approval card, one step), and decide the "
         "rest: keep (the work product; give a one-line reason) or hand_over (kept for the user to look at on their "
         "Leftovers page when they want; nothing is shown in the chat; say what it is). keep, hand_over and delete "
-        "also change a decision a subagent made. "
+        "also change a decision a subagent made. A directory path applies to the tracked items inside it. "
+        "Bulk deletion removes only those items and attempts to remove the directory if empty. "
         "Actions: list, keep, hand_over, delete."
     ),
     "parameters": {
