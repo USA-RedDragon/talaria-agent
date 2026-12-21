@@ -320,6 +320,31 @@ async def test_prompt_cancel_racing_unpublished_claim(tmp_path, monkeypatch, ret
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('blocked', ['stream', 'ledger'])
+async def test_cancel_initial_receipt_keeps_loop_responsive(tmp_path, monkeypatch, blocked):
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    with db:
+        monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+        receipt = await _submit(authority, 'queued')
+        lock = authority.sessions[REF.session_id].event_stream.lock
+        if blocked == 'ledger':
+            holder = raw_holder(db)
+            monkeypatch.setattr(holder, '_checkout_read_conn', lambda: None)
+            lock = holder._lock
+        async with held_lock(lock) as release:
+            work = asyncio.create_task(authority.cancel_queued(ACTOR, REF, receipt.admission_id))
+            try:
+                await heartbeat_during(work)
+            finally:
+                release.set()
+                result = await work
+        assert result.outcome == 'cancelled'
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder

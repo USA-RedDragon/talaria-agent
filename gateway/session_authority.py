@@ -1055,19 +1055,32 @@ class SessionAuthority:
             logging.getLogger(__name__).exception(
                 'Releasing refused attachments of request %s failed', request.request_id)
 
+    async def _current_admission(self, ref, live, admission_id):
+        from gateway.session_authorities import require_serving
+        store = authority_persistence(self)
+        while self.sessions.get(ref.session_id) is live:
+            require_serving(self)
+            generation = store.sessions.read_generation()
+            record = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+            async with async_locked(live.event_stream.lock):
+                if self.sessions.get(ref.session_id) is not live:
+                    break
+                require_serving(self)
+                if generation != store.sessions.read_generation():
+                    continue
+                if record is None or record.target_session_id != ref.session_id:
+                    break
+                row = admission_row(record)
+                return live.settling.get(admission_id, self._visible_claim(live, row))
+        raise AuthorityRefusal('not_found')
+
     async def receipt(self, actor, ref, admission_id):
+        live = await self.aauthorize(actor, ref, 'session:submit')
+        row = await self._current_admission(ref, live, admission_id)
         self.authorize(actor, ref, 'session:submit')
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
-        if row is None or row['target_session_id'] != ref.session_id:
-            raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
         if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
             raise AuthorityRefusal('permission_denied')
-        live = self.sessions[ref.session_id]
-        with live.event_stream.lock:
-            # Read after the row: a terminal row whose completion is not yet published reads as
-            # its claim, so a receipt poller never replays events that lack the completion frame.
-            row = live.settling.get(admission_id, self._visible_claim(live, row))
         return self._receipt(row)
 
     async def cancel_queued(self, actor, ref, admission_id):
