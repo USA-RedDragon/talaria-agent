@@ -12,7 +12,7 @@ from agent.secret_scope import get_secret, get_secret_str
 from agent.image_gen_provider import (
     DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_b64_image, save_url_image, success_response)
 from plugins.image_gen._common import (
-    StaticImageGenProvider, error_factory, import_openai, openai_importable, prompt_required_error,
+    StaticImageGenProvider, error_factory, host_rule_refusal, import_openai, openai_importable, prompt_required_error,
     resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,8 @@ class MetaImageGenProvider(StaticImageGenProvider):
         model_id, _meta = _resolve_model(kwargs.get("model"))
         size = size_for(aspect)
         fail = error_factory("meta-ai", aspect, model=model_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, model_id):
+            return refusal
         client = openai.OpenAI(api_key=api_key, base_url=_resolve_base_url())
         try:
             response = client.images.generate(model=model_id, prompt=prompt, size=size, n=1)

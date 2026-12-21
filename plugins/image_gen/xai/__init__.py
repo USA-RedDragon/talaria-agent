@@ -14,7 +14,7 @@ import requests
 
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from plugins.image_gen._common import (
-    StaticImageGenProvider, catalog_rows, collect_source_images, error_factory,
+    StaticImageGenProvider, catalog_rows, collect_source_images, error_factory, host_rule_refusal,
     load_image_gen_config, materialize_image, post_json)
 from tools.xai_http import (
     build_xai_storage_options, hermes_xai_user_agent, maybe_mark_xai_storage_notice_seen,
@@ -266,6 +266,10 @@ class XAIImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         is_edit = bool(source_images)
+        edit_model = _resolve_edit_model(kwargs.get("model")) if is_edit else None
+        fail = error_factory(provider_name, aspect, model=edit_model or model_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, model_id, edit_model):
+            return refusal
 
         headers = {
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
@@ -278,7 +282,7 @@ class XAIImageGenProvider(StaticImageGenProvider):
         storage_cfg = read_xai_imagine_storage_config("image_gen")
 
         if is_edit:
-            model_id = _resolve_edit_model(kwargs.get("model"))
+            model_id = edit_model
             try:
                 image_fields = [_xai_image_field(source) for source in source_images]
             except Exception as exc:
@@ -298,7 +302,6 @@ class XAIImageGenProvider(StaticImageGenProvider):
         if storage_options is not None:
             payload["storage_options"] = storage_options
 
-        fail = error_factory(provider_name, aspect, model=model_id, prompt=prompt)
         result, failure = post_json(
             endpoint_url, headers=headers, payload=payload, timeout=_REQUEST_TIMEOUT, label="xAI")
         if failure:

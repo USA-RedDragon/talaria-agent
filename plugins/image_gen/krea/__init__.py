@@ -23,7 +23,7 @@ import requests
 from agent.secret_scope import get_secret
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_url_image, success_response
 from plugins.image_gen._common import (
-    ErrorFn, HttpFailure, StaticImageGenProvider, collect_source_images, error_factory, load_image_gen_config,
+    ErrorFn, HttpFailure, StaticImageGenProvider, collect_source_images, error_factory, host_rule_refusal, load_image_gen_config,
     post_json, prompt_required_error, resolve_static_model)
 
 logger = logging.getLogger(__name__)
@@ -581,6 +581,8 @@ class KreaImageGenProvider(StaticImageGenProvider):
 
         model_id, meta = _resolve_model(kwargs.get("model"))
         fail = error_factory("krea", aspect, model=model_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, model_id, meta["path"].lstrip("/")):
+            return refusal
         if meta.get("edit"):
             payload, err = _krea3_payload(prompt, krea_ar, image_url, reference_image_urls, kwargs, fail)
         else:

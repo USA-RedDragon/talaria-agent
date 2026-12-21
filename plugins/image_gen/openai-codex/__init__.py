@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_b64_image, success_response
 from plugins.image_gen._common import (
     GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
-    StaticImageGenProvider, collect_source_images, error_factory, prompt_required_error,
+    StaticImageGenProvider, collect_source_images, error_factory, host_rule_refusal, prompt_required_error,
     resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
@@ -280,6 +280,8 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
         tier_id, meta = _resolve_model()
         size = size_for(aspect)
         fail = error_factory("openai-codex", aspect, model=tier_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, tier_id, API_MODEL):
+            return refusal
         try:
             input_images = _normalize_input_images(image_url, reference_image_urls)
         except Exception as exc:

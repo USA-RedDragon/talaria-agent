@@ -1,3 +1,6 @@
+import importlib
+from contextlib import nullcontext
+from io import BytesIO
 from types import SimpleNamespace
 
 import httpx
@@ -92,8 +95,6 @@ def test_advisory_model_probes_do_not_send_ruled_models(wire, monkeypatch, probe
         elif probe == "gemini":
             from plugins.model_providers.google import native_adapter
 
-            from contextlib import nullcontext
-
             monkeypatch.setattr(native_adapter.httpx, "Client", lambda **_: nullcontext(client))
             native_adapter.probe_gemini_tier("test-key", url, model=model)
         else:
@@ -106,3 +107,69 @@ def test_advisory_model_probes_do_not_send_ruled_models(wire, monkeypatch, probe
             monkeypatch.setattr(azure_detect, "open_credentialed_url", send)
             azure_detect._probe_anthropic_messages(url, "test-key")
     assert captured == []
+
+
+@pytest.mark.parametrize(("backend", "edit"), [("meta-ai", False), ("openai", False), ("openai", True),
+    ("openai-codex", False), ("openai-codex", True), ("krea", False), ("xai", False), ("xai", True)])
+def test_opaque_image_backend_refuses_the_actual_provider_model(wire, monkeypatch, backend, edit):
+    lb = importlib.import_module(f"plugins.image_gen.{backend}")
+    store, captured, transport = wire
+    model = lb.API_MODEL if backend == "openai-codex" else MODEL
+    store.write("image-release", {"targets": [{"connection_id": "openrouter", "model": model,
+        "selector": "deepinfra"}], "try_next": False, "formats": []}, expected_revision=0)
+
+    def record(request):
+        captured.append((str(request.url), request.content))
+        return httpx.Response(200, json={"data": []})
+
+    def client(**kwargs):
+        if previous := kwargs.pop("http_client", None):
+            previous.close()
+        kwargs.update(max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(record)))
+        return OpenAI(**kwargs)
+
+    endpoint = "https://fixture.invalid/v1"
+    if backend == "meta-ai":
+        monkeypatch.setattr(lb, "_resolve_api_key", lambda: "test-key")
+        monkeypatch.setattr(lb, "_resolve_model", lambda *_: (model, {}))
+        monkeypatch.setattr(lb, "import_openai", lambda *_: (SimpleNamespace(OpenAI=client), None))
+        provider = lb.MetaImageGenProvider()
+    elif backend == "openai":
+        monkeypatch.setattr(lb, "_resolve_endpoint", lambda: (endpoint, "test-key"))
+        monkeypatch.setattr(lb, "_resolve_model", lambda: ("configured-tier", {"api_model": model, "quality": None}))
+        monkeypatch.setattr(lb, "import_openai", lambda *_: (SimpleNamespace(OpenAI=client), None))
+        monkeypatch.setattr(lb, "_named_bytes_io", lambda _: BytesIO(b"synthetic"))
+        provider = lb.OpenAIImageGenProvider()
+    elif backend == "openai-codex":
+        http_client = httpx.Client
+        monkeypatch.setattr(lb, "_read_codex_credential", lambda: ("test-key", endpoint))
+        monkeypatch.setattr(lb, "_normalize_input_images", lambda *args: [{"image_url": "fixture"}] if edit else [])
+        monkeypatch.setattr(httpx, "Client", lambda **kw: http_client(**kw, transport=transport))
+        provider = lb.OpenAICodexImageGenProvider()
+    elif backend == "krea":
+        monkeypatch.setattr(lb, "_resolve_managed_krea_gateway", lambda: None)
+        monkeypatch.setattr(lb, "get_secret", lambda *_: "test-key")
+        monkeypatch.setattr(lb, "_resolve_model", lambda *_: (model, {"path": "fixture"}))
+
+        def submit(base, _key, path, payload, *_):
+            captured.append((base + path, payload))
+            return None, {"error_type": "fixture"}
+
+        monkeypatch.setattr(lb, "_submit_job", submit)
+        provider = lb.KreaImageGenProvider()
+    else:
+        monkeypatch.setattr(lb, "resolve_xai_http_credentials", lambda: {"api_key": "test-key"})
+        monkeypatch.setattr(lb, "_resolve_model", lambda *_: (model, {}))
+        monkeypatch.setattr(lb, "_resolve_edit_model", lambda *_: model)
+        monkeypatch.setattr(lb, "_check_source_images", lambda *_: None)
+        monkeypatch.setattr(lb, "_xai_image_field", lambda _: {"url": "fixture"})
+
+        def post(url, *, payload, **_):
+            captured.append((url, payload))
+            return {"data": []}, None
+
+        monkeypatch.setattr(lb, "post_json", post)
+        provider = lb.XAIImageGenProvider()
+    result = provider.generate("private input", **({"image_url": "https://source.invalid/image.png"} if edit else {}))
+    assert captured == []
+    assert result["error_type"] == "host_rule_refused"

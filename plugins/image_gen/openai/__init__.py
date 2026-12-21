@@ -16,7 +16,7 @@ from agent.secret_scope import get_secret, get_secret_str
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from plugins.image_gen._common import (
     GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
-    StaticImageGenProvider, collect_source_images, error_factory, import_openai, load_image_gen_config,
+    StaticImageGenProvider, collect_source_images, error_factory, host_rule_refusal, import_openai, load_image_gen_config,
     materialize_image, openai_importable, prompt_required_error, record_token_usage, resolve_static_model,
     size_for)
 
@@ -173,6 +173,8 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         sources = collect_source_images(image_url, reference_image_urls, limit=16)
         is_edit = bool(sources)
         fail = error_factory("openai", aspect, model=tier_id, prompt=prompt)
+        if refusal := host_rule_refusal(fail, tier_id, meta["api_model"]):
+            return refusal
         client = _build_client(openai, base_url, api_key)
 
         # gpt-image-2 returns b64_json unconditionally and REJECTS
