@@ -1621,6 +1621,9 @@ class SessionAuthority:
                 self._require_admission_open()
                 if source is not live.source or route != live.route:
                     return False
+                running = getattr(self.runner, '_is_session_running', None)
+                if running is not None and running(route):
+                    return 'classic_busy'
                 if epoch != self.epoch:
                     raise AuthorityRefusal('stale_epoch')
                 if not any(row.admission_id == claimed.admission_id and row.status == 'started'

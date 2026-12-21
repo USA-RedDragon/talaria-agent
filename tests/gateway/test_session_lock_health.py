@@ -180,6 +180,30 @@ async def test_committed_claim_is_hidden_until_start_or_returned(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_classic_turn_taking_route_during_stamp_defers_claim(tmp_path, monkeypatch):
+    from gateway.config import Platform
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _):
+        live = authority.sessions[ref.session_id]
+        monkeypatch.setattr(live.source, 'platform', Platform.TELEGRAM)
+        store = authority.persistence
+        row, _ = store.admissions.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                                        session_id=ref.session_id, request_id='head', payload={'text': 'queued'})
+        entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+        work = asyncio.create_task(authority._claim_next(ref, live))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            monkeypatch.setattr(authority.runner, '_is_session_running', lambda route: route == live.route)
+        finally:
+            release.set()
+            result, _ = await work
+        assert result in (False, 'classic_busy')
+        assert store.admissions.get(admission_id=row.admission_id).status == 'queued'
+        assert not live.event_stream.execution
+        assert ref.session_id not in authority.executing
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder
