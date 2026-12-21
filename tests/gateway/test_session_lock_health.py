@@ -276,6 +276,50 @@ async def test_head_refusal_does_not_repeat_a_concurrent_cancellation(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('returned', [False, True])
+async def test_prompt_cancel_racing_unpublished_claim(tmp_path, monkeypatch, returned):
+    from gateway.config import Platform
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _):
+        live = authority.sessions[ref.session_id]
+        monkeypatch.setattr(live.source, 'platform', Platform.TELEGRAM)
+        monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+        store = authority.persistence
+        row, _ = store.admissions.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                                        session_id=ref.session_id, request_id='head', payload={'text': 'queued'})
+        entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+        attempted = asyncio.Event()
+        commit = authority._commit_cancel
+
+        async def cancel(*args):
+            try:
+                return await commit(*args)
+            finally:
+                attempted.set()
+
+        monkeypatch.setattr(authority, '_commit_cancel', cancel)
+        work = asyncio.create_task(authority._claim_next(ref, live))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            request = asyncio.create_task(connection.cancel(ref, {'admission_id': row.admission_id}))
+            await asyncio.wait_for(attempted.wait(), 3)
+            if returned:
+                work.cancel()
+        finally:
+            release.set()
+            if returned:
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+            else:
+                await work
+        result = await asyncio.wait_for(request, 3)
+        if returned:
+            assert result['outcome'] == 'cancelled'
+        else:
+            assert authority.pending_stops[ref.session_id] == result['execution_generation']
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder

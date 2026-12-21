@@ -1092,10 +1092,23 @@ class SessionAuthority:
         except AuthorityRefusal as exc:
             if exc.reason != 'stale_generation':
                 raise
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
-        if row is None or row['status'] != 'started':
-            raise AuthorityRefusal('stale_generation')
-        return row
+        live = self.sessions.get(ref.session_id)
+        if live is None:
+            raise AuthorityRefusal('not_found')
+        async with live.claim_gate:
+            row = admission_row(await asyncio.to_thread(authority_persistence(self).admissions.get,
+                                                        admission_id=admission_id))
+            if self.sessions.get(ref.session_id) is not live:
+                raise AuthorityRefusal('not_found')
+            self.authorize(actor, ref, 'session:submit')
+            if row is None or row['target_session_id'] != ref.session_id:
+                raise AuthorityRefusal('not_found')
+            if row['status'] == 'queued':
+                await self.cancel_queued(actor, ref, admission_id)
+                return None
+            if row['status'] != 'started':
+                raise AuthorityRefusal('stale_generation')
+            return row
 
     async def _commit_cancel(self, ref, admission_id, before):
         if before.status == 'queued':
