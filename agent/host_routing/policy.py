@@ -1,5 +1,8 @@
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import groupby
+from threading import Event
 from urllib.parse import urlsplit
 
 from hermes_cli.model_normalize import _normalize_provider_alias, _strip_matching_provider_prefix
@@ -149,6 +152,25 @@ def wire_models(kwargs: Mapping) -> tuple:
 def refuse_legacy_fallback(*models: str | None) -> None:
     if has_host_rule(*models):
         raise NoEligibleHost()
+
+
+_AUX_RULE_WATCHERS: ContextVar[tuple[tuple[str, Event], ...]] = ContextVar("aux_rule_watchers", default=())
+
+
+@contextmanager
+def watch_auxiliary_host_rule(task: str):
+    seen = Event()
+    token = _AUX_RULE_WATCHERS.set((*_AUX_RULE_WATCHERS.get(), (task, seen)))
+    try:
+        yield seen
+    finally:
+        _AUX_RULE_WATCHERS.reset(token)
+
+
+def note_auxiliary_host_rule(task: str | None) -> None:
+    for watched, seen in _AUX_RULE_WATCHERS.get():
+        if watched == task:
+            seen.set()
 
 
 def refuse_legacy_replay(exc: Exception, *models: str | None, ruled: bool = False) -> None:

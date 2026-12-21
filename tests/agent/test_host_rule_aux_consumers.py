@@ -164,3 +164,57 @@ async def test_ruled_auxiliary_failure_cannot_replay_on_a_legacy_ladder(wire, mo
             pass
     assert [body["model"] for _, body in captured] == [MODEL]
     assert captured[0][1]["provider"]["only"] == ["deepinfra"]
+
+
+def test_approval_watchdog_does_not_restart_review_after_a_ruled_request(wire, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from agent import auxiliary_client
+    from tools import approval_automode
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    caller = threading.current_thread()
+    clock_started = False
+
+    def clock():
+        nonlocal clock_started
+        if threading.current_thread() is not caller:
+            return time.monotonic()
+        if not clock_started:
+            clock_started = True
+            return 0.0
+        assert started.wait(10)
+        return approval_automode.REVIEW_BUDGET_S + 1.0
+
+    def record(request):
+        captured.append(json.loads(request.content))
+        started.set()
+        release.wait(10)
+        return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "created": 1, "model": MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "APPROVE"}, "finish_reason": "stop"}]})
+
+    def review(_):
+        try:
+            approval_automode._complete(1, "fixture review", "private input", 16)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(approval_automode, "_review_input", review)
+    monkeypatch.setattr(approval_automode, "_stage_route", lambda _: {"provider": "openrouter", "model": MODEL})
+    monkeypatch.setattr(approval_automode, "_served_window", lambda _: None)
+    monkeypatch.setattr(approval_automode, "time", SimpleNamespace(monotonic=clock))
+    with OpenAI(api_key="test-key", base_url=OPENROUTER, max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(record))) as client:
+        monkeypatch.setattr(auxiliary_client, "_get_cached_client", lambda *a, **kw: (client, MODEL))
+        try:
+            verdict = approval_automode._review_attempt(None, "default")
+        finally:
+            release.set()
+            assert finished.wait(10)
+    assert len(captured) == 1
+    assert captured[0]["provider"]["only"] == ["deepinfra"]
+    assert verdict.decision == "unsure"
+    assert verdict.detail.get("unavailable") not in approval_automode._RETRIED_KINDS

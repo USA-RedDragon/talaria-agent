@@ -2353,8 +2353,11 @@ def _complete(stage: int, system: str, user: str, max_tokens: int) -> str:
     if override is not None:
         return override(stage, system, user, max_tokens)
     from agent.auxiliary_client import _get_task_timeout, call_llm
+    from agent.host_routing.policy import has_host_rule, note_auxiliary_host_rule
     from tools.approval_smart import _verdict_reasoning
     route = _stage_route(stage)
+    if has_host_rule(route.get("model")):
+        note_auxiliary_host_rule("approval")
     served = _served_window(route)
     if served is not None:
         user = fit_prompt(stage, served[1], system, user, max_tokens)
@@ -2563,18 +2566,19 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
     unless that route already failed this review, is the same model, or is self-hosted while stage 2 is hosted.
     ``down`` records failed routes across the review. Raises JudgeUnavailable when every route failed; any other
     error propagates untried (the review asks)."""
+    from agent.host_routing.policy import refuse_legacy_replay, watch_auxiliary_host_rule
+
     failures: list[tuple[str, BaseException]] = []
     hosted = _local_falls_back()
 
     def attempt(route: int) -> str | None:
         try:
-            if hosted and route != HOSTED_ROUTE and _self_hosted_judge(route):
-                return _local_call(route, system, user, max_tokens)
-            return _complete_or_move(route, system, user, max_tokens)
+            with watch_auxiliary_host_rule("approval") as ruled:
+                if hosted and route != HOSTED_ROUTE and _self_hosted_judge(route):
+                    return _local_call(route, system, user, max_tokens)
+                return _complete_or_move(route, system, user, max_tokens)
         except Exception as exc:
-            from agent.host_routing.policy import refuse_legacy_replay
-
-            refuse_legacy_replay(exc, _stage_route(route).get("model"))
+            refuse_legacy_replay(exc, _stage_route(route).get("model"), ruled=ruled.is_set())
             kind = _unavailable_kind(exc)
             if not kind:
                 raise
@@ -2642,12 +2646,15 @@ _RETRIED_KINDS = frozenset({"timeout", "transient"})
 def _review_attempt(review: ReviewInput, level: str) -> Verdict:
     """``_review_input`` on its own thread, bounded by ``REVIEW_BUDGET_S``: a judge that has not decided by then
     gives way (the late answer is dropped) with an ``unsure`` verdict marked ``unavailable: timeout``."""
+    from agent.host_routing.policy import watch_auxiliary_host_rule
+
     box: list[Verdict] = []
     errors: list[BaseException] = []
     waited = approval_judge_queue.Waited()
     token, wtoken = _review_thinking.set(level), approval_judge_queue.current_waited.set(waited)
     try:
-        ctx = contextvars.copy_context()
+        with watch_auxiliary_host_rule("approval") as ruled:
+            ctx = contextvars.copy_context()
     finally:
         _review_thinking.reset(token)
         approval_judge_queue.current_waited.reset(wtoken)
@@ -2669,6 +2676,9 @@ def _review_attempt(review: ReviewInput, level: str) -> Verdict:
     if errors:
         raise errors[0]
     spent = int((time.monotonic() - t0) * 1000)
+    if ruled.is_set():
+        return Verdict("unsure", reason="The allowed host did not answer in time; the review was not retried.",
+                       stage=1, stage1_ms=spent, detail={"host_rule": True})
     logger.warning("Smart approval (provenance): no verdict within %.0f s", REVIEW_BUDGET_S)
     return Verdict("unsure", reason=f"it did not answer within {REVIEW_BUDGET_S:.0f} s", stage=1, stage1_ms=spent,
                    detail={"unavailable": "timeout"})

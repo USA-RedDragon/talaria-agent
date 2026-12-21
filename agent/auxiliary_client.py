@@ -2638,7 +2638,7 @@ _HOST_AUX_ROUTE = contextvars.ContextVar("host_aux_route", default=(None, None, 
 
 
 def _prepare_aux_wire(client: Any, request: dict, *, provider: str | None = None) -> tuple:
-    from agent.host_routing.policy import prepare_wire
+    from agent.host_routing.policy import note_auxiliary_host_rule, prepare_wire
 
     route_provider, api_mode, logical_model = _HOST_AUX_ROUTE.get()
     resolved = _fallback_provider_from_label(_effective_provider_for_client(client, route_provider or provider or ""))
@@ -2649,10 +2649,13 @@ def _prepare_aux_wire(client: Any, request: dict, *, provider: str | None = None
         ruled = prepared[0] is not client
         return prepared
     finally:
-        if ruled and (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task") == "compression":
-            from agent.conversation_compression import ruled_compression_attempt
+        if ruled:
+            task = (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task")
+            note_auxiliary_host_rule(task)
+            if task == "compression":
+                from agent.conversation_compression import ruled_compression_attempt
 
-            ruled_compression_attempt(mark=True)
+                ruled_compression_attempt(mark=True)
 
 
 def _relay_sync_completion(
