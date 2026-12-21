@@ -4117,9 +4117,25 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Classify a summary-call failure; retry once on the main model (returning its result) or arm a cooldown (None)."""
         # A detached stale attempt must not arm a failure cooldown or stamp error state the fallback
         # attempt owns; unwind as a cancellation so none of the shared-state writes below can land.
-        from agent.conversation_compression import _raise_if_stale_attempt
+        from agent.conversation_compression import _raise_if_stale_attempt, ruled_compression_attempt
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import has_host_rule
 
         _raise_if_stale_attempt(self)
+        _route_model = str(
+            self.summary_model or getattr(self, "_last_aux_resolved_model", "") or ""
+        ).strip()
+        try:
+            ruled = (isinstance(e, HostRoutingError) or ruled_compression_attempt()
+                     or has_host_rule(_route_model or self.model, getattr(self, "_last_aux_resolved_model", None)))
+        except HostRoutingError as exc:
+            e, ruled = exc, True
+        if ruled:
+            self._last_summary_error = (str(e) if isinstance(e, HostRoutingError)
+                                        else "Allowed host route failed during compression. No other model was tried.")
+            self._last_summary_network_failure = True
+            self._record_compression_failure_cooldown(60, self._last_summary_error)
+            return None
         # Only a genuine no-provider RuntimeError gets the long cooldown; empty/invalid-response
         # RuntimeErrors are transient and must get the main-model retry below first.
         # ``call_llm`` raises ``RuntimeError`` for two very different cases: 1. 2. An empty/invalid response
@@ -4156,9 +4172,6 @@ Write only the summary body. Do not include any preamble or prefix."""
         # ``provider: auto`` resolves a model per call WITHOUT setting ``summary_model``; use the model the
         # aux lane actually resolved so an auto route that keeps returning empty content (a proxy channel
         # answering 200 with no body) is abandoned for the main model instead of retried forever (#116472).
-        _route_model = str(
-            self.summary_model or getattr(self, "_last_aux_resolved_model", "") or ""
-        ).strip()
         if _route_model and _route_model != self.model and not getattr(self, "_summary_model_fallen_back", False):
             self._fallback_to_main_for_compression(e, kind.fallback_reason(), failed_model=_route_model)
             # Retry immediately on the main model.

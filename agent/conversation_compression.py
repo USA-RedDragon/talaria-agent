@@ -1123,6 +1123,19 @@ def _release_cancelled_worker(
     fence.release_cancelled_compression_lock()
 
 
+_COMPRESSION_HOST_RULE: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
+    "compression_host_rule", default=None)
+
+
+def ruled_compression_attempt(*, mark: bool = False) -> bool:
+    protection = _COMPRESSION_HOST_RULE.get()
+    if protection is None:
+        return False
+    if mark:
+        protection.set()
+    return protection.is_set()
+
+
 def run_compress_context_with_progress_timeout(
     *, worker: Callable[[CompressionCommitFence], tuple[list, str]], messages: list,
     system_prompt_fallback: Any, idle_timeout_seconds: float, total_ceiling_seconds: float,
@@ -1206,6 +1219,8 @@ def run_compress_context_with_progress_timeout(
             )
         return messages, _resolve_fallback_prompt()
 
+    host_rule = threading.Event()
+
     def _fence_gated_worker(worker_fence: CompressionCommitFence):
         # An admitted job may start after the host stopped waiting; check the fence
         # BEFORE summary work so a stale job never burns an LLM call.
@@ -1214,7 +1229,11 @@ def run_compress_context_with_progress_timeout(
         if worker_fence.is_cancelled:
             logger.info("Skipping stale compression job: fence cancelled before start")
             return messages, ""
-        return worker(worker_fence)
+        token = _COMPRESSION_HOST_RULE.set(host_rule)
+        try:
+            return worker(worker_fence)
+        finally:
+            _COMPRESSION_HOST_RULE.reset(token)
 
     # Bare pool workers start with an empty ContextVar map; propagate the
     # parent conversation/approval context into the worker.
@@ -1242,7 +1261,7 @@ def run_compress_context_with_progress_timeout(
         since_progress = fence.seconds_since_progress()
         # Lease is free, so run the fallback BEFORE on_timeout: that callback records
         # the summary-failure cooldown, which would no-op the retry's summary call.
-        if stall_fallback:
+        if stall_fallback and not host_rule.is_set():
             recovered = _retry_compression_on_fallback_chain(
                 worker=fallback_worker or worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
                 idle_timeout_seconds=idle, total_ceiling_seconds=ceiling,

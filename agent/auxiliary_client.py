@@ -2642,8 +2642,17 @@ def _prepare_aux_wire(client: Any, request: dict, *, provider: str | None = None
 
     route_provider, api_mode, logical_model = _HOST_AUX_ROUTE.get()
     resolved = _fallback_provider_from_label(_effective_provider_for_client(client, route_provider or provider or ""))
-    return prepare_wire(client, request, provider=resolved, endpoint=getattr(client, "base_url", ""),
-                        mode=api_mode or "chat_completions", model=logical_model)
+    ruled = True
+    try:
+        prepared = prepare_wire(client, request, provider=resolved, endpoint=getattr(client, "base_url", ""),
+                                mode=api_mode or "chat_completions", model=logical_model)
+        ruled = prepared[0] is not client
+        return prepared
+    finally:
+        if ruled and (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task") == "compression":
+            from agent.conversation_compression import ruled_compression_attempt
+
+            ruled_compression_attempt(mark=True)
 
 
 def _relay_sync_completion(
