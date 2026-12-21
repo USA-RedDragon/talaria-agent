@@ -89,7 +89,7 @@ class _NextAuthority:
     def _schedule(self, ref):
         self.scheduled.append((ref.session_id, time.monotonic()))
 
-    def _publish_pending(self, _ref):
+    async def _publish_carried_pending(self, _ref):
         return None
 
 
@@ -227,7 +227,10 @@ async def test_prompts_and_stop_of_a_carried_turn_are_answerable_on_the_next_gat
 
     # The next gateway relays both frames: the viewer sees the running turn and the open question there.
     nxt_live = nxt.sessions["ask"]
-    await _until(lambda: (turn_carry._relay_frames(remote) or True) and "q1" in nxt_live.controls.pending)
+    async with asyncio.timeout(5):
+        while "q1" not in nxt_live.controls.pending:
+            await turn_carry._relay_frames(remote)
+            await asyncio.sleep(0.01)
     snapshot = nxt_live.controls.snapshot("ask", row["generation"])
     assert [p["prompt_id"] for p in snapshot] == ["q1"]
     assert any(e for e in nxt_live.event_stream.turn_for(row["generation"]))

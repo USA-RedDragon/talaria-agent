@@ -8,6 +8,7 @@ The carrier publishes its roster on the carry's relay; the next gateway lists th
 status, and forwards a steer or stop of one to the carrier.
 
 The two gateways share one process here, so each half registers its own side of the child in turn."""
+import asyncio
 import json
 import os
 from types import SimpleNamespace
@@ -117,7 +118,7 @@ def _relay_roster(tmp_path, rows):
     remote, store = _next_gateway(tmp_path)
     with open(turn_carry.events_path(tmp_path, EPOCH), "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": turn_carry.SUBAGENTS, "session_id": "", "subagents": rows}) + "\n")
-    turn_carry._relay_frames(remote)
+    asyncio.run(turn_carry._relay_frames(remote))
     return remote, store
 
 

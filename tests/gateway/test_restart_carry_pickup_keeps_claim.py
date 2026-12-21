@@ -28,7 +28,7 @@ async def test_pick_up_after_the_next_gateway_claimed_keeps_the_resumed_turn_can
     _process_state(monkeypatch)
     nxt = _Gateway(home, "g2")
     monkeypatch.setattr(nxt.authority, "_schedule", lambda ref: None)
-    remote = _relay(nxt, record)
+    remote = await _relay(nxt, record)
     row = claim_session_input(home.db, epoch=nxt.authority.epoch, session_id=SID)  # claimed before the pick-up
     turn_boundary.claimed(nxt.authority, SID, row)
     nxt.run(row)

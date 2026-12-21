@@ -306,12 +306,12 @@ async def test_reraised_approval_is_handed_over_at_once_at_every_restart(home, m
     assert gw.prompts() == [] and gw.requests("approval") == [request_id]
 
 
-def _relay(gw, carry_record):
+async def _relay(gw, carry_record):
     """The next gateway's watch of the carrier (``turn_carry._watch``): it relays the frames the carrier mirrored,
     which name the prompts the carrier still listed when it released the profile, the handed-over one too."""
     remote = turn_carry._Remote(gw.runner, gw.authority, carry_record, gw.home.path)
     gw.authority._turn_carrier = remote
-    turn_carry._relay_frames(remote)
+    await turn_carry._relay_frames(remote)
     return remote
 
 
@@ -347,7 +347,7 @@ async def test_reraised_approval_stays_answerable_when_the_carrier_relays_it(hom
     monkeypatch.setattr(nxt.authority, "_schedule", lambda ref: None)
     assert turn_boundary.restore_prompts(nxt.runner) == 1
     turn_boundary.show_prompts(nxt.runner)
-    remote = _relay(nxt, carry_record) if order == "relay-before-claim" else None
+    remote = await _relay(nxt, carry_record) if order == "relay-before-claim" else None
     row = claim_session_input(home.db, epoch=nxt.authority.epoch, session_id=SID)
     turn_boundary.claimed(nxt.authority, SID, row)
     nxt.run(row)
@@ -359,7 +359,7 @@ async def test_reraised_approval_stays_answerable_when_the_carrier_relays_it(hom
     nxt.start(lambda: _guard(A))
     await _until(_taken("approval"))
     if remote is None:
-        remote = _relay(nxt, carry_record)
+        remote = await _relay(nxt, carry_record)
     await turn_carry._pick_up(remote)
 
     controls = nxt.live.controls

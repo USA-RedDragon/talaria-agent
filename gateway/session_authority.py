@@ -550,6 +550,22 @@ class SessionAuthority:
                                 read=bool(row.get('read')),
                                 authorship=admission_authorship(row))
 
+    async def _publish_carried_pending(self, ref):
+        store = authority_persistence(self)
+        live = self.sessions[ref.session_id]
+        token = store.sessions.read_generation()
+        row, admissions = await asyncio.to_thread(
+            lambda: (store.sessions.get(ref.session_id), store.admissions.list(session_id=ref.session_id)))
+        if self.sessions.get(ref.session_id) is not live:
+            return
+        with live.event_stream.lock:
+            try:
+                if token == store.sessions.read_generation():
+                    self._prefetched = (ref.session_id, admissions, row)
+                self._publish_pending(ref)
+            finally:
+                self._prefetched = None
+
     def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)  # input committed after its conversation retired

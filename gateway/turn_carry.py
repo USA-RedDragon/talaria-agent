@@ -1254,7 +1254,7 @@ async def _watch(remote: _Remote) -> None:
         for aid in list(remote.open):
             _live(remote.authority, remote.turns[aid]["session_id"])
         while True:
-            _relay_frames(remote)
+            await _relay_frames(remote)
             if remote.reattach:
                 remote.reattach = False
                 await _reattach_processes(runner_of(remote))
@@ -1272,7 +1272,7 @@ async def _watch(remote: _Remote) -> None:
                     await asyncio.to_thread(_adopt_delegations, units)
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
-                _relay_frames(remote)
+                await _relay_frames(remote)
                 await _pick_up(remote)
                 await _finish(remote)
                 return
@@ -1295,7 +1295,7 @@ def _live(authority, session_id):
     return (getattr(authority, "sessions", None) or {}).get(session_id)
 
 
-def _relay_frames(remote: _Remote) -> None:
+async def _relay_frames(remote: _Remote) -> None:
     path = events_path(remote.home, remote.epoch)
     try:
         with open(path, "rb") as fh:
@@ -1324,7 +1324,14 @@ def _relay_frames(remote: _Remote) -> None:
             remote.units.update(i for i in params.get("delegation_ids") or () if isinstance(i, str))
             continue
         try:
-            _relay_one(remote, params)
+            if params.get("type") == "session.info":
+                from gateway.session_contract import SessionRef
+                authority = remote.authority
+                sid = params.get("session_id")
+                if remote.session_turn(sid, ending=True)[1] is not None and _live(authority, sid) is not None:
+                    await authority._publish_carried_pending(SessionRef(authority.profile_id, sid))
+            else:
+                _relay_one(remote, params)
         except Exception:
             logger.debug("Could not relay a carried frame", exc_info=True)
 
@@ -1349,18 +1356,14 @@ def _relay_one(remote: _Remote, params: dict) -> None:
         return
     generation = turn["generation"]
     stream, controls = live.event_stream, live.controls
-    from gateway.session_contract import SessionRef
     # A frame the carrier published first names it (``carried_from``): a client that moved its socket from the carrier
     # drops the ones it got there. A session.info is this gateway's own pending list, not the carrier's frame.
     origin = None
-    if event_type != "session.info" and isinstance(params.get("replay_epoch"), str) and type(params.get("seq")) is int:
+    if isinstance(params.get("replay_epoch"), str) and type(params.get("seq")) is int:
         origin = {"replay_epoch": params["replay_epoch"], "seq": params["seq"]}
     with stream.lock:
         stream.origin = origin
         try:
-            if event_type == "session.info":
-                authority._publish_pending(SessionRef(authority.profile_id, session_id))
-                return
             if event_type in ("approval.request", "clarify.request"):
                 pid = payload.get("prompt_id")
                 if not pid:
@@ -1460,7 +1463,7 @@ async def _pick_up(remote: _Remote) -> None:
                 turn_boundary.show_record(authority, session_id, record)
             logger.info("Carried turn of %s handed over; resuming it here", session_id)
         try:
-            authority._publish_pending(ref)
+            await authority._publish_carried_pending(ref)
         except Exception:
             logger.debug("Pending publish after a carried turn failed", exc_info=True)
         authority._schedule(ref)

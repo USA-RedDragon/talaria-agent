@@ -63,3 +63,46 @@ async def test_health_during_finished_page_and_live_listing(tmp_path, monkeypatc
                 result = await page
             assert 'result' in result and 'result' in await listing
             assert elapsed < 1
+
+
+@pytest.mark.asyncio
+async def test_health_during_carried_session_info(tmp_path, monkeypatch):
+    import json
+    from gateway import turn_carry
+
+    async with _two_chats(tmp_path, monkeypatch) as (_, authority, ref, _, _, _):
+        record = {'epoch': 99, 'turns': {'turn': {'session_id': ref.session_id, 'generation': 1}}}
+        remote = turn_carry._Remote(authority.runner, authority, record, tmp_path)
+        events = turn_carry.events_path(tmp_path, remote.epoch)
+        events.parent.mkdir(exist_ok=True)
+        events.write_text(json.dumps({'type': 'session.info', 'session_id': ref.session_id}) + '\n')
+        sessions = type(authority.persistence.sessions)
+        read = sessions.get
+        started, release = threading.Event(), threading.Event()
+        stream = authority.sessions[ref.session_id].event_stream
+        sequence = stream.sequence
+
+        def slow_get(store, sid, *args, **kwargs):
+            if sid == ref.session_id:
+                started.set()
+                release.wait(3)
+            return read(store, sid, *args, **kwargs)
+
+        async def stop_after_relay(_remote):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(turn_carry, '_pick_up', stop_after_relay)
+        async with _listener(authority.runner) as client:
+            monkeypatch.setattr(sessions, 'get', slow_get)
+            start = time.monotonic()
+            watch = asyncio.create_task(turn_carry._watch(remote))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                assert (await client.get('/api/health')).status_code == 200
+                elapsed = time.monotonic() - start
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await watch
+            assert stream.sequence == sequence + 1
+            assert elapsed < 1
