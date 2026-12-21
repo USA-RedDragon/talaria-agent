@@ -82,6 +82,10 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
 
 def _cloud_failure(exc: BaseException, file_path: str, label: str, detail: Optional[str] = None) -> dict[str, Any]:
     """Map a REST/SDK provider exception to the shared envelope (``label`` e.g. ``"xAI STT transcription"``)."""
+    from agent.host_routing.base import HostRoutingError
+
+    if isinstance(exc, HostRoutingError):
+        return _error_result(str(exc))
     if isinstance(exc, PermissionError):
         return _error_result(f"Permission denied: {file_path}")
     if isinstance(exc, STTResponseError):
@@ -111,6 +115,9 @@ def _transcribe_groq(
     language = language or _resolve_stt_language("groq")
 
     def _run(client):
+        from agent.host_routing.policy import refuse_unconverted
+
+        refuse_unconverted("Groq transcription", model_name)
         with open(file_path, "rb") as audio_file:
             transcription = client.audio.transcriptions.create(file=audio_file, model=model_name,
                                                                response_format="text",
@@ -151,6 +158,9 @@ def _transcribe_openai(
         from openai import APIStatusError
 
         def _create_transcription(path: str):
+            from agent.host_routing.policy import refuse_unconverted
+
+            refuse_unconverted("OpenAI-compatible transcription", model_name)
             create_kwargs: dict[str, Any] = {
                 "model": model_name, "response_format": "text" if model_name == "whisper-1" else "json",
             }
@@ -199,7 +209,10 @@ def _transcribe_mistral(
     api_key = _resolve_provider_key("MISTRAL_API_KEY", "mistral")
     if not api_key:
         return _error_result("MISTRAL_API_KEY not set")
+    from agent.host_routing.policy import refuse_unconverted
+
     try:
+        refuse_unconverted("Mistral transcription", model_name)
         _lazy_ensure_quietly("mistral")
         from mistralai.client import Mistral
         with Mistral(api_key=api_key) as client, open(file_path, "rb") as audio_file:
@@ -219,6 +232,9 @@ def _transcribe_mistral(
 # ---- REST multipart backends (xAI, ElevenLabs) ----------------------------
 def _post_audio_multipart(url: str, headers: dict[str, str], file_path: str, data: dict[str, str]):
     import requests
+    from agent.host_routing.policy import refuse_unconverted
+
+    refuse_unconverted("REST audio transcription", data.get("model"), data.get("model_id"))
     with open(file_path, "rb") as audio_file:
         return requests.post(url, headers=headers, files={"file": (Path(file_path).name, audio_file)},
                              data=data, timeout=120)

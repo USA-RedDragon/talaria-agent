@@ -182,10 +182,13 @@ class _WebSocketSession(StreamingSession):
 
     url = ""
     headers: dict[str, str] = {}
+    model: str | None = None
 
     def _session(self) -> dict[str, Any]:
         from websockets.sync.client import connect
+        from agent.host_routing.policy import refuse_unconverted
 
+        refuse_unconverted("realtime transcription", self.model)
         ws = connect(self.url, additional_headers=self.headers, open_timeout=_CONNECT_TIMEOUT_S,
                      close_timeout=1, max_size=None)
         try:
@@ -325,7 +328,8 @@ class XAIStreamingSession(_WebSocketSession):
         super().__init__(on_partial)
         parts = urlsplit(base_url.rstrip("/"))
         scheme = "wss" if parts.scheme == "https" else "ws"
-        query = {"sample_rate": INPUT_RATE, "encoding": "pcm", "interim_results": "true", "model": model}
+        self.model = model
+        query = {"sample_rate": INPUT_RATE, "encoding": "pcm", "interim_results": "true", "model": self.model}
         if language:
             query["language"] = language
         self.url = urlunsplit((scheme, parts.netloc, f"{parts.path}/stt", urlencode(query), ""))
@@ -381,7 +385,8 @@ class ElevenLabsRealtimeSession(_WebSocketSession):
         super().__init__(on_partial)
         parts = urlsplit(base_url.rstrip("/"))
         scheme = "wss" if parts.scheme == "https" else "ws"
-        query = {"model_id": ELEVENLABS_REALTIME_MODEL, "audio_format": f"pcm_{INPUT_RATE}",
+        self.model = ELEVENLABS_REALTIME_MODEL
+        query = {"model_id": self.model, "audio_format": f"pcm_{INPUT_RATE}",
                  "commit_strategy": "vad"}
         if language:
             query["language_code"] = language
