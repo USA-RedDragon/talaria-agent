@@ -493,7 +493,10 @@ class LlamaServerSupervisor:
     def touch_generate(self, model_id: str, timeout_s: int = 300) -> bool:
         """The readiness proof. Generous budget + reasoning_content scan — small token budgets
         false-fail reasoning models, which spend their first tokens thinking."""
+        from agent.host_routing.policy import refuse_unconverted
+
         try:
+            refuse_unconverted("local readiness probe", model_id)
             resp = self._request("/v1/chat/completions", {
                 "model": model_id, "messages": [{"role": "user", "content": TOUCH_PROMPT}],
                 "max_tokens": 512, "temperature": 0}, timeout_s=timeout_s)

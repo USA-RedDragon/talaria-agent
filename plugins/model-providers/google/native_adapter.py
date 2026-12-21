@@ -114,7 +114,10 @@ def probe_gemini_tier(
     base = normalize_gemini_base_url(base_url)
     payload = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 1}}
     headers = {"Content-Type": "application/json", "x-goog-api-key": key, "X-Goog-Api-Client": _api_client()}
+    from agent.host_routing.policy import refuse_unconverted
+
     try:
+        refuse_unconverted("Gemini tier probe", model)
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(f"{base}/models/{model}:generateContent", json=payload, headers=headers)
     except Exception as exc:

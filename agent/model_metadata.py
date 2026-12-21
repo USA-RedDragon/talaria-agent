@@ -639,6 +639,9 @@ def _ollama_served_context(client, server_url: str, bare_model: str, show: dict[
         try:  # a load with no prompt runs nothing; the server picks the window and /api/ps reports it.
             # A large model takes a while to load, so the wait is long: a timeout here would fall to
             # the 4096 default below and refuse a model the server serves at 64K+.
+            from agent.host_routing.policy import refuse_unconverted
+
+            refuse_unconverted("Ollama context probe", bare_model)
             client.post(f"{server_url}/api/generate", json={"model": bare_model, "prompt": "", "stream": False}, timeout=_OLLAMA_LOAD_TIMEOUT_SECONDS)
             served = _ollama_loaded_context(client, server_url, bare_model)
         except Exception:

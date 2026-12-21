@@ -171,8 +171,16 @@ def _probe_anthropic_messages(base_url: str, api_key: Any, *, token_provider: To
     Any 4xx mentioning ``messages``/``model``, or an Anthropic-shaped error body, counts. Never
     completes a real chat.
     """
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_unconverted
+
+    model = "probe"
+    try:
+        refuse_unconverted("Azure Anthropic transport probe", model)
+    except HostRoutingError:
+        return False
     url = f"{_strip_trailing_v1(base_url)}/v1/messages?api-version={_AZURE_ANTHROPIC_API_VERSION}"
-    payload = json.dumps({"model": "probe", "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
+    payload = json.dumps({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
     req = _authed_request(url, api_key, token_provider, method="POST", data=payload)
     req.add_header("anthropic-version", "2023-06-01")
     req.add_header("content-type", "application/json")

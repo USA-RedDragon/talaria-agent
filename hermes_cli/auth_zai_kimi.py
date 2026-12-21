@@ -48,9 +48,12 @@ ZAI_ENDPOINTS = [
 
 def _probe_single_zai_endpoint(api_key: str, endpoint: tuple, timeout: float) -> Optional[dict[str, str]]:
     """Probe one Z.AI endpoint, trying its candidate models in order; None when none succeeds."""
+    from agent.host_routing.policy import refuse_unconverted
+
     ep_id, base_url, probe_models, label = endpoint
     for model in probe_models:
         try:
+            refuse_unconverted("Z.AI endpoint probe", model)
             resp = httpx.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},

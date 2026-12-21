@@ -1199,9 +1199,16 @@ async def _probe_transport_route(client, base_url: str, mode: str, model: str, h
     not serve it (404/405/501), ``""`` otherwise. Any other status — 200, 400 (bad body), 401,
     422, 429 — means the route exists, which is all the check needs to know; a network error or
     timeout (a local server still loading the model) is inconclusive and does not block."""
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_unconverted
+
     route = _TRANSPORT_ROUTES.get(mode)
     if route is None:
         return ""
+    try:
+        refuse_unconverted("custom endpoint transport probe", model)
+    except HostRoutingError as exc:
+        return str(exc)
     if mode == "anthropic_messages":
         payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
         token = headers.get("Authorization", "").removeprefix("Bearer ")
