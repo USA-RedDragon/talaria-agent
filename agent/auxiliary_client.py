@@ -7427,6 +7427,16 @@ def _prepare_aux_request(
         resolved_provider, resolved_model = _route.get("provider") or "auto", _route.get("model")
         resolved_base_url, resolved_api_key = _route.get("base_url"), _route.get("api_key")
         resolved_api_mode = api_mode or _route.get("api_mode") or None
+    if task == "compression" and (resolved_model or model):
+        from agent.conversation_compression import ruled_compression_attempt
+        from agent.host_routing.policy import has_host_rule
+
+        ruled = True
+        try:
+            ruled = has_host_rule(resolved_model, model)
+        finally:
+            if ruled:
+                ruled_compression_attempt(mark=True)
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(

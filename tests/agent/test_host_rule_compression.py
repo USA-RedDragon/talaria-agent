@@ -29,7 +29,8 @@ def test_summary_failure_does_not_replay_history_to_a_different_model(wire, monk
     assert compressor.summary_model == MODEL
 
 
-def test_stalled_ruled_summary_does_not_replay_to_configured_fallback(wire, monkeypatch):
+@pytest.mark.parametrize("stall_before_wire", [False, True])
+def test_stalled_ruled_summary_does_not_replay_to_configured_fallback(wire, monkeypatch, stall_before_wire):
     from agent import auxiliary_client, conversation_compression
     from agent.context_compressor import take_pinned_summary_route
 
@@ -68,6 +69,10 @@ def test_stalled_ruled_summary_does_not_replay_to_configured_fallback(wire, monk
     clients = {}
 
     def cached(provider, model, **kwargs):
+        if stall_before_wire:
+            started.set()
+            release.wait(8)
+            raise RuntimeError("fixture's client resolution stopped")
         return clients[model], model
 
     def timeout_after_dispatch(*args, **kwargs):
@@ -86,8 +91,9 @@ def test_stalled_ruled_summary_does_not_replay_to_configured_fallback(wire, monk
         finally:
             release.set()
             assert finished.wait(8)
-    assert [body["model"] for _, body in captured] == [MODEL]
-    assert captured[0][1]["provider"]["only"] == ["deepinfra"]
+    assert [body["model"] for _, body in captured] == ([] if stall_before_wire else [MODEL])
+    if not stall_before_wire:
+        assert captured[0][1]["provider"]["only"] == ["deepinfra"]
     assert messages is original
 
 @pytest.mark.asyncio
