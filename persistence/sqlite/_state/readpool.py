@@ -34,10 +34,11 @@ logger = logging.getLogger("hermes_state")
 # number of short retries makes the open succeed instead of 500-ing the whole /api/sessions poll (or any
 # other read-only opener). Deliberately NOT attempted on writable opens: a writer owns the transition, so an
 # IOERR there means a real storage/fd problem.
-# 16: a gateway runs dozens of agent lanes that read at once (one measured at ~130 threads and 50+ lanes on a 4 GB
-# state.db); 8 sent its bursts to the locked writer connection. The descriptor-headroom gate below still guards a
+# 48: a gateway runs dozens of agent lanes that read at once, and its session reads run off the event loop in
+# worker threads; 16 filled within minutes of a restart on a 13 GB state.db over network storage (2026-12-21) and
+# sent every further read to the locked writer connection. The descriptor-headroom gate below still guards a
 # small fd limit.
-_READ_POOL_MAX = 16
+_READ_POOL_MAX = 48
 
 # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
 # opens one per profile); three profiles' worth, then readers degrade likewise.
@@ -46,7 +47,7 @@ _READ_POOL_MAX = 16
 # the same shape as the per-instance bug, one level out (#98573). Past it, readers on the (N+1)th file
 # degrade to their writer connection instead of opening descriptors, which is the same trade _READ_POOL_MAX
 # makes and for the same reason: a slow read path is recoverable, a process-wide EMFILE is not.
-_READ_POOL_PROCESS_MAX = 48
+_READ_POOL_PROCESS_MAX = 3 * _READ_POOL_MAX
 
 # Warn past this many store holders on one file in one process (diagnostic:
 # writer connections cannot be rationed the way read connections can).
