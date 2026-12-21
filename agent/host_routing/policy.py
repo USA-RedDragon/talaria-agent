@@ -138,7 +138,9 @@ def legacy_preferences(model: str, agent=None) -> tuple[Mapping, ...]:
     return ({**current, **per_model}, {**frozen, **per_model})
 
 
-def wire_models(kwargs: Mapping) -> tuple:
+def wire_models(kwargs: Mapping | None) -> tuple:
+    if not isinstance(kwargs, Mapping):
+        return ()
     body = kwargs.get("extra_body")
     body = body if isinstance(body, Mapping) else {}
     models = []
