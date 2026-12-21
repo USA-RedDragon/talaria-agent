@@ -238,6 +238,8 @@ def extract(
     """Run one extraction over the user's messages in *messages* not seen before; store and return the kept
     items. Nothing is stored when *cancelled* is set before the model answers."""
     from agent import pinned_rules
+    from agent.host_routing.base import HostRoutingError
+    from agent.host_routing.policy import refuse_legacy_replay
 
     chain = routes(cfg)
     if _mp.fenced():
@@ -269,6 +271,11 @@ def extract(
             reply = ask(route, prompt)
             break
         except Exception as exc:
+            try:
+                refuse_legacy_replay(exc, route.get("model"))
+            except HostRoutingError as blocked:
+                logger.info("Rule extraction stopped: %s", blocked)
+                return []
             logger.info("Rule extraction on route %s failed: %s", route.get("name"), exc)
     if reply is None or (cancelled is not None and cancelled.is_set()):
         return []

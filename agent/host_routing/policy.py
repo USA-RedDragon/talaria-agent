@@ -151,6 +151,13 @@ def refuse_legacy_fallback(*models: str | None) -> None:
         raise NoEligibleHost()
 
 
+def refuse_legacy_replay(exc: Exception, *models: str | None, ruled: bool = False) -> None:
+    if isinstance(exc, HostRoutingError):
+        raise exc
+    if ruled or getattr(exc, "_host_routing_attempted", False) is True or has_host_rule(*models):
+        raise HostRoutingError("The allowed host route failed. No other model or connection was tried.") from exc
+
+
 def refuse_unconverted(surface: str, *models: str | None) -> None:
     if has_host_rule(*models):
         raise HostRuleUnsupported(f"Host rules are not supported on {surface}. No request was sent.")

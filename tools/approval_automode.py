@@ -2428,7 +2428,9 @@ def _chain(exc: BaseException):
 def _unavailable_kind(exc: BaseException) -> str:
     """"pool" (every pool account at its limit), "limit" (429, plan or usage limit), "timeout", "transient"
     (overloaded, 5xx, connection), "queue" (no judge slot free within the queue bound) or "" for any other failure, which is not retried."""
-    if isinstance(exc, (JudgeWindowError, JudgeUnavailable)):
+    from agent.host_routing.base import HostRoutingError
+
+    if isinstance(exc, (JudgeWindowError, JudgeUnavailable, HostRoutingError)):
         return ""
     for link in _chain(exc):
         if type(link).__name__ == "PoolExhausted":
@@ -2485,6 +2487,9 @@ def _complete_or_move(stage: int, system: str, user: str, max_tokens: int) -> st
     try:
         return _complete(stage, system, user, max_tokens)
     except Exception as exc:
+        from agent.host_routing.policy import refuse_legacy_replay
+
+        refuse_legacy_replay(exc, _stage_route(stage).get("model"))
         if _unavailable_kind(exc) != "pool" or approval_judge_route.fall_back_from_pool() is None:
             raise
     return _complete(stage, system, user, max_tokens)
@@ -2567,6 +2572,9 @@ def _judge(stage: int, system: str, user: str, max_tokens: int, down: dict, *,
                 return _local_call(route, system, user, max_tokens)
             return _complete_or_move(route, system, user, max_tokens)
         except Exception as exc:
+            from agent.host_routing.policy import refuse_legacy_replay
+
+            refuse_legacy_replay(exc, _stage_route(route).get("model"))
             kind = _unavailable_kind(exc)
             if not kind:
                 raise

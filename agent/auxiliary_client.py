@@ -7505,6 +7505,10 @@ def _rung(step: _LadderStep, accept: Callable[[aux_errors.Failure], bool], route
     try:
         result = yield step
     except Exception as exc:
+        from agent.host_routing.base import HostRoutingError
+
+        if isinstance(exc, HostRoutingError):
+            raise
         failure = _failure(route, exc, step)
         if accept(failure):
             return None, failure
@@ -8106,7 +8110,9 @@ def _raise_host_rule_failure(req: _PreparedAuxRequest, exc: Exception, was_ruled
     from agent.host_routing.base import HostRoutingError
 
     if was_ruled or isinstance(exc, HostRoutingError) or _aux_has_host_rule(req):
-        raise exc.failure.error if isinstance(exc, _ClassifiedAttempt) else exc
+        error = exc.failure.error if isinstance(exc, _ClassifiedAttempt) else exc
+        error._host_routing_attempted = True
+        raise error
 
 
 def _primary_failure(req: _PreparedAuxRequest, exc: Exception) -> aux_errors.Failure:
