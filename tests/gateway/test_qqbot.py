@@ -286,7 +286,7 @@ class TestResolveSTTConfig:
                 posted.append(kwargs)
                 return httpx.Response(200, json={"text": "hi"}, request=httpx.Request("POST", url))
 
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}, clear=True):
             for stt, expected in (({"apiKey": "k", "provider": "zai"}, 60.0),
                                   ({"apiKey": "k", "provider": "zai", "timeout": "95"}, 95.0)):
                 adapter = self._make_adapter(app_id="a", client_secret="b", stt=stt)
