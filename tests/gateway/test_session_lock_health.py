@@ -374,6 +374,41 @@ async def test_api_run_during_unpublished_claim(api, owner, monkeypatch, operati
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('returned', [False, True])
+async def test_messaging_stop_during_unpublished_claim(tmp_path, monkeypatch, returned):
+    from persistence_assembly import close_stores_under
+    from tests.gateway.test_native_admission_arrival_order import X, _held_owner
+
+    authority, _, capture, admit, route = await _held_owner(tmp_path, monkeypatch)
+    capture.set()
+    try:
+        receipt = await admit(X, 'x0-text')
+        live = authority.sessions[receipt.ref.session_id]
+        entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+        work = asyncio.create_task(authority._claim_next(receipt.ref, live))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            stop = asyncio.create_task(authority.runner._hm_stop_owner_turn(route(X)))
+            await asyncio.wait({stop}, timeout=0.1)
+            if returned:
+                work.cancel()
+        finally:
+            release.set()
+            if returned:
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+            else:
+                claimed, _ = await work
+        await asyncio.wait_for(stop, 3)
+        if returned:
+            assert authority.persistence.admissions.get(admission_id=receipt.admission_id).outcome == 'cancelled'
+        else:
+            assert authority.pending_stops[receipt.ref.session_id] == claimed['generation']
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder

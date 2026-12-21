@@ -738,10 +738,10 @@ class GatewayInboundMixin(
                     pass
             rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         for row in [] if paused else rows:
-            if row.status == 'queued' and row.principal_id.startswith('messaging:'):
-                # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
+            unstarted = row.status == 'started' and authority.executing.get(sid) != row.generation
+            if (row.status == 'queued' or unstarted) and row.principal_id.startswith('messaging:'):
                 with suppress(AuthorityRefusal):
-                    await authority.cancel_queued(actor, ref, row.admission_id)
+                    await authority.cancel_or_claimed(actor, ref, row.admission_id)
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
