@@ -208,6 +208,14 @@ def get_model_info(profile: Optional[str] = None):
         return dict(_EMPTY_MODEL_INFO)
 
 
+@router.get("/api/model/openrouter/balance")
+def get_openrouter_balance(profile: Optional[str] = None):
+    from agent.openrouter_balance import read_balance
+
+    with _config_profile_scope(profile):
+        return JSONResponse(read_balance(), headers={"Cache-Control": "no-store"})
+
+
 @router.get("/api/model/options")
 async def get_model_options(
     profile: Optional[str] = None,

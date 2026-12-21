@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 368
+   "undecided": 369
   },
   "rpc": {
    "authority": 115,
@@ -143,6 +143,7 @@
   {"current_path": "hermes_cli.web_routers.models:get_model_host_rules", "decision": "undecided", "handler": "GET /api/model/host-rules", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_model_info", "decision": "undecided", "handler": "GET /api/model/info", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_moa_models", "decision": "undecided", "handler": "GET /api/model/moa", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.models:get_openrouter_balance", "decision": "undecided", "handler": "GET /api/model/openrouter/balance", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_model_options", "decision": "undecided", "handler": "GET /api/model/options", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.models:get_recommended_default_model", "decision": "undecided", "handler": "GET /api/model/recommended-default", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.transfer:read_dashboard_backup_chunk", "decision": "undecided", "handler": "GET /api/ops/backup/chunk", "kind": "http", "ref": ""},
