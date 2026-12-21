@@ -1,11 +1,12 @@
 import json
 import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from openai import OpenAI
 
-from agent.host_routing.base import HostRuleUnsupported
+from agent.host_routing.base import HostRoutingError, HostRuleUnsupported
 from tests.agent.test_compression_stall_fallback import CHAIN_ENTRY, _make_compressor, _run
 from tests.agent.test_model_host_routing import MODEL, OPENROUTER, _send, _write_rule, wire
 
@@ -88,3 +89,42 @@ def test_stalled_ruled_summary_does_not_replay_to_configured_fallback(wire, monk
     assert [body["model"] for _, body in captured] == [MODEL]
     assert captured[0][1]["provider"]["only"] == ["deepinfra"]
     assert messages is original
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_trajectory_auxiliary_failure_does_not_retry_the_ruled_prompt(wire, monkeypatch, asynchronous):
+    from openai import AsyncOpenAI
+    from agent import auxiliary_client
+    from trajectory_compressor import TrajectoryCompressor
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    compressor = object.__new__(TrajectoryCompressor)
+    compressor.config = SimpleNamespace(max_retries=2)
+    compressor._use_call_llm = True
+    compressor._llm_provider = "openrouter"
+    compressor._summary_prompt = lambda content: content
+    compressor._summary_request = lambda content: (None, {"model": MODEL, "messages": [{"role": "user", "content": content}]})
+    compressor._summary_attempt_failed = lambda _metrics, attempt, _err: 0 if attempt == 0 else None
+
+    def record(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(503, json={"error": {"message": "fixture upstream failure"}})
+
+    transport = httpx.MockTransport(record)
+    metrics = SimpleNamespace(summarization_api_calls=0)
+    try:
+        if asynchronous:
+            async with AsyncOpenAI(api_key="test-key", base_url=OPENROUTER, max_retries=0,
+                                   http_client=httpx.AsyncClient(transport=transport)) as client:
+                monkeypatch.setattr(auxiliary_client, "_get_cached_client", lambda *a, **kw: (client, MODEL))
+                await compressor._generate_summary_async("private trajectory", metrics)
+        else:
+            with OpenAI(api_key="test-key", base_url=OPENROUTER, max_retries=0,
+                        http_client=httpx.Client(transport=transport)) as client:
+                monkeypatch.setattr(auxiliary_client, "_get_cached_client", lambda *a, **kw: (client, MODEL))
+                compressor._generate_summary("private trajectory", metrics)
+    except HostRoutingError:
+        pass
+    assert len(captured) == 1, captured
+    assert captured[0]["provider"]["only"] == ["deepinfra"]
