@@ -345,6 +345,35 @@ async def test_cancel_initial_receipt_keeps_loop_responsive(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['projection', 'stop'])
+async def test_api_run_during_unpublished_claim(api, owner, monkeypatch, operation):
+    from gateway.platforms.api_server_authority_runs import run_projection, stop_run
+    from gateway.session_api_turn import admit_api_turn
+
+    owner.runner._cached_agent_for = lambda route: None
+    _, ref, row = admit_api_turn(api, session_id='api', request_id='run_test', user_message='hello',
+                                 conversation_history=[])
+    live = owner.sessions[ref.session_id]
+    entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+    work = asyncio.create_task(owner._claim_next(ref, live))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        if operation == 'projection':
+            projected = run_projection(api, row['request_id'])
+            assert projected['status'] == 'queued'
+            assert projected['execution_generation'] is None
+        else:
+            stop = asyncio.create_task(stop_run(api, row['request_id']))
+            await asyncio.wait({stop}, timeout=0.1)
+    finally:
+        release.set()
+        claimed, _ = await work
+    if operation == 'stop':
+        assert (await asyncio.wait_for(stop, 3))['status'] == 'stopping'
+        assert owner.pending_stops[ref.session_id] == claimed['generation']
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder

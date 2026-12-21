@@ -61,7 +61,11 @@ def run_admission(adapter, run_id):
     rows = authority_store(authority).admissions.match(principal_id='api', **{column: value})
     if len(rows) > 1:
         raise AuthorityRefusal('admission_conflict')
-    return (authority, asdict(rows[0])) if rows else None
+    if not rows:
+        return None
+    row = asdict(rows[0])
+    live = authority.sessions.get(row['target_session_id'])
+    return authority, authority._visible_claim(live, row) if live is not None else row
 
 
 def run_projection(adapter, run_id):
@@ -146,19 +150,18 @@ async def stop_run(adapter, run_id):
                       frozenset({'session:submit', 'session:control'}), 'api-run:' + run_id)
     if row['status'] == 'queued':
         try:
-            await authority.cancel_queued(actor, ref, row['admission_id'])
+            claimed = await authority.cancel_or_claimed(actor, ref, row['admission_id'])
         except AuthorityRefusal as exc:
-            # The drain claimed the head between the read above and the cancel commit: the run is
-            # executing now, so Stop that exact claim below instead of refusing a live run.
             if exc.reason != 'stale_generation':
                 raise
-            authority, row = run_admission(adapter, run_id)
-        else:
+            return run_projection(adapter, run_id)
+        if claimed is None:
             adapter._stopping_run_ids.add(run_id)
             waiter = authority.waiters.pop(row['admission_id'], None)
             if waiter is not None and not waiter.done():
                 waiter.set_result(None)
             return run_projection(adapter, run_id)
+        row = claimed
     if row['status'] == 'started':
         await authority.interrupt(actor, ref, row['generation'])
         adapter._stopping_run_ids.add(run_id)
