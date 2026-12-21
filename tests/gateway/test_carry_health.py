@@ -35,6 +35,7 @@ async def test_health_during_finished_page_and_live_listing(tmp_path, monkeypatc
         read = getattr(module, name)
         started, release = threading.Event(), threading.Event()
         checking = asyncio.Event()
+        loop = asyncio.get_running_loop()
         controls = authority.sessions[ref.session_id].controls
         background = controls.has_background
 
@@ -44,7 +45,7 @@ async def test_health_during_finished_page_and_live_listing(tmp_path, monkeypatc
             return read(*args, **kwargs)
 
         def check(*args):
-            checking.set()
+            loop.call_soon_threadsafe(checking.set)
             return background(*args)
 
         monkeypatch.setattr(module, name, slow_page)

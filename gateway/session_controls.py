@@ -704,15 +704,16 @@ class AuthorityConnection:
                     'scope': 'stored'}
         from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
         from gateway.session_live_listing import live_entries
+        entries = [entry for entry in await live_entries(self.authority, self.actor)
+                   if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed
+                   and (params.get('include_hidden') or not (entry.row.get('hidden') or entry.row.get('archived')))]
+        running = await asyncio.to_thread(lambda: [entry.handle.execution_state == 'running'
+                                                   or entry.live.controls.has_background() for entry in entries])
         sessions = []
-        for entry in await live_entries(self.authority, self.actor):
-            row = entry.row
-            # The human picker feed (TUI switcher): kanban workers, `--source tool` integrations and
-            # finite one-shot runs are not conversations, as on every other picker. Closed by its last
-            # viewer and idle: main lists it as resumable (the stored feed), not as a live session.
-            if row.get('source') in INTERNAL_LISTING_SOURCES or entry.closed or (
-                    not params.get('include_hidden') and (row.get('hidden') or row.get('archived'))):
+        for entry, is_running in zip(entries, running):
+            if self.authority.retiring or self.authority.sessions.get(entry.session_id) is not entry.live:
                 continue
+            row = entry.row
             sessions.append({'session_id': entry.session_id, 'id': entry.session_id, 'title': row.get('title') or '',
                              'source': row.get('source'), 'started_at': row.get('started_at'),
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
@@ -720,8 +721,7 @@ class AuthorityConnection:
                              'archived': bool(row.get('archived')), 'hidden': bool(row.get('hidden')),
                              # A subagent's approval waits on the session: it is not idle, and a watcher that
                              # follows running sessions must follow it to see the approval.
-                             'running': entry.handle.execution_state == 'running' or entry.live.controls.has_background(
-                                 entry.session_id, entry.handle.execution_generation)})
+                             'running': is_running})
         sessions.sort(key=lambda row: row['started_at'] or 0, reverse=True)
         from gateway.session_picker_fields import live_picker_page
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker,
@@ -911,8 +911,13 @@ class AuthorityConnection:
         if type(sequence) is not int or sequence < 0 or (epoch is not None and not isinstance(epoch, str)):
             raise AuthorityRefusal('invalid_params')
         from gateway.session_server_requests import open_requests
-        stream = self.authority.sessions[ref.session_id].event_stream
-        replay = stream.since(epoch, sequence)
+        live = self.authority.sessions[ref.session_id]
+        stream = live.event_stream
+        replay, requests = await asyncio.to_thread(
+            lambda: (stream.since(epoch, sequence), open_requests(stream, ref.session_id)))
+        if self.authority.sessions.get(ref.session_id) is not live:
+            raise AuthorityRefusal('not_found')
+        self.authority.authorize(self.actor, ref, 'session:read')
         # A read by a viewer holding the session (clarify recovery), or one this connection itself
         # detached (a backgrounded tab's probe), is no reconnect: its next resume is a real open. A
         # read from a connection that never held it cannot be told from a reconnect's, and counts as one.
@@ -921,7 +926,7 @@ class AuthorityConnection:
         if not replay['snapshot_required']:
             self.replay_cursors[ref.session_id] = (
                 replay['replay_epoch'], max((frame['seq'] for frame in replay['events']), default=sequence))
-        return {**replay, 'open_requests': open_requests(stream, ref.session_id)}
+        return {**replay, 'open_requests': requests}
 
     async def submit(self, ref, params):
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):

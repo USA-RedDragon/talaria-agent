@@ -761,6 +761,84 @@ def _distinct_async_event(delegation_id, session_key="agent:main:telegram:dm:123
     return event
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['primary', 'sibling', 'settlement'])
+async def test_async_completion_writer_wait_keeps_loop_responsive(monkeypatch, stage):
+    from tests.gateway.fixtures.loop_health import heartbeat_during, held_lock
+    from tools import async_delegation
+
+    events = [_distinct_async_event('deleg_primary')]
+    if stage == 'sibling':
+        events.append(_distinct_async_event('deleg_sibling'))
+    for event in events:
+        _persist_pending_completion(event)
+    injected, allow_accept = asyncio.Event(), asyncio.Event()
+
+    async def accept(_event):
+        injected.set()
+        if stage == 'settlement':
+            await allow_accept.wait()
+
+    adapter = SimpleNamespace(handle_message=AdmittingHandler(side_effect=accept))
+    runner = _runner(adapter)
+    work = None
+    if stage == 'settlement':
+        work = asyncio.create_task(runner._deliver_async_delegation_group(events))
+        await asyncio.wait_for(injected.wait(), 3)
+    with async_delegation._ledger() as db:
+        async with held_lock(db._bound_store().holder()._lock) as release:
+            if work is None:
+                work = asyncio.create_task(runner._deliver_async_delegation_group(events))
+            else:
+                allow_accept.set()
+            try:
+                await heartbeat_during(work)
+            finally:
+                release.set()
+                assert await work is True
+    adapter.handle_message.assert_awaited_once()
+    assert all(async_delegation.get_durable_delegation(e['delegation_id'])['delivery_state'] == 'delivered'
+               for e in events)
+
+
+@pytest.mark.parametrize('stage', ['primary', 'sibling'])
+@pytest.mark.asyncio
+async def test_cancelled_async_completion_returns_physical_claim(monkeypatch, stage):
+    import threading
+
+    from tests.gateway.fixtures.loop_health import held_lock
+    from tools import async_delegation
+
+    events = [_distinct_async_event('deleg_primary')]
+    if stage == 'sibling':
+        events.append(_distinct_async_event('deleg_sibling'))
+    for event in events:
+        _persist_pending_completion(event)
+    claim_entered = threading.Event()
+    real_claim = async_delegation.claim_completion_delivery
+
+    def claim(*args):
+        claim_entered.set()
+        return real_claim(*args)
+
+    monkeypatch.setattr(async_delegation, 'claim_completion_delivery', claim)
+    adapter = SimpleNamespace(handle_message=AdmittingHandler())
+    runner = _runner(adapter)
+    with async_delegation._ledger() as db:
+        async with held_lock(db._bound_store().holder()._lock) as release:
+            work = asyncio.create_task(runner._deliver_async_delegation_group(events))
+            try:
+                assert await asyncio.to_thread(claim_entered.wait, 3)
+                assert work.cancel()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+    adapter.handle_message.assert_not_awaited()
+    for event in events:
+        assert real_claim(event['delegation_id'], 'next-consumer')
+
+
 def test_same_tick_async_batch_coalesces_into_one_turn_and_acks_all_rows(
     monkeypatch, isolated_registry,
 ):

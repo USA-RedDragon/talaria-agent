@@ -71,7 +71,7 @@ async def test_a_subagent_prompt_stays_listed_and_answerable_after_the_turn_ende
     live = authority.sessions['s']
     # An idle session lists the prompt a subagent waits on, which a turn-bound prompt would not survive.
     assert [p['prompt_id'] for p in live.controls.snapshot('s', None)] == ['sub-1']
-    assert live.controls.has_background('s', generation)
+    assert live.controls.has_background()
 
     # A later turn changes the generation; the answer still reaches the subagent's wait.
     _admission2, generation2 = _run_a_turn(owner, 'second')
@@ -80,7 +80,7 @@ async def test_a_subagent_prompt_stays_listed_and_answerable_after_the_turn_ende
     assert result['status'] == 'resolved'
     assert entry.result == 'once'
     assert entry.event.is_set()
-    assert not live.controls.has_background('s', generation2)
+    assert not live.controls.has_background()
 
 
 @pytest.mark.asyncio

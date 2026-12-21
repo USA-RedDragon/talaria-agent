@@ -9,6 +9,8 @@ turn that was still running. Rows keep ``server._session_live_item``'s shape; ``
 """
 from __future__ import annotations
 
+import asyncio
+
 from persistence.core.errors import AuthorityRefusal
 
 
@@ -18,10 +20,10 @@ def _status(live, handle, pending) -> str:
         sid = handle.ref.session_id
         # A question holds the turn: a shared control (approval) or a viewer request (clarify batch,
         # sudo, secret, vault) still open on the stream.
-        asked = live.controls.snapshot(sid, handle.execution_generation) or open_requests(live.event_stream, sid)
+        asked = live.controls.has_waiting(handle.execution_generation) or open_requests(live.event_stream, sid)
         return 'waiting' if asked else 'working'
     # Admitted, not yet claimed by the drain: the turn exists, its agent has not started.
-    if live.controls.has_background(handle.ref.session_id, handle.execution_generation):
+    if live.controls.has_background():
         return 'waiting'  # a subagent's approval waits on the idle session
     return 'starting' if any(row['status'] == 'queued' for row in pending) else 'idle'
 
@@ -34,17 +36,18 @@ async def active_list(connection, ref, params):
     from gateway.session_live_listing import live_entries
     from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
     current = str(params.get('current_session_id') or '')
+    entries = [entry for entry in await live_entries(connection.authority, connection.actor)
+               if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed]
+    statuses = await asyncio.to_thread(lambda: [_status(e.live, e.handle, e.pending) for e in entries])
     rows = []
-    for entry in await live_entries(connection.authority, connection.actor):
-        row = entry.row
-        # The same population as the live ``session.list`` feed, hidden chats included: a hidden
-        # chat open in a pane still needs its turn's liveness.
-        if row.get('source') in INTERNAL_LISTING_SOURCES or entry.closed:
+    for entry, status in zip(entries, statuses):
+        if connection.authority.retiring or connection.authority.sessions.get(entry.session_id) is not entry.live:
             continue
+        row = entry.row
         sid, started = entry.session_id, float(row.get('started_at') or 0)
         rows.append({'current': sid == current, 'id': sid, 'session_key': sid,
                      'last_active': float(row.get('ended_at') or started), 'started_at': started,
                      'message_count': int(row.get('message_count') or 0),
                      'model': str(row.get('model') or ''), 'preview': '', 'title': row.get('title') or '',
-                     'source': row.get('source'), 'status': _status(entry.live, entry.handle, entry.pending)})
+                     'source': row.get('source'), 'status': status})
     return {'sessions': rows}

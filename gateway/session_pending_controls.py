@@ -63,11 +63,21 @@ class PendingControls:
         with self.events.lock:
             return prompt_id in self.background
 
-    def has_background(self, session_id, generation):
-        """Whether a subagent's approval or question still waits on this session."""
+    def has_background(self):
         with self.events.lock:
-            self.snapshot(session_id, generation)
-            return bool(self.background & self.pending.keys())
+            return any(self._waiting(prompt_id, *self.pending[prompt_id])
+                       for prompt_id in self.background & self.pending.keys())
+
+    def has_waiting(self, generation):
+        with self.events.lock:
+            return any((prompt_id in self.background or prompt['execution_generation'] == generation)
+                       and self._waiting(prompt_id, route, prompt)
+                       for prompt_id, (route, prompt) in self.pending.items())
+
+    def _waiting(self, prompt_id, route, prompt):
+        return prompt_id in self.remote_responders or (
+            not route.event.is_set() if prompt['kind'] == 'clarify' else
+            any(p['request_id'] == prompt_id for p in list_gateway_approvals(route)))
 
     def bind(self, prompt_id, generation):
         """A handed-over prompt (listed by the restart as the session's, ``turn_boundary.show_record``) that the

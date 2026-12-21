@@ -179,6 +179,27 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
     return metadata
 
 
+async def _completion_ledger_io(operation, *args):
+    """Join the physical ledger operation before cancellation can settle or discard its claim."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    cancelled = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if task.cancelled():
+                raise
+            cancelled = exc
+        except Exception:
+            if cancelled is not None:
+                raise cancelled
+            raise
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result
+
+
 class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
 
@@ -1152,14 +1173,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return False
         return True
 
-    async def _preflight_completion_delivery(self, evt: dict) -> _CompletionClaim:
+    async def _preflight_completion_delivery(self, evt: dict, claim: _CompletionClaim) -> _CompletionClaim:
         """Claim the durable row (async delegations) and verify the target before adapter acceptance.
 
         Adapter acceptance is not proof of delivery: the inner resolver can still fail closed inside
         the pipeline after acceptance, falsely acking the durable row. Verifying first gives drops an
         honest durable disposition.
         """
-        claim = self._CompletionClaim()
         evt_type = evt.get("type")
         if evt_type == "async_delegation" and not await self._completion_delivery_ready(evt):
             claim.proceed, claim.early_result = False, False
@@ -1172,7 +1192,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 try:
                     from tools.async_delegation import claim_completion_delivery
                     claim.claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
-                    if not claim_completion_delivery(claim.delegation_id, claim.claim_id):
+                    if not await _completion_ledger_io(claim_completion_delivery, claim.delegation_id, claim.claim_id):
+                        claim.claim_id = ""
                         claim.proceed = False
                         return claim
                 except Exception as exc:
@@ -1200,7 +1221,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     claim.delegation_id or "<legacy>", parent_session_id,
                 )
                 if claim.claim_id:
-                    self._settle_durable_claim("drop", claim.delegation_id, claim.claim_id)
+                    await _completion_ledger_io(self._settle_durable_claim, "drop", claim.delegation_id, claim.claim_id)
+                    claim.claim_id = ""
             else:
                 logger.warning(
                     "Background process %s completion targets "
@@ -1256,7 +1278,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             yield
 
     async def _deliver_completion_notification(
-        self, synth_text: str, evt: dict, *, sibling_claims=(),
+        self, synth_text: str, evt: dict, *, sibling_claims=None,
     ) -> Optional[bool]:
         """Acknowledge one admitted batch, refund refusals, or release failed deliveries.
 
@@ -1271,7 +1293,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 synth_text, evt, sibling_claims=sibling_claims)
 
     async def _deliver_completion_notification_scoped(
-        self, synth_text: str, evt: dict, *, sibling_claims=(),
+        self, synth_text: str, evt: dict, *, sibling_claims=None,
     ) -> Optional[bool]:
         from gateway.session_local_recovery import restore_completion_route
         from gateway.wake import WakeNotAccepted
@@ -1285,7 +1307,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         claim = self._CompletionClaim()
         accepted = identity_claimed = refused = False
         try:
-            claim = await self._preflight_completion_delivery(evt)
+            await self._preflight_completion_delivery(evt, claim)
             if not claim.proceed:
                 return claim.early_result
             if getattr(self, 'session_authority', None) is not None:
@@ -1303,7 +1325,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                        "proven_session_id": claim.proven_session_id}
             # The rows this admission settles: a turn that cannot confirm the owner offers them again.
             completion_ids = [claim.delegation_id] if claim.claim_id else []
-            completion_ids += [sibling["delegation_id"] for sibling, claim_id in sibling_claims if claim_id]
+            completion_ids += [sibling["delegation_id"] for sibling, claim_id in (sibling_claims or ()) if claim_id]
             evt = {**evt, "completion_ids": completion_ids}
             injection_result = await self._inject_watch_notification(synth_text, evt, raise_not_accepted=True)
             if injection_result is not True:
@@ -1324,13 +1346,20 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 with self._completion_delivery_lock:
                     self._completion_deliveries_inflight.discard(identity)
             operation = "complete" if accepted else "defer" if refused or claim.defer else "release"
-            if claim.claim_id:
-                self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
-            for sibling, claim_id in sibling_claims:
-                if claim_id:
-                    self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
             if accepted and sibling_claims:
                 self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
+            siblings = tuple(sibling_claims or ())
+            if sibling_claims is not None:
+                sibling_claims.clear()
+            if claim.claim_id or siblings:
+                await _completion_ledger_io(self._settle_completion_batch, operation, claim, siblings)
+
+    def _settle_completion_batch(self, operation, claim, siblings):
+        if claim.claim_id:
+            self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
+        for event, claim_id in siblings:
+            if claim_id:
+                self._settle_durable_claim(operation, event["delegation_id"], claim_id)
 
     @staticmethod
     def _event_route_key(evt: dict, fields: tuple[str, ...]) -> tuple[str, ...]:
@@ -1567,39 +1596,45 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         primary_evt, primary_text = deliverable[0]
         blocks = [primary_text]
         siblings: list[tuple[dict, str]] = []
-        for evt, synth_text in deliverable[1:]:
-            claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
-            if claim_id is None:
-                # Another consumer owns this row: keep it out of our text so it is never double-injected.
-                continue
-            siblings.append((evt, claim_id))
-            blocks.append(synth_text)
-        if not siblings:
-            return await self._deliver_completion_notification(primary_text, primary_evt)
-        header = (
-            f"[IMPORTANT: {len(blocks)} background subagent delegations "
-            "completed for this session. Treat these results as one "
-            "completion batch and send at most one consolidated user-facing "
-            "response. If a result does not change the current conclusion, absorb it silently.]"
-        )
-        consolidated = "\n\n".join([header, *blocks])
-        if getattr(self, 'session_authority', None) is not None:
-            from gateway.session_automation import producer_identity
-            from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
-            primary_evt = dict(primary_evt, _automation_identities=[
-                producer_identity(self, event) for event in [primary_evt, *(e for e, _ in siblings)]],
-                # One admission carries the whole batch: a failed sibling wakes the parent too, and a
-                # sibling the parent carries on from resumes it under a cron-run primary.
-                **({"_sibling_failed": True} if any(delegation_wakes_parent(e) for e, _ in siblings) else {}),
-                **({"_sibling_resumes": True} if any(completion_resumes_parent(e) for e, _ in siblings) else {}))
-        delivered = await self._deliver_completion_notification(
-            consolidated, primary_evt, sibling_claims=siblings,
-        )
-        if delivered is None:
-            # Primary dropped/owned elsewhere: retry the unadmitted siblings.
-            for evt, _claim_id in siblings:
-                _pr.completion_queue.put(evt)
-        return delivered
+        def claim_siblings():
+            for evt, synth_text in deliverable[1:]:
+                claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
+                if claim_id is not None:
+                    siblings.append((evt, claim_id))
+                    blocks.append(synth_text)
+
+        try:
+            await _completion_ledger_io(claim_siblings)
+            if not siblings:
+                return await self._deliver_completion_notification(primary_text, primary_evt)
+            header = (
+                f"[IMPORTANT: {len(blocks)} background subagent delegations "
+                "completed for this session. Treat these results as one "
+                "completion batch and send at most one consolidated user-facing "
+                "response. If a result does not change the current conclusion, absorb it silently.]"
+            )
+            consolidated = "\n\n".join([header, *blocks])
+            if getattr(self, 'session_authority', None) is not None:
+                from gateway.session_automation import producer_identity
+                from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
+                primary_evt = dict(primary_evt, _automation_identities=[
+                    producer_identity(self, event) for event in [primary_evt, *(e for e, _ in siblings)]],
+                    # One admission carries the whole batch: a failed sibling wakes the parent too, and a
+                    # sibling the parent carries on from resumes it under a cron-run primary.
+                    **({"_sibling_failed": True} if any(delegation_wakes_parent(e) for e, _ in siblings) else {}),
+                    **({"_sibling_resumes": True} if any(completion_resumes_parent(e) for e, _ in siblings) else {}))
+            owned_siblings = tuple(siblings)
+            delivered = await self._deliver_completion_notification(
+                consolidated, primary_evt, sibling_claims=siblings,
+            )
+            if delivered is None:
+                # Primary dropped/owned elsewhere: retry the unadmitted siblings.
+                for evt, _claim_id in owned_siblings:
+                    _pr.completion_queue.put(evt)
+            return delivered
+        finally:
+            if siblings:
+                await _completion_ledger_io(self._settle_completion_batch, "release", self._CompletionClaim(), siblings)
 
     def _restore_secondary_completion_ledgers(self, profile_homes) -> None:
         """Re-queue undelivered async completions from every SECONDARY profile's ledger. The process

@@ -126,7 +126,7 @@ async def test_a_subagents_question_is_a_card_of_the_chat_that_outlives_the_turn
         cg.clear_session(KEY, keep_subagent=True)
         live = owner.authority.sessions["s"]
         assert [p["prompt_id"] for p in live.controls.snapshot("s", None)] == [prompt["prompt_id"]]
-        assert live.controls.has_background("s", generation)
+        assert live.controls.has_background()
         _admission2, generation2 = _run_a_turn(owner, "second")
         assert generation2 != generation
         result = await owner.authority.respond(
