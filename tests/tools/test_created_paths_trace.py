@@ -56,13 +56,20 @@ def _traced(*items, lost=0, more=0, code=0, extra=(), incomplete=False):
                               for i in items] + list(extra)}
 
 
-def _probe(home, command, cwd=None, bound=None):
-    probe = cp.CommandProbe(command, cwd, bash(home), bound)
+def _probe(home, command, cwd=None, bound=None, owners=None):
+    backend = bash(home)
+
+    def run(script):
+        if owners is not None and "stat -c %u" in script:
+            return 0, "1000\n" + "".join(f"{uid}\t{path}\n" for path, uid in owners.items())
+        return backend(script)
+
+    probe = cp.CommandProbe(command, cwd, run, bound)
     probe.before()
     return probe
 
 
-def test_traced_tops_under_the_roots_or_named_are_recorded(home):
+def test_traced_tops_are_recorded_at_any_depth(home):
     cmd = "sudo mkdir -p /opt/thing/x && make"
     result = _traced(
         {"path": f"{home}/.cache/lane", "dir": True, "size": 40},
@@ -71,18 +78,92 @@ def test_traced_tops_under_the_roots_or_named_are_recorded(home):
         {"path": "/srv/work/out.bin"},
         {"path": "/opt/thing", "dir": True, "uid": 0, "sudo": True},
         {"path": f"{home}/.cache/go-build/ab", "dir": True},  # inside a tool's cache: noise
-        {"path": "/var/lib/other/x"},  # neither under a root nor named
+        {"path": "/var/lib/other/x"},
         extra=[{"path": f"{home}/.cache/pattern-only", "dir": True, "size": 4}])  # no source: not trace
-    cp.record_command(Agent(), cmd, result, _probe(home, cmd, bound="/srv/work"))
+    cp.record_command(Agent(), cmd, result, _probe(home, cmd, bound="/srv/work", owners={"/opt/thing": 0}))
     entries = {e["path"]: e for e in cp.load("chat-1")["entries"]}
     assert set(entries) == {f"{home}/.cache/lane", f"{home}/notes.txt", f"{home}/Projects/new-repo",
-                            "/srv/work/out.bin", "/opt/thing"}
+                            "/srv/work/out.bin", "/opt/thing", "/var/lib/other/x"}
     lane = entries[f"{home}/.cache/lane"]
     assert lane["source"] == "trace" and lane["tool"] == "terminal" and lane["exact"] is True
     assert lane["dir"] is True and lane["size"] == 40 and lane["command"] == cmd
     assert lane["uid"] == 1000 and lane["sudo"] is False
     assert entries["/opt/thing"]["uid"] == 0 and entries["/opt/thing"]["sudo"] is True
     assert set(cp.own_paths(Agent())) == set(entries)
+
+
+def test_trace_records_unnamed_deep_worktree(home):
+    parent = home / "spare/relift/lanes"
+    parent.mkdir(parents=True)
+    lane = parent / "new-lane"
+    cmd = "bash create-lane.sh"
+    probe = _probe(home, cmd)
+    lane.mkdir()
+    cp.record_command(Agent(), cmd, _traced({"path": str(lane), "dir": True}), probe)
+    assert [(e["path"], e["source"]) for e in cp.load("chat-1")["entries"]] == [(str(lane), "trace")]
+
+
+@pytest.mark.parametrize("size,want", [(4096, 4096), (-1, 0), ("big", 0), (True, 0), (None, 0)])
+def test_trace_keeps_only_a_valid_size(home, size, want):
+    lane = home / "spare/lanes/sized"
+    lane.parent.mkdir(parents=True)
+    cmd = "bash create-lane.sh"
+    probe = _probe(home, cmd)
+    lane.mkdir()
+    cp.record_command(Agent(), cmd, _traced({"path": str(lane), "dir": True, "size": size}), probe)
+    assert [e["size"] for e in cp.load("chat-1")["entries"]] == [want]
+
+
+@pytest.mark.parametrize("lost", [0, 1])
+def test_trace_excludes_go_build_even_when_named(home, lost):
+    path = home / ".cache/go-build/ab"
+    cmd = f"mkdir {path}"
+    probe = _probe(home, cmd)
+    path.mkdir()
+    cp.record_command(Agent(), cmd, _traced({"path": str(path), "dir": True}, lost=lost), probe)
+    assert cp.own_paths(Agent()) == {}
+
+
+@pytest.mark.parametrize("shown,more", [(500, 1500), (2000, 0)])
+def test_trace_flood_caps_paths_without_claiming_existing_parent(home, monkeypatch, shown, more):
+    parent = home / "Projects/repo"
+    paths = [str(parent / f"file-{n:04d}") for n in range(shown)]
+    agent = Agent(subagent_id="sa-build")
+    cmd = "make"
+    cp.record_command(agent, cmd, _traced(*[{"path": path} for path in paths], more=more),
+                      _probe(home, cmd, bound=str(parent)))
+    assert set(cp.own_paths(agent)) == set(paths[:500])
+    monkeypatch.setattr(cp, "agent_run", lambda a: None)
+    assert json.loads(cp.leftovers_tool("list", agent=agent))["trace_paths_omitted"] == 1500
+    assert json.loads(cp.leftovers_tool("list", agent=Agent(subagent_id="sa-other"))).get(
+        "trace_paths_omitted", 0) == 0
+
+
+@pytest.mark.parametrize("lost", [0, 1])
+def test_trace_excludes_paths_owned_by_other_users(home, lost):
+    candidate = home / ".cache/foreign"
+    cmd = f"mkdir {candidate}"
+    probe = _probe(home, cmd, owners={candidate: 1234})
+    candidate.mkdir()
+    cp.record_command(Agent(), cmd, _traced({"path": str(candidate), "uid": 0, "sudo": True}, lost=lost), probe)
+    assert cp.own_paths(Agent()) == {}
+
+
+def test_trace_excludes_the_cache_root_but_not_a_similar_name(home):
+    cache = home / ".cache/go-build"
+    nearby = home / ".cache/go-build-notes/result"
+    result = _traced({"path": str(cache), "dir": True}, {"path": str(nearby)})
+    cp.record_command(Agent(), "make", result, _probe(home, "make"))
+    assert cp.own_paths(Agent()) == {str(nearby): False}
+
+
+def test_vanished_trace_does_not_claim_a_cache_path(home):
+    scratch = home / ".cache/go-build/temp"
+    cmd = f"mkdir {scratch} && rmdir {scratch}"
+    result = _traced()
+    result["vanished_paths"] = [{"path": str(scratch), "uid": 1000, "source": "trace"}]
+    cp.record_command(Agent(), cmd, result, _probe(home, cmd))
+    assert cp.own_paths(Agent()) == {}
 
 
 def test_a_trace_replaces_the_pattern_probe(home):
@@ -132,8 +213,7 @@ def test_a_malformed_trace_item_is_skipped(home):
                      {"path": f"{home}/.cache/s", "sudo": "yes", "uid": "0"})
     cp.record_command(Agent(), "make", result, _probe(home, "make"))
     entries = {e["path"]: e for e in cp.load("chat-1")["entries"]}
-    assert set(entries) == {f"{home}/.cache/ok", f"{home}/.cache/s"}
-    assert entries[f"{home}/.cache/s"]["sudo"] is False and entries[f"{home}/.cache/s"]["uid"] == -1
+    assert set(entries) == {f"{home}/.cache/ok"}
 
 
 def test_trace_entries_survive_a_reload(home):
@@ -153,7 +233,7 @@ def test_a_root_owned_trace_is_not_deleted_by_the_tool(home, monkeypatch):
     zero.mkdir()
     cp.record_command(agent, "sudo make", _traced({"path": str(root_dir), "dir": True, "uid": 0, "sudo": True},
                                                   {"path": str(zero), "dir": True, "uid": 0}),
-                      _probe(home, "sudo make"))
+                      _probe(home, "sudo make", owners={root_dir: 0}))
     out = cp.delete(agent, [str(root_dir), str(zero)])
     assert out["deleted"] == [] and set(out["refused"]) == {str(root_dir), str(zero)}
     for p in (root_dir, zero):
@@ -205,7 +285,7 @@ def test_deleting_an_own_traced_path_needs_no_card(judge, home, monkeypatch):
     traced = home / ".cache" / "rootbuild"
     written = home / ".cache" / "written"
     cp.record_command(root, "sudo make", _traced({"path": str(traced), "dir": True, "uid": 0, "sudo": True}),
-                      _probe(home, "sudo make"))
+                      _probe(home, "sudo make", owners={traced: 0}))
     cp.record(root, [{"path": str(written), "dir": True}], "write_file")
     for command in (f"rm -rf -- {traced}", f"sudo rm -rf -- {traced}", f"sudo -n rm -rf {traced}/sub",
                     f"sudo rm -rf -- {traced} {traced}/a"):

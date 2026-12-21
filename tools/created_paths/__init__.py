@@ -6,10 +6,12 @@ exist before:
 * the file tools (``write_file``, ``patch``): the top-most folder or file a write created, probed before it ran;
 * a trace (source ``trace``, the strongest): a Talaria device with the talaria-fstrack helper traces the files
   the command's own processes created and puts the top-most ones in the result (``result["trace"]`` and the
-  ``created_paths`` items with source ``trace``). A traced path is recorded when its parent is $HOME, ~/.cache,
-  ~/Projects or the chat's folder, or when the command's words name it or a path inside it; deeper ones are
-  tools' caches. It keeps its ``uid`` and ``sudo`` (root-owned: the ``leftovers`` tool never deletes it, the
-  agent runs ``sudo rm -rf -- <path>`` itself, with no approval card);
+  ``created_paths`` items with source ``trace``). A traced top-most path is recorded at any depth, regardless of
+  the command's words, if owned by the device user or root and not at or inside an explicit shared cache, package
+  store or temp root. The device folds descendants only under paths the command also created and sends at most
+  500 tops in device order; this store also caps each report at 500 and never claims a pre-existing parent.
+  For foreground traces, ``leftovers list`` reports tops omitted by either cap as a lane count, not as a path.
+  Entries keep their creator ``uid`` and ``sudo``; the tool never deletes paths marked as needing root;
 * known command patterns (``mkdir``, ``git worktree add``, ``-o``/``--output``, ``>`` redirects, ``mktemp``,
   ``docker volume create``), only for a command that was not traced (or whose trace lost events): a path the
   command's own words name, absent before it ran and present after it succeeded. Only ``mkdir -p`` and ``git
@@ -302,11 +304,12 @@ _FILE_TOOLS = ("write_file", "patch")
 SOURCES = ("file_tool", "command", "trace")
 
 
-def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", source: str = "") -> list[dict]:
+def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", source: str = "", *,
+           trace_paths_omitted: int = 0) -> list[dict]:
     """Add the paths in ``items`` (``{"path", "dir", "size", "exact"}``, and ``uid`` and ``sudo`` for a trace) as
     created by ``agent``. A path the chat already holds keeps its first creator; one recorded as gone is recorded
     again. Returns the new entries. Only the file tools and ``record_command`` call it, each with its own
-    evidence; ``source`` is ``trace`` for a traced path."""
+    evidence; ``source`` is ``trace`` for a traced path. A trace cap adds only a lane count, not a path."""
     key = chat_key(agent)
     if not key:
         return []
@@ -355,13 +358,16 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 del index[p]
             index[path] = entry
             added.append(entry)
-        if not added:
+        if not added and not trace_paths_omitted:
             return []
         if by != key:
             data["tree"][by] = _parent_id(agent) or key
             name = task_name(agent)
             if name:
                 data.setdefault("names", {})[by] = name
+        if trace_paths_omitted:
+            omitted = data.setdefault("trace_paths_omitted", {})
+            omitted[by] = omitted.get(by, 0) + trace_paths_omitted
         entries = list(index.values())
         if len(entries) > MAX_ENTRIES:
             entries.sort(key=lambda e: (not e.get("exists", True), -float(e.get("time") or 0)))
@@ -1206,18 +1212,42 @@ class CommandProbe:
 
 
 MAX_TRACE_ITEMS = 500
+_TRACE_CACHE_DIRS = (
+    ".cache/go-build", "go/pkg/mod", ".cargo/registry", ".cargo/git", ".rustup", ".npm", ".cache/pip",
+    ".cache/uv", ".cache/pnpm", ".local/share/pnpm", ".cache/ccache", ".cache/zig", ".cache/tinygo",
+    ".gradle/caches", ".m2/repository", ".cache/mozilla", ".config/talaria/tmp",
+)
+_TRACE_TEMP_ROOTS = ("/tmp", "/var/tmp")  # no-tmp: ok — shared roots excluded from tracking
 
 
-def _trace_roots(home: str, bound: Optional[str]) -> set[str]:
-    """The folders whose new children a trace records without the command naming them."""
-    roots: set[str] = set()
-    home = posixpath.normpath(home) if home and posixpath.isabs(home) else ""
-    if home:
-        roots |= {home, posixpath.join(home, ".cache"), posixpath.join(home, "Projects")}
-    bound = posixpath.normpath(bound) if bound and posixpath.isabs(bound) else ""
-    if bound and bound not in _PROTECTED and bound != home and not (home and _within(home, bound)):
-        roots.add(bound)
-    return roots
+def _trace_excluded(path: str, home: str) -> bool:
+    path = posixpath.normpath(path)
+    return any(_within(path, root) for root in _TRACE_TEMP_ROOTS) or (
+        bool(home) and any(_within(path, posixpath.join(home, d)) for d in _TRACE_CACHE_DIRS)
+    )
+
+
+def _trace_allowed_owners(run: Run, paths: list[str]) -> set[str]:
+    """Check ambiguous sudo paths on the device. Its trace UID is the creator, not the current owner."""
+    allowed = set()
+    limit = 20
+    for offset in range(0, len(paths), limit):
+        batch = paths[offset:offset + limit]
+        script = ("id -u || exit; for p in " + " ".join(_q(p) for p in batch) + "; do "
+                  'uid=$(stat -c %u -- "$p" 2>/dev/null) && printf \'%s\\t%s\\n\' "$uid" "$p"; done; true')
+        try:
+            code, out = run(script)
+        except Exception:
+            logger.debug("created paths: trace ownership probe failed", exc_info=True)
+            break
+        device_uid, _, rows = out.partition("\n")
+        if code != 0 or not device_uid.isascii() or not device_uid.isdecimal():
+            break
+        for row in rows.split("\n"):
+            uid, _, path = row.partition("\t")
+            if uid in ("0", device_uid) and path in batch:
+                allowed.add(path)
+    return allowed
 
 
 def _word_paths(command: str, cwd: Optional[str]) -> list[tuple[str, str]]:
@@ -1235,28 +1265,26 @@ def _word_paths(command: str, cwd: Optional[str]) -> list[tuple[str, str]]:
 
 
 def traced_items(result: dict, probe: CommandProbe) -> list[dict]:
-    """The traced top-most paths of ``result`` worth recording: the parent is $HOME, ~/.cache, ~/Projects or the
-    chat's folder, or the command's own words name the path or a path inside it. Anything deeper that nothing
-    names (a file in a tool's cache) is left out."""
+    """Accept the device's created tops without turning existing parents into owned paths."""
     raw = result.get("created_paths")
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or not raw:
         return []
     home = probe.home or _home(probe.run)
-    roots = _trace_roots(home, probe.bound)
-    named = [p if kind == "abs" else (posixpath.join(home, p) if home else "")
-             for kind, p in probe.cands["paths"] + _word_paths(probe.command, probe.cwd)]
-    named = [p for p in named if p]
+    if not home:
+        return []
+    home = posixpath.normpath(home)
     out = []
     for item in raw[:MAX_TRACE_ITEMS]:
         if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
             continue
         path = posixpath.normpath(item["path"])
-        if posixpath.dirname(path) in roots or any(_within(n, path) for n in named):
-            size = item.get("size")
-            out.append({"path": path, "dir": item.get("dir") is True, "exact": True,
-                        "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
-                        "uid": _trace_uid(item.get("uid")), "sudo": item.get("sudo") is True})
-    return out
+        uid, sudo = _trace_uid(item.get("uid")), item.get("sudo", False)
+        if uid < 0 or not isinstance(sudo, bool) or _within(home, path) or _trace_excluded(path, home):
+            continue
+        out.append({"path": path, "dir": item.get("dir") is True, "exact": True,
+                    "size": item.get("size"), "uid": uid, "sudo": sudo})
+    allowed = _trace_allowed_owners(probe.run, [item["path"] for item in out if item["sudo"]])
+    return [item for item in out if not item["sudo"] or item["path"] in allowed]
 
 
 def vanished_items(result: dict, probe: CommandProbe) -> list[dict]:
@@ -1264,18 +1292,20 @@ def vanished_items(result: dict, probe: CommandProbe) -> list[dict]:
     worth recording: only those the command's words name, or a folder above one. A temporary file a tool makes and
     removes by itself is not a path the chat will ever delete."""
     raw = result.get("vanished_paths")
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or not raw:
         return []
     home = probe.home or _home(probe.run)
-    named = [p if kind == "abs" else (posixpath.join(home, p) if home else "")
+    if not home:
+        return []
+    home = posixpath.normpath(home)
+    named = [p if kind == "abs" else posixpath.join(home, p)
              for kind, p in probe.cands["paths"] + _word_paths(probe.command, probe.cwd)]
-    named = [p for p in named if p]
     out = []
     for item in raw[:MAX_TRACE_ITEMS]:
         if not isinstance(item, dict) or item.get("source") != "trace" or not _valid_path(item.get("path")):
             continue
         path = posixpath.normpath(item["path"])
-        if any(_within(n, path) for n in named):
+        if not _trace_excluded(path, home) and any(_within(n, path) for n in named):
             out.append({"path": path, "dir": False, "exact": True, "size": 0, "gone": True,
                         "uid": _trace_uid(item.get("uid")), "sudo": False})
     return out
@@ -1290,6 +1320,22 @@ def record_vanished(agent: Any, command: str, result: dict, probe: Optional[Comm
         record(agent, found, "terminal", command, source="trace")
 
 
+def _trace_overflow(trace: dict, raw: Any) -> int:
+    more = trace.get("more")
+    return (more if type(more) is int and more > 0 else 0) + (
+        max(0, len(raw) - MAX_TRACE_ITEMS) if isinstance(raw, list) else 0
+    )
+
+
+def _untraced_fallback(items: list[dict], raw: Any, home: str) -> list[dict]:
+    """An incomplete trace permits fallback for missing paths, not for ones the trace already reported."""
+    seen = {posixpath.normpath(item["path"]) for item in raw[:MAX_TRACE_ITEMS]
+            if isinstance(item, dict) and item.get("source") == "trace" and _valid_path(item.get("path"))
+            } if isinstance(raw, list) else set()
+    return [item for item in items if not _trace_excluded(item["path"], home)
+            and not any(_within(item["path"], path) or _within(path, item["path"]) for path in seen)]
+
+
 def record_command(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
     """After a foreground terminal command: what a trace of it, or else its own words, proved it created. With a
     trace (``result["trace"]``) only its items count, even for a command that failed; the command patterns are
@@ -1300,10 +1346,12 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
     if probe.home:
         remember_home(chat_key(agent), probe.home)
     trace = result.get("trace")
+    raw = result.get("created_paths")
     if isinstance(trace, dict):
         found = traced_items(result, probe)
-        if found:
-            record(agent, found, "terminal", command, source="trace")
+        omitted = _trace_overflow(trace, raw)
+        if found or omitted:
+            record(agent, found, "terminal", command, source="trace", trace_paths_omitted=omitted)
         record_vanished(agent, command, result, probe)
         lost = trace.get("lost")
         if trace.get("incomplete") is not True and not (isinstance(lost, int) and not isinstance(lost, bool)
@@ -1315,6 +1363,8 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
     items = probe.after(result)
     volumes = [i for i in items if i["path"].startswith(VOLUME_PREFIX)]
     items = [i for i in items if not i["path"].startswith(VOLUME_PREFIX)]
+    if isinstance(trace, dict):
+        items = _untraced_fallback(items, raw, probe.home)
     if items:
         record(agent, items, "terminal", command)
     if volumes:
@@ -1667,7 +1717,11 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
                          "creator": "this chat" if i["by"] == key else i["by"],
                          "note": f"{i['label']}: delete it to free space; the folder, its source and commits stay"})
         rows.sort(key=lambda r: -(r.get("size") or 0))
-        return json.dumps({"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}, ensure_ascii=False)
+        omitted = sum(n for by, n in (data.get("trace_paths_omitted") or {}).items() if in_lane(data, {"by": by}, me))
+        result = {"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}
+        if omitted:
+            result["trace_paths_omitted"] = omitted
+        return json.dumps(result, ensure_ascii=False)
     if action == "delete":
         if not isinstance(paths, list) or not paths:
             return json.dumps({"ok": False, "error": "paths is required"})
