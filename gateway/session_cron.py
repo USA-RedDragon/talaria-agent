@@ -257,11 +257,20 @@ async def operation(authority, name, params, actor=None):
     authority.authorize(actor, ref, 'session:submit')
     # The firer polls this every <= 2 s per running job: one worker hop reads the row (and a terminal
     # row's saved result), so slow storage delays the poll, never the owner loop.
-    row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],
-                                         name == 'status')
+    live = authority.sessions[ref.session_id]
+    while True:
+        returned = live.returned_claims
+        row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],
+                                             name == 'status')
+        require_serving(authority)
+        if authority.sessions.get(ref.session_id) is not live:
+            raise AuthorityRefusal('not_found')
+        if live.returned_claims == returned:
+            break
     from gateway.owner_identity import same_owner
     if row is None or row['target_session_id'] != ref.session_id or not same_owner(row['principal_id'], actor.subject):
         raise AuthorityRefusal('permission_denied')
+    row = authority._visible_claim(live, row)
     if name == 'cancel':
         if row['status'] == 'queued':
             row = await authority.cancel_or_claimed(actor, ref, row['admission_id']) or {'status': 'terminal'}

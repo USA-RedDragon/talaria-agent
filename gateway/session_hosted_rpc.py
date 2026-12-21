@@ -118,8 +118,9 @@ class HostedRoomAuthorityRPC:
     def _rows(self):
         self.authority.authorize(self.principal, self.ref, 'session:read')
         from gateway.session_authority import admission_row
-        rows = [admission_row(row) for row in authority_persistence(self.authority).admissions.list(
-            session_id=self.ref.session_id, pending_only=False)]
+        live = self.authority.sessions[self.ref.session_id]
+        rows = [self.authority._visible_claim(live, admission_row(row)) for row in
+                authority_persistence(self.authority).admissions.list(session_id=self.ref.session_id, pending_only=False)]
         result = []
         for row in rows:
             if not same_owner(row['principal_id'], self.principal.subject) or not row['request_id'].startswith('hosted:'):

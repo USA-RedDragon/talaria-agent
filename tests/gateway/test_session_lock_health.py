@@ -408,6 +408,56 @@ async def test_messaging_stop_during_unpublished_claim(tmp_path, monkeypatch, re
         close_stores_under(authority.persistence.scope.profile_dir)
 
 
+def test_hosted_status_during_unpublished_claim(hosted_owner, monkeypatch):
+    from gateway.session_authority import admission_row
+    from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+    from persistence.gateway.hosted_rooms import HostedTaskIdentity
+
+    authority, loop, principal, _ = hosted_owner
+    rpc = HostedRoomAuthorityRPC(authority, loop, room_id='room', member_id='member', profile='default',
+                                 principal=principal, authorize=lambda *args: True)
+    coords = dict(profile='default', source='bot_room')
+    sid = rpc.create(**coords, title='Group: room')['session_id']
+    rpc.submit(**coords, session_id=sid, prompt='input', task=HostedTaskIdentity('room', 'task', 'thread', 'turn'),
+               execution_generation=1, on_terminal=lambda receipt: None)
+    live = authority.sessions[sid]
+    row, = authority.persistence.admissions.list(session_id=sid)
+    entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+    work = asyncio.run_coroutine_threadsafe(
+        authority._claim_and_stamp(rpc.ref, live, admission_row(row), authority.persistence), loop)
+    try:
+        assert entered.wait(3)
+        assert rpc.info(**coords, session_id=sid)['status'] == 'queued'
+    finally:
+        release.set()
+        work.result(5)
+
+
+@pytest.mark.asyncio
+async def test_cron_status_during_unpublished_claim(owner, monkeypatch):
+    from types import SimpleNamespace
+
+    from gateway import session_cron
+    from gateway.session_authority import LiveSession
+    from gateway.session_contract import SessionRef
+    from tests.fixtures.storage_seed import seed_session
+
+    seed_session(owner.persistence, 's', 'cron')
+    ref = SessionRef(owner.profile_id, 's')
+    live = owner.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='cron-owner'), 'route')
+    row, _ = owner.persistence.admissions.admit(epoch=owner.epoch, principal_id=session_cron.CRON_PRINCIPAL_ID,
+                                                session_id='s', request_id='cron:job:fire', payload={'text': ''})
+    entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+    work = asyncio.create_task(owner._claim_next(ref, live))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        status = await session_cron.operation(owner, 'status', {'session_id': 's', 'admission_id': row.admission_id})
+        assert status['status'] == 'queued'
+    finally:
+        release.set()
+        await work
+
+
 @pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
