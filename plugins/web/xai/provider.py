@@ -135,12 +135,18 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
                 logger.warning("xAI web search OAuth refresh after 401 failed: %s", refresh_exc)
                 return ""
 
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import refuse_unconverted, wire_models
+
         resp = None
         for attempt in range(2):
             try:
+                refuse_unconverted("xAI web search Responses", *wire_models(payload))
                 resp = httpx.post(f"{base_url}/responses", headers=headers, json=payload, timeout=timeout)
                 resp.raise_for_status()
                 break
+            except HostRoutingError as exc:
+                return None, _fail(str(exc))
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code if exc.response is not None else 0
                 if status == 401 and attempt == 0 and is_oauth_path:

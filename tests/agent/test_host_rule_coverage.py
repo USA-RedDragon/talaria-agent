@@ -306,3 +306,17 @@ def test_live_webrtc_session_cannot_send_history_to_an_unconverted_model(wire, m
     except HostRoutingError:
         pass
     assert captured == []
+
+
+def test_xai_web_provider_refuses_before_sending_a_ruled_search_query(wire, monkeypatch):
+    from plugins.web.xai import provider
+
+    store, captured, transport = wire
+    _write_rule(store, "deepinfra")
+    monkeypatch.setattr(provider, "resolve_xai_http_credentials", lambda: {"api_key": "test-key"})
+    monkeypatch.setattr(provider, "_load_xai_web_config", lambda: {"model": MODEL})
+    with httpx.Client(transport=transport) as client:
+        monkeypatch.setattr(httpx, "post", client.post)
+        result = provider.XAIWebSearchProvider().search("private search")
+    assert captured == []
+    assert "No request was sent" in result["error"]
