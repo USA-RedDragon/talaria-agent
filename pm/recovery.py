@@ -69,6 +69,22 @@ def repair_dependencies(project_root: Path) -> None:
     collect_superseded_generations(project_root)
 
 
+def ensure_venv_interpreter(project_root: Path) -> None:
+    """Rebuild a recorded generation whose interpreter is gone, if any."""
+    from hermes_cli.venv_sync import collect_superseded_generations
+    from pm.client import sync_venv
+    from pm.environments import recorded_venv, venv_interpreter_available, venv_python
+
+    environment = recorded_venv(project_root)
+    if environment is None or venv_interpreter_available(environment):
+        return
+    sync_venv(explicit=True, project_root=project_root)
+    rebuilt = recorded_venv(project_root)
+    if rebuilt is None or not venv_interpreter_available(rebuilt):
+        raise InstallError("venv", f"dependency environment interpreter is missing: {venv_python(rebuilt or environment)}")
+    collect_superseded_generations(project_root)
+
+
 def _baseline_gaps(root: Path) -> list[str]:
     """Extras the store's shipped selection carries that the recorded selection lacks.
 

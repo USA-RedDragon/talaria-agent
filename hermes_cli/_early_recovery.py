@@ -1358,14 +1358,24 @@ def _pytest_owns_live_checkout(root: Path) -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ and root == Path(__file__).resolve().parent.parent
 
 
+def _missing_interpreter(root: Path) -> bool:
+    from pm.environments import recorded_venv, venv_interpreter_available
+
+    try:
+        environment = recorded_venv(root)
+    except RuntimeError:
+        return False
+    return environment is not None and not venv_interpreter_available(environment)
+
+
 def _missing_environment(root: Path) -> bool:
-    """True when PM recorded an environment whose site-packages is gone."""
+    """True when the recorded dependency environment cannot boot."""
     from pm.environments import runtime_facts_path, selected_venv, site_packages
 
     if not runtime_facts_path(root).is_file():
         return False
     try:
-        return not site_packages(selected_venv(root)).is_dir()
+        return not site_packages(selected_venv(root)).is_dir() or _missing_interpreter(root)
     except RuntimeError:
         return True  # PM validates the recorded state before rebuilding.
 
@@ -1429,10 +1439,22 @@ def recover_if_needed(project_root: Path | None = None, argv: list[str] | None =
         if not explicit and any(_read_marker_attempts(marker) >= _EARLY_CORE_INSTALL_MAX_ATTEMPTS for marker in markers):
             print("hermes: automatic dependency repair retry limit reached; run `hermes pm repair`", file=sys.stderr)
             return False
-        from pm.recovery import repair_dependencies
-
         print("hermes: repairing the recorded dependency environment...", file=sys.stderr)
-        repair_dependencies(root)
+        if not explicit and _missing_interpreter(root):
+            from hermes_cli.steward import sealed_steward
+
+            if sealed_steward(root) == "docker":
+                from hermes_cli.venv_sync import refresh_docker_selection
+
+                refresh_docker_selection(root)
+            else:
+                from pm.recovery import ensure_venv_interpreter
+
+                ensure_venv_interpreter(root)
+        else:
+            from pm.recovery import repair_dependencies
+
+            repair_dependencies(root)
         for marker in markers:
             marker.unlink(missing_ok=True)
         _UPDATE_RETRY_RECOVERED = args[:1] == ["update"]

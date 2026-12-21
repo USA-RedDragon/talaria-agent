@@ -326,7 +326,7 @@ def selected_venv(project_root: Path) -> Path:
     ``flush_before_selecting``, so the ``pyvenv.cfg`` probe below is a sanity
     check against a vanished tree, not the durability guarantee.
     """
-    return _recorded_venv(project_root) or base_venv(project_root)
+    return recorded_venv(project_root) or base_venv(project_root)
 
 
 def committed_venv(project_root: Path) -> Path | None:
@@ -337,10 +337,11 @@ def committed_venv(project_root: Path) -> Path | None:
     Python mixes ABIs (compiled modules vanish). PM never deletes it: ``legacy_selection`` reads its
     site-packages again whenever this install has no dependency facts.
     """
-    return _recorded_venv(project_root) or payload_venv(project_root)
+    return recorded_venv(project_root) or payload_venv(project_root)
 
 
-def _recorded_venv(project_root: Path) -> Path | None:
+def recorded_venv(project_root: Path) -> Path | None:
+    """Read the selected writable generation, excluding any bundled environment."""
     if named_install_state_dir() is not None:
         # A named state folder selects nothing: its process keeps the interpreter its launcher chose,
         # whatever is written into the folder afterwards.
@@ -383,9 +384,31 @@ def venv_python(venv: Path, *, windows: bool | None = None) -> Path:
     return bin_dir / ("python.exe" if bin_dir.name == "Scripts" else "python")
 
 
+def venv_interpreter_available(venv: Path) -> bool:
+    """Check the interpreter of a writable generation without running it."""
+    if not venv_python(venv).is_file():
+        return False
+    if os.name == "nt":
+        try:
+            lines = (venv / "pyvenv.cfg").read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            return False
+        for line in lines:
+            key, _, value = line.partition("=")
+            if key.strip().lower() == "home" and value.strip():
+                return (Path(value.strip()) / "python.exe").is_file()
+    return True
+
+
 def project_python(project_root: Path) -> Path:
-    """The interpreter of the committed dependency environment for *project_root*."""
-    return venv_python(selected_venv(project_root))
+    """Select the project's interpreter, rebuilding a broken committed generation."""
+    environment = selected_venv(project_root)
+    if not venv_interpreter_available(environment):
+        from pm.recovery import ensure_venv_interpreter
+
+        ensure_venv_interpreter(project_root)
+        environment = selected_venv(project_root)
+    return venv_python(environment)
 
 
 def _payload_store_python(root: Path) -> Path | None:

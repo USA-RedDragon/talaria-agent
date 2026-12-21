@@ -53,7 +53,7 @@ def test_refused_or_already_paused_install_does_not_acquire_runtime(client, monk
 
 
 def _current_environment(tmp_path, monkeypatch, members):
-    from pm.environments import install_state_dir
+    from pm.environments import install_state_dir, venv_python
     from pm.lock import Facts
     from pm.packages import Venv
 
@@ -62,8 +62,10 @@ def _current_environment(tmp_path, monkeypatch, members):
     (repo / "uv.lock").write_text("version = 1\n")
     monkeypatch.setattr(paths, "repo_root", lambda: repo)
     environment = install_state_dir(repo) / "environments" / "existing" / "venv"
-    environment.mkdir(parents=True)
-    (environment / "pyvenv.cfg").write_text("home = test\n")
+    python = venv_python(environment)
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (environment / "pyvenv.cfg").touch()
     Facts(paths.runtime_facts_path()).record_state(
         "venv", Venv().expected_stamp([], plugin_dirs=members), [], environment=environment,
     )

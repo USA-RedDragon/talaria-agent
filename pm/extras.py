@@ -559,13 +559,13 @@ def committed_generation_extras(project_root: Path) -> list[str]:
     it publishes. Read from site-packages, never imported; umbrellas, declined and gated-off extras
     are never carried, as in ``legacy_selection``.
     """
-    from pm.environments import _recorded_venv, runtime_facts_path, site_packages
+    from pm.environments import recorded_venv, runtime_facts_path, site_packages
     from pm.lock import Facts
 
     root = Path(project_root)
     try:
         fact = Facts(runtime_facts_path(root)).get("venv") or {}
-        venv = _recorded_venv(root)  # the generation PM committed; a sealed payload carries its own record
+        venv = recorded_venv(root)  # the generation PM committed; a sealed payload carries its own record
     except (RuntimeError, ValueError, OSError):
         return []
     if venv is None or not isinstance(fact.get("extras"), list):

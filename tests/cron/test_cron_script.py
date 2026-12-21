@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from tests.pm._fixtures import python_upgrade as python_upgrade  # noqa: PLC0414
 
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -435,6 +436,61 @@ class TestRunJobScript:
         assert success is True
         assert "backup done 🎉 日次" == output
 
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.usefixtures("cron_env")
+def test_cron_script_rebuilds_after_interpreter_upgrade(python_upgrade, monkeypatch):
+    from cron.scheduler_script import _run_job_script
+    from pm.environments import selected_venv, venv_python
+
+    root, previous, deploy = python_upgrade
+    monkeypatch.setattr("cron.scheduler_script.project_root_str", lambda: str(root))
+    script = Path(os.environ["HERMES_HOME"]) / "scripts" / "probe.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import upgrade_probe; print(upgrade_probe.ENTRY)\n", encoding="utf-8")
+    assert _run_job_script("probe.py") == (True, "python-A")
+
+    current_python = deploy("python-B")
+    assert not venv_python(previous).exists()
+    assert _run_job_script("probe.py") == (True, "python-B")
+    assert selected_venv(root) != previous
+    assert venv_python(selected_venv(root)).readlink() == current_python
+
+
+@pytest.mark.platforms("posix")
+def test_external_worker_pins_rebuilt_dependency_generation(python_upgrade):
+    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
+    from pm.environments import selected_venv, site_packages, venv_python
+
+    root, previous, deploy = python_upgrade
+    current_python = deploy("python-B")
+    assert not venv_python(previous).exists()
+
+    paths = pin_hermes_tree_on_pythonpath({}, root)["PYTHONPATH"].split(os.pathsep)
+    selected = selected_venv(root)
+    assert paths == [str(root), str(site_packages(selected))]
+    assert selected != previous
+    assert venv_python(selected).readlink() == current_python
+
+
+@pytest.mark.platforms("posix")
+def test_external_worker_repairs_before_activating_its_generation(python_upgrade, monkeypatch):
+    from cron.worker_bootstrap import WORKER_MARKER, worker_bootstrap
+    from pm.environments import selected_venv, venv_python
+
+    root, previous, deploy = python_upgrade
+    current_python = deploy("python-B")
+    assert not venv_python(previous).exists()
+    monkeypatch.setenv(WORKER_MARKER, "1")
+    monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(root))
+    activations = []
+    monkeypatch.setattr("pm.environments.activate_dependencies", lambda root: activations.append(selected_venv(root)))
+
+    worker_bootstrap()
+    assert len(activations) == 1
+    assert activations[0] != previous
+    assert venv_python(activations[0]).readlink() == current_python
 
 
 class TestBuildJobPromptWithScript:

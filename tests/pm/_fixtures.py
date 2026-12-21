@@ -189,6 +189,74 @@ def worker_toolchain(client, monkeypatch, isolated_python, injection=""):
 
 
 @pytest.fixture
+def python_upgrade(tmp_path, monkeypatch):
+    from pm import paths
+    from pm.environments import selected_venv, site_packages, venv_python
+    from pm.lock import Facts, Lockfile
+    from pm import sync_venv
+
+    root = tmp_path / "image"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname="python-upgrade"\nversion="1"\nrequires-python=">=3.11"\n'
+        '[project.optional-dependencies]\nprobe=[]\n[tool.uv]\npackage=false\n', encoding="utf-8",
+    )
+    (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    store = root / "tools"
+    store.mkdir()
+    (root / "install-stamp.json").write_text(json.dumps({
+        "distribution": "docker", "updateMechanism": "external", "runtimeDir": str(store),
+    }), encoding="utf-8")
+    monkeypatch.setattr(paths, "repo_root", lambda: root)
+    monkeypatch.setattr(paths, "lockfile_path", lambda: root / "pm-lock.json")
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "volume"))
+    monkeypatch.setattr("pm.client.is_runtime", lambda: True)
+    monkeypatch.setattr("pm.environments.flush_before_selecting", lambda: None)
+    pin = Lockfile(paths.lockfile_path())
+    current = None
+
+    def deploy(entry, *, change_pin=True):
+        nonlocal current
+        if current is not None:
+            shutil.rmtree(current.parent.parent)
+        current = store / entry / "bin" / "python3"
+        current.parent.mkdir(parents=True)
+        current.symlink_to(sys._base_executable)
+        if change_pin:
+            pin.set_pin("python", entry, {})
+            pin.save()
+        Facts(paths.facts_path()).record("python", pin.version("python"), entry, {}, store)
+        return current
+
+    def fake_uv(self, args, *, cwd, timeout):
+        if args[0] == "venv":
+            python = venv_python(self.destination)
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.symlink_to(Path(args[args.index("--python") + 1]))
+            (self.destination / "pyvenv.cfg").write_text(
+                f"home = {self.python.parent}\nversion_info = {sys.version.split()[0]}\n"
+                "include-system-site-packages = false\n", encoding="utf-8",
+            )
+        elif args[0] == "sync":
+            site = site_packages(self.destination)
+            site.mkdir(parents=True)
+            (site / "upgrade_probe.py").write_text(f"ENTRY = {self.python.parent.parent.name!r}\n",
+                                                    encoding="utf-8")
+        else:
+            assert args[:2] == ["pip", "check"]
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path("fake-uv"), current))
+    monkeypatch.setattr("pm.environment.PythonEnvironment._run", fake_uv)
+    old_python = deploy("python-A")
+    sync_venv(["probe"], explicit=True)
+    old_venv = selected_venv(root)
+    assert venv_python(old_venv).readlink() == old_python
+    return root, old_venv, deploy
+
+
+@pytest.fixture
 def build_worker(client, isolated_python, monkeypatch):
     """Inject prepared real tools only inside the independent worker process."""
     worker_toolchain(client, monkeypatch, isolated_python)

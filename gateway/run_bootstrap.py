@@ -1326,8 +1326,17 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
     Windows console) into a lazy-install ``input()`` prompt that blocks the event loop (#125607)."""
+    from hermes_cli.venv_sync import refresh_docker_selection
     from pm.extras import suppress_interactive_install_prompts
+    from pm.paths import install_root
+
     with suppress_interactive_install_prompts():
+        try:
+            refreshed = refresh_docker_selection(install_root())
+            if refreshed:
+                logger.info("dependency environment refreshed: %s", refreshed)
+        except Exception:
+            logger.warning("dependency refresh failed", exc_info=True)
         return await _start_gateway_runtime(config, replace, verbosity, force, idle_exit)
 
 

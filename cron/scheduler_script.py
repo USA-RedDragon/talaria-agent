@@ -195,6 +195,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
 
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import committed_venv, site_packages as dependency_site
+    from pm.recovery import ensure_venv_interpreter
 
     repo = Path(project_root_str())
     managed_python = resolve_store_python(repo)
@@ -203,6 +204,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
         # falls back to the leftover pre-PM <root>/venv, a foreign ABI (#122183). With
         # nothing committed, fall through so the handed venv keeps its own interpreter
         # and site-packages (a bare store Python would die on its first import).
+        ensure_venv_interpreter(repo)
         environment = committed_venv(repo)
         if environment is not None:
             return str(managed_python), {"PYTHONPATH": os.pathsep.join(

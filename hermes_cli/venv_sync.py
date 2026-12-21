@@ -53,24 +53,23 @@ DOCKER_BUILD_ONLY_TOOLS = frozenset({"pnpm"})
 
 
 def refresh_docker_selection(project_root: Path) -> str | None:
-    """Re-resolve the data volume's recorded venv selection against this image's lock.
+    """Refresh stale Docker selections and collect superseded generations at boot.
 
-    ``docker/stage2-hook.sh`` does this at s6 boot, but a container that starts the gateway
-    directly (a Kubernetes command, no s6) never runs it, so a selection recorded under an older
-    image's lock stays selected and every command reports the venv out of sync. Does nothing
-    unless the sealed docker tree's venv is reported stale; returns what the refresh did.
+    The s6 stage2 hook does this before supervised services start; a container
+    that starts the gateway directly must do it on the gateway's boot path.
     """
     from hermes_cli.steward import sealed_steward
+    from pm.environments import named_install_state_dir
 
-    if sealed_steward(Path(project_root)) != "docker":
+    root = Path(project_root)
+    if named_install_state_dir() is not None or sealed_steward(root) != "docker":
         return None
     import pm
-
-    if "venv" not in pm.drift():
-        return None
     from pm.recovery import refresh_dependencies
 
-    return refresh_dependencies(Path(project_root))
+    result = refresh_dependencies(root) if "venv" in pm.drift() else None
+    collect_superseded_generations(root)
+    return result
 
 
 def check_runtime(project_root: Path) -> str | None:

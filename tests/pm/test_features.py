@@ -64,7 +64,7 @@ def test_sync_venv_allows_frozen_extras_when_lazy_off(rooted, monkeypatch):
 
     from pm import paths
     from pm.lock import Facts
-    from pm.environments import install_state_dir, runtime_facts_path
+    from pm.environments import install_state_dir, runtime_facts_path, venv_python
 
     import pm.install as ensure_mod
 
@@ -74,8 +74,10 @@ def test_sync_venv_allows_frozen_extras_when_lazy_off(rooted, monkeypatch):
     repo.mkdir()
     monkeypatch.setattr(paths, "repo_root", lambda: repo)
     environment = install_state_dir(repo) / "environments" / "frozen" / "venv"
-    environment.mkdir(parents=True)
-    (environment / "pyvenv.cfg").write_text("home = fixture\n")
+    python = venv_python(environment)
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (environment / "pyvenv.cfg").touch()
     Facts(runtime_facts_path(repo)).record_state("venv", "stamp", ["web"], environment=environment)
     monkeypatch.setattr(ensure_mod, "lazy_installs_allowed", lambda: False)
     # Patch the class: an instance patch on the registry singleton leaves its bound method shadowing

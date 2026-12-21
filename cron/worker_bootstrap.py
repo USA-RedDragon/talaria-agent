@@ -50,10 +50,13 @@ def worker_bootstrap() -> None:
     """Run PM's dependency boot in the marked external worker (again after a relaunch)."""
     if not os.environ.get(WORKER_MARKER):
         return
-    from pm.environments import activate_dependencies
-
     from hermes_cli._startup_fast import project_root_str
-    activate_dependencies(Path(project_root_str()))
+    from pm.environments import activate_dependencies
+    from pm.recovery import ensure_venv_interpreter
+
+    root = Path(project_root_str())
+    ensure_venv_interpreter(root)
+    activate_dependencies(root)
 
 
 def finish_worker_boot() -> None:

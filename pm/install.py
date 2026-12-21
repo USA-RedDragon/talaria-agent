@@ -699,15 +699,16 @@ def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
 def _runtime_state_matches(fact: dict, stamp: str, *, project_root: Path | None = None) -> bool:
     if not isinstance(fact, dict) or fact.get("stamp") != stamp:
         return False
-    from pm.environments import selected_venv
+    from pm.environments import selected_venv, venv_interpreter_available
 
     try:
         environment = selected_venv(paths.repo_root() if project_root is None else project_root)
     except (OSError, RuntimeError, ValueError):
         return False
     recorded = fact.get("environment")
-    if recorded is not None and (not isinstance(recorded, str) or Path(recorded).resolve() != environment):
-        return False
+    if recorded is not None:
+        return (isinstance(recorded, str) and Path(recorded).resolve() == environment
+                and venv_interpreter_available(environment))
     return (environment / "pyvenv.cfg").is_file()
 
 

@@ -8,7 +8,7 @@ import pytest
 
 from pm import extras, install, paths
 from pm.environment import BuildFailure
-from pm.environments import install_state_dir, runtime_facts_path
+from pm.environments import install_state_dir, runtime_facts_path, venv_python
 from pm.lock import Facts
 
 
@@ -34,8 +34,10 @@ class _Venv:
         if self.broken & set(enabled):
             raise BuildFailure("venv", "uv sync exited 1: Failed to build `python-olm==3.2.16`")
         environment = install_state_dir(self.project_root()) / "environments" / str(len(self.applied)) / "venv"
-        environment.mkdir(parents=True)
-        (environment / "pyvenv.cfg").write_text("home = fixture\n")
+        python = venv_python(environment)
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (environment / "pyvenv.cfg").touch()
         return {"environment": environment}
 
 

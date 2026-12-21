@@ -46,7 +46,9 @@ def _committed_dependency_site_packages(project_root: Path) -> Path | None:
     """
     try:
         from pm.environments import committed_venv, site_packages
+        from pm.recovery import ensure_venv_interpreter
 
+        ensure_venv_interpreter(project_root)
         environment = committed_venv(project_root)
     except Exception as exc:
         # An unreadable record: pin the tree only. The cron worker's own boot re-reads it and

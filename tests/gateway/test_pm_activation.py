@@ -5,6 +5,26 @@ Healthy/damaged real-store activation belongs to tests/pm/test_startup_activatio
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.pm._fixtures import python_upgrade as python_upgrade  # noqa: PLC0414
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_gateway_start_rebuilds_after_interpreter_upgrade(python_upgrade, monkeypatch):
+    from gateway import run, run_bootstrap
+    from pm.environments import selected_venv, venv_python
+
+    root, previous, deploy = python_upgrade
+    current_python = deploy("python-B")
+    assert not venv_python(previous).exists()
+
+    async def runtime(*args):
+        assert selected_venv(root) != previous
+        assert venv_python(selected_venv(root)).readlink() == current_python
+        return True
+
+    monkeypatch.setattr(run_bootstrap, "_start_gateway_runtime", runtime)
+    assert await run.start_gateway() is True
 
 
 def test_gateway_main_survives_pm_failure(monkeypatch, tmp_path):

@@ -698,6 +698,9 @@ def _commit_generation(repo_root: Path, name: str, *, with_site_packages: bool) 
     venv = pm.environments.install_state_dir(repo_root) / "environments" / name / "venv"
     (venv / "lib" / f"python{version}").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text(f"version = {version}\n", encoding="utf-8")
+    python = pm.environments.venv_python(venv)
+    python.parent.mkdir(parents=True)
+    python.touch()
     (venv.parent / ".lease-managed").write_text("", encoding="utf-8")
     if with_site_packages:
         # The generation's .pth hands back this interpreter's own packages, so the
