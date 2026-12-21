@@ -1295,12 +1295,16 @@ def _live(authority, session_id):
     return (getattr(authority, "sessions", None) or {}).get(session_id)
 
 
+def _read_from(path, offset: int) -> bytes:
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read()
+
+
 async def _relay_frames(remote: _Remote) -> None:
     path = events_path(remote.home, remote.epoch)
     try:
-        with open(path, "rb") as fh:
-            fh.seek(remote.offset)
-            chunk = fh.read()
+        chunk = await asyncio.to_thread(_read_from, path, remote.offset)
     except OSError:
         return
     if not chunk:
