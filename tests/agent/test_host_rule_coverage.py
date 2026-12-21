@@ -173,3 +173,32 @@ def test_opaque_image_backend_refuses_the_actual_provider_model(wire, monkeypatc
     result = provider.generate("private input", **({"image_url": "https://source.invalid/image.png"} if edit else {}))
     assert captured == []
     assert result["error_type"] == "host_rule_refused"
+
+
+@pytest.mark.parametrize("operation", ["generation", "editing", "editing-from-base-rule", "upscale"])
+@pytest.mark.parametrize("managed", [False, True])
+def test_fal_model_submit_refuses_before_direct_or_managed_queue(wire, monkeypatch, operation, managed):
+    from tools import image_generation_tool as images
+
+    store, captured, _ = wire
+    default_model = "fal-ai/flux-2/klein/9b"
+    edit_model = images.FAL_MODELS[default_model]["edit_endpoint"]
+    model = {"generation": default_model, "editing": edit_model, "editing-from-base-rule": default_model,
+             "upscale": images.UPSCALER_MODEL}[operation]
+    endpoint = edit_model if operation == "editing-from-base-rule" else model
+    store.write("fal-release", {"targets": [{"connection_id": "openrouter", "model": model,
+        "selector": "deepinfra"}], "try_next": False, "formats": []}, expected_revision=0)
+    monkeypatch.setattr(images, "_load_fal_client", lambda: None)
+    monkeypatch.setattr(images, "_resolve_managed_fal_gateway", lambda: object() if managed else None)
+
+    def submit(endpoint, *, arguments, headers):
+        captured.append((endpoint, arguments))
+
+    client = SimpleNamespace(submit=submit)
+    monkeypatch.setattr(images, "direct_fal_client", lambda _: client)
+    monkeypatch.setattr(images, "_get_managed_fal_client", lambda _: client)
+    try:
+        images._submit_fal_request(endpoint, {"prompt": "private input"})
+    except HostRoutingError:
+        pass
+    assert captured == []

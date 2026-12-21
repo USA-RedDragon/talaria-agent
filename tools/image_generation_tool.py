@@ -121,6 +121,10 @@ def _wait_fal_result(handler, *, poll_seconds: float = 0.5):
 
 def _submit_fal_request(model: str, arguments: dict[str, Any]):
     """Submit a FAL request using direct credentials or the managed queue gateway."""
+    from agent.host_routing.policy import refuse_unconverted
+
+    base_models = (base for base, meta in FAL_MODELS.items() if meta.get("edit_endpoint") == model)
+    refuse_unconverted("FAL image generation", model, *base_models)
     _load_fal_client()
     request_headers = {"x-idempotency-key": str(uuid.uuid4())}
     managed_gateway = _resolve_managed_fal_gateway()
