@@ -142,3 +142,24 @@ def test_speech_synthesis_refuses_before_disclosing_text(wire, monkeypatch, tmp_
         error = exc
     assert captured == []
     assert isinstance(error, HostRoutingError)
+
+
+@pytest.mark.asyncio
+async def test_qq_voice_adapter_refuses_to_upload_audio_to_a_ruled_model(wire, tmp_path):
+    from plugins.platforms.qqbot.adapter import QQAdapter
+
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    audio = tmp_path / "qq-sample.wav"
+    audio.write_bytes(b"fixture private audio")
+
+    def record(request):
+        captured.append((str(request.url), request.content))
+        return httpx.Response(200, json={"text": "fixture"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+        adapter = SimpleNamespace(_http_client=client, _log_tag="fixture", _resolve_stt_config=lambda: {
+            "base_url": "https://fixture.invalid/v1", "api_key": "test-key", "model": MODEL, "timeout": 2})
+        result = await QQAdapter._call_stt(adapter, str(audio))
+    assert captured == []
+    assert result is None

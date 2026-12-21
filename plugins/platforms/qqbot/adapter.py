@@ -1246,8 +1246,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.warning("[%s] STT not configured (no stt config or QQ_STT_API_KEY)", self._log_tag)
             return None
 
+        from agent.host_routing.base import HostRoutingError
+        from agent.host_routing.policy import refuse_unconverted
+
         base_url, api_key, model = stt_cfg["base_url"], stt_cfg["api_key"], stt_cfg["model"]
         try:
+            refuse_unconverted("QQ voice transcription", model)
             with open(wav_path, "rb") as f:  # noqa: ASYNC230 -- file handle is streamed to the upload; a local open() is non-blocking in practice
                 resp = await self._http_client.post(
                     f"{base_url}/audio/transcriptions",
@@ -1261,7 +1265,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             choices = result.get("choices", [])
             content = choices[0].get("message", {}).get("content", "") if choices else ""
             return content.strip() or result.get("text", "").strip() or None
-        except (OSError, httpx.HTTPStatusError) as exc:
+        except (HostRoutingError, OSError, httpx.HTTPStatusError) as exc:
             logger.warning("[%s] STT API call failed (model=%s, base=%s): %s", self._log_tag, model, base_url[:50], exc)
             return None
 
