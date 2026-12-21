@@ -1362,7 +1362,7 @@ def _missing_interpreter(root: Path) -> bool:
     from pm.environments import recorded_venv, venv_interpreter_available
 
     try:
-        environment = recorded_venv(root)
+        environment = recorded_venv(root, managed_only=True)
     except RuntimeError:
         return False
     return environment is not None and not venv_interpreter_available(environment)

@@ -75,11 +75,11 @@ def ensure_venv_interpreter(project_root: Path) -> None:
     from pm.client import sync_venv
     from pm.environments import recorded_venv, venv_interpreter_available, venv_python
 
-    environment = recorded_venv(project_root)
+    environment = recorded_venv(project_root, managed_only=True)
     if environment is None or venv_interpreter_available(environment):
         return
     sync_venv(explicit=True, project_root=project_root)
-    rebuilt = recorded_venv(project_root)
+    rebuilt = recorded_venv(project_root, managed_only=True)
     if rebuilt is None or not venv_interpreter_available(rebuilt):
         raise InstallError("venv", f"dependency environment interpreter is missing: {venv_python(rebuilt or environment)}")
     collect_superseded_generations(project_root)

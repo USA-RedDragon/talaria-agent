@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from pm import paths
-from pm.environments import install_state_dir, runtime_facts_path
+from pm.environments import install_state_dir, runtime_facts_path, venv_python
 from pm.lock import Facts
 from tests.fakes.main_era_venv import main_era_venv, pm_built_venv
 
@@ -40,8 +40,13 @@ class _Venv:
     def apply(self, enabled, **_inputs):
         self.applied.append(sorted(enabled))
         environment = install_state_dir(self.root) / "environments" / str(len(self.applied)) / "venv"
-        environment.mkdir(parents=True)
-        (environment / "pyvenv.cfg").write_text("home = fixture\n")
+        python = venv_python(environment)
+        python.parent.mkdir(parents=True)
+        if sys.platform == "win32":
+            python.touch()
+        else:
+            python.symlink_to(sys.executable)
+        (environment / "pyvenv.cfg").touch()
         return {"environment": environment}
 
 

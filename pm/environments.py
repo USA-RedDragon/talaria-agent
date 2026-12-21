@@ -340,8 +340,13 @@ def committed_venv(project_root: Path) -> Path | None:
     return recorded_venv(project_root) or payload_venv(project_root)
 
 
-def recorded_venv(project_root: Path) -> Path | None:
-    """Read the selected writable generation, excluding any bundled environment."""
+def owns_venv_selection(fact: dict) -> bool:
+    """A path-only record borrows dependencies; PM selections carry a stamp or resolution."""
+    return "stamp" in fact or "resolved_lock" in fact
+
+
+def recorded_venv(project_root: Path, *, managed_only: bool = False) -> Path | None:
+    """Read the selected generation, optionally excluding borrowed dependency views."""
     if named_install_state_dir() is not None:
         # A named state folder selects nothing: its process keeps the interpreter its launcher chose,
         # whatever is written into the folder afterwards.
@@ -362,6 +367,8 @@ def recorded_venv(project_root: Path) -> Path | None:
         return None
     if not isinstance(value, str):
         raise RuntimeError("invalid dependency environment path")
+    if managed_only and not owns_venv_selection(fact):
+        return None
     environment = Path(value).resolve()
     generations = install_state_dir(project_root) / "environments"
     if not environment.is_relative_to(generations.resolve()) or not (environment / "pyvenv.cfg").is_file():

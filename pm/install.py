@@ -858,13 +858,19 @@ def _publish_inactive(change) -> None:
 
 def _target_selection(package, fact: dict, *, extras, inputs: dict, repair: bool, shipped, frozen):
     """Return (enabled extras, expected stamp, package inputs) this sync must reach."""
+    from pm.environments import owns_venv_selection
+
+    recorded_extras = fact.get("extras")
+    managed = fact.get("environment") is not None and owns_venv_selection(fact)
+    if (managed or (repair and fact)) and (
+        not isinstance(recorded_extras, list) or any(not isinstance(extra, str) for extra in recorded_extras)
+    ):
+        raise InstallError("venv", "recorded dependency selection is incomplete; refusing to change its graph")
     if repair:
-        if fact and (not isinstance(fact.get("extras"), list)
-                     or any(not isinstance(extra, str) for extra in fact["extras"])
-                     or not isinstance(fact.get("stamp"), str) or not fact["stamp"]):
+        if fact and (not isinstance(fact.get("stamp"), str) or not fact["stamp"]):
             raise InstallError("venv", "recorded dependency selection is incomplete; refusing to change its graph")
         if fact:
-            enabled = list(fact["extras"])
+            enabled = list(recorded_extras)
         else:
             from pm.extras import pre_pm_baseline
 

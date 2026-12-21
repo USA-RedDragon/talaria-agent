@@ -1,6 +1,7 @@
 """Real artifacts and isolated PM workers shared by lifecycle tests."""
 from __future__ import annotations
 
+from itertools import pairwise
 from functools import partial
 from contextlib import contextmanager
 import hashlib
@@ -241,8 +242,9 @@ def python_upgrade(tmp_path, monkeypatch):
         elif args[0] == "sync":
             site = site_packages(self.destination)
             site.mkdir(parents=True)
-            (site / "upgrade_probe.py").write_text(f"ENTRY = {self.python.parent.parent.name!r}\n",
-                                                    encoding="utf-8")
+            if ("--extra", "probe") in pairwise(args):
+                (site / "upgrade_probe.py").write_text(f"ENTRY = {self.python.parent.parent.name!r}\n",
+                                                       encoding="utf-8")
         else:
             assert args[:2] == ["pip", "check"]
         return subprocess.CompletedProcess(args, 0, "", "")
