@@ -114,6 +114,14 @@ def test_trace_keeps_only_a_valid_size(home, size, want):
     assert [e["size"] for e in cp.load("chat-1")["entries"]] == [want]
 
 
+def test_trace_records_a_home_inside_a_temp_root(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".cache").mkdir(parents=True)
+    assert not cp._trace_excluded(str(home / ".cache/hx-check"), str(home))
+    assert cp._trace_excluded("/tmp/scratch", str(home))
+    assert cp._trace_excluded(str(home / ".cache/go-build/ab"), str(home))
+
+
 @pytest.mark.parametrize("lost", [0, 1])
 def test_trace_excludes_go_build_even_when_named(home, lost):
     path = home / ".cache/go-build/ab"

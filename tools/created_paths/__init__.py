@@ -1222,7 +1222,8 @@ _TRACE_TEMP_ROOTS = ("/tmp", "/var/tmp")  # no-tmp: ok — shared roots excluded
 
 def _trace_excluded(path: str, home: str) -> bool:
     path = posixpath.normpath(path)
-    return any(_within(path, root) for root in _TRACE_TEMP_ROOTS) or (
+    in_home = bool(home) and _within(path, home)
+    return (not in_home and any(_within(path, root) for root in _TRACE_TEMP_ROOTS)) or (
         bool(home) and any(_within(path, posixpath.join(home, d)) for d in _TRACE_CACHE_DIRS)
     )
 
