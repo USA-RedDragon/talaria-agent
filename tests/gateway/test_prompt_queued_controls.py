@@ -187,6 +187,41 @@ async def test_replace_queued_retires_the_old_admission_and_admits_the_edit_at_t
 
 
 @pytest.mark.asyncio
+async def test_replacement_claim_waits_for_old_completion(tmp_path, monkeypatch):
+    db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    live = authority.sessions['s']
+    frames, entered, release = [], asyncio.Event(), asyncio.Event()
+    live.event_stream.observers.add(frames.append)
+    settle = authority._settle_cancelled
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await settle(*args, **kwargs)
+
+    monkeypatch.setattr(authority, '_settle_cancelled', pause)
+    with db:
+        before = await _submit(authority, 'original')
+        replace = asyncio.create_task(_call(_connection(authority), 'prompt.replace_queued',
+                                      admission_id=before.admission_id, submission_id='edit', text='changed'))
+        claim = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            claim = asyncio.create_task(authority._claim_next(REF, live))
+            assert live.mutation_lock.locked()
+        finally:
+            release.set()
+            replaced = await replace
+            if claim is not None:
+                row, _ = await claim
+        assert row['admission_id'] == replaced['result']['admission_id']
+        order = [frame['params']['type'] for frame in frames]
+        assert order.index('message.complete') < order.index('message.start')
+
+
+@pytest.mark.asyncio
 async def test_replace_queued_refuses_a_started_admission_and_admits_nothing(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
     interactive(authority.persistence)

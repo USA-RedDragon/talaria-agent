@@ -286,17 +286,32 @@ def reused_session_inventory(authority, policy, agent, cwd, *, reuse_s=None):
 async def snapshot_info(authority, ref, *, reuse=True):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop. *reuse*: the profile-wide
     sections built moments ago stand (``reused_session_inventory``); ``session.info`` builds them anew."""
+    from gateway.session_authorities import require_serving
     from gateway.session_local import local_session_info
     from gateway.session_policy import policy_for_source
-    info = local_session_info(authority, ref)
-    policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
-    agent = authority.agent(ref)
     from gateway.session_usage import snapshot_usage
+    from persistence.core.errors import AuthorityRefusal
+    live = authority.sessions[ref.session_id]
+    source, route = live.source, live.route
 
-    def build():  # one trip off the loop: on a starved gateway each trip waits for the CPU
-        return (reused_session_inventory(authority, policy, agent, info.get("cwd"), reuse_s=None if reuse else 0.0),
-                snapshot_usage(authority, ref, agent))
-    inventory, usage = await asyncio.to_thread(build)
+    def build():
+        if authority.sessions.get(ref.session_id) is not live:
+            raise AuthorityRefusal('not_found')
+        info = local_session_info(authority, ref)
+        policy = policy_for_source(authority.runner, source)
+        agent = authority.agent(ref)
+        inventory = reused_session_inventory(authority, policy, agent, info.get('cwd'), reuse_s=None if reuse else 0.0)
+        return info, inventory, snapshot_usage(authority, ref, agent)
+
+    try:
+        info, inventory, usage = await asyncio.to_thread(build)
+    except KeyError:
+        if authority.sessions.get(ref.session_id) is not live:
+            raise AuthorityRefusal('not_found') from None
+        raise
+    require_serving(authority)
+    if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != route:
+        raise AuthorityRefusal('not_found')
     if info.get('tool_count') is None:
         # A lazy session: the tools its first turn loads (the banner's own count).
         info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())

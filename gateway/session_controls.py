@@ -772,22 +772,21 @@ class AuthorityConnection:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.
                 from gateway.session_route_recovery import messaging_owner_ref
-                ref = messaging_owner_ref(self.authority, ref)
-            note_stage('resolve', time.perf_counter() - resolving)  # on the loop: the reads above
+                ref = await asyncio.to_thread(messaging_owner_ref, self.authority, ref)
+            note_stage('resolve', time.perf_counter() - resolving)
         if params.get('editor') is not None:
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.aauthorize(self.actor, ref, 'session:control')
             from gateway.session_local_mcp import resume_editor_mcp
             resume_editor_mcp(self.authority, ref, params['editor'])
         if 'api_key' in params:
             # A launch-only key re-supplied after a restart (`--resume <id> --api-key`).
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.aauthorize(self.actor, ref, 'session:control')
             from gateway.session_policy import rebind_launch_key
             rebind_launch_key(self.authority, ref, params['api_key'])
         # Read-only mount (#85303): an ended row stays ended until the first admitted turn
         # reopens it (``reopen_local_session`` in the drain), so opening a finished chat
         # never re-lights DB-derived liveness with no new activity.
-        self.authority.authorize(self.actor, ref, 'session:read')
-        mounted = self.authority.sessions[ref.session_id].source
+        mounted = (await self.authority.aauthorize(self.actor, ref, 'session:read')).source
         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.
         if 'session:control' in self.actor.capabilities and getattr(mounted, 'platform', None) == Platform.LOCAL:
             # A client attaching (main's `hermes -c` was a new process) re-reads the config-derived settings

@@ -285,9 +285,9 @@ def resume_record(holder, *, admission_id: str) -> dict | None:
         return {}
 
 
-def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch) -> dict:
-    """Undo a claim whose turn never started: the claim's two updates reversed, so the ledger is the one a claim
-    refused by its gate leaves. A row already queued with no generation is returned unchanged; otherwise the row
+def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch,
+                         resume=None) -> dict:
+    """Undo an unstarted claim: restore its queue position, generation and optional resume record. A row already queued with no generation is returned unchanged; otherwise the row
     must still be this owner's started claim at ``generation``, the session at ``generation``, with no worker and
     no steering transfer bound to the claim."""
     def write(conn):
@@ -311,6 +311,9 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=?,generation=NULL "
                      "WHERE admission_id=? AND status='started'", (queued_owner_epoch, admission_id))
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation - 1, row['target_session_id']))
+        if resume is not None:
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
+                         (RESUME_PREFIX + admission_id, _json(dict(resume))))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 

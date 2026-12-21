@@ -954,7 +954,8 @@ class SQLiteSessionRepository:
             last_replies={SessionId(sid): reply for sid, reply in replies.items()})
 
     def read_generation(self) -> Hashable:
-        return self._store.holder().read_generation()
+        holder = self._store.attached_holder_nowait()
+        return holder.read_generation() if holder is not None else object()
 
     def subagent_session_ids(self, subagent_id: str, marker_key: str) -> tuple[SessionId, ...]:
         holder = self._store.holder()

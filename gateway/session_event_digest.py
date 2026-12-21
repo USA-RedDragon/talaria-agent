@@ -225,5 +225,5 @@ async def absorb_followers(authority, ref, live, row):
         taken.append(other)
     if not taken:
         return row
-    authority._publish_pending(ref)
+    await authority.publish_pending(ref)
     return _digest_row(row, [row, *taken])

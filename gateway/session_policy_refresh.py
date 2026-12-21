@@ -296,11 +296,12 @@ async def _publish(authority, ref, moved=False):
             logger.warning('Session %s refreshed without dropping its terminal environment', ref.session_id,
                            exc_info=True)
     publish_local_policy(authority, ref.session_id)
-    # A drain that ran during the off-loop commit saw the new stored policy beside the old live one and
-    # paused; with both equal again, anything admitted meanwhile runs.
-    authority._schedule(ref)
-    # Every viewer already attached adopts the new generation (its next fenced edit would otherwise be
-    # refused as stale) and repaints from the refreshed policy, as a reasoning/workspace edit publishes.
-    authority._publish_pending(ref)
-    authority.sessions[ref.session_id].event_stream.publish(
-        ref.session_id, local_session_info(authority, ref), event_type='session.info')
+    live = authority.sessions[ref.session_id]
+    try:
+        async with authority._prepared_pending(ref, live, read_extra=partial(local_session_info, authority, ref)) as (current, info):
+            if current:
+                authority._publish_pending(ref)
+                live.event_stream.publish(ref.session_id, info, event_type='session.info')
+    finally:
+        if authority.sessions.get(ref.session_id) is live:
+            authority._schedule(ref)

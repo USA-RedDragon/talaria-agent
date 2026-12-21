@@ -299,6 +299,30 @@ async def test_a_refused_replacement_leaves_the_earlier_tick_queued_and_the_fold
 
 
 @pytest.mark.asyncio
+async def test_replacement_tick_holds_the_fifo_until_cancel_publication(messaging, monkeypatch):
+    authority = messaging.authority
+    live = authority.sessions[messaging.owner]
+    tick = lambda seq: messaging.event('heartbeat', **_tick_fields('proc_job', seq))
+    assert await _drain_one(messaging.runner, tick(1)) == 0
+    entered, release = asyncio.Event(), asyncio.Event()
+    settle = authority._settle_cancelled
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await settle(*args, **kwargs)
+
+    monkeypatch.setattr(authority, '_settle_cancelled', pause)
+    replacement = asyncio.create_task(_drain_one(messaging.runner, tick(2)))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert live.mutation_lock.locked()
+    finally:
+        release.set()
+        assert await replacement == 0
+
+
+@pytest.mark.asyncio
 async def test_a_tick_drained_during_a_restart_drain_leaves_the_committed_tick_queued(messaging):
     """A restart's drain refuses the replacement (``runtime_draining``): the committed tick the
     next owner runs stays queued, never cancelled for a replacement held only in memory."""

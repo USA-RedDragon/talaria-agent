@@ -100,7 +100,8 @@ class AdmissionWritesMixin:
             value = staged.authority["meta"].get(_RESUME_PREFIX + admission_id)
             return None if value is None else copy.deepcopy(value)
 
-    def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None) -> AdmissionRecord:
+    def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None,
+                     resume: Mapping[str, Any] | None = None) -> AdmissionRecord:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -118,6 +119,8 @@ class AdmissionWritesMixin:
                 raise rows.stale("admission", admission_id)
             row.update(status="queued", owner_epoch=queued_owner_epoch, generation=None)
             session_runtime(authority, target)["generation"] = generation - 1
+            if resume is not None:
+                authority["meta"][_RESUME_PREFIX + admission_id] = copy.deepcopy(dict(resume))
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,

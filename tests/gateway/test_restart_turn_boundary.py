@@ -301,7 +301,7 @@ def test_resume_claim_starts_without_text_or_notice_and_lists_its_prompts():
     events.publish = lambda sid, payload, event_type="message.complete", **k: (
         frames.append((event_type, payload)), original(sid, payload, event_type=event_type, **k))[1]
     live = SimpleNamespace(event_stream=events, controls=PendingControls(events), route="route-1")
-    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: SimpleNamespace(runtime_generation=4)))
+    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: pytest.fail('claim stamp re-read SQLite')))
     authority = SimpleNamespace(epoch=2, executing={}, sessions={"s1": live}, persistence=store,
                                 _publish_pending=lambda ref: None)
     turn_boundary._resuming.add("a1")

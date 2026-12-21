@@ -195,10 +195,10 @@ async def _hand_to_running_turn(authority, ref, admission_id):
                                                admission_id=admission_id, generation=generation))
         with live.event_stream.lock:
             _unregister(authority, session_id, generation, admission_id)
-        authority._publish_pending(ref)
+        await authority.publish_pending(ref)
         authority._schedule(ref)
         return
-    authority._publish_pending(ref)
+    await authority.publish_pending(ref)
 
 
 def _deliver_notice(authority, session_id, generation, agent, admission_id, text):

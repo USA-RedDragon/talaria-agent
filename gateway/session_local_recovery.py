@@ -205,11 +205,46 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+def local_route_proof(authority, prepared):
+    from gateway.session_local_startup import _route_snapshot
+    receipt, _, route, _, _ = prepared
+    store = authority.runner.session_store
+    with store._lock:
+        store._ensure_loaded_locked()
+        snapshot = _route_snapshot(store, route)
+        stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
+    return snapshot, stray
+
+
 async def arestore_local_session(authority, sid):
-    """``restore_local_session`` with the receipt validation (a dozen stored reads) on a worker thread; only the
-    publication, which touches the loop's own state, runs on the loop."""
-    prepared = await asyncio.to_thread(prepare_local_session, authority, sid)
-    return publish_local_session(authority, sid, prepared)
+    from gateway.session_authorities import require_serving
+    from gateway.session_events import async_locked
+    from gateway.session_local_adoption import adopt_before_restore
+    from gateway.session_local_startup import _route_snapshot
+    sessions = authority_persistence(authority).sessions
+    store = authority.runner.session_store
+
+    def prepare():
+        generation = sessions.read_generation()
+        item = prepare_local_session(authority, sid, catch_up=False)
+        return generation, item, local_route_proof(authority, item)
+
+    before = authority.sessions.get(sid)
+    while True:
+        require_serving(authority)
+        try:
+            generation, item, proof = await asyncio.to_thread(prepare)
+        except _CatchUpPending:
+            if not await adopt_before_restore(authority, sid):
+                raise
+            continue
+        async with async_locked(store._lock):
+            require_serving(authority)
+            current = authority.sessions.get(sid)
+            if before is not None and current is not before:
+                raise AuthorityRefusal('not_found')
+            if generation == sessions.read_generation() and _route_snapshot(store, item[2]) == proof[0]:
+                return publish_local_session(authority, sid, item, route_proof=proof)
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):

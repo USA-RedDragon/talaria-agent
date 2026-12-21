@@ -20,19 +20,14 @@ def _route_snapshot(store, route):
 
 def _prepare(authority, schedule):
     from gateway.session_local_recovery import (
-        _CatchUpPending, _ReceiptRefused, _stray_route_target, local_receipt_ids, prepare_local_session,
+        _CatchUpPending, _ReceiptRefused, local_receipt_ids, local_route_proof, prepare_local_session,
     )
     from gateway.session_viewer_close import persisted_closes, startup_orphan_delays
-    store, prepared, pending, retry = authority.runner.session_store, {}, {}, []
+    prepared, pending, retry = {}, {}, []
     for sid in local_receipt_ids(authority):
         try:
             item = prepare_local_session(authority, sid, catch_up=False)
-            receipt, _, route, _, _ = item
-            with store._lock:
-                store._ensure_loaded_locked()
-                snapshot = _route_snapshot(store, route)
-                stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
-            prepared[sid] = item, (snapshot, stray)
+            prepared[sid] = item, local_route_proof(authority, item)
             pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
         except _CatchUpPending:
             retry.append(sid)

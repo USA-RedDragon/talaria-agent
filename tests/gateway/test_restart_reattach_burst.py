@@ -65,7 +65,7 @@ def snapshot(monkeypatch):
 
     def add(sid, policy, agent=None):
         policies[sid] = policy
-        authority.sessions[sid] = SimpleNamespace(source=sid)
+        authority.sessions[sid] = SimpleNamespace(source=sid, route=f'route:{sid}')
         if agent is not None:
             agents[sid] = agent
     return authority, add

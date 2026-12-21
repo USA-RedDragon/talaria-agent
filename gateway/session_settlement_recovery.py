@@ -233,13 +233,17 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
             await asyncio.sleep(delay)
 
 
-def publish_terminal(authority, ref, row, settled, response, captured):
+async def publish_terminal(authority, ref, row, settled, response, captured):
     """Cleanup cannot withhold a committed outcome; publication is attempted once."""
-    live = authority.sessions[ref.session_id]
-    with live.event_stream.lock:
+    from gateway.session_events import async_locked
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        return
+    async with async_locked(live.event_stream.lock):
+        if authority.sessions.get(ref.session_id) is not live:
+            return
         _publish_completion(authority, live, ref, row, settled, response, captured)
-    # Idle follows the completion so a viewer cannot mistake a settled turn for a lost frame.
-    authority._publish_pending(ref)
+    await authority.publish_pending(ref)
 
 
 async def settle_and_deliver(authority, live, ref, row, response, outcome):
@@ -266,7 +270,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # Idle follows the completion; its bot receipt wakeups are loop tasks. A delete
             # that committed while the write yielded already retired this live entry.
             if authority.sessions.get(ref.session_id) is live:
-                authority._publish_pending(ref)
+                await authority.publish_pending(ref)
         except Exception:
             logger.exception(
                 'Settlement or publication of admission %s failed', admission_id)
@@ -281,44 +285,45 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     return False
                 # Discard can race the off-loop recovery stamp; its terminal decision wins.
                 from gateway.session_authority import admission_row
-                current = admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
+                current = admission_row(await asyncio.to_thread(authority_persistence(authority).admissions.get,
+                                                                admission_id=admission_id))
                 status = current['status']
                 if status == 'unknown':
                     from gateway.session_ingress import retain_unsettled_delivery
                     retain_unsettled_delivery(authority, admission_id)
-                    authority._publish_pending(ref)
+                    await authority.publish_pending(ref)
                     authority._pause(ref, 'unknown_execution')
                     return False
                 # A write can commit before reporting failure. Re-read its exact result,
                 # then publish the terminal outcome rather than inventing uncertainty.
                 from gateway.session_results import admission_result
-                with live.event_stream.lock:
-                    captured = admission_result(authority_persistence(authority), admission_id)
-                    authority.pending_results.pop(admission_id, None)
-                    settled = current
-                    if captured is None:
-                        # An operator discarded uncertainty while recovery yielded. There is
-                        # no committed answer to replay; its queued successor may now run.
-                        authority.pending_deliveries.pop(admission_id, None)
-                        waiter = authority.waiters.pop(admission_id, None)
-                        if waiter is not None and not waiter.done():
-                            waiter.set_exception(AuthorityRefusal('unknown_execution'))
-                        discarded = True
-                        return True
-                    response = captured['result'].get('final_response') or ''
-                    publish_terminal(authority, ref, row, settled, response, captured)
+                captured = await asyncio.to_thread(admission_result, authority_persistence(authority), admission_id)
+                authority.pending_results.pop(admission_id, None)
+                settled = current
+                if captured is None:
+                    # An operator discarded uncertainty while recovery yielded. There is
+                    # no committed answer to replay; its queued successor may now run.
+                    authority.pending_deliveries.pop(admission_id, None)
+                    waiter = authority.waiters.pop(admission_id, None)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_exception(AuthorityRefusal('unknown_execution'))
+                    discarded = True
+                    return True
+                response = captured['result'].get('final_response') or ''
+                await publish_terminal(authority, ref, row, settled, response, captured)
         finally:
             # The stamp names a claimed, unsettled execution. Left in place, idle
             # mutations (session.updated) would carry a terminal generation and
             # a versioned viewer fence would discard them as late frames.
-            with live.event_stream.lock:
+            from gateway.session_events import async_locked
+            async with async_locked(live.event_stream.lock):
                 live.event_stream.execution = {}
             authority.pending_stops.pop(ref.session_id, None)
             authority.pending_stop_causes.pop(ref.session_id, None)
             authority.pending_steers.pop(ref.session_id, None)
             authority.adopted.pop(ref.session_id, None)
             from gateway.session_queued_controls import publish_transfers
-            publish_transfers(authority, ref, row['generation'])
+            await publish_transfers(authority, ref, row['generation'])
             if settled is None or discarded:
                 # Uncommitted (unknown or discarded): the user is not told an answer the FIFO lost.
                 authority.pending_deliveries.pop(admission_id, None)

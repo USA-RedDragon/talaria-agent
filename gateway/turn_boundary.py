@@ -340,7 +340,7 @@ def show_prompts(runner) -> None:
                 show_record(authority, row.target_session_id, record)
 
 
-def show_record(authority, session_id, record) -> None:
+def show_record(authority, session_id, record, *, generation=None) -> None:
     live = (getattr(authority, "sessions", None) or {}).get(session_id)
     if live is None:
         return
@@ -354,21 +354,23 @@ def show_record(authority, session_id, record) -> None:
         with live.event_stream.lock:
             if pid in live.controls.pending:
                 continue
-            from gateway.session_persistence import authority_persistence
-            stored = authority_persistence(authority).sessions.get(session_id)
-            generation = stored.runtime_generation if stored is not None else 0
+            prompt_generation = generation
+            if prompt_generation is None:
+                from gateway.session_persistence import authority_persistence
+                stored = authority_persistence(authority).sessions.get(session_id)
+                prompt_generation = stored.runtime_generation if stored is not None else 0
             if prompt.get("kind") == "clarify":
                 with cg._lock:
                     entry = cg._entries.get(pid)
                 if entry is not None and not entry.event.is_set():
-                    live.controls.register_clarify(session_id, generation, entry, timeout_s=prompt.get("timeout_s"),
+                    live.controls.register_clarify(session_id, prompt_generation, entry, timeout_s=prompt.get("timeout_s"),
                                                    background=True)
             else:
                 with _approval._lock:
                     queued = any(e.data.get("request_id") == pid
                                  for e in _approval._gateway_queues.get(prompt["session_key"], []))
                 if queued:
-                    live.controls.register(session_id, prompt["session_key"], generation, prompt["data"],
+                    live.controls.register(session_id, prompt["session_key"], prompt_generation, prompt["data"],
                                            timeout_s=prompt.get("timeout_s"), background=True)
 
 
@@ -379,5 +381,5 @@ def claimed(authority, session_id, row) -> None:
     if isinstance(record, dict):
         for prompt in record.get("prompts") or []:
             _register_waiter(prompt)
-        show_record(authority, session_id, record)
+        show_record(authority, session_id, record, generation=row["generation"])
 

@@ -89,7 +89,7 @@ class _NextAuthority:
     def _schedule(self, ref):
         self.scheduled.append((ref.session_id, time.monotonic()))
 
-    async def _publish_carried_pending(self, _ref):
+    async def publish_pending(self, _ref):
         return None
 
 

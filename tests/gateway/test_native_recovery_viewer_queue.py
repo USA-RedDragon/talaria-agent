@@ -102,3 +102,71 @@ async def test_submit_persists_viewer_provenance_and_restart_accepts_it(monkeypa
         assert scheduled == [sid]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_native_recovery_sqlite_read_keeps_loop_responsive(monkeypatch, tmp_path):
+    import asyncio
+
+    from tests.gateway.fixtures.loop_health import heartbeat_during, held_lock
+
+    sid, route, source = 'native-session', 'telegram:default:chat', _source()
+    with storage_handle(tmp_path) as db:
+        seed_session(db, sid, 'telegram')
+        epoch = db.runtime.begin_epoch(instance_id='restart')
+        _native_row(db, epoch, sid, route)
+        authority = SessionAuthority(_runner(), profile_id='default', instance_id='restart',
+                                     epoch=epoch, persistence=db)
+        scheduled = []
+        authority._schedule = lambda ref: scheduled.append(ref.session_id)
+
+        async def check_native_route(_runner, _payload, target, available, _adapter):
+            assert target == sid and available is source
+            return source, route
+
+        monkeypatch.setattr('gateway.session_envelope.check_native_route', check_native_route)
+        holder = db._bound_store().holder()
+        monkeypatch.setattr(holder, '_checkout_read_conn', lambda: None)
+        async with held_lock(holder._lock) as release:
+            work = asyncio.create_task(authority.recover_native_sessions([(sid, source, object())]))
+            try:
+                await heartbeat_during(work)
+            finally:
+                release.set()
+                result = await work
+        assert result == {sid: 'ready'}
+        assert scheduled == [sid]
+
+
+@pytest.mark.asyncio
+async def test_native_recovery_rechecks_late_queued_input(monkeypatch, tmp_path):
+    import asyncio
+
+    sid, route, source = 'native-session', 'telegram:default:chat', _source()
+    with storage_handle(tmp_path) as db:
+        seed_session(db, sid, 'telegram')
+        epoch = db.runtime.begin_epoch(instance_id='restart')
+        _native_row(db, epoch, sid, route)
+        authority = SessionAuthority(_runner(), profile_id='default', instance_id='restart',
+                                     epoch=epoch, persistence=db)
+        scheduled = []
+        authority._schedule = scheduled.append
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def check_native_route(*_):
+            entered.set()
+            await release.wait()
+            return source, route
+
+        monkeypatch.setattr('gateway.session_envelope.check_native_route', check_native_route)
+        work = asyncio.create_task(authority.recover_native_sessions([(sid, source, object())]))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await asyncio.to_thread(db.admissions.admit, epoch=epoch, principal_id='not-the-native-user',
+                                    session_id=sid, request_id='late', payload={'text': 'unauthorized'})
+        finally:
+            release.set()
+            result = await work
+        assert result == {sid: 'permission_denied'}
+        assert not scheduled
+        assert sid not in authority.sessions

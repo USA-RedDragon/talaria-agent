@@ -96,10 +96,11 @@ class SQLiteAdmissionRepository:
             return store.resume_record(self._store.holder(), admission_id=admission_id)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int,
-                     queued_owner_epoch: int | None) -> AdmissionRecord:
+                     queued_owner_epoch: int | None, resume: Mapping[str, Any] | None = None) -> AdmissionRecord:
         with refused():
             return _record(store.return_session_claim(self._store.holder(), epoch=epoch, admission_id=admission_id,
-                                                      generation=generation, queued_owner_epoch=queued_owner_epoch))
+                                                      generation=generation, queued_owner_epoch=queued_owner_epoch,
+                                                      resume=resume))
 
     def settle(self, *, epoch: int, admission_id: str, generation: int,
                outcome: Literal["completed", "interrupted", "rejected", "failed"],

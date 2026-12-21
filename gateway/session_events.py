@@ -1,4 +1,6 @@
 """Authority-local subscription ordering over the existing bounded transports/replay."""
+import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import logging
 import threading
@@ -8,6 +10,21 @@ import weakref
 
 from tui_gateway import event_replay
 from tui_gateway.transport import FanoutTransport
+
+
+@asynccontextmanager
+async def async_locked(lock):
+    """Wait off-loop, then take the lock where its non-awaiting critical section runs."""
+    def wait_for_holder():
+        with lock:
+            pass
+
+    while not lock.acquire(blocking=False):
+        await asyncio.to_thread(wait_for_holder)
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class SessionEvents:

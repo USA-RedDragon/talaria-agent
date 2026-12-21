@@ -75,9 +75,12 @@ async def aresolve_local_target(authority, actor, sid):
         raise AuthorityRefusal('storage_unavailable')
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
-        authority.authorize(actor, ref, 'session:read')  # a live one's check reads nothing stored
-        from gateway.session_local_recovery import arestore_local_session
-        return await arestore_local_session(authority, ref.session_id) if bound else ref
+        was_live = ref.session_id in authority.sessions
+        await authority.aauthorize(actor, ref, 'session:read')
+        if bound and was_live:
+            from gateway.session_local_recovery import arestore_local_session
+            return await arestore_local_session(authority, ref.session_id)
+        return ref
     return adopt_legacy_session(authority, actor, row)
 
 

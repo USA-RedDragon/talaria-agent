@@ -116,6 +116,26 @@ def track_mutation(authority, operation):
     return task
 
 
+async def joined_task(task):
+    """Defer cancellation until a task that owns a durable operation has finished."""
+    cancelled = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if task.cancelled():
+                raise
+            cancelled = exc
+        except Exception:
+            if cancelled is not None:
+                raise cancelled
+            raise
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result
+
+
 async def tracked_write(authority, write, then=None, *, ordered=False, after=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 

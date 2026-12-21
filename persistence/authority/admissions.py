@@ -282,8 +282,9 @@ class AdmissionRepository(Protocol):
         """The stored resume record of *admission_id*, or None."""
         ...
 
-    def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None) -> AdmissionRecord:
-        """Undo a claim whose turn never started (the claim's two updates reversed).
+    def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None,
+                     resume: Mapping[str, Any] | None = None) -> AdmissionRecord:
+        """Undo an unstarted claim, including the resume record, if it took one.
 
         Order: epoch (``stale_epoch``); the row (``not_found``); a row already ``queued`` with no generation is returned unchanged; otherwise the row must be ``started`` with ``owner_epoch == epoch`` and this ``generation``, the session's ``runtime_generation`` must equal ``generation``, and no worker execution and no steering transfer may be bound to ``(epoch, generation)``, else ``stale_generation``. The row goes back to ``queued`` with ``owner_epoch = queued_owner_epoch`` and no generation (its ``seq`` unchanged) and ``runtime_generation`` back to ``generation - 1``; no revision bump.
         """

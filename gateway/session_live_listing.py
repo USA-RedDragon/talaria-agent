@@ -44,8 +44,16 @@ def _store_facts(store, session_ids):
     return {sid: asdict(row) for sid, row in facts.rows.items()}, pending
 
 
+def _unpublished_claim(live, rows):
+    claiming = live.claiming
+    return (claiming if claiming is not None and any(
+        row['admission_id'] == claiming['admission_id'] and row['status'] == 'started' for row in rows) else None)
+
+
 def _masked_pending(live, rows):
-    """``SessionAuthority._pending_rows``: a settlement not yet published still reads as its started claim."""
+    """Match ``SessionAuthority._pending_rows`` while a claim or settlement is unpublished."""
+    if (claiming := _unpublished_claim(live, rows)) is not None:
+        rows = [claiming if row['admission_id'] == claiming['admission_id'] else row for row in rows]
     if not live.settling:
         return rows
     merged = {row['admission_id']: row for row in rows}
@@ -91,10 +99,12 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
             live, row = authority.sessions.get(sid), rows.get(sid)
             if live is None or row is None:
                 continue  # retired during the read, or its row was deleted (``_handle``'s not_found)
-            masked = _masked_pending(live, pending.get(sid, []))
+            admissions = pending.get(sid, [])
+            generation = row['runtime_generation'] - int(_unpublished_claim(live, admissions) is not None)
+            masked = _masked_pending(live, admissions)
             state = _execution_state(masked)
             handle = SessionHandle(SessionRef(authority.profile_id, sid), authority.instance_id, authority.epoch,
-                                   row['runtime_revision'], row['runtime_generation'], state)
+                                   row['runtime_revision'], generation, state)
             entries.append(LiveEntry(sid, live, handle, row, masked,
                                      closed_idle_unviewed(live, state, row['target_ended_at'])))
     return entries

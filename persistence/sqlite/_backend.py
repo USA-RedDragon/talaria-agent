@@ -336,6 +336,23 @@ class SQLiteStore:
         self._held = self._backend._holder(self.scope.hermes_home_key, reacquire=reacquire, held=self._held)
         return self._held
 
+    def attached_holder_nowait(self) -> Optional[StoreHolder]:
+        backend = self._backend
+        if not backend._lock.acquire(blocking=False):
+            return None
+        try:
+            if backend._closed:
+                raise RuntimeError("SQLite backend used after close")
+            current = backend._holders.get(self.scope.hermes_home_key)
+            if backend._lent:
+                return current
+            held = self._held
+            if backend._usable(held) and (held is current or held in backend._retired):
+                return held
+            return None
+        finally:
+            backend._lock.release()
+
     def ready(self) -> None:
         """Open the store now, so an unopenable store raises its typed error here instead of on the first verb."""
         self.holder()

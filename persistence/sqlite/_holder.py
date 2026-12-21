@@ -745,7 +745,16 @@ class StoreHolder:
             conn = self._conn
             if conn is None or conn.in_transaction:
                 return object()
-            return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
+            previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                return object()
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
         finally:
             self._lock.release()
 

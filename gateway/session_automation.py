@@ -750,16 +750,16 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         # drain resolves no adapter for this session after a restart.
         from gateway.session_envelope import restore_native_source
         source = restore_native_source(payload, authority.runner)
-    authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
+    live = authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
     from functools import partial
-    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_runtime_workers import joined_task, tracked_write, track_mutation
     from gateway.session_authority import admission_row
     admitted, replaced = partial(authority._admitted, ref, event), []
     if replaces is not None:
-        def admitted(row, admitted=admitted):
-            if replaced:  # cancelled in the committed write; an exact replay cancels nothing
-                authority._settle_cancelled(ref, replaces)
-            return admitted(row)
+        async def admitted(row, admitted=admitted):
+            if replaced:
+                await authority._settle_cancelled(ref, replaces)
+            return await admitted(row)
     store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
 
@@ -780,8 +780,18 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if replay is not None:
             replay.created = created
         return admission_row(row)
-    return await tracked_write(authority, admit, then=admitted, ordered=True,
-                               after=partial(_schedule_automation, authority, ref))
+    write = partial(tracked_write, authority, admit, then=admitted, ordered=True,
+                    after=partial(_schedule_automation, authority, ref))
+    if replaces is None:
+        return await write()
+
+    async def replace():
+        async with live.mutation_lock:
+            if authority.sessions.get(ref.session_id) is not live:
+                raise AuthorityRefusal('not_found')
+            return await write()
+
+    return await joined_task(track_mutation(authority, replace()))
 
 
 def _schedule_automation(authority, ref, receipt):
@@ -881,7 +891,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     async with live.mutation_lock:
         entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
     if moved:
-        authority._publish_pending(owner)
+        await authority.publish_pending(owner)
     return entry
 
 
@@ -957,10 +967,6 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             raise
     if fresh is None:
         return entry, lambda: None
-    if moved:
-        authority._publish_pending(old)
-        authority._publish_pending(new)
-
     released = []
 
     def release():  # once: a second call must not lift a claim the drain took meanwhile
@@ -969,6 +975,13 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             fresh.claim_gate.release()
             if authority.sessions.get(new.session_id) is fresh:
                 authority._schedule(new)
+    try:
+        if moved:
+            await authority.publish_pending(old)
+            await authority.publish_pending(new)
+    except BaseException:
+        release()
+        raise
     return entry, release
 
 

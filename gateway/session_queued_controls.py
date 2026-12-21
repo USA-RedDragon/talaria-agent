@@ -45,7 +45,7 @@ def _interactive(authority, session_id):
     counts, a write). Under WAL it takes the lock-free reader pool, as ``_pending_rows`` does there."""
     sources = authority.launch_sources
     if session_id not in sources:
-        found = authority_persistence(authority).sessions.get(session_id)
+        found = authority._session_row(session_id)
         if found is None:
             return False
         # The first turn's routing write relabels a surface's row ``local``; its surface is then
@@ -78,8 +78,11 @@ def pending_rows(authority, ref):
             if not (row['status'] == 'queued' and is_resuming(row['admission_id']))}
     entry = authority.steer_transfers.get(ref.session_id)
     agent = _adopted_agent(authority, ref.session_id, entry[0]) if entry is not None else None
+    prefetched = authority._prefetched if entry is not None else None
+    transfers = prefetched[3] if prefetched is not None and prefetched[0] == ref.session_id else None
     for admission_id in entry[1] if entry is not None else ():
-        row = authority_persistence(authority).admissions.get(admission_id=admission_id)
+        row = (transfers[admission_id] if transfers is not None else
+               authority_persistence(authority).admissions.get(admission_id=admission_id))
         if row is not None and row.status == 'terminal' and row.outcome == STEERING:
             rows[admission_id] = admission_row(row)
             if agent is not None and _read(agent, admission_id):
@@ -112,18 +115,23 @@ def arm_read_hook(authority, session_id, agent):
     loop = asyncio.get_running_loop()
     ref = SessionRef(authority.profile_id, session_id)
 
-    def publish():
+    from gateway.session_runtime_workers import track_mutation
+
+    async def publish():
         try:
-            authority._publish_pending(ref)
+            await authority.publish_pending(ref)
         except Exception:
             logger.warning('Could not publish the read steers of %s', session_id, exc_info=True)
+
+    def schedule():
+        track_mutation(authority, publish())
 
     def read(tickets):
         entry = authority.steer_transfers.get(session_id)
         if entry is None or not any(ticket in entry[1] for ticket in tickets):
             return  # not a transfer of the running claim
         with contextlib.suppress(RuntimeError):  # the loop closed meanwhile: nobody is left to tell
-            loop.call_soon_threadsafe(publish)
+            loop.call_soon_threadsafe(schedule)
     try:
         agent.steer_read_callback = read
     except AttributeError:
@@ -254,29 +262,33 @@ async def steer_queued(connection, ref, params):
                                                    admission_id=admission_id, generation=generation))
             with live.event_stream.lock:
                 _unregister(authority, session_id, generation, admission_id)
-            authority._publish_pending(ref)
-            authority._schedule(ref)
+            await authority.publish_pending(ref)
+            if session_id in authority.sessions:
+                authority._schedule(ref)
             raise AuthorityRefusal('steer_unavailable', field='admission_id',
                                    detail='the running turn ended before the steer reached it')
-        authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
+        await authority.publish_pending(ref)  # the card leaves the queue: its text is in the running turn
     return asdict(authority._receipt(admission_row(committed)))
 
 
-def publish_transfers(authority, ref, generation):
-    """After the claim's settlement: each admission it carried publishes the outcome it settled to
-    (``steered``, or ``cancelled`` for an interrupted transfer, as a turn's completion reports it)."""
+async def publish_transfers(authority, ref, generation):
+    """Publish the outcomes of the transfers the claim carried, in their original order."""
     live = authority.sessions.get(ref.session_id)
     entry = authority.steer_transfers.get(ref.session_id)
     if live is None or entry is None or entry[0] != generation:
         return
-    with live.event_stream.lock:
-        authority.steer_transfers.pop(ref.session_id, None)
-    for admission_id in entry[1]:
-        row = authority_persistence(authority).admissions.get(admission_id=admission_id)
+    async with authority._prepared_pending(ref, live) as (current, _):
+        if not current or authority.steer_transfers.get(ref.session_id) is not entry:
+            return
+        transfers = authority._prefetched[3]
+        authority.steer_transfers.pop(ref.session_id)
+    for admission_id, row in transfers.items():
+        if authority.sessions.get(ref.session_id) is not live:
+            return
         if row is not None and row.status == 'terminal' and row.outcome in ('steered', 'interrupted'):
-            authority._settle_cancelled(ref, admission_id,
-                                        outcome='steered' if row.outcome == 'steered' else 'cancelled')
-    authority._publish_pending(ref)  # an undelivered transfer is queued again
+            await authority._settle_cancelled(ref, admission_id,
+                                              outcome='steered' if row.outcome == 'steered' else 'cancelled')
+    await authority.publish_pending(ref)
 
 
 async def replace_queued(connection, ref, params):
@@ -298,15 +310,21 @@ async def replace_queued(connection, ref, params):
         authority.cancel_obligations.add(old_id)  # owed from before the write, like prompt.cancel
     elif (receipt.status, receipt.outcome) != ('terminal', 'cancelled'):
         raise AuthorityRefusal('admission_conflict')  # that request id names other work
-    try:
-        admitted = await authority.submit(actor, request, queue_while_restarting=connection._operator is True,
-                                          replaces=QueuedReplacement(old_id))
-    finally:
-        old = store.admissions.get(admission_id=old_id)
-        if old_id in authority.cancel_obligations and (old.status, old.outcome) == ('terminal', 'cancelled'):
-            authority._settle_cancelled(ref, old_id)
-        elif old.status == 'queued':
-            authority.cancel_obligations.discard(old_id)  # refused: nothing committed
-    from gateway.session_ingress_media import release_admission_media
-    await asyncio.to_thread(release_admission_media, store, old_id)
-    return asdict(admitted)
+    from gateway.session_runtime_workers import track_mutation
+
+    async def replace():
+        try:
+            admitted = await authority.submit(actor, request, queue_while_restarting=connection._operator is True,
+                                              replaces=QueuedReplacement(old_id))
+        finally:
+            old = await asyncio.to_thread(store.admissions.get, admission_id=old_id)
+            if (old_id in authority.cancel_obligations and old is not None
+                    and (old.status, old.outcome) == ('terminal', 'cancelled')):
+                await authority._settle_cancelled(ref, old_id, obligated=True)
+            elif old is None or old.status == 'queued':
+                authority.cancel_obligations.discard(old_id)
+        from gateway.session_ingress_media import release_admission_media
+        await asyncio.to_thread(release_admission_media, store, old_id)
+        return asdict(admitted)
+
+    return await asyncio.shield(track_mutation(authority, replace()))

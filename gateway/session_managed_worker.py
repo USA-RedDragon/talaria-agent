@@ -783,12 +783,13 @@ async def execute_managed(authority, ref, row, policy):
             raise
         await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
         live = authority.sessions[ref.session_id]
-        with live.event_stream.lock:
-            live.controls.snapshot(ref.session_id, None)
-            authority._publish_pending(ref)
-            live.event_stream.publish(ref.session_id, {'text': 'Worker execution is unknown.',
-                'content': 'Worker execution is unknown.', 'admission_id': row['admission_id'], 'outcome': 'unknown',
-                'status': 'error'})  # the message.complete TurnStatus: never painted as a normal finish
+        async with authority._prepared_pending(ref, live) as (current, _):
+            if current:
+                live.controls.snapshot(ref.session_id, None)
+                authority._publish_pending(ref)
+                live.event_stream.publish(ref.session_id, {'text': 'Worker execution is unknown.',
+                    'content': 'Worker execution is unknown.', 'admission_id': row['admission_id'], 'outcome': 'unknown',
+                    'status': 'error'})  # the message.complete TurnStatus: never painted as a normal finish
         waiter = authority.waiters.pop(row['admission_id'], None)
         if waiter is not None and not waiter.done():
             waiter.set_result('Worker execution is unknown.')

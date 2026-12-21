@@ -181,21 +181,26 @@ def _discards(authority):
     return discards
 
 
-async def keep_from_discard(authority, session_id):
-    """``attach``, after its last other await: a chat a fresh launch was about to delete is kept. The
-    take-back itself never yields, so the viewer joins in the same loop step and a later start sees it
-    watched; a start claims only on the loop. A delete in flight holds the lock across its write, so
-    that wait runs off the loop and the take-back is retried after it."""
+def try_keep_from_discard(authority, session_id):
     discards = getattr(authority, '_onboarding_discards', None)
-    while discards is not None and session_id in discards.ids:
-        if discards.lock.acquire(blocking=False):
-            discards.ids.discard(session_id)
-            discards.lock.release()
-            return
+    if discards is None or session_id not in discards.ids:
+        return True
+    if not discards.lock.acquire(blocking=False):
+        return False
+    try:
+        discards.ids.discard(session_id)
+        return True
+    finally:
+        discards.lock.release()
 
-        def delete_finished():
-            with discards.lock:
-                pass
+
+async def keep_from_discard(authority, session_id):
+    """Wait off-loop for any in-flight onboarding deletion and take back its claim."""
+    def delete_finished():
+        with authority._onboarding_discards.lock:
+            pass
+
+    while not try_keep_from_discard(authority, session_id):
         await asyncio.to_thread(delete_finished)
 
 

@@ -343,9 +343,15 @@ async def observe_api_turn(admitted, **kwargs):
         observer['tool_progress_callback'] = kwargs['tool_progress_callback']
     registered = observers.setdefault(row['admission_id'], [])
     registered.append(observer)
+    from gateway.session_runtime_workers import track_mutation
+
+    async def start():
+        await authority.publish_pending(ref)
+        if ref.session_id in authority.sessions:
+            authority._schedule(ref)
+
     try:
-        authority._publish_pending(ref)
-        authority._schedule(ref)
+        await asyncio.shield(track_mutation(authority, start()))
         await asyncio.shield(waiter)
     except AuthorityRefusal as exc:
         # Retirement releases every observer with runtime_draining, the same reason a refused

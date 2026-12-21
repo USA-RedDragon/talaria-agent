@@ -181,23 +181,8 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
 
 async def _completion_ledger_io(operation, *args):
     """Join the physical ledger operation before cancellation can settle or discard its claim."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
-    cancelled = None
-    while True:
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            if task.cancelled():
-                raise
-            cancelled = exc
-        except Exception:
-            if cancelled is not None:
-                raise cancelled
-            raise
-        else:
-            if cancelled is not None:
-                raise cancelled
-            return result
+    from gateway.session_runtime_workers import joined_task
+    return await joined_task(asyncio.create_task(asyncio.to_thread(operation, *args)))
 
 
 class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin):

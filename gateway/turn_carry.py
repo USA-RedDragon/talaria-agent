@@ -1333,7 +1333,7 @@ async def _relay_frames(remote: _Remote) -> None:
                 authority = remote.authority
                 sid = params.get("session_id")
                 if remote.session_turn(sid, ending=True)[1] is not None and _live(authority, sid) is not None:
-                    await authority._publish_carried_pending(SessionRef(authority.profile_id, sid))
+                    await authority.publish_pending(SessionRef(authority.profile_id, sid))
             else:
                 _relay_one(remote, params)
         except Exception:
@@ -1467,7 +1467,7 @@ async def _pick_up(remote: _Remote) -> None:
                 turn_boundary.show_record(authority, session_id, record)
             logger.info("Carried turn of %s handed over; resuming it here", session_id)
         try:
-            await authority._publish_carried_pending(ref)
+            await authority.publish_pending(ref)
         except Exception:
             logger.debug("Pending publish after a carried turn failed", exc_info=True)
         authority._schedule(ref)
