@@ -92,12 +92,17 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         batch = [sid for sid in snapshot[start:start + LISTING_BATCH] if _readable(authority, actor, sid)]
         if not batch:
             continue
-        rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)
-        if authority.retiring or authority.retired:
-            return []  # parked or unserved during the read: nothing here is this profile's to list any more
+        owners = {sid: authority.sessions[sid] for sid in batch}
+        while True:
+            returned = [live.returned_claims for live in owners.values()]
+            rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)
+            if authority.retiring or authority.retired:
+                return []
+            if returned == [live.returned_claims for live in owners.values()]:
+                break
         for sid in batch:
             live, row = authority.sessions.get(sid), rows.get(sid)
-            if live is None or row is None:
+            if live is not owners[sid] or row is None:
                 continue  # retired during the read, or its row was deleted (``_handle``'s not_found)
             admissions = pending.get(sid, [])
             generation = row['runtime_generation'] - int(_unpublished_claim(live, admissions) is not None)

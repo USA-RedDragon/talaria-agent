@@ -83,6 +83,7 @@ class LiveSession:
     # still see the claim as started, so no snapshot shows a terminal row without its completion.
     settling: dict = field(default_factory=dict)
     claiming: dict | None = None
+    returned_claims: int = 0
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None
@@ -1607,6 +1608,7 @@ class SessionAuthority:
             ready.set_result(claimed)
             if claimed and not await stamped:
                 await self._return_unstarted_claim(store, claimed)
+                live.returned_claims += 1
 
         task = track_mutation(self, own_claim())
         started = False

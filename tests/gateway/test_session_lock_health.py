@@ -204,6 +204,46 @@ async def test_classic_turn_taking_route_during_stamp_defers_claim(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_listing_read_during_returned_claim_never_reports_a_start(tmp_path, monkeypatch):
+    from gateway import session_live_listing
+    from gateway.config import Platform
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _):
+        live = authority.sessions[ref.session_id]
+        monkeypatch.setattr(live.source, 'platform', Platform.TELEGRAM)
+        store = authority.persistence
+        row, _ = store.admissions.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                                        session_id=ref.session_id, request_id='head', payload={'text': 'queued'})
+        entered, release = _hold_pending_read(monkeypatch, lambda rows: any(item['status'] == 'started' for item in rows))
+        read, publish = threading.Event(), threading.Event()
+        facts = session_live_listing._store_facts
+
+        def pause(*args):
+            result = facts(*args)
+            read.set()
+            assert publish.wait(5)
+            return result
+
+        monkeypatch.setattr(session_live_listing, '_store_facts', pause)
+        work = asyncio.create_task(authority._claim_next(ref, live))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            listing = asyncio.create_task(session_live_listing.live_entries(authority, connection.actor))
+            assert await asyncio.to_thread(read.wait, 3)
+            work.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        finally:
+            release.set()
+            publish.set()
+        entry = next(item for item in await listing if item.session_id == ref.session_id)
+        assert entry.handle.execution_state == 'idle'
+        assert entry.handle.execution_generation == store.sessions.get(ref.session_id).runtime_generation
+        assert [(r['admission_id'], r['status']) for r in entry.pending] == [(row.admission_id, 'queued')]
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder
