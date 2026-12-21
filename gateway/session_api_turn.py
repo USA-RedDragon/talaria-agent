@@ -332,6 +332,8 @@ async def observe_api_turn(admitted, **kwargs):
         if callback:
             callback(result.get('final_response') or '')
         return result, usage
+    if ref.session_id not in authority.sessions:
+        restore_api_session(authority, ref.session_id)
     waiter = authority.waiters.setdefault(row['admission_id'], asyncio.get_running_loop().create_future())
     observers = getattr(authority, 'api_observers', None)
     if observers is None:
