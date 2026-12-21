@@ -480,12 +480,13 @@ class SessionAuthority:
 
             def read_history():
                 self._check_history_access(actor, ref, live)
-                if prepared_tail is not None:
-                    windowed = self.unless_deleted(ref, lambda: tail_history(self, ref, prepared_tail, *tail))
-                    return (tuple(windowed[0]), None, windowed) if windowed is not None else None
-                if history:
-                    return self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None, None
-                return (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False)), None
+                with stage('lhist'):
+                    if prepared_tail is not None:
+                        windowed = self.unless_deleted(ref, lambda: tail_history(self, ref, prepared_tail, *tail))
+                        return (tuple(windowed[0]), None, windowed) if windowed is not None else None
+                    if history:
+                        return self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None, None
+                    return (), self.unless_deleted(ref, lambda: transcript_target(self, ref, restore=False)), None
 
             locked = time.perf_counter()
             try:
