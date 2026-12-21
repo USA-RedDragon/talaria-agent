@@ -244,6 +244,38 @@ async def test_listing_read_during_returned_claim_never_reports_a_start(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_head_refusal_does_not_repeat_a_concurrent_cancellation(tmp_path, monkeypatch):
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    with db:
+        monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+        receipt = await _submit(authority, 'queued')
+        stream = authority.sessions[REF.session_id].event_stream
+        epoch, sequence = stream.watermark()
+        get = admission_store_operation('get_session_admission')
+        entered, release = threading.Event(), threading.Event()
+
+        def pause(*args, **kwargs):
+            row = get(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return row
+
+        monkeypatch.setattr('persistence.sqlite.authority._admission_store.get_session_admission', pause)
+        work = asyncio.create_task(authority._refuse_head(REF, receipt.admission_id, 'admission_conflict'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            await authority.cancel_queued(ACTOR, REF, receipt.admission_id)
+        finally:
+            release.set()
+            await work
+        frames = stream.since(epoch, sequence)['events']
+        assert [e['payload']['admission_id'] for e in frames if e['type'] == 'message.complete'] == [receipt.admission_id]
+
+
+@pytest.mark.asyncio
 async def test_cancel_publication_wait_keeps_loop_responsive(tmp_path, monkeypatch):
     from gateway.session_contract import Submission
     from tests.fixtures.storage_holder import raw_holder

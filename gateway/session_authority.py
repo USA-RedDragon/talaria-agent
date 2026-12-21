@@ -1700,7 +1700,13 @@ class SessionAuthority:
         ingress notice, the API's refusal) and its successors revalidate on their own merits."""
         from gateway.session_runtime_workers import tracked_write
         store = authority_persistence(self)
-        before = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+        live = self.sessions.get(ref.session_id)
+        if live is None:
+            return False
+        read = partial(store.admissions.get, admission_id=admission_id)
+        async with self._prepared_pending(ref, live, read_extra=read) as (current, before):
+            if not current:
+                return False
         if before is not None and before.status == 'queued':
             # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
             # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
