@@ -32,6 +32,26 @@ def test_distinct_sku_is_not_joined_by_stripping_its_suffix(wire, suffix):
     assert "provider" not in captured[0][1]
 
 
+@pytest.mark.parametrize("spelling", [f"{MODEL}:nitro", f"{MODEL}:floor", f"openrouter:{MODEL}", f"openrouter/{MODEL}"])
+def test_openrouter_spelling_cannot_escape_a_rule_bound_only_to_a_direct_host(wire, spelling):
+    store, captured, _ = wire
+    store.write("direct-release", {"targets": [{"connection_id": "deepinfra", "model": MODEL,
+        "selector": None}], "try_next": False, "formats": []}, expected_revision=0)
+    try:
+        _send(wire, {}, model=spelling)
+    except HostRoutingError:
+        pass
+    assert captured == []
+
+
+def test_known_local_connection_does_not_treat_an_ollama_tag_as_openrouter_routing(wire):
+    store, captured, _ = wire
+    _write_rule(store, "deepinfra")
+    _send(wire, {}, model=f"{MODEL}:nitro", provider="custom", endpoint="http://127.0.0.1:11434/v1")
+    assert captured[0][1]["model"] == f"{MODEL}:nitro"
+    assert "provider" not in captured[0][1]
+
+
 def test_deepinfra_image_api_refuses_ruled_model(wire, monkeypatch):
     from plugins.image_gen import deepinfra
 

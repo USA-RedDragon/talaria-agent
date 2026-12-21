@@ -1,8 +1,9 @@
 from collections.abc import Mapping
 from itertools import groupby
+from urllib.parse import urlsplit
 
+from hermes_cli.model_normalize import _normalize_provider_alias, _strip_matching_provider_prefix
 from hermes_constants import openrouter_variant_base
-from hermes_cli.model_normalize import _strip_matching_provider_prefix
 
 from .base import HostRoutingError, HostRuleUnsupported, HostTarget, NoEligibleHost, RequestContext, RuleSlice
 from .registry import new_host_routing_adapter, resolve_host_routing_connection
@@ -15,16 +16,18 @@ _ROUTE_HEADERS = frozenset({"host", "authorization", "proxy-authorization", "x-a
 _VIRTUAL_MODELS = frozenset({"openrouter/auto", "openrouter/free", "openrouter/pareto-code"})
 
 
-def _alternate_spelling(candidate: str, model: str, connection_id: str) -> bool:
+def _alternate_spelling(candidate: str, model: str, connection_id: str, provider: str | None) -> bool:
     if candidate.casefold() == model.casefold():
         return True
-    candidate = _strip_matching_provider_prefix(candidate, connection_id)
-    if connection_id == "openrouter":
-        candidate = openrouter_variant_base(candidate) or candidate
-    return candidate.casefold() == model.casefold()
+    if _strip_matching_provider_prefix(candidate, connection_id).casefold() == model.casefold():
+        return True
+    provider = provider or "openrouter"
+    stripped = _strip_matching_provider_prefix(candidate, provider)
+    return (stripped.casefold() == model.casefold()
+            or (provider == "openrouter" and (openrouter_variant_base(stripped) or "").casefold() == model.casefold()))
 
 
-def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
+def _matching_rules(rules, models, *, connection_id=None, provider=None) -> list[dict]:
     candidates = {model for model in models if isinstance(model, str) and model}
     entries = [(rule, entry) for rule in rules.values()
                for entry in rule["targets"] + rule.get("bindings", [])]
@@ -34,7 +37,7 @@ def _matching_rules(rules, models, *, connection_id=None) -> list[dict]:
     bound = []
     for rule, entry in entries:
         model = entry["model"]
-        if model not in exact and not any(_alternate_spelling(candidate, model, entry["connection_id"])
+        if model not in exact and not any(_alternate_spelling(candidate, model, entry["connection_id"], provider)
                                            for candidate in unresolved):
             continue
         if entry["connection_id"] == connection_id and rule not in bound:
@@ -154,17 +157,25 @@ def prepare_wire(client, kwargs: dict, *, provider: str, endpoint: str, mode: st
     wire_model = kwargs.get("model") or kwargs.get("modelId")
     model = model or wire_model
     rules = HostRuleStore().read()["rules"]
+    if not rules:
+        return client, kwargs
     candidates = (model, *wire_models(kwargs))
-    if rules and _indeterminate_model(candidates):
+    if _indeterminate_model(candidates):
         raise HostRuleUnsupported("The virtual route cannot prove the exact model release. No request was sent.")
-    if not _matching_rules(rules, candidates):
+    model_provider = _normalize_provider_alias(provider) if isinstance(provider, str) else None
+    try:
+        if urlsplit(str(endpoint or "")).hostname == "openrouter.ai":
+            model_provider = "openrouter"
+    except ValueError:
+        pass
+    if not _matching_rules(rules, candidates, provider=model_provider):
         return client, kwargs
     connection = resolve_host_routing_connection(provider, endpoint, mode)
     adapter = new_host_routing_adapter(connection)
     expected, _, _ = connection.model_pin(model)
     if expected != model and expected == wire_model and adapter.capabilities(model, mode).selector_scope != "none":
         candidates = (model, *wire_models({key: item for key, item in kwargs.items() if key != "model"}))
-    matches = _matching_rules(rules, candidates, connection_id=connection.connection_id)
+    matches = _matching_rules(rules, candidates, connection_id=connection.connection_id, provider=model_provider)
     if not matches:
         return client, kwargs
     if len(matches) != 1:
