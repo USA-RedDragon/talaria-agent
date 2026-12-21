@@ -600,10 +600,15 @@ class StoreHolder:
                 return None
         # Permit BEFORE the open: openers race for permits, not descriptors.
         if not self._read_budget.acquire(self):
-            note_read_pool_exhausted(self.db_path, self._read_budget.holders())
-            return None
+            try:
+                return self._read_pool.get_nowait()
+            except queue.Empty:
+                note_read_pool_exhausted(self.db_path, self._read_budget.holders())
+                return None
         conn = None  # bound before the try so the handlers can close a half-open one
+        opening = object()
         try:
+            self._read_budget.note_opening(opening)
             conn = self._connect_read_only(timeout=_READ_BUSY_TIMEOUT_S)
             apply_database_pragmas(conn, db_label="state.db")
         except BaseException as exc:
@@ -619,6 +624,8 @@ class StoreHolder:
                 self._read_open_failed_at = time.monotonic()
             logger.debug("read-only connection open failed for %s", self.db_path, exc_info=True)
             return None
+        finally:
+            self._read_budget.note_return(opening)
         return conn
 
     def _evict_one_idle_read_conn(self) -> bool:
@@ -664,9 +671,11 @@ class StoreHolder:
             return
         self._log_reopen_notice("read")
         conn = self._checkout_read_conn()
+        if conn is None and not pooled_only:
+            conn = self._wait_for_reader_or_lock_writer()
         if conn is not None:
-            self._read_budget.note_checkout(conn, reader_site())
             try:
+                self._read_budget.note_checkout(conn, reader_site())
                 yield conn
             finally:
                 self._read_budget.note_return(conn)
@@ -686,7 +695,7 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with self._lock:
+        try:
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -703,6 +712,20 @@ class StoreHolder:
             finally:
                 with suppress(sqlite3.Error):
                     conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
+
+        finally:
+            self._lock.release()
+
+    def _wait_for_reader_or_lock_writer(self) -> Optional[sqlite3.Connection]:
+        """Return a recycled WAL reader, or None with the writer mutex acquired."""
+        while self._wal_active and not self.read_only and not self._read_conns_closed:
+            try:
+                return self._read_pool.get(timeout=0.01)
+            except queue.Empty:
+                if self._lock.acquire(blocking=False):
+                    return None
+        self._lock.acquire()
+        return None
 
     @contextmanager
     def _read_ctx_with_timeout(self, busy_timeout_s: float) -> Iterator[sqlite3.Connection]:

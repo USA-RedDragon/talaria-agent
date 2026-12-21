@@ -163,6 +163,10 @@ class _PathReadBudget:
         self._duplicate_handles_warned = False
         # id(conn) -> the call site reading with it, while it is checked out (diagnostic for the exhaustion warning).
         self._checked_out: dict[int, str] = {}
+        self._allocated = 0
+
+    def note_opening(self, token) -> None:
+        self.note_checkout(token, f"opening {reader_site()}")
 
     def note_checkout(self, conn, site: str) -> None:
         with self._lock:
@@ -176,7 +180,13 @@ class _PathReadBudget:
         """``site xN`` for each call site holding a pooled reader now, most first."""
         with self._lock:
             counts = collections.Counter(self._checked_out.values())
-        return ", ".join(f"{site} x{n}" for site, n in counts.most_common(8))
+            idle = sum(member._read_pool.qsize() for member in self._members)
+            missing = self._allocated - len(self._checked_out) - idle
+            free = _READ_POOL_MAX - self._allocated
+        for label, n in (("idle", idle), ("untracked", missing), ("free", free)):
+            if n > 0:
+                counts[label] = n
+        return ", ".join(f"{site} x{n}" for site, n in counts.most_common())
 
     def register(self, db: "StoreHolder") -> None:
         with self._lock:
@@ -228,13 +238,17 @@ class _PathReadBudget:
         if not self._acquire_process_permit():
             return False
         if self._acquire_path_permit(requester):
+            with self._lock:
+                self._allocated += 1
             return True
         _process_read_permits.release()
         return False
 
     def release(self) -> None:
         """Return one connection's permits. Pairs with a successful acquire()."""
-        self.permits.release()
+        with self._lock:
+            self.permits.release()
+            self._allocated -= 1
         _process_read_permits.release()
 
     def _acquire_process_permit(self) -> bool:
@@ -318,9 +332,8 @@ def note_read_pool_exhausted(db_path, holders: str = "") -> None:
         _pool_exhaustion_warned_at[key] = now
         suppressed = _pool_exhaustion_suppressed.pop(key, 0)
     logger.warning(
-        "read pool at capacity (%d) for %s; serving this read from the locked writer connection, so it waits "
-        "behind every in-flight write%s. Sustained, this means long writes or slow storage (a network "
-        "filesystem) are holding readers too. Logged at most once per %.0fs per database.%s",
+        "read pool at capacity (%d) for %s; no reader available; reads may fall back to the locked writer connection"
+        "%s. Logged at most once per %.0fs per database.%s",
         _READ_POOL_MAX, db_path,
         f" ({suppressed} more reads since the last warning)" if last is not None else "",
         _POOL_EXHAUSTION_WARN_INTERVAL_S,
