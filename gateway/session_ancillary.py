@@ -252,12 +252,15 @@ async def read(connection, ref, params, *, kind):
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
     authorize(connection, ref, params, 'session:read')
-    # In a worker thread (it inherits the dispatch's owner scope): the projection takes the session's
-    # event lock, which every streamed token takes too, reads state.db (compression lineage, local
-    # receipt, control meta) and the process registry under its lock. Clients poll these every 1-5 s per
-    # open session, so on the loop they were a large share of loop time with many sessions running.
-    return await asyncio.to_thread(locked_projection, authority, authority.sessions[ref.session_id], ref,
-                                   partial(_project, authority, ref, params, kind))
+    live = authority.sessions[ref.session_id]
+    result = await asyncio.to_thread(locked_projection, authority, live, ref,
+                                     partial(_project, authority, ref, params, kind))
+    if kind not in ('subagents', 'processes'):
+        return result
+    page = await asyncio.to_thread(result)
+    if authority.sessions.get(ref.session_id) is not live:
+        raise AuthorityRefusal('not_found')
+    return page
 
 
 def locked_projection(authority, live, ref, project):
@@ -287,27 +290,24 @@ def _project(authority, ref, params, kind):
     # chat as long as its subagent does, however the parent agent was rebuilt.
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
     if kind == 'subagents':
-        finished, total, after = _finished_roster(authority, ref, records, params)
-        return {'subagents': [subagent_row(record) for record in records], 'delegations': [],
-                'finished': finished, 'finished_total': total, 'finished_next': after}
+        return partial(_finished_roster, authority, physical_target(authority, ref),
+                       [subagent_row(record) for record in records], params)
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
     if kind == 'todos':
         return subagent_todos(authority, ref, records, params['subagent_id'])
-    rows, total, after = process_snapshot(authority, ref, agent, records, params)
-    return {'processes': rows, 'finished_total': total, 'finished_next': after}
+    return _process_page_reader(authority, ref, agent, records, params)
 
 
-def _finished_roster(authority, ref, records, params):
-    """``(rows, total, next cursor)``: one page of the chat's subagents that ended, from its stored delegate children
-    (``session_finished_subagents``); *params* carry ``finished_limit`` and ``finished_after``."""
+def _finished_roster(authority, target, rows, params):
     from gateway.session_finished_subagents import finished_subagents
     from gateway.session_persistence import authority_persistence
     store = authority_persistence(authority)
-    target = physical_target(authority, ref)
     conversation = {target, store.lineage.tip(target) or target}
-    return finished_subagents(store, sorted(conversation), {r.get('subagent_id') for r in records}, scope=target,
-                              limit=params['finished_limit'], after=params.get('finished_after'))
+    finished, total, after = finished_subagents(
+        store, sorted(conversation), {r.get('subagent_id') for r in rows}, scope=target,
+        limit=params['finished_limit'], after=params.get('finished_after'))
+    return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}
 
 
 def _owned_targets(connection, ref, params, *, select):
@@ -803,9 +803,8 @@ def _owned_locked(registry, keys, owners):
             if p.session_key in keys and (p.owner_task_id or p.task_id) in owners]
 
 
-def process_snapshot(authority, ref, agent, records, params):
-    """``(rows, total, next cursor)``: the chat's registry processes, running and just finished, whole, then one
-    page of its retained receipts (``total`` counts those; a registry never loaded has none of its own)."""
+def _process_page_reader(authority, ref, agent, records, params):
+    """Capture live ownership and output together; read receipts outside the event lock."""
     module = sys.modules.get('tools.process_registry')
     keys, owners = _ownership(authority, ref, agent, records)
     rows = []
@@ -820,23 +819,19 @@ def process_snapshot(authority, ref, agent, records, params):
                      'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
                      'completion_reason': p.completion_reason if p.exited else None,
                      'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]} for p in _owned_locked(registry, keys, owners)]
-    retained, total, after = _retained_rows(authority, ref, keys, owners, {row['session_id'] for row in rows}, params)
-    return rows + retained, total, after
+    return partial(_retained_rows, authority, physical_target(authority, ref), keys, owners, rows, params)
 
 
-def _retained_rows(authority, ref, keys, owners, shown, params):
-    """``(rows, total, next cursor)``: one page of the chat's finished commands the registry forgot, from their
-    retained receipts (7 days): a finished subagent's command belongs to the chat as long as its stored subagent does."""
+def _retained_rows(authority, scope, keys, owners, live_rows, params):
     from gateway.session_finished_subagents import decode_cursor, encode_cursor
     from gateway.session_persistence import authority_persistence
     from tools.process_registry_results import retained_page
-    scope = physical_target(authority, ref)
+    shown = {row['session_id'] for row in live_rows}
     after = decode_cursor(params.get('finished_after'), 'process', scope)
 
     def subagents():
         store = authority_persistence(authority)
-        target = physical_target(authority, ref)
-        return set(store.lineage.delegate_subagent_ids([target, store.lineage.tip(target) or target]))
+        return set(store.lineage.delegate_subagent_ids([scope, store.lineage.tip(scope) or scope]))
     page, total, more = retained_page(keys, owners, subagents, limit=params['finished_limit'], after=after)
     rows = [{'session_id': r['id'], 'command': str(r['command'])[:200], 'status': 'exited',
              'exit_code': r.get('exit_code'), 'started_epoch': r.get('started_at'),
@@ -844,4 +839,5 @@ def _retained_rows(authority, ref, keys, owners, shown, params):
              'output_tail': str(r.get('output') or '')[-_PROCESS_TAIL_CHARS:]}
             for exited, r in page if r['id'] not in shown]
     last = page[-1] if page else None
-    return rows, total, encode_cursor('process', scope, last[0], last[1]['id']) if more and last else None
+    cursor = encode_cursor('process', scope, last[0], last[1]['id']) if more and last else None
+    return {'processes': live_rows + rows, 'finished_total': total, 'finished_next': cursor}
