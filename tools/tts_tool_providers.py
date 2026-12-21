@@ -219,10 +219,14 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
 def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
+    from agent.host_routing.policy import refuse_unconverted
+
+    model = el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID)
+    refuse_unconverted("ElevenLabs speech synthesis", model)
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
     audio_generator = client.text_to_speech.convert(
         text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-        model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
+        model_id=model,
         output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
     with open(output_path, "wb") as f:
         f.writelines(audio_generator)
@@ -396,6 +400,9 @@ def _generate_minimax_tts(text: str, output_path: str, tts_config: dict[str, Any
     runtime = _resolve_minimax_tts_runtime(tts_config)
     mm_config = _section(tts_config, "minimax")
     model = mm_config.get("model", DEFAULT_MINIMAX_MODEL)
+    from agent.host_routing.policy import refuse_unconverted
+
+    refuse_unconverted("MiniMax speech synthesis", model)
     voice_id = mm_config.get("voice_id", DEFAULT_MINIMAX_VOICE_ID)
     base_url = runtime.endpoint
     # MiniMax scopes TTS requests by GroupId (``?GroupId=<id>`` on the t2a_v2 URL): config or
@@ -449,6 +456,10 @@ def _generate_minimax_tts(text: str, output_path: str, tts_config: dict[str, Any
 def _generate_mistral_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     api_key = _require_key("MISTRAL_API_KEY", "mistral", "Get one at https://console.mistral.ai/")
     mi_config = tts_config.get("mistral") or {}
+    from agent.host_routing.policy import refuse_unconverted
+
+    model = mi_config.get("model", DEFAULT_MISTRAL_TTS_MODEL)
+    refuse_unconverted("Mistral speech synthesis", model)
     client_kwargs: dict[str, Any] = {"api_key": api_key}
     if mi_config.get("base_url"):
         client_kwargs["server_url"] = mi_config["base_url"]  # the Mistral SDK calls it server_url
@@ -456,7 +467,7 @@ def _generate_mistral_tts(text: str, output_path: str, tts_config: dict[str, Any
     try:
         with Mistral(**client_kwargs) as client:
             response = client.audio.speech.complete(
-                model=mi_config.get("model", DEFAULT_MISTRAL_TTS_MODEL), input=text,
+                model=model, input=text,
                 voice_id=mi_config.get("voice_id") or DEFAULT_MISTRAL_TTS_VOICE_ID,
                 response_format=_tts_response_format_from_path(output_path))
             audio_bytes = base64.b64decode(response.audio_data)
@@ -566,6 +577,9 @@ def _generate_gemini_tts(text: str, output_path: str, tts_config: dict[str, Any]
         raise ValueError("GEMINI_API_KEY not set. Get one at https://aistudio.google.com/app/apikey")
     gemini_config = _section(tts_config, "gemini")
     model = str(gemini_config.get("model", DEFAULT_GEMINI_TTS_MODEL)).strip() or DEFAULT_GEMINI_TTS_MODEL
+    from agent.host_routing.policy import refuse_unconverted
+
+    refuse_unconverted("Gemini speech synthesis", model)
     voice = str(gemini_config.get("voice", DEFAULT_GEMINI_TTS_VOICE)).strip() or DEFAULT_GEMINI_TTS_VOICE
     from hermes_cli.config import get_env_value
     from agent.gemini_urls import normalize_gemini_base_url

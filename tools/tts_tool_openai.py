@@ -125,6 +125,9 @@ def _openai_speech_create_with_format_fallback(client, create_kwargs: dict[str, 
     ``pcm`` request as mp3 would leave mp3 bytes mislabeled under the requested
     extension. Those rejections propagate unchanged (#73470 review).
     """
+    from agent.host_routing.policy import refuse_unconverted, wire_models
+
+    refuse_unconverted("OpenAI-compatible speech synthesis", *wire_models(create_kwargs))
     try:
         return client.audio.speech.create(**create_kwargs)
     except Exception as exc:
@@ -138,6 +141,7 @@ def _openai_speech_create_with_format_fallback(client, create_kwargs: dict[str, 
         )
         retry_kwargs = dict(create_kwargs, response_format="mp3")
         retry_kwargs["extra_headers"] = {"x-idempotency-key": str(uuid.uuid4())}
+        refuse_unconverted("OpenAI-compatible speech synthesis", *wire_models(retry_kwargs))
         return client.audio.speech.create(**retry_kwargs)
 
 
@@ -170,6 +174,9 @@ def _generate_openai_tts(
     # The managed gateway only serves MANAGED_OPENAI_TTS_MODELS; coerce any other model
     # unless the user redirected base_url to their own endpoint.
     if is_managed and not explicit_base_url and not config_base_url and model not in MANAGED_OPENAI_TTS_MODELS:
+        from agent.host_routing.policy import refuse_legacy_fallback
+
+        refuse_legacy_fallback(model)
         logger.warning(
             "TTS: managed OpenAI audio gateway does not support model %r; "
             "falling back to %s. Set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY "

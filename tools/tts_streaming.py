@@ -239,13 +239,16 @@ class ElevenLabsStreamer(StreamingTTSProvider):
         from tools.tts_tool_providers import (
             DEFAULT_ELEVENLABS_STREAMING_MODEL_ID, DEFAULT_ELEVENLABS_VOICE_ID, _elevenlabs_environment_kwargs,
         )
+        from agent.host_routing.policy import refuse_unconverted
+
+        model = self.section.get("streaming_model_id", self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID))
+        refuse_unconverted("ElevenLabs streaming speech synthesis", model)
         client = _import_elevenlabs()(
             api_key=_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"), **_elevenlabs_environment_kwargs(self.section),
         )
         yield from client.text_to_speech.convert(
             text=text, voice_id=self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-            model_id=self.section.get("streaming_model_id",
-                                      self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
+            model_id=model,
             output_format="pcm_24000")
 
 
@@ -298,13 +301,17 @@ class OpenAIStreamer(StreamingTTSProvider):
     def stream(self, text: str) -> Iterator[bytes]:
         from openai import OpenAI
         from hermes_cli.config import get_env_value
+        from agent.host_routing.policy import refuse_unconverted
+
+        model = self.section.get("model", "gpt-4o-mini-tts")
+        refuse_unconverted("OpenAI-compatible streaming speech synthesis", model)
         client = OpenAI(
             api_key=(self.section.get("api_key") or resolve_openai_audio_api_key()),
             base_url=(self.section.get("base_url") or get_env_value("OPENAI_BASE_URL") or None))
         from tools.tts_tool_openai import _openai_extra_body
         extra = {"extra_body": body} if (body := _openai_extra_body(self.section)) else {}
         with client.audio.speech.with_streaming_response.create(
-            model=self.section.get("model", "gpt-4o-mini-tts"), voice=self.section.get("voice", "alloy"),
+            model=model, voice=self.section.get("voice", "alloy"),
             input=text, response_format="pcm", **extra,
         ) as response:
             # Runs on the first next(), before any audio is yielded, so consumers reading
@@ -337,6 +344,9 @@ class GeminiStreamer(StreamingTTSProvider):
         from hermes_cli.config import get_env_value
         api_key = _gemini_key()
         model = str(self.section.get("model", DEFAULT_GEMINI_TTS_MODEL)).strip() or DEFAULT_GEMINI_TTS_MODEL
+        from agent.host_routing.policy import refuse_unconverted
+
+        refuse_unconverted("Gemini streaming speech synthesis", model)
         voice = str(self.section.get("voice", DEFAULT_GEMINI_TTS_VOICE)).strip() or DEFAULT_GEMINI_TTS_VOICE
         from agent.gemini_urls import normalize_gemini_base_url
         base_url = normalize_gemini_base_url(
