@@ -12,7 +12,7 @@ from persistence.sqlite._state.common import fts_rebuild_admission
 from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER
 from persistence.sqlite._state.health import note_storage_error
 from sqlite_support import routed_sessions_setting
-from storage_errors import is_fts_scoped_corruption_error, is_malformed_db_error
+from persistence.sqlite._diagnostics import is_fts_scoped_corruption_error, is_malformed_db_error
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables
 from persistence.sqlite._schema_ddl import (

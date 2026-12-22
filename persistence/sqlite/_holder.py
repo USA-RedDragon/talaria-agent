@@ -60,7 +60,7 @@ from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
-from storage_errors import is_malformed_db_error, is_sqlite_lock_error
+from persistence.sqlite._diagnostics import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
 from ._schema import (

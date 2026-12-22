@@ -33,7 +33,7 @@ from persistence import (
     PermanentStoreError, PersistenceCapabilities, PersistenceError, ProfileScope, SearchIndexCorrupt, StoreContention,
     StoreQuarantined, StoreReplaced, StoreUnavailable, TransientStoreError,
 )
-from storage_errors import is_disk_full_error, is_fts_scoped_corruption_error, is_sqlite_lock_error
+from persistence.sqlite._diagnostics import is_disk_full_error, is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from . import _registry
 from ._holder import StoreHolder
@@ -144,7 +144,11 @@ def translated() -> Iterator[None]:
     except StateDbCorruptError as exc:
         raise StoreQuarantined(str(exc)) from exc
     except sqlite3.Error as exc:
-        raise _store_error(exc) from exc
+        from ._diagnostics import driver_failure_info
+
+        error = _store_error(exc)
+        error.failure_info = driver_failure_info(exc)
+        raise error from exc
 
 
 # The SQLite backend's own pool for the awaitable form, shared by every backend in the process. Its size is the

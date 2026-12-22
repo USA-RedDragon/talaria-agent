@@ -4,8 +4,8 @@ strings as well as live sqlite3 exceptions."""
 
 import sqlite3
 
-from storage_errors import _MALFORMED_SCHEMA_MARKERS, is_sqlite_lock_error
-from storage_errors import classify_persistence_error as _classify_storage_error
+from persistence.sqlite._diagnostics import _MALFORMED_SCHEMA_MARKERS, is_sqlite_lock_error
+from persistence.sqlite._diagnostics import classify_persistence_error as _classify_storage_error
 
 # SQLITE_IOERR as a substring (wrapped strings still classify).
 _DISK_IO_ERROR_MARKER = "disk i/o error"

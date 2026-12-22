@@ -31,7 +31,7 @@ from persistence.sqlite._state.common import (
     _acquire_db_flock, _clear_lock_holder_record, _describe_lock_holder, _read_lock_holder_record,
     is_advisory_lock_contention,
 )
-from storage_errors import is_disk_full_error
+from persistence.sqlite._diagnostics import is_disk_full_error
 
 # Tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")

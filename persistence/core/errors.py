@@ -10,7 +10,7 @@ No backend-specific exception (sqlite3.Error, driver timeouts) ever crosses the 
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional, Protocol, runtime_checkable
 
 from .identity import SessionId
 
@@ -49,7 +49,9 @@ __all__ = [
     "SessionRowMissing",
     "SessionWriteGuarded",
     "StaleFenceKind",
+    "StorageDiagnostics",
     "StoreContention",
+    "StoreFailureInfo",
     "StoreQuarantined",
     "StoreReplaced",
     "StoreUnavailable",
@@ -69,6 +71,7 @@ PERSISTENCE_ERROR_CAUSES = (
 class PersistenceError(Exception):
     """Catchable root for every error the persistence boundary is allowed to raise; never raised directly."""
 
+    failure_info: StoreFailureInfo | None = None
     cause = "unknown"
 
 
@@ -396,3 +399,26 @@ MUTATION_GUARD_REFUSALS = (TurnLeaseLost, CompressionInProgress)
 def busy_refusal(exc: BaseException) -> AuthorityRefusal:
     """The client-facing refusal for one of :data:`MUTATION_GUARD_REFUSALS`; a held compression lease is named in ``field``, because stopping the turn does not end it."""
     return AuthorityRefusal("session_busy", field="compression" if isinstance(exc, CompressionInProgress) else None)
+
+
+class StoreFailureInfo(NamedTuple):
+    """Driver failure categories used to preserve error policy across translations."""
+
+    driver: bool = False
+    database: bool = False
+    operational: bool = False
+    programming: bool = False
+
+
+@runtime_checkable
+class StorageDiagnostics(Protocol):
+    """Classify stored messages and failures that predate the typed error boundary."""
+
+    def driver_failure_info(self, exc: BaseException, /) -> StoreFailureInfo: ...
+    def classify_persistence_error(self, exc: BaseException | str | None, /) -> str: ...
+    def is_disk_full_error(self, exc: BaseException | str | None, /) -> bool: ...
+    def is_fts_scoped_corruption_error(self, exc: BaseException | str | None, /) -> bool: ...
+    def is_driver_lock_error(self, exc: BaseException | str | None, /) -> bool: ...
+    def is_lock_contention(self, exc: BaseException | str | None, /) -> bool: ...
+    def is_malformed_db_error(self, exc: BaseException, /) -> bool: ...
+    def schema_not_built(self, exc: BaseException, /) -> bool: ...

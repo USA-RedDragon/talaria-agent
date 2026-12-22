@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from persistence import ProfileScope, StorageHealth
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
+from persistence.core.errors import StorageDiagnostics
 
 __all__ = [
     "Persistence",
@@ -35,6 +36,7 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "storage_diagnostics",
     "storage_health",
     "store_exists",
     "store_location",
@@ -346,3 +348,10 @@ def close_all_stores() -> int:
     from persistence.sqlite import _registry
 
     return _registry.close_all()
+
+
+def storage_diagnostics() -> StorageDiagnostics:
+    """Classify local storage failures, including legacy errors without a bound store."""
+    from persistence.sqlite import _diagnostics
+
+    return _diagnostics

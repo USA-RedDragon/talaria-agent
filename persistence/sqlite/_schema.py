@@ -30,7 +30,7 @@ from persistence.sqlite._state.common import (
     escape_like as _escape_like, fts_rebuild_admission,
 )
 from persistence.sqlite._state.holders import _read_proc_argv
-from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
+from persistence.sqlite._diagnostics import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
     DELEGATION_RESULT_ELIGIBLE_SQL, DELEGATION_RESULT_INSERT_SQL, DELEGATION_RESULT_TRIGGERS_SQL,

@@ -1043,8 +1043,9 @@ def apply_durability_barriers(conn: sqlite3.Connection) -> bool:
 
 
 def schema_not_built(exc: BaseException) -> bool:
-    """``no such table/column``: FTS5 / core tables not created yet (brand new file mid-init)."""
-    return any(m in str(exc).lower() for m in ("no such table", "no such column"))
+    from storage_errors import schema_not_built as missing_schema
+
+    return missing_schema(exc)
 
 
 RETIRED_GENERATION_DIR_SUFFIX = ".retired-wal-"
