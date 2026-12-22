@@ -1020,6 +1020,8 @@ def _(rid, params: dict) -> dict:
 
 @method("clipboard.paste")
 def _(rid, params: dict) -> dict:
+    from tempfile import TemporaryDirectory
+
     session, err = _sess_building(params, rid)
     if err:
         return err
@@ -1027,18 +1029,18 @@ def _(rid, params: dict) -> dict:
         from hermes_cli.clipboard import has_clipboard_image, save_clipboard_image
     except Exception as e:
         return _err(rid, 5027, f"clipboard unavailable: {e}")
-    session["image_counter"] = session.get("image_counter", 0) + 1
-    img_dir = _session_images_dir(session)
-    img_dir.mkdir(parents=True, exist_ok=True)
-    img_path = (
-        img_dir / f"clip_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{session['image_counter']}.png")
-    # Save-first (CLI keybinding parity): more robust than a has_image() precheck.
-    if not save_clipboard_image(img_path):
-        session["image_counter"] = max(0, session["image_counter"] - 1)
-        return _ok(rid, {"attached": False, "message": (
-            "Clipboard has image but extraction failed" if has_clipboard_image()
-            else "No image found in clipboard")})
-    session.setdefault("attached_images", []).append(str(img_path))
+    with TemporaryDirectory(prefix="hermes-clipboard-") as scratch:
+        candidate = Path(scratch) / "clipboard.png"
+        # Save-first (CLI keybinding parity): more robust than a has_image() precheck.
+        if not save_clipboard_image(candidate):
+            return _ok(rid, {"attached": False, "message": (
+                "Clipboard has image but extraction failed" if has_clipboard_image()
+                else "No image found in clipboard")})
+        try:
+            with candidate.open("rb") as source:
+                img_path = _queue_attached_image(session, source, ".png", prefix="clip")
+        except Exception as exc:
+            return _err(rid, 5027, f"write failed: {exc}")
     return _ok(rid, _attached_image_result(session, img_path))
 
 
@@ -1058,6 +1060,13 @@ def _(rid, params: dict) -> dict:
         else:
             path_token, remainder = _split_path_input(raw)
             image_path = _resolve_attachment_path(path_token)
+            if image_path is None:
+                image_path = _restore_session_attachment(
+                    session, raw, allowed_dirs=("images", "cache/images", "image_cache"),
+                    max_bytes=_ATTACH_BYTES_MAX_BYTES,
+                )
+                if image_path is not None:
+                    remainder = ""
             if image_path is None:
                 return _err(rid, 4016, f"image not found: {path_token}")
         if image_path.suffix.lower() not in _IMAGE_EXTENSIONS:

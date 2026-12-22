@@ -11,6 +11,7 @@ import re
 import subprocess
 import threading
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -229,7 +230,7 @@ def preprocess_context_references(
 
 async def preprocess_context_references_async(
     message: str, *, cwd: str | Path, context_length: int, url_fetcher: UrlFetcher = None,
-    allowed_root: str | Path | None = None, plugins: bool = True,
+    allowed_root: str | Path | None = None, plugins: bool = True, hydrate_attachments: bool = True,
 ) -> ContextReferenceResult:
     refs = parse_context_references(message, plugins=plugins)
     if not refs:
@@ -248,7 +249,7 @@ async def preprocess_context_references_async(
     soft_limit = max(1, int(context_length * 0.25))
     tasks = (
         _expand_reference(ref, cwd_path, url_fetcher=url_fetcher, allowed_root=allowed_root_path,
-                          max_inline_tokens=hard_limit)
+                          max_inline_tokens=hard_limit, hydrate_attachments=hydrate_attachments)
         for ref in refs[:_MAX_EXPANDED_REFERENCES]
     )
     expanded = await asyncio.gather(*tasks)
@@ -293,11 +294,14 @@ _GIT_REFERENCE_ARGS: dict[str, Callable[[ContextReference], list[str]]] = {
 
 async def _expand_reference(
     ref: ContextReference, cwd: Path, *, url_fetcher: UrlFetcher = None, allowed_root: Path | None = None,
-    max_inline_tokens: int | None = None,
+    max_inline_tokens: int | None = None, hydrate_attachments: bool = True,
 ) -> Expansion:
     try:
         if ref.kind in ("file", "folder"):
-            return _expand_path_reference(ref, cwd, allowed_root=allowed_root, max_inline_tokens=max_inline_tokens)
+            return await asyncio.to_thread(
+                _expand_path_reference, ref, cwd, allowed_root=allowed_root, max_inline_tokens=max_inline_tokens,
+                hydrate_attachments=hydrate_attachments,
+            )
         if ref.kind in _GIT_REFERENCE_ARGS:
             git_args = _GIT_REFERENCE_ARGS[ref.kind](ref)
             return _expand_git_reference(ref, cwd, git_args, "git " + " ".join(git_args))
@@ -320,11 +324,22 @@ async def _expand_reference(
 
 
 def _expand_path_reference(ref: ContextReference, cwd: Path, *, allowed_root: Path | None = None,
-                           max_inline_tokens: int | None = None) -> Expansion:
+                           max_inline_tokens: int | None = None, hydrate_attachments: bool = True) -> Expansion:
     """``@file:`` / ``@folder:``: resolve, allow-check, then inline text / binary stub / listing."""
     is_folder = ref.kind == "folder"
     path = _resolve_path(cwd, ref.target, allowed_root=allowed_root)
     _ensure_reference_path_allowed(path)
+    if hydrate_attachments and not is_folder and not path.exists():
+        from hermes_cli.attachment_blobs import materialize_attachment
+        from hermes_constants import get_hermes_home
+
+        # Keep the unresolved spelling: a dangling symlink is not authority to hydrate its target.
+        with suppress(FileNotFoundError):
+            restored = materialize_attachment(
+                get_hermes_home(), cwd / Path(os.path.expanduser(ref.target)), allowed_dirs=("attachments",),
+            )
+            if restored is not None:
+                path = restored
     if not path.exists():
         return f"{ref.raw}: {ref.kind} not found", None
     if not (path.is_dir() if is_folder else path.is_file()):

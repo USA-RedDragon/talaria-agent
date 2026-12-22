@@ -22,7 +22,7 @@ async def expand_references(text, *, cwd, context_length, plugins=True):
     try:
         from agent.context_references import preprocess_context_references_async
         expand = partial(preprocess_context_references_async, cwd=cwd, context_length=context_length, allowed_root=cwd)
-        result = await (expand(text) if plugins else expand(text, plugins=False))
+        result = await (expand(text) if plugins else expand(text, plugins=False, hydrate_attachments=False))
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
         return text, None
@@ -103,8 +103,16 @@ async def managed_turn_text(authority, row, policy):
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
         return text, None
-    return await expand_references(text, cwd=policy.cwd, context_length=context_length,
-                                   plugins=not policy.ignore_user_config)
+    # Managed execution expands before the worker boots its profile scope. Bind only the
+    # owner home here; do not hydrate secrets or user config for bypass sessions.
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home_scope = set_hermes_home_override(authority.profile_id)
+    try:
+        return await expand_references(text, cwd=policy.cwd, context_length=context_length,
+                                       plugins=not policy.ignore_user_config)
+    finally:
+        reset_hermes_home_override(home_scope)
 
 
 def refused_turn_result(row, refusal):

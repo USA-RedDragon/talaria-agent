@@ -236,3 +236,58 @@ async def test_a_bypass_session_expands_built_in_references_only(tmp_path, monke
     finally:
         _context_reference_providers.pop('probe', None)
     assert 'PROJECT-NOTES' in sent[0]['text'] and 'PLUGIN-RAN' not in sent[0]['text']
+
+
+@pytest.mark.asyncio
+async def test_a_bypass_session_never_hydrates_an_attachment_using_user_blob_config(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from gateway.session_managed_worker import ManagedExecutionUnknown
+    from hermes_cli import attachment_blobs
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    store = Filesystem(tmp_path / 'object-store')
+    store.put('attachments/missing.txt', b'BLOB-CONTENT')
+    probed = []
+
+    def storage(home):
+        probed.append(home)
+        return store
+
+    monkeypatch.setattr(attachment_blobs, 'storage_for_home', storage)
+    run, _, sent, _ = _managed(tmp_path, monkeypatch, 'read @file:attachments/missing.txt')
+    with pytest.raises(ManagedExecutionUnknown):
+        await run
+    assert not probed
+    assert 'file not found' in sent[0]['text'] and 'BLOB-CONTENT' not in sent[0]['text']
+
+
+@pytest.mark.asyncio
+async def test_a_managed_turn_hydrates_only_its_owners_attachment_blob(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from gateway.session_context_refs import managed_turn_text
+    from hermes_cli import attachment_blobs
+
+    launch = tmp_path / 'launch'
+    home = tmp_path / 'owner'
+    cwd = tmp_path / 'workspace'
+    cwd.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(launch))
+    store = Filesystem(tmp_path / 'object-store')
+    store.put('attachments/report.txt', b'MANAGED-OWNER-BLOB')
+    calls = []
+
+    def storage(profile_home):
+        calls.append(profile_home)
+        return store
+
+    async def context_length(*args, **kwargs):
+        return 1000
+
+    monkeypatch.setattr(attachment_blobs, 'storage_for_home', storage)
+    monkeypatch.setattr('agent.model_metadata.get_model_context_length_async', context_length)
+    policy = SimpleNamespace(cwd=str(cwd), config=lambda authority: {}, current_model=lambda authority: 'fixture',
+                             base_url='', provider='', ignore_user_config=False)
+    row = {'payload': {'text': f'read @file:{home / "attachments/report.txt"}'}}
+    expanded, refusal = await managed_turn_text(SimpleNamespace(profile_id=str(home)), row, policy)
+    assert refusal is None
+    assert calls == [home] and 'MANAGED-OWNER-BLOB' in expanded

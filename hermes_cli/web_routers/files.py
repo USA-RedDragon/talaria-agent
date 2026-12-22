@@ -33,12 +33,13 @@ from agent.file_safety import (
     get_write_denied_error, is_write_approval_required, resolved_home_credential_stores,
 )
 from hermes_cli import web_server_file_tickets as file_tickets
+from hermes_cli import attachment_blobs
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, SECRET_CACHE_STORES
 from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
 from hermes_cli.staged_uploads import (
-    ensure_profile_subdir, is_staged_upload, removed_on_failure, resolve_upload_home,
+    ensure_profile_subdir, is_staged_upload, resolve_staged_upload, resolve_upload_home,
 )
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_remote_media import remote_media_response
@@ -305,14 +306,15 @@ def _fs_sandbox_not_found_detail(path: Path, profile_home: Optional[Path] = None
     return SANDBOX_NOT_FOUND if unmapped else "File not found"
 
 
-def _fs_regular_file(path: Path, profile_home: Optional[Path] = None) -> tuple[Path, os.stat_result]:
+def _fs_regular_file(path: Path, profile_home: Optional[Path] = None, *,
+                     restore_max_bytes: Optional[int] = None) -> tuple[Path, os.stat_result]:
     # The caller already resolved *path* (a file: URL decoded once); decoding it again here would
     # read the name report%2fsecret.txt as report/secret.txt.
     target = _fs_path(str(path), decode_fallback=False)
     try:
         st = target.stat()
     except (FileNotFoundError, NotADirectoryError):
-        raise HTTPException(status_code=404, detail=_fs_sandbox_not_found_detail(target, profile_home))
+        st = _restore_fs_file(target, profile_home, max_bytes=restore_max_bytes)
     except PermissionError:
         raise HTTPException(status_code=403, detail="File is not readable")
     except OSError as exc:
@@ -324,6 +326,26 @@ def _fs_regular_file(path: Path, profile_home: Optional[Path] = None) -> tuple[P
     if _is_local_sensitive_path(target):
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     return target, st
+
+
+def _restore_fs_file(target: Path, profile_home: Optional[Path], *, max_bytes: Optional[int]) -> os.stat_result:
+    """Called only after the route's existing authorization; never broaden the managed read root."""
+    home = profile_home or get_hermes_home()
+    dirs = ("attachments", "images", "cache/images", "image_cache")
+    if attachment_blobs.attachment_blob_key(home, target, allowed_dirs=dirs) is not None:
+        if _is_local_sensitive_path(target):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+        try:
+            restored = attachment_blobs.materialize_attachment(home, target, allowed_dirs=dirs, max_bytes=max_bytes)
+            if restored is not None:
+                return restored.stat()
+        except FileNotFoundError:
+            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail="File too large") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Attachment storage is unavailable") from exc
+    raise HTTPException(status_code=404, detail=_fs_sandbox_not_found_detail(target, profile_home))
 
 
 @contextlib.contextmanager
@@ -470,6 +492,19 @@ def _chat_image_dir(home: Path) -> Path:
     return get_hermes_dir("cache/images", "image_cache", home=home)
 
 
+def _restore_chat_image(home: Path, path: str) -> Path | None:
+    try:
+        return attachment_blobs.materialize_attachment(
+            home, path, allowed_dirs=("images", "cache/images", "image_cache"), max_bytes=_MEDIA_MAX_BYTES,
+        )
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Image storage is unavailable") from exc
+
+
 def _is_host_file(path: str, profile: Optional[str]) -> bool:
     """Whether *path* is a file the profile keeps on this host even when its workspace is an SSH
     machine, read back to be previewed and sent: a browser paste in its image cache, or a file the
@@ -481,15 +516,40 @@ def _is_host_file(path: str, profile: Optional[str]) -> bool:
             path = _file_url_path(path)
         except ValueError:
             return False
-    if not Path(path).is_absolute():
+    lexical = Path(path)
+    if not lexical.is_absolute():
         return False
+    potentially_staged = ((lexical.parent.name == "uploads" and lexical.name.startswith("web-"))
+                          or lexical.parent.name in {"images", "image_cache"})
     try:
-        target = Path(path).resolve(strict=True)
+        target = lexical.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):  # ValueError: a decoded NUL (``%00``)
-        return False  # not on this host: the workspace's to answer
+        if not potentially_staged:
+            return False  # not on this host: the workspace's to answer
+        target = None
     with _profile_scope(profile):
         home = get_hermes_home()
         cache = _chat_image_dir(home)
+    if attachment_blobs.attachment_blob_key(home, lexical, allowed_dirs=("uploads",)) is not None:
+        try:
+            if lexical.resolve() != home.resolve() / "uploads" / lexical.name:
+                return False
+        except RuntimeError:  # a symlink loop never gains the host-file exception
+            return False
+        try:
+            resolve_staged_upload(home, path)
+        except FileNotFoundError:
+            return False
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Staged upload storage is unavailable") from exc
+        return True
+    if target is None:
+        # Only the browser/canonical image cache gives SSH callers a host-file exception.
+        if lexical.parent in (cache, home.resolve() / cache.relative_to(home)):
+            return _restore_chat_image(home, path) is not None
+        return False  # not on this host: the workspace's to answer
     try:
         if target.parent == cache.resolve(strict=True):
             return True
@@ -504,6 +564,18 @@ def _remote_fs_backend(path: str, profile: Optional[str]):
     machine is down; every other path is the SSH machine's to answer (see ``_fs_backend``)."""
     if _is_host_file(path, profile):
         return None
+    if path.lower().startswith("file:"):
+        with contextlib.suppress(ValueError):
+            path = _file_url_path(path)
+    lexical = Path(path)
+    if lexical.is_absolute() and (lexical.parent.name in {"attachments", "images"}
+                                  or lexical.parent.name == ".config-bypass"):
+        # Attachments belong to the profile's gateway on every terminal backend. This says
+        # where to look, not whether the request may read them; the route still runs its guard.
+        home = _fs_profile_home(profile) or get_hermes_home()
+        if (attachment_blobs.attachment_blob_key(home, lexical, allowed_dirs=("attachments", "images")) is not None
+                or lexical.parent in {home / "attachments/.config-bypass", home.resolve() / "attachments/.config-bypass"}):
+            return None
     return _fs_backend(profile)
 
 
@@ -571,7 +643,10 @@ async def get_media(path: str):
     if not any(target == root or root in target.parents for root in roots):
         raise HTTPException(status_code=403, detail="Path outside media roots")
     if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
+        restored = await asyncio.to_thread(_restore_chat_image, get_hermes_home(), str(Path(path).expanduser().absolute()))
+        if restored is None:
+            raise HTTPException(status_code=404, detail="File not found")
+        target = restored
     if target.stat().st_size > _MEDIA_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
 
@@ -730,7 +805,7 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
     def _run():
         data, mime_type, ext = _decode_chat_image_upload(payload)
         home = resolve_upload_home(profile)
-        from hermes_constants import apply_secure_dir_policy, assert_named_profile_home_live
+        from hermes_constants import apply_secure_dir_policy
 
         img_dir = ensure_profile_subdir(
             home,
@@ -744,14 +819,15 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         target = img_dir / f"dashboard_{ts}_{secrets.token_hex(4)}_{stem}{ext}"
 
-        with removed_on_failure(target):
-            with _io_errors("Image directory is not writable", "Could not write image"):
-                target.write_bytes(data)
-            try:
-                # A deletion recorded while the bytes were written wins: never report a path in it.
-                assert_named_profile_home_live(home)
-            except FileNotFoundError as exc:
-                raise HTTPException(status_code=404, detail="Profile was deleted during upload") from exc
+        try:
+            store = attachment_blobs.storage_for_home(home)
+            attachment_blobs.put_attachment(home, store, target.relative_to(home).as_posix(), data, content_type=mime_type)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Profile was deleted during upload") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Image directory is not writable") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not write image: {exc}") from exc
 
         return {
             "ok": True,
@@ -1229,7 +1305,8 @@ async def fs_read_text(
     if not await asyncio.to_thread(_is_host_file, str(target), profile):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     # Off the loop: the credential-store check resolves every guard home's stores.
-    target, st = await asyncio.to_thread(_fs_regular_file, target, profile_home)
+    target, st = await asyncio.to_thread(_fs_regular_file, target, profile_home,
+                                         restore_max_bytes=_FS_TEXT_SOURCE_MAX_BYTES)
     if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
     data = await asyncio.to_thread(
@@ -1329,8 +1406,24 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         raise HTTPException(status_code=400, detail="Parent directory does not exist")
 
     with _io_errors("File is not writable", "Could not write file"):
-        atomic_write_text(target, text, preserve_mode=True)
+        await asyncio.to_thread(_write_fs_text, target, text, _fs_profile_home(profile))
     return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+
+
+def _write_fs_text(target: Path, text: str, profile_home: Optional[Path]) -> None:
+    """Write through when the authenticated spot editor saves a stored attachment."""
+    from hermes_constants import assert_named_profile_home_live
+
+    home = profile_home or get_hermes_home()
+    key = attachment_blobs.attachment_blob_key(home, target, allowed_dirs=("uploads", "attachments"))
+    if key is not None and target.is_file():
+        assert_named_profile_home_live(home)
+        store = attachment_blobs.storage_for_home(home)
+        local = store.local_path(key)
+        if (local is None or local.resolve() != target) and store.exists(key):
+            store.put(key, text.encode("utf-8"), content_type=_fs_mime_type(target))
+            assert_named_profile_home_live(home)
+    atomic_write_text(target, text, preserve_mode=True)
 
 
 async def _fs_download_path(
@@ -1406,7 +1499,8 @@ async def fs_read_data_url(
     # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
     if not await asyncio.to_thread(_is_host_file, str(target), profile):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    target, st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile))
+    target, st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile),
+                                         restore_max_bytes=_FS_DATA_URL_MAX_BYTES)
     if st.st_size > _FS_DATA_URL_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
     # A transcript image is read again on every remount. The browser keeps the body in its own

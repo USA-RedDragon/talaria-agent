@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import threading
 
@@ -40,15 +41,15 @@ def test_concurrent_same_name_uploads_keep_distinct_bytes_and_refs(
 ):
     target = tmp_path / "profile" / "attachments" / "report (notes).txt"
     ready = threading.Barrier(2)
-    original_open = Path.open
+    original_link = os.link
 
-    def concurrent_open(path, mode="r", *args, **kwargs):
-        if Path(path) == target and mode in {"wb", "xb"}:
-            # Both requests select the same candidate before either can create it.
+    def concurrent_link(src, dst, *args, **kwargs):
+        if Path(dst).name == target.name:
+            # Both requests select the same candidate before either can publish it.
             ready.wait(timeout=10)
-        return original_open(path, mode, *args, **kwargs)
+        return original_link(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", concurrent_open)
+    monkeypatch.setattr(os, "link", concurrent_link)
     payloads = (b"first distinct upload", b"second distinct upload")
     owners = ("first", "first" if same_session else "second")
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -75,36 +76,19 @@ def test_concurrent_same_name_uploads_keep_distinct_bytes_and_refs(
 
 def test_failed_write_removes_only_its_partial_upload(sessions, tmp_path, monkeypatch):
     payload = b"interrupted upload"
-    original_open = Path.open
+    original_link = os.link
     partial_written = threading.Event()
     successful_write = threading.Event()
     root = tmp_path / "profile" / "attachments"
 
-    class InterruptedWrite:
-        def __init__(self, stream):
-            self.stream = stream
-
-        def __enter__(self):
-            self.stream.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self.stream.__exit__(*args)
-
-        def write(self, data):
-            self.stream.write(data[:5])
-            self.stream.flush()
+    def interrupted_link(src, dst, *args, **kwargs):
+        if Path(dst).name == "partial.txt":
             partial_written.set()
             assert successful_write.wait(timeout=10)
             raise OSError("attachment write interrupted")
+        return original_link(src, dst, *args, **kwargs)
 
-    def interrupted_open(path, mode="r", *args, **kwargs):
-        stream = original_open(path, mode, *args, **kwargs)
-        if Path(path) == root / "partial.txt" and mode in {"wb", "xb"}:
-            return InterruptedWrite(stream)
-        return stream
-
-    monkeypatch.setattr(Path, "open", interrupted_open)
+    monkeypatch.setattr(os, "link", interrupted_link)
     with ThreadPoolExecutor(max_workers=1) as pool:
         failed = pool.submit(upload, "first", "partial.txt", payload)
         try:
@@ -150,6 +134,54 @@ def test_a_host_file_outside_the_workspace_is_copied_whole_whatever_its_size(ses
     assert inline["error"]["code"] == 5028 and "too large" in inline["error"]["message"]
 
 
+@pytest.mark.asyncio
+async def test_profile_file_attachment_ref_restores_the_blob_after_cache_loss(sessions, tmp_path, monkeypatch):
+    from agent.context_references import preprocess_context_references_async
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = tmp_path / "profile"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    objects = Filesystem(tmp_path / "object-store")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda home: objects)
+    response = upload("first", "report (notes).txt", b"persistent attachment content")
+    assert "error" not in response, response
+    result = response["result"]
+    path = Path(result["path"])
+    key = "attachments/report (notes).txt"
+    assert path == home / key
+    assert objects.exists(key)
+    path.unlink(missing_ok=True)
+
+    context = await preprocess_context_references_async(result["ref_text"], cwd=workspace, context_length=1000)
+    assert not context.warnings, context.warnings
+    assert "persistent attachment content" in context.message
+    assert path.read_bytes() == b"persistent attachment content"
+
+
+def test_config_bypass_file_write_does_not_shadow_a_cold_blob(sessions, tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    normal = sessions["first"]
+    bypass = {**normal, "ignore_user_config": True}
+    workspace = Path(normal["cwd"])
+    workspace.mkdir()
+    objects = Filesystem(tmp_path / "object-store")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda home: objects)
+    first, _ = server._stage_session_file_attachment(normal, raw_path="", data_url="Zmlyc3Q=", name="a.txt")
+
+    def refuse_config(home):
+        pytest.fail("a config-bypass session must not resolve the configured blob store")
+
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", refuse_config)
+    second, _ = server._stage_session_file_attachment(bypass, raw_path="", data_url="c2Vjb25k", name="a.txt")
+    assert first != second
+    assert second.name == "a.txt" and second.read_bytes() == b"second"
+
+
 def test_cross_session_attached_images_allocate_unique_paths(sessions, tmp_path):
     session_a = sessions["first"]
     session_b = sessions["second"]
@@ -166,6 +198,59 @@ def test_cross_session_attached_images_allocate_unique_paths(sessions, tmp_path)
     assert path_b.read_bytes() == img_bytes_b
     assert path_a.exists() and path_b.exists()
 
+
+
+def test_tui_attached_image_is_persisted_with_a_local_path_for_the_turn(sessions, tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = Path(sessions["first"]["profile_home"])
+    objects = Filesystem(tmp_path / "object-store")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: objects)
+    path = server._queue_attached_image(sessions["first"], b"image data", ".png", prefix="upload")
+    key = path.relative_to(home).as_posix()
+    assert key.startswith("images/upload_")
+    assert objects.exists(key)
+    assert path.read_bytes() == b"image data"
+    assert sessions["first"]["attached_images"] == [str(path)]
+
+
+def test_tui_native_clipboard_saves_to_the_session_blob_store(sessions, tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs, clipboard
+
+    home = Path(sessions["first"]["profile_home"])
+    objects = Filesystem(tmp_path / "object-store")
+
+    def extract(path):
+        path.write_bytes(b"clipboard PNG")
+        return True
+
+    monkeypatch.setattr(clipboard, "save_clipboard_image", extract)
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: objects)
+    result = server._methods["clipboard.paste"](1, {"session_id": "first"})
+    assert "error" not in result, result
+    path = Path(result["result"]["path"])
+    key = path.relative_to(home).as_posix()
+    assert key.startswith("images/clip_")
+    assert objects.exists(key)
+    assert path.read_bytes() == b"clipboard PNG"
+
+
+def test_tui_image_path_can_attach_a_browser_paste_after_cache_loss(sessions, tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = Path(sessions["first"]["profile_home"])
+    objects = Filesystem(tmp_path / "object-store")
+    key = "cache/images/dashboard_20261221_194000_000000aa_paste.png"
+    objects.put(key, b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: objects)
+    path = home / key
+    result = server._methods["image.attach"](1, {"session_id": "first", "path": str(path)})
+    assert "error" not in result, result
+    assert result["result"]["path"] == str(path)
+    assert path.read_bytes() == b"\x89PNG\r\n\x1a\n"
 
 
 def test_upload_never_writes_through_a_planted_symlink(sessions, tmp_path):

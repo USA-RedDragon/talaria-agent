@@ -117,7 +117,8 @@ def _session_home_dir(session: dict, name: str) -> Path:
     in via ``attachments.storage: workspace`` (#110662): staging then lands inside the
     allowed ref root, so the ``@file:`` ref stays workspace-relative."""
     profile_home = session.get("profile_home")
-    if name == "attachments" and _profile_attachments_storage(profile_home) == "workspace":
+    if (name == "attachments" and not session.get("ignore_user_config")
+            and _profile_attachments_storage(profile_home) == "workspace"):
         if workspace := _session_attachments_workspace(session):
             return workspace / ".hermes" / "attachments"
     return (Path(profile_home) if profile_home else _hermes_home) / name
@@ -171,34 +172,62 @@ def _session_images_dir(session: dict) -> Path:
     return _session_home_dir(session, "images")
 
 
-def stage_image_bytes(directory, img_bytes: bytes, ext: str, *, prefix: str):
-    """Private, collision-free staging shared by local and canonical byte uploads."""
-    import os
+def stage_image_bytes(directory, img_bytes, ext: str, *, prefix: str,
+                      home=None, materialize: bool = True):
+    """Private staging for image bytes or a seekable binary stream at its start."""
+    from contextlib import suppress
+    from mimetypes import guess_type
     from pathlib import Path
-    import tempfile
-    directory = Path(directory)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix + "_", suffix=ext)
-    path = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as output:
-            output.write(img_bytes)
-            output.flush()
-            os.fsync(output.fileno())
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    from secrets import token_hex
+
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+    from hermes_constants import get_hermes_home
+
+    directory = Path(directory).absolute()
+    anchor = Path(home or get_hermes_home()).absolute()
+    if directory in (anchor / "images", anchor / "cache" / "images", anchor / "image_cache"):
+        store = attachment_blobs.storage_for_home(anchor)
+        relative_dir = directory.relative_to(anchor).as_posix()
+        managed = True
+    elif home is not None:
+        raise ValueError("image staging is outside the profile image directory")
+    else:
+        # The low-level helper also accepts explicit standalone filesystem directories.
+        anchor = directory.parent
+        relative_dir = directory.name
+        store = Filesystem(anchor)
+        managed = False
+    path = directory / f"{prefix}_{token_hex(8)}{ext}"
+    key = f"{relative_dir}/{path.name}"
+    content_type = guess_type(path.name)[0] or "application/octet-stream"
+    attachment_blobs.put_attachment(anchor, store, key, img_bytes, content_type=content_type)
+    if managed and materialize:
+        # Local TUI/PDF callers need a path immediately; reuse the original bytes instead of
+        # downloading the object we just uploaded. Canonical byte upload can hydrate on admission.
+        try:
+            local = Filesystem(anchor.resolve())
+            target = local.local_path(key)
+            stored_path = store.local_path(key)
+            if stored_path is None or stored_path.resolve() != target:
+                if not isinstance(img_bytes, bytes):
+                    img_bytes.seek(0)
+                attachment_blobs.put_attachment(anchor, local, key, img_bytes, content_type=content_type)
+        except Exception:
+            with suppress(OSError):
+                store.delete(key)
+            raise
+        return target
     return path
 
 
-def _queue_attached_image(session: dict, img_bytes: bytes, ext: str, *, prefix: str) -> Path:
+def _queue_attached_image(session: dict, img_bytes, ext: str, *, prefix: str) -> Path:
     """Write image bytes into the session images dir and queue them for the next submit."""
     session["image_counter"] = session.get("image_counter", 0) + 1
     img_dir = _session_images_dir(session)
     try:
-        # mkstemp allocation is atomic across sessions sharing the profile images dir (main #b4faf6587e9's
-        # cross-session collision fix holds without the counter-named xb probe loop).
-        img_path = stage_image_bytes(img_dir, img_bytes, ext, prefix=prefix)
+        img_path = stage_image_bytes(img_dir, img_bytes, ext, prefix=prefix,
+                                     home=session.get("profile_home") or _hermes_home)
     except Exception:
         session["image_counter"] = max(0, session["image_counter"] - 1)
         raise
@@ -227,8 +256,9 @@ def _attachment_ref_path(session: dict, target: Path) -> str:
 
 def _sanitize_attachment_name(name: str) -> str:
     import re as _re
-    candidate = _re.sub(r"[\x00-\x1f]+", "_", Path(str(name or "").strip()).name)
-    return candidate.strip().strip(".") or "attachment"
+    candidate = _re.sub(r"[\x00-\x1f:\\]+", "_", Path(str(name or "").strip()).name)
+    sanitized = candidate.strip(" .") or "attachment"
+    return "_" + sanitized if os.name == "nt" and Path(sanitized).is_reserved() else sanitized
 
 
 def _read_attachment_bytes(path: Path, max_bytes: int) -> bytes:
@@ -238,6 +268,18 @@ def _read_attachment_bytes(path: Path, max_bytes: int) -> bytes:
         if len(payload) > max_bytes:
             raise ValueError(_too_large("attachment", os.fstat(source.fileno()).st_size, max_bytes))
     return payload
+
+
+def _restore_session_attachment(session: dict, raw_path: str, *, allowed_dirs: tuple[str, ...],
+                                max_bytes: int) -> Path | None:
+    """Only the session's explicit profile may satisfy a cold attachment path."""
+    from hermes_cli.attachment_blobs import materialize_attachment
+
+    try:
+        return materialize_attachment(Path(session.get("profile_home") or _hermes_home), raw_path,
+                                      allowed_dirs=allowed_dirs, max_bytes=max_bytes)
+    except FileNotFoundError:
+        return None
 
 
 def _stage_browser_file_attachment(session: dict, staged_upload: object, name: str) -> tuple[Path, bool]:
@@ -301,6 +343,14 @@ def _stage_session_file_attachment(
                 path_token, _remainder = _split_path_input(raw_path)
                 found = _resolve_attachment_path(path_token)
                 resolved = Path(found).resolve() if found is not None else None
+        if resolved is None:
+            from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES
+
+            resolved = _restore_session_attachment(session, raw_path, allowed_dirs=("uploads",),
+                                                   max_bytes=WEBAPP_ATTACHMENT_MAX_BYTES)
+            if resolved is not None:
+                max_bytes = WEBAPP_ATTACHMENT_MAX_BYTES if max_bytes is None else min(max_bytes, WEBAPP_ATTACHMENT_MAX_BYTES)
+                staged = True
     if resolved is not None:
         if _referenced_in_place(session, resolved, workspace, staged=staged):
             return resolved, False
@@ -321,38 +371,47 @@ def _stage_session_file_attachment(
         except (ValueError, _binascii.Error) as exc:
             raise ValueError("invalid data_url payload") from exc
         filename = _sanitize_attachment_name(name or Path(str(raw_path or "")).name)
-    root = _session_home_dir(session, "attachments")
-    root.mkdir(parents=True, exist_ok=True)
+    from blob_storage import Filesystem
+    from contextlib import nullcontext
+    from hermes_cli import attachment_blobs
+    from mimetypes import guess_type
+
+    home = Path(session.get("profile_home") or _hermes_home).absolute()
+    root = _session_home_dir(session, "attachments").absolute()
+    if root == home / "attachments":
+        anchor = home.resolve()
+        if session.get("ignore_user_config"):
+            # No user config and no shared filename with a cold profile blob.
+            store = Filesystem(anchor)
+            directory = "attachments/.config-bypass"
+        else:
+            store = attachment_blobs.storage_for_home(home)
+            directory = "attachments"
+    else:
+        # This path is intentional user/workspace storage, not a profile blob namespace.
+        anchor = workspace
+        store = Filesystem(anchor)
+        directory = root.relative_to(anchor).as_posix()
+    root = anchor / directory
     filename = _sanitize_attachment_name(filename)
     target = root / filename
     stem = Path(filename).stem or "attachment"
     suffix = Path(filename).suffix
     counter = 2
-    # O_CREAT|O_EXCL: never follows a planted (dangling) symlink, never races a same-name upload.
+    mime_type = guess_type(filename)[0] or "application/octet-stream"
+    # Conditional create reserves the same basename on the backend, even across gateway processes.
     while True:
+        key = f"{directory}/{target.name}"
         try:
-            # Windows CREATE_NEW follows a dangling symlink and creates its target outside root;
-            # an existing link of any kind is an occupied name on every platform.
             if os.path.lexists(target):
                 raise FileExistsError(target)
-            upload = target.open("xb")
+            with resolved.open("rb") if payload is None else nullcontext(payload) as source:
+                attachment_blobs.put_attachment(home, store, key, source, content_type=mime_type)
         except FileExistsError:
             target = root / f"{stem}-{counter}{suffix}"
             counter += 1
         else:
-            break
-    try:
-        with upload:
-            if payload is None:
-                import shutil as _shutil
-                with resolved.open("rb") as source:
-                    _shutil.copyfileobj(source, upload, 1024 * 1024)
-            else:
-                upload.write(payload)
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
-    return target.resolve(), True
+            return target, True
 
 
 def register(server) -> None:

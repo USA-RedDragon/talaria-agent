@@ -176,6 +176,98 @@ def test_browser_upload_stages_bytes_under_hermes_home(tmp_path: Path, monkeypat
     assert unrelated.read_text(encoding="utf-8") == "keep"
 
 
+def test_browser_blob_picker_can_read_back_without_local_bytes(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = tmp_path / "hermes-home"
+    store_root = tmp_path / "object-store"
+    store = Filesystem(store_root)
+    stale_key = "uploads/web-abandoned-old.txt"
+    unrelated_key = "uploads/keep-me.txt"
+    for old_key in (stale_key, unrelated_key):
+        store.put(old_key, b"old")
+        os.utime(store_root / old_key, (1, 1))
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: store)
+    headers = {_SESSION_HEADER: "webapp-test-token"}
+    with _client(tmp_path, monkeypatch) as client:
+        upload = client.post(
+            "/api/chat/file-upload", files={"file": ("notes.txt", b"remote only", "text/plain")},
+            headers=headers,
+        )
+        assert upload.status_code == 200, upload.text
+        logical_path = Path(upload.json()["path"])
+        key = logical_path.relative_to(home).as_posix()
+        assert key.startswith("uploads/web-")
+        with store.get(key) as handle:
+            assert handle.read() == b"remote only"
+        assert not logical_path.exists()
+        assert not store.exists(stale_key) and store.exists(unrelated_key)
+        read_back = client.get("/api/fs/read-data-url", params={"path": str(logical_path)}, headers=headers)
+        assert read_back.status_code == 200, read_back.text
+        assert read_back.json()["dataUrl"] == "data:text/plain;base64,cmVtb3RlIG9ubHk="
+
+
+def test_browser_blob_paste_preview_from_cold_cache(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = tmp_path / "hermes-home"
+    objects = Filesystem(tmp_path / "object-store")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda home: objects)
+    data_url = "data:image/png;base64,iVBORw0KGgo="
+    headers = {_SESSION_HEADER: "webapp-test-token"}
+    with _client(tmp_path, monkeypatch) as client:
+        response = client.post("/api/chat/image-upload", json={"data_url": data_url}, headers=headers)
+        assert response.status_code == 200, response.text
+        path = Path(response.json()["path"])
+        key = path.relative_to(home).as_posix()
+        assert key.startswith("cache/images/dashboard_")
+        assert objects.exists(key)
+        path.unlink(missing_ok=True)
+        preview = client.get("/api/media", params={"path": str(path)}, headers=headers)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["data_url"] == data_url
+
+
+def test_browser_download_restores_a_chat_file_from_cold_storage(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = tmp_path / "hermes-home"
+    objects = Filesystem(tmp_path / "object-store")
+    key = "attachments/report.txt"
+    objects.put(key, b"persistent browser download")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: objects)
+    headers = {_SESSION_HEADER: "webapp-test-token"}
+    with _client(tmp_path, monkeypatch) as client:
+        response = client.get("/api/fs/download", params={"path": str(home / key)}, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.content == b"persistent browser download"
+
+
+def test_browser_edit_of_staged_file_survives_cache_loss(tmp_path, monkeypatch):
+    from blob_storage import Filesystem
+    from hermes_cli import attachment_blobs
+
+    home = tmp_path / "hermes-home"
+    objects = Filesystem(tmp_path / "object-store")
+    monkeypatch.setattr(attachment_blobs, "storage_for_home", lambda profile_home: objects)
+    headers = {_SESSION_HEADER: "webapp-test-token"}
+    with _client(tmp_path, monkeypatch) as client:
+        uploaded = client.post("/api/chat/file-upload", files={"file": ("notes.txt", b"before")}, headers=headers)
+        assert uploaded.status_code == 200, uploaded.text
+        path = Path(uploaded.json()["path"])
+        response = client.post("/api/fs/write-text", json={"path": str(path), "content": "edited"}, headers=headers)
+        assert response.status_code == 200, response.text
+        path.unlink()
+        with objects.get(path.relative_to(home).as_posix()) as handle:
+            assert handle.read() == b"edited"
+        read_back = client.get("/api/fs/read-text", params={"path": str(path)}, headers=headers)
+        assert read_back.status_code == 200, read_back.text
+        assert read_back.json()["text"] == "edited"
+
+
 @pytest.mark.platforms("linux")
 def test_browser_upload_stages_owner_only_file_on_posix(tmp_path: Path, monkeypatch):
     with _client(tmp_path, monkeypatch) as client:
@@ -240,27 +332,13 @@ def test_browser_file_cleanup_failure_preserves_primary_staging_error(
 ):
     home = tmp_path / "hermes-home"
     home.mkdir()
-    real_open = staged_uploads.os.open
-    real_unlink = Path.unlink
-
-    def fail_target_open(path, *args, **kwargs):
-        if Path(path).parent == home / "uploads":
-            raise PermissionError("target open denied")
-        return real_open(path, *args, **kwargs)
-
-    def fail_target_cleanup(path: Path, *args, **kwargs):
-        if path.parent == home / "uploads":
-            raise OSError("target cleanup denied")
-        return real_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(staged_uploads.os, "open", fail_target_open)
-    monkeypatch.setattr(Path, "unlink", fail_target_cleanup)
+    _fail_blob_publish_and_cleanup(monkeypatch, "web-", PermissionError("target write denied"))
 
     with pytest.raises(HTTPException) as exc_info:
         staged_uploads.publish_staged_upload(BytesIO(b"bytes"), home, "notes.txt")
 
     assert exc_info.value.status_code == 500
-    assert "target open denied" in exc_info.value.detail
+    assert "target write denied" in exc_info.value.detail
 
 
 def test_largest_browser_upload_is_readable_by_attachment_flow(
@@ -329,22 +407,7 @@ def test_browser_file_upload_never_recreates_profile_deleted_after_resolution(
 def test_browser_image_upload_cleanup_failure_does_not_mask_write_status(
     tmp_path: Path, monkeypatch, write_error, expected_status
 ):
-    image_dir = tmp_path / "hermes-home" / "cache" / "images"
-    real_write_bytes = Path.write_bytes
-    real_unlink = Path.unlink
-
-    def fail_image_write(path: Path, data: bytes):
-        if path.parent == image_dir:
-            raise write_error
-        return real_write_bytes(path, data)
-
-    def fail_image_cleanup(path: Path, *args, **kwargs):
-        if path.parent == image_dir:
-            raise OSError("image cleanup denied")
-        return real_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_bytes", fail_image_write)
-    monkeypatch.setattr(Path, "unlink", fail_image_cleanup)
+    _fail_blob_publish_and_cleanup(monkeypatch, "dashboard_", write_error)
 
     with _client(tmp_path, monkeypatch) as client:
         response = client.post(
@@ -359,6 +422,25 @@ def test_browser_image_upload_cleanup_failure_does_not_mask_write_status(
     assert response.status_code == expected_status
     if expected_status == 500:
         assert "image write failed" in response.json()["detail"]
+
+
+def _fail_blob_publish_and_cleanup(monkeypatch, name_prefix, write_error):
+    original_link, original_unlink = os.link, os.unlink
+    pending = set()
+
+    def fail_link(source, target, *args, **kwargs):
+        if Path(target).name.startswith(name_prefix):
+            pending.add(Path(source).name)
+            raise write_error
+        return original_link(source, target, *args, **kwargs)
+
+    def fail_unlink(path, *args, **kwargs):
+        if Path(path).name in pending:
+            raise OSError("injected blob temp cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", fail_link)
+    monkeypatch.setattr(os, "unlink", fail_unlink)
 
 
 def test_browser_uploads_to_a_profile_do_not_queue_behind_the_skills_lock(
@@ -462,14 +544,14 @@ def test_browser_file_upload_does_not_report_a_path_after_tombstone_wins(
     profile_home = tmp_path / "hermes-home" / "profiles" / "worker"
     profile_home.mkdir(parents=True)
 
-    real_fsync = staged_uploads.os.fsync
+    real_fsync = os.fsync
 
     def tombstone_after_flush(fd):
         real_fsync(fd)
         mark_named_profile_deleted(profile_home)
 
     monkeypatch.setattr(staged_uploads, "_resolve_profile_dir", lambda _name: profile_home)
-    monkeypatch.setattr(staged_uploads.os, "fsync", tombstone_after_flush)
+    monkeypatch.setattr(os, "fsync", tombstone_after_flush)
     with _client(tmp_path, monkeypatch) as client:
         response = client.post(
             "/api/chat/file-upload?profile=worker",

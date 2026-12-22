@@ -13,7 +13,7 @@ an upload never recreates a deleted home, and a receipt from one is never redeem
 
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 import os
 from pathlib import Path
 import re
@@ -23,7 +23,9 @@ import time
 
 from fastapi import HTTPException
 
+from blob_storage import Storage
 from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES
+from hermes_cli import attachment_blobs
 from hermes_cli.install_identity import get_install_id
 from hermes_cli.web_deps import late
 
@@ -32,7 +34,6 @@ _is_current_profile = late("_is_current_profile", "hermes_cli.web_server_profile
 _resolve_profile_dir = late("_resolve_profile_dir", "hermes_cli.web_server_profiles")
 _UPLOADS_DIR = "uploads"
 _STAGED_PREFIX = "web-"
-_CHUNK_BYTES = 1024 * 1024
 _UPLOAD_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -46,9 +47,26 @@ def _safe_filename(value: str | None) -> str:
     return stem[:120 - len(suffix)] + suffix
 
 
-def _prune_stale_uploads(root: Path, *, now: float | None = None) -> None:
-    """Bound abandoned browser-picker staging without following symlinks."""
-    cutoff = (time.time() if now is None else now) - _UPLOAD_RETENTION_SECONDS
+def _prune_stale_uploads(store: Storage, root: Path) -> None:
+    """Prune expired browser-picker blobs and their local views, not neighboring uploads."""
+    cutoff = time.time() - _UPLOAD_RETENTION_SECONDS
+    prefix = f"{_UPLOADS_DIR}/{_STAGED_PREFIX}"
+    cursor = None
+    while True:
+        try:
+            page = store.list(prefix, cursor=cursor)
+        except OSError:
+            return
+        for entry in page.items:
+            if entry.mtime >= cutoff or not entry.key.startswith(prefix) or entry.key.count("/") != 1:
+                continue
+            with suppress(OSError):
+                if not root.is_symlink():
+                    (root.parent / entry.key).unlink(missing_ok=True)
+                store.delete(entry.key)
+        if page.cursor is None:
+            break
+        cursor = page.cursor
     try:
         entries = list(root.iterdir())
     except OSError:
@@ -62,17 +80,6 @@ def _prune_stale_uploads(root: Path, *, now: float | None = None) -> None:
                 entry.unlink()
         except OSError:
             continue
-
-
-@contextmanager
-def removed_on_failure(target: Path):
-    """Unlink a partially published file; a cleanup error never masks the cause."""
-    try:
-        yield
-    except BaseException:
-        with suppress(OSError):
-            target.unlink(missing_ok=True)
-        raise
 
 
 def resolve_upload_home(profile: str | None) -> Path:
@@ -112,6 +119,8 @@ def ensure_profile_subdir(
 
     directory = home / name
     try:
+        if directory.resolve() != home.resolve() / name:
+            raise PermissionError("attachment directory is a symlink")
         mkdir_under_hermes_home(directory)
         if mode is not None:
             directory.chmod(mode)
@@ -124,10 +133,9 @@ def ensure_profile_subdir(
     return directory
 
 
-def publish_staged_upload(staged, profile_home: Path, filename: str) -> Path:
-    """Publish staged bytes as a new owner-only file under ``<profile_home>/uploads``."""
-    from hermes_constants import assert_named_profile_home_live
-
+def publish_staged_upload(staged, profile_home: Path, filename: str,
+                          *, content_type: str = "application/octet-stream") -> Path:
+    """Publish under the profile's legacy logical path, without requiring local S3 bytes."""
     upload_root = ensure_profile_subdir(
         profile_home,
         _UPLOADS_DIR,
@@ -135,23 +143,13 @@ def publish_staged_upload(staged, profile_home: Path, filename: str) -> Path:
         failed="Could not create upload directory",
         mode=0o700,
     )
-    _prune_stale_uploads(upload_root)
-    target = upload_root / f"{_STAGED_PREFIX}{secrets.token_hex(8)}-{_safe_filename(filename)}"
     try:
-        with removed_on_failure(target):
-            fd = os.open(
-                target,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
-            with os.fdopen(fd, "wb") as handle:
-                staged.seek(0)
-                while chunk := staged.read(_CHUNK_BYTES):
-                    handle.write(chunk)
-                handle.flush()
-                os.fsync(handle.fileno())
-            # A deletion recorded while the bytes were written wins: never report a path in it.
-            assert_named_profile_home_live(profile_home)
+        store = attachment_blobs.storage_for_home(profile_home)
+        _prune_stale_uploads(store, upload_root)
+        target = upload_root / f"{_STAGED_PREFIX}{secrets.token_hex(8)}-{_safe_filename(filename)}"
+        key = f"{_UPLOADS_DIR}/{target.name}"
+        staged.seek(0)
+        attachment_blobs.put_attachment(profile_home, store, key, staged, content_type=content_type)
         return target
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Profile was deleted during upload") from exc
@@ -200,18 +198,10 @@ def resolve_staged_upload(home: Path, raw_path: str) -> Path:
     from hermes_constants import assert_named_profile_home_live
 
     assert_named_profile_home_live(home)
-    source = Path(raw_path)
-    if source.is_symlink():
-        raise ValueError("staged upload is no longer a regular file")
-    source = source.resolve(strict=True)
-    if (
-        source.parent != (home / _UPLOADS_DIR).resolve(strict=True)
-        or not source.name.startswith(_STAGED_PREFIX)
-        or not source.is_file()
-    ):
+    source = attachment_blobs.materialize_attachment(home, raw_path, allowed_dirs=(_UPLOADS_DIR,),
+                                                     max_bytes=WEBAPP_ATTACHMENT_MAX_BYTES)
+    if source is None:
         raise ValueError("staged upload is outside its source profile")
-    if source.stat().st_size > WEBAPP_ATTACHMENT_MAX_BYTES:
-        raise ValueError("staged upload exceeds the browser attachment size limit")
     return source
 
 

@@ -45,6 +45,7 @@ async def upload_chat_file(
             file.file,
             profile_home,
             file.filename or "attachment",
+            content_type=file.content_type or "application/octet-stream",
         )
     finally:
         await file.close()

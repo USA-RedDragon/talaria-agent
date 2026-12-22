@@ -16,11 +16,11 @@ async def attach_bytes(connection, ref, params):
     from gateway.session_busy_controls import authorize
     authorize(connection, ref, params, 'session:submit')
     # The owner, never the caller or ambient process profile, selects staging.
-    directory = Path(connection.authority.profile_id) / 'cache' / 'images'
-    return await asyncio.to_thread(_stage, directory, params)
+    home = Path(connection.authority.profile_id)
+    return await asyncio.to_thread(_stage, home, params)
 
 
-def _stage(directory, params):
+def _stage(home, params):
     from tui_gateway.prompt_attachments import (
         _ATTACH_BYTES_MAX_BYTES, _decode_attach_base64, _sniff_image_ext, stage_image_bytes,
     )
@@ -38,7 +38,8 @@ def _stage(directory, params):
     if mime is None:
         raise AuthorityRefusal('invalid_params')
     try:
-        path = stage_image_bytes(directory, data, ext, prefix='upload')
+        path = stage_image_bytes(home / 'cache' / 'images', data, ext, prefix='upload',
+                                 home=home, materialize=False)
     except OSError as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
     return {'attached': True, 'path': str(path), 'mime': mime, 'name': path.name,

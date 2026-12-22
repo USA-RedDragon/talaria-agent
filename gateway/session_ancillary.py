@@ -173,7 +173,8 @@ async def attach_file(connection, ref, params):
         raise AuthorityRefusal('permission_denied')
     # The staging helpers are bound onto the sidecar module's globals (method_ctx.bind_module).
     from tui_gateway import server
-    session = {'cwd': policy.cwd, 'profile_home': authority.profile_id}
+    session = {'cwd': policy.cwd, 'profile_home': authority.profile_id,
+               'ignore_user_config': policy.ignore_user_config}
 
     def stage():
         if staged_upload is not None:
