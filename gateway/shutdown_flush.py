@@ -17,13 +17,13 @@ import json
 import logging
 import math
 import os
-import sqlite3
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
 from persistence.core.errors import PersistenceError
+from storage_errors import store_failure_info
 
 logger = logging.getLogger(__name__)
 
@@ -253,18 +253,14 @@ def _spool_sort_key(payload: dict[str, Any], name: str) -> tuple:
 
 
 def is_row_rejection(exc: BaseException) -> bool:
-    """True when the database refused this row's own values, so no retry can succeed: a value sqlite
-    cannot bind (an unsupported type, or an int outside 64 bits), or a malformed field that fails
-    before the write. Lock, I/O, corruption and routing failures stay retryable, and so do constraint
-    failures, which can be session-wide. Only a binding message counts among sqlite errors:
-    ``InterfaceError("no more rows available")`` is WAL contention that the store retries and
-    re-raises unchanged once its patience runs out. A storage interface error raised from a sqlite
-    error is judged by that sqlite error."""
-    if isinstance(exc, PersistenceError) and isinstance(exc.__cause__, sqlite3.Error):
-        exc = exc.__cause__
-    if isinstance(exc, sqlite3.Error):
-        return (isinstance(exc, (sqlite3.InterfaceError, sqlite3.ProgrammingError))
-                and "binding parameter" in str(exc).lower())
+    """True when the database refused this row's own values, so no retry can succeed: a value the
+    driver cannot bind, or a malformed field that fails before the write. Lock, I/O, corruption and
+    routing failures stay retryable, as do constraint failures, which can be session-wide.
+    In particular, "no more rows available" signals contention, not a rejected row."""
+    failure = store_failure_info(exc)
+    if failure.driver:
+        detail = exc.__cause__ if isinstance(exc, PersistenceError) and exc.__cause__ is not None else exc
+        return failure.programming and "binding parameter" in str(detail).lower()
     return isinstance(exc, (TypeError, ValueError, AttributeError, OverflowError))
 
 

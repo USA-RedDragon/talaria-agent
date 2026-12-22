@@ -513,14 +513,15 @@ class SessionPersistenceMixin:
         entry's key. A routing entry persisted without an origin (#146696) otherwise leaves restart
         resume, route recovery and wakes nothing to route by until the chat speaks again. Local and
         API routes are left alone: their receipts, not the row, name their owner."""
-        import sqlite3
-
         from gateway.session_route_recovery import _messaging_platform, _row_source
         from persistence.core.errors import STORE_FAILURES
+        from storage_errors import store_failure_info
         store = self._persistence_for_key(entry.session_key)
         try:
             row = store.sessions.get(entry.session_id) if store is not None else None
-        except (sqlite3.Error, *STORE_FAILURES):
+        except Exception as exc:
+            if not isinstance(exc, STORE_FAILURES) and not store_failure_info(exc).driver:
+                raise
             return None
         platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
         source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None

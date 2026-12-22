@@ -11,7 +11,6 @@ import logging
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
-import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -28,7 +27,10 @@ from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.vocabulary import STEERING, WITHDRAWN
-from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
+from persistence.core.errors import (
+    STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced,
+)
+from storage_errors import store_failure_info
 
 logger = logging.getLogger(__name__)
 
@@ -1807,7 +1809,9 @@ class SessionAuthority:
                     return None
             except (CorruptStoreError, StoreReplaced):
                 raise
-            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
+            except Exception as exc:
+                if not isinstance(exc, (OSError, *STORE_FAILURES)) and not store_failure_info(exc).operational:
+                    raise
                 # A writer held past its patience or a full disk is transient, and every _schedule
                 # caller is event-driven: a dead drain would strand the committed head and hang its
                 # waiters until the next submit. Retry in place (like recover_failed_settlement),

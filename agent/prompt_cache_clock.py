@@ -37,7 +37,7 @@ Consumers ask :func:`cache_certainly_warm` (before ``guaranteed_until``) or
 :func:`cache_certainly_cold` (past ``estimated_until``; never past only a minimum). Between the two
 the cache MAY still be warm. An unknown window is neither.
 
-Storage is advisory here: a failed read (SQLite, a worker's owner RPC) makes the window
+Storage is advisory here: a failed read (local store or worker-to-owner RPC) makes the window
 ``unknown`` (``storage_unavailable``) and never raises into the turn that produced a reply.
 
 Validity: an event is bound to the session id, the full route (provider, normalized base URL with
@@ -56,7 +56,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Optional
@@ -349,12 +348,12 @@ def _compression_count(agent: Any) -> int:
             + (rewrites if isinstance(rewrites, int) else 0))
 
 
-def _storage_errors() -> tuple[type[BaseException], ...]:
-    """What a store read can raise: SQLite and the filesystem on the owner, the storage interface's
-    errors through a handle, the owner RPC in a worker."""
+def _is_storage_error(exc: BaseException) -> bool:
+    """Handle failures from the local store, filesystem, or worker-to-owner RPC."""
     from agent.runtime_session_store import WorkerPersistenceError
     from persistence.core.errors import PersistenceError
-    return sqlite3.Error, OSError, PersistenceError, WorkerPersistenceError
+    from storage_errors import store_failure_info
+    return isinstance(exc, (OSError, PersistenceError, WorkerPersistenceError)) or store_failure_info(exc).driver
 
 
 def _clock_store(agent: Any) -> Any:
@@ -388,7 +387,9 @@ def current_generation(db: Any, session_id: Any) -> Optional[int]:
         return None
     try:
         value = reader(str(session_id))
-    except _storage_errors() as exc:
+    except Exception as exc:
+        if not _is_storage_error(exc):
+            raise
         logger.debug("prompt-cache clock: generation read failed for %s (%s); window unknown", session_id, exc)
         return STORAGE_UNAVAILABLE
     return value if isinstance(value, int) else None
@@ -658,7 +659,9 @@ def restore_cache_clock(agent: Any) -> Optional[CacheEvent]:
         return None
     try:
         stored: Any = reader(session_id) or {}
-    except _storage_errors() as exc:
+    except Exception as exc:
+        if not _is_storage_error(exc):
+            raise
         logger.debug("prompt-cache clock: restore failed for %s (%s); window unknown", session_id, exc)
         return None
     agent._prompt_cache_clock_restored = True

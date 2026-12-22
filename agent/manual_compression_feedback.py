@@ -12,8 +12,8 @@ def describe_compression_lock_skip(lock_signal: Any) -> str:
 
     ``lock_signal`` is a holder string when another compressor CONFIRMED holds
     the lock, else ``True``/``None``. A failed acquire is NOT proof another
-    compression is running (``try_acquire_compression_lock`` swallows
-    ``sqlite3.Error``), so the two cases are worded differently.
+    compression is running (``try_acquire_compression_lock`` can return a failure
+    signal when the store is unavailable), so the two cases are worded differently.
     """
     if isinstance(lock_signal, str) and lock_signal.strip():
         return (

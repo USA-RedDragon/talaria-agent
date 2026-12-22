@@ -504,14 +504,16 @@ def _kb_stray_delegate_keys(session: dict, session_key: str) -> tuple:
     subscribed the card under the child's id, so its completions went to the subagent (#150198)."""
     if (cached := session.get("_kanban_stray_keys")) is not None:
         return cached
-    import sqlite3
     from persistence.core.errors import PermanentStoreError, StoreUnavailable, TransientStoreError
+    from storage_errors import store_failure_info
     try:
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None:
                 return ()  # store unavailable: not cached, so a later poll retries
             keys = persistence.lineage.delegate_descendant_ids(session_key)
-    except (sqlite3.Error, TransientStoreError, PermanentStoreError, StoreUnavailable) as exc:
+    except Exception as exc:
+        if not isinstance(exc, (TransientStoreError, PermanentStoreError, StoreUnavailable)) and not store_failure_info(exc).driver:
+            raise
         # busy/locked store: not cached, so a later poll retries
         _notif_log_failure("kanban stray-subscription lookup failed", exc)
         return ()

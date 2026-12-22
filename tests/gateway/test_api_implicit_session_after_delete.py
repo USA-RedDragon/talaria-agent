@@ -150,6 +150,23 @@ async def test_a_store_that_cannot_answer_the_lookup_returns_an_openai_error(api
 
 
 @pytest.mark.asyncio
+async def test_unexpected_lookup_error_is_not_retryable(api, owner, served, monkeypatch):
+    def failed(*_a, **_k):
+        raise RuntimeError('unexpected lookup failure')
+
+    monkeypatch.setattr('gateway.session_api.implicit_api_session', failed)
+    async with TestClient(TestServer(_app(api))) as client:
+        response = await client.post('/v1/chat/completions',
+                                     json={'model': 'hermes-agent', 'messages': _OPENING},
+                                     headers={'Authorization': 'Bearer ' + _API_KEY})
+        assert response.status == 500
+        payload = await response.json()
+        assert payload['error']['type'] == 'server_error'
+        assert response.headers.get('Retry-After') is None
+    assert served == []
+
+
+@pytest.mark.asyncio
 async def test_a_key_spent_on_another_session_stays_spent_on_a_new_generation(api, owner, served):
     async with TestClient(TestServer(_app(api))) as client:
         status, first, deleted_sid = await _post(client, _OPENING)

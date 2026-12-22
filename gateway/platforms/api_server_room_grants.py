@@ -1,12 +1,12 @@
 """RoomLink room-member grants and capability HTTP handlers."""
 
 import asyncio
-import sqlite3
 import time
 import uuid
 from typing import Any, Optional
 
-from persistence import STORE_FAILURES
+from persistence.core.errors import STORE_FAILURES
+from storage_errors import store_failure_info
 
 try:
     from aiohttp import web
@@ -160,7 +160,9 @@ async def _handle_room_member_invitation(
     try:
         profile, _ = _local_target(None, _api_request_profile)
         invitation = _issue_invitation(self, body, profile)
-    except (OSError, RuntimeError, sqlite3.Error, *STORE_FAILURES, TypeError, ValueError) as exc:
+    except Exception as exc:
+        if not isinstance(exc, (OSError, RuntimeError, *STORE_FAILURES, TypeError, ValueError)) and not store_failure_info(exc).driver:
+            raise
         return _json_error(_openai_error, str(exc), code="invalid_room_invitation", status=400)
     return web.json_response({"object": "hermes.room_member.invitation", **invitation}, status=201)
 
@@ -263,7 +265,9 @@ async def _handle_room_member_grant_revoke(
         with _room_store() as store:
             hosted_rooms.revoke_room_grant_scope(
                 store, placement="shared", claims=claims, expires_at=_hard_expiry(claims))
-    except (sqlite3.Error, OSError, *STORE_FAILURES):
+    except Exception as exc:
+        if not isinstance(exc, (OSError, *STORE_FAILURES)) and not store_failure_info(exc).driver:
+            raise
         # This gateway's own store or secret failed: nothing was revoked and nothing is known about
         # the grant. "Invalid" here would tell a home it owes nothing, so answer a retryable fault.
         return _json_error(
@@ -299,7 +303,9 @@ async def _handle_room_member_run_close(self, request: web.Request) -> web.Respo
     try:
         outcome, record = await asyncio.to_thread(
             self._run_idempotency_store.find_or_close, room_run_scope(claims), f"room:{task_id}:{generation}")
-    except (sqlite3.Error, OSError):
+    except Exception as exc:
+        if not isinstance(exc, OSError) and not store_failure_info(exc).driver:
+            raise
         return _json_error(
             _openai_error, "Run store is unavailable.", err_type="server_error",
             code="run_store_unavailable", status=503)

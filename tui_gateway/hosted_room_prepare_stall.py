@@ -11,7 +11,6 @@ room's status offers Retry, and the driver stops preparing that room until the n
 from __future__ import annotations
 
 import logging
-import sqlite3
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ from typing import Any
 
 from gateway import hosted_rooms
 from persistence.core.errors import PermanentStoreError, TransientStoreError
+from storage_errors import store_failure_info
 from persistence.gateway.hosted_rooms import (
     AuthorityConflictError, EventCursorConflictError, HostedPlacement, LeaseHeldError, RoomNotFoundError,
     RoomUnavailableError, StaleLeaseError)
@@ -38,7 +38,7 @@ _TRANSIENT = (
 def _missing_table(exc: BaseException) -> bool:
     """The store refused a statement on a table its file does not have (not counted either)."""
     cause = exc.__cause__
-    return (isinstance(exc, PermanentStoreError) and isinstance(cause, sqlite3.OperationalError)
+    return (isinstance(exc, PermanentStoreError) and store_failure_info(exc).operational
             and str(cause).startswith("no such table"))
 
 

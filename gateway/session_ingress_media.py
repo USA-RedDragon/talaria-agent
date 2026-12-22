@@ -14,7 +14,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import tempfile
 import threading
@@ -523,6 +522,7 @@ def collect_unheld_api_images(store):
     every image here as unowned, so it collects nothing."""
     from hermes_constants import get_hermes_home
     from persistence.core.errors import STORE_FAILURES
+    from storage_errors import store_failure_info
     from persistence_assembly import store_location
     if store.scope.profile_dir != get_hermes_home().resolve():
         logger.warning(
@@ -533,9 +533,11 @@ def collect_unheld_api_images(store):
         return release_unheld_media(store, [
             {'path': str(path), 'sha256': path.parent.name} for path in (root.glob('*/api_*') if root.is_dir() else ())
             if _API_IMAGE_NAME.fullmatch(path.name) and path.name[4:36] == path.parent.name[:32]])
-    except (sqlite3.DatabaseError, *STORE_FAILURES):
+    except Exception as exc:
+        if not isinstance(exc, STORE_FAILURES) and not store_failure_info(exc).database:
+            raise
         # Callers run after a committed delete or during startup recovery: neither may fail on it.
-        # ``DatabaseError`` also covers a corrupt store, not only ``OperationalError`` (locked, limits).
+        # This covers a corrupt store as well as contention and resource limits.
         logger.exception('API image collection failed; files stay for the next sweep')
         return 0
 

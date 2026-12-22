@@ -7,7 +7,6 @@ import hashlib
 import json
 from tools.approval_guidance import NO_WORKAROUND
 import logging
-import sqlite3
 import re
 import time
 from dataclasses import dataclass
@@ -57,6 +56,7 @@ from agent.redact import redact_derived_text, redact_sensitive_text
 from session_rules import turns as _turns
 from session_rules.turns import drop_stale_api_content
 from persistence.core.errors import PersistenceError
+from storage_errors import store_failure_info
 from tools.todo_tool import TODO_INJECTION_HEADER
 from tools.tool_result_storage import strip_archive_list
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, user_originated_turn_view
@@ -2452,7 +2452,7 @@ class ContextCompressor(
         except Exception as exc:
             if refresh:
                 self._last_cooldown_refresh_was_authoritative = False
-            if isinstance(exc, (sqlite3.Error, PersistenceError)):
+            if isinstance(exc, PersistenceError) or store_failure_info(exc).driver:
                 logger.debug("compression failure cooldown lookup failed: %s", exc)
             return local_state
         if refresh:

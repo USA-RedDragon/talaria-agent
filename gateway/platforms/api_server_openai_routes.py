@@ -1089,19 +1089,19 @@ class OpenAICompatRoutesMixin:
         authority = active_authority(self.gateway_runner)
         if authority is None:
             return session_id, None  # admission refuses the unserved profile with its own verdict
-        import sqlite3
-        from persistence import STORE_FAILURES, AuthorityRefusal
+        from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+        from storage_errors import store_failure_info
         try:
             return await asyncio.to_thread(implicit_api_session, authority.persistence, session_id,
                                            self._chat_request_id(request)), None
-        except (AuthorityRefusal, sqlite3.Error, OSError, *STORE_FAILURES) as exc:
-            from gateway.platforms.api_server import _openai_error
-            from gateway.platforms.api_server_authority_runs import store_error_response
-            return session_id, store_error_response(_openai_error, exc)
-        except Exception as e:
+        except Exception as exc:
+            if isinstance(exc, (AuthorityRefusal, OSError, *STORE_FAILURES)) or store_failure_info(exc).driver:
+                from gateway.platforms.api_server import _openai_error
+                from gateway.platforms.api_server_authority_runs import store_error_response
+                return session_id, store_error_response(_openai_error, exc)
             from gateway.platforms.api_server import _error_response
-            logger.error("Error resolving the chat completions session: %s", e, exc_info=True)
-            return session_id, _error_response(f"Internal server error: {e}", 500, err_type="server_error")
+            logger.error("Error resolving the chat completions session: %s", exc, exc_info=True)
+            return session_id, _error_response(f"Internal server error: {exc}", 500, err_type="server_error")
 
     async def _run_idempotent(
         self, request: web.Request, body: dict[str, Any], compute, *,
