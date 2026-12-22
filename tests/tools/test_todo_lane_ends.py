@@ -56,6 +56,23 @@ def _snapshot_after_compaction(db, old, new):
     return texts[0]
 
 
+def test_lane_end_uses_the_tip_list_without_rereading_its_ancestors(monkeypatch):
+    from tests.gateway.test_session_list_scale import _statements
+    from tools.todo_lane_ends import note_end
+
+    db = _parent('part0').persistence
+    for n in range(1, 41):
+        create_session(db, f'part{n}', source='cli', parent_session_id=f'part{n-1}')
+        end_session(db, f'part{n-1}', 'compression')
+    _todos(db, 'part40', todos=[{'id': 'work', 'owner': 'sa-child', 'content': 'Work', 'status': 'blocked'}])
+    start = time.process_time()
+    with _statements(monkeypatch) as statements:
+        assert note_end(db, 'sa-child', {'parent_session_id': 'part40'}, {'status': 'completed'})
+    print('lane end CPU', time.process_time() - start, 'statements', len(statements))
+    assert 'ended' in db.sessions.get_todos('part40')['todos'][0]
+    assert len(statements) < 20
+
+
 def test_a_lane_that_finished_marks_its_open_item_and_the_mark_survives_compaction():
     parent = _parent("relift-0")
     db = parent.persistence

@@ -92,11 +92,15 @@ def update_session_todos(holder: StoreHolder, session_id: str, fn: Callable[[Opt
     stored under *session_id*, None stores nothing. Returns ``result``. An exception from ``fn`` rolls back."""
     if not session_id:
         raise ValueError("session_id is required")
-    ids = _lineage_back(holder, session_id)
+    need_lineage = object()
+    ids = None
 
     def _do(conn):
         conn.execute(_TODO_LIST_DDL)
-        result, snapshot = fn(_pick(conn, ids))
+        row = _pick(conn, ids or [session_id])
+        if row is None and ids is None:
+            return need_lineage
+        result, snapshot = fn(row)
         if snapshot is not None:
             conn.execute(
                 "INSERT INTO session_todos (session_id, todos_json, revision, updated_at) VALUES (?, ?, ?, ?) "
@@ -105,4 +109,8 @@ def update_session_todos(holder: StoreHolder, session_id: str, fn: Callable[[Opt
                 (session_id, json.dumps(snapshot["todos"], ensure_ascii=False), int(snapshot["revision"]), time.time()))
         return result
 
-    return holder._execute_write(_do)
+    result = holder._execute_write(_do)
+    if result is need_lineage:
+        ids = _lineage_back(holder, session_id)
+        return holder._execute_write(_do)
+    return result
