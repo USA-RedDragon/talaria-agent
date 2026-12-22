@@ -48,6 +48,123 @@ def _monitor(agent, release):
 
 
 @pytest.mark.asyncio
+async def test_resume_backlog_never_charges_other_workers_while_parked(monkeypatch):
+    from types import SimpleNamespace
+    from gateway import session_resume_budget as budget
+
+    now = [0.0]
+    delays = []
+    real_sleep = asyncio.sleep
+
+    async def advance(seconds):
+        delays.append(seconds)
+        now[0] += seconds
+        await real_sleep(0)
+
+    monkeypatch.setattr(budget, 'time', SimpleNamespace(monotonic=lambda: now[0], process_time=lambda: now[0]))
+    monkeypatch.setattr(budget, 'asyncio', SimpleNamespace(Semaphore=asyncio.Semaphore,
+                        get_running_loop=asyncio.get_running_loop, sleep=advance))
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def request(first=False):
+        async with budget.resume_slot():
+            if first:
+                ready.set()
+                await release.wait()
+                now[0] += .01
+            await real_sleep(0)
+
+    first = asyncio.create_task(request(True))
+    await ready.wait()
+    others = [asyncio.create_task(request()) for _ in range(8)]
+    release.set()
+    await asyncio.gather(first, *others)
+    assert 0 < sum(delays) < .2
+
+
+@pytest.mark.asyncio
+async def test_restart_leaves_workers_for_other_rpcs(tmp_path, monkeypatch):
+    from gateway import session_local_adoption
+
+    store, client = await _native(tmp_path, monkeypatch, 5)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    active = peak = 0
+    original = session_local_adoption.adopt_before_restore
+
+    async def held(*args):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        if active >= 2:
+            entered.set()
+        try:
+            await release.wait()
+            return await original(*args)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(session_local_adoption, 'adopt_before_restore', held)
+    tasks = [asyncio.create_task(client.dispatch({'id': n, 'method': 'session.resume',
+             'params': {'session_id': f'chat{n:04d}'}})) for n in range(5)]
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        reply = await asyncio.wait_for(client.dispatch({'id': 6, 'method': 'session.list',
+                                       'params': {'scope': 'stored', 'picker': True}}), 3)
+        assert len(reply['result']['sessions']) == 5
+        assert peak == 2
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_restart_resume_burst_stays_under_cpu_budget(tmp_path, monkeypatch):
+    from gateway.session_local_migration import resolve_local_target
+    from tests.fixtures.storage_holder import raw_holder
+
+    store, client = await _native(tmp_path, monkeypatch, 1500)
+    ids = [f'chat{i:04d}' for i in range(40)]
+    try:
+        for sid in ids:
+            resolve_local_target(client.authority, client.actor, sid)
+        await client.close()
+        store.close_all_db_handles()
+        store, client = await _native(tmp_path, monkeypatch, 0)
+        holder = raw_holder(store.persistence)
+        probes = []
+        generation = holder.read_generation
+
+        def counted():
+            probes.append(1)
+            return generation()
+
+        monkeypatch.setattr(holder, 'read_generation', counted)
+
+        async def resume(sid):
+            reply = await client.dispatch({'id': sid, 'method': 'session.resume', 'params': {'session_id': sid}})
+            assert reply['result']['session_id'] == sid
+            assert reply['result']['message_count'] == 2
+            return time.monotonic() - start
+
+        start, cpu = time.monotonic(), time.process_time()
+        elapsed = await asyncio.wait_for(asyncio.gather(*(resume(sid) for sid in ids)), timeout=45)
+        wall, used = time.monotonic() - start, time.process_time() - cpu
+        print(f'restart wall={wall:.3f}s cpu={used:.3f}s busy={used / wall * 1000:.1f}m '
+              f'per resume cpu={used / len(ids) * 1000:.1f}ms mean wall={sum(elapsed) / len(ids):.3f}s '
+              f'generation checks={len(probes)}')
+        assert used / wall <= .2
+        assert len(probes) <= 10 * len(ids)
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_gateway_quiet_and_eighteen_waiting_lanes(tmp_path, monkeypatch):
     store, client = await _native(tmp_path, monkeypatch, 19)
     lanes = [Lane() for _ in range(18)]

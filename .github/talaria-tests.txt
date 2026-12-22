@@ -1207,6 +1207,7 @@ tests/tools/test_terminal_trailing_amp_auto_background.py
 tests/tools/test_terminal_truncation_spill.py
 tests/tools/test_terminal_yield_to_background.py
 tests/tools/test_todo_durable.py
+tests/tools/test_todo_lane_ends.py
 tests/tools/test_todo_nested.py
 tests/tools/test_todo_tool.py
 tests/tools/test_todo_tool_type_coercion.py

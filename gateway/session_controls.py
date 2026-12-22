@@ -384,6 +384,13 @@ class AuthorityConnection:
             # unknown keys; every other handler validates ``profile`` itself.
             if method in _PROFILE_IMPLICIT:
                 params = {key: value for key, value in params.items() if key != 'profile'}
+        if method == 'session.resume':
+            from gateway.session_resume_budget import resume_slot
+            async with resume_slot():
+                return await self._dispatch_routed(rid, method, params)
+        return await self._dispatch_routed(rid, method, params)
+
+    async def _dispatch_routed(self, rid, method, params):
         from gateway.session_presence import touch
         try:
             touch(self, method, params)  # the user's own input, even when the request is then refused
