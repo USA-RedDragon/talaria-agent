@@ -386,7 +386,7 @@ class AuthorityConnection:
                 params = {key: value for key, value in params.items() if key != 'profile'}
         if method == 'session.resume':
             from gateway.session_resume_budget import resume_slot
-            async with resume_slot():
+            async with resume_slot(for_input=params.get('for_input') is True):
                 return await self._dispatch_routed(rid, method, params)
         return await self._dispatch_routed(rid, method, params)
 
@@ -636,6 +636,7 @@ class AuthorityConnection:
                                  'tool-background-v1', 'transcript-tool-details-v1', 'clarify-card-v1',
                                  # session.resume takes tail_rows / tail_bytes (gateway/session_local_recovery.tail_window).
                                  'resume-tail-window-v1',
+                                 'resume-for-input-v1',
                                  # sessions.changed carries running and session_ids (change_watcher._sessions_changed_payload).
                                  'sessions-changed-ids-v1',
                                  *await asyncio.to_thread(self._image_render_capabilities)],
@@ -832,7 +833,7 @@ class AuthorityConnection:
                 if opening is not None:
                     opening.fire(policy, live.route)
                 with stage('info'):
-                    info = await snapshot_info(self.authority, snapshot.handle.ref)
+                    info = await snapshot_info(self.authority, snapshot.handle.ref, for_input=params.get('for_input') is True)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()

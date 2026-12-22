@@ -283,7 +283,7 @@ def reused_session_inventory(authority, policy, agent, cwd, *, reuse_s=None):
         _reuse_window.reset(token)
 
 
-async def snapshot_info(authority, ref, *, reuse=True):
+async def snapshot_info(authority, ref, *, reuse=True, for_input=False):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop. *reuse*: the profile-wide
     sections built moments ago stand (``reused_session_inventory``); ``session.info`` builds them anew."""
     from gateway.session_authorities import require_serving
@@ -300,7 +300,16 @@ async def snapshot_info(authority, ref, *, reuse=True):
         info = local_session_info(authority, ref)
         policy = policy_for_source(authority.runner, source)
         agent = authority.agent(ref)
-        inventory = reused_session_inventory(authority, policy, agent, info.get('cwd'), reuse_s=None if reuse else 0.0)
+        if for_input:
+            from agent.voice_turn_route import session_runtime_view
+            from gateway.session_authorities import owner_scope
+            with owner_scope(authority):
+                config = policy.config(authority, secrets=False) if policy is not None else None
+                provider = (_session_provider(session_runtime_view(agent), config) if agent is not None
+                            else str(((config or {}).get('model') or {}).get('provider') or ''))
+            inventory = {'provider': provider}
+        else:
+            inventory = reused_session_inventory(authority, policy, agent, info.get('cwd'), reuse_s=None if reuse else 0.0)
         return info, inventory, snapshot_usage(authority, ref, agent)
 
     try:

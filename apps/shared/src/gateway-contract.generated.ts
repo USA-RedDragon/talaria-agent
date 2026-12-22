@@ -5548,6 +5548,7 @@ export interface CanonicalResumeParams {
   api_key?: string | null
   defer_history?: boolean
   omit_messages?: boolean
+  for_input?: boolean
   cols?: number | null
   display_projection?: boolean
   tail_rows?: number | null

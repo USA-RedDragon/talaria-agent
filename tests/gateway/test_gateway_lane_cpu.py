@@ -123,6 +123,65 @@ async def test_restart_leaves_workers_for_other_rpcs(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('injected', [False, True])
+async def test_delivery_starts_turn_ahead_of_forty_viewers(tmp_path, monkeypatch, injected):
+    from gateway import session_local_adoption
+
+    store, client = await _native(tmp_path, monkeypatch, 41)
+    entered, release, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = session_local_adoption.adopt_before_restore
+    target = 'chat0040'
+    viewers = []
+
+    async def hold_viewers(authority, sid):
+        if sid != target:
+            viewers.append(sid)
+            if len(viewers) == 3:
+                entered.set()
+            await release.wait()
+        return await original(authority, sid)
+
+    async def execute(authority, ref, row):
+        if ref.session_id == target and row['payload']['text'] == 'deliver':
+            started.set()
+        return 'ok'
+
+    async def deliver():
+        resume = await client.dispatch({'id': 41, 'method': 'session.resume',
+                                       'params': {'session_id': target, 'for_input': True}})
+        assert 'result' in resume, resume
+        params = {'session_id': target, 'submission_id': 'delivery', 'text': 'deliver'}
+        if injected:
+            params['injected_kind'] = 'agent_message'
+        submit = await client.dispatch({'id': 42, 'method': 'prompt.submit', 'params': params})
+        assert 'result' in submit, submit
+        if not injected:
+            await started.wait()
+
+    monkeypatch.setattr(session_local_adoption, 'adopt_before_restore', hold_viewers)
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    tasks = [asyncio.create_task(client.dispatch({'id': n, 'method': 'session.resume',
+             'params': {'session_id': f'chat{n:04d}'}})) for n in range(40)]
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        start = time.monotonic()
+        await asyncio.wait_for(deliver(), 2)
+        print(f'input delivered in {time.monotonic() - start:.3f}s with {len(tasks)} outstanding viewers')
+        await asyncio.wait_for(started.wait(), 3)
+        print(f'turn started in {time.monotonic() - start:.3f}s')
+        assert len(viewers) == 3
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if target in client.authority.sessions and (task := client.authority.sessions[target].task):
+            await asyncio.wait_for(task, 3)
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_restart_resume_burst_stays_under_cpu_budget(tmp_path, monkeypatch):
     from gateway.session_local_migration import resolve_local_target
     from tests.fixtures.storage_holder import raw_holder

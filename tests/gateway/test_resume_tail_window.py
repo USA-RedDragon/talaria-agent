@@ -150,6 +150,7 @@ async def test_runtime_describe_lists_the_window_for_clients_that_ask_first(tmp_
     with _session(tmp_path, monkeypatch) as (_db, _authority, owner, _ref, _target):
         reply = await _call(owner, 'runtime.describe')
         assert 'resume-tail-window-v1' in reply['result']['capabilities'], reply
+        assert 'resume-for-input-v1' in reply['result']['capabilities'], reply
         await owner.close()
 
 

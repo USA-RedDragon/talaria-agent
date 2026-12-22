@@ -10848,6 +10848,11 @@
             "title": "Omit Messages",
             "type": "boolean"
           },
+          "for_input": {
+            "default": false,
+            "title": "For Input",
+            "type": "boolean"
+          },
           "cols": {
             "anyOf": [
               {

@@ -159,6 +159,9 @@ async def test_canonical_session_info_snapshot_uses_named_custom_identity(tmp_pa
     authority.runner._cached_agent_for = lambda _route: agent
     info = await snapshot_info(authority, SessionRef("p", "s"))
     assert info["provider"] == "custom:beta"
+    brief = await snapshot_info(authority, SessionRef("p", "s"), for_input=True)
+    assert brief["provider"] == info["provider"]
+    assert "skills" not in brief
 
 
 def test_non_custom_adapter_does_not_take_requested_custom_identity(tmp_path, monkeypatch):
