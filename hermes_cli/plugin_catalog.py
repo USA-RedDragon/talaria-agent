@@ -423,9 +423,9 @@ def match_removed(
 
 # ── Live catalog ─────────────────────────────────────────────────────────────
 
-def _live_cache_path() -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "cache" / "plugin-catalog.json"
+def _live_cache_path(home: Path | None = None) -> Path:
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root(home) / "cache" / "plugin-catalog.json"
 
 
 def invalidate_live_cache_for_home(home: Path) -> None:
@@ -439,7 +439,7 @@ def invalidate_live_cache_for_home(home: Path) -> None:
     cache is absent (first run, other profiles that never opened the plugins hub).
     """
     try:
-        (Path(home) / "cache" / "plugin-catalog.json").unlink(missing_ok=True)
+        _live_cache_path(home).unlink(missing_ok=True)
     except Exception as exc:
         logger.debug("Plugin catalog: could not drop the live cache under %s: %s", home, exc)
 

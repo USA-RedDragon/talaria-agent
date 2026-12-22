@@ -89,9 +89,9 @@ def _is_windows() -> bool:
 
 def hermes_lsp_bin_dir() -> Path:
     """Return the Hermes-owned bin staging dir for LSP servers."""
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_scratch_root
 
-    p = get_hermes_home() / "lsp" / "bin"
+    p = get_hermes_scratch_root() / "lsp" / "bin"
     p.mkdir(parents=True, exist_ok=True)
     return p
 

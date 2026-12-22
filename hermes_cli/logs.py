@@ -28,8 +28,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Sequence
 
-from hermes_constants import display_hermes_home, get_default_hermes_root, get_hermes_home
-from hermes_logging import canonical_logger_name
+from hermes_constants import display_hermes_home, get_default_hermes_root, get_hermes_home, get_hermes_scratch_root
+from hermes_logging import PRIMARY_LOG_FILES, canonical_logger_name, file_log_path
 
 # Known log files (name → filename)
 LOG_FILES = {
@@ -64,8 +64,10 @@ def log_file_path(log_name: str) -> Optional[Path]:
     filename = LOG_FILES.get(log_name)
     if filename is None:
         return None
+    if log_name == "mcp":
+        return get_hermes_scratch_root() / "logs" / filename
     home = get_default_hermes_root() if log_name in ROOT_HOME_LOGS else get_hermes_home()
-    return home / "logs" / filename
+    return file_log_path(filename, home=home)
 
 
 # "2026-04-05 22:35:00[,123]" at the start of a line; update.log /
@@ -328,22 +330,30 @@ def _age_label(mtime: datetime) -> str:
 
 
 def list_logs() -> None:
-    """Print available log files with sizes (plus the root home's update logs under a profile)."""
+    """Print available home, scratch, and installation-root log files with sizes."""
     log_dir = get_hermes_home() / "logs"
     root_logs = [path for name in sorted(ROOT_HOME_LOGS)
                  if (path := log_file_path(name)).parent != log_dir and path.is_file()]
-    if not log_dir.exists() and not root_logs:
+    scratch_logs = {filename: path for name, filename in LOG_FILES.items()
+                    if (filename in PRIMARY_LOG_FILES or name == "mcp")
+                    and (path := log_file_path(name)).parent != log_dir}
+    scratch_entries = sorted(path for path in scratch_logs.values() if path.is_file())
+    if not log_dir.exists() and not root_logs and not scratch_entries:
         print(f"No logs directory at {display_hermes_home()}/logs/")
         return
 
     print(f"Log files in {display_hermes_home()}/logs/:\n")
     found = False
-    entries = sorted(log_dir.iterdir()) if log_dir.exists() else []
-    for entry in [*entries, *root_logs]:
+    entries = sorted(path for path in log_dir.iterdir() if path.name not in scratch_logs) if log_dir.exists() else []
+    for entry in [*entries, *root_logs, *scratch_entries]:
         if entry.is_file() and entry.suffix == ".log":
             st = entry.stat()
             age_str = _age_label(datetime.fromtimestamp(st.st_mtime))
-            label = entry.name if entry.parent == log_dir else f"{entry.name} (root)"
+            label = entry.name
+            if entry in scratch_entries:
+                label += " (scratch)"
+            elif entry in root_logs:
+                label += " (root)"
             print(f"  {label:<25} {_size_label(st.st_size):>8}   {age_str}")
             found = True
 

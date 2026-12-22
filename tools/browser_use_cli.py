@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
-from hermes_constants import get_hermes_home, hermes_home_key
+from hermes_constants import get_hermes_scratch_root, hermes_home_key
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
 from tools.browser_lightpanda import merge_sane_path
@@ -274,7 +274,7 @@ def _workspace_dir(task_id: Optional[str]) -> Optional[str]:
         return os.environ["BH_AGENT_WORKSPACE"]
     try:
         safe = _TASK_ID_SAFE_RE.sub("_", str(task_id or "default"))[:80] or "default"
-        path = Path(get_hermes_home()) / "cache" / "browser-use" / "workspace" / safe
+        path = get_hermes_scratch_root() / "cache" / "browser-use" / "workspace" / safe
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
     except Exception as e:

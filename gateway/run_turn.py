@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import queue
+import re
 import threading
 import time
 from agent.i18n import t
@@ -67,8 +68,9 @@ def _tool_call_logger() -> logging.Logger:
             from logging.handlers import RotatingFileHandler
             from agent.redact import RedactingFormatter
             from gateway.run import _hermes_home
+            from hermes_constants import get_hermes_scratch_root
 
-            log_dir = _hermes_home / "logs"
+            log_dir = get_hermes_scratch_root(_hermes_home) / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
                 log_dir / "tool_calls.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
@@ -1088,31 +1090,58 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         return _progress_metadata, _progress_reply_to, _status_thread_metadata
 
     async def _run_agent_write_tool_log(self, log_queue: Any) -> None:
-        """Drain log_queue and append tool-call lines to tool_calls.log (tool_progress=log).
-
-        RotatingFileHandler (5MB × 3) bounds the log; RedactingFormatter keeps secrets off disk."""
+        """Drain tool progress to the scratch log or to the stream without argument previews."""
         if log_queue is None:
             return
-        tool_logger = _tool_call_logger()
+        from hermes_logging import log_to_stdout
+
+        stream = log_to_stdout()
+
+        def take_lines() -> list[str]:
+            lines = []
+            with suppress(queue.Empty):
+                while True:
+                    lines.append(log_queue.get_nowait())
+            return lines
+
+        def emit(lines: list[str]) -> None:
+            if stream:
+                for line in lines:
+                    tool_name = line.partition("  ")[2].partition(":")[0]
+                    if re.fullmatch(r"[\w.-]+", tool_name):
+                        logger.info("Tool started: %s", tool_name)
+            elif lines:
+                tool_logger = _tool_call_logger()
+                for line in lines:
+                    tool_logger.info("%s", line)
+
+        writer = None
         try:
             while True:
                 try:
-                    tool_logger.info("%s", log_queue.get_nowait())
-                except queue.Empty:
-                    await asyncio.sleep(0.3)
+                    lines = take_lines()
+                    if stream:
+                        emit(lines)
+                    elif lines:
+                        writer = asyncio.create_task(asyncio.to_thread(emit, lines))
+                        await asyncio.shield(writer)
+                        writer = None
                 except Exception as e:
+                    writer = None
                     logger.error("write_tool_log error: %s", e)
-                    await asyncio.sleep(1)
+                await asyncio.sleep(0.3)
         except asyncio.CancelledError:
             pass
         finally:
-            # Drain remaining entries so late tool calls from the final iteration aren't lost.
             with suppress(Exception):
-                while True:
-                    tool_logger.info("%s", log_queue.get_nowait())
+                if writer is not None:
+                    await writer
             with suppress(Exception):
-                for handler in tool_logger.handlers:
-                    handler.flush()
+                lines = take_lines()
+                if stream:
+                    emit(lines)
+                elif lines:
+                    await asyncio.to_thread(emit, lines)
 
     def _run_agent_start_streaming_tts(
         self, source: SessionSource, message_type: Optional[str],

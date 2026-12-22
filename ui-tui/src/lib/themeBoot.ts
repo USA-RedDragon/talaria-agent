@@ -15,8 +15,9 @@
  */
 
 import { readFileSync, renameSync, writeFileSync } from 'fs'
+import { mkdir } from 'fs/promises'
 import { homedir } from 'os'
-import { join } from 'path'
+import { basename, dirname, join, resolve } from 'path'
 
 import type { Theme } from '../theme.js'
 
@@ -37,7 +38,14 @@ interface BootThemeFile {
 // Profile-aware: the Python launcher exports HERMES_HOME (set by
 // _apply_profile_override) before spawning the TUI. Falling back to
 // ~/.hermes matches get_hermes_home()'s default.
-const bootFilePath = () => join(process.env.HERMES_HOME ?? join(homedir(), '.hermes'), 'tui-theme-boot.json')
+export function bootThemePath(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.HERMES_HOME ?? join(homedir(), '.hermes')
+  const scratch = env.HERMES_SCRATCH_ROOT?.trim()
+  if (!scratch) { return join(home, 'tui-theme-boot.json') }
+  const root = resolve(scratch === '~' ? homedir() : scratch.startsWith('~/') ? join(homedir(), scratch.slice(2)) : scratch)
+  const profile = basename(dirname(resolve(home))) === 'profiles'
+  return profile ? join(root, 'profiles', basename(home), 'tui-theme-boot.json') : join(root, 'tui-theme-boot.json')
+}
 
 // Never touch the user's real ~/.hermes from test runs (the TS suite has no
 // HERMES_HOME isolation fixture).
@@ -74,7 +82,7 @@ export function readBootTheme(): BootTheme | null {
   }
 
   try {
-    const raw = JSON.parse(readFileSync(bootFilePath(), 'utf8')) as BootThemeFile
+    const raw = JSON.parse(readFileSync(bootThemePath(), 'utf8')) as BootThemeFile
 
     if (raw.version !== 1 || !looksLikeTheme(raw.theme)) {
       return null
@@ -91,6 +99,7 @@ export function readBootTheme(): BootTheme | null {
 }
 
 let writeTimer: NodeJS.Timeout | null = null
+let writeVersion = 0
 
 /** Persist the resolved theme (debounced, atomic, fire-and-forget). */
 export function writeBootTheme(theme: Theme, background?: string, mode?: 'dark' | 'light'): void {
@@ -102,12 +111,17 @@ export function writeBootTheme(theme: Theme, background?: string, mode?: 'dark' 
     clearTimeout(writeTimer)
   }
 
-  writeTimer = setTimeout(() => {
+  const version = ++writeVersion
+  writeTimer = setTimeout(async () => {
     writeTimer = null
 
     try {
       const payload: BootThemeFile = { background, mode, theme, version: 1 }
-      const path = bootFilePath()
+      const path = bootThemePath()
+      if (process.env.HERMES_SCRATCH_ROOT?.trim()) {
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+        if (version !== writeVersion) { return }
+      }
       const tmp = `${path}.tmp`
 
       writeFileSync(tmp, JSON.stringify(payload))

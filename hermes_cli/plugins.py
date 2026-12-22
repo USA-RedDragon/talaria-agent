@@ -1014,7 +1014,9 @@ def _join_background_discovery(timeout: float = 30.0) -> bool:
 
 
 def _plugin_toolset_keys_cache_path() -> Path:
-    return get_hermes_home() / "cache" / "plugin_toolset_keys.json"
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(get_hermes_home()) / "cache" / "plugin_toolset_keys.json"
 
 
 def _persist_plugin_toolset_keys() -> None:

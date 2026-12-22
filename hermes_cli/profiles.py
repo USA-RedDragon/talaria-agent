@@ -1903,7 +1903,9 @@ def _cleanup_gateway_service(name: str, profile_dir: Path) -> bool:
 
 def _stop_gateway_process(profile_dir: Path) -> None:
     """Stop a running gateway process via its PID file."""
-    pid_file = profile_dir / "gateway.pid"
+    from gateway.status import _local_pid_path
+
+    pid_file = _local_pid_path(profile_dir / "gateway.pid")
     if not pid_file.exists():
         return
     try:

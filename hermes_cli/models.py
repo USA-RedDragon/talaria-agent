@@ -152,9 +152,9 @@ def _openrouter_catalog_disk_ttl() -> float:
 
 
 def _openrouter_catalog_disk_path() -> Path:
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_scratch_root
 
-    return get_hermes_home() / "cache" / "openrouter_curated_catalog.json"
+    return get_hermes_scratch_root() / "cache" / "openrouter_curated_catalog.json"
 
 
 def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[str, str]] | None:
@@ -354,8 +354,8 @@ _nous_recommended_cache: dict[tuple[str, str], tuple[dict[str, Any], float]] = {
 
 
 def _nous_recommended_disk_path() -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "cache" / "nous_recommended_cache.json"
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "cache" / "nous_recommended_cache.json"
 
 
 def _read_nous_recommended_disk(base: str) -> tuple[dict[str, Any], float] | None:
@@ -1842,8 +1842,8 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
 
 
 def _provider_models_cache_path() -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "provider_models_cache.json"
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "provider_models_cache.json"
 
 
 def _credential_fingerprint(provider: str) -> str:

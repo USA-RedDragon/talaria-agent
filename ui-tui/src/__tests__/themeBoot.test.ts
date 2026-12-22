@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { type BootTheme, invalidateBootBackground, seedBootEnvironment } from '../lib/themeBoot.js'
+import { join, resolve } from 'node:path'
+
+import { bootThemePath, type BootTheme, invalidateBootBackground, seedBootEnvironment } from '../lib/themeBoot.js'
 import { defaultTheme } from '../theme.js'
 
 // Review on #20379 (finding 2): the boot cache seeds the previous session's
@@ -12,6 +14,16 @@ import { defaultTheme } from '../theme.js'
 // the seed/invalidate contract the gateway handler drives.
 
 const cache = (over: Partial<BootTheme> = {}): BootTheme => ({ theme: defaultTheme, ...over })
+
+it('keeps the boot theme cache local to each profile in the scratch mount', () => {
+  const root = resolve('fixture')
+  const HERMES_HOME = join(root, 'home', 'profiles', 'secondary')
+  const HERMES_SCRATCH_ROOT = join(root, 'scratch')
+  expect(bootThemePath({ HERMES_HOME })).toBe(join(HERMES_HOME, 'tui-theme-boot.json'))
+  expect(bootThemePath({ HERMES_HOME, HERMES_SCRATCH_ROOT })).toBe(
+    join(HERMES_SCRATCH_ROOT, 'profiles', 'secondary', 'tui-theme-boot.json')
+  )
+})
 
 describe('seedBootEnvironment', () => {
   it('seeds the cached background when no explicit signal outranks it', () => {

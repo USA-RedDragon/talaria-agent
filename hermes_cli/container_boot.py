@@ -341,8 +341,11 @@ def _read_desired_state(profile_dir: Path) -> str | None:
 
 def _cleanup_stale_runtime_files(profile_dir: Path) -> None:
     """Remove PID-namespace-bound runtime files that would confuse the new gateway's checks."""
+    from gateway.status import _local_pid_path
+
     for name in _STALE_RUNTIME_FILES:
-        (profile_dir / name).unlink(missing_ok=True)
+        path = profile_dir / name
+        (_local_pid_path(path) if name == "gateway.pid" else path).unlink(missing_ok=True)
 
 
 def _read_prior_exit_label(profile_dir: Path) -> str:

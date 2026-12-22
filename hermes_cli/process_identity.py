@@ -260,14 +260,15 @@ class LedgerEntry:
 
 def _ledger_path() -> Path:
     """Machine-root ledger path (shared by every profile of this install)."""
-    try:
-        from hermes_constants import get_default_hermes_root
+    from hermes_constants import get_default_hermes_root, get_hermes_scratch_root
 
-        return Path(get_default_hermes_root()) / LEDGER_FILENAME
+    try:
+        home = get_default_hermes_root()
     except Exception:
         from hermes_cli.config import get_hermes_home
 
-        return Path(get_hermes_home()) / LEDGER_FILENAME
+        home = get_hermes_home()
+    return get_hermes_scratch_root(home) / LEDGER_FILENAME
 
 
 def _read_ledger(path: Path) -> Optional[list[dict]]:

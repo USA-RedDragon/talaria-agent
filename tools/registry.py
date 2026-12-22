@@ -179,8 +179,8 @@ def _discovery_cache_path() -> Optional[Path]:
     """Path of the tool-discovery verdict cache, or None if unresolvable."""
     try:
         # Deferred import keeps tools/registry.py a no-deps leaf at import time.
-        from hermes_constants import get_hermes_home
-        return Path(get_hermes_home()) / "cache" / "tool_discovery_cache.json"
+        from hermes_constants import get_hermes_scratch_root
+        return get_hermes_scratch_root() / "cache" / "tool_discovery_cache.json"
     except Exception:
         return None
 

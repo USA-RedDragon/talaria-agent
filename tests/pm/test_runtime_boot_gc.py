@@ -5,6 +5,19 @@ import subprocess
 import sys
 
 
+def test_generation_collection_leaves_test_only_install_state_untouched(tmp_path):
+    from pm.environments import install_state_dir
+    from hermes_cli.runtime_state import collect_generations
+
+    project = tmp_path / "image"
+    state = install_state_dir(project)
+    tests = state / "test-environment"
+    tests.mkdir(parents=True)
+
+    assert collect_generations(project) == []
+    assert list(state.iterdir()) == [tests]
+
+
 def test_bootstrap_lease_survives_selection_change(tmp_path, monkeypatch):
     from pm.environments import install_state_dir, runtime_facts_path, site_packages
     from hermes_cli.runtime_state import collect_generations

@@ -105,9 +105,11 @@ def _process_hermes_home() -> Path:
 
 
 def get_startup_watchdog_dump_path(home: Optional[Path] = None) -> Path:
-    """Return ``<HERMES_HOME>/logs/gateway-startup-watchdog.log``."""
+    """Resolve the startup watchdog dump under the disposable root."""
+    from hermes_constants import get_hermes_scratch_root
+
     base = home if home is not None else _process_hermes_home()
-    return base.joinpath(*_DUMP_RELATIVE)
+    return get_hermes_scratch_root(base).joinpath(*_DUMP_RELATIVE)
 
 
 def startup_watchdog_disabled() -> bool:
@@ -144,8 +146,17 @@ def _append_dump(write, failure_msg: str) -> None:
         logger.debug(failure_msg, exc_info=True)
 
 
+def _streams_startup_diagnostics() -> bool:
+    return os.environ.get("HERMES_LOG_TARGET", "").strip().lower() in ("stdout-json", "stdout-text")
+
+
 def _write_dump_record(record: dict[str, Any]) -> None:
     """Append a one-line JSON metadata record beside the faulthandler dump."""
+    if _streams_startup_diagnostics():
+        from hermes_logging import write_stdout_diagnostic
+
+        write_stdout_diagnostic(logger, json.dumps(record, default=str), queued=False)
+        return
     _append_dump(
         lambda fh: fh.write(json.dumps(record, default=str) + "\n"),
         "Failed to write startup watchdog dump record",
@@ -276,15 +287,17 @@ class StartupWatchdogHandle:
         except Exception:
             pass
         elapsed = time.monotonic() - self.armed_at
-        _log_quietly(
-            "critical",
-            "Gateway startup did not reach a live event loop within %.0fs "
-            "(elapsed %.0fs, %d extension(s)), holds no progress lease "
-            "and shows no CPU progress; dumping all thread stacks and "
-            "exiting with code %d so the service supervisor can restart "
-            "it (OOF-298).",
-            self.timeout_s, elapsed, self._extensions, self.exit_code,
-        )
+        stream = _streams_startup_diagnostics()
+        if not stream:
+            _log_quietly(
+                "critical",
+                "Gateway startup did not reach a live event loop within %.0fs "
+                "(elapsed %.0fs, %d extension(s)), holds no progress lease "
+                "and shows no CPU progress; dumping all thread stacks and "
+                "exiting with code %d so the service supervisor can restart "
+                "it (OOF-298).",
+                self.timeout_s, elapsed, self._extensions, self.exit_code,
+            )
         _write_dump_record(
             {
                 "ts": datetime.now(UTC).isoformat(),
@@ -300,14 +313,15 @@ class StartupWatchdogHandle:
         )
         # Write the durable copy first. A detached service can have a blocked
         # stderr, and the exit escort bounds the whole forensic path to 10s.
-        _append_dump(
-            lambda fh: faulthandler.dump_traceback(file=fh, all_threads=True),
-            "Startup watchdog file-based faulthandler dump failed",
-        )
-        try:
-            faulthandler.dump_traceback(all_threads=True)
-        except Exception:
-            logger.debug("Startup watchdog faulthandler dump failed", exc_info=True)
+        if not stream:
+            _append_dump(
+                lambda fh: faulthandler.dump_traceback(file=fh, all_threads=True),
+                "Startup watchdog file-based faulthandler dump failed",
+            )
+            try:
+                faulthandler.dump_traceback(all_threads=True)
+            except Exception:
+                logger.debug("Startup watchdog faulthandler dump failed", exc_info=True)
         # Ledger write on a helper thread (it imports application code; the
         # wedged main thread may hold the import lock). Bounded join, then exit
         # regardless — NS-608 classification is best-effort; the respawn is not.

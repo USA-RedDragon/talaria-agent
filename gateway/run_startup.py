@@ -883,18 +883,28 @@ class GatewayStartupMixin:
                 self._track_task_in(_bg, task)
 
     def _faulthandler_log_path(self) -> str:
-        """``<log_dir>/gateway_faulthandler.log``, creating the directory."""
-        from gateway.run import get_hermes_home
-        log_dir = getattr(self.config, "log_dir", None) or os.path.join(str(get_hermes_home()), "logs")
-        os.makedirs(log_dir, exist_ok=True)
+        """Resolve the stack dump path without touching the filesystem."""
+        from hermes_constants import get_hermes_scratch_root
+
+        log_dir = getattr(self.config, "log_dir", None) or get_hermes_scratch_root() / "logs"
         return os.path.join(log_dir, "gateway_faulthandler.log")
 
     def _open_faulthandler_log(self):
         """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""
-        return open(self._faulthandler_log_path(), "a", encoding="utf-8")  # windows-footgun: ok (append log writer, not a read)
+        path = Path(self._faulthandler_log_path())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path.open("a", encoding="utf-8")
 
     def _start_install_faulthandler(self) -> None:
         """Enable faulthandler (stderr or a log file) plus the SIGUSR2 stack-dump hook."""
+        self._start_enable_faulthandler()
+        self._start_install_signal_dump()
+
+    def _start_enable_faulthandler(self) -> None:
+        from hermes_logging import log_to_stdout
+
+        if log_to_stdout():
+            return
         # sys.stderr may be None (Windows VBS / pythonw / detached service): fall back to a log file.
         try:
             # Enable faulthandler for stack dumps on freezes/crashes (#70344). Falls back to a log file when
@@ -904,6 +914,8 @@ class GatewayStartupMixin:
         except (RuntimeError, ValueError, OSError):
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
                 faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
+
+    def _start_install_signal_dump(self) -> None:
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only. Rendered in
         # Python on a dumper thread (gateway/stack_dump.py), not faulthandler.register: its dump walks
         # thread states in signal context and segfaulted the gateway when a thread exited mid-walk.
@@ -928,9 +940,9 @@ class GatewayStartupMixin:
                     self._stall_watchdog = stall_watchdog.start(self._gateway_loop)
             with _log_suppressed(logging.DEBUG, "Failed to start the gateway CPU sampler", exc_info=True):
                 from gateway import cpu_sampler, stall_watchdog
-                if stall_watchdog._setting("cpu_sampler", True) is not False:
-                    from gateway.run import get_hermes_home
-                    cpu_sampler.start(get_hermes_home() / "logs")
+                from hermes_constants import get_hermes_scratch_root
+                if await asyncio.to_thread(stall_watchdog._setting, "cpu_sampler", True) is not False:
+                    await asyncio.to_thread(cpu_sampler.start, get_hermes_scratch_root() / "logs")
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):
@@ -1736,7 +1748,8 @@ class GatewayStartupMixin:
     async def _start_impl(self) -> bool:
         logger.info("Starting Hermes Gateway...")
         await self._note_boot_platform_signature()  # before boot builds adapters from the config it read
-        self._start_install_faulthandler()
+        await asyncio.to_thread(self._start_enable_faulthandler)
+        self._start_install_signal_dump()
         await self._start_log_startup_environment()
         if await self._abort_startup_if_shutdown_requested():
             return True

@@ -34,7 +34,7 @@ import uuid
 from pathlib import Path
 
 from hermes_cli.home_data_layout import PROVIDER_PLUGIN_SNAPSHOT_PARTS
-from hermes_constants import get_default_hermes_root, mkdir_under_hermes_home
+from hermes_constants import get_default_hermes_root, get_hermes_scratch_root, mkdir_under_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,8 @@ def _new_root() -> Path:
     when the setup lock is unavailable."""
     from pm.filesystem import lock_path
 
-    parent = mkdir_under_hermes_home(get_default_hermes_root().joinpath(*PROVIDER_PLUGIN_SNAPSHOT_PARTS))
+    parent = mkdir_under_hermes_home(
+        get_hermes_scratch_root(get_default_hermes_root()).joinpath(*PROVIDER_PLUGIN_SNAPSHOT_PARTS))
     try:
         setup_fd = lock_path(parent / _SETUP_LOCK, timeout=_SETUP_WAIT_SECONDS)
     except PermissionError:  # another user's lock file: a home shared across UIDs

@@ -434,6 +434,36 @@ def test_refresh_keeps_its_headroom_once_the_uv_cache_is_merged(install, monkeyp
     assert bool(rebuilt) == (outcome == "rebuilt")
 
 
+def test_refresh_skips_rebuild_when_scratch_cannot_hold_the_seed(install, monkeypatch, tmp_path):
+    import shutil
+    import pm.client
+    import pm.install
+    from pm.environments import runtime_facts_path
+    from pm.lock import Facts
+    from pm.recovery import REBUILD_HEADROOM_BYTES, refresh_dependencies
+
+    root, store = install
+    scratch = tmp_path / "pod"
+    scratch.mkdir()
+    monkeypatch.setenv("HERMES_SCRATCH_ROOT", str(scratch))
+    (scratch / "cache" / "uv" / "archive-v0").mkdir(parents=True)
+    (store.parent / "uv-cache").mkdir()
+    (store.parent / "uv-cache" / "seed").write_text("seed", encoding="utf-8")
+    Facts(store / "facts.json").record_state("venv", "stamp:all,messaging", ["all", "messaging"])
+    facts = Facts(runtime_facts_path(root))
+    facts.record_state("venv", "previous-image", ["all", "fal", "messaging"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: _disk(
+        0 if Path(path).is_relative_to(scratch) else REBUILD_HEADROOM_BYTES * 4)(path))
+    monkeypatch.setattr(pm.client, "sync_venv", lambda *a, **k: pytest.fail("scratch is full"))
+    monkeypatch.setattr(pm.install, "venv_is_current", lambda **kwargs: False)
+
+    assert refresh_dependencies(root) == "fallback"
+    assert not (scratch / "cache" / "uv").exists()
+    assert Facts(runtime_facts_path(root)).get("venv") == {
+        "stamp": "stale", "extras": ["all", "fal", "messaging"],
+    }
+
+
 def test_refresh_unselects_old_generation_when_free_space_is_unavailable(install, monkeypatch):
     """If the filesystem can't report its space, don't build or boot the previous generation."""
     import errno

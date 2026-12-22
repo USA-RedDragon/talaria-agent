@@ -571,6 +571,37 @@ def get_bundled_skills_dir(default: Path | None = None) -> Path:
     return _packaged_dir("HERMES_BUNDLED_SKILLS", default, "skills")
 
 
+def get_configured_hermes_scratch_root(env: Mapping[str, str] | None = None) -> Path | None:
+    environ = os.environ if env is None else env
+    configured = environ.get("HERMES_SCRATCH_ROOT", "").strip()
+    return Path(os.path.abspath(os.path.expanduser(configured))) if configured else None
+
+
+def get_hermes_scratch_root(
+    home: str | Path | None = None, *, env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve disposable data paths without touching the filesystem."""
+    base = Path(home) if home is not None else get_hermes_home()
+    environ = os.environ if env is None else env
+    root = get_configured_hermes_scratch_root(environ)
+    if root is None:
+        return base
+    launch_home = environ.get("HERMES_HOME", "").strip()
+    installation = _expand_hermes_home(launch_home) if launch_home else _platform_default_hermes_home(environ, Path.home)
+    if installation.parent.name == "profiles":
+        installation = installation.parent.parent
+    installation = Path(os.path.abspath(installation))
+    absolute = Path(os.path.abspath(base))
+    if absolute == installation:
+        return root
+    if absolute.parent == installation / "profiles":
+        return root / "profiles" / absolute.name
+    from hashlib import sha256
+
+    key = sha256(os.fsencode(os.path.normcase(absolute))).hexdigest()
+    return root / "homes" / key
+
+
 def get_hermes_dir(new_subpath: str, old_name: str, *, home: Path | None = None) -> Path:
     """Resolve a Hermes subdirectory, honouring a populated legacy ``<old_name>/`` (no migration).
 
@@ -584,6 +615,11 @@ def get_hermes_dir(new_subpath: str, old_name: str, *, home: Path | None = None)
     home = home or get_hermes_home()
     old_path = home / old_name
     return old_path if _legacy_path_has_content(old_path) else home / new_subpath
+
+
+def get_hermes_scratch_dir(new_subpath: str, old_name: str, *, home: Path | None = None) -> Path:
+    """Resolve an ephemeral directory including its legacy fallback within the chosen root."""
+    return get_hermes_dir(new_subpath, old_name, home=get_hermes_scratch_root(home))
 
 
 def iter_hermes_node_dirs(home: Path | None = None) -> list[Path]:
@@ -941,6 +977,7 @@ def socket_safe_tmpdir() -> str:
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
 LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
+                                  "HERMES_SCRATCH_ROOT", "HERMES_LOG_TARGET",
                                   "HERMES_INSTALL_STATE_DIR"})
 
 
@@ -1097,8 +1134,10 @@ def ensure_private_store(path: str | Path, *, home: str | Path | None = None) ->
     return 0o077
 
 
-def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Path:
-    """``<home>/cache/scratch`` (created, owner-only); *home* defaults to the active Hermes home.
+def get_scratch_dir(
+    home: str | Path | None = None, *, prune: bool = True, env: Mapping[str, str] | None = None,
+) -> Path:
+    """``<scratch-root>/cache/scratch`` (created, owner-only).
 
     Every Hermes process and child gets ``TMPDIR``/``TMP``/``TEMP`` pointed here at boot (see
     :func:`export_scratch_tmp_env`), so ``tempfile`` defaults land here without call sites
@@ -1113,7 +1152,7 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     a managed/shared home is honored instead of a blanket ``0700`` (#117347).
     """
     base = Path(home) if home is not None else get_hermes_home()
-    scratch = base / "cache" / "scratch"
+    scratch = get_hermes_scratch_root(base, env=env) / "cache" / "scratch"
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -1170,6 +1209,15 @@ def scratch_dir_usage_bytes(scratch: Path | None = None) -> int:
     return total
 
 
+SCRATCH_CACHE_ENV = {
+    "XDG_CACHE_HOME": ".cache",
+    "UV_CACHE_DIR": ".cache/uv",
+    "UV_PYTHON_INSTALL_DIR": ".local/share/uv/python",
+    "UV_TOOL_DIR": ".local/share/uv/tools",
+    "npm_config_cache": ".cache/npm",
+}
+
+
 def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
     """Point ``TMPDIR``/``TMP``/``TEMP`` in *env* at the scratch dir of ``env["HERMES_HOME"]``.
 
@@ -1180,13 +1228,22 @@ def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
     the vars were (re)written.
     """
     ours = env.get(SCRATCH_DIR_MARKER_ENV, "")
-    for key in SCRATCH_TMP_ENV_VARS:
-        value = env.get(key, "").strip()
-        if value and value != ours:
-            return False
+    explicit = any(value != ours for key in SCRATCH_TMP_ENV_VARS if (value := env.get(key, "").strip()))
+    configured = env.get("HERMES_SCRATCH_ROOT", "").strip()
+    if explicit and not configured:
+        return False
     home = env.get("HERMES_HOME", "").strip()
     try:
-        scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
+        base = _expand_hermes_home(home) if home else get_process_hermes_home()
+        if configured:
+            machine = base.parent.parent if base.parent.name == "profiles" else base
+            root = get_hermes_scratch_root(machine, env=env)
+            for key, relative in SCRATCH_CACHE_ENV.items():
+                if not env.get(key) and not env.get(key.upper()):
+                    env[key] = str(root / relative)
+        if explicit:
+            return False
+        scratch = str(get_scratch_dir(base, env=env))
     except (RuntimeError, OSError):
         # No HERMES_HOME and no resolvable user home (a child env built from nothing on
         # Windows): there is no scratch dir to point at; the child keeps the OS default.

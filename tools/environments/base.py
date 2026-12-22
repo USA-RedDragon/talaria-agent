@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from agent import gc_cleanup
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_scratch_root
 from tools.interrupt import consume_yield, is_interrupted, is_thread_interrupted
 from tools.environments.base_output import (
     ProcessHandle, _finalize_wait_result, _new_output_collector, _start_drain_thread,
@@ -212,7 +212,7 @@ def get_sandbox_dir() -> Path:
     """Host-side root for all sandbox storage (Docker workspaces, plugin backends'
     host-side state). ``TERMINAL_SANDBOX_DIR`` overrides ``{HERMES_HOME}/sandboxes``."""
     custom = os.getenv("TERMINAL_SANDBOX_DIR")
-    p = Path(custom) if custom else get_hermes_home() / "sandboxes"
+    p = Path(custom) if custom else get_hermes_scratch_root() / "sandboxes"
     p.mkdir(parents=True, exist_ok=True)
     return p
 

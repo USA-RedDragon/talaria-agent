@@ -300,7 +300,7 @@ FROM runtime_base AS python_deps
 COPY pyproject.toml setup.py uv.lock ./
 RUN touch ./README.md
 # --cache puts uv's cache at /opt/hermes/uv-cache, the seed path that
-# pm.packages.uv_cache_dir() merges into $HERMES_HOME/cache/uv on first use.
+# PM merges into the writable uv cache on first use, under scratch when configured.
 # Do not leave the cache at its default: HERMES_HOME is not set yet in this
 # stage, so the default is /root/.hermes/cache/uv, which nothing reads. A plugin
 # install then runs with an empty cache and builds python-olm from source.
@@ -549,12 +549,18 @@ COPY --chmod=0644 docker/profile-hermes-path.sh /etc/profile.d/hermes.sh
 # uv's environment locks are build-only and may be world-writable. Remove
 # them after all builds; never relax permissions on mutable PM/home state.
 # uv also creates its cache locks 0666 (the root .lock and one <entry>.lock
-# per wheel/sdist entry), and the seed copy into $HERMES_HOME/cache/uv keeps
+# per wheel/sdist entry), and the copy into PM's writable cache keeps
 # modes. Drop the world bit instead of deleting by name: "*.lock" also matches
 # files inside unpacked wheels (setuptools/_vendor/.lock).
 RUN mkdir -p /opt/data && chmod 0644 /opt/hermes/tools/facts.json && \
     rm -f /opt/hermes/.venv/.lock /opt/hermes/pm-runtime/.lock && \
     find /opt/hermes/uv-cache ! -type l -perm -0002 -exec chmod o-w {} +
+RUN set -eu; \
+    probe_home="$(mktemp -d)"; trap 'rm -rf "$probe_home"' EXIT; \
+    probe_state="$(HERMES_HOME="$probe_home" /usr/local/bin/python3 -c 'from pathlib import Path; from pm.environments import install_state_dir; print(install_state_dir(Path.cwd()))')"; \
+    mkdir -p "$probe_state"; chmod -R 0555 "$probe_home"; \
+    /command/s6-setuidgid hermes env HERMES_HOME="$probe_home" /usr/local/bin/python3 -B -S -c 'from pathlib import Path; from pm.environments import activate_dependencies; root = Path.cwd(); activate_dependencies(root); import rich; assert Path(rich.__file__).is_relative_to(root / ".venv")'; \
+    /command/s6-setuidgid hermes env HERMES_HOME="$probe_home" /usr/local/bin/python3 -B -m pm.cli status
 # Build helpers use system Python above; TUI gateway children need the sealed runtime.
 ENV HERMES_PYTHON=/opt/hermes/.venv/bin/python
 VOLUME [ "/opt/data" ]

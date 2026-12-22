@@ -52,19 +52,15 @@ def store_root() -> Path:
     return resolve(repo_root())
 
 
-def partials_root() -> Path:
-    """The downloader's managed partials area: machine-scoped and shared
-    (keyed by sha256(url), so two callers or two profiles reuse one
-    partial), but anchored to the DEFAULT hermes root — NOT the byte
-    store. The store can live inside a read-only sealed payload
-    (WindowsApps/agent-payload), and partials are mutable state the
-    downloader writes continuously, so they must land somewhere writable
-    on every install kind: ``%LOCALAPPDATA%\\hermes\\cache\\partials`` on
-    Windows, ``~/.hermes/cache/partials`` on POSIX.
-    """
-    from hermes_constants import get_default_hermes_root
+def cache_root() -> Path:
+    from hermes_constants import get_default_hermes_root, get_hermes_scratch_root
 
-    return get_default_hermes_root() / "cache" / "partials"
+    return get_hermes_scratch_root(get_default_hermes_root()) / "cache"
+
+
+def partials_root() -> Path:
+    """Machine-shared resumable downloads, separate from the possibly read-only tool store."""
+    return cache_root() / "partials"
 
 
 def facts_path() -> Path:

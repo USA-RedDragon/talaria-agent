@@ -171,3 +171,39 @@ async def test_loop_tick_witness_arms_over_tcp_on_windows(short_home, caplog):
 async def test_loop_tick_witness_arms_on_posix(short_home):
     payload = await _run_heartbeat_until_payload(short_home)
     assert payload["loop_tick_socket"] is True
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_loop_tick_socket_uses_scratch_but_heartbeat_stays_home(short_home, monkeypatch):
+    import os
+    from hermes_cli.gateway import _probe_loop_tick_socket
+
+    home = short_home / "home"
+    scratch = short_home / "scratch"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_SCRATCH_ROOT", str(scratch))
+    witness = scratch / "state" / f"gateway.loop-tick.{os.getpid()}.sock"
+    heartbeat = shutdown_watchdog_module.get_loop_heartbeat_path(home)
+    written = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    write_heartbeat = shutdown_watchdog_module.write_loop_heartbeat
+
+    def signal_write(**kwargs):
+        path = write_heartbeat(**kwargs)
+        loop.call_soon_threadsafe(written.set)
+        return path
+
+    monkeypatch.setattr(shutdown_watchdog_module, "write_loop_heartbeat", signal_write)
+    task = asyncio.create_task(shutdown_watchdog_module.loop_heartbeat_forever(home=home))
+    try:
+        await asyncio.wait_for(written.wait(), 2)
+        assert heartbeat.is_relative_to(home) and heartbeat.is_file()
+        assert witness.is_socket()
+        assert not list((home / "state").glob("*.sock"))
+        assert await asyncio.to_thread(_probe_loop_tick_socket, os.getpid(), home) is True
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not witness.exists()

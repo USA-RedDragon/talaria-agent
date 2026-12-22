@@ -32,6 +32,7 @@ MAX_FRAMES = 60
 _lock = threading.Lock()
 _path: Optional[Path] = None
 _wake = threading.Event()
+_signaling = False
 _thread: Optional[threading.Thread] = None
 _dumps = 0
 
@@ -67,8 +68,15 @@ def _write_dump() -> None:
         path = _path
     if path is None:
         return
-    text = format_all_stacks()
+    from hermes_logging import log_to_stdout
+
+    if log_to_stdout():
+        logger.warning("Gateway received SIGUSR2 stack dump request (pid=%s)", os.getpid())
+        _dumps += 1
+        return
     try:
+        text = format_all_stacks()
+        path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:  # windows-footgun: ok (append dump target)
             fh.write(text)
         _dumps += 1
@@ -84,7 +92,14 @@ def _run() -> None:
 
 
 def _on_signal(_signum: int, _frame: Any) -> None:
-    _wake.set()
+    global _signaling
+    if _signaling:
+        return
+    _signaling = True
+    try:
+        _wake.set()
+    finally:
+        _signaling = False
 
 
 def install(path: Path) -> bool:
@@ -94,10 +109,8 @@ def install(path: Path) -> bool:
     sig = getattr(signal, "SIGUSR2", None)
     if sig is None:
         return False
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
-        _path = path
+        _path = Path(path)
         if _thread is None or not _thread.is_alive():
             _thread = threading.Thread(target=_run, name="sigusr2-stack-dump", daemon=True)
             _thread.start()

@@ -121,8 +121,8 @@ def _environment_root(name: str, root: Path | None) -> Path:
         raise ValueError("environment name must be a simple package name")
     if root is not None:
         return Path(root).absolute()
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "environments" / name
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "environments" / name
 
 
 def _python(environment: Path) -> Path:

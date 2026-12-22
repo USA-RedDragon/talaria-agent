@@ -10,18 +10,22 @@ import atexit
 import contextlib
 import copy
 import io
+import json
 import logging
 import os
 import queue
 import sys
 import threading
+from datetime import UTC, datetime
 from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Optional, Sequence
 
 from hermes_constants import (
-    get_config_path, get_hermes_home, mkdir_under_hermes_home, named_profile_is_deleted,
+    assert_named_profile_home_live, get_config_path, get_hermes_home, get_hermes_home_override,
+    get_hermes_scratch_root, mkdir_under_hermes_home, named_profile_is_deleted,
+    reset_hermes_home_override, set_hermes_home_override,
 )
 
 # setup_logging() is idempotent: a second call is a no-op unless ``force=True``.
@@ -279,7 +283,8 @@ def _install_session_record_factory() -> None:
         # ContextVar is gone; keep the resolved home on the record so a
         # multiplex desktop ticker can route to the job owner's files (#97489).
         try:
-            record.hermes_home = str(get_hermes_home().resolve())  # type: ignore[attr-defined]
+            home = get_hermes_home_override() if log_to_stdout() else str(get_hermes_home().resolve())
+            record.hermes_home = home or ""  # type: ignore[attr-defined]
         except Exception:
             record.hermes_home = ""  # type: ignore[attr-defined]
         return record
@@ -342,6 +347,20 @@ COMPONENT_PREFIXES = {
 }
 
 
+PRIMARY_LOG_FILES = frozenset({"agent.log", "errors.log", "gateway.log"})
+
+
+def file_log_path(filename: str, *, home: Optional[Path] = None) -> Path:
+    base = get_hermes_home() if home is None else Path(home)
+    if filename in PRIMARY_LOG_FILES:
+        base = get_hermes_scratch_root(base)
+    return base / "logs" / filename
+
+
+def _file_handler_home(handler: RotatingFileHandler) -> Path:
+    return getattr(handler, "_hermes_log_home", None) or Path(handler.baseFilename).resolve().parent.parent
+
+
 def _known_log_homes() -> set[Path]:
     """Homes the queued file handlers already serve: static handlers by their file, routers by
     their default home plus every profile home they route. Caller holds ``_queue_state_lock``."""
@@ -352,7 +371,7 @@ def _known_log_homes() -> set[Path]:
             homes.update(handler._profile_homes)
         elif isinstance(handler, RotatingFileHandler):
             try:
-                homes.add(Path(handler.baseFilename).resolve().parent.parent)
+                homes.add(_file_handler_home(handler))
             except (TypeError, ValueError, OSError):
                 continue
     return homes
@@ -373,6 +392,95 @@ def _adopt_secondary_home(home: Path) -> bool:
     return enable_profile_log_routing([*sorted(known), resolved])
 
 
+def get_log_target() -> str:
+    target = os.environ.get("HERMES_LOG_TARGET", "file").strip().lower()
+    return target if target in ("stdout-json", "stdout-text") else "file"
+
+
+def log_to_stdout() -> bool:
+    return get_log_target() != "file"
+
+
+class _JsonLogFormatter(logging.Formatter):
+    def __init__(self):
+        super().__init__()
+        from agent.redact import RedactingFormatter
+
+        self._message_formatter = RedactingFormatter("%(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        from agent.redact import redact_sensitive_text
+
+        return json.dumps({
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds").removesuffix("+00:00") + "Z",
+            "level": record.levelname,
+            "logger": redact_sensitive_text(canonical_logger_name(record.name)),
+            "session_id": redact_sensitive_text(getattr(record, "session_tag", "")[2:-1]) or None,
+            "message": self._message_formatter.format(record),
+        }, ensure_ascii=True)
+
+
+def _stdout_formatter(target: str) -> logging.Formatter:
+    from agent.redact import RedactingFormatter
+
+    return _JsonLogFormatter() if target == "stdout-json" else RedactingFormatter(_LOG_FORMAT)
+
+
+def write_stdout_diagnostic(
+    logger: logging.Logger, message: str, *, queued: bool = True, level: int = logging.CRITICAL,
+) -> None:
+    """Emit from a watchdog worker; before setup, use the same formatter directly."""
+    with contextlib.suppress(Exception):
+        if queued and _queue_listener is not None and any(
+            isinstance(handler, _StdoutLogHandler) for handler in _queued_file_handlers
+        ):
+            logger.log(level, "%s", message)
+            return
+        record = logging.LogRecord(logger.name, level, "", 0, message, (), None)
+        record.session_tag = ""
+        sys.stdout.write(_stdout_formatter(get_log_target()).format(record) + "\n")
+        sys.stdout.flush()
+
+
+class _StdoutLogHandler(logging.StreamHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stream = sys.stdout
+
+    def format(self, record: logging.LogRecord) -> str:
+        if not (home := getattr(record, "hermes_home", None)):
+            return super().format(record)
+        token = set_hermes_home_override(home)
+        try:
+            return super().format(record)
+        finally:
+            reset_hermes_home_override(token)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        pass
+
+
+def _setup_stdout_logging(target: str, log_level: Optional[str], force: bool) -> None:
+    root = logging.getLogger()
+    if any(getattr(h, "_hermes_reserves_stdout", False) for h in root.handlers):
+        return
+    existing = next((h for h in _queued_file_handlers if isinstance(h, _StdoutLogHandler)), None)
+    if existing is not None and not force:
+        return
+    config_level, _, _ = _read_logging_config()
+    level = getattr(logging, (log_level or config_level or "INFO").upper(), logging.INFO)
+    if existing is None:
+        handler = _StdoutLogHandler()
+        handler.setFormatter(_stdout_formatter(target))
+        handler.setLevel(level)
+        _register_queued_handler(handler)
+    else:
+        existing.setLevel(level)
+    if root.level > level:
+        root.setLevel(level)
+    _quiet_noisy_loggers()
+
+
 def setup_logging(
     *,
     hermes_home: Optional[Path] = None,
@@ -391,7 +499,12 @@ def setup_logging(
     global _logging_initialized
     global _fallback_warned
     home = hermes_home or get_hermes_home()
-    log_dir = mkdir_under_hermes_home(home / "logs")
+    log_dir = file_log_path("agent.log", home=home).parent
+    target = get_log_target()
+    if target != "file":
+        _setup_stdout_logging(target, log_level, force)
+        return log_dir
+    assert_named_profile_home_live(home)
 
     # Stdout is block-buffered when piped (no TTY); line-buffer it so a
     # headless supervisor's log stream tracks the agent loop incrementally
@@ -428,7 +541,7 @@ def setup_logging(
         if component is not None and mode != component:
             continue
         _add_rotating_handler(
-            log_dir / filename, level=lvl, max_bytes=size, backup_count=count,
+            file_log_path(filename, home=home), hermes_home=home, level=lvl, max_bytes=size, backup_count=count,
             formatter=RedactingFormatter(_LOG_FORMAT),
             log_filter=_ComponentFilter(COMPONENT_PREFIXES[component]) if component else None,
         )
@@ -459,6 +572,14 @@ def setup_verbose_logging() -> None:
     from agent.redact import RedactingFormatter
 
     root = logging.getLogger()
+
+    if log_to_stdout():
+        for handler in _queued_file_handlers:
+            if isinstance(handler, _StdoutLogHandler):
+                handler.setLevel(logging.DEBUG)
+        if root.level > logging.DEBUG:
+            root.setLevel(logging.DEBUG)
+        return
 
     if any(getattr(h, "_hermes_verbose", False) for h in root.handlers):
         return
@@ -652,10 +773,17 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
 
 
 def _new_file_handler(
-    path: Path, *, level: int, max_bytes: int, backup_count: int, formatter
+    path: Path, *, level: int, max_bytes: int, backup_count: int, formatter,
+    hermes_home: Optional[Path] = None,
 ) -> _ManagedRotatingFileHandler:
     """Create the ``logs/`` directory and a configured ``_ManagedRotatingFileHandler``."""
-    mkdir_under_hermes_home(path.parent)
+    if hermes_home is None or path.parent == hermes_home / "logs":
+        mkdir_under_hermes_home(path.parent)
+    else:
+        from hermes_dir_acl import make_user_dir
+
+        assert_named_profile_home_live(hermes_home)
+        make_user_dir(path.parent, parents=True, exist_ok=True)
     if _WINDOWS_CLH_FALLBACK:
         # stdlib fallback: no rollover, or the file pins at the size threshold
         # and every emit re-triggers the WinError 32 rename failure (#44873).
@@ -663,6 +791,7 @@ def _new_file_handler(
     handler = _ManagedRotatingFileHandler(
         str(path), maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
     )
+    handler._hermes_log_home = hermes_home
     handler.setLevel(level)
     handler.setFormatter(formatter)
     return handler
@@ -689,7 +818,7 @@ class _ProfileRoutingFileHandler(logging.Handler):
         resolved = Path(existing.baseFilename).resolve()
         self.baseFilename = str(resolved)
         self._hermes_routed_log_path = resolved
-        self._default_home = resolved.parent.parent.resolve()
+        self._default_home = _file_handler_home(existing)
         self._profile_homes = {Path(home).expanduser().resolve() for home in profile_homes}
         self._filename = resolved.name
         self._max_bytes = getattr(existing, "maxBytes", 0)
@@ -746,7 +875,8 @@ class _ProfileRoutingFileHandler(logging.Handler):
         # handler's lock and closes it (``close`` takes ``_profile_handlers_lock``). Holding
         # either router lock here deadlocked the QueueListener against ``dictConfig`` (T23).
         built = _new_file_handler(
-            home / "logs" / self._filename, level=self.level, max_bytes=self._max_bytes,
+            self._hermes_routed_log_path if home == self._default_home else file_log_path(self._filename, home=home),
+            hermes_home=home, level=self.level, max_bytes=self._max_bytes,
             backup_count=self._backup_count, formatter=self.formatter,
         )
         built._skip_write_when_dir_missing = home != self._default_home
@@ -882,6 +1012,10 @@ def _register_queued_handler(handler: logging.Handler) -> None:
     """
     global _log_queue, _queue_atexit_registered
     with _queue_state_lock:
+        if isinstance(handler, _StdoutLogHandler) and any(
+            isinstance(existing, _StdoutLogHandler) for existing in _queued_file_handlers
+        ):
+            return
         if _log_queue is None:
             _log_queue = queue.SimpleQueue()
             qh = _NonFormattingQueueHandler(_log_queue)
@@ -964,6 +1098,8 @@ def enable_profile_log_routing(profile_homes: Sequence[str | Path]) -> bool:
     when routing is (or already was) enabled; a single-profile caller is left untouched.
     """
     global _queue_listener
+    if log_to_stdout():
+        return False
     homes: list[Path] = []
     for entry in profile_homes:
         try:
@@ -1028,9 +1164,11 @@ def _add_rotating_handler(
     backup_count: int,
     formatter: logging.Formatter,
     log_filter: Optional[logging.Filter] = None,
+    hermes_home: Optional[Path] = None,
 ) -> None:
     """Register a queued ``RotatingFileHandler`` for *path*; idempotent per resolved path."""
     resolved = path.resolve()
+    owner = hermes_home.expanduser().resolve() if hermes_home is not None else resolved.parent.parent
     for existing in _queued_file_handlers:
         # Already attached directly, or already covered by the profile router — for its default
         # home or any profile home it routes (a bare handler beside it would take every record).
@@ -1040,11 +1178,11 @@ def _add_rotating_handler(
         ):
             return
         if isinstance(existing, _ProfileRoutingFileHandler) and existing._filename == resolved.name and (
-            resolved.parent.parent == existing._default_home or resolved.parent.parent in existing._profile_homes
+            owner == existing._default_home or owner in existing._profile_homes
         ):
             return
     handler = _new_file_handler(
-        path, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter,
+        path, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter, hermes_home=owner,
     )
     if log_filter is not None:
         handler.addFilter(log_filter)

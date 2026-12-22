@@ -150,40 +150,43 @@ def _select_image_environment(root: Path) -> None:
         Facts(runtime_facts_path(root), strict=True).forget(["venv"])
 
 
-def _rebuild_shortfall() -> str:
-    """Why the data volume cannot take a rebuild, or "" when it can.
+def _cache_free_bytes(cache: Path) -> int:
+    path = cache.absolute()
+    while path != path.parent:
+        try:
+            return shutil.disk_usage(path).free
+        except FileNotFoundError:
+            path = path.parent
+    return shutil.disk_usage(path).free
 
-    Measured, not guessed: the merge the build starts with is the bulk of it (hosted agents
-    with 650-775 MB free filled their volume there), and it is near zero once this image's
-    cache is merged.
-    """
+
+def _rebuild_shortfall() -> str:
+    """Check headroom for the selected generation and the independently mounted uv cache."""
     from pm.environments import dependency_home_root
-    from pm.packages import uv_cache_seed_bytes
+    from pm.packages import uv_cache_path, uv_cache_seed_bytes
 
     free = shutil.disk_usage(dependency_home_root()).free
+    if free < REBUILD_HEADROOM_BYTES:
+        return f"{free >> 20} MB free on the data volume, a rebuild needs {REBUILD_HEADROOM_BYTES >> 20} MB"
+    free = _cache_free_bytes(uv_cache_path())
     need = uv_cache_seed_bytes() + REBUILD_HEADROOM_BYTES
-    return "" if free >= need else f"{free >> 20} MB free on the data volume, a rebuild needs {need >> 20} MB"
+    return "" if free >= need else f"{free >> 20} MB free on the uv cache volume, a rebuild needs {need >> 20} MB"
 
 
-def _free_a_full_volume() -> None:
-    """Delete the uv cache when the volume is too full to boot on, before the fallback record.
-
-    Otherwise that record is the write that fails, and every boot fails the same way. Nothing
-    reads the cache at boot, every generation holds its own links or copies of its files, and
-    the next build merges the image's part back; a plugin's own wheels download again.
-    """
-    from pm.environments import dependency_home_root
+def _free_a_full_uv_cache() -> None:
+    """Discard the disposable cache if its filesystem is full; generations own their files."""
     from pm.packages import uv_cache_path
 
+    cache = uv_cache_path()
     try:
-        free = shutil.disk_usage(dependency_home_root()).free
+        free = _cache_free_bytes(cache)
     except OSError as exc:
         # Unknown is not full: keep the cache, and still record the fallback below.
         print(f"could not measure free space; keeping the uv cache: {exc}", file=sys.stderr)
         return
     if free < REBUILD_HEADROOM_BYTES:
-        print(f"{free >> 20} MB free on the data volume: removing the uv cache", file=sys.stderr)
-        shutil.rmtree(uv_cache_path(), ignore_errors=True)
+        print(f"{free >> 20} MB free on the uv cache volume: removing the uv cache", file=sys.stderr)
+        shutil.rmtree(cache, ignore_errors=True)
 
 
 def refresh_dependencies(project_root: Path) -> str:
@@ -229,7 +232,7 @@ def refresh_dependencies(project_root: Path) -> str:
     except Exception as exc:
         print(f"dependency refresh failed: {exc}", file=sys.stderr)
     with runtime_lock(root, timeout=None):
-        _free_a_full_volume()
+        _free_a_full_uv_cache()
         facts = Facts(runtime_facts_path(root), strict=True)
         fact = facts.get("venv") or {}
         # Keep the restored extras recorded too: a lazy install before the next boot

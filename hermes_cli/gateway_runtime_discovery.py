@@ -141,12 +141,17 @@ def connect_private(home: Path, timeout: float) -> socket.socket:
 
 
 def _socket_path(home: Path) -> Path:
+    from hermes_constants import get_hermes_scratch_root
+
     _private_node(home, kind="directory", home=True)
-    direct = home / "gateway.sock"
+    root = get_hermes_scratch_root(home)
+    if root != home:
+        _private_node(root, kind="directory", home=True)
+    direct = root / "gateway.sock"
     if os.path.lexists(direct):
         _private_node(direct, kind="socket")
         return direct
-    pointer = home / "gateway.sock.path"
+    pointer = root / "gateway.sock.path"
     # Reject non-regular metadata before a FIFO can wait for a writer.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # windows-footgun: ok — POSIX socket discovery only
     with os.fdopen(os.open(pointer, flags), "rb") as stream:  # windows-footgun: ok — binary POSIX descriptor

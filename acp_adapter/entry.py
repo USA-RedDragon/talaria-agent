@@ -70,6 +70,7 @@ def _setup_logging() -> None:
     handler.setFormatter(RedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s",
                                             datefmt="%Y-%m-%d %H:%M:%S"))
     handler.addFilter(_BenignProbeMethodFilter())
+    handler._hermes_reserves_stdout = True
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)

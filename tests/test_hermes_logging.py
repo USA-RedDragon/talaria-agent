@@ -1,6 +1,7 @@
 """Tests for hermes_logging — centralized logging setup."""
 import importlib.util
 import io
+import json
 import logging
 import os
 import stat
@@ -77,6 +78,191 @@ def liveness_clock(monkeypatch):
         now[0] += hermes_logging._PROFILE_LIVENESS_RECHECK_S
 
     return advance
+
+
+@pytest.mark.parametrize("target", ["stdout-json", "stdout-text"])
+def test_stdout_logging_emits_one_redacted_record_without_files(monkeypatch, hermes_home, target):
+    output = io.StringIO()
+    errors = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(sys, "stderr", errors)
+    monkeypatch.setenv("HERMES_LOG_TARGET", target)
+    other_home = hermes_home / "second"
+    other_home.mkdir()
+    for home in (hermes_home, other_home):
+        hermes_logging.setup_logging(hermes_home=home, mode="gateway", log_level="WARNING")
+    hermes_logging.setup_verbose_logging()
+    hermes_logging.set_session_context("fixture-session")
+    logger = logging.getLogger("hermes_agent.gateway.fixture")
+    try:
+        raise ValueError('invalid "value"')
+    except ValueError:
+        logger.exception("synthetic URL https://fixture:postmortem-password@example.invalid error")
+    hermes_logging.flush_log_queue()
+
+    assert not list(hermes_home.rglob("*.log"))
+    assert errors.getvalue() == ""
+    text = output.getvalue()
+    assert text.count("synthetic URL") == 1
+    assert "postmortem-password" not in text
+    if target == "stdout-json":
+        record, = [json.loads(line) for line in text.splitlines()]
+        assert record["logger"] == "gateway.fixture"
+        assert record["level"] == "ERROR"
+        assert record["session_id"] == "fixture-session"
+        assert 'ValueError: invalid "value"' in record["message"]
+        assert record["timestamp"].endswith("Z")
+    else:
+        assert "ERROR [fixture-session] gateway.fixture: synthetic URL" in text
+        assert 'ValueError: invalid "value"' in text
+
+
+def test_stdout_logging_does_not_write_on_the_emitting_thread(monkeypatch, hermes_home):
+    writes = []
+
+    class Output(io.StringIO):
+        def write(self, text):
+            writes.append(threading.get_ident())
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stdout", Output())
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-text")
+    hermes_logging.setup_logging(hermes_home=hermes_home, log_level="INFO")
+    logging.getLogger("gateway.fixture").warning("listener-thread witness")
+    hermes_logging.flush_log_queue()
+    assert writes and threading.get_ident() not in writes
+
+
+def test_stdout_logging_does_not_resolve_home_path_on_emitting_thread(monkeypatch, hermes_home):
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-json")
+    hermes_logging.setup_logging(hermes_home=hermes_home)
+    resolve = Path.resolve
+    calls = []
+    emitting_thread = threading.get_ident()
+    logger = logging.getLogger("gateway.fixture")
+
+    def track(path, *args, **kwargs):
+        if threading.get_ident() == emitting_thread:
+            calls.append(path)
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "resolve", track)
+        logger.warning("resolve witness")
+    assert hermes_home not in calls
+
+
+def test_stdout_logging_respects_the_emitting_profiles_redaction_policy(monkeypatch, hermes_home):
+    from agent import redact
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-json")
+    monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
+    hermes_logging.setup_logging(hermes_home=hermes_home)
+    logger = logging.getLogger("gateway.fixture")
+    named = hermes_home / "profiles" / "named"
+    named.mkdir(parents=True)
+    secret = "sk-" + "z" * 36
+    token = set_hermes_home_override(named)
+    try:
+        logger.warning("routed fixture: %s", secret)
+    finally:
+        reset_hermes_home_override(token)
+    hermes_logging.flush_log_queue()
+    record, = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert secret not in record["message"]
+
+
+def test_stdout_logging_concurrent_setup_does_not_duplicate_records(monkeypatch, hermes_home):
+    from concurrent.futures import ThreadPoolExecutor
+
+    output = io.StringIO()
+    config_readers = threading.Barrier(2, timeout=2)
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-json")
+
+    def read_config():
+        config_readers.wait()
+        return (None, None, None)
+
+    monkeypatch.setattr(hermes_logging, "_read_logging_config", read_config)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        workers = [pool.submit(hermes_logging.setup_logging, hermes_home=hermes_home) for _ in range(2)]
+        for worker in workers:
+            worker.result(timeout=3)
+    logging.getLogger("gateway.fixture").warning("single record witness")
+    hermes_logging.flush_log_queue()
+    assert output.getvalue().count("single record witness") == 1
+
+
+def test_armed_stdout_logging_queues_watchdog_summary(monkeypatch, hermes_home):
+    from gateway.shutdown_watchdog import _write_watchdog_dump
+
+    writes = []
+
+    class Output(io.StringIO):
+        def write(self, text):
+            writes.append((threading.get_ident(), text))
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stdout", Output())
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-json")
+    hermes_logging.setup_logging(hermes_home=hermes_home)
+    _write_watchdog_dump(hermes_home / "unused.log", delay_s=5, snapshot=None)
+    hermes_logging.flush_log_queue()
+    (thread, text), = writes
+    assert thread != threading.get_ident()
+    assert "shutdown watchdog fired after 5s" in json.loads(text)["message"]
+
+
+def test_primary_file_logs_use_scratch_with_exact_component_filters(monkeypatch, hermes_home, tmp_path):
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("HERMES_LOG_TARGET", "file")
+    monkeypatch.setenv("HERMES_SCRATCH_ROOT", str(scratch))
+    assert hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway") == scratch / "logs"
+    hermes_logging.setup_logging(hermes_home=hermes_home, mode="gui")
+    logging.getLogger("gateway.run").warning("gateway warning fixture")
+    logging.getLogger("tui_gateway.fixture").info("GUI fixture")
+    hermes_logging.flush_log_queue()
+    contents = {p.name: p.read_text(encoding="utf-8-sig") for p in (scratch / "logs").glob("*.log")}
+    assert set(contents) == {"agent.log", "errors.log", "gateway.log"}
+    assert "gateway warning fixture" in contents["agent.log"]
+    assert "gateway warning fixture" in contents["errors.log"]
+    assert "gateway warning fixture" in contents["gateway.log"]
+    assert "GUI fixture" not in contents["gateway.log"]
+    files = {p.name: p.read_text(encoding="utf-8-sig") for p in (hermes_home / "logs").glob("*.log")}
+    assert set(files) == {"gui.log"}
+    assert "GUI fixture" in files["gui.log"]
+
+
+def test_primary_file_logs_preserve_named_profile_isolation_in_scratch(monkeypatch, hermes_home, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    named = hermes_home / "profiles" / "named"
+    named.mkdir(parents=True)
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("HERMES_SCRATCH_ROOT", str(scratch))
+    hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
+    hermes_logging.setup_logging(hermes_home=named, mode="gateway")
+    logger = logging.getLogger("gateway.run")
+    token = set_hermes_home_override(named)
+    try:
+        logger.warning("named profile fixture")
+    finally:
+        reset_hermes_home_override(token)
+    logger.warning("launch profile fixture")
+    hermes_logging.flush_log_queue()
+
+    for filename in ("agent.log", "errors.log", "gateway.log"):
+        launch = (scratch / "logs" / filename).read_text(encoding="utf-8-sig")
+        secondary = (scratch / "profiles" / "named" / "logs" / filename).read_text(encoding="utf-8-sig")
+        assert launch.count("launch profile fixture") == 1 and "named profile fixture" not in launch
+        assert secondary.count("named profile fixture") == 1 and "launch profile fixture" not in secondary
+    assert not list(hermes_home.rglob("*.log"))
+    assert hermes_logging.release_profile_log_handlers(named) == 3
 
 
 @pytest.mark.parametrize("mode,component", [("cli", None), ("gateway", "gateway.log"), ("gui", "gui.log")])

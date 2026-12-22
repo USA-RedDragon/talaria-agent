@@ -29,6 +29,48 @@ The image's Python environment follows `pyproject.toml` and `uv.lock` (currently
 Python 3.14). Its curated extras are not the native desktop bundle's
 `--all-extras` set. It does not include an Electron desktop app.
 
+## Disposable gateway files and container logging
+
+Keep the default volume layout by leaving both settings unset. To put
+rebuildable gateway files on a separate mount, set `HERMES_SCRATCH_ROOT` to an
+absolute, writable directory such as `/run/hermes-scratch`. In Kubernetes use a
+pod-local `emptyDir`, exclusive to one Hermes installation. Use the same mount
+and environment in any same-pod client that reads the gateway PID, socket, or
+spawn ledger. Use a short mount path: Unix control sockets cannot fall back
+outside the scratch mount when it is configured. Do not share this mount
+between installations or pods. Restart the gateway to change either setting.
+
+| `HERMES_LOG_TARGET` | Standard gateway logs |
+| --- | --- |
+| `file` (default) | Rotating `agent.log`, `errors.log`, and `gateway.log`; under the scratch mount when configured, otherwise under `HERMES_HOME/logs`. |
+| `stdout-json` | One redacted JSON log record per line on stdout. |
+| `stdout-text` | Redacted, human-readable log records on stdout. |
+
+In stream modes, operational diagnostics either emit a redacted summary or
+stay in scratch when they need to dump stacks without relying on the blocked
+logging thread. Logs needed to deliver process results and update receipts are
+not operational log output. The image's baked dependency environment does not
+require a writable install state on ordinary startup; adding dependencies or
+publishing a new runtime generation is a separate operation. Set scratch on
+clients as well if they should share the new locations.
+
+Before changing mounts, run this from the runtime environment with the same set
+of launch variables. The check exits nonzero for paths outside scratch and does
+not start the gateway, create its home, or open its databases:
+
+```sh
+HERMES_SCRATCH_ROOT=/run/hermes-scratch HERMES_LOG_TARGET=stdout-json \
+  python -B -m hermes_cli.stateless_check
+```
+
+This is a conservative path inventory, not a runtime write guard. It still
+reports local stores, shared lifecycle and handoff records, local artifacts,
+configuration and credential paths, and feature-specific unbaked dependencies.
+It is not permission to remove the data volume. Verify the exact production
+image and enabled adapters on read-only mounts, exercising startup, work, and
+shutdown; external plugins and subprocesses can open paths not known to the
+inventory. On Windows, the existing service PID location remains unchanged.
+
 ## Quick start
 
 If this is your first time running Hermes Agent, create a data directory on the host and start the container interactively to run the setup wizard:

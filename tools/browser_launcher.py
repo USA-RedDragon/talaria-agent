@@ -823,13 +823,17 @@ def stop_all_browsers() -> None:
 
 def _ephemeral_root(home: str) -> Path:
     """Where ``home``'s throwaway profiles live; the reaper deletes nothing outside it."""
-    return Path(home) / "cache" / "browser" / "chromium"
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(home) / "cache" / "browser" / "chromium"
 
 
 def _records_dir(home: str) -> Path:
     """``home``'s throwaway-profile records (not the process's home): a crashed owner's Chromium is reaped by the
     next Hermes process serving that profile. Read only after ``_private_dir`` vouches for it."""
-    return Path(home) / "cache" / "browser" / "chromium-records"
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(home) / "cache" / "browser" / "chromium-records"
 
 
 def _is_private_dir(path: Path) -> bool:

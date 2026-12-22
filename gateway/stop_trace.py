@@ -1,22 +1,29 @@
 """``gateway.stop_trace`` (false = off): a timing trace of one gateway stop, for diagnosis.
 
 From the stop signal (or a restart request) until shortly after the profile is released, a sampler
-thread writes ``$HERMES_HOME/stop-trace/<pid>.log``: every ``MARK`` the stop path records (phase
+thread writes ``<scratch>/stop-trace/<pid>.log``: every ``MARK`` the stop path records (phase
 boundaries, with the offset from the first one) and, every 100 ms, what each asyncio task awaits
 (its coroutine chain, file:line) and what each thread runs. A sample is written only when it differs
 from the previous one, so a 20 s idle stop stays a few kilobytes. Nothing is read back; the file is
-for an operator who cannot read the gateway log.
+for an operator who cannot read the gateway log. Stream mode emits markers without stack samples.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import queue
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
+
+from hermes_constants import get_hermes_scratch_root
+from hermes_logging import log_to_stdout
+
+logger = logging.getLogger(__name__)
 
 _INTERVAL_S = 0.1
 _TAIL_S = 2.0  # keep sampling this long after the final mark
@@ -63,21 +70,24 @@ def _coro_chain(coro: Any) -> list[str]:
 
 
 class _Trace:
-    def __init__(self, path: Path, loop: Optional[asyncio.AbstractEventLoop]):
+    def __init__(self, path: Optional[Path], loop: Optional[asyncio.AbstractEventLoop]):
         self.path = path
         self.loop = loop
         self.t0 = time.monotonic()
-        self.fh = open(path, "a", buffering=1, encoding="utf-8")
         self.stop_at: Optional[float] = None
         self.last_sample = ""
-        self.thread = threading.Thread(target=self._run, name="stop-trace", daemon=True)
+        self._marks: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._run, name="stop-trace", daemon=True) if path else None
 
-    def write(self, line: str) -> None:
-        with _lock:
-            try:
-                self.fh.write(f"+{time.monotonic() - self.t0:8.3f} {line}\n")
-            except Exception:
-                pass
+    def _line(self, text: str) -> str:
+        return f"+{time.monotonic() - self.t0:8.3f} {text}"
+
+    def write(self, text: str) -> None:
+        line = self._line(text)
+        if self.path is None:
+            logger.info("%s", line)
+        else:
+            self._marks.put_nowait(line)
 
     def _tasks(self) -> list[str]:
         loop = self.loop
@@ -120,25 +130,30 @@ class _Trace:
         return sorted(out)
 
     def _run(self) -> None:
-        while True:
-            now = time.monotonic()
-            if self.stop_at is not None and now >= self.stop_at:
-                self.write("END")
-                with _lock:
+        path = self.path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", buffering=1, encoding="utf-8") as fh:
+                while True:
+                    stop_at = self.stop_at
+                    while not self._marks.empty():
+                        fh.write(self._marks.get_nowait() + "\n")
+                    if stop_at is not None and time.monotonic() >= stop_at:
+                        fh.write(self._line("END") + "\n")
+                        return
                     try:
-                        self.fh.close()
-                    except Exception:
-                        pass
-                return
-            try:
-                lines = ["TASK " + t for t in self._tasks()] + ["THREAD " + t for t in self._threads()]
-                sample = "\n".join(lines)
-                if sample != self.last_sample:
-                    self.last_sample = sample
-                    self.write("SAMPLE\n" + "\n".join("    " + ln for ln in lines))
-            except Exception as exc:
-                self.write(f"(sample failed: {exc!r})")
-            time.sleep(_INTERVAL_S)
+                        lines = ["TASK " + t for t in self._tasks()] + ["THREAD " + t for t in self._threads()]
+                        sample = "\n".join(lines)
+                        if sample != self.last_sample:
+                            self.last_sample = sample
+                            fh.write(self._line("SAMPLE\n" + "\n".join("    " + ln for ln in lines)) + "\n")
+                    except Exception as exc:
+                        fh.write(self._line(f"(sample failed: {exc!r})") + "\n")
+                    time.sleep(_INTERVAL_S)
+        except Exception:
+            logger.debug("Could not write stop trace", exc_info=True)
 
 
 def arm(runner: Any, reason: str) -> None:
@@ -148,25 +163,20 @@ def arm(runner: Any, reason: str) -> None:
         return
     with _lock:
         if _trace is not None:
-            existing = _trace
-        else:
-            existing = None
-            try:
-                from hermes_constants import get_hermes_home
-                d = Path(get_hermes_home()) / "stop-trace"
-                d.mkdir(parents=True, exist_ok=True)
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = getattr(runner, "_loop", None)
-                _trace = _Trace(d / f"{os.getpid()}.log", loop)
-            except Exception:
-                return
-    if existing is not None:
-        existing.write(f"MARK {reason} (already armed)")
-        return
-    _trace.write(f"ARMED {reason} pid={os.getpid()} wall={time.time():.3f}")
-    _trace.thread.start()
+            _trace.write(f"MARK {reason} (already armed)")
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(runner, "_loop", None)
+        try:
+            path = None if log_to_stdout() else get_hermes_scratch_root() / "stop-trace" / f"{os.getpid()}.log"
+            _trace = _Trace(path, loop)
+            _trace.write(f"ARMED {reason} pid={os.getpid()} wall={time.time():.3f}")
+            if _trace.thread is not None:
+                _trace.thread.start()
+        except Exception:
+            _trace = None
 
 
 def mark(label: str) -> None:

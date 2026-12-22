@@ -22,12 +22,10 @@ _DEFAULT_INTERVAL_HOURS = 24
 
 
 def _marker_path() -> Path:
-    """The last-run marker, resolved per call (tests monkeypatch
-    get_hermes_home). Derivation only — NO mkdir: a due-check or any
-    read path must not create user state."""
-    from hermes_constants import get_hermes_home
+    """Resolve the last-run marker without creating directories."""
+    from hermes_constants import get_hermes_scratch_root
 
-    return get_hermes_home() / _MARKERS_DIR / "last-run"
+    return get_hermes_scratch_root() / _MARKERS_DIR / "last-run"
 
 
 def _results_path() -> Path:

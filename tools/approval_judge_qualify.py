@@ -87,8 +87,8 @@ _store_lock = threading.Lock()
 
 
 def store_path() -> Path:
-    from hermes_constants import get_hermes_home
-    return Path(get_hermes_home()) / "approval_judge_qualification.json"
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "approval_judge_qualification.json"
 
 
 def _load() -> dict:

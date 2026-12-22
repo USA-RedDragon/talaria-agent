@@ -4386,7 +4386,7 @@ def _absorb_windows_console_controls() -> None:
 
 
 def _make_exit_diag():
-    """``_exit_diag(tag, **extra)`` recorder writing ``logs/gateway-exit-diag.log`` — captures every way
+    """``_exit_diag(tag, **extra)`` recorder for the gateway diagnostics sink — captures every way
     ``asyncio.run()`` can return, for chasing silent Windows gateway deaths. HERMES_GATEWAY_EXIT_DIAG=0 opts out."""
     from datetime import datetime as _dt, timezone as _tz
 
@@ -4394,15 +4394,14 @@ def _make_exit_diag():
         if os.environ.get("HERMES_GATEWAY_EXIT_DIAG", "1") != "1":
             return
         try:
-            from hermes_constants import get_hermes_home as _ghh
-            log_dir = _ghh() / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
+            from gateway.lifecycle_ledger import _append_exit_diag
+            from hermes_constants import get_hermes_home
+
             line = {
                 "ts": _dt.now(UTC).isoformat(), "tag": tag, "pid": os.getpid(),
                 "python": sys.version.split()[0], "platform": sys.platform, **extra,
             }
-            with open(log_dir / "gateway-exit-diag.log", "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, default=str) + "\n")
+            _append_exit_diag(line, get_hermes_home(), before_logging=True)
         except Exception:
             pass  # never let the diagnostic itself crash the gateway
 
@@ -4495,13 +4494,17 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
         from hermes_logging import redact_detached_stdio
         redact_detached_stdio()
     from gateway.run import start_gateway
-    print("┌─────────────────────────────────────────────────────────┐")
-    print("│           ☤ Hermes Gateway Starting...                 │")
-    print("├─────────────────────────────────────────────────────────┤")
-    print("│  Messaging platforms + cron scheduler                    │")
-    print("│  Press Ctrl+C to stop                                   │")
-    print("└─────────────────────────────────────────────────────────┘")
-    print()
+    from hermes_logging import get_log_target
+
+    json_stdout = get_log_target() == "stdout-json"
+    if not json_stdout:
+        print("┌─────────────────────────────────────────────────────────┐")
+        print("│           ☤ Hermes Gateway Starting...                 │")
+        print("├─────────────────────────────────────────────────────────┤")
+        print("│  Messaging platforms + cron scheduler                    │")
+        print("│  Press Ctrl+C to stop                                   │")
+        print("└─────────────────────────────────────────────────────────┘")
+        print()
 
     # Exit 1 if no platform connects so systemd Restart=always retries transient errors.
     verbosity = None if quiet else verbose
@@ -4532,7 +4535,8 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     except KeyboardInterrupt:
         # Detached Windows runs absorb SIGINT above; keep the handler for console runs.
         _exit_diag("asyncio.run.KeyboardInterrupt", traceback=_traceback.format_exc())
-        print("\nGateway stopped.")
+        if not json_stdout:
+            print("\nGateway stopped.")
         _hard_exit_after_gateway_teardown(0)
         return  # unreachable in production (os._exit); guard for test stubs
     except SystemExit as e:

@@ -49,9 +49,9 @@ def _disk_cache_path() -> Optional[Path]:
     resolved, in which case only the in-process cache is used.
     """
     try:
-        from hermes_constants import get_hermes_home
+        from hermes_constants import get_hermes_scratch_root
 
-        home = get_hermes_home()
+        home = get_hermes_scratch_root()
     except Exception:
         return None
     try:

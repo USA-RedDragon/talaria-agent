@@ -42,7 +42,9 @@ FIRST_TURN_MODULES = (
 
 
 def warm_modules_path(home) -> Path:
-    return Path(home) / "cache" / WARM_MODULES_FILE
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(home) / "cache" / WARM_MODULES_FILE
 
 
 def _recordable(name: str, module) -> bool:

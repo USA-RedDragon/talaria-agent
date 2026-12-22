@@ -39,3 +39,25 @@ def test_acp_stderr_handler_redacts_secrets():
         for h in saved_handlers:
             root.addHandler(h)
         root.setLevel(saved_level)
+
+
+def test_acp_reserves_stdout_when_agent_logging_uses_stdout_target(monkeypatch, capsys):
+    import hermes_logging
+
+    monkeypatch.setenv("HERMES_LOG_TARGET", "stdout-json")
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    hermes_logging._reset_queued_handlers()
+    try:
+        _setup_logging()
+        hermes_logging.setup_logging()
+        logging.getLogger("acp.test").warning("ACP log witness")
+        hermes_logging.flush_log_queue()
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert "ACP log witness" in err
+    finally:
+        hermes_logging._reset_queued_handlers()
+        root.handlers[:] = [h for h in saved_handlers if not getattr(h, "_hermes_queue", False)]
+        root.setLevel(saved_level)

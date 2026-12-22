@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
-from hermes_constants import get_hermes_home, get_process_hermes_home
+from hermes_constants import get_hermes_home, get_hermes_scratch_root, get_process_hermes_home
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -306,7 +306,7 @@ def get_loop_heartbeat_path(home: Optional[Path] = None) -> Path:
 
 
 def get_loop_tick_socket_path(home: Optional[Path] = None, pid: Optional[int] = None) -> Path:
-    """``<HERMES_HOME>/state/gateway.loop-tick.<pid>.sock`` — PID-suffixed so a stale node from a
+    """``<scratch>/state/gateway.loop-tick.<pid>.sock`` — PID-suffixed so a stale node from a
     dead process is never mistaken for this gateway's witness. Served by the loop itself
     (``_tick_socket_handler``), so an answer proves the loop dispatches; the heartbeat cannot.
 
@@ -315,11 +315,11 @@ def get_loop_tick_socket_path(home: Optional[Path] = None, pid: Optional[int] = 
     (#90502).
     """
     pid = int(pid if pid is not None else os.getpid())
-    return _home(home) / "state" / f"gateway.loop-tick.{pid}.sock"
+    return get_hermes_scratch_root(_home(home)) / "state" / f"gateway.loop-tick.{pid}.sock"
 
 
 def get_shutdown_watchdog_dump_path(home: Optional[Path] = None) -> Path:
-    return _home(home).joinpath(*_WATCHDOG_DUMP_RELATIVE)
+    return get_hermes_scratch_root(_home(home)).joinpath(*_WATCHDOG_DUMP_RELATIVE)
 
 
 def _thread_name(ident: Optional[int]) -> Optional[str]:
@@ -370,6 +370,12 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
     the all-threads dump: that dump does not say which thread runs the loop, which is the first
     thing a post-mortem of a liveness death needs.
     """
+    from hermes_logging import log_to_stdout, write_stdout_diagnostic
+
+    if log_to_stdout():
+        write_stdout_diagnostic(logger, f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
+                                f"(pid={os.getpid()}).")
+        return
     header: dict[str, Any] = {"event": event, "pid": os.getpid(), "delay_s": delay_s,
                               "fired_at": datetime.now(UTC).isoformat(), "snapshot": snapshot or {}}
     loop_section = ""
@@ -470,12 +476,18 @@ def arm_shutdown_watchdog(
             snapshot = {"snapshot_error": repr(exc)}
         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
-        with contextlib.suppress(Exception):
-            logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
-                            "(asyncio drain path appears wedged; see %s)", delay, target)
-        for stream in (sys.stdout, sys.stderr):
+        from hermes_logging import log_to_stdout
+
+        if log_to_stdout():
             with contextlib.suppress(Exception):
-                stream.flush()
+                logger.critical("Shutdown watchdog is forcing process exit; asyncio drain path appears wedged")
+        else:
+            with contextlib.suppress(Exception):
+                logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
+                                "(asyncio drain path appears wedged; see %s)", delay, target)
+            for stream in (sys.stdout, sys.stderr):
+                with contextlib.suppress(Exception):
+                    stream.flush()
         # Mirror _exit_after_graceful_shutdown: release PID file + runtime lock BEFORE the log drain
         # (never strand locks), then drain the log queue so logger.critical lands before os._exit.
         with contextlib.suppress(Exception):
@@ -576,8 +588,8 @@ async def loop_heartbeat_forever(
         unix_path = get_loop_tick_socket_path(home) if os.name == "posix" else None
         if unix_path is not None and _fits_sun_path(unix_path):
             tick_socket_path = unix_path
-            tick_socket_path.parent.mkdir(parents=True, exist_ok=True)
-            _sweep_stale_tick_sockets(tick_socket_path)
+            await asyncio.to_thread(tick_socket_path.parent.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(_sweep_stale_tick_sockets, tick_socket_path)
             tick_server = await asyncio.start_unix_server(_tick_socket_handler,
                                                           path=str(tick_socket_path))
         else:
@@ -612,4 +624,4 @@ async def loop_heartbeat_forever(
                 await tick_server.wait_closed()
             if tick_socket_path is not None:
                 with contextlib.suppress(Exception):
-                    tick_socket_path.unlink(missing_ok=True)
+                    await asyncio.to_thread(tick_socket_path.unlink, missing_ok=True)

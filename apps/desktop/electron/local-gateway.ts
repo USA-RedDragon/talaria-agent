@@ -60,6 +60,7 @@ export function runGatewayEnsure(
 
 import fs from 'node:fs/promises'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 
 export interface GatewayEndpoint {
@@ -596,12 +597,27 @@ export async function reservedHome(dir: string): Promise<string> {
   return process.platform === 'win32' ? fs.realpath(dir) : posixRealpath(dir)
 }
 
+function controlSocketRoot(home: string): string {
+  const configured = process.env.HERMES_SCRATCH_ROOT?.trim()
+  if (!configured) {return home}
+  const expandHome = (value: string): string => value === '~' ? os.homedir() : value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value
+  const root = path.resolve(expandHome(configured))
+  const launch = path.resolve(expandHome(process.env.HERMES_HOME?.trim() || home))
+  const parent = path.dirname(launch)
+  const installation = path.basename(parent) === 'profiles' ? path.dirname(parent) : launch
+  if (home === installation) {return root}
+  if (path.dirname(home) === path.join(installation, 'profiles')) {return path.join(root, 'profiles', path.basename(home))}
+  return path.join(root, 'homes', crypto.createHash('sha256').update(home).digest('hex'))
+}
+
 async function resolveControlSocket(home: string): Promise<string> {
-  const socketPath = path.join(home, 'gateway.sock')
+  const root = controlSocketRoot(home)
+  if (root !== home && await privateNode(root, 'home')) {throw new Error('Unsafe group-writable gateway scratch root')}
+  const socketPath = path.join(root, 'gateway.sock')
 
   try { await privateNode(socketPath, 'socket') } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {throw error}
-    const pointer = path.join(home, 'gateway.sock.path')
+    const pointer = path.join(root, 'gateway.sock.path')
     await privateNode(pointer, 'file')
     const target = (await fs.readFile(pointer, 'utf8')).trim()
     const hash = crypto.createHash('sha256').update(home).digest('hex').slice(0, 16)

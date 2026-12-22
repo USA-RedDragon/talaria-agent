@@ -528,8 +528,8 @@ _CARRY_VERSION = 1
 
 
 def _carried_path():
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / 'cache' / 'listing-verdicts.json'
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / 'cache' / 'listing-verdicts.json'
 
 
 def _encode(value):

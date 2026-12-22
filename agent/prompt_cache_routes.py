@@ -56,9 +56,9 @@ _lock = threading.Lock()
 
 
 def _path() -> Path:
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_scratch_root
 
-    return get_hermes_home() / "cache" / "prompt_cache_routes.json"
+    return get_hermes_scratch_root() / "cache" / "prompt_cache_routes.json"
 
 
 def route_key(provider: str, base_url: str, model: str, explicit: bool) -> str:

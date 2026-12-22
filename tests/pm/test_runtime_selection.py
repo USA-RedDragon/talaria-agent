@@ -29,6 +29,84 @@ def test_install_runtime_selection_is_scoped_and_read_only(tmp_path, monkeypatch
     assert runtime_paths.selected_venv(first) == generation
 
 
+@pytest.mark.parametrize("facts", [None, {"stamp": "stale", "extras": ["optional"]}])
+def test_image_boot_imports_baked_dependencies_without_writing_install_state(tmp_path, monkeypatch, facts):
+    import os
+    import subprocess
+    import sys
+    from pm.environments import install_state_dir, site_packages
+
+    root = tmp_path / "image"
+    baked = root / ".venv"
+    site = site_packages(baked)
+    site.mkdir(parents=True)
+    (site / "probe_package.py").write_text("version = 'image'\n", encoding="utf-8")
+    (root / "manifest.json").write_text(json.dumps({"repo": ".", "venv": ".venv"}), encoding="utf-8")
+    state = install_state_dir(root)
+    (state / "test-environment").mkdir(parents=True)
+    if facts is not None:
+        (state / "facts.json").write_text(json.dumps({"packages": {"venv": facts}}), encoding="utf-8")
+    entries = sorted(state.rglob("*"))
+    code = (
+        "import sys; from pathlib import Path; from pm.environments import activate_dependencies; "
+        "activate_dependencies(Path(sys.argv[1])); import probe_package; print(probe_package.version)"
+    )
+    if os.name != "nt":
+        state.chmod(0o555)
+    try:
+        result = subprocess.run([sys.executable, "-B", "-S", "-c", code, str(root)], env=dict(os.environ),
+                                text=True, capture_output=True, timeout=30, check=False)
+    finally:
+        if os.name != "nt":
+            state.chmod(0o700)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "image"
+    assert sorted(state.rglob("*")) == entries
+
+
+def test_image_boot_can_select_a_new_generation_after_retirement_of_the_old_one(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pm.environments import install_state_dir, site_packages
+
+    root = tmp_path / "image"
+    root.mkdir()
+    (root / "manifest.json").write_text(json.dumps({"repo": ".", "venv": ".venv"}), encoding="utf-8")
+    state = install_state_dir(root)
+    old = state / "environments" / "old" / "venv"
+    new = state / "environments" / "new" / "venv"
+    for environment in (old, new):
+        site_packages(environment).mkdir(parents=True)
+        (environment / "pyvenv.cfg").touch()
+    (site_packages(new) / "probe_package.py").write_text("version = 'new'\n", encoding="utf-8")
+    record = state / "facts.json"
+    record.write_text(json.dumps({"packages": {"venv": {"environment": str(old)}}}), encoding="utf-8")
+    script = """
+import json, sys
+from pathlib import Path
+from pm.environments import activate_dependencies
+root, record, retired, new = map(Path, sys.argv[1:])
+is_file = Path.is_file
+
+def concurrent_retirement(path):
+    if path == retired and is_file(path):
+        record.write_text(json.dumps({"packages": {"venv": {"environment": str(new)}}}), encoding="utf-8")
+        path.unlink()
+    return is_file(path)
+
+Path.is_file = concurrent_retirement
+activate_dependencies(root)
+import probe_package
+print(probe_package.version)
+"""
+    result = subprocess.run([sys.executable, "-B", "-S", "-c", script, str(root), str(record),
+                             str(old / "pyvenv.cfg"), str(new)], env=dict(os.environ),
+                            text=True, capture_output=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "new"
+
+
 def test_boot_uses_one_selected_dependency_tree_in_fresh_process(tmp_path, monkeypatch):
     import os
     import subprocess

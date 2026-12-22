@@ -1737,6 +1737,9 @@ def _probe_exit_diag(diag_path: Path) -> None:
 def _print_deep_probes() -> None:
     """Print PASS/FAIL per individual liveness signal, so when the collapsed ✓/✗ summary disagrees
     with reality the user can see exactly which signal is wrong."""
+    from gateway.lifecycle_ledger import get_exit_diag_path
+    from hermes_logging import log_to_stdout
+
     home = _hermes_home()
     print("\nDeep probes:")
     pid_value = _probe_pid_file(home / "gateway.pid")
@@ -1744,7 +1747,10 @@ def _print_deep_probes() -> None:
     running_pid = _probe_running_pid()
     _probe_pid_exists(running_pid if running_pid is not None else pid_value)
     _probe_state_file(home / "gateway_state.json")
-    _probe_exit_diag(home / "logs" / "gateway-exit-diag.log")
+    if log_to_stdout():
+        print("  6. Gateway lifecycle diagnostics stream to stdout.")
+    else:
+        _probe_exit_diag(get_exit_diag_path(home))
 
 
 def status(deep: bool = False) -> None:

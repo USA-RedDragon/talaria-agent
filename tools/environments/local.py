@@ -58,10 +58,10 @@ _BG_GROUP_RE = re.compile(r"^(hermes_bg_[A-Za-z0-9_-]+)\.(log|pid|exit)$")
 
 
 def _default_terminal_temp_dir() -> Path | None:
-    """Return HERMES_HOME/cache/terminal, or None if unresolvable."""
+    """Return the managed terminal temp directory, or None if unresolvable."""
     try:
-        from hermes_constants import get_hermes_home
-        return get_hermes_home() / "cache" / "terminal"
+        from hermes_constants import get_hermes_scratch_root
+        return get_hermes_scratch_root() / "cache" / "terminal"
     except Exception:
         return None
 

@@ -1,7 +1,6 @@
 """The isolated environment a checkout's test suite runs under.
 
-Activation builds it beside the checkout's install state, and CI builds it the
-same way. It carries the locked project dependencies plus the ``dev`` and
+Activation and CI build it the same way. It carries the locked project dependencies plus the ``dev`` and
 ``test`` groups. It is a side environment
 (``ensure_project_environment``), never the selected application generation:
 test-only dependencies must not enter PM facts or anything that ships.
@@ -11,7 +10,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from pm.environments import install_state_dir
+from hermes_constants import get_hermes_scratch_root
+from pm.environments import dependency_home_root, install_key, named_install_state_dir
 
 NAME = "test-environment"
 # The default developer environment includes the app's normal features.
@@ -28,7 +28,10 @@ def developer_tools(pinned: Sequence[str]) -> list[str]:
 
 
 def testenv_root(project_root: Path) -> Path:
-    return install_state_dir(project_root) / NAME
+    state = named_install_state_dir()
+    if state is None:
+        state = get_hermes_scratch_root(dependency_home_root()) / "installs" / install_key(project_root)
+    return state / NAME
 
 
 def ensure_testenv(project_root: Path, extras: Sequence[str] | None = None) -> Path:

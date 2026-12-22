@@ -156,8 +156,8 @@ _LOCAL_PROBE_DISK_TTL_SECONDS = 300.0
 
 
 def _cache_file(name: str) -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "cache" / name
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "cache" / name
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -1181,8 +1181,8 @@ def _resolve_endpoint_context_length(model: str, base_url: str, api_key: str = "
 
 def _get_context_cache_path() -> Path:
     """Path to the persistent context length cache file."""
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "context_length_cache.yaml"
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / "context_length_cache.yaml"
 
 
 def _load_context_cache_document() -> dict:

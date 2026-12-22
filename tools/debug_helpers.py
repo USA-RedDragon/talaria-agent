@@ -8,7 +8,7 @@ import os
 import uuid
 from typing import Any, Dict
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_scratch_root
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +24,10 @@ class DebugSession:
         self.tool_name = tool_name
         self.enabled = os.getenv(env_var, "false").lower() == "true"
         self.session_id = str(uuid.uuid4()) if self.enabled else ""
-        self.log_dir = get_hermes_home() / "logs"
+        self.log_dir = get_hermes_scratch_root() / "logs"
         self._calls: list[dict[str, Any]] = []
         self._start_time = _now() if self.enabled else ""
         if self.enabled:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
             logger.debug("%s debug mode enabled - Session ID: %s", tool_name, self.session_id)
 
     @property
@@ -45,6 +44,7 @@ class DebugSession:
         if not self.enabled:
             return
         try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
             filepath = self.log_dir / f"{self.tool_name}_debug_{self.session_id}.json"
             payload = {
                 "session_id": self.session_id, "start_time": self._start_time, "end_time": _now(),

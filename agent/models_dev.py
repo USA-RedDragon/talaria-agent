@@ -233,8 +233,8 @@ def _cfg_get(*keys: str, default: Any, config: Optional[dict[str, Any]] = None) 
 
 
 def _hermes_path(name: str) -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / name
+    from hermes_constants import get_hermes_scratch_root
+    return get_hermes_scratch_root() / name
 
 
 def _get_cache_path() -> Path:

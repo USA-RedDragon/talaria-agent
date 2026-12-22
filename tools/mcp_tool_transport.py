@@ -418,9 +418,8 @@ class MCPServerTransportMixin:
         # thread: the reaper blocks up to 2s (SIGTERM → wait → SIGKILL) when orphans exist, which would
         # otherwise stall the shared MCP event loop.
         new_pids: set = set()
-        # Subprocess stderr goes to ~/.hermes/logs/mcp-stderr.log so banners can't corrupt the TUI.
-        _config._write_stderr_log_header(self.name)
-        stderr = _config._StderrTee(_config._get_mcp_stderr_log())
+        log_handle = await asyncio.to_thread(_config._write_stderr_log_header, self.name)
+        stderr = _config._StderrTee(log_handle)
         try:
             async with _core.stdio_client(server_params, errlog=stderr.sink) as (read_stream, write_stream):
                 # New PIDs for force-kill cleanup, minus non-MCP children (slash_worker, LSP) racing

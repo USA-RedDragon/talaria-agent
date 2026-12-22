@@ -18,7 +18,8 @@ from typing import Any, Dict, Optional
 
 from hermes_constants import (
     PRODUCT_NAME, UPSTREAM_MAKER, UPSTREAM_NAME,
-    get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override, set_hermes_home_override,
+    get_hermes_home, get_hermes_scratch_root, get_scratch_dir, get_skills_dir, is_wsl,
+    reset_hermes_home_override, set_hermes_home_override,
 )
 
 from agent.model_metadata import CHARS_PER_TOKEN
@@ -979,7 +980,7 @@ _BACKEND_PROBE_STORE = "backend_probe.json"
 
 def _backend_probe_store_path() -> Path | None:
     try:
-        return get_hermes_home() / "cache" / _BACKEND_PROBE_STORE
+        return get_hermes_scratch_root() / "cache" / _BACKEND_PROBE_STORE
     except Exception:
         return None
 
@@ -1248,7 +1249,7 @@ _SKILLS_SNAPSHOT_VERSION = 5
 
 
 def _skills_prompt_snapshot_path() -> Path:
-    return get_hermes_home() / ".skills_prompt_snapshot.json"
+    return get_hermes_scratch_root() / ".skills_prompt_snapshot.json"
 
 
 def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:

@@ -319,12 +319,12 @@ def _dump_subagent_timeout_diagnostic(
     worker_thread: Optional[threading.Thread], goal: str,
 ) -> Optional[str]:
     """Structured diagnostic for a subagent that timed out before any API call (otherwise "timed out with no
-    response", 0 API calls, nothing to inspect): ``~/.hermes/logs/subagent-timeout-<sid>-<ts>.log`` with the
+    response", 0 API calls, nothing to inspect): ``<scratch>/logs/subagent-timeout-<sid>-<ts>.log`` with the
     child's config, prompt/schema sizes, activity snapshot and worker stack. Path, or None on failure."""
     try:
-        from hermes_constants import get_hermes_home
+        from hermes_constants import get_hermes_scratch_root
         import datetime as _dt
-        logs_dir = get_hermes_home() / "logs"
+        logs_dir = get_hermes_scratch_root() / "logs"
         try:
             logs_dir.mkdir(parents=True, exist_ok=True)
         except Exception:

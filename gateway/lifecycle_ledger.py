@@ -223,10 +223,28 @@ def _write_sentinel(payload: dict[str, Any], home: Optional[Path]) -> None:
         logger.debug("Failed to write lifecycle sentinel", exc_info=True)
 
 
-def _append_exit_diag(record: dict[str, Any], home: Optional[Path]) -> None:
-    """Append a JSON line to gateway-exit-diag.log (same format as the CLI's ``_exit_diag``)."""
+def get_exit_diag_path(home: Optional[Path] = None) -> Path:
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(_home_path(home)) / "logs" / "gateway-exit-diag.log"
+
+
+def _append_exit_diag(record: dict[str, Any], home: Optional[Path], *, before_logging: bool = False) -> None:
+    """Write diagnostic evidence, not the lifecycle sentinel used by admission and recovery."""
     try:
-        path = _home_path(home, "logs", "gateway-exit-diag.log")
+        from hermes_logging import log_to_stdout, write_stdout_diagnostic
+
+        if log_to_stdout():
+            safe = {"tag": record.get("tag")}
+            safe.update({key: record[key] for key in ("pid", "prior_pid", "exit_code", "prior_exit_code", "code", "success")
+                         if type(record.get(key)) in (bool, int)})
+            message = f"Gateway lifecycle: {json.dumps(safe, ensure_ascii=True)}"
+            if before_logging:
+                write_stdout_diagnostic(logger, message, level=logging.INFO)
+            else:
+                logger.info("%s", message)
+            return
+        path = get_exit_diag_path(home)
         from hermes_constants import mkdir_under_hermes_home
 
         mkdir_under_hermes_home(path.parent)

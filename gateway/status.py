@@ -27,7 +27,9 @@ from gateway.status_inline_source import (
     inline_bootstrap_argv,
     inline_source_flag_index,
 )
-from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home
+from hermes_constants import (
+    _get_platform_default_hermes_home, get_hermes_home, get_hermes_scratch_root, get_process_hermes_home,
+)
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
 from utils import atomic_json_write
@@ -305,12 +307,21 @@ def scoped_lock_owner_label(record: Optional[dict[str, Any]]) -> Optional[str]:
     return _profile_label_for_home(home) if isinstance(home, str) and home.strip() else None
 
 
+def _local_pid_path(pid_path: Path) -> Path:
+    return pid_path if _IS_WINDOWS else get_hermes_scratch_root(pid_path.parent) / pid_path.name
+
+
 def _get_pid_path() -> Path:
-    return _get_process_hermes_home() / "gateway.pid"
+    return _local_pid_path(_get_process_hermes_home() / "gateway.pid")
 
 
 def _get_gateway_lock_path(pid_path: Optional[Path] = None) -> Path:
-    return (pid_path or _get_pid_path()).with_name(_GATEWAY_LOCK_FILENAME)
+    if pid_path is not None:
+        return pid_path.with_name(_GATEWAY_LOCK_FILENAME)
+    home = _get_process_hermes_home()
+    if get_hermes_scratch_root(home) != home:
+        return home / _GATEWAY_LOCK_FILENAME
+    return _get_pid_path().with_name(_GATEWAY_LOCK_FILENAME)
 
 
 def _get_runtime_status_path() -> Path:
@@ -1742,7 +1753,7 @@ def _validated_scoped_lock_gateway_owner(record: dict[str, Any]) -> Optional[tup
     if live_cmdline is not None and not looks_like_gateway_runtime_command_line(live_cmdline):
         return None
     # The target home's own PID record must corroborate the claim.
-    pid_record = _read_json_file(target_home / "gateway.pid") or {}
+    pid_record = _read_json_file(_local_pid_path(target_home / "gateway.pid")) or {}
     pid_record_home = pid_record.get("hermes_home")
     if (
         not _record_looks_like_gateway(pid_record)
@@ -1982,8 +1993,8 @@ def get_running_pid(
     #123109). Unscoped, a live ``gateway.pid`` that truthfully names ANOTHER home's gateway is
     poison inside this home and is unlinked on refusal — the held lock stays (#89315). Dead
     records and inactive-lock metadata still take the full poison-file cleanup."""
-    resolved_pid_path = pid_path or _get_pid_path()
-    resolved_lock_path = _get_gateway_lock_path(resolved_pid_path)
+    resolved_pid_path = _local_pid_path(pid_path) if pid_path is not None else _get_pid_path()
+    resolved_lock_path = _get_gateway_lock_path(pid_path)
     if is_gateway_runtime_lock_active(resolved_lock_path):
         from gateway.status_scoped_locks import scoped_lock_pid_is_ours
         records = (_read_pid_record(resolved_pid_path), _read_gateway_lock_record(resolved_lock_path))
@@ -2034,8 +2045,8 @@ def get_running_pid(
 
 def get_running_pid_identity_strict(pid_path: Path) -> Optional[tuple[int, float]]:
     """Return a verified process identity or fail on ambiguous runtime state."""
-    resolved_pid_path = Path(pid_path)
-    resolved_lock_path = _get_gateway_lock_path(resolved_pid_path)
+    resolved_lock_path = _get_gateway_lock_path(Path(pid_path))
+    resolved_pid_path = _local_pid_path(Path(pid_path))
     pid_exists = _strict_path_exists(resolved_pid_path, "gateway PID")
     # A stale PID file without a lock is not a live gateway; the lock probe is authoritative
     # for absence.
@@ -2091,10 +2102,9 @@ def get_running_pid_cached(
     runtime-status file changes, so status endpoints do not re-flock ``gateway.lock`` constantly."""
     if ttl_seconds <= 0:
         return get_running_pid(pid_path, cleanup_stale=cleanup_stale)
-    resolved_pid_path = pid_path or _get_pid_path()
+    resolved_pid_path = _local_pid_path(pid_path) if pid_path is not None else _get_pid_path()
     include_runtime_status = pid_path is None
-    # The signature covers the PID file, its sibling lock and (unscoped) the runtime status file.
-    watched = [resolved_pid_path, _get_gateway_lock_path(resolved_pid_path)]
+    watched = [resolved_pid_path, _get_gateway_lock_path(pid_path)]
     if include_runtime_status:
         watched.append(_get_runtime_status_path())
     signature = tuple(_file_cache_signature(p) for p in watched)

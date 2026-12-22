@@ -201,14 +201,14 @@ def collect_generations(project: Path, *, min_age_seconds: float = 86400) -> lis
     from pm.environments import selected_venv
     removed = []
     root = install_state_dir(project)
-    if not root.exists():
+    generations = root / "environments"
+    if not generations.is_dir() and not (root / "publication.json").exists():
         return removed
     with runtime_lock(project) as held:
         if not held:
             return removed  # maintenance: another process owns the install, skip rather than queue
         recover_publication(project)
         selected = selected_venv(project).parent.resolve()
-        generations = root / "environments"
         if not generations.is_dir():
             return removed
         for generation in generations.iterdir():

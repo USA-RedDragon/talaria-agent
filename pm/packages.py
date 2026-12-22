@@ -412,9 +412,9 @@ def _seed_tree(src: Path, dst: Path, root: Path) -> None:
 
 def uv_cache_path() -> Path:
     """Where the hermes-owned uv cache lives; unlike uv_cache_dir(), never seeds or writes."""
-    from hermes_constants import get_default_hermes_root
+    from pm.paths import cache_root
 
-    return get_default_hermes_root() / "cache" / "uv"
+    return cache_root() / "uv"
 
 
 def _uv_cache_seed() -> tuple[Path, str, Path]:
@@ -480,9 +480,7 @@ def uv_cache_seed_bytes() -> int:
 
 
 def uv_cache_dir() -> Path:
-    """The hermes-owned uv cache: machine-scoped and shared (keyed by
-    content — two profiles reuse one cache), anchored to the DEFAULT
-    hermes root like partials_root(). A bundle ships a seeded copy at
+    """The Hermes-owned uv cache is shared across profiles. A bundle ships a seed at
     the payload root (uv-cache/); the first call under each uv.lock
     merges it into the writable machine cache (the read-only payload
     can't serve uv's working cache), and a warm `uv sync --offline`
@@ -731,11 +729,11 @@ def npm_env(cache_dir: Path, base_env: Optional[dict] = None) -> dict[str, str]:
 
 def pnpm_env(base_env: Optional[dict] = None) -> dict[str, str]:
     """pnpm's store, metadata cache and state default to the user's XDG dirs. Keep them
-    Hermes-owned beside the uv cache: shared by every profile, gone with the Hermes root."""
-    from hermes_constants import get_default_hermes_root
+    Hermes-owned beside the uv cache and shared by every profile."""
+    from pm.paths import cache_root
 
     env = dict(os.environ if base_env is None else base_env)
-    root = get_default_hermes_root() / "cache" / "pnpm"
+    root = cache_root() / "pnpm"
     for name in ("store", "cache", "state"):
         key = f"pnpm_config_{name}_dir"
         # Windows env names are case-insensitive and Python upper-cases inherited ones:

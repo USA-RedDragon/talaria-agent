@@ -29,6 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
+from hermes_logging import log_to_stdout
+
 logger = logging.getLogger(__name__)
 
 SAMPLE_S = 0.5
@@ -146,6 +148,8 @@ class CpuSampler:
         total = sum(groups.values())
         summary = (f"cpu during slow rpc {method} ({seconds:.1f}s): total={total:.2f}s "
                    + " ".join(f"{g}={u:.2f}s" for g, u in groups.most_common(8)))
+        if log_to_stdout():
+            return summary
         lines = [f"=== {summary} at {datetime.now(UTC).isoformat()} pid={os.getpid()} ===", ""]
         for (group, stack), used in stacks.most_common(TOP_STACKS):
             lines.append(f"{used:7.3f}s  [{group}]")
@@ -169,6 +173,10 @@ class CpuSampler:
     def write_report(self, path: Path, window_s: Optional[float] = None) -> str:
         window = window_s if window_s is not None else max(1e-6, time.monotonic() - self.started)
         total = sum(self.groups.values())
+        summary = (f"{datetime.now(UTC).isoformat()} total={total / window:.3f} "
+                   + " ".join(f"{g}={u / window:.3f}" for g, u in self.groups.most_common(8)))
+        if log_to_stdout():
+            return summary
         lines = [f"=== cpu profile {datetime.now(UTC).isoformat()} pid={os.getpid()} window={window:.0f}s "
                  f"total={total / window:.3f} core sampler={self.overhead / window:.4f} core ===", ""]
         for group, used in self.groups.most_common(20):
@@ -182,8 +190,7 @@ class CpuSampler:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
-        return (f"{datetime.now(UTC).isoformat()} total={total / window:.3f} "
-                + " ".join(f"{g}={u / window:.3f}" for g, u in self.groups.most_common(8)))
+        return summary
 
 
 _thread: Optional[threading.Thread] = None
@@ -232,7 +239,10 @@ def start(logs_dir: Path, *, sample_s: float = SAMPLE_S, report_s: float = REPOR
                         logger.info("%s", sampler.write_burst(logs_dir / "stalls", method, seconds, since, until))
                 if time.monotonic() >= next_report:
                     line = sampler.write_report(logs_dir / "cpu-profile.txt")
-                    _append_history(logs_dir / "cpu-profile-history.txt", line)
+                    if log_to_stdout():
+                        logger.info("CPU profile: %s", line)
+                    else:
+                        _append_history(logs_dir / "cpu-profile-history.txt", line)
                     sampler.reset()
                     next_report = time.monotonic() + report_s
             except Exception:

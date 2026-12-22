@@ -200,7 +200,9 @@ def startup_failure_report(profile_home: Path, offset: int, status: int, pid: in
         status_file = read_runtime_status(profile_home / "gateway_state.json") or {}
         if status_file.get("exit_reason") and pid is not None and status_file.get("pid") == pid:
             lines = [str(status_file["exit_reason"])[:2000]]
-            path = profile_home / "logs" / "gateway.log"
+            from hermes_logging import file_log_path
+
+            path = file_log_path("gateway.log", home=profile_home)
     from agent.redact import redact_sensitive_text
     tail = redact_sensitive_text("\n".join(lines), force=True, redact_url_credentials=True)
     see = f'type "{path}"' if sys.platform == "win32" else f"tail -n 200 '{path}'"

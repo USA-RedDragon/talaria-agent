@@ -530,6 +530,16 @@ def _require_own_dependencies(project_root: Path) -> None:
         raise NoCommittedEnvironment("no dependency environment is committed for this install")
 
 
+def _can_activate_baked(project_root: Path, state: Path) -> bool:
+    """The image can boot without a lock only when no mutable selection or journal needs it."""
+    if (state / "publication.json").exists():
+        return False
+    try:
+        return recorded_venv(project_root) is None
+    except (OSError, RuntimeError):
+        return False
+
+
 def activate_dependencies(project_root: Path) -> None:
     """Select the committed tree at process boot, before third-party imports.
 
@@ -539,8 +549,10 @@ def activate_dependencies(project_root: Path) -> None:
     import sys
 
     state = install_state_dir(project_root)
+    baked = payload_venv(project_root)
     # A folder a launcher named holds no selection of this process: nothing in it is read or replayed.
-    if named_install_state_dir() is None and state.is_dir():
+    if (named_install_state_dir() is None and state.is_dir()
+            and (baked is None or not _can_activate_baked(project_root, state))):
         from hermes_cli.runtime_state import runtime_lock, recover_publication, lease_generation
         # The lock's holder may be another profile's backend running a full dependency rebuild;
         # this process only reads the committed selection, so it proceeds without waiting rather
@@ -564,7 +576,7 @@ def activate_dependencies(project_root: Path) -> None:
         # Sealed payloads still select once, before imports: the environment one ships is part of
         # its tree, not of install state.
         # Never consult VIRTUAL_ENV: it can describe the invoking shell's Python.
-        environment = payload_venv(project_root)
+        environment = baked
         if environment is None:
             return _require_own_dependencies(project_root)
         selected = site_packages(environment)

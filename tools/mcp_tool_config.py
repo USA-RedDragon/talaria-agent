@@ -27,14 +27,25 @@ def _get_mcp_stderr_log() -> Any:
     """Shared append-mode handle for MCP subprocess stderr, cached until shutdown PER PROFILE HOME (a
     multiplexed gateway's secondary profile must log under ITS ``logs/``, not the launch profile's). Must
     expose a real fd (asyncio wires the child's stderr to it); falls back to ``/dev/null``, then real stderr."""
-    from hermes_constants import get_hermes_home, hermes_home_key, mkdir_under_hermes_home
+    from hermes_constants import (
+        assert_named_profile_home_live, get_hermes_home, get_hermes_scratch_root,
+        hermes_home_key, mkdir_under_hermes_home,
+    )
+    from hermes_dir_acl import make_user_dir
+
     home_key = hermes_home_key()
     with _mcp_stderr_log_lock:
         fh = _mcp_stderr_log_fh.get(home_key)
         if fh is None or fh.closed:
             try:
-                log_dir = get_hermes_home() / "logs"
-                mkdir_under_hermes_home(log_dir)
+                home = get_hermes_home()
+                root = get_hermes_scratch_root(home)
+                log_dir = root / "logs"
+                if root == home:
+                    mkdir_under_hermes_home(log_dir)
+                else:
+                    assert_named_profile_home_live(home)
+                    make_user_dir(log_dir, parents=True, exist_ok=True)
                 # Line-buffered so output lands promptly; errors="replace" tolerates garbled binary.
                 fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)
                 fh.fileno()  # confirm a real fd before committing
@@ -106,7 +117,7 @@ class _StderrTee:
         return self._tail.decode("utf-8", errors="replace")
 
 
-def _write_stderr_log_header(server_name: str) -> None:
+def _write_stderr_log_header(server_name: str) -> Any:
     """Session marker so operators can find each server's output in the shared log; it leads with the
     same stamp as every server line (``_StderrTee``) so ``hermes logs mcp --since`` can filter it."""
     fh = _get_mcp_stderr_log()
@@ -115,6 +126,7 @@ def _write_stderr_log_header(server_name: str) -> None:
         fh.flush()
     except Exception:
         pass
+    return fh
 
 
 def _tail_server_stderr(server_name: str, *, max_bytes: int = 8192, max_lines: int = 8) -> str:

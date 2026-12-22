@@ -64,10 +64,9 @@ def inflight_counts() -> dict[str, int]:
 
 
 def stalls_dir(home: Optional[Path] = None) -> Path:
-    if home is None:
-        from hermes_constants import get_hermes_home
-        home = Path(get_hermes_home())
-    return Path(home) / "logs" / "stalls"
+    from hermes_constants import get_hermes_scratch_root
+
+    return get_hermes_scratch_root(home) / "logs" / "stalls"
 
 
 def _where(frame: Any) -> str:
@@ -228,6 +227,13 @@ class StallWatchdog:
         if self._last_report is not None and now - self._last_report < self.min_gap_s:
             return None
         self._last_report = now
+        from hermes_logging import log_to_stdout
+
+        if log_to_stdout():
+            logger.warning("Gateway loop stalled for %.1fs (in-flight requests: %d)",
+                           stalled_s, sum(inflight_counts().values()))
+            self.reports += 1
+            return None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             # To the millisecond: two reports less than a second apart (a short min_gap_s) must not share a file.

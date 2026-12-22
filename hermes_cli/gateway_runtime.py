@@ -269,10 +269,11 @@ def _owner_pid(home: Path) -> int | None:
         _live_pid_from_record,
         _read_json_file,
         _record_matches_live_gateway_pid,
+        _local_pid_path,
         recorded_gateway_home_conflicts,
     )
-    for name in ("gateway.pid", "gateway.lock"):
-        record = _read_json_file(home / name, bare_pid_ok=True)
+    for path in (_local_pid_path(home / "gateway.pid"), home / "gateway.lock"):
+        record = _read_json_file(path, bare_pid_ok=True)
         pid = _live_pid_from_record(record)
         if pid is None or pid == os.getpid():
             continue

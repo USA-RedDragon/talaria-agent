@@ -179,9 +179,9 @@ def _kick(agent: Any, now: float) -> None:
 # --- state: what was announced ------------------------------------------------------------------------------
 
 def _state_file(key: str):
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_scratch_root
     from pathlib import Path
-    return Path(get_hermes_home()) / "disk_footprint" / (cp._SAFE_KEY.sub("_", key)[:200] + ".json")
+    return get_hermes_scratch_root() / "disk_footprint" / (cp._SAFE_KEY.sub("_", key)[:200] + ".json")
 
 
 def _load_state(key: str) -> dict:

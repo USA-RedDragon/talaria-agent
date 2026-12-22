@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.control_dispatch import ControlRequestDispatcher
+from hermes_constants import get_configured_hermes_scratch_root, get_hermes_scratch_root
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,12 @@ def _fallback_socket_path(home: Path) -> Path:
     the first candidate is returned anyway. A squatted shared-temp name is handled at bind time
     (``_squat_proof_fallback``)."""
     name = f"hermes-gw-{_home_hash(home)}/control.sock"
+    configured = get_configured_hermes_scratch_root()
+    if configured is not None:
+        candidate = configured / name
+        if not _fits_sun_path(candidate):
+            raise OSError(errno.ENAMETOOLONG, "Mount HERMES_SCRATCH_ROOT at a shorter path for the control socket")
+        return candidate
     runtime = _private_runtime_dir()
     candidates = ([runtime / name] if runtime else []) + [Path(tempfile.gettempdir()) / name] + (
         [] if _IS_WINDOWS else [Path("/tmp") / name])  # no-tmp: ok — AF_UNIX 104-byte path limit needs the short /tmp candidate
@@ -117,18 +124,20 @@ def _publish_pointer(pointer_file: Path, bind_path: Path) -> None:
 
 def resolve_server_socket_path(home: Path) -> tuple[Path, Optional[Path]]:
     """Return ``(bind_path, pointer_file)``; pointer_file is set only for the temp-dir fallback."""
-    direct = Path(home) / _SOCKET_FILENAME
-    return (direct, None) if _fits_sun_path(direct) else (_fallback_socket_path(home), Path(home) / _POINTER_FILENAME)
+    root = get_hermes_scratch_root(home)
+    direct = root / _SOCKET_FILENAME
+    return (direct, None) if _fits_sun_path(direct) else (_fallback_socket_path(home), root / _POINTER_FILENAME)
 
 
 def resolve_client_socket_path(home: Path) -> Optional[Path]:
     """Where a client should connect for ``home``, or None when nothing exists."""
-    direct = Path(home) / _SOCKET_FILENAME
+    root = get_hermes_scratch_root(home)
+    direct = root / _SOCKET_FILENAME
     with contextlib.suppress(OSError):  # an un-stat-able stale inode (#123761) is absent, not an error
         if direct.exists():
             return direct
     with contextlib.suppress(OSError):
-        pointer = Path(home) / _POINTER_FILENAME
+        pointer = root / _POINTER_FILENAME
         target = pointer.read_text(encoding="utf-8-sig").strip() if pointer.is_file() else ""
         if target and Path(target).exists():
             return Path(target)
@@ -246,6 +255,9 @@ class GatewayControlServer:
     async def _start_posix(self) -> bool:
         if self._request_dispatch is None:
             self._request_dispatch = ControlRequestDispatcher()
+        root = get_hermes_scratch_root(self._home)
+        if root != self._home:
+            await asyncio.to_thread(root.mkdir, mode=0o700, parents=True, exist_ok=True)
         bind_path, pointer_file = resolve_server_socket_path(self._home)
         try:
             bind_path = await self._bind_posix(bind_path, pointer_file)
@@ -256,7 +268,7 @@ class GatewayControlServer:
                 raise
             logger.warning("Control socket cannot be created in %s (%s); listening in a private temp directory",
                            self._home, exc.strerror or exc)
-            pointer_file = Path(self._home) / _POINTER_FILENAME
+            pointer_file = root / _POINTER_FILENAME
             bind_path = await self._bind_posix(_fallback_socket_path(self._home), pointer_file)
         self._bind_path = bind_path
         info = bind_path.lstat()

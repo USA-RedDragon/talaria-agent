@@ -157,7 +157,9 @@ async def _start_gateway_replace_existing_instance(existing_pid: int, replace: b
     remove_pid_file()
     # remove_pid_file() is a no-op when the PID doesn't match; force-unlink covers a crashed old process.
     with suppress(Exception):
-        (get_hermes_home() / "gateway.pid").unlink(missing_ok=True)
+        from gateway.status import _get_pid_path
+
+        _get_pid_path().unlink(missing_ok=True)
     # The old process may not have consumed the marker (SIGKILL'd before its handler read it).
     _clear_takeover_marker_quiet()
     # Stopped (Ctrl+Z) processes don't release scoped locks on exit; stale lock files block the new gateway.
@@ -181,7 +183,7 @@ def _start_gateway_configure_logging(verbosity: Optional[int]) -> None:
     _best_effort(_sync_skills)
 
     # Centralized logging (agent.log INFO+, errors.log WARNING+, gateway.log gateway-only); idempotent.
-    from hermes_logging import setup_logging, _safe_stderr
+    from hermes_logging import _safe_stderr, log_to_stdout, setup_logging
     setup_logging(hermes_home=_hermes_home, mode="gateway")
 
     def _security_audit() -> None:
@@ -197,7 +199,7 @@ def _start_gateway_configure_logging(verbosity: Optional[int]) -> None:
     _best_effort(_security_audit, "Startup security audit failed (non-fatal): %s")
 
     # Optional stderr handler from -v/-q: None (quiet) = none; 0 = WARNING; 1 = INFO; 2+ = DEBUG.
-    if verbosity is not None:
+    if verbosity is not None and not log_to_stdout():
         _stderr_level = {0: logging.WARNING, 1: logging.INFO}.get(verbosity, logging.DEBUG)
         _stderr_handler = logging.StreamHandler(_safe_stderr())
         _stderr_handler.setLevel(_stderr_level)
@@ -284,14 +286,20 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
                 logger.warning("Shutdown context: %s", format_context_for_log(_shutdown_ctx))
 
             def _diagnostic() -> None:
-                # Heavyweight (ps auxf, pstree, dmesg), detached so it finishes even if our cgroup is torn
-                # down; bounded by an internal timeout, never blocks.
                 from gateway.shutdown_forensics import spawn_async_diagnostic
+                from hermes_constants import get_hermes_scratch_root
+
                 spawn_async_diagnostic(
-                    _hermes_home / "logs" / "gateway-shutdown-diag.log", _shutdown_ctx["signal"], timeout_seconds=5.0)
+                    get_hermes_scratch_root(_hermes_home) / "logs" / "gateway-shutdown-diag.log",
+                    _shutdown_ctx["signal"], timeout_seconds=5.0)
+
+            from hermes_logging import log_to_stdout
 
             _best_effort(_log_context, "format_context_for_log failed: %s")
-            _best_effort(_diagnostic, "spawn_async_diagnostic failed: %s")
+            if not log_to_stdout():
+                _loop = asyncio.get_running_loop()
+                _loop.run_in_executor(
+                    None, _best_effort, _diagnostic, "spawn_async_diagnostic failed: %s")
         if not planned_takeover:
             # Supervisor/operator SIGNAL stop (bootout, kickstart -k, systemd, s6, bare kill) — the
             # only kind launchd times with ExitTimeOut. In-band SIGUSR1 restarts never pass through
@@ -1184,7 +1192,7 @@ async def _start_gateway_listener_and_runner(
     """
     from gateway.run import (
         _best_effort, _ensure_windows_gateway_venv_imports,
-        _resolve_gateway_exit_verdict, _shutdown_gateway_health_export,
+        _resolve_gateway_exit_verdict, _shutdown_gateway_health_export, asyncio,
     )
     from gateway.run_common import abort_startup_if_shutdown_requested, startup_should_abort
     from gateway.run_runtime_listener import WEBAPP_ADDRESS_WAIT_SECONDS, start_gateway_runtime_api
@@ -1216,7 +1224,8 @@ async def _start_gateway_listener_and_runner(
         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
         start_nous_auth_keepalive()
 
-    _unclean_exit = _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
+    _unclean_exit = await asyncio.to_thread(
+        _best_effort, _lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
     _best_effort(_start_keepalive, "Nous auth keepalive did not start: %s")
     _ensure_windows_gateway_venv_imports()
     preload_stop_path_modules()

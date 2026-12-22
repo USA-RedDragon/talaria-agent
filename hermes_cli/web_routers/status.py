@@ -994,29 +994,30 @@ async def get_logs(
     file: str = "agent", lines: int = 100, level: Optional[str] = None,
     component: Optional[str] = None, search: Optional[str] = None,
     profile: Optional[str] = None):
-    from hermes_cli.logs import _read_tail, LOG_FILES
+    from hermes_cli.logs import _read_tail, LOG_FILES, log_file_path
+    from hermes_logging import file_log_path
     log_name = LOG_FILES.get(file)
     if not log_name:
         raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
     with _config_profile_scope(profile):
-        log_path = get_hermes_home() / "logs" / log_name
-    if not log_path.exists():
-        return {"file": file, "lines": []}
+        log_path = log_file_path(file) if file == "mcp" else file_log_path(log_name, home=get_hermes_home())
 
     try:
         from hermes_logging import COMPONENT_PREFIXES
     except ImportError:
         COMPONENT_PREFIXES = {}
-    # "ALL"/"all"/empty → no filter (None, not (): _matches_filters treats an empty tuple as
-    # "must match a prefix", which silently drops every line).
-    min_level = level if level and level.upper() != "ALL" else None
-    comp_prefixes = None
-    if component and component.lower() != "all":
-        comp_prefixes = COMPONENT_PREFIXES.get(component)
-        if comp_prefixes is None:
-            raise HTTPException(status_code=400, detail=f"Unknown component: {component}. "
-                                f"Available: {', '.join(sorted(COMPONENT_PREFIXES))}")
     def _load_logs():
+        if not log_path.exists():
+            return []
+        # "ALL"/"all"/empty → no filter (None, not (): _matches_filters treats an empty tuple as
+        # "must match a prefix", which silently drops every line).
+        min_level = level if level and level.upper() != "ALL" else None
+        comp_prefixes = None
+        if component and component.lower() != "all":
+            comp_prefixes = COMPONENT_PREFIXES.get(component)
+            if comp_prefixes is None:
+                raise HTTPException(status_code=400, detail=f"Unknown component: {component}. "
+                                    f"Available: {', '.join(sorted(COMPONENT_PREFIXES))}")
         result = _read_tail(
             log_path, min(lines, 500) if not search else 2000,
             has_filters=bool(min_level or comp_prefixes or search),

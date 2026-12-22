@@ -1068,7 +1068,9 @@ def launchd_status(deep: bool = False):
             print(f"  Detached gateway process is running (PID {fallback_pid})")
 
     if deep:
-        log_file = _gw().get_hermes_home() / "logs" / "gateway.log"
+        from hermes_logging import file_log_path
+
+        log_file = file_log_path("gateway.log", home=_gw().get_hermes_home())
         if log_file.exists():
             print()
             print("Recent logs:")
