@@ -1,5 +1,9 @@
 # Curated tests plus the full SQLite suite discovered by scripts/ci/run_talaria_tests.sh.
 # One path per line; see FORK.md
+tests/agent/test_prompt_cache_clock_persistence.py
+tests/agent/test_redact.py
+tests/gateway/test_session_finished_paging.py
+tests/tools/test_skills_scan_memo.py
 tests/agent/test_codex_ttfb_watchdog.py
 tests/agent/test_nonstream_wakeup.py
 tests/tools/test_created_paths_load_cache.py
