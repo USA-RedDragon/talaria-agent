@@ -91,7 +91,14 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     key = decode_cursor(after, 'subagent', scope)
     page = store.lineage.delegate_finished_page(
         [SessionId(c) for c in conversation_ids], limit=limit, after=key, exclude_subagent_ids=sorted(live_ids))
-    out = [_row(store, str(found.session_id)) for found in page.rows]
+    sessions = {}
+
+    def get_session(sid):
+        if sid not in sessions:
+            sessions[sid] = store.sessions.get(sid, compact=True)
+        return sessions[sid]
+
+    out = [_row(store, str(found.session_id), get_session) for found in page.rows]
     out = [row for row in out if row is not None]
     last = page.rows[-1] if page.rows else None
     next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
@@ -113,9 +120,9 @@ def _first_line_of_brief(store, session_id):
     return ''
 
 
-def _row(store, tip_id):
+def _row(store, tip_id, get_session):
     """The roster row of the subagent whose last stored segment is *tip_id*, with its goal and how it ended."""
-    rows = [store.sessions.get(sid) for sid in store.lineage.chain(SessionId(tip_id))]
+    rows = [get_session(sid) for sid in store.lineage.chain(SessionId(tip_id))]
     rows = sorted((r for r in rows if r is not None and r.source == 'subagent'),
                   key=lambda r: (r.started_at, str(r.session_id)))
     if not rows:
@@ -129,7 +136,7 @@ def _row(store, tip_id):
     goal = first.model_config.get(BRIEF_GOAL_KEY)
     if not isinstance(goal, str) or not goal.strip():
         goal = _first_line_of_brief(store, first.session_id)
-    parent = store.sessions.get(first.parent_session_id) if first.parent_session_id else None
+    parent = get_session(first.parent_session_id) if first.parent_session_id else None
     parent_id = parent.model_config.get(SUBAGENT_ID_KEY) if parent is not None and parent.source == 'subagent' else None
     return {
         'subagent_id': subagent_id, 'parent_id': parent_id if isinstance(parent_id, str) and parent_id else None,

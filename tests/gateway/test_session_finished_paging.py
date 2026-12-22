@@ -60,6 +60,27 @@ async def _drain(connection, session_id, limit, between=None):
 
 
 @pytest.mark.asyncio
+async def test_finished_page_reads_each_session_once_without_prompts(tmp_path, monkeypatch):
+    from gateway.session_finished_subagents import finished_subagents
+
+    async with _two_chats(tmp_path, monkeypatch) as (_, authority, _, _, mine_sid, _):
+        store = authority_persistence(authority)
+        _bulk(store, mine_sid, 5)
+        reads = []
+        get = store.sessions.get
+
+        def counted(sid, *, compact=False):
+            reads.append((sid, compact))
+            return get(sid, compact=compact)
+
+        monkeypatch.setattr(store.sessions, 'get', counted)
+        rows, total, _ = finished_subagents(store, [mine_sid], set(), scope=mine_sid)
+        assert len(rows) == total == 5
+        assert len(reads) == len(set(reads)) == 6
+        assert all(compact for _, compact in reads)
+
+
+@pytest.mark.asyncio
 async def test_a_page_of_2000_finished_subagents_has_a_cursor_and_does_not_stall_the_loop(tmp_path, monkeypatch):
     async with _two_chats(tmp_path, monkeypatch) as (connection, authority, mine, other, mine_sid, other_sid):
         store = authority_persistence(authority)
