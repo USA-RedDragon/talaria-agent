@@ -144,6 +144,11 @@ _LOADED_LOCK = threading.Lock()
 def load(key: str) -> dict:
     """The chat's record: ``{"chat", "entries": [...], "tree": {subagent id: parent id}, "names": {subagent id:
     task name}}``."""
+    return copy.deepcopy(_snapshot(key))
+
+
+def _snapshot(key: str) -> dict:
+    """Borrow the published ledger for read-only calculations. Never mutate or return its rows."""
     empty = {"chat": key, "entries": [], "tree": {}, "names": {}}
     if not key:
         return empty
@@ -159,11 +164,11 @@ def load(key: str) -> dict:
         with _LOADED_LOCK:
             hit = _LOADED.get(key)
         if hit is not None and hit[0] == stamp:
-            return copy.deepcopy(hit[1])
+            return hit[1]
     data = _load_uncached(key, empty)
     if stamp is not None and data is not empty:
         with _LOADED_LOCK:
-            _LOADED[key] = (stamp, copy.deepcopy(data))
+            _LOADED[key] = (stamp, data)
     return data
 
 

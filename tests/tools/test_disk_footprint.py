@@ -56,11 +56,31 @@ def test_rollup_matches_pairwise_coverage():
     assert cp.uncovered_entries(entries) == expected
 
 
+def test_step_notes_skip_covered_delete_provenance(home, monkeypatch):
+    settings(monkeypatch, step_bytes=1)
+    agent = Agent('root', 'child')
+    cp.record(agent, [{'path': str(home), 'dir': True, 'size': 100},
+                      {'path': str(home / 'file'), 'size': 30}], 'write_file')
+    assert cp.load('root')['entries'][0]['covered']
+    copies = []
+    original = cp.copy.deepcopy
+
+    def tracked(value):
+        if isinstance(value, dict) and any(e.get('covered') for e in value.get('entries', ())):
+            copies.append(1)
+        return original(value)
+
+    monkeypatch.setattr(cp, 'copy', SimpleNamespace(deepcopy=tracked))
+    assert '100 B' in df.step_note(agent, kick=False)
+    assert df.step_note(agent, kick=False) is None
+    assert not copies
+
+
 def test_many_siblings_take_one_path_walk_per_entry(home, monkeypatch):
     settings(monkeypatch, step_bytes=1)
     entries = [{'by': f'child-{i}', 'path': f'/work/{i}', 'size': 1} for i in range(100)]
     data = {'chat': 'root', 'tree': {e['by']: 'root' for e in entries}, 'entries': entries}
-    monkeypatch.setattr(cp, 'load', lambda _: data)
+    monkeypatch.setattr(cp, '_snapshot', lambda _: data)
     calls = 0
     orig = cp.lineage
     def count(data, by):

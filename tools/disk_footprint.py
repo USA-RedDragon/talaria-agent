@@ -120,7 +120,7 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
         return False
     now = now if now is not None else time.time()
     s = settings()
-    data = cp.load(key)
+    data = cp._snapshot(key)
     entries = [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)
                and cp._valid_path(e.get("path")) and not str(e["path"]).startswith(cp.VOLUME_PREFIX)]
     paths = [e["path"] for e in entries]
@@ -266,7 +266,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
         return None
     now = now if now is not None else time.time()
     try:
-        data = cp.load(key)
+        data = cp._snapshot(key)
         if not data["entries"]:
             return None  # nothing recorded: no backend is touched
         if kick and stale(agent, now):
