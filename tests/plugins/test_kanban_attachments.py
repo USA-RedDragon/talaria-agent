@@ -452,7 +452,10 @@ def test_remote_notification_uses_registered_paths_only(remote, kanban_home, mon
     import asyncio
     from unittest.mock import AsyncMock
     from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+    from gateway.platforms import base
 
+    monkeypatch.setattr(base, "_HERMES_ROOT", kanban_home)
+    monkeypatch.setattr(base, "MEDIA_DELIVERY_SAFE_ROOTS", ())
     monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(kanban_home))
     with kbc.connect_closing() as conn:
         tid = _make_task(conn)
