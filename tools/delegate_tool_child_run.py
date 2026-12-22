@@ -369,9 +369,22 @@ def _dump_subagent_timeout_diagnostic(
 
 # ── Per-run helpers ──────────────────────────────────────────────────────────
 
-# Granularity for re-checking a child's progress while a configured ``child_timeout_seconds`` budget runs.
-# Five seconds is finer than the 30s heartbeat and cheap (one activity-summary read per slice).
-_LIVENESS_POLL_SECONDS = 5.0
+class _Settlement(threading.Event):
+    activity = None
+
+    def set(self):
+        super().set()
+        if (wake := self.activity) is not None:
+            wake.set()
+
+    def wait(self, timeout=None):
+        if (wake := self.activity) is None:
+            return super().wait(timeout)
+        if not self.is_set():
+            wake.wait(timeout)
+        return self.is_set()
+
+
 def _child_activity_fingerprint(child: Any) -> tuple:
     """``(completed calls, current tool, activity clock)`` — the progress signals the heartbeat's stale verdict
     already watches. A child waiting on an in-flight LLM completion is ALIVE: its activity clock ticks while the
@@ -406,7 +419,7 @@ class _Heartbeat:
         self.handle = None
         # Set on the stale verdict; ``await_child`` waits on it (its worker's done-callback
         # sets it too) so a wedged child ends the wait instead of only ending the heartbeat.
-        self.settled = threading.Event()
+        self.settled = _Settlement()
         # Threshold (seconds of frozen activity) the stale verdict fired at; None until it does.
         # ``await_child`` reads it to name the real cause when a configured cap was still pending.
         self.stale_threshold_seconds: Optional[float] = None
@@ -1146,21 +1159,32 @@ class _ChildRun:
         if child_timeout is None:
             settled.wait()
             return
-        deadline = time.monotonic() + child_timeout
-        fingerprint = _child_activity_fingerprint(self.child)
-        while True:
-            now = time.monotonic()
-            remaining = deadline - now
-            if remaining <= 0:
-                return  # no progress for the whole budget
-            wait = min(_LIVENESS_POLL_SECONDS, remaining)
-            settled.wait(timeout=wait)
-            if settled.is_set():
-                return  # the worker finished, or the heartbeat declared the child stale
-            current = _child_activity_fingerprint(self.child)
-            if current != fingerprint:
-                fingerprint = current
-                deadline = time.monotonic() + child_timeout
+        from agent.activity_tracking import ActivityTrackingMixin
+        child = self.child
+        tracked = isinstance(child, ActivityTrackingMixin) and isinstance(settled, _Settlement)
+        if tracked:
+            settled.activity = child._delegate_activity_event = threading.Event()
+
+        def sample():
+            if tracked:
+                return (getattr(child, "_api_call_count", None), getattr(child, "_current_tool", None),
+                        getattr(child, "_turn_liveness_activity_generation", 0))
+            return _child_activity_fingerprint(child)
+
+        try:
+            previous = sample()
+            while not settled.wait(timeout=child_timeout):
+                if tracked and settled.activity.is_set():
+                    settled.activity.clear()
+                    previous = sample()
+                    continue
+                current = sample()
+                if current == previous:
+                    return
+                previous = current
+        finally:
+            if tracked:
+                child._delegate_activity_event = settled.activity = None
 
     def await_child(self, message: Optional[str] = None, history: Optional[list] = None,
                     ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
@@ -1229,7 +1253,7 @@ class _ChildRun:
         # Without the second, a worker wedged after its final answer holds a finite (-Q / Bot Chat
         # one-shot) turn — and its session lease — forever, since that runtime has no gateway
         # inactivity watchdog (#109749). The configured cap bounds INACTIVITY (see wait_liveness_aware).
-        settled = self.heartbeat.settled if self.heartbeat is not None else threading.Event()
+        settled = self.heartbeat.settled if self.heartbeat is not None else _Settlement()
         settled.clear()  # a second round after a wait reuses the heartbeat's event
         future.add_done_callback(lambda _f: settled.set())
         # Set when the stale verdict — not the configured cap — ended the wait; the entry must name that cause.

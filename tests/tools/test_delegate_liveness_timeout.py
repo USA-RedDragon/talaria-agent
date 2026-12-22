@@ -20,6 +20,40 @@ from tools import delegate_tool
 
 _CAP_SECONDS = 0.4
 
+
+def test_capped_wait_parks_until_progress_or_settlement():
+    from agent.activity_tracking import ActivityTrackingMixin
+    from tools.delegate_tool_child_run import _ChildRun, _Heartbeat
+
+    class Child(ActivityTrackingMixin):
+        reads = 0
+
+        def get_activity_summary(self):
+            self.reads += 1
+            return {}
+
+    child = Child()
+    settled = _Heartbeat(child, None, 0).settled
+    run = SimpleNamespace(child=child)
+    timeouts = []
+    wait = settled.wait
+
+    def waiting(timeout=None):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            child._touch_activity("more tokens")
+            return False
+        settled.set()
+        return wait(timeout)
+
+    settled.wait = waiting
+    _ChildRun.wait_liveness_aware(run, settled, 60)
+    assert len(timeouts) == 2
+    assert min(timeouts) > 59
+    assert child.reads <= 1
+    assert not getattr(child, "_delegate_activity_event", None)
+
+
 class _SlowButLiveChild:
     """A provider serving multi-minute completions: the runtime outlasts the cap, but progress never stops.
 
