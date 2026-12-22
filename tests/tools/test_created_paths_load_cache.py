@@ -126,6 +126,32 @@ def test_listing_shares_only_immutable_visible_data(monkeypatch, tmp_path):
     assert row["decision"]["reason"] == "original"
 
 
+def test_record_copies_only_changed_rows(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _write("chat", _record(tmp_path, 3))
+    old = cp._snapshot("chat")
+    agent = SimpleNamespace(session_id="chat", _subagent_id="child", _delegate_goal="build")
+    writes = []
+    save = cp._save_compact
+
+    def capture(key, data, entries):
+        writes.append(entries)
+        save(key, data, entries)
+
+    monkeypatch.setattr(cp, "_save_compact", capture)
+    cp.record(agent, [{"path": f"{tmp_path}/lane-1", "size": 9}, {"path": f"{tmp_path}/new"}],
+              "write_file", trace_paths_omitted=1)
+    assert writes[0][0] is old["entries"][0]
+    assert old == _record(tmp_path, 3)
+    new = cp.load("chat")
+    assert new["entries"][1]["size"] == 9
+    assert new["tree"] == {"child": "chat"}
+    assert new["names"] == {"child": "build"}
+    assert new["trace_paths_omitted"] == {"child": 1}
+
+
 def test_a_saved_record_is_read_again(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write("chat", _record(tmp_path, 5))

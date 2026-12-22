@@ -490,7 +490,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
     now = time.time()
     added: list[dict] = []
     with _LOCK:
-        data = load(key)
+        data = _snapshot(key).copy()
         covered_by = _covered_by(data)
         index = {e.get("path"): e for e in _all_entries(data)}
         changed = False
@@ -527,7 +527,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 if entry["source"] == "trace":
                     updates.update(source="trace", uid=entry["uid"], sudo=entry["sudo"] or old.get("sudo") is True)
                 if any(old.get(k) != v for k, v in updates.items()):
-                    old.update(updates)
+                    index[path] = {**old, **updates}
                     changed = True
                 root = index.get(covered_by.get(path))
                 if root is not None and entry["size"] > int(root.get("size") or 0):
@@ -539,15 +539,15 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
         if not added and not changed and not trace_paths_omitted:
             return []
         if by != key and (added or trace_paths_omitted):
-            data["tree"][by] = _parent_id(agent) or key
+            data["tree"] = {**data["tree"], by: _parent_id(agent) or key}
             name = task_name(agent)
             if name:
-                data.setdefault("names", {})[by] = name
+                data["names"] = {**data["names"], by: name}
         if trace_paths_omitted:
-            omitted = data.setdefault("trace_paths_omitted", {})
-            omitted[by] = omitted.get(by, 0) + trace_paths_omitted
+            omitted = data.get("trace_paths_omitted", {})
+            data["trace_paths_omitted"] = {**omitted, by: omitted.get(by, 0) + trace_paths_omitted}
         _save_compact(key, data, _compact_entries(list(index.values()), covered_by))
-    return added
+    return [index[e["path"]] for e in added]
 
 
 def _trace_uid(uid: Any) -> int:
