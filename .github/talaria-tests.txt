@@ -1,5 +1,10 @@
 # Curated tests plus the full SQLite suite discovered by scripts/ci/run_talaria_tests.sh.
 # One path per line; see FORK.md
+tests/agent/test_codex_ttfb_watchdog.py
+tests/agent/test_nonstream_wakeup.py
+tests/tools/test_created_paths_load_cache.py
+tests/tools/test_created_paths_pseudo_fs.py
+tests/tools/test_disk_footprint.py
 tests/tools/test_delegate_finish_races_shutdown.py
 tests/hermes_cli/test_auth_codex_quota_probe.py
 tests/hermes_cli/test_config_cache_signature.py
