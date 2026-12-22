@@ -26,6 +26,7 @@ from persistence.authority.runtime import TurnCarryReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
+from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "open_group_activity_reader",
     "open_legacy_hosted_rooms",
     "open_persistence",
     "open_persistence_reader",
@@ -276,6 +278,13 @@ def open_turn_carry_reader(home: Path) -> TurnCarryReader:
     from persistence.sqlite.authority._runtime import SQLiteTurnCarryReader
 
     return SQLiteTurnCarryReader(Path(home) / "state.db")
+
+
+def open_group_activity_reader(database: Path) -> GroupActivityReader:
+    """Bind a read-only group activity reader to an existing or optional room store path."""
+    from persistence.sqlite.gateway.group_activity import SQLiteGroupActivityReader
+
+    return SQLiteGroupActivityReader(database)
 
 
 def _admin_door(provider: str, stores: Mapping[str, Path], read_only: bool, open_admin: Callable[[Any], Any]) -> Any:
