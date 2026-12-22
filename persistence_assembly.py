@@ -34,6 +34,7 @@ __all__ = [
     "Persistence",
     "close_all_stores",
     "close_stores_under",
+    "copy_local_database",
     "live_stores",
     "open_companion_reader",
     "open_group_activity_reader",
@@ -44,6 +45,7 @@ __all__ = [
     "open_store_admin",
     "open_turn_carry_reader",
     "profile_scope",
+    "set_storage_observer",
     "storage_diagnostics",
     "storage_health",
     "store_exists",
@@ -390,3 +392,17 @@ def storage_diagnostics() -> StorageDiagnostics:
     from persistence.sqlite import _diagnostics
 
     return _diagnostics
+
+
+def copy_local_database(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
+    """Copy a secondary local database file, not a profile store."""
+    from persistence.sqlite.admin._snapshot import _safe_copy_db
+
+    return _safe_copy_db(src, dst, timeout_seconds=timeout_seconds)
+
+
+def set_storage_observer(observer: Callable[[str], None] | None) -> None:
+    """Install the debug loop guard's operation callback or detach it."""
+    from persistence.sqlite._observer import set_storage_observer as install
+
+    install(observer)

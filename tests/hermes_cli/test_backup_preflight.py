@@ -126,7 +126,7 @@ def test_rollback_journal_copy_lets_a_live_writer_commit_between_steps(tmp_path,
             kwargs["factory"] = WriterCommitsBetweenSteps
         return real_connect(database, *args, **kwargs)
 
-    monkeypatch.setattr(backup_sqlite.sqlite3, "connect", connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     snapshot = tmp_path / "snapshot.db"
     try:
         copied = backup_sqlite._safe_copy_db(db, snapshot)

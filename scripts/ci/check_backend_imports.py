@@ -35,9 +35,7 @@ from pathlib import Path
 _BACKEND = "persistence.sqlite"
 _OWNERS = ("persistence/", "persistence_assembly.py")
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "tests"}
-_ALLOWED: dict[str, str] = {
-    "hermes_state_loop_guard.py": "the debug loop guard wraps the backend holder's two choke points",
-}
+_ALLOWED: dict[str, str] = {}
 _BACKEND_DIR = "persistence/sqlite"
 _HOME_READERS = frozenset({
     "get_hermes_home", "get_hermes_home_override", "get_process_hermes_home", "profile_cli_selector",

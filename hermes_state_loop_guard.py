@@ -47,7 +47,7 @@ def _caller(stack):
     """The innermost frame outside the store and this guard: the code that made the call."""
     from hermes_cli._startup_fast import project_root_str
     here = os.path.normcase(project_root_str())
-    backend = os.path.join(here, 'persistence', 'sqlite')
+    backend = os.path.join(here, 'persistence')
     for frame in reversed(stack):
         name = os.path.basename(frame.filename)
         folder = os.path.normcase(os.path.realpath(os.path.dirname(frame.filename)))
@@ -89,31 +89,16 @@ def install(mode):
     if mode not in _MODES:
         logger.warning('%s=%r is not one of %s; guard not installed', CONFIG_KEY, mode, '/'.join(_MODES))
         return _state['mode']
-    from persistence.sqlite._holder import StoreHolder
-    if not getattr(StoreHolder, '_loop_guard_installed', False):
-        read, write = StoreHolder._read_ctx, StoreHolder._execute_write
-
-        def _read_ctx(self, *args, **kwargs):
-            _check('read')
-            return read(self, *args, **kwargs)
-
-        def _execute_write(self, *args, **kwargs):
-            _check('write')
-            return write(self, *args, **kwargs)
-        _read_ctx.__wrapped__, _execute_write.__wrapped__ = read, write
-        StoreHolder._read_ctx, StoreHolder._execute_write = _read_ctx, _execute_write
-        StoreHolder._loop_guard_installed = True
+    from persistence_assembly import set_storage_observer
+    set_storage_observer(_check)
     _state['mode'] = mode
     return mode
 
 
 def uninstall():
     """Restore the unwrapped methods (tests)."""
-    from persistence.sqlite._holder import StoreHolder
-    if getattr(StoreHolder, '_loop_guard_installed', False):
-        StoreHolder._read_ctx = StoreHolder._read_ctx.__wrapped__
-        StoreHolder._execute_write = StoreHolder._execute_write.__wrapped__
-        StoreHolder._loop_guard_installed = False
+    from persistence_assembly import set_storage_observer
+    set_storage_observer(None)
     _state['mode'] = None
     clear()
 
