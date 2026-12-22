@@ -1,4 +1,5 @@
 import argparse
+import os
 import sqlite3
 from pathlib import Path
 
@@ -45,6 +46,7 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
     destination = Filesystem(tmp_path / "remote")
     image = "a1" * 32
     digest = "b2" * 32
+    legacy_filename = "12:30.pdf" if os.name == "posix" else "1230.pdf"
     room_blob = "blob_" + "bb" * 16
     (source / "state.db").parent.mkdir(parents=True)
     with sqlite3.connect(source / "state.db") as connection:
@@ -59,12 +61,13 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
         "assets/avatar.webp": b"profile avatar",
         "kanban/attachments/task-1/deliverable.pdf": b"default board",
         "kanban/boards/development/attachments/task-2/deliverable.pdf": b"named board",
+        "kanban/boards/_archived/development-12345678-1/attachments/task-3/deliverable.pdf": b"archived board",
         f"seen_images/a1/{image}.img": b"\x89PNG\r\n\x1a\nimage",
         f"seen_images/a1/{image}.json": b"{}",
         "uploads/web-0000000000000000-a.txt": b"attached",
         "attachments/a.txt": b"attachment",
         f"cache/documents/native-inputs/{digest}/a.png": b"main",
-        f"document_cache/native-inputs/{digest}/b.pdf": b"legacy",
+        f"document_cache/native-inputs/{digest}/{legacy_filename}": b"legacy",
     }
     extra = {".env": b"excluded", "cache/documents/temporary.txt": b"excluded",
              "uploads/private.txt": b"excluded", "seen_images/ff/not-an-image.json": b"excluded",
@@ -75,9 +78,9 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     first = migrate_blobs(source, destination)
-    assert (first.copied, first.existing) == (14, 0)
+    assert (first.copied, first.existing) == (15, 0)
     second = migrate_blobs(source, destination)
-    assert (second.copied, second.existing) == (0, 14)
+    assert (second.copied, second.existing) == (0, 15)
     assert {entry.key for entry in destination.list().items} == {
         key.replace("document_cache/native-inputs/", "cache/documents/native-inputs/")
         .replace("hosted-room-attachments/blobs/", "hosted-room-attachments/blobs/profile/") for key in keys

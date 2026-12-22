@@ -63,10 +63,12 @@ class Storage(Protocol):
 
 def _parts(key: str) -> list[str]:
     parts = key.split("/")
-    if (any(c in key for c in ("\\", ":", "\x00"))
-            or any(not part or part in {".", ".."} or part.rstrip(" .") != part for part in parts)):
+    drive_path = len(key) >= 3 and key[0].isascii() and key[0].isalpha() and key[1:3] in {":/", ":\\"}
+    if ("\x00" in key or drive_path or key.startswith("\\") or any(not part for part in parts)
+            or any(part in {".", ".."} for part in key.replace("\\", "/").split("/"))):
         raise ValueError("expected a relative blob key without traversal")
-    if os.name == "nt" and any(Path(part).is_reserved() for part in parts):
+    if os.name == "nt" and ("\\" in key or ":" in key
+            or any(part.rstrip(" .") != part or Path(part).is_reserved() for part in parts)):
         raise ValueError("expected a relative blob key without reserved components")
     return parts
 

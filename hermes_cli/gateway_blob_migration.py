@@ -18,6 +18,7 @@ _OLD_NATIVE_PREFIX = "document_cache/native-inputs/"
 _PICKED_IMAGES = ("cache/images/dashboard_", "image_cache/dashboard_", "cache/images/upload_",
                   "image_cache/upload_", "images/upload_", "images/pdf_p")
 _AVATARS = frozenset({"assets/avatar.png", "assets/avatar.jpg", "assets/avatar.webp"})
+_ARCHIVED_BOARD = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}-[0-9]+(?:-[1-9][0-9]*)?")
 _COPY_CHUNK = 1024 * 1024
 
 
@@ -48,11 +49,12 @@ def _kanban_prefixes(source: Filesystem) -> Iterator[str]:
     if profile_name_for_home(source.root) not in {None, "default"}:
         return
     yield "kanban/attachments/"
-    boards = source.local_path("kanban/boards")
-    if boards.is_dir():
-        for board in sorted(boards.iterdir()):
-            if not board.is_symlink() and PROFILE_ID_RE.fullmatch(board.name) and board.is_dir():
-                yield f"kanban/boards/{board.name}/attachments/"
+    for parent, slug in (("kanban/boards", PROFILE_ID_RE), ("kanban/boards/_archived", _ARCHIVED_BOARD)):
+        directory = source.local_path(parent)
+        if directory.is_dir():
+            for board in sorted(directory.iterdir()):
+                if not board.is_symlink() and slug.fullmatch(board.name) and board.is_dir():
+                    yield f"{parent}/{board.name}/attachments/"
 
 
 def _source_objects(source: Filesystem) -> Iterator[tuple[BlobInfo, str]]:

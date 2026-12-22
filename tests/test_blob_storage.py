@@ -1,3 +1,4 @@
+import os
 from io import BytesIO
 
 import pytest
@@ -32,7 +33,7 @@ def test_unknown_driver(tmp_path):
         create_storage(tmp_path, {"driver": "typo"})
 
 
-@pytest.mark.parametrize("key", ["", "../other", "a/../b", "a//b", "/root", "a/./b", "C:/root", "a\\b", "a\0b"])
+@pytest.mark.parametrize("key", ["", "../other", "a/../b", "a//b", "/root", "a/./b", "C:/root", "a\\..\\b", "a\0b"])
 def test_keys_reject_traversal_and_aliases(tmp_path, key):
     from blob_storage import create_storage
 
@@ -41,6 +42,18 @@ def test_keys_reject_traversal_and_aliases(tmp_path, key):
                       lambda: store.stat(key), lambda: store.delete(key)):
         with pytest.raises(ValueError, match="relative blob key"):
             operation()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="these are distinct Linux and macOS filenames")
+@pytest.mark.parametrize("name", ["12:30.pdf", "version\\notes.txt", "notes.", "notes "])
+def test_filesystem_keeps_legacy_posix_names(tmp_path, name):
+    from blob_storage import create_storage
+
+    store = create_storage(tmp_path)
+    key = f"cache/documents/native-inputs/{name}"
+    store.put(key, b"retained")
+    assert (tmp_path / key).read_bytes() == b"retained"
+    assert [entry.key for entry in store.list("cache/documents/native-inputs/").items] == [key]
 
 
 def test_filesystem_does_not_follow_symlinks(tmp_path):
