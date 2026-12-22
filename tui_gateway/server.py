@@ -190,6 +190,7 @@ _LONG_HANDLERS = frozenset({
     "subscription.resume", "subscription.upgrade", "usage.bars", "session.usage", "billing.step_up",
     "browser.manage", "cli.exec", "complete.path", "complete.slash", "llm.oneshot", "model.options",
     "pet.cells", "pet.gallery", "pet.generate", "pet.hatch", "pet.info", "pet.select", "pet.thumb",
+    "pet.info.meta", "pet.export", "pet.remove", "pet.rename", "pet.generate.status",  # profile storage may be remote
     "image.render", "learning.frames", "plugins.manage", "plugins.catalog.lookup", "reload.mcp", "mcp.servers.test",
     "mcp.servers.oauth.start",
     "process.list", "profiles.configure", "profiles.create", "profiles.describe", "profiles.get_asset",
@@ -1738,7 +1739,8 @@ def _pet_active_selection():
 
 def _pet_gen_root():
     """Profile-scoped staging dir for in-progress generation drafts."""
-    root = get_hermes_home() / "cache" / "pet-gen"
+    from blob_storage import Filesystem
+    root = Filesystem(get_hermes_home()).local_path("cache/pet-gen")
     root.mkdir(parents=True, exist_ok=True)
     return root
 

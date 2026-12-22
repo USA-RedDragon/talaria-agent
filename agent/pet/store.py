@@ -1,9 +1,10 @@
-"""On-disk pet store — install / list / resolve pets.
+"""Profile blob store — install / list / resolve pets.
 
 Pets live under ``get_hermes_home()/pets/<slug>/`` (profile-scoped; NOT petdex's
 ``~/.codex/pets``, which its CLI owns): ``pet.json`` ({id, displayName,
 description, spritesheetPath}) plus ``spritesheet.webp`` (or .png). The active
-pet comes from the caller-supplied ``display.pet.slug`` (no config loader here).
+pet comes from the caller-supplied ``display.pet.slug``. Remote sheets are
+materialized under cache/pet-assets for path-based renderers, never for discovery.
 """
 
 from __future__ import annotations
@@ -15,11 +16,17 @@ import json
 import logging
 import re
 import shutil
+import tempfile
+import threading
 import zipfile
+
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlparse
 
+import blob_storage
+from blob_storage import BlobInfo, Filesystem, Storage
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -62,47 +69,111 @@ def _ensure_dir(path: Path) -> Path:
 
 def pets_dir() -> Path:
     """Return the profile-scoped pets directory (created on demand)."""
-    return _ensure_dir(get_hermes_home() / "pets")
+    return _ensure_dir(Filesystem(get_hermes_home()).local_path("pets"))
 
 
-def _thumb_path(slug: str) -> Path:
-    """Cached thumbnail for *slug* (lives OUTSIDE the pet dir, under ``pets/.thumbs/``)."""
-    return _ensure_dir(pets_dir() / ".thumbs") / f"{slug}.png"
-
-
-def _read_pet_json(directory: Path) -> dict:
-    pet_json = directory / "pet.json"
+def _read_pet_json(storage: Storage, info: BlobInfo) -> dict:
+    source, key = storage, info.key
+    if storage.local_path(key) is None:
+        path = _materialize(storage, info)
+        source = Filesystem(get_hermes_home())
+        key = path.relative_to(source.root).as_posix()
     try:
-        return json.loads(pet_json.read_text(encoding="utf-8-sig")) if pet_json.is_file() else {}
+        with source.get(key) as manifest:
+            return json.load(manifest)
     except (OSError, ValueError) as exc:
-        logger.debug("unreadable pet.json in %s: %s", directory, exc)
+        logger.debug("unreadable manifest %s: %s", key, exc)
         return {}
 
 
-def _write_pet_json(directory: Path, meta: dict) -> None:
-    (directory / "pet.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-
-
-def _resolve_spritesheet(directory: Path, meta: dict) -> Path:
-    """Honor ``spritesheetPath``, else probe conventional names (incl. petdex R2's ``sprite.webp``)."""
-    declared = str(meta.get("spritesheetPath", "") or "").strip()
-    names = ([declared] if declared else []) + ["spritesheet.webp", "spritesheet.png", "sprite.webp", "sprite.png"]
-    return next((directory / n for n in names if (directory / n).is_file()), directory / "spritesheet.webp")  # stable default
+def _write_manifest(storage: Storage, slug: str, meta: dict, *, if_absent: bool = False) -> None:
+    storage.put(f"pets/{slug}/pet.json", json.dumps(meta, indent=2).encode(), "application/json", if_absent=if_absent)
+    with _revision_lock:
+        _revisions.pop(get_hermes_home() / "cache/pet-assets" / slug / "pet.json", None)
 
 
 def _safe_slug(slug: str) -> str:
-    """Normalize a slug to one bare path segment so ``pets_dir()/<slug>`` can never escape the pets directory."""
-    segment = Path(str(slug).strip()).name
-    return "" if segment in ("", ".", "..") else segment
+    """Reject aliases, hidden directories and non-portable path components."""
+    if not slug or slug != slug.strip() or slug.startswith(".") or slug.endswith("."):
+        return ""
+    return "" if any(c in slug for c in "/\\:\x00") else slug
+
+
+def is_pet_asset(key: str) -> bool:
+    """Shared migration and runtime allowlist, including legacy and custom sheets."""
+    parts = key.split("/")
+    return (len(parts) == 3 and parts[0] == "pets" and bool(_safe_slug(parts[1]))
+            and bool(_safe_slug(parts[2])) and (parts[2] == "pet.json" or parts[2].lower().endswith((".png", ".webp"))))
+
+
+def _storage() -> Storage:
+    return blob_storage.storage_for_home(get_hermes_home())
+
+
+def _inventory(storage: Storage, slug: str = "") -> dict[str, dict[str, BlobInfo]]:
+    prefix = f"pets/{slug}/" if slug else "pets/"
+    pets = {}
+    cursor = None
+    while True:
+        page = storage.list(prefix, cursor=cursor)
+        for info in page.items:
+            if info.key.startswith(prefix) and is_pet_asset(info.key):
+                _, owner, name = info.key.split("/")
+                pets.setdefault(owner, {})[name] = info
+        cursor = page.cursor
+        if cursor is None:
+            return pets
+
+
+# The change watcher polls every two seconds. Reuse a materialization only
+# while BOTH the authoritative object revision and local file are unchanged.
+_revisions: dict[Path, tuple[BlobInfo, int]] = {}
+_revision_lock = threading.Lock()
+
+
+def _materialize(storage: Storage, info: BlobInfo) -> Path:
+    path = storage.local_path(info.key)
+    if path is not None:
+        return path
+    cache = Filesystem(get_hermes_home())
+    key = "cache/pet-assets/" + info.key.removeprefix("pets/")
+    path = cache.local_path(key)
+    if info.etag and path.is_file():
+        with _revision_lock:
+            if _revisions.get(path) == (info, path.stat().st_ctime_ns):
+                return path
+    with storage.get(info.key) as source:
+        cache.put(key, source)
+    with _revision_lock:
+        if len(_revisions) >= 512:
+            _revisions.pop(next(iter(_revisions)))
+        _revisions[path] = (info, path.stat().st_ctime_ns)
+    return path
+
+
+def _load(storage: Storage, slug: str, assets: dict[str, BlobInfo]) -> InstalledPet | None:
+    try:
+        meta = _read_pet_json(storage, assets["pet.json"]) if "pet.json" in assets else {}
+        if not isinstance(meta, dict):
+            meta = {}
+        declared = str(meta.get("spritesheetPath") or "").strip()
+        names = (declared, "spritesheet.webp", "spritesheet.png", "sprite.webp", "sprite.png")
+        sheet = next((assets[n] for n in names if n in assets and n != "pet.json"), None)
+        if not sheet:
+            return None
+        path = _materialize(storage, sheet)
+    except FileNotFoundError:
+        return None
+    name, desc, by = (str(meta.get(k, "") or d) for k, d in (("displayName", slug), ("description", ""), ("createdBy", "")))
+    return InstalledPet(slug, name, desc, path.parent, path, by)
 
 
 def load_pet(slug: str) -> InstalledPet | None:
     """Return the :class:`InstalledPet` for *slug*, or ``None`` if absent."""
-    if not (slug := _safe_slug(slug)) or not (directory := pets_dir() / slug).is_dir():
+    if not _safe_slug(slug):
         return None
-    meta = _read_pet_json(directory)
-    name, desc, by = (str(meta.get(k, "") or d) for k, d in (("displayName", slug), ("description", ""), ("createdBy", "")))
-    return InstalledPet(slug, name, desc, directory, _resolve_spritesheet(directory, meta), by)
+    storage = _storage()
+    return _load(storage, slug, _inventory(storage, slug).get(slug, {}))
 
 
 def _usable_pet(slug: str, error: str = "") -> InstalledPet | None:
@@ -116,7 +187,8 @@ def _usable_pet(slug: str, error: str = "") -> InstalledPet | None:
 
 def installed_pets() -> list[InstalledPet]:
     """Return every installed pet (dirs containing a usable spritesheet)."""
-    return [pet for child in sorted(pets_dir().iterdir()) if child.is_dir() and (pet := _usable_pet(child.name))]
+    storage = _storage()
+    return [pet for slug, assets in sorted(_inventory(storage).items()) if (pet := _load(storage, slug, assets)) and pet.exists]
 
 
 def resolve_active_pet(configured_slug: str | None = None) -> InstalledPet | None:
@@ -143,10 +215,7 @@ def install_pet(slug: str, *, force: bool = False, timeout: float = _DOWNLOAD_TI
     if not _is_petdex_host(entry.spritesheet_url):
         raise PetStoreError(f"refusing non-petdex spritesheet host for '{slug}'")
 
-    directory = _ensure_dir(pets_dir() / slug)
     sprite_ext = ".png" if entry.spritesheet_url.lower().split("?")[0].endswith(".png") else ".webp"
-    sprite_path = directory / f"spritesheet{sprite_ext}"
-    _download(entry.spritesheet_url, sprite_path, timeout=timeout)
 
     # Prefer the upstream pet.json; else synthesize one so the layout is self-describing.
     meta: dict = {}
@@ -156,11 +225,14 @@ def install_pet(slug: str, *, force: bool = False, timeout: float = _DOWNLOAD_TI
         except Exception as exc:
             logger.debug("pet.json fetch failed for %s: %s", slug, exc)
     meta = meta or {"id": slug, "displayName": entry.display_name, "description": ""}
-    meta["spritesheetPath"] = sprite_path.name  # key order matters: pet.json is written verbatim
+    meta["spritesheetPath"] = f"spritesheet{sprite_ext}"
     meta.setdefault("id", slug)
     meta.setdefault("displayName", entry.display_name)
-    _write_pet_json(directory, meta)
-    return _usable_pet(slug, f"install of '{slug}' did not produce a spritesheet")
+    with tempfile.TemporaryDirectory(prefix="pet-download-") as staging:
+        sprite_path = Path(staging) / meta["spritesheetPath"]
+        _download(entry.spritesheet_url, sprite_path, timeout=timeout)
+        with sprite_path.open("rb") as sheet:
+            return _publish(slug, sheet, meta)
 
 
 def slugify(name: str) -> str:
@@ -172,7 +244,35 @@ def unique_slug(name: str) -> str:
     """A :func:`slugify` result that doesn't collide with an existing pet dir."""
     base = slugify(name)
     candidates = (base if i == 1 else f"{base}-{i}" for i in itertools.count(1))
-    return next(slug for slug in candidates if not (pets_dir() / slug).exists())
+    storage = _storage()
+    taken = _inventory(storage)
+    return next(slug for slug in candidates if slug not in taken and not (
+        (path := storage.local_path(f"pets/{slug}")) is not None and path.exists()))
+
+
+def _publish(slug: str, sheet: bytes | BinaryIO, meta: dict) -> InstalledPet:
+    storage = _storage()
+    name = meta["spritesheetPath"]
+    key = f"pets/{slug}/pet.json"
+    # A sheet alone is installable (legacy pets); a manifest alone is not.
+    # Publish the sheet last and retain the small old manifest for rollback.
+    try:
+        previous = None
+        with contextlib.suppress(FileNotFoundError), storage.get(key) as source:
+            previous = source.read()
+        _write_manifest(storage, slug, meta, if_absent=previous is None)
+        try:
+            storage.put(f"pets/{slug}/{name}", sheet, "image/png" if name.endswith(".png") else "image/webp")
+        except OSError:
+            if previous is None:
+                storage.delete(key)
+            else:
+                storage.put(key, previous, "application/json")
+            raise
+    except OSError as exc:
+        raise PetStoreError(f"could not install '{slug}': {exc}") from exc
+    _clear_local(storage, slug)
+    return _usable_pet(slug, f"install of '{slug}' did not produce a spritesheet")
 
 
 def register_local_pet(spritesheet, *, slug: str, display_name: str = "", description: str = "") -> InstalledPet:
@@ -181,35 +281,43 @@ def register_local_pet(spritesheet, *, slug: str, display_name: str = "", descri
     Appears in :func:`installed_pets` immediately (no manifest entry needed).
     """
     slug = slugify(slug)
-    directory = _ensure_dir(pets_dir() / slug)
-    sprite_path = directory / "spritesheet.webp"
     try:
         if isinstance(spritesheet, (bytes, bytearray)):
-            sprite_path.write_bytes(bytes(spritesheet))
+            sheet = bytes(spritesheet)
         else:
             from agent.pet.generate.atlas import _load_rgba
 
-            _load_rgba(spritesheet).save(sprite_path, format="WEBP", lossless=True, quality=100, method=6, exact=True)
+            buf = io.BytesIO()
+            _load_rgba(spritesheet).save(buf, format="WEBP", lossless=True, quality=100, method=6, exact=True)
+            sheet = buf.getvalue()
     except Exception as exc:
         raise PetStoreError(f"could not write spritesheet for '{slug}': {exc}") from exc
-    meta = {"id": slug, "displayName": display_name or slug, "description": description or "", "spritesheetPath": sprite_path.name}
-    _write_pet_json(directory, {**meta, "createdBy": "generator"})
-    return _usable_pet(slug, f"register of generated pet '{slug}' did not produce a spritesheet")
+    return _publish(slug, sheet, {"id": slug, "displayName": display_name or slug, "description": description or "",
+                                  "spritesheetPath": "spritesheet.webp", "createdBy": "generator"})
 
 
 def export_pet(slug: str) -> tuple[str, bytes]:
     """Zip an installed pet's folder → ``(filename, bytes)``; dotfiles (thumbs, backups) skipped."""
-    root = pets_dir()
-    directory = root / slug.strip()
-    # Traversal guard: the target must be a direct child of pets_dir.
-    if directory.resolve().parent != root.resolve() or not directory.is_dir():
-        raise PetStoreError(f"pet '{slug}' is not installed")
+    if not _safe_slug(slug):
+        raise PetStoreError("invalid pet slug")
+    storage = _storage()
+    directory = storage.local_path(f"pets/{slug}")
+    if directory is not None:
+        # Local pet bundles may include author-supplied license/readme files.
+        if not directory.is_dir():
+            raise PetStoreError(f"pet '{slug}' is not installed")
+        names = [p.name for p in directory.iterdir()
+                 if not p.name.startswith(".") and not p.is_symlink() and p.is_file()]
+    else:
+        names = list(_inventory(storage, slug).get(slug, {}))
+        if not names:
+            raise PetStoreError(f"pet '{slug}' is not installed")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(directory.iterdir()):
-            if path.is_file() and not path.name.startswith("."):
-                archive.write(path, f"{directory.name}/{path.name}")
-    return f"{directory.name}.zip", buf.getvalue()
+        for name in sorted(names):
+            with storage.get(f"pets/{slug}/{name}") as source, archive.open(f"{slug}/{name}", "w") as target:
+                shutil.copyfileobj(source, target)
+    return f"{slug}.zip", buf.getvalue()
 
 
 def _is_petdex_host(url: str) -> bool:
@@ -228,15 +336,21 @@ def thumbnail_png(slug: str, *, source_url: str = "", timeout: float = 30.0) -> 
     never fetches arbitrary client URLs). Server-side so it rides the authenticated
     gateway as a same-origin data URL, sidestepping CSP/hotlink limits.
     """
-    if not (slug := slug.strip()):
+    if not _safe_slug(slug):
         return None
-    if (cache := _thumb_path(slug)).is_file():
-        with contextlib.suppress(OSError):
-            return cache.read_bytes()
+    local = Filesystem(get_hermes_home())
+    key = f"pets/.thumbs/{slug}.png"
+    pet = _usable_pet(slug)
+    with contextlib.suppress(OSError):
+        if ((pet and local.stat(key).mtime >= pet.spritesheet.stat().st_mtime)
+                or (not pet and source_url and _is_petdex_host(source_url))):
+            with local.get(key) as thumb:
+                return thumb.read()
     sheet_bytes = None
-    if pet := _usable_pet(slug):
+    if pet:
         with contextlib.suppress(OSError):
-            sheet_bytes = pet.spritesheet.read_bytes()
+            with local.get(pet.spritesheet.relative_to(local.root).as_posix()) as source:
+                sheet_bytes = source.read()
     if sheet_bytes is None and source_url and _is_petdex_host(source_url):
         try:
             sheet_bytes = _http_get(source_url, timeout).content
@@ -256,51 +370,103 @@ def thumbnail_png(slug: str, *, source_url: str = "", timeout: float = 30.0) -> 
         logger.debug("thumb crop failed for %s: %s", slug, exc)
         return None
     with contextlib.suppress(OSError):
-        cache.write_bytes(buf.getvalue())
+        local.put(key, buf.getvalue(), "image/png")
     return buf.getvalue()
 
 
-def remove_pet(slug: str) -> bool:
-    """Delete an installed pet directory. Returns True if anything was removed."""
-    slug = _safe_slug(slug)
-    if not slug:
-        return False
-    # Drop the cached thumb too or a later pet reusing this slug shows the stale one.
+def _clear_local(storage: Storage, slug: str) -> None:
+    # Never delete a pre-migration pets/<slug>/ when S3 is authoritative.
+    local = Filesystem(get_hermes_home())
     with contextlib.suppress(OSError):
-        _thumb_path(slug).unlink(missing_ok=True)
-    if not (directory := pets_dir() / slug).is_dir():
+        local.delete(f"pets/.thumbs/{slug}.png")
+    with contextlib.suppress(OSError):
+        if storage.local_path(f"pets/{slug}") is None:
+            shutil.rmtree(local.local_path(f"cache/pet-assets/{slug}"))
+
+
+def _delete_assets(storage: Storage, slug: str, assets: dict[str, BlobInfo]) -> None:
+    # Remove metadata last: a retry can still identify a partially removed pet.
+    for name in sorted(assets, key=lambda name: name == "pet.json"):
+        storage.delete(assets[name].key)
+    _clear_local(storage, slug)
+
+
+def remove_pet(slug: str) -> bool:
+    """Remove a local bundle (including sidecars) or a remote pet's owned objects."""
+    if not _safe_slug(slug):
         return False
-    shutil.rmtree(directory, ignore_errors=True)
-    return not directory.exists()
+    storage = _storage()
+    if (directory := storage.local_path(f"pets/{slug}")) is not None:
+        _clear_local(storage, slug)
+        if not directory.is_dir():
+            return False
+        shutil.rmtree(directory, ignore_errors=True)
+        return not directory.exists()
+    if not (assets := _inventory(storage, slug).get(slug)):
+        return False
+    _delete_assets(storage, slug, assets)
+    return True
 
 
 def rename_pet(slug: str, display_name: str) -> str | None:
-    """Rename a pet's ``displayName`` AND move its dir/thumb to ``slugify(name)`` when that's a free, different slug.
-
-    Generated pets hatch under a provisional slug; naming makes that the identity. Returns the resulting slug, or ``None``.
-    """
-    slug = _safe_slug(slug)
+    """Change the display name and move to its slug unless it is occupied."""
     display_name = (display_name or "").strip()
-    directory = pets_dir() / slug
-    if not slug or not display_name or not (directory / "pet.json").is_file():
+    if not _safe_slug(slug) or not display_name:
         return None
-    meta = _read_pet_json(directory)
-    meta = meta if isinstance(meta, dict) else {}
+    storage = _storage()
+    assets = _inventory(storage, slug).get(slug, {})
+    if "pet.json" not in assets:
+        return None
+    with storage.get(assets["pet.json"].key) as source:
+        meta = json.loads(source.read().decode("utf-8-sig"))
+    if not isinstance(meta, dict):
+        return None
     meta["displayName"] = display_name
-    new_slug = slug
     desired = slugify(display_name)
-    if desired and desired != slug and not (pets_dir() / desired).exists():
-        with contextlib.suppress(OSError):  # keep the provisional slug if the move fails
-            directory.rename(pets_dir() / desired)
-            with contextlib.suppress(OSError):
-                _thumb_path(slug).rename(_thumb_path(desired))
-            directory = pets_dir() / desired
-            new_slug = meta["id"] = desired
+    local = storage.local_path(f"pets/{desired}")
+    if desired == slug or (local is not None and local.exists()) or _inventory(storage, desired):
+        _write_manifest(storage, slug, meta)
+        return slug
+
+    if local is not None:
+        # Preserve the entire filesystem bundle, including nested sidecars.
+        source_dir = storage.local_path(f"pets/{slug}")
+        try:
+            source_dir.rename(local)
+        except OSError:
+            _write_manifest(storage, slug, meta)
+            return slug
+        try:
+            _write_manifest(storage, desired, {**meta, "id": desired})
+        except OSError:
+            local.rename(source_dir)
+            raise
+        with contextlib.suppress(OSError):
+            thumb = storage.local_path(f"pets/.thumbs/{slug}.png")
+            thumb.rename(storage.local_path(f"pets/.thumbs/{desired}.png"))
+        return desired
+
+    # Copy first, manifest last. Never overwrite a competing install or retire
+    # the old identity until all objects are durable at their destination.
+    copied = []
     try:
-        _write_pet_json(directory, meta)
-    except OSError:
-        return None
-    return new_slug
+        for name, info in assets.items():
+            if name == "pet.json":
+                continue
+            key = f"pets/{desired}/{name}"
+            mime = "image/png" if name.lower().endswith(".png") else "image/webp"
+            with storage.get(info.key) as source:
+                storage.put(key, source, mime, if_absent=True)
+                copied.append(key)
+        _write_manifest(storage, desired, {**meta, "id": desired}, if_absent=True)
+    except Exception:
+        for key in copied:
+            with contextlib.suppress(OSError):
+                storage.delete(key)
+        raise
+    _clear_local(storage, desired)
+    _delete_assets(storage, slug, assets)
+    return desired
 
 
 def _http_get(url: str, timeout: float):
@@ -318,8 +484,6 @@ def _http_get(url: str, timeout: float):
 
 def _download(url: str, dest: Path, *, timeout: float) -> None:
     """Stream *url* to *dest* via a ``.part`` temp file so a failed download never leaves a truncated sheet."""
-    import httpx
-
     try:
         from tools.url_safety import create_ssrf_safe_client, is_safe_url
 

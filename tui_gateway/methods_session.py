@@ -179,8 +179,8 @@ def _pet_gen_abort(rid, token: str, code: int, message: str) -> dict:
     return _err(rid, code, message)
 
 
-def _pet_method(name: str, *, fail_open=None, slug: bool = False, scoped: bool = True):
-    """``@method`` (+ ``@_profile_scoped`` unless ``scoped=False``) whose exceptions never break the surface: logged
+def _pet_method(name: str, *, fail_open=None, slug: bool = False):
+    """Profile-scoped ``@method`` whose exceptions never break the surface: logged
     at debug, then ``fail_open`` (payload or ``params -> payload``) or ``_err(5031)``. ``slug``: 3rd arg (4004)."""
     def deco(fn):
         def handler(rid, params: dict) -> dict:
@@ -193,7 +193,7 @@ def _pet_method(name: str, *, fail_open=None, slug: bool = False, scoped: bool =
                 if fail_open is not None:
                     return _ok(rid, fail_open(params) if callable(fail_open) else dict(fail_open))
                 return _err(rid, 5031, f"{name} failed: {exc}")
-        return method(name)(_profile_scoped(handler) if scoped else handler)
+        return method(name)(_profile_scoped(handler))
     return deco
 
 
@@ -1587,7 +1587,7 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"ok": True})
 
 
-@_pet_method("pet.generate.status", scoped=False, fail_open={"available": False, "providers": []})
+@_pet_method("pet.generate.status", fail_open={"available": False, "providers": []})
 def _(rid, params: dict) -> dict:
     """Whether pet generation is possible: a reference-capable image backend is configured."""
     from agent.pet.generate.imagegen import GenerationError, list_sprite_providers, resolve_provider
@@ -1610,7 +1610,7 @@ def _pet_pick_provider(params: dict, *, require_references: bool):
     return resolve_provider(require_references=require_references, prefer=name) if name else None
 
 
-@_pet_method("pet.generate", scoped=False)
+@_pet_method("pet.generate")
 def _(rid, params: dict) -> dict:
     """Candidate base looks for a new pet (draft step; worker pool): ``prompt`` (or a ``referenceImage``
     data URL), ``count`` (≤4), ``style``, ``provider`` → ``{ok, token, drafts:[{index, dataUri}]}``."""
@@ -1626,9 +1626,9 @@ def _(rid, params: dict) -> dict:
     _pet_gen_sweep(root)
     # Token up front so each draft is staged + streamed the moment it lands.
     token = uuid.uuid4().hex[:12]
-    _pet_cancel_arm(token)
     stage = root / token
-    stage.mkdir(parents=True, exist_ok=True)
+    stage.mkdir(mode=0o700)
+    _pet_cancel_arm(token)
     reference_images = None
     if ref_raw:
         try:
@@ -1667,7 +1667,7 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"ok": True, "token": token, "drafts": sorted(out, key=lambda d: d["index"])})
 
 
-@_pet_method("pet.hatch", scoped=False)
+@_pet_method("pet.hatch")
 def _(rid, params: dict) -> dict:
     """Turn a base draft (``token`` + ``index``) into a full pet — installed but NOT active (``pet.select``
     adopts, ``pet.remove`` discards) → ``{ok, slug, displayName, warnings, pet}``."""
@@ -1679,15 +1679,22 @@ def _(rid, params: dict) -> dict:
     from agent.pet import store
     from agent.pet.generate import hatch_pet
     from agent.pet.generate.imagegen import GenerationError
-    base = _pet_gen_root() / token / f"draft-{_int_param(params, 'index', 0)}.png"
-    if not base.is_file():
+    from blob_storage import Filesystem
+    from hermes_constants import get_hermes_home
+    base = None
+    if len(token) == 12 and all(c in "0123456789abcdef" for c in token):
+        key = f"cache/pet-gen/{token}/draft-{_int_param(params, 'index', 0)}.png"
+        try:
+            base = Filesystem(get_hermes_home()).local_path(key)
+        except OSError:
+            pass  # refuse a symlink like any other unavailable draft
+    if base is None or not base.is_file():
         return _err(rid, 4004, "draft expired — generate again")
     try:
         sprite = _pet_pick_provider(params, require_references=True)  # rows always need reference grounding
     except GenerationError as exc:
         return _err(rid, 5031, str(exc))
     _pet_cancel_arm(cancel_token)
-    slug = store.unique_slug(name)
 
     def _on_progress(event: str, detail: str) -> None:
         # Row progress "<state>:<done>:<total>" → "Drawing <state>… (n/total)".
@@ -1697,6 +1704,7 @@ def _(rid, params: dict) -> dict:
             payload = {"event": "row", "state": state, "done": done, "total": total}
         _pet_emit("pet.hatch.progress", payload, "pet.hatch progress")
     try:
+        slug = store.unique_slug(name)
         result = hatch_pet(
             base_image=base, slug=slug, display_name=name, description=str(params.get("description") or ""),
             concept=str(params.get("prompt") or name), style=_str_param(params, "style", "auto"), provider=sprite,

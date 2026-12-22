@@ -14,6 +14,7 @@ import logging
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
@@ -85,13 +86,13 @@ def _harden_transparency(path: Path) -> Path:
 def _run_parallel(fn, items, *, cancelled, on_cancel_log: str) -> Iterator:
     """Fan *fn* over *items* in a pool, yielding results in completion order.
 
-    ``as_completed`` runs on the caller's thread, so result callbacks inherit the
-    request's bound transport (workers don't). Once *cancelled* trips, queued work
+    Each worker inherits a copy of the request's profile scope. Result callbacks
+    run on the caller's thread. Once *cancelled* trips, queued work
     is cancelled and in-flight results dropped.
     """
     workers = max(1, min(len(items), _MAX_PARALLEL_GENERATIONS))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(fn, item) for item in items]
+        futures = [pool.submit(copy_context().run, fn, item) for item in items]
         for fut in as_completed(futures):
             if cancelled():
                 logger.info(on_cancel_log)
