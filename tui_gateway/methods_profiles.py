@@ -13,7 +13,7 @@ from .method_ctx import HandlerRegistry, bind_module
 _registry = HandlerRegistry()
 method = _registry.method
 
-# ext -> mime; iteration order is the on-disk lookup order for assets.
+# ext -> mime; iteration order is the lookup order for existing assets.
 _ASSET_EXTS = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 # ext -> [(start, end, magic bytes)]; format is sniffed, the declared mime is never trusted.
 _ASSET_MAGIC = {"png": [(0, 8, b"\x89PNG\r\n\x1a\n")], "jpg": [(0, 3, b"\xff\xd8\xff")],
@@ -264,8 +264,8 @@ def _profile_ui_meta_fields(row: dict, profile_dir) -> None:
     from tui_gateway.profile_roster_cache import cached_ui_meta_fields
 
     row.update(cached_ui_meta_fields(profile_dir, _read))
-    # Cheap existence flag so rosters skip a get_asset probe per paint.
-    row["has_avatar"] = _try(lambda: any((profile_dir / "assets" / f"avatar.{e}").is_file() for e in _ASSET_EXTS), False)
+    # Keep the existence flag live even when the profile's metadata is cached.
+    row["has_avatar"] = _profile_avatar_exists(profile_dir)
 
 
 @_profile_handler("profiles.list", 5061)
@@ -424,9 +424,10 @@ def _(rid, params: dict) -> dict:
     _name, profile_dir, err = _resolve_profile(rid, params)
     if err is not None:
         return err
-    assets_dir = profile_dir / "assets"
     if is_truthy_value(params.get("clear", False)):
-        return _ok(rid, {"ok": True, "asset": asset, "size": 0, "removed": _unlink_asset_files(assets_dir, asset)})
+        storage = _profile_asset_storage(profile_dir)
+        removed = _delete_profile_asset_variants(storage, asset)
+        return _ok(rid, {"ok": True, "asset": asset, "size": 0, "removed": removed})
     data = str(params.get("data") or "")
     if not data:
         return _err(rid, 4067, "data required (data URL or base64)")
@@ -440,11 +441,9 @@ def _(rid, params: dict) -> dict:
     ext = next((e for e, magic in _ASSET_MAGIC.items() if all(blob[a:b] == m for a, b, m in magic)), None)
     if ext is None:
         return _err(rid, 4070, "unsupported image format (PNG/JPEG/WebP only)")
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    _unlink_asset_files(assets_dir, asset)  # one canonical file per asset
-    tmp = assets_dir / f"{asset}.{ext}.tmp"
-    tmp.write_bytes(blob)
-    tmp.replace(assets_dir / f"{asset}.{ext}")
+    storage = _profile_asset_storage(profile_dir)
+    storage.put(f"assets/{asset}.{ext}", blob, _ASSET_EXTS[ext])
+    _delete_profile_asset_variants(storage, asset, keep=ext)
     return _ok(rid, {"ok": True, "asset": asset, "size": len(blob)})
 
 
@@ -456,12 +455,20 @@ def _(rid, params: dict) -> dict:
     _name, profile_dir, err = _resolve_profile(rid, params)
     if err is not None:
         return err
+    if any(sep in asset for sep in ("/", "\\", ":", "\x00")):
+        return _ok(rid, {"found": False})
+    storage = _profile_asset_storage(profile_dir)
     for ext, mime in _ASSET_EXTS.items():
-        target = profile_dir / "assets" / f"{asset}.{ext}"
-        if target.is_file():
-            blob = target.read_bytes()
-            return _ok(rid, {"found": True, "mime": mime, "size": len(blob),
-                             "data": f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"})
+        key = f"assets/{asset}.{ext}"
+        if not storage.exists(key):
+            continue
+        try:
+            with storage.get(key) as stream:
+                blob = stream.read()
+        except FileNotFoundError:  # cleared between the existence check and the read
+            continue
+        return _ok(rid, {"found": True, "mime": mime, "size": len(blob),
+                         "data": f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"})
     return _ok(rid, {"found": False})
 
 
@@ -707,10 +714,32 @@ def _landed(cfg: dict, path: tuple, key=lambda v: v) -> bool:
     return key(at(read_user_config_raw() or {})) == key(at(cfg))
 
 
-def _unlink_asset_files(assets_dir, asset) -> int:
-    """Delete every ``<asset>.<ext>`` in ``assets_dir``; returns how many existed."""
-    present = [t for t in (assets_dir / f"{asset}.{ext}" for ext in _ASSET_EXTS) if t.is_file()]
-    return len([t.unlink() for t in present])
+def _profile_asset_storage(profile_dir):
+    import blob_storage
+
+    with _hermes_home_scope(profile_dir):
+        return blob_storage.storage_for_home(profile_dir)
+
+
+def _profile_avatar_exists(profile_dir) -> bool:
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    try:
+        storage = _profile_asset_storage(profile_dir)
+        return any(storage.exists(f"assets/avatar.{ext}") for ext in _ASSET_EXTS)
+    except (Exception, ConfigBackendUnavailable):  # optional art must not fail the roster
+        return False
+
+
+def _delete_profile_asset_variants(storage, asset, *, keep=None) -> int:
+    """Delete the other variants; count existing objects, not idempotent deletes."""
+    removed = 0
+    for ext in _ASSET_EXTS:
+        key = f"assets/{asset}.{ext}"
+        if ext != keep and storage.exists(key):
+            storage.delete(key)
+            removed += 1
+    return removed
 
 
 def register(server) -> None:

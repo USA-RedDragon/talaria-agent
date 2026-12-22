@@ -562,8 +562,18 @@ _ASSET_EXTS = ('png', 'jpg', 'webp')
 
 
 def _has_avatar(home):
-    """Cheap existence flag so a roster paint skips a ``get_asset`` probe per profile."""
-    return any((home / 'assets' / f'avatar.{ext}').is_file() for ext in _ASSET_EXTS)
+    """A live existence flag; only probe this row's profile store, never download the avatar."""
+    import blob_storage
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from tui_gateway.launch_profile_policy import profile_config_scope
+
+    try:
+        # Discovered rows can belong to a different profile than the requesting authority.
+        with profile_config_scope(home):
+            storage = blob_storage.storage_for_home(home)
+        return any(storage.exists(f'assets/avatar.{ext}') for ext in _ASSET_EXTS)
+    except (Exception, ConfigBackendUnavailable):  # optional art must not fail the roster
+        return False
 
 
 def _ui_meta_revisions(meta):

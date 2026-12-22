@@ -233,6 +233,33 @@ def _list_profiles(home):
         return asyncio.run(probe())
 
 
+def test_canonical_roster_checks_each_profiles_avatar_store_off_loop(tmp_path, monkeypatch):
+    import threading
+    import blob_storage
+    from tests.test_blob_storage_s3 import Bucket
+
+    home = _roster_home(tmp_path, monkeypatch)
+    writer = home / "profiles" / "writer"
+    (home / ".env").write_text("ROSTER_AVATAR_BUCKET=requesting-profile-bucket\n", encoding="utf-8")
+    (writer / ".env").write_text("ROSTER_AVATAR_BUCKET=writer-bucket\n", encoding="utf-8")
+    (writer / "config.yaml").write_text(
+        "blob_storage:\n  driver: s3\n  s3:\n    bucket: ${ROSTER_AVATAR_BUCKET}\n    prefix: roster\n",
+        encoding="utf-8")
+    bucket = Bucket()
+    bucket.objects["roster/profiles/writer/assets/avatar.jpg"] = b"\xff\xd8\xfffixture"
+    owner_thread = threading.get_ident()
+
+    def client(settings):
+        assert threading.get_ident() != owner_thread
+        assert settings.bucket == "writer-bucket"
+        return bucket
+
+    monkeypatch.setattr(blob_storage, "_new_s3_client", client)
+    rows = {row["name"]: row for row in _list_profiles(home)["result"]["profiles"]}
+    assert {name: row["has_avatar"] for name, row in rows.items()} == {
+        "default": False, "helper": False, "writer": True}
+
+
 def test_profiles_list_carries_each_sibling_profiles_saved_description(tmp_path, monkeypatch):
     """Bot Mode reads every bot's Description from this roster (Edit profile, the avatar prompt,
     role search, Duplicate). A sibling's saved description was blanked, so it looked unsaved."""

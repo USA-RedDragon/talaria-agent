@@ -506,5 +506,5 @@ def storage_for_home(home: Path | str | None = None) -> Storage:
 
     profile_home = Path(home) if home is not None else get_hermes_home()
     assert_named_profile_home_live(profile_home)
-    config = load_user_config_effective(profile_home / "config.yaml", fail_closed=True)
+    config = load_user_config_effective(profile_home / "config.yaml", fail_closed=True, read_only=True)
     return create_storage(profile_home, config.get("blob_storage", {}))
