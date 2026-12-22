@@ -60,6 +60,8 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
         "images/clip_abcd.png": b"clipboard image",
         "cache/images/upload_sample.png": b"file attach image",
         "assets/avatar.webp": b"profile avatar",
+        "pets/teacup/pet.json": b"{\"spritesheetPath\": \"custom.WEBP\"}",
+        "pets/teacup/custom.WEBP": b"pet sprite",
         "kanban/attachments/task-1/deliverable.pdf": b"default board",
         "kanban/boards/development/attachments/task-2/deliverable.pdf": b"named board",
         "kanban/boards/_archived/development-12345678-1/attachments/task-3/deliverable.pdf": b"archived board",
@@ -73,15 +75,17 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
     extra = {".env": b"excluded", "cache/documents/temporary.txt": b"excluded",
              "uploads/private.txt": b"excluded", "seen_images/ff/not-an-image.json": b"excluded",
              "kanban/boards/development/workspaces/repo/application.txt": b"excluded",
-             "kanban/attachments/task-1/nested/arbitrary.txt": b"excluded", "assets/custom.png": b"excluded"}
+             "kanban/attachments/task-1/nested/arbitrary.txt": b"excluded", "assets/custom.png": b"excluded",
+             "pets/.thumbs/teacup.png": b"excluded", "pets/teacup/spritesheet.png.part": b"excluded",
+             "pets/teacup/unrelated/settings.json": b"excluded"}
     for key, data in (keys | extra).items():
         path = source / key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     first = migrate_blobs(source, destination)
-    assert (first.copied, first.existing) == (16, 0)
+    assert (first.copied, first.existing) == (18, 0)
     second = migrate_blobs(source, destination)
-    assert (second.copied, second.existing) == (0, 16)
+    assert (second.copied, second.existing) == (0, 18)
     assert {entry.key for entry in destination.list().items} == {
         key.replace("document_cache/native-inputs/", "cache/documents/native-inputs/")
         .replace("hosted-room-attachments/blobs/", "hosted-room-attachments/blobs/profile/") for key in keys

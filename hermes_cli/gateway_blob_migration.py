@@ -38,6 +38,10 @@ def _eligible(key: str, prefix: str) -> bool:
         return _STAGED.fullmatch(key) is not None
     if prefix == "assets/avatar":
         return key in _AVATARS
+    if prefix == "pets/":
+        from agent.pet.store import is_pet_asset
+
+        return is_pet_asset(key)
     if prefix.startswith("kanban/"):
         return key[len(prefix):].count("/") == 1
     if prefix == "attachments/" or prefix in _PICKED_IMAGES:
@@ -63,7 +67,7 @@ def _source_objects(source: Filesystem) -> Iterator[tuple[BlobInfo, str]]:
     for local, target in legacy_attachment_keys(source.root):
         yield source.stat(local), target
     prefixes = ("seen_images/", "uploads/", "attachments/", _NATIVE_PREFIX, _OLD_NATIVE_PREFIX,
-                *_PICKED_IMAGES, "assets/avatar", *_kanban_prefixes(source))
+                *_PICKED_IMAGES, "assets/avatar", "pets/", *_kanban_prefixes(source))
     for prefix in prefixes:
         cursor = None
         while True:
