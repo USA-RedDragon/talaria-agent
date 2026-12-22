@@ -527,7 +527,7 @@ def own_paths(agent: Any) -> dict[str, bool]:
     """Path -> is a folder, for every path an agent of this chat created exactly (not a device report shared
     with another command): the chat's own paths for the approval review. A path that is gone stays on the list:
     the chat made it, and a later delete of the same name, made again by it or since, is still its own."""
-    data = load(chat_key(agent))
+    data = _snapshot(chat_key(agent))
     return {e["path"]: bool(e.get("dir")) for e in _all_entries(data)
             if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
             and e.get("source") in SOURCES}
@@ -539,23 +539,22 @@ def remember_home(key: str, home: str) -> None:
     if not key or not isinstance(home, str) or not posixpath.isabs(home):
         return
     with _LOCK:
-        data = load(key)
+        data = _snapshot(key)
         if data.get("home") != home:
-            data["home"] = home
-            _save(key, data)
+            _save(key, {**data, "home": home})
 
 
 def device_home(agent: Any) -> str:
     """The home folder of the backend the chat's agents run commands on, as the chat's last command probe or
     leftovers call recorded it; \"\" when none did. The review never runs a command to find it."""
     key = chat_key(agent)
-    home = load(key).get("home") if key else None
+    home = _snapshot(key).get("home") if key else None
     return home if isinstance(home, str) and posixpath.isabs(home) else ""
 
 
 def own_traced(agent: Any) -> set[str]:
     """The chat's own paths that a device's trace proved its agents created (and may be root-owned)."""
-    data = load(chat_key(agent))
+    data = _snapshot(chat_key(agent))
     return {e["path"] for e in _all_entries(data) if isinstance(e, dict) and e.get("source") == "trace"
             and _valid_path(e.get("path")) and e.get("exists", True)}
 

@@ -15,6 +15,24 @@ def _write(key, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def test_command_readers_and_unchanged_home_do_not_clone_the_ledger(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    agent = SimpleNamespace(session_id='chat')
+    _write('chat', _record(tmp_path, 5))
+    data = cp.load('chat')
+    copies = []
+    original = cp.copy.deepcopy
+    monkeypatch.setattr(cp, 'copy', SimpleNamespace(deepcopy=lambda d: copies.append(1) or original(d)))
+    assert cp.device_home(agent) == str(tmp_path)
+    cp.remember_home('chat', str(tmp_path))
+    assert cp.own_traced(agent) == set(cp.own_paths(agent)) == {e['path'] for e in data['entries']}
+    assert not copies
+    cp.remember_home('chat', '/home/other')
+    assert cp.device_home(agent) == '/home/other'
+    assert data['home'] == str(tmp_path)
+
+
 def test_an_unchanged_record_is_parsed_once(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write("chat", _record(tmp_path, 50))
