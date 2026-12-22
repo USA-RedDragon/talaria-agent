@@ -42,3 +42,32 @@ def test_a_saved_record_is_read_again(monkeypatch, tmp_path):
     data["entries"] = data["entries"][:2]
     cp._save("chat", data)
     assert len(cp.load("chat")["entries"]) == 2
+
+
+def test_uncovered_projection_reuses_only_positions(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data = _record(tmp_path, 5)
+    data["entries"][1].update(path=f"{tmp_path}/lane-0/child", by="other")
+    data["entries"][0]["decision"] = {"reason": "original"}
+    _write("chat", data)
+    first = cp.load("chat")["entries"]
+    scans = []
+    real = cp.re.finditer
+
+    def scan(pattern, *args, **kwargs):
+        if pattern == "/":
+            scans.append(1)
+        return real(pattern, *args, **kwargs)
+
+    monkeypatch.setattr(cp.re, "finditer", scan)
+    visible = cp.uncovered_entries(first)
+    assert len(visible) == 4
+    visible[0]["decision"]["reason"] = "private"
+    scans.clear()
+    second = cp.load("chat")["entries"]
+    assert cp.uncovered_entries(second)[0]["decision"]["reason"] == "original"
+    assert not scans
+    second[0]["exists"] = False
+    assert cp.uncovered_entries(second)[0] is second[1]
+    second[0].update(exists=True, path=f"{tmp_path}/moved")
+    assert len(cp.uncovered_entries(second)) == 5

@@ -669,9 +669,14 @@ def settled(e: dict) -> bool:
 def uncovered_entries(entries: list[dict]) -> list[dict]:
     """Existing entries not nested in another existing path, in input order."""
     live = [e for e in entries if isinstance(e, dict) and e.get('exists', True)]
+    paths = tuple(p if isinstance(p := entry.get("path"), str) else None for entry in live)
+    return [live[i] for i in _uncovered_positions(paths)]
+
+
+@functools.lru_cache(maxsize=64)
+def _uncovered_positions(paths: tuple[Optional[str], ...]) -> tuple[int, ...]:
     parents = {}
-    for entry in live:
-        path = entry.get('path')
+    for path in paths:
         if isinstance(path, str):
             parents.setdefault(path.rstrip('/'), set()).add(path)
 
@@ -684,7 +689,7 @@ def uncovered_entries(entries: list[dict]) -> list[dict]:
                 return True
         return False
 
-    return [entry for entry in live if not covered(entry.get('path'))]
+    return tuple(i for i, path in enumerate(paths) if not covered(path))
 
 
 def _covered(e: dict, data: dict) -> bool:
