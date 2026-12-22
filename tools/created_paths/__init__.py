@@ -36,6 +36,8 @@ finishes, and a keep that is a day old is asked about again at the next real fin
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import logging
 import os
@@ -135,12 +137,37 @@ def _file(key: str) -> Path:
     return store_dir() / (_SAFE_KEY.sub("_", key)[:200] + ".json")
 
 
+_LOADED: dict[str, tuple[tuple, dict]] = {}
+_LOADED_LOCK = threading.Lock()
+
+
 def load(key: str) -> dict:
     """The chat's record: ``{"chat", "entries": [...], "tree": {subagent id: parent id}, "names": {subagent id:
     task name}}``."""
     empty = {"chat": key, "entries": [], "tree": {}, "names": {}}
     if not key:
         return empty
+    path = _file(key)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        st = None
+    stamp = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir()) if st is not None else None
+    if stamp is not None:
+        with _LOADED_LOCK:
+            hit = _LOADED.get(key)
+        if hit is not None and hit[0] == stamp:
+            return copy.deepcopy(hit[1])
+    data = _load_uncached(key, empty)
+    if stamp is not None and data is not empty:
+        with _LOADED_LOCK:
+            _LOADED[key] = (stamp, copy.deepcopy(data))
+    return data
+
+
+def _load_uncached(key: str, empty: dict) -> dict:
     try:
         data = json.loads(_file(key).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -172,7 +199,12 @@ def _mount_table() -> str:
         return ""
 
 
-def _mounts(table: str) -> list[tuple[str, str]]:
+@functools.lru_cache(maxsize=4)
+def _mounts(table: str) -> tuple[tuple[str, str], ...]:
+    return tuple(_parse_mounts(table))
+
+
+def _parse_mounts(table: str) -> list[tuple[str, str]]:
     out = []
     for line in table.splitlines():
         parts = line.split()
