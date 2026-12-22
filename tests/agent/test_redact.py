@@ -30,6 +30,37 @@ def test_cli_redaction_skips_impossible_scans(monkeypatch):
     assert redact._redact_cli_secrets(text) == text
 
 
+def test_assignment_redaction_skips_impossible_env_scans(monkeypatch):
+    from agent import redact
+
+    class Unexpected:
+        def sub(self, *args):
+            pytest.fail("unnecessary environment assignment scan")
+
+    monkeypatch.setattr(redact, "_ENV_ASSIGN_RE", Unexpected())
+    monkeypatch.setattr(redact, "_ENV_ASSIGN_LOWER_RE", Unexpected())
+    text = "BUILD_REVISION=1234567890ABCDEF BUILD_MODE=debug\n" * 100
+    assert redact._redact_assignments(text) == text
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "masked"),
+    [
+        ("PASS", "example!9", "***"),
+        ("PW", "example!9", "***"),
+        ("BUILD_KEY", "A3cD5eF8hJ0kM2nP4qR6", "***"),
+        ("app_paſs", "example!9", "***"),
+        ("app_Key", "A3cD5eF8hJ0kM2nP4qR6", "A3cD5e...4qR6"),
+    ],
+)
+def test_assignment_redaction_keeps_env_keyword_coverage(key, value, masked):
+    from agent.redact import _redact_assignments
+
+    text = f"{key}={value}"
+    assert _redact_assignments(text) == f"{key}={masked}"
+    assert _redact_assignments(text, mask_nonreusable=True) == f"{key}=«redacted-secret»"
+
+
 class TestKnownPrefixes:
 
     def test_dotted_sk_and_prefixless_zhipu_keys_fully_masked_on_every_surface(self):
