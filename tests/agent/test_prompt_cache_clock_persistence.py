@@ -45,6 +45,35 @@ def _event(route=_OR, **overrides):
     return CacheEvent(**{**fields, **overrides})
 
 
+def test_touch_snapshot_counts_archived_rows_once_between_commits(tmp_path, monkeypatch):
+    from agent.prompt_cache_lifecycle.warmer import cache_touch_snapshot
+    from tests.fixtures.storage_holder import raw_holder
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = _open(tmp_path)
+    try:
+        seed_session(db, "s1", "cli")
+        seed_messages(db, "s1", {"role": "user", "content": "one"}, {"role": "assistant", "content": "two"})
+        _save(db, "s1", _event())
+        agent = _resumed_agent(db, "s1")
+        holder = raw_holder(db)
+        assert cache_window(agent).confidence == "declared"
+        statements = []
+        with holder._read_ctx() as conn:
+            conn.set_trace_callback(statements.append)
+        try:
+            for _ in range(10):
+                assert cache_touch_snapshot(agent)[0].confidence == "declared"
+        finally:
+            with holder._read_ctx() as conn:
+                conn.set_trace_callback(None)
+        assert not any("COUNT(*) FROM messages" in sql for sql in statements)
+        db.messages.compact("s1", [NewMessage.from_live({"role": "user", "content": "[summary]"})])
+        assert cache_touch_snapshot(agent)[0].reason == "compacted"
+    finally:
+        db.close()
+
+
 def test_resume_restores_the_stored_window(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = _open(tmp_path)

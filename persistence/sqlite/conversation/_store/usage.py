@@ -194,13 +194,13 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
     return {"clock": row[0], "last_assistant_at": row[1], "generation": int(row[2])} if row else {}
 
 
-def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
+def prompt_cache_generation(conn, session_id: str) -> int:
     """Durable context generation of *session_id* for the prompt-cache clock: how many rows a
     compaction, micro-compaction or tool-result prune archived (``active = 0, compacted = 1``).
     Every committed in-place rewrite of what the model sees archives at least one row and none
     is ever un-archived, so it only grows and survives restarts, unlike a compressor's
     in-process ``compression_count``. A rotating compaction moves to a new session id instead."""
-    row = holder._read_one(_ARCHIVED_ROWS_SQL, (session_id,))
+    row = conn.execute(_ARCHIVED_ROWS_SQL, (session_id,)).fetchone()
     return int(row[0]) if row else 0
 
 

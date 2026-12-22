@@ -4,8 +4,6 @@ counters, through the compression and message store functions."""
 from __future__ import annotations
 
 import sqlite3
-import threading
-from collections import OrderedDict
 from typing import Mapping, Optional, Sequence
 
 from persistence import CompressionPublishRefused, Conflict, MessageId, SessionId
@@ -14,6 +12,7 @@ from persistence.conversation.messages import ConversationMessage, NewMessage, R
 from persistence.conversation.sessions import SessionRecord
 
 from .._backend import SQLiteStore, register_repository
+from ._read_cache import SessionReadCache
 from ._store.compression import (
     finalize_orphaned_compression_sessions, get_compression_chain, get_compression_fallback_streak,
     get_compression_ineffective_count, get_compression_lineage, get_compression_overload_streak,
@@ -33,26 +32,13 @@ from .messages import _message_dict, _stamp
 
 __all__ = ["SQLiteLineageRepository"]
 
-_RESUME_TARGET_CACHE_CAP = 512
-
-
-def _resume_read_version(conn: sqlite3.Connection) -> Optional[tuple[int, int]]:
-    """Fence own writes, other connections' commits, and snapshots/rollbacks."""
-    if conn.in_transaction:
-        return None
-    try:
-        return conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
-    except sqlite3.Error:
-        return None
-
 
 class SQLiteLineageRepository:
     """Lineage walks and the compression write side over the bound profile's ``state.db``."""
 
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
-        self._resume_targets: OrderedDict[tuple[sqlite3.Connection, tuple[int, int], SessionId], SessionId] = OrderedDict()
-        self._resume_targets_lock = threading.Lock()
+        self._resume_targets = SessionReadCache[str]()
 
     # ── writes ────────────────────────────────────────────────────────────────
 
@@ -170,21 +156,8 @@ class SQLiteLineageRepository:
         if not session_id:
             return session_id
         with refusals(holder, session_id), holder._read_ctx() as conn:
-            version = _resume_read_version(conn)
-            if version is not None:
-                key = (conn, version, session_id)
-                with self._resume_targets_lock:
-                    if (cached := self._resume_targets.get(key)) is not None:
-                        self._resume_targets.move_to_end(key)
-                        return cached
-            result, complete = resolve_resume_target_on(holder, conn, session_id)
-            target = SessionId(result)
-            if complete and version is not None and _resume_read_version(conn) == version:
-                with self._resume_targets_lock:
-                    self._resume_targets[key] = target
-                    if len(self._resume_targets) > _RESUME_TARGET_CACHE_CAP:
-                        self._resume_targets.popitem(last=False)
-            return target
+            return SessionId(self._resume_targets.read(
+                conn, session_id, lambda: resolve_resume_target_on(holder, conn, session_id)))
 
     def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()
