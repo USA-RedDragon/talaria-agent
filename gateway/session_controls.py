@@ -760,7 +760,7 @@ class AuthorityConnection:
                 await refresh_settled(self.authority, ref.session_id)
             store = authority_persistence(self.authority)
             resolving = time.perf_counter()
-            row = await asyncio.to_thread(store.sessions.get, ref.session_id)
+            row = await asyncio.to_thread(store.sessions.get, ref.session_id, compact=True)
             # Canonical LOCAL compression/reset segments keep the receipt on their logical
             # owner, not on the physical transcript ID the history picker / Desktop supplies
             # after list_sessions projects the tip (#139306).

@@ -142,7 +142,7 @@ def _prepare(authority, session_id, mcp_only=False, adopt_only=False):
     from gateway.session_policy import SURFACES, restore_policy
     from tools.terminal_scope import build_profile_terminal_scope
     store = authority_persistence(authority)
-    generation = store.sessions.get(session_id).runtime_generation
+    generation = store.sessions.get(session_id, compact=True).runtime_generation
     stored = store.bindings.receipt(session_id).policy
     old = restore_policy(stored)
     # A bypass launch never reads the profile; cron, Kanban and room routes are not resumed CLI sessions.

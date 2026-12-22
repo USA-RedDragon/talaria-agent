@@ -65,7 +65,7 @@ def resolve_local_target(authority, actor, sid):
 async def aresolve_local_target(authority, actor, sid):
     """``resolve_local_target`` with its stored reads and the receipt validation off the loop."""
     store = authority_persistence(authority)
-    row = await asyncio.to_thread(store.sessions.get, sid)
+    row = await asyncio.to_thread(store.sessions.get, sid, compact=True)
     if row is None:
         raise AuthorityRefusal('not_found')
     marks = await asyncio.to_thread(store.bindings.binding_marks, row.chat_id or sid,
@@ -191,7 +191,7 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
             or 'follow_profile_config' in json.loads(policy.request_json)):
         return policy
     store = authority_persistence(authority)
-    owner = store.sessions.get(session_id)
+    owner = store.sessions.get(session_id, compact=True)
     if not bot_chat_row(owner):
         # Compression can carry the canonical title to a later segment of the same conversation.
         titled = store.sessions.get_by_title('Bot Chat')

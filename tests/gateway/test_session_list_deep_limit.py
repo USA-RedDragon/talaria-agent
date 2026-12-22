@@ -18,7 +18,7 @@ async def _native(tmp_path, monkeypatch, count):
     from types import SimpleNamespace
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
+    monkeypatch.setattr(run, '_load_gateway_config', lambda config_path=None: {'platform_toolsets': {'cli': []}})
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     db = store.persistence
     for n in range(count):

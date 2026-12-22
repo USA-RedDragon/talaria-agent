@@ -589,7 +589,7 @@ def _classic_cli_fields(authority, ref, live, agent, policy):
         stored_id = store.bindings.receipt(ref.session_id).entry['session_id'] or stored_id
     row = None
     with contextlib.suppress(Exception):
-        row = store.sessions.get(stored_id)
+        row = store.sessions.get(stored_id, compact=True)
     yolo = bool(policy is not None and getattr(policy, 'yolo', False))
     with contextlib.suppress(Exception):
         from tools.approval import is_session_yolo_enabled

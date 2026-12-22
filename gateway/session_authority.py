@@ -240,7 +240,7 @@ class SessionAuthority:
 
     def _has_local_binding(self, sid):
         store = authority_persistence(self)
-        row = store.sessions.get(sid)
+        row = store.sessions.get(sid, compact=True)
         if row is None:
             raise AuthorityRefusal('not_found')
         marks = store.bindings.binding_marks(sid)

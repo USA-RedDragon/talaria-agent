@@ -75,6 +75,24 @@ async def test_concurrent_restore_shares_validation_but_rechecks_after_a_commit(
 
 
 @pytest.mark.asyncio
+async def test_resume_only_flushes_for_the_usage_snapshot(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.gateway.test_session_list_deep_limit import _native
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        flushes = []
+        holder = raw_holder(store.persistence)
+        monkeypatch.setattr(holder, 'flush_for_read', lambda: flushes.append(1))
+        reply = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 'chat0000'}})
+        assert reply['result']['session_id'] == 'chat0000'
+        assert len(flushes) == 1
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monkeypatch):
     from tests.fixtures.storage_holder import raw_holder
     authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
