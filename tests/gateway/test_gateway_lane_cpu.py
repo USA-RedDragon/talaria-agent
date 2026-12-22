@@ -96,7 +96,7 @@ async def test_restart_leaves_workers_for_other_rpcs(tmp_path, monkeypatch):
         nonlocal active, peak
         active += 1
         peak = max(active, peak)
-        if active >= 2:
+        if active >= 3:
             entered.set()
         try:
             await release.wait()
@@ -112,7 +112,7 @@ async def test_restart_leaves_workers_for_other_rpcs(tmp_path, monkeypatch):
         reply = await asyncio.wait_for(client.dispatch({'id': 6, 'method': 'session.list',
                                        'params': {'scope': 'stored', 'picker': True}}), 3)
         assert len(reply['result']['sessions']) == 5
-        assert peak == 2
+        assert peak == 3
     finally:
         release.set()
         for task in tasks:

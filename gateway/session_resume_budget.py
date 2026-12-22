@@ -8,7 +8,7 @@ class _Burst:
     """Charge overlapping work once. Never charge other RPCs while all resumes are parked."""
 
     def __init__(self):
-        self.slots = asyncio.Semaphore(2)
+        self.slots = asyncio.Semaphore(3)
         self.requests = self.active = 0
         self.next_start = time.monotonic()
 
