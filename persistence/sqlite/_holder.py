@@ -806,7 +806,10 @@ class StoreHolder:
                 conn.execute("BEGIN")
             self._snapshot_pins.conn = conn
             try:
-                yield ReadCheck(lambda: conn.in_transaction, pinned=True)
+                from .conversation._store.local import snapshot_lineage_index
+
+                with snapshot_lineage_index(conn):
+                    yield ReadCheck(lambda: conn.in_transaction, pinned=True)
             finally:
                 self._snapshot_pins.conn = None
                 if began and conn.in_transaction:

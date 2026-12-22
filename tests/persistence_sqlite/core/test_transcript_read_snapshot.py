@@ -7,6 +7,7 @@ import threading
 
 import hermes_yaml as yaml
 
+from persistence.conversation.sessions import SessionQuery
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -36,6 +37,33 @@ def test_reads_inside_a_snapshot_see_one_generation(tmp_path):
         assert _count(store) == 2
     finally:
         store.close()
+
+
+def test_a_pinned_snapshot_reuses_the_lineage_index_only_within_its_transaction(tmp_path, monkeypatch):
+    from persistence.sqlite.conversation._store import local
+
+    rebuild = local._versioned_lineage_index
+    scans = []
+
+    def count_scan(holder, conn):
+        scans.append(conn)
+        return rebuild(holder, conn)
+
+    monkeypatch.setattr(local, '_versioned_lineage_index', count_scan)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 's1', 'cli')
+        _append(store, 'user', 'hello')
+        query = SessionQuery(include_children=False)
+        with store.messages.read_snapshot() as check:
+            assert check.pinned
+            assert store.sessions.list_sessions(query)
+            with store.messages.read_snapshot() as nested:
+                assert nested.pinned
+                assert store.sessions.list_sessions(query)
+            assert len(scans) == 1
+        with store.messages.read_snapshot():
+            assert store.sessions.list_sessions(query)
+        assert len(scans) == 2
 
 
 def test_a_delete_journal_store_is_not_pinned_and_any_write_makes_it_inconsistent(tmp_path, monkeypatch):

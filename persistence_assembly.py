@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
+from persistence.authority.runtime import TurnCarryReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
@@ -35,6 +36,7 @@ __all__ = [
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
+    "open_turn_carry_reader",
     "profile_scope",
     "storage_diagnostics",
     "storage_health",
@@ -259,6 +261,13 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
 
     with Persistence(scope, read_only=True, bind=bind, release=release) as handle:
         yield handle
+
+
+def open_turn_carry_reader(home: Path) -> TurnCarryReader:
+    """Read the target's carry metadata without opening the profile store or loading its config."""
+    from persistence.sqlite.authority._runtime import SQLiteTurnCarryReader
+
+    return SQLiteTurnCarryReader(Path(home) / "state.db")
 
 
 def _admin_door(provider: str, stores: Mapping[str, Path], read_only: bool, open_admin: Callable[[Any], Any]) -> Any:

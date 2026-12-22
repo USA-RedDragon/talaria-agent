@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from persistence.conversation.sessions import SESSION_PREVIEW_MAX_CHARS
 from process_identity import persistent_record_pidns_checkable, pid_namespace_id
 from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
 
@@ -19,9 +20,6 @@ from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
 TITLE_SOURCE_DERIVED = "derived"
 TITLE_SOURCE_LLM = "llm"
 TITLE_SOURCE_USER = "user"
-
-
-_PREVIEW_MAX_CHARS = 60
 
 
 def escape_like(text: str) -> str:
@@ -38,7 +36,7 @@ def _shape_preview(raw: Any) -> str:
     text = text.replace("\n", " ").replace("\r", " ")
     described = describe_skill_invocation(text)
     text = described if described is not None else text.split(SKILL_EXCERPT_JOINT)[0]
-    return text[:_PREVIEW_MAX_CHARS] + "..." if len(text) > _PREVIEW_MAX_CHARS else text
+    return text[:SESSION_PREVIEW_MAX_CHARS] + "..." if len(text) > SESSION_PREVIEW_MAX_CHARS else text
 
 
 # 'session_switch' creates no child row today, but pre-marker DBs hold legacy reset children whose parent

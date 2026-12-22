@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import contextmanager
-from typing import Iterator, Optional
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Optional
 
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT, STEERING, WITHDRAWN, admission_fingerprint, retry_input
 from persistence.core.canonical import canonical_json
@@ -20,6 +22,7 @@ from persistence.core.errors import AuthorityRefusal, FenceStale, ProofRejected,
 from session_rules.results import compact_result
 
 from .._holder import StoreHolder
+from .._state.holders import read_only_db_uri
 from ..conversation._errors import refusals
 from ..conversation._store.terminal import (
     ADMISSION_PREFIX, IDENTITY_PREFIX, RESULT_PREFIX, WORKER_PREFIX, encode_result, identity_key, load_result,
@@ -128,14 +131,41 @@ def begin_turn_carry(holder, *, epoch: int, record: dict) -> dict:
     return holder._execute_write(write)
 
 
-def turn_carry_record(holder) -> dict | None:
-    with holder._read_ctx() as conn:
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (CARRY_KEY,)).fetchone()
+def _turn_carry_value(conn: sqlite3.Connection) -> Any:
+    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (CARRY_KEY,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def _parse_turn_carry_record(raw: Any) -> dict | None:
     try:
-        value = json.loads(row[0]) if row is not None else None
+        value = json.loads(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def turn_carry_record(holder) -> dict | None:
+    with holder._read_ctx() as conn:
+        raw = _turn_carry_value(conn)
+    return _parse_turn_carry_record(raw)
+
+
+class SQLiteTurnCarryReader:
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+
+    def carrier_pid(self, *, timeout_s: float) -> int | None:
+        try:
+            if not self._db_path.exists():
+                return None
+            uri = read_only_db_uri(self._db_path)
+            with closing(sqlite3.connect(uri, uri=True, timeout=timeout_s)) as conn:
+                raw = _turn_carry_value(conn)
+        except (OSError, sqlite3.Error):
+            return None
+        record = _parse_turn_carry_record(raw)
+        pid = record.get('pid') if record is not None else None
+        return pid if type(pid) is int else None
 
 
 def end_turn_carry(holder, *, epoch: int) -> bool:

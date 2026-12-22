@@ -183,9 +183,9 @@ _snapshot_index: ContextVar[Optional[dict]] = ContextVar('snapshot_lineage_index
 
 
 @contextmanager
-def snapshot_lineage_index():
+def snapshot_lineage_index(conn):
     """Reuse the lineage index within the caller's read snapshot (every read inside must share it)."""
-    token = _snapshot_index.set({})
+    token = _snapshot_index.set({conn: None})
     try:
         yield
     finally:
@@ -201,9 +201,9 @@ def _cached_local_lineage_index(db, conn):
         with lock:
             cache.pop(conn, None)
         held = _snapshot_index.get()
-        if held is None:
+        if held is None or conn not in held:
             return _versioned_lineage_index(db, conn)
-        if conn not in held:
+        if held[conn] is None:
             held[conn] = _versioned_lineage_index(db, conn)
         return _copy_lineage_index(held[conn])
     version = _lineage_version(conn)

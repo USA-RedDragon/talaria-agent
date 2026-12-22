@@ -188,13 +188,11 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         if audience is not None:
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
-    from persistence.sqlite.conversation._store.local import snapshot_lineage_index
     store = authority_persistence(authority)
     # Taken before the snapshot: equal later only when nothing committed since, so reads kept under it still hold.
     generation = store.sessions.read_generation()
     reads = _CachedReads(store, _read_cache(authority), generation)
-    # The snapshot fixes every receipt, so the page's batches share one local lineage index.
-    with store.messages.read_snapshot() as check, snapshot_lineage_index():
+    with store.messages.read_snapshot() as check:
         page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                             workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
                             audience=audience, session_ids=session_ids, rule=rule, drops=drops)

@@ -42,6 +42,7 @@ __all__ = [
     "RETAG_SOURCE_FROM",
     "RETAG_SOURCE_TO",
     "RUNTIME_LOCK_KEY",
+    "SESSION_PREVIEW_MAX_CHARS",
     "SESSION_ROW_COLUMNS",
     "SKILL_SCAFFOLD_PREFIX",
     "YOLO_KEY",
@@ -132,6 +133,8 @@ BOUNDARY_END_REASONS: frozenset[str] = frozenset(
 
 #: Sources every human session picker leaves out (workers, tool integrations, one-shot runs).
 INTERNAL_LISTING_SOURCES = ("kanban", "tool", "oneshot")
+
+SESSION_PREVIEW_MAX_CHARS = 60
 
 #: Maximum sanitized title length; a longer title is a ``ValueError``.
 MAX_TITLE_LENGTH = 100

@@ -82,6 +82,15 @@ def test_mentions_and_neighbouring_names_pass(tmp_path, source):
     assert _run(tmp_path).returncode == 0
 
 
+def test_session_search_tool_cannot_import_the_backend(tmp_path):
+    _write(tmp_path, {"tools/session_search_tool.py": "from persistence.sqlite._state.common import _PREVIEW_MAX_CHARS\n"})
+
+    result = _run(tmp_path)
+
+    assert result.returncode == 1, result.stdout
+    assert "tools/session_search_tool.py:1" in result.stdout
+
+
 def test_each_offending_line_is_named(tmp_path):
     _write(tmp_path, {
         "evals/a.py": "import os\nfrom persistence.sqlite import _holder\n",

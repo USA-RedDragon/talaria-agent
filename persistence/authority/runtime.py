@@ -56,6 +56,7 @@ __all__ = [
     "SessionRuntimeState",
     "Sidebar",
     "StoredDeferredPick",
+    "TurnCarryReader",
     "Workspace",
     "chat_pick_key",
     "mutation_receipt_key",
@@ -533,6 +534,16 @@ class DeleteFootprint:
 
     targets: tuple[SessionId, ...]
     children: tuple[SessionId, ...]
+
+
+class TurnCarryReader(Protocol):
+    def carrier_pid(self, *, timeout_s: float) -> int | None:
+        """Read the recorded carrier PID without creating, migrating or repairing the store.
+
+        Return None on missing, unreadable, contended (after timeout_s), or unusable metadata.
+        The caller must establish carrier liveness independently.
+        """
+        ...
 
 
 @runtime_checkable
