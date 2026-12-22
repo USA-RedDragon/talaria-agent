@@ -369,6 +369,19 @@ def _dump_subagent_timeout_diagnostic(
 
 # ── Per-run helpers ──────────────────────────────────────────────────────────
 
+class _ActivityWake(threading.Event):
+    def __init__(self, timeout):
+        super().__init__()
+        self.interval = timeout / 2
+        self.last_tick = self.next_wake = 0.0
+
+    def tick(self):
+        self.last_tick = time.monotonic()
+        if self.last_tick >= self.next_wake:
+            self.next_wake = self.last_tick + self.interval
+            self.set()
+
+
 class _Settlement(threading.Event):
     activity = None
 
@@ -1163,24 +1176,28 @@ class _ChildRun:
         child = self.child
         tracked = isinstance(child, ActivityTrackingMixin) and isinstance(settled, _Settlement)
         if tracked:
-            settled.activity = child._delegate_activity_event = threading.Event()
+            settled.activity = child._delegate_activity_event = _ActivityWake(child_timeout)
 
         def sample():
             if tracked:
-                return (getattr(child, "_api_call_count", None), getattr(child, "_current_tool", None),
-                        getattr(child, "_turn_liveness_activity_generation", 0))
+                with child._liveness_activity_lock():
+                    settled.activity.clear()
+                    return (getattr(child, "_api_call_count", None), getattr(child, "_current_tool", None),
+                            settled.activity.last_tick)
             return _child_activity_fingerprint(child)
 
         try:
             previous = sample()
-            while not settled.wait(timeout=child_timeout):
-                if tracked and settled.activity.is_set():
-                    settled.activity.clear()
-                    previous = sample()
-                    continue
+            remaining = child_timeout
+            while not settled.wait(timeout=remaining):
                 current = sample()
                 if current == previous:
                     return
+                remaining = child_timeout
+                if tracked and current[2] != previous[2]:
+                    remaining -= time.monotonic() - current[2]
+                    if remaining <= 0:
+                        return
                 previous = current
         finally:
             if tracked:

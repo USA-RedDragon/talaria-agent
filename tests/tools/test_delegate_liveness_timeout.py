@@ -54,6 +54,27 @@ def test_capped_wait_parks_until_progress_or_settlement():
     assert not getattr(child, "_delegate_activity_event", None)
 
 
+def test_streaming_progress_does_not_wake_the_waiter_per_chunk():
+    from agent.activity_tracking import ActivityTrackingMixin
+    from tools.delegate_tool_child_run import _ChildRun, _Heartbeat
+
+    child = ActivityTrackingMixin()
+    settled = _Heartbeat(child, None, 0).settled
+    wait = settled.wait
+    signals = []
+
+    def streaming(timeout=None):
+        child._touch_activity("receiving stream response")
+        signals.append(child._delegate_activity_event.is_set())
+        if len(signals) == 4:
+            settled.set()
+        return wait(0)
+
+    settled.wait = streaming
+    _ChildRun.wait_liveness_aware(SimpleNamespace(child=child), settled, 60)
+    assert signals == [True, False, False, False]
+
+
 class _SlowButLiveChild:
     """A provider serving multi-minute completions: the runtime outlasts the cap, but progress never stops.
 
