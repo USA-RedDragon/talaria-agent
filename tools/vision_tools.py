@@ -958,7 +958,7 @@ async def vision_analyze_tool(
                 raise ValueError(_too_large_message(image_data_url))
         debug_call_data["image_size_bytes"] = prepared.size_bytes
         # The auxiliary model sees this image, so the card of the call keeps a copy of it too.
-        debug_call_data["_seen_images"] = _seen_image_records(image_data_url)
+        debug_call_data["_seen_images"] = await asyncio.to_thread(_seen_image_records, image_data_url)
         messages = _media_messages(prompt, "image_url", image_data_url)
         logger.info("Processing image with vision model...")
         call_kwargs = _aux_call_kwargs(messages, model, 120.0)
@@ -973,7 +973,7 @@ async def vision_analyze_tool(
                 len(image_data_url) / (1024 * 1024), _RESIZE_TARGET_BYTES / (1024 * 1024))
             image_data_url = await _resize_prepared(prepared, _scale_info)
             messages[0]["content"][1]["image_url"]["url"] = image_data_url
-            debug_call_data["_seen_images"] = _seen_image_records(image_data_url)
+            debug_call_data["_seen_images"] = await asyncio.to_thread(_seen_image_records, image_data_url)
             response = await async_call_llm(**call_kwargs)
         analysis = await _call_vision_llm(
             call_kwargs, "Vision LLM returned empty content, retrying once", response)

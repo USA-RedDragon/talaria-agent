@@ -6,10 +6,11 @@ subagent's. So when a tool result carries image content, ``collect`` stores exac
 content-addressed by sha256, and returns the ids to record in the tool row's ``display_metadata``
 (``seen_images``). ``GET /api/seen-images/<id>`` serves a copy to an authenticated caller.
 
-Layout: ``$HERMES_HOME/seen_images/<id[:2]>/<id>.img`` (the full image), ``<id>.thumb`` (a JPEG of at most
-``THUMB_EDGE`` px and ``THUMB_BYTES``) and ``<id>.json`` (mime, sizes). Copies are kept ``RETENTION_DAYS``
-days after the last write or read (longer than any chat is displayed for) and at most ``MAX_TOTAL_BYTES`` in
-all, oldest first. ``HERMES_SEEN_IMAGES_RETENTION_DAYS`` and ``HERMES_SEEN_IMAGES_MAX_BYTES`` override both.
+Blob keys: ``seen_images/<id[:2]>/<id>.img`` (full image), ``<id>.thumb`` (bounded JPEG) and ``<id>.json``
+(mime, sizes). The default filesystem backend keeps these keys at their original paths under ``$HERMES_HOME``.
+Copies are kept ``RETENTION_DAYS`` after their last write or read (age refreshed at most once per day) and
+at most ``MAX_TOTAL_BYTES`` in all, oldest first. ``HERMES_SEEN_IMAGES_RETENTION_DAYS`` and
+``HERMES_SEEN_IMAGES_MAX_BYTES`` override both.
 """
 
 from __future__ import annotations
@@ -25,12 +26,16 @@ import threading
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from blob_storage import BlobInfo, Storage
 
 logger = logging.getLogger(__name__)
 
 DIR_NAME = "seen_images"
 ID_RE = re.compile(r"[0-9a-f]{64}")
+_KEY_RE = re.compile(rf"{DIR_NAME}/([0-9a-f]{{2}})/({ID_RE.pattern})\.(img|thumb|json)")
 MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_PER_RESULT = 8
@@ -54,15 +59,20 @@ def _env_number(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
-def root() -> Path:
-    from hermes_constants import get_hermes_home
+def _storage() -> Storage:
+    from blob_storage import storage_for_home
 
-    return Path(get_hermes_home()) / DIR_NAME
+    return storage_for_home()
 
 
-def _paths(image_id: str, base: Optional[Path] = None) -> tuple[Path, Path, Path]:
-    d = (base or root()) / image_id[:2]
-    return d / f"{image_id}.img", d / f"{image_id}.thumb", d / f"{image_id}.json"
+def _keys(image_id: str) -> tuple[str, str, str]:
+    stem = f"{DIR_NAME}/{image_id[:2]}/{image_id}"
+    return f"{stem}.img", f"{stem}.thumb", f"{stem}.json"
+
+
+def _read_bytes(storage: Storage, key: str) -> bytes:
+    with storage.get(key) as handle:
+        return handle.read()
 
 
 def _sniff(data: bytes) -> Optional[str]:
@@ -75,15 +85,6 @@ def _sniff(data: bytes) -> Optional[str]:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
-
-
-def _write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
-    os.replace(tmp, path)
 
 
 def _thumb(data: bytes) -> tuple[Optional[bytes], int, int]:
@@ -127,35 +128,39 @@ def store(data: bytes, mime: Optional[str] = None) -> Optional[dict]:
     if kind is None:
         return None
     image_id = hashlib.sha256(data).hexdigest()
-    full, thumb, meta = _paths(image_id)
+    storage = _storage()
+    full, thumb, meta = _keys(image_id)
     record = None
     try:
-        if meta.is_file() and full.is_file():
-            record = json.loads(meta.read_text())
-            _touch(full, thumb, meta)
-    except Exception:
-        record = None
-    if not isinstance(record, dict) or record.get("id") != image_id:
+        raw_record = _read_bytes(storage, meta)
+        record = json.loads(raw_record)
+    except (FileNotFoundError, ValueError):
+        pass
+    if isinstance(record, dict) and record.get("id") == image_id and storage.exists(full):
+        _refresh_metadata(storage, meta, raw_record)
+    else:
         small, width, height = _thumb(data)
         record = {"id": image_id, "mime": kind, "bytes": len(data), "w": width, "h": height,
                   "thumb": small is not None}
-        _write(full, data)
+        storage.put(full, data, content_type=kind)
         if small is not None:
-            _write(thumb, small)
+            storage.put(thumb, small, content_type="image/jpeg")
             record["thumb_bytes"] = len(small)
-        _write(meta, json.dumps(record).encode())
-    _maybe_prune()
+        storage.put(meta, json.dumps(record).encode(), content_type="application/json")
+    _maybe_prune(storage)
     return {k: record[k] for k in ("id", "mime", "bytes", "w", "h", "thumb") if k in record}
 
 
-def _touch(*paths: Path) -> None:
-    now = time.time()
-    for p in paths:
-        try:
-            if now - p.stat().st_mtime > _TOUCH_EVERY_S:
-                os.utime(p, (now, now))
-        except OSError:
-            pass
+def _refresh_metadata(storage: Storage, key: str, data: Optional[bytes] = None) -> None:
+    """Refresh the small retention marker, not the immutable image payloads."""
+    try:
+        if time.time() - storage.stat(key).mtime > _TOUCH_EVERY_S:
+            storage.put(key, _read_bytes(storage, key) if data is None else data,
+                        content_type="application/json")
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        logger.debug("seen_images: retention refresh failed: %s", exc)
 
 
 def _data_url_bytes(url: Any) -> Optional[tuple[bytes, str]]:
@@ -259,21 +264,25 @@ def read(image_id: str, size: str = "full") -> Optional[tuple[str, bytes]]:
     None when the id is not a stored copy."""
     if not isinstance(image_id, str) or not ID_RE.fullmatch(image_id):
         return None
-    full, thumb, meta = _paths(image_id)
+    storage = _storage()
+    full, thumb, meta = _keys(image_id)
     try:
-        if size == "thumb" and thumb.is_file():
-            data = thumb.read_bytes()
-            _touch(full, thumb, meta)
-            return "image/jpeg", data
-        data = full.read_bytes()
-        mime = _sniff(data) or "image/png"
-        _touch(full, thumb, meta)
-        return mime, data
-    except OSError:
+        if size == "thumb":
+            try:
+                data = _read_bytes(storage, thumb)
+            except FileNotFoundError:
+                pass
+            else:
+                _refresh_metadata(storage, meta)
+                return "image/jpeg", data
+        data = _read_bytes(storage, full)
+    except FileNotFoundError:
         return None
+    _refresh_metadata(storage, meta)
+    return _sniff(data) or "image/png", data
 
 
-def _maybe_prune() -> None:
+def _maybe_prune(storage: Storage) -> None:
     global _last_prune
     now = time.time()
     if now - _last_prune < _PRUNE_EVERY_S or not _prune_lock.acquire(blocking=False):
@@ -282,14 +291,14 @@ def _maybe_prune() -> None:
         if now - _last_prune < _PRUNE_EVERY_S:
             return
         _last_prune = now
-        threading.Thread(target=_prune_safely, daemon=True, name="seen-images-prune").start()
+        threading.Thread(target=_prune_safely, args=(storage,), daemon=True, name="seen-images-prune").start()
     finally:
         _prune_lock.release()
 
 
-def _prune_safely() -> None:
+def _prune_safely(storage: Storage) -> None:
     try:
-        prune()
+        _prune(storage)
     except Exception as exc:
         logger.debug("seen_images: prune failed: %s", exc)
 
@@ -297,36 +306,40 @@ def _prune_safely() -> None:
 def prune(now: Optional[float] = None) -> int:
     """Drop copies unused for RETENTION_DAYS, then the oldest until the total fits MAX_TOTAL_BYTES. Returns
     how many images it removed."""
-    base = root()
-    if not base.is_dir():
-        return 0
+    return _prune(_storage(), now)
+
+
+def _prune(storage: Storage, now: Optional[float] = None) -> int:
     now = time.time() if now is None else now
     keep_s = _env_number("HERMES_SEEN_IMAGES_RETENTION_DAYS", RETENTION_DAYS) * 86400
     cap = int(_env_number("HERMES_SEEN_IMAGES_MAX_BYTES", MAX_TOTAL_BYTES))
-    entries: list[tuple[float, int, str]] = []
-    for shard in base.iterdir():
-        if not shard.is_dir():
-            continue
-        for meta in shard.glob("*.json"):
-            image_id = meta.stem
-            if not ID_RE.fullmatch(image_id):
-                continue
-            full, thumb, _ = _paths(image_id)
-            try:
-                age = max(p.stat().st_mtime for p in (meta, full) if p.exists())
-                size = sum(p.stat().st_size for p in (meta, full, thumb) if p.exists())
-            except (OSError, ValueError):
-                continue
-            entries.append((age, size, image_id))
-    removed, total = 0, sum(e[1] for e in entries)
-    for age, size, image_id in sorted(entries):
-        if now - age <= keep_s and total <= cap:
+    by_image: dict[str, dict[str, BlobInfo]] = {}
+    cursor = None
+    while True:
+        page = storage.list(prefix=f"{DIR_NAME}/", cursor=cursor)
+        for obj in page.items:
+            match = _KEY_RE.fullmatch(obj.key)
+            if match:
+                shard, image_id, ext = match.groups()
+                if shard == image_id[:2]:
+                    by_image.setdefault(image_id, {})[ext] = obj
+        cursor = page.cursor
+        if cursor is None:
             break
-        for p in _paths(image_id):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+
+    # The metadata is written last. Ignore unfinished writes and use the most recent
+    # metadata/full-image time, including copies that predate blob storage.
+    entries = [
+        (max(obj.mtime for ext, obj in parts.items() if ext != "thumb"),
+         sum(obj.size for obj in parts.values()), image_id)
+        for image_id, parts in by_image.items() if "json" in parts
+    ]
+    removed, total = 0, sum(size for _, size, _ in entries)
+    for last_used, size, image_id in sorted(entries):
+        if now - last_used <= keep_s and total <= cap:
+            break
+        for key in _keys(image_id):
+            storage.delete(key)
         total -= size
         removed += 1
     return removed
