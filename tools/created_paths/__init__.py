@@ -55,7 +55,6 @@ from tools.created_paths.command_text import command_candidates, resolve, split_
 
 logger = logging.getLogger(__name__)
 
-MAX_ENTRIES = 2000
 MAX_NOTICE_ITEMS = 40
 STALE_KEEP_S = 24 * 3600
 _DECISIONS = ("keep", "hand_over")
@@ -154,14 +153,15 @@ def load(key: str) -> dict:
     data.setdefault("tree", {})
     data.setdefault("names", {})
     data["chat"] = key
-    data["entries"], _ = _proven_entries(data["entries"])
+    _unpack_covered(data)
+    entries, _ = _proven_entries(list(_all_entries(data)))
     home = data.get("home") or ""
     roots = cache_roots(home) if isinstance(home, str) else set()
-    data["entries"] = [e for e in data["entries"] if not _cached_trace(e, roots)]
-    for e in data["entries"]:
-        if isinstance(e, dict) and isinstance(e.get("decision"), dict) and \
-                e["decision"].get("reason") == "the agent finished without deciding":
+    entries = [e for e in entries if not _cached_trace(e, roots)]
+    for e in entries:
+        if isinstance(e.get("decision"), dict) and e["decision"].get("reason") == "the agent finished without deciding":
             del e["decision"]
+    data["entries"] = _compact_entries(entries, _covered_by(data))
     return data
 
 
@@ -283,21 +283,105 @@ def purge_unproven() -> dict:
             if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
                 continue
             counts["chats"] += 1
-            before = json.dumps(raw["entries"], sort_keys=True)
-            raw["entries"], dropped = _proven_entries(raw["entries"])
-            counts["kept"] += len(raw["entries"])
+            _unpack_covered(raw)
+            original = list(_all_entries(raw))
+            before = json.dumps(original, sort_keys=True)
+            entries, dropped = _proven_entries(original)
+            counts["kept"] += len(entries)
             counts["dropped"] += dropped
-            if json.dumps(raw["entries"], sort_keys=True) != before:
+            if json.dumps(entries, sort_keys=True) != before:
                 counts["changed"] += 1
+                raw["entries"] = _compact_entries(entries, _covered_by(raw))
                 _save(f.stem, raw)
     return counts
+
+
+def _unpack_covered(data: dict) -> None:
+    for e in data["entries"]:
+        if not isinstance(e, dict) or "covered" not in e:
+            continue
+        children = e.pop("covered")
+        if not isinstance(children, list) or not _valid_path(e.get("path")):
+            continue
+        prefix = e["path"].rstrip("/") + "/"
+        e["covered"] = [{**child, "path": prefix + p} for child in children if isinstance(child, dict)
+                        and isinstance(p := child.get("path"), str) and p and not posixpath.isabs(p)
+                        and posixpath.normpath(p) == p and p not in (".", "..") and not p.startswith("../")]
+        if e["covered"]:
+            e["exact"] = True
+
+
+def _pack_covered(e: dict) -> dict:
+    """Store relative children; old readers must not recursively delete their parent."""
+    if not (covered := e.get("covered")):
+        return e
+    prefix = len(e["path"].rstrip("/")) + 1
+    return {**e, "exact": False,
+            "covered": [{**child, "path": child["path"][prefix:]} for child in covered]}
+
+
+def _all_entries(data: dict):
+    for entry in data["entries"]:
+        yield entry
+        if isinstance(entry, dict):
+            yield from entry.get("covered", ())
+
+
+def _covered_by(data: dict) -> dict[str, str]:
+    return {child["path"]: parent["path"] for parent in data["entries"] if isinstance(parent, dict)
+            for child in parent.get("covered", ())}
+
+
+def _same_scope(parent: dict, child: dict) -> bool:
+    return (parent.get("dir") is True and parent.get("exact", True) and child.get("exact", True)
+            and all(parent.get(k) == child.get(k) for k in ("by", "decision", "user", "deleted_by", "uid"))
+            and bool(parent.get("sudo")) == bool(child.get("sudo")))
+
+
+def _compact_entries(entries: list[dict], covered_by: dict[str, str]) -> list[dict]:
+    """Fold redundant live rows into proven same-scope directories, retaining their delete provenance."""
+    entries = [{k: v for k, v in e.items() if k != "covered"} if "covered" in e else e for e in entries]
+    live = {p: e for e in entries if e.get("exists", True) and _valid_path(p := e.get("path"))
+            and p == posixpath.normpath(p)}
+    folded: dict[str, str] = {}
+    grouped: dict[str, list[dict]] = {}
+    sizes: dict[str, int] = {}
+    for path in sorted(live, key=len):
+        child = live[path]
+        for parent_path in _ancestors(path):
+            parent = live.get(parent_path)
+            if parent is None:
+                continue
+            if _same_scope(parent, child):
+                root_path = folded.get(parent_path, parent_path)
+                root = live[root_path]
+                folded[path] = root_path
+                grouped.setdefault(root_path, []).append(child)
+                if covered_by.get(path) != root_path:
+                    sizes[root_path] = max(sizes.get(root_path, 0), int(root.get("size") or 0),
+                                           int(child.get("size") or 0))
+            break
+    out = []
+    for e in entries:
+        path = e.get("path")
+        if isinstance(path, str) and e is live.get(path):
+            if path in folded:
+                continue
+            if path in grouped:
+                e = {**e, "covered": grouped[path]}
+                if path in sizes:
+                    e["size"] = sizes[path]
+        out.append(e)
+    return out
 
 
 def _save(key: str, data: dict) -> None:
     path = _file(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    compact = [_pack_covered(e) for e in _compact_entries(list(_all_entries(data)), _covered_by(data))]
+    tmp.write_text(json.dumps({**data, "entries": compact}, ensure_ascii=False, separators=(",", ":")),
+                   encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -324,15 +408,15 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
     added: list[dict] = []
     with _LOCK:
         data = load(key)
-        index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict)}
+        covered_by = _covered_by(data)
+        index = {e.get("path"): e for e in _all_entries(data)}
+        changed = False
         for item in items:
             path = item.get("path") if isinstance(item, dict) else None
             if not _valid_path(path):
                 continue
             path = posixpath.normpath(path)
             if is_pseudo_path(path):
-                continue
-            if any(_within(path, p) for p, e in index.items() if p != path and e.get("exists", True)):
                 continue
             gone = isinstance(item, dict) and item.get("gone") is True
             if gone and path in index:  # made and removed again: a record of the path, live or gone, stands
@@ -354,19 +438,23 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 continue
             old = index.get(path)
             if old is not None and old.get("exists", True):
-                if entry["exact"] and not old.get("exact", True):
-                    old["exact"] = True
-                old["size"] = max(int(old.get("size") or 0), entry["size"])
+                updates = {"exact": entry["exact"] or old.get("exact", True),
+                           "size": max(int(old.get("size") or 0), entry["size"])}
                 if entry["source"] == "trace":
-                    old.update(source="trace", uid=entry["uid"], sudo=entry["sudo"] or old.get("sudo") is True)
+                    updates.update(source="trace", uid=entry["uid"], sudo=entry["sudo"] or old.get("sudo") is True)
+                if any(old.get(k) != v for k, v in updates.items()):
+                    old.update(updates)
+                    changed = True
+                root = index.get(covered_by.get(path))
+                if root is not None and entry["size"] > int(root.get("size") or 0):
+                    covered_by.pop(path)
+                    changed = True
                 continue
-            for p in [p for p in index if _within(p, path) and p != path]:
-                del index[p]
             index[path] = entry
             added.append(entry)
-        if not added and not trace_paths_omitted:
+        if not added and not changed and not trace_paths_omitted:
             return []
-        if by != key:
+        if by != key and (added or trace_paths_omitted):
             data["tree"][by] = _parent_id(agent) or key
             name = task_name(agent)
             if name:
@@ -374,11 +462,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
         if trace_paths_omitted:
             omitted = data.setdefault("trace_paths_omitted", {})
             omitted[by] = omitted.get(by, 0) + trace_paths_omitted
-        entries = list(index.values())
-        if len(entries) > MAX_ENTRIES:
-            entries.sort(key=lambda e: (not e.get("exists", True), -float(e.get("time") or 0)))
-            entries = entries[:MAX_ENTRIES]
-        data["entries"] = entries
+        data["entries"] = _compact_entries(list(index.values()), covered_by)
         _save(key, data)
     return added
 
@@ -407,7 +491,7 @@ def own_paths(agent: Any) -> dict[str, bool]:
     with another command): the chat's own paths for the approval review. A path that is gone stays on the list:
     the chat made it, and a later delete of the same name, made again by it or since, is still its own."""
     data = load(chat_key(agent))
-    return {e["path"]: bool(e.get("dir")) for e in data["entries"]
+    return {e["path"]: bool(e.get("dir")) for e in _all_entries(data)
             if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
             and e.get("source") in SOURCES}
 
@@ -435,7 +519,7 @@ def device_home(agent: Any) -> str:
 def own_traced(agent: Any) -> set[str]:
     """The chat's own paths that a device's trace proved its agents created (and may be root-owned)."""
     data = load(chat_key(agent))
-    return {e["path"] for e in data["entries"] if isinstance(e, dict) and e.get("source") == "trace"
+    return {e["path"] for e in _all_entries(data) if isinstance(e, dict) and e.get("source") == "trace"
             and _valid_path(e.get("path")) and e.get("exists", True)}
 
 
@@ -672,7 +756,8 @@ def _cached_trace(entry: dict, roots: set[str]) -> bool:
 
 
 def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
-    candidates = [e for e in lane_entries(agent, data) if e.get("source") == "trace"
+    me = creator_id(agent)
+    candidates = [e for e in _all_entries(data) if in_lane(data, e, me) and e.get("source") == "trace"
                   and e.get("exists", True) and _valid_path(e.get("path"))]
     if not candidates:
         return data
@@ -694,12 +779,16 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
                if _cached_trace(e, roots) or _cached_trace(e, command_cache_roots(e.get("command") or "", home))}
     if not retired:
         return data
+    def without_retired(record: dict) -> list[dict]:
+        entries = [e for e in _all_entries(record) if (e.get("path"), e.get("time")) not in retired]
+        return _compact_entries(entries, _covered_by(record))
+
     key = chat_key(agent)
     with _LOCK:
         current = load(key)
-        current["entries"] = [e for e in current["entries"] if (e.get("path"), e.get("time")) not in retired]
+        current["entries"] = without_retired(current)
         _save(key, current)
-    return {**data, "entries": [e for e in data["entries"] if (e.get("path"), e.get("time")) not in retired]}
+    return {**data, "entries": without_retired(data)}
 
 
 def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = None) -> list[dict]:
@@ -713,7 +802,9 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
     out = []
-    for e in uncovered_entries(data["entries"]):
+    for e in data["entries"]:
+        if not e.get("exists", True):
+            continue
         if settled(e) and not _revisit(e, data, me, finished, session):
             continue
         chain = lineage(data, str(e.get("by") or ""))
@@ -733,14 +824,15 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
     now = time.time()
     with _LOCK:
         data = load(key)
-        for e in data["entries"]:
-            if e.get("path") in {x["path"] for x in entries}:
+        selected = {x["path"] for x in entries}
+        for e in _all_entries(data):
+            if e.get("path") in selected:
                 hit = found.get(e["path"])
                 e["exists"], e["checked"] = hit is not None, now
                 if hit is not None:
                     e["size"], e["dir"] = hit["size"], hit["dir"]
         _save(key, data)
-        fresh = {e["path"]: e for e in data["entries"]}
+        fresh = {e["path"]: e for e in _all_entries(data)}
     return [fresh[e["path"]] for e in entries if e["path"] in found and e["path"] in fresh]
 
 
@@ -751,8 +843,9 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     if run is None:
         return []
     key, me = chat_key(agent), creator_id(agent)
-    entries = [e for e in lane_entries(agent) if e.get("exists", True) and _valid_path(e.get("path"))
-               and not str(e["path"]).startswith(VOLUME_PREFIX)]
+    data = load(key)
+    entries = [e for e in _all_entries(data) if in_lane(data, e, me) and e.get("exists", True)
+               and _valid_path(e.get("path"))]
     if not entries:
         return []
     found = stat_paths(run, [e["path"] for e in entries])
@@ -764,7 +857,7 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     now, settled_paths = time.time(), []
     with _LOCK:
         data = load(key)
-        for e in data["entries"]:
+        for e in _all_entries(data):
             if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and in_lane(data, e, me):
                 e["exists"], e["checked"] = False, now
                 e.setdefault("deleted_by", me)
@@ -790,9 +883,13 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
     wanted = {posixpath.normpath(expand_home(p, home)) for p in paths if isinstance(p, str) and p}
     directories = {p for p in wanted if _valid_path(p)}
     done, matched = [], set()
+    decision = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
+                "time": time.time(), "session": str(getattr(agent, "session_id", "") or "")}
+    if action == "hand_over":
+        decision["handed_over"] = True
     with _LOCK:
         data = load(key)
-        for e in data["entries"]:
+        for e in _all_entries(data):
             if not (isinstance(e.get("path"), str) and e.get("exists", True) and in_lane(data, e, me)):
                 continue
             path = e["path"]
@@ -801,11 +898,7 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
                 matches.add(path)
             if matches:
                 matched.update(matches)
-                # The same decision again renews it: its time and session are what say it is current.
-                e["decision"] = {"action": "keep", "reason": (reason or "").strip()[:300], "by": me,
-                                 "time": time.time(), "session": str(getattr(agent, "session_id", "") or "")}
-                if action == "hand_over":
-                    e["decision"]["handed_over"] = True
+                e["decision"] = decision.copy()
                 done.append(e["path"])
         unknown = sorted(wanted - matched)
         if done:
@@ -893,7 +986,7 @@ done
 def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str) -> tuple[list[str], set[str]]:
     eligible = {root for root in wanted if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root)}
     bulk = set()
-    for e in data["entries"]:
+    for e in _all_entries(data):
         path = e.get("path")
         if not _valid_path(path):
             continue
@@ -973,8 +1066,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
         data = load(key)
         finished = set(data.get("finished") or [])
         live = _live_below(agent, data, finished) - {me}
-        index = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)}
-        gone = {e.get("path"): e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True) is False
+        index = {e.get("path"): e for e in _all_entries(data) if e.get("exists", True)}
+        gone = {e.get("path"): e for e in _all_entries(data) if isinstance(e, dict) and e.get("exists", True) is False
                 and in_lane(data, e, me)}
         owned: Optional[dict] = None
         planned, bulk = _bulk_plan(wanted, index, data, me, home)
@@ -992,19 +1085,18 @@ def delete(agent: Any, paths: list[str]) -> dict:
             if synthetic:
                 e = {"path": p, "by": me, "dir": True}
             if e is None and _valid_path(p):
-                # Ownership flows down: a path inside a folder of the lane is the lane's, the same rule
-                # ``record`` uses when it skips a new path inside an existing entry as covered.
-                above = [o for q, o in index.items() if isinstance(q, str) and q != p and _within(p, q)
-                         and in_lane(data, o, me)]
-                if above:
-                    e, inside = max(above, key=lambda o: len(o["path"])), True
-                elif owned is None:
-                    owned = _owned_roots(agent, home)
-                if e is None and owned:
-                    from tools.approval_standing import owned_root_of
-                    hit = owned_root_of(p, owned)
-                    if hit:  # a folder the user's own words gave this lane
-                        e, inside = {"path": hit[0], "by": me, "exists": True, "owned_by_user": hit[1]}, True
+                parent = next((index[q] for q in _ancestors(p) if q in index), None)
+                if parent is not None:
+                    if parent.get("dir") is True and in_lane(data, parent, me):
+                        e, inside = parent, True
+                else:
+                    if owned is None:
+                        owned = _owned_roots(agent, home)
+                    if owned:
+                        from tools.approval_standing import owned_root_of
+                        hit = owned_root_of(p, owned)
+                        if hit:
+                            e, inside = {"path": hit[0], "by": me, "exists": True, "owned_by_user": hit[1]}, True
             if e is None or not (inside and e.get("owned_by_user")) and not in_lane(data, e, me):
                 unknown.append(p)
                 refused[p] = NOT_PROVEN
@@ -1028,21 +1120,24 @@ def delete(agent: Any, paths: list[str]) -> dict:
             elif p == home or _within(home, p):
                 why = "it is, or holds, the home folder"
             else:
+                above = [index[q] for q in _ancestors(p) if q in index]
                 held = any(o is not e and o.get("exists", True) and _within(str(o.get("path")), p)
                            and not in_lane(data, o, me) for o in index.values())
                 if held or p in outside_chat:
                     why = "it overlaps a tracked path outside your lane"
-                elif p in bulk:
-                    above = (index[q] for q in _ancestors(p) if q in index)
+                else:
                     for parent in above:
                         parent_chain = _chain(data, parent, me)
                         if me not in parent_chain:
                             why = "it is inside a tracked path outside your lane"
                             break
-                        if parent.get("user") == "keep" or live.intersection(parent_chain[:parent_chain.index(me)]):
-                            why = "a containing directory is kept by the user or used by a running subagent"
+                        if parent.get("user") == "keep":
+                            why = "a containing directory is kept by the user"
                             break
-                    if not why and device_denial is not None:
+                        if live.intersection(parent_chain[:parent_chain.index(me)]):
+                            why = "a subagent that made it still runs in a containing directory"
+                            break
+                    if not why and p in bulk and device_denial is not None:
                         why = device_denial(p)
                 if not why and (e.get("sudo") is True or (e.get("uid") == 0 and backend_uid() != 0)):
                     if p in bulk:
@@ -1192,7 +1287,7 @@ def user_mark(key: str, paths: list[str], *, kept: bool = False, deleted: bool =
     done: list[str] = []
     with _LOCK:
         data = load(key)
-        for e in data["entries"]:
+        for e in _all_entries(data):
             if e.get("path") in wanted and e.get("exists", True):
                 if kept:
                     e["user"] = "keep"
@@ -1397,7 +1492,9 @@ class CommandProbe:
         items = []
         if tops:
             found = stat_paths(self.run, tops) or {}
-            items = [{"path": p, **found[p], "exact": True} for p in tops if p in found]
+            parents = {p for p, entry in found.items() if entry.get("dir")}
+            items = [{"path": p, **found[p], "exact": True} for p in tops
+                     if p in found and parents.isdisjoint(_ancestors(p))]
         items += [{"path": f"docker-volume:{v}", "exact": True} for v in self.volumes]
         return items
 
@@ -1573,7 +1670,7 @@ def _record_volumes(agent: Any, volumes: list[dict], command: str) -> None:
     key = chat_key(agent)
     with _LOCK:
         data = load(key)
-        have = {e.get("path") for e in data["entries"]}
+        have = {e.get("path") for e in _all_entries(data)}
         for v in volumes:
             if v["path"] not in have:
                 data["entries"].append({"path": v["path"], "by": creator_id(agent), "tool": "terminal",
@@ -1690,7 +1787,7 @@ def review_request(chat: str) -> Optional[dict]:
     when the chat has nothing left to review. Every existing item is listed, decided or not: the user asked."""
     from agent.authorship import LEFTOVERS_REVIEW
     data = load(chat)
-    items = [e for e in uncovered_entries(data["entries"]) if e.get("user") != "keep"]
+    items = [e for e in data["entries"] if e.get("exists", True) and e.get("user") != "keep"]
     if not items:
         return None
     items.sort(key=lambda e: -(e.get("size") or 0))
@@ -1894,8 +1991,10 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         if settle_gone(agent):
             data = load(key)
         me, names = creator_id(agent), data.get("names") or {}
+        entries = lane_entries(agent, data)
+        total_size = sum(int(e.get("size") or 0) for e in uncovered_entries(entries))
         rows = []
-        for e in lane_entries(agent, data):
+        for e in entries:
             if not e.get("exists", True):
                 continue
             row = {k: e.get(k) for k in ("path", "by", "tool", "size", "dir", "exists", "decision")}
@@ -1918,7 +2017,7 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
                          "note": f"{i['label']}: delete it to free space; the folder, its source and commits stay"})
         rows.sort(key=lambda r: -(r.get("size") or 0))
         omitted = sum(n for by, n in (data.get("trace_paths_omitted") or {}).items() if in_lane(data, {"by": by}, me))
-        result = {"ok": True, "chat": key, "count": len(rows), "entries": rows[:200]}
+        result = {"ok": True, "chat": key, "count": len(rows), "total_size": total_size, "entries": rows[:200]}
         if omitted:
             result["trace_paths_omitted"] = omitted
         return json.dumps(result, ensure_ascii=False)

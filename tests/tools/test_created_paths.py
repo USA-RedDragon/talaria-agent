@@ -107,13 +107,13 @@ def test_a_device_report_is_no_evidence(home):
     assert cp.own_paths(agent) == {}
 
 
-def test_record_collapses_and_keeps_first_creator(home):
+def test_record_retains_the_first_creator_of_an_overlapping_path(home):
     cp.record(Agent(subagent_id="sa-1"), [{"path": "/w/.cache/a/b"}], "terminal")
-    cp.record(Agent(), [{"path": "/w/.cache/a"}, {"path": "/w/.cache/a/b/c"}, {"path": "/"}], "terminal")
+    cp.record(Agent(), [{"path": "/w/.cache/a", "dir": True}, {"path": "/"}], "terminal")
     paths = {e["path"]: e["by"] for e in cp.load("chat-1")["entries"]}
-    assert paths == {"/w/.cache/a": "chat-1"}
+    assert paths == {"/w/.cache/a": "chat-1", "/w/.cache/a/b": "sa-1"}
     cp.record(Agent(subagent_id="sa-2"), [{"path": "/w/.cache/a"}], "terminal")
-    assert {e["path"]: e["by"] for e in cp.load("chat-1")["entries"]} == {"/w/.cache/a": "chat-1"}
+    assert {e["path"]: e["by"] for e in cp.load("chat-1")["entries"]} == paths
 
 
 def test_write_file_records_the_top_most_new_folder(home, monkeypatch):
