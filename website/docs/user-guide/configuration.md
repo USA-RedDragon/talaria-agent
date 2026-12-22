@@ -177,6 +177,39 @@ processes currently holding the database (`<db> is held by PID <n> (<command>)`)
 so you know what to stop; when the holder scan is partial or unavailable it says
 `cannot prove the database is quiet` instead of giving an all-clear.
 
+## Gateway Blob Storage
+
+Gateway media uses the filesystem by default. With no `blob_storage` section, Hermes keeps the same files under the active profile's `HERMES_HOME`. To keep media across replacement of the gateway's local disk, set the profile's storage driver to `s3`:
+
+```yaml
+blob_storage:
+  driver: s3
+  s3:
+    bucket: hermes-media
+    endpoint: https://minio.example.com
+    region: us-east-1
+    prefix: production/hermes
+    path_style: true
+```
+
+- `blob_storage.driver`: `filesystem` (default) or `s3`. Other names are errors.
+- `blob_storage.s3.bucket`: an existing private bucket. Hermes does not create it.
+- `blob_storage.s3.endpoint`: optional HTTP(S) endpoint for an S3-compatible service. Omit it for AWS's standard endpoint. Use HTTPS outside a trusted private network.
+- `blob_storage.s3.region`: signing region, default `us-east-1`.
+- `blob_storage.s3.prefix`: optional key prefix; use a distinct prefix for each installation. Hermes adds `default/` or `profiles/<name>/` below it. Before enabling S3 for a replacement of a deleted named profile, choose a fresh prefix so it cannot read the former profile's objects.
+- `blob_storage.s3.path_style`: defaults to `true` for a custom endpoint, `false` otherwise.
+
+Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the gateway and migration command's environment, plus `AWS_SESSION_TOKEN` for temporary credentials. Do not put them in `config.yaml`. S3 uses the SDK already shipped in the gateway image; on other installs it is provided by the `bedrock` extra. Grant list access to the namespace and get, put, delete, and multipart upload permissions on its objects. Keep the bucket private: browser and hub clients keep using the authenticated gateway endpoints, not public S3 URLs.
+
+To transfer existing files, stop writes for the source profile and run the following where its old home can still be read. Repeat for each profile that uses S3 (using `-p <profile>` before `gateway`).
+
+```bash
+hermes gateway migrate-blobs --dry-run
+hermes gateway migrate-blobs
+```
+
+The dry run only counts eligible source files and does not contact S3. Applying the migration requires the S3 configuration above. It leaves the source untouched, verifies existing objects byte-for-byte and refuses conflicts instead of overwriting them. Migrated objects get new storage modification times, which refreshes age-based blob retention. The command copies retained media and upload bytes, not database rows, workspace files, or transient adapter caches. Keep the original home until you have separately verified both media and structured-state migration. Preserve the installation's `install_id` separately if already-issued browser upload receipts must remain redeemable after cutover.
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:

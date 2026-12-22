@@ -241,6 +241,10 @@ def build_gateway_parser(
         help="List what would be removed without doing it")
     _flag(gateway_migrate_legacy, "-y", "--yes", dest="yes", help="Skip the confirmation prompt")
 
+    gateway_blob_migration = gateway_subparsers.add_parser(
+        "migrate-blobs", help="Copy this profile's retained media to its configured S3 storage")
+    _flag(gateway_blob_migration, "--dry-run", help="Count eligible local blobs without contacting S3")
+
     gateway_migrate = gateway_subparsers.add_parser(
         "migrate", help="Converge every per-profile gateway onto the ONE host gateway",
         description="Converge this host onto the one-gateway-per-host model: stop and uninstall "

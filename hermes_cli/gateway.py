@@ -5563,10 +5563,16 @@ def _cmd_migrate(args):
     cmd_migrate(args)
 
 
+def _cmd_migrate_blobs(args):
+    from hermes_cli.gateway_blob_migration import cmd_migrate_blobs
+    cmd_migrate_blobs(args)
+
+
 _GATEWAY_SUBCOMMANDS = {
     None: _cmd_run, "run": _cmd_run, "setup": _cmd_setup, "install": _cmd_install,
     "uninstall": _cmd_uninstall, "start": _cmd_start, "stop": _cmd_stop, "restart": _cmd_restart,
     "status": _cmd_status, "list": _cmd_list, "migrate-legacy": _cmd_migrate_legacy, "migrate": _cmd_migrate,
+    "migrate-blobs": _cmd_migrate_blobs,
 }
 
 
