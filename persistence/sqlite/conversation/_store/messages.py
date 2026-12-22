@@ -1516,36 +1516,44 @@ def resolve_resume_session_id(holder: StoreHolder, session_id: str) -> str:
     — the parent ends up with ``message_count = 0`` rows unless messages had already been flushed to it
     before compression. See #15000.
     """
-    from persistence.sqlite.conversation._store.compression import get_compression_tip
     if not session_id:
         return session_id
-    try:
-        session_id = get_compression_tip(holder, session_id) or session_id
-    except Exception:  # health: allow BLE001 S110 -- a failed tip lookup resumes the id given
-        pass
     with holder._read_ctx() as conn:
-        current = session_id
-        seen = {current}
-        best = None  # deepest node with messages
-        for _ in range(32):
-            try:
-                if conn.execute("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (current,)).fetchone() is not None:
-                    best = current
-                child_row = conn.execute(
-                    "SELECT id FROM sessions AS child WHERE child.parent_session_id = ? "
-                    f"  AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
-                    f"  AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
-                    f"  AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
-                    f"  AND NOT {_legacy_reset_child_sql('child', _RESET_END_REASONS_SQL)} "
-                    "  AND COALESCE(child.source, '') != 'tool' "
-                    "ORDER BY child.started_at DESC, child.id DESC LIMIT 1", (current,)).fetchone()
-            except Exception:  # health: allow BLE001 -- a failed lookup resumes the id reached
-                return session_id
-            if child_row is None or not child_row["id"] or child_row["id"] in seen:
-                break
-            current = child_row["id"]
-            seen.add(current)
-        return best if best is not None else session_id
+        return resolve_resume_target_on(holder, conn, session_id)[0]
+
+
+def resolve_resume_target_on(holder: StoreHolder, conn, session_id: str) -> tuple[str, bool]:
+    """Resolve on one connection; return whether every read succeeded."""
+    from persistence.sqlite.conversation._store.compression import _compression_tip_on
+
+    try:
+        session_id = _compression_tip_on(holder, conn, session_id)
+    except Exception:  # health: allow BLE001 -- a failed tip lookup resumes the id given
+        complete = False
+    else:
+        complete = True
+    current = session_id
+    seen = {current}
+    best = None  # deepest node with messages
+    for _ in range(32):
+        try:
+            if conn.execute("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (current,)).fetchone() is not None:
+                best = current
+            child_row = conn.execute(
+                "SELECT id FROM sessions AS child WHERE child.parent_session_id = ? "
+                f"  AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
+                f"  AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
+                f"  AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
+                f"  AND NOT {_legacy_reset_child_sql('child', _RESET_END_REASONS_SQL)} "
+                "  AND COALESCE(child.source, '') != 'tool' "
+                "ORDER BY child.started_at DESC, child.id DESC LIMIT 1", (current,)).fetchone()
+        except Exception:  # health: allow BLE001 -- a failed lookup resumes the id reached
+            return session_id, False
+        if child_row is None or not child_row["id"] or child_row["id"] in seen:
+            break
+        current = child_row["id"]
+        seen.add(current)
+    return (best if best is not None else session_id), complete
 
 
 def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active_clause: str, *, with_session_id: bool,
