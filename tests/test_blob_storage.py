@@ -89,3 +89,15 @@ def test_filesystem_conditional_put_never_replaces_the_winner(tmp_path):
     with pytest.raises(FileExistsError):
         store.put(key, b"replacement", if_absent=True)
     assert (tmp_path / key).read_bytes() == b"original"
+
+
+def test_filesystem_range_validates_size_and_reads_only_available_bytes(tmp_path):
+    from blob_storage import create_storage
+
+    store = create_storage(tmp_path)
+    store.put("sample", b"0123456789")
+    assert store.get_range("sample", offset=7, length=20, size=10) == b"789"
+    with pytest.raises(OSError, match="blob size changed"):
+        store.get_range("sample", offset=7, length=1, size=11)
+    with pytest.raises(ValueError, match="invalid blob range"):
+        store.get_range("sample", offset=-1, length=5, size=10)

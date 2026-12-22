@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
-from io import BytesIO
+from io import BytesIO, RawIOBase
 from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -20,6 +20,10 @@ _DEFAULT_TYPE = "application/octet-stream"
 _CHUNK_SIZE = 1024 * 1024
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _USE_DIR_FD = os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+
+
+class BlobStorageError(OSError):
+    """The configured blob backend could not complete an operation."""
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,8 @@ class Storage(Protocol):
             *, if_absent: bool = False) -> None: ...
 
     def get(self, key: str) -> BinaryIO: ...
+
+    def get_range(self, key: str, *, offset: int, length: int, size: int) -> bytes: ...
 
     def stat(self, key: str) -> BlobInfo: ...
 
@@ -70,6 +76,12 @@ def _check_page(prefix: str, limit: int) -> None:
         _parts(prefix.removesuffix("/"))
     if not 1 <= limit <= 1000:
         raise ValueError("blob page limit must be between 1 and 1000")
+
+
+def _range_length(offset: int, length: int, size: int) -> int:
+    if not 0 <= offset < size or length <= 0:
+        raise ValueError("invalid blob range")
+    return min(length, size - offset)
 
 
 class _Exists:
@@ -155,10 +167,8 @@ class Filesystem(_Exists):
                 if fd is not None:
                     os.fsync(fd)
             finally:
-                try:
+                with suppress(OSError):
                     os.unlink(temp, dir_fd=fd)
-                except FileNotFoundError:
-                    pass
 
     def get(self, key: str) -> BinaryIO:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -171,6 +181,17 @@ class Filesystem(_Exists):
         except BaseException:
             os.close(handle)
             raise
+
+    def get_range(self, key: str, *, offset: int, length: int, size: int) -> bytes:
+        expected = _range_length(offset, length, size)
+        with self.get(key) as stream:
+            if os.fstat(stream.fileno()).st_size != size:
+                raise OSError("blob size changed")
+            stream.seek(offset)
+            data = stream.read(expected)
+        if len(data) != expected:
+            raise OSError("blob size changed")
+        return data
 
     def stat(self, key: str) -> BlobInfo:
         with self._parent(key) as (path, fd):
@@ -289,8 +310,13 @@ def _new_s3_client(settings: _S3Settings):
     secret = os.environ.get("AWS_SECRET_ACCESS_KEY")
     token = os.environ.get("AWS_SESSION_TOKEN")
     if not access or not secret:
-        raise ValueError("S3 blob storage needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment")
-    return _cached_s3_client(settings.endpoint, settings.region, settings.path_style, access, secret, token)
+        raise BlobStorageError("S3 blob storage needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment")
+    try:
+        return _cached_s3_client(settings.endpoint, settings.region, settings.path_style, access, secret, token)
+    except BlobStorageError:
+        raise
+    except Exception as exc:
+        raise BlobStorageError("could not initialize S3 blob storage") from exc
 
 
 @lru_cache(maxsize=8)
@@ -299,7 +325,7 @@ def _cached_s3_client(endpoint, region, path_style, access, secret, token):
         import boto3
         from botocore.config import Config
     except ImportError as exc:
-        raise RuntimeError("S3 blob storage requires boto3 from the existing bedrock extra") from exc
+        raise BlobStorageError("S3 blob storage requires boto3 from the existing bedrock extra") from exc
     return boto3.session.Session().client(
         "s3", endpoint_url=endpoint, region_name=region,
         aws_access_key_id=access, aws_secret_access_key=secret, aws_session_token=token,
@@ -323,6 +349,34 @@ def _part(source: BinaryIO) -> bytes:
 
 def _service_code(exc: Exception) -> str | None:
     return getattr(exc, "response", {}).get("Error", {}).get("Code")
+
+
+class _S3Body(RawIOBase):
+    def __init__(self, body):
+        self._body = body
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed blob stream")
+        try:
+            return self._body.read(None if size < 0 else size)
+        except Exception as exc:
+            raise BlobStorageError("S3 blob stream read failed") from exc
+
+    def readinto(self, buffer) -> int:
+        data = self.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._body.close()
+            finally:
+                super().close()
 
 
 class S3(_Exists):
@@ -355,7 +409,7 @@ class S3(_Exists):
         except Exception as exc:
             if if_absent and _service_code(exc) in {"412", "PreconditionFailed"}:
                 raise FileExistsError(key) from exc
-            raise
+            raise BlobStorageError("S3 blob put failed") from exc
 
     def _multipart(self, target, chunk, source, content_type, condition) -> None:
         upload_id = self._client.create_multipart_upload(**target, ContentType=content_type)["UploadId"]
@@ -373,31 +427,52 @@ class S3(_Exists):
                 self._client.abort_multipart_upload(**target, UploadId=upload_id)
             raise
 
-    def _read(self, method, key: str) -> dict:
+    def _read(self, operation: str, method, key: str, **kwargs) -> dict:
+        target = self._object(key)
         try:
-            return method(**self._object(key))
+            return method(**target, **kwargs)
         except Exception as exc:
             if _service_code(exc) in {"404", "NotFound", "NoSuchKey"}:
                 raise FileNotFoundError(key) from exc
-            raise
+            raise BlobStorageError(f"S3 blob {operation} failed") from exc
 
     def get(self, key: str) -> BinaryIO:
-        return self._read(self._client.get_object, key)["Body"]
+        return _S3Body(self._read("get", self._client.get_object, key)["Body"])
+
+    def get_range(self, key: str, *, offset: int, length: int, size: int) -> bytes:
+        expected = _range_length(offset, length, size)
+        end = offset + expected - 1
+        response = self._read("get range", self._client.get_object, key, Range=f"bytes={offset}-{end}")
+        with _S3Body(response["Body"]) as body:
+            if response.get("ContentRange") != f"bytes {offset}-{end}/{size}":
+                raise OSError("blob size changed or S3 returned the wrong range")
+            data = body.read(expected + 1)
+        if len(data) != expected:
+            raise OSError("blob size changed")
+        return data
 
     @staticmethod
     def _info(key: str, response: Mapping, size_key: str) -> BlobInfo:
         return BlobInfo(key, response[size_key], response["LastModified"].timestamp(), response.get("ETag"))
 
     def stat(self, key: str) -> BlobInfo:
-        return self._info(key, self._read(self._client.head_object, key), "ContentLength")
+        return self._info(key, self._read("stat", self._client.head_object, key), "ContentLength")
 
     def delete(self, key: str) -> None:
-        self._client.delete_object(**self._object(key))
+        target = self._object(key)
+        try:
+            self._client.delete_object(**target)
+        except Exception as exc:
+            raise BlobStorageError("S3 blob delete failed") from exc
 
     def list(self, prefix: str = "", *, cursor: str | None = None, limit: int = 1000) -> BlobPage:
         _check_page(prefix, limit)
         token = {"ContinuationToken": cursor} if cursor is not None else {}
-        page = self._client.list_objects_v2(Bucket=self._bucket, Prefix=self._prefix + prefix, MaxKeys=limit, **token)
+        try:
+            page = self._client.list_objects_v2(Bucket=self._bucket, Prefix=self._prefix + prefix,
+                                                MaxKeys=limit, **token)
+        except Exception as exc:
+            raise BlobStorageError("S3 blob listing failed") from exc
         items = []
         for entry in page.get("Contents", ()):
             key = entry["Key"].removeprefix(self._prefix)

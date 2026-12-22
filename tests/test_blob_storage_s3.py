@@ -27,9 +27,13 @@ class Bucket:
         return {"ContentLength": len(self.objects[Key]), "LastModified": datetime(2000, 1, 1, tzinfo=UTC),
                 "ETag": '"opaque"'}
 
-    def get_object(self, *, Bucket, Key):
+    def get_object(self, *, Bucket, Key, Range=None):
         self.head_object(Bucket=Bucket, Key=Key)
-        return {"Body": BytesIO(self.objects[Key])}
+        data = self.objects[Key]
+        if Range:
+            start, end = map(int, Range.removeprefix("bytes=").split("-"))
+            return {"Body": BytesIO(data[start:end + 1]), "ContentRange": f"bytes {start}-{end}/{len(data)}"}
+        return {"Body": BytesIO(data)}
 
     def delete_object(self, *, Bucket, Key):
         self.objects.pop(Key, None)
@@ -148,5 +152,15 @@ def test_s3_permission_errors_are_not_missing_objects(bucket_driver, monkeypatch
         raise ServiceError("403")
 
     monkeypatch.setattr(bucket, "head_object", denied)
-    with pytest.raises(ServiceError, match="403"):
+    with pytest.raises(OSError, match="S3 blob stat failed") as failure:
         store.exists("uploads/a")
+    assert isinstance(failure.value.__cause__, ServiceError)
+
+
+def test_s3_range_checks_returned_interval_and_full_size(bucket_driver):
+    _, store = bucket_driver
+    key = "attachments/media"
+    store.put(key, b"0123456789")
+    assert store.get_range(key, offset=4, length=3, size=10) == b"456"
+    with pytest.raises(OSError, match="blob size changed"):
+        store.get_range(key, offset=4, length=3, size=11)
