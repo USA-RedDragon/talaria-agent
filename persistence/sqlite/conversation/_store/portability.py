@@ -154,16 +154,19 @@ def cron_run_jobs(holder: StoreHolder, session_ids) -> dict[str, str]:
     rest = [sid for sid in ids if sid not in jobs]
     if not rest:
         return jobs
+    from .session_list import picker_rows
     rows = []
     with holder._read_ctx() as conn:
         for at in range(0, len(rest), 400):
             chunk = rest[at:at + 400]
-            rows += conn.execute(
-                "SELECT target_session_id, request_id, " + _CRON_POLICY_JOB_SQL + " AS policy_job"
-                " FROM session_admissions WHERE principal_id = ?"
-                f" AND target_session_id IN ({','.join('?' * len(chunk))}) ORDER BY seq DESC",
-                (CRON_PRINCIPAL_ID, *chunk)).fetchall()
-    for sid, request_id, policy_job in reversed(rows):  # the first admission (lowest seq) wins
+            rows.extend(picker_rows(conn,
+                "SELECT target_session_id, request_id, CASE WHEN request_id GLOB '*:*:*:*' "
+                "OR instr(request_id, char(0)) THEN " + _CRON_POLICY_JOB_SQL + " END AS policy_job "
+                "FROM session_admissions WHERE principal_id = ? "
+                f"AND target_session_id IN ({','.join('?' * len(chunk))}) ORDER BY seq DESC",
+                (CRON_PRINCIPAL_ID, *chunk), ('target_session_id', 'request_id', 'policy_job')))
+    for row in reversed(rows):
+        sid, request_id, policy_job = row['target_session_id'], row['request_id'], row['policy_job']
         run = cron_run_from_request(request_id)
         if run is None and isinstance(policy_job, str):
             run = cron_run_from_request(request_id, policy_job)

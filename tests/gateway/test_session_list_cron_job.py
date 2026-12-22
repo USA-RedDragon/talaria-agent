@@ -52,13 +52,22 @@ async def test_cron_run_jobs_answers_a_page_in_one_read(tmp_path, monkeypatch):
     store = authority.persistence
     job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')['id']
     runs = [(await admit_fire(authority, job))[0] for _ in range(3)]
+    from contextlib import contextmanager
     holder = raw_holder(store)
     reads = []
+    decoded = []
     original = holder._read_ctx
 
+    @contextmanager
     def counting():
         reads.append(1)
-        return original()
+        with original() as conn:
+            conn.create_function('json_valid', 1, lambda value: decoded.append(value) or 1)
+            try:
+                yield conn
+            finally:
+                conn.create_function('json_valid', 1, None)
     monkeypatch.setattr(holder, '_read_ctx', counting)
     assert store.sessions.cron_run_jobs(runs + ['nope']) == {sid: job for sid in runs}
     assert len(reads) == 1
+    assert not decoded
