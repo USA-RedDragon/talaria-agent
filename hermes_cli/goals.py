@@ -18,10 +18,11 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -1525,20 +1526,47 @@ def _render_background_block(background_processes: Optional[list[dict[str, Any]]
     return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
+def goal_judge_runtime_snapshot(agent: Any) -> dict | None:
+    if agent is None or isinstance(agent, dict):
+        return agent
+    fields = ("provider", "requested_provider", "model", "base_url", "api_key", "api_mode", "auth_mode",
+              "session_id", "profile_overrides")
+    return {field: getattr(agent, field, None) for field in fields}
+
+
+@contextmanager
+def goal_judge_runtime(agent: Any):
+    runtime = goal_judge_runtime_snapshot(agent)
+    if not runtime:
+        yield
+        return
+    from agent.auxiliary_client import scoped_runtime_main
+    from agent.model_profiles import bind_chat
+
+    with bind_chat(runtime), scoped_runtime_main(runtime):
+        yield
+
+
 def _call_goal_judge_llm(call_llm, system_prompt: str, user_prompt: str, timeout: Optional[float]) -> str:
     """Route through call_llm so auxiliary.goal_judge.* config (provider/model, extra_body,
     reasoning_effort, retries) all apply. Returns the raw reply text."""
     # See #35566.
     # Route through call_llm — same #35566 fix as the judge call above.
+    route_info: dict[str, str] = {}
     resp = call_llm(
-        task="goal_judge",
+        task="goal_judge", route_info=route_info,
         messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         temperature=0, max_tokens=_goal_judge_max_tokens(), timeout=timeout,
     )
     try:
-        return resp.choices[0].message.content or ""
-    except Exception:
-        return ""
+        content = resp.choices[0].message.content or ""
+    except (AttributeError, IndexError, TypeError):
+        content = ""
+    if route_info.get("fallback_label") and not content.strip():
+        from agent.auxiliary_unavailable import AuxiliaryClientUnavailable
+
+        raise AuxiliaryClientUnavailable("The primary judge failed and its fallback returned no text")
+    return content
 
 
 def judge_goal(
@@ -1753,10 +1781,7 @@ def _decision(status, should_continue: bool, prompt: Optional[str], verdict: str
             "verdict": verdict, "reason": reason, "message": message}
 
 
-_JUDGE_CONFIG_HINT = (
-    "~/.hermes/config.yaml:\n  auxiliary:\n    goal_judge:\n      provider: {provider}\n      model: {model}\n"
-    "Then /goal resume to continue."
-)
+_JUDGE_SETTINGS = "hub Settings > Profiles > Goal checks"
 
 
 def max_turns_from_config(goals_cfg: Any) -> int:
@@ -2048,6 +2073,7 @@ class GoalManager:
         self._state: Optional[GoalState] = load_goal(session_id)
         # The goal an ``evaluate_after_turn`` is judging; ``_save`` refuses to write it over another goal.
         self._evaluating: Optional[GoalState] = None
+        self._evaluation_guard: Optional[Callable[[], bool]] = None
 
     def refresh(self) -> None:
         """Re-read state from the DB (another writer, e.g. a tool, moved it)."""
@@ -2109,8 +2135,13 @@ class GoalManager:
         if stored is not None and _same_goal(stored, s):
             s.plan, s.overrides = stored.plan, stored.overrides
 
+    def _require_current_evaluation(self) -> None:
+        if self._evaluation_guard is not None and not self._evaluation_guard():
+            raise _GoalSuperseded()
+
     def _save(self) -> Optional[GoalState]:
         self._refresh_shared()
+        self._require_current_evaluation()
         if self._evaluating is not None:
             # Check and write are one conditional statement: a goal replaced or cleared in between is kept.
             if not save_goal_if_current(self.session_id, self._state, self._evaluating):
@@ -2518,6 +2549,7 @@ class GoalManager:
             )
         for gate in state.quality_gates():
             passed, exit_code, tail = run_gate(gate, cwd=gate_cwd)
+            self._require_current_evaluation()
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
             if passed:
@@ -2866,13 +2898,16 @@ class GoalManager:
         logger.info("goal %s: parked on its own running work (%s)", self.session_id, tgt)
         return _decision("active", False, None, "wait", reason or why, f"⏳ Goal parked — waiting on {tgt}: {why}")
 
-    def evaluate_after_turn(self, last_response: str, **kwargs: Any) -> dict[str, Any]:
+    def evaluate_after_turn(self, last_response: str, *, still_current: Optional[Callable[[], bool]] = None,
+                            **kwargs: Any) -> dict[str, Any]:
         """``_evaluate_after_turn``, except that a goal set, replaced or cleared while the gates and the
         judge ran (a ``/goal <text>`` sent mid-turn) is never written over by this old goal's verdict:
         the verdict is dropped and nothing continues."""
         state = self._state
         self._evaluating = state
+        self._evaluation_guard = still_current
         try:
+            self._require_current_evaluation()
             return self._evaluate_after_turn(last_response, **kwargs)
         except _GoalSuperseded:
             self.refresh()
@@ -2880,6 +2915,7 @@ class GoalManager:
                              "the goal changed while the turn ran", "")
         finally:
             self._evaluating = None
+            self._evaluation_guard = None
 
     def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
@@ -2946,11 +2982,13 @@ class GoalManager:
                 return self._budget_pause(state, "gate_failed", gate_decision.get("reason", ""), note=" (a quality gate is still failing)")
             return gate_decision
 
+        self._require_current_evaluation()
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
             style=self.continuation_style(), plan_block=render_goal(state), progress_block=render_progress_block(obs),
         )
+        self._require_current_evaluation()
         state.last_verdict = verdict
         state.last_reason = reason
         # Parse failures reset on any usable reply INCLUDING transport errors, so a flaky network
@@ -3003,17 +3041,15 @@ class GoalManager:
         n_tx, n_parse = state.consecutive_transport_failures, state.consecutive_parse_failures
         if n_tx >= DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES:
             return self._pause_decision(
-                f"judge API unreachable {n_tx} turns in a row (check auxiliary.goal_judge provider/key in config.yaml)",
-                "continue", reason,
-                f"⏸ Goal paused — judge API returned errors ({n_tx} turns). Check the goal_judge provider/key in "
-                + _JUDGE_CONFIG_HINT.format(provider="deepseek", model="deepseek-flash"),
+                f"judge model unreachable {n_tx} turns in a row", "continue", reason,
+                f"⏸ Goal paused — the judge model is unreachable ({n_tx} turns). "
+                f"Check its route in {_JUDGE_SETTINGS}, then run /goal resume.",
             )
         if n_parse >= DEFAULT_MAX_CONSECUTIVE_PARSE_FAILURES:
             return self._pause_decision(
                 f"judge model returned unparseable output {n_parse} turns in a row", "continue", reason,
                 f"⏸ Goal paused — the judge model ({n_parse} turns) isn't returning the required JSON verdict. "
-                "Route the judge to a stricter model in "
-                + _JUDGE_CONFIG_HINT.format(provider="openrouter", model="google/gemini-3-flash-preview"),
+                f"Choose a model that returns JSON in {_JUDGE_SETTINGS}, then run /goal resume.",
             )
 
         parked = self._park_on_own_work(state, background_processes, active_delegations, reason)

@@ -163,6 +163,25 @@ async def automation(connection, ref, params):
         from gateway.run import _profile_runtime_scope
         from gateway.session_commands import _session_workspace
         with _profile_runtime_scope(home), _session_workspace(runner, live.source):
+            if kind == "goal" and call == "evaluate_after_turn":
+                from hermes_cli.goals import goal_judge_runtime
+
+                agent = authority.agent(ref)
+                if agent is None:
+                    from gateway.session_llm_oneshot import _session_runtime
+                    from gateway.session_policy import policy_for_source
+                    from hermes_cli.auth_constants import AuthError
+
+                    try:
+                        runtime = _session_runtime(authority, ref)()
+                    except AuthError:
+                        policy = policy_for_source(runner, live.source)
+                        config, model = policy.effective(authority, secrets=False) if policy else ({}, None)
+                        provider = (config.get("model") or {}).get("provider") or "auto"
+                        runtime = {"provider": provider, "model": model}
+                    agent = {**runtime, "session_id": target} if runtime else None
+                with goal_judge_runtime(agent):
+                    return invoke(runner, kind, target, call, args, kwargs)
             return invoke(runner, kind, target, call, args, kwargs)
     from gateway.session_persistence import authority_persistence
     meta = authority_persistence(authority).state_meta

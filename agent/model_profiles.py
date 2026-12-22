@@ -356,19 +356,18 @@ def route_allowed(provider: Any, chat: Any = None, main_runtime: Optional[Mappin
 
 
 def helper_route(task: str, main_runtime: Optional[Mapping[str, Any]] = None) -> Optional[dict[str, str]]:
-    """The route a fenced chat's helper ``task`` runs on: the setting that resolution names, else the chat's own main
-    route. None when no profile applies (the instance default decides)."""
+    """The profile's route for ``task``, or the chat's main route for goal checks and fenced helpers."""
     chat = chat_route(main_runtime)
     st = settings(chat)
     if st is None:
         return None
     route = (st.get("auxiliary") or {}).get(task)
-    if not (isinstance(route, Mapping) and (route.get("provider") or route.get("base_url"))) and st.get("fence") is not True:
-        return None
     if isinstance(route, Mapping) and (route.get("provider") or route.get("base_url")):
         return {k: str(route[k]).strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")
                 if isinstance(route.get(k), str) and route[k].strip()}
-    return {k: str(chat[k]) for k in ("provider", "model", "base_url", "api_key", "api_mode") if chat.get(k)}
+    if task != "goal_judge" and st.get("fence") is not True:
+        return None
+    return {k: chat[k] for k in ("provider", "model", "base_url", "api_key", "api_mode") if chat.get(k)}
 
 
 def configures_helper(task: str, chat: Any = None) -> bool:

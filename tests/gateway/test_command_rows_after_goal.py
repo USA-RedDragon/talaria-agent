@@ -26,6 +26,7 @@ class JudgingModel(Model):
         length = int(self.headers['Content-Length'])
         raw = self.rfile.read(length)
         if b'strict judge' in raw:
+            self.server.judge_models.append(json.loads(raw)['model'])
             self.server.verdicts += 1
             verdict = 'continue' if self.server.verdicts == 1 else 'done'
             if verdict == 'done':
@@ -53,6 +54,7 @@ def test_commands_after_goal_achieved_are_stored(tmp_path, how):
     work.mkdir()
     peer = ThreadingHTTPServer(('127.0.0.1', 0), JudgingModel)
     peer.requests, peer.judged, peer.verdicts = [], threading.Event(), 0
+    peer.judge_models = []
     peer.blocked, peer.release = threading.Event(), threading.Event()
     thread = threading.Thread(target=peer.serve_forever, daemon=True)
     thread.start()
@@ -61,8 +63,14 @@ def test_commands_after_goal_achieved_are_stored(tmp_path, how):
         'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'gate-model', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False},
-                      'goal_judge': {'provider': 'custom', 'model': 'gate-model', 'base_url': url, 'api_key': 'loopback-only'}},
+                      'goal_judge': {'provider': 'custom', 'model': 'global-judge', 'base_url': url, 'api_key': 'loopback-only'}},
     }))
+    (home / 'model-profiles.json').write_text(json.dumps({'profiles': [{
+        'id': 'test-profile', 'name': 'Test profile', 'match': {'models': ['gate-model']},
+        'settings': {'auxiliary': {'goal_judge': {
+            'provider': 'custom', 'model': 'profile-judge', 'base_url': url, 'api_key': 'loopback-only',
+        }}},
+    }]}))
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
@@ -107,6 +115,7 @@ def test_commands_after_goal_achieved_are_stored(tmp_path, how):
         thread.join(timeout=5)
 
     assert peer.judged.is_set(), out
+    assert peer.judge_models == ['profile-judge', 'profile-judge']
     assert any('Goal achieved' in (c or '') for c in out['achieved_before']), out['raw']
     rows = stored()
     assert rows == ['/goal ship the cache', '/goal clear', '/usage', '/goal status'], (rows, out)

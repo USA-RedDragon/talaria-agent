@@ -4003,6 +4003,8 @@ def _fallback_candidate_ladder(fb_client: Any, fb_kwargs: dict[str, Any], destin
     resp, failure, repairs = yield _LadderStep("attempt", (fb_client, fb_kwargs, destination))
     fb_provider = destination.provider
     if failure is not None and aux_errors.auth_refresh(failure.verdict):
+        if task == "goal_judge" and fb_label.startswith("main-agent("):
+            return None
         fb_provider, retry = _plan_fallback_auth_retry(
             destination, rebuild, async_mode=async_mode, failed_api_key=getattr(fb_client, "api_key", ""))
         if retry is not None:  # re-apply the first attempt's strips; a failure after any strip is after a spent rung
@@ -4179,22 +4181,21 @@ def _main_model_fallback_allowed(task: str | None) -> bool:
     return value is not False
 
 
+def _session_goal_route(task: Optional[str], runtime: Optional[dict[str, Any]]) -> bool:
+    return task == "goal_judge" and bool(runtime and runtime.get("provider") and runtime.get("model"))
+
+
 def _try_main_agent_model_fallback(
     failed_provider: str, task: str | None = None, reason: str = "error",
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
+    *, main_runtime: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
     so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
-    main_provider = (_read_main_provider() or "").strip()
-    main_model = (_read_main_model() or "").strip()
-    if main_provider.lower() == "moa":
-        # MoA virtual provider: fall back to the preset's aggregator (the acting model).
-        _agg_provider, _agg_model = _resolve_moa_aggregator(main_model)
-        if not _agg_provider or not _agg_model:
-            return None, None, ""
-        main_provider, main_model = _agg_provider, _agg_model
-    if not main_provider or not main_model or main_provider.lower() in {"auto", ""}:
+    runtime = _normalize_main_runtime(main_runtime)
+    main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, None)
+    if not main_provider or not main_model or main_provider.lower() in {"auto", "moa"}:
         return None, None, ""
     if task == "vision" and (
             main_provider in _PROVIDERS_WITHOUT_VISION or not _main_model_supports_vision(main_provider, main_model)):
@@ -4203,7 +4204,7 @@ def _try_main_agent_model_fallback(
         logger.info("Auxiliary vision: %s on %s — main agent provider %s accepts no image input, not falling back",
                     reason, failed_provider, main_provider)
         return None, None, ""
-    main_base_url = _custom_health_base_url(main_provider)
+    main_base_url = _custom_health_base_url(main_provider, base_url)
     if _failed_backend_skip(
             failed_provider, failed_model, failed_base_url=failed_base_url,
             failure_scope=failure_scope)(main_provider, main_model, main_base_url):
@@ -4212,12 +4213,20 @@ def _try_main_agent_model_fallback(
         _log_skip_unhealthy(main_provider, task, base_url=main_base_url, model=main_model)
         return None, None, ""
     try:
-        client, resolved_model = resolve_provider_client(provider=main_provider, model=main_model)
+        kwargs = {k: v for k, v in {
+            "explicit_base_url": base_url, "explicit_api_key": api_key, "api_mode": api_mode,
+            "main_runtime": runtime,
+        }.items() if v}
+        client, resolved_model = resolve_provider_client(provider=main_provider, model=main_model, **kwargs)
     except Exception:
         client, resolved_model = None, None
     if client is None:
         return None, None, ""
     label = f"main-agent({main_provider})"
+    if api_mode:
+        with contextlib.suppress(AttributeError, TypeError):
+            client._hermes_fallback_destination = _FallbackDestination(
+                main_provider, str(getattr(client, "base_url", "") or base_url), api_mode, resolved_model or main_model)
     logger.info("Auxiliary %s: %s on %s — falling back to main agent model %s (%s)",
                 task or "call", reason, failed_provider, label, resolved_model or main_model)
     return client, resolved_model or main_model, label
@@ -4910,12 +4919,25 @@ def _resolve_openrouter_branch(req: _ResolveRequest) -> _ResolveResult:
     return _route_client(req, client, _normalize_resolved_model(req.model or default, req.provider))
 
 
+def _bound_oauth_credentials(req: _ResolveRequest) -> Optional[tuple[str, str]]:
+    runtime = _normalize_main_runtime(req.main_runtime)
+    key, url = runtime.get("api_key"), runtime.get("base_url")
+    if (req.provider == runtime.get("provider") and req.model == runtime.get("model")
+            and isinstance(key, str) and key and key == req.explicit_api_key
+            and url and url == req.explicit_base_url):
+        return key, url
+    return None
+
+
 def _resolve_nous_branch(req: _ResolveRequest) -> _ResolveResult:
     """Nous Portal (OAuth)."""
     model = req.model
-    # Vision: caller flag, _PROVIDER_VISION_MODELS override, or a known vision id.
-    client, default = _try_nous(vision=(req.is_vision or model in _PROVIDER_VISION_MODELS.values()
-                                        or (model or "").strip().lower() == "mimo-v2-omni"))
+    if creds := _bound_oauth_credentials(req):
+        client, default = _create_openai_client(api_key=creds[0], base_url=creds[1]), model
+    else:
+        # Vision: caller flag, _PROVIDER_VISION_MODELS override, or a known vision id.
+        client, default = _try_nous(vision=(req.is_vision or model in _PROVIDER_VISION_MODELS.values()
+                                            or (model or "").strip().lower() == "mimo-v2-omni"))
     if client is None:
         logger.warning("resolve_provider_client: nous requested but Nous Portal not configured (run: hermes auth)")
         return None, None
@@ -4939,6 +4961,12 @@ def _resolve_openai_codex_branch(req: _ResolveRequest) -> _ResolveResult:
                        "or auxiliary.<task>.model for per-task aux routing).")
         return None, None
     no_token_msg = "resolve_provider_client: openai-codex requested but no Codex OAuth token found (run: hermes model)"
+    if creds := _bound_oauth_credentials(req):
+        key, url = creds
+        client = _create_openai_client(api_key=key, base_url=url,
+                                       default_headers=_codex_cloudflare_headers(key, base_url=url))
+        final_model = _normalize_resolved_model(model, req.provider)
+        return _route_client(req, client if req.raw_codex else CodexAuxiliaryClient(client, final_model), final_model)
     if req.raw_codex:
         # Raw OpenAI client for callers needing responses.stream() (main agent loop).
         codex_token, base_url = _resolve_codex_credential_and_base(model)
@@ -4955,6 +4983,12 @@ def _resolve_openai_codex_branch(req: _ResolveRequest) -> _ResolveResult:
 def _resolve_xai_oauth_branch(req: _ResolveRequest) -> _ResolveResult:
     """xAI Grok OAuth (device code → Responses API). Without this branch xai-oauth falls to the generic
     oauth_external arm, returns (None, None), and silently re-routes every aux task to the Step-2 fallback."""
+    if creds := _bound_oauth_credentials(req):
+        from tools.xai_http import hermes_xai_default_headers
+
+        client = _create_openai_client(api_key=creds[0], base_url=creds[1],
+                                       default_headers=hermes_xai_default_headers())
+        return _route_client(req, CodexAuxiliaryClient(client, req.model), req.model)
     client, default = _build_xai_oauth_aux_client(req.model)
     return _route_or_warn(req, client, default,
                           "resolve_provider_client: xai-oauth requested but no xAI "
@@ -7320,6 +7354,7 @@ class _ResolvedAuxRoute(NamedTuple):
     final_model: Optional[str]
     resolved_provider: str
     effective_provider: str
+    fallback_label: str = ""
 
 
 def _resolve_call_client(
@@ -7357,6 +7392,17 @@ def _resolve_call_client(
         effective_provider = _effective_provider_for_client(client, resolved_provider)
         if client is None:
             refuse_legacy_fallback(intended_model)
+            if _session_goal_route(task, main_runtime):
+                if _main_model_fallback_allowed(task):
+                    fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+                        resolved_provider, task, reason="judge unavailable", failed_model=intended_model,
+                        failed_base_url=resolved_base_url or "", main_runtime=main_runtime)
+                    if fb_client is not None:
+                        if async_mode:
+                            fb_client, fb_model = _to_async_client(fb_client, fb_model)
+                        fb_provider = _fallback_provider_from_label(fb_label)
+                        return _ResolvedAuxRoute(fb_client, fb_model, fb_provider, fb_provider, fb_label)
+                raise AuxiliaryClientUnavailable("No client available for this session’s goal judge")
             # Explicit provider with no credentials: honor the task fallback_chain before
             # raising (fallback entries may use OAuth / credential-pool auth).
             _explicit = (resolved_provider or "").strip().lower()
@@ -7402,6 +7448,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    fallback_label: str = ""
 
 
 def _prepare_aux_request(
@@ -7427,6 +7474,11 @@ def _prepare_aux_request(
         resolved_provider, resolved_model = _route.get("provider") or "auto", _route.get("model")
         resolved_base_url, resolved_api_key = _route.get("base_url"), _route.get("api_key")
         resolved_api_mode = api_mode or _route.get("api_mode") or None
+    if resolved_provider == "auto" and _session_goal_route(task, main_runtime):
+        resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _main_route_target(
+            main_runtime, None)
+        if resolved_provider == "auto":
+            raise AuxiliaryClientUnavailable("No provider resolved for this session’s goal judge")
     if task == "compression" and (resolved_model or model):
         from agent.conversation_compression import ruled_compression_attempt
         from agent.host_routing.policy import has_host_rule
@@ -7439,12 +7491,15 @@ def _prepare_aux_request(
                 ruled_compression_attempt(mark=True)
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
-    client, final_model, resolved_provider, effective_provider = _resolve_call_client(
+    client, final_model, resolved_provider, effective_provider, fallback_label = _resolve_call_client(
         task, provider=provider, model=model, base_url=base_url, api_key=api_key,
         resolved_provider=resolved_provider, resolved_model=resolved_model,
         resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
         resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
     )
+    primary_model = resolved_model
+    if fallback_label:
+        _, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _main_route_target(main_runtime, None)
     effective_timeout = _effective_aux_timeout(task, timeout)
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
     # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
@@ -7463,6 +7518,8 @@ def _prepare_aux_request(
         )
     _set_relay_auxiliary_route(request_provider, final_model, resolved_api_mode)
     _record_route_info(route_info, _fallback_provider_from_label(request_provider), final_model)
+    if fallback_label and route_info is not None:
+        route_info.update(fallback_label=fallback_label, failed_model=primary_model or "", failure="judge unavailable")
     if async_mode:
         base_info = str(getattr(client, "base_url", "") or "")
     else:
@@ -7487,7 +7544,7 @@ def _prepare_aux_request(
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, fallback_label)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -7871,9 +7928,19 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
-    fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-        task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-        failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+    session_goal = _session_goal_route(task, route.main_runtime)
+    if session_goal:
+        if not _main_model_fallback_allowed(task) or not is_capacity_error:
+            return None
+        fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+            resolved_provider or "auto", task, reason=reason, failed_model=_chain_failed_model,
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
+    else:
+        fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+            task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+    if fb_client is None and session_goal:
+        return None
     if fb_client is None and is_auto:
         fb_client, fb_model, fb_label = _try_main_fallback_chain(
             task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
@@ -7885,7 +7952,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     elif fb_client is None and not explicit_auth_with_task_chain and _main_model_fallback_allowed(task):
         fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
     # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
     # a quota 429), so re-walking the CONFIGURED chains first lands on the next entry, then discovery where the
     # selection policy allows it (#106367). The selectors pass over tried lanes, so an entry whose refresh moved
@@ -7905,6 +7972,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
                 route.route_info.update(failed_model=route.final_model or "", failure=f"{reason}: {first_err}",
                                         fallback_label=fb_label)
             return fb_resp
+        if session_goal:
+            break
         fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
             task_chain_only=explicit_auth_with_task_chain, skip_lanes=tried_lanes)
@@ -7939,12 +8008,17 @@ def _aux_recovery_ladder(
         return resp
     client_is_nous = (resolved_provider == "nous"
                       or base_url_host_matches(base_info, "inference-api.nousresearch.com"))
-    resp, first_err = yield from _ladder_nous_rungs(first_err, route, kwargs, client_is_nous, repairs)
-    if first_err is None:
-        return resp
-    resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
-    if first_err is None:
-        return resp
+    bound_goal = (_session_goal_route(task, main_runtime) and resolved_provider == main_runtime.get("provider")
+                  and final_model == main_runtime.get("model") and resolved_api_key
+                  and resolved_api_key == main_runtime.get("api_key") and resolved_base_url
+                  and resolved_base_url == main_runtime.get("base_url"))
+    if not bound_goal:
+        resp, first_err = yield from _ladder_nous_rungs(first_err, route, kwargs, client_is_nous, repairs)
+        if first_err is None:
+            return resp
+        resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
+        if first_err is None:
+            return resp
     resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
     if resp is not None:
         return resp
@@ -8224,6 +8298,8 @@ def _call_llm_impl(
         return resp
     _raise_host_rule_failure(req, exc, host_ruled)
     failure = _primary_failure(req, exc)
+    if req.fallback_label:
+        raise failure.error
     # Bounded same-provider retry (backoff, auxiliary.transient_retries) for transient blips before fallback:
     # a dropped connection shouldn't abandon a healthy provider (matters for pinned MoA advisors).
     if _should_retry_same_provider(task, failure, ""):
@@ -8383,6 +8459,8 @@ async def _async_call_llm_impl(
         return resp
     _raise_host_rule_failure(req, exc, host_ruled)
     failure = _primary_failure(req, exc)
+    if req.fallback_label:
+        raise failure.error
     # The async Codex adapter wraps the sync stream via to_thread: same TimeoutError here.
     if _should_retry_same_provider(task, failure, " (async)"):
         logger.info("Auxiliary %s (async): transient transport error; retrying "

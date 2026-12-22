@@ -88,6 +88,44 @@ async def test_the_goal_judge_runs_on_the_owner(owner, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resident", [True, False], ids=["resident", "main-auth-failed"])
+async def test_goal_viewer_judge_uses_the_owners_chat_profile(owner, monkeypatch, resident):
+    from agent import auxiliary_client as aux, model_profiles
+    from gateway import session_llm_oneshot
+    from hermes_cli.auth_constants import AuthError
+
+    if resident:
+        monkeypatch.setattr(owner.authority.runner, '_cached_agent_for', lambda route: SimpleNamespace(
+            provider='openrouter', model='deepseek/main', session_id=owner.target,
+        ))
+    else:
+        def unavailable():
+            raise AuthError("synthetic sign-in failure")
+
+        monkeypatch.setattr(session_llm_oneshot, '_session_runtime', lambda *_: unavailable)
+    monkeypatch.setattr(model_profiles, '_store', lambda: {
+        'profiles': [{'id': 'chosen', 'name': 'Chosen', 'settings': {'auxiliary': {
+            'goal_judge': {'provider': 'openrouter', 'model': 'deepseek/judge'},
+        }}}],
+        'chats': {owner.target: {'profile': 'chosen'}},
+    })
+    calls = []
+
+    def fake_client(provider, model, **_):
+        calls.append((provider, model))
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content='{"verdict":"done","reason":"complete"}',
+        ))])
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_: response))), model
+
+    monkeypatch.setattr(aux, '_get_cached_client', fake_client)
+    await owner.call('goal', 'set', 'ship the fixture')
+    result = await owner.call('goal', 'evaluate_after_turn', 'fixture shipped')
+    assert calls == [('openrouter', 'deepseek/judge')]
+    assert result['value']['verdict'] == 'done'
+
+
+@pytest.mark.asyncio
 async def test_loop_and_heartbeat_ticks_are_claimed_on_the_owner(owner):
     await owner.call('loop', 'set', 'check the queue', interval_seconds=60, times=1)
     wake = (await owner.call('loop', 'fire_tick'))['value']

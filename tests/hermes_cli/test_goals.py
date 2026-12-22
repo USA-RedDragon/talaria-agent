@@ -201,6 +201,22 @@ class TestJudgeParseFailureAutoPause:
             assert d3["should_continue"] is False
             assert d3["status"] == "paused"
             assert mgr.state.consecutive_parse_failures == 3
+            assert "hub Settings > Profiles > Goal checks" in d3["message"]
+            assert "config.yaml" not in d3["message"]
+
+    def test_goal_unreachable_pause_points_to_hub_settings(self, hermes_home):
+        from hermes_cli import goals
+
+        mgr = goals.GoalManager(session_id="transport-fail-sid", stuck_turns=0)
+        mgr.set("do a thing")
+        with patch.object(goals, "judge_goal", return_value=("continue", "connection lost", False, None, True)):
+            for turn in range(goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES):
+                decision = mgr.evaluate_after_turn(f"synthetic reply {turn}")
+        assert decision["status"] == "paused"
+        assert "judge model is unreachable" in decision["message"]
+        assert "hub Settings > Profiles > Goal checks" in decision["message"]
+        assert "config.yaml" not in decision["message"]
+        assert "JSON" not in decision["message"]
 
 
 

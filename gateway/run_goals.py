@@ -11,7 +11,8 @@ import asyncio
 import dataclasses
 import logging
 import time
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.config import Platform
@@ -30,6 +31,26 @@ logger = logging.getLogger("gateway.run")
 GOAL_RESUME_GRACE_S = 30.0
 # Looks in a row at a parked goal's job, session idle, that must show nothing changed before the goal is evaluated.
 PARK_QUIET_LOOKS = 2
+
+
+_GOAL_TURN_AGENT: ContextVar[tuple[str, list] | None] = ContextVar("goal_turn_agent", default=None)
+
+
+@contextmanager
+def capture_goal_turn_agent(session_key: str):
+    token = _GOAL_TURN_AGENT.set((session_key, [None]))
+    try:
+        yield
+    finally:
+        _GOAL_TURN_AGENT.reset(token)
+
+
+def record_goal_turn_agent(session_key: str | None, agent):
+    captured = _GOAL_TURN_AGENT.get()
+    if captured is not None and captured[0] == session_key:
+        from hermes_cli.goals import goal_judge_runtime_snapshot
+
+        captured[1][0] = goal_judge_runtime_snapshot(agent)
 
 
 class GatewayGoalsMixin:
@@ -363,22 +384,36 @@ class GatewayGoalsMixin:
             _bg_procs = _gather_bg(owner_task_id=getattr(session_entry, "session_id", None) or None)
             _active_deleg = count_active_delegations(getattr(session_entry, "session_id", None))
 
-        # judge_goal() is a synchronous aux-LLM HTTP call (10-40 s; would block Discord heartbeats).
-        # _run_in_executor_with_context carries the profile secret scope / aux runtime contextvars
-        # without which aux credential resolution fails under multiplexing.
-        decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(
-                final_response or "", user_initiated=True, background_processes=_bg_procs,
-                active_delegations=_active_deleg,
-            ),
-        )
+        from hermes_cli.goals import goal_judge_runtime
+
+        session_key = getattr(session_entry, "session_key", None)
+        state = self._peek_session_state(session_key) if session_key else None
+        def still_current():
+            return session_key is None or run_generation is None or self._is_session_run_current(
+                session_key, run_generation)
+
+        if not still_current():
+            return
+        captured = _GOAL_TURN_AGENT.get()
+        agent = captured[1][0] if captured and captured[0] == session_key else (state.turn.agent if state else None)
+
+        def evaluate():
+            with goal_judge_runtime(agent):
+                return mgr.evaluate_after_turn(
+                    final_response or "", user_initiated=True, background_processes=_bg_procs,
+                    active_delegations=_active_deleg, still_current=still_current,
+                )
+
+        decision = await self._run_in_executor_with_context(evaluate)
+        if not still_current():
+            return
         msg = decision.get("message") or ""
         # Deferred until the visible final response is delivered, else "✓ Goal achieved" precedes it.
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(
                 source, msg, run_generation=run_generation)
         prompt = decision.get("continuation_prompt") or ""
-        if not decision.get("should_continue") or not prompt or source is None:
+        if not still_current() or not decision.get("should_continue") or not prompt or source is None:
             return
         await self._enqueue_goal_continuation(source, prompt)
 
