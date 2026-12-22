@@ -386,7 +386,9 @@ class AuthorityConnection:
                 params = {key: value for key, value in params.items() if key != 'profile'}
         if method == 'session.resume':
             from gateway.session_resume_budget import resume_slot
-            async with resume_slot(for_input=params.get('for_input') is True):
+            async with resume_slot(request, for_input=params.get('for_input') is True) as prioritized:
+                if prioritized:
+                    params = {**params, 'for_input': True}
                 return await self._dispatch_routed(rid, method, params)
         return await self._dispatch_routed(rid, method, params)
 

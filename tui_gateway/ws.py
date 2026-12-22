@@ -700,6 +700,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         expensive read-only projections run alongside them."""
         while (req := await _next_request()) is not stop:
             req_method = req.get("method") if isinstance(req, dict) else None
+            if req_method == "$/prioritizeResume" and "id" not in req:
+                from gateway.session_resume_budget import promote_resume
+                key = _chat_lane_key(req)
+                if key in chat_lanes:
+                    promote_resume(chat_lanes[key], req['params'].get('request_id'))
+                continue
             if req_method in _WS_CONCURRENT_READ_METHODS:
                 task = asyncio.create_task(_dispatch_concurrent_read(req))
                 concurrent_reads.add(task)

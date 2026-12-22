@@ -83,6 +83,21 @@ async def test_resume_backlog_never_charges_other_workers_while_parked(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_viewer_backlog_does_not_keep_old_input_debt(monkeypatch):
+    from types import SimpleNamespace
+    from gateway import session_resume_budget as budget
+
+    now = [0.0]
+    monkeypatch.setattr(budget, 'time', SimpleNamespace(monotonic=lambda: now[0], process_time=lambda: now[0]))
+    async with budget.resume_slot():
+        async with budget.resume_slot(for_input=True):
+            now[0] += 1
+        async with asyncio.timeout(.5):
+            async with budget.resume_slot(for_input=True) as priority:
+                assert priority
+
+
+@pytest.mark.asyncio
 async def test_restart_leaves_workers_for_other_rpcs(tmp_path, monkeypatch):
     from gateway import session_local_adoption
 

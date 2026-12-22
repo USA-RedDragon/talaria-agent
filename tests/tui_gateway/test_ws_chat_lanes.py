@@ -82,6 +82,50 @@ async def settle(predicate, timeout=5.0):
 
 
 @pytest.mark.asyncio
+async def test_input_promotes_only_its_pending_resume_without_reordering(rig, monkeypatch, tmp_path):
+    from gateway import session_local_adoption
+    from tests.gateway.test_session_list_deep_limit import _native
+
+    sock, _, _ = rig
+    store, client = await _native(tmp_path, monkeypatch, 5)
+    original = session_local_adoption.adopt_before_restore
+    viewers, ready, release = [], asyncio.Event(), asyncio.Event()
+
+    async def hold_viewers(authority, sid):
+        if sid != 'chat0004':
+            viewers.append(sid)
+            if len(viewers) == 3:
+                ready.set()
+            await release.wait()
+        return await original(authority, sid)
+
+    async def dispatch(authority, req, method, transport):
+        return await client.dispatch(req)
+
+    monkeypatch.setattr(session_local_adoption, 'adopt_before_restore', hold_viewers)
+    monkeypatch.setattr(ws_mod, '_dispatch_request', dispatch)
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        for n in range(5):
+            sock.inbound.put_nowait(rpc(n, 'session.resume', f'chat{n:04d}'))
+        await asyncio.wait_for(ready.wait(), 3)
+        sock.inbound.put_nowait(rpc(5, 'ping'))
+        assert await settle(lambda: any(f.get('id') == 5 for f in sock.sent))
+        for sid in ('chat0003', 'chat0004'):
+            sock.inbound.put_nowait({'jsonrpc': '2.0', 'method': '$/prioritizeResume',
+                                     'params': {'session_id': sid, 'request_id': 4}})
+        assert await settle(lambda: any(f.get('id') == 4 for f in sock.sent), 2), sock.sent
+        assert len(viewers) == 3
+        assert [f['result']['session_id'] for f in sock.sent if f.get('id') == 4] == ['chat0004']
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        release.set()
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_a_chat_waiting_on_its_lock_does_not_hold_other_frames(rig):
     sock, gates, log = rig
     gates["stuck"] = release = asyncio.Event()
