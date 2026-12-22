@@ -53,6 +53,22 @@ def test_a_caller_mutating_its_copy_does_not_change_the_next_load(monkeypatch, t
     assert len(cp.load("chat")["entries"]) == 5
 
 
+def test_a_trace_batch_compacts_once_and_reloads_with_provenance(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    agent = SimpleNamespace(session_id='chat')
+    calls = []
+    compact = cp._compact_entries
+    monkeypatch.setattr(cp, '_compact_entries', lambda *a: calls.append(1) or compact(*a))
+    root = str(tmp_path / 'tree')
+    cp.record(agent, [{'path': root, 'dir': True}, {'path': root + '/src/file', 'size': 33}], 'write_file')
+    assert len(calls) == 1
+    row, = cp.load('chat')['entries']
+    assert row['size'] == 33
+    assert row['covered'][0]['path'] == root + '/src/file'
+    assert row['covered'][0]['by'] == 'chat'
+
+
 def test_a_saved_record_is_read_again(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write("chat", _record(tmp_path, 5))

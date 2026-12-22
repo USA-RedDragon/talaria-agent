@@ -413,10 +413,14 @@ def _compact_entries(entries: list[dict], covered_by: dict[str, str]) -> list[di
 
 
 def _save(key: str, data: dict) -> None:
+    _save_compact(key, data, _compact_entries(list(_all_entries(data)), _covered_by(data)))
+
+
+def _save_compact(key: str, data: dict, entries: list[dict]) -> None:
     path = _file(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    compact = [_pack_covered(e) for e in _compact_entries(list(_all_entries(data)), _covered_by(data))]
+    compact = [_pack_covered(e) for e in entries]
     tmp.write_text(json.dumps({**data, "entries": compact}, ensure_ascii=False, separators=(",", ":")),
                    encoding="utf-8")
     os.replace(tmp, path)
@@ -500,8 +504,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
         if trace_paths_omitted:
             omitted = data.setdefault("trace_paths_omitted", {})
             omitted[by] = omitted.get(by, 0) + trace_paths_omitted
-        data["entries"] = _compact_entries(list(index.values()), covered_by)
-        _save(key, data)
+        _save_compact(key, data, _compact_entries(list(index.values()), covered_by))
     return added
 
 
