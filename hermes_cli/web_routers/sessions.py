@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import json
 import re
-import sqlite3
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -31,7 +30,10 @@ from hermes_cli.web_routers._common import (
 )
 from persistence.conversation.messages import TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import (
+    CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced,
+)
+from storage_errors import store_failure_info
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -184,7 +186,7 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
     try:
         return store.sessions.resolve_id(session_id)
     except CorruptStoreError as exc:
-        if isinstance(exc.__cause__, sqlite3.DatabaseError) and not is_malformed_db_error(exc.__cause__):
+        if store_failure_info(exc).database and not is_malformed_db_error(exc.__cause__):
             raise
         _log.error("state.db is corrupt while resolving session %s: %s", session_id, exc)
         raise HTTPException(
@@ -271,15 +273,15 @@ def get_sessions(
     except HTTPException:
         raise
     except StoreReplaced as exc:
-        # RuntimeError family, not sqlite3: same 503 payload as the analytics reads (#110054).
+        # Same 503 payload as the analytics reads (#110054).
         raise corrupt_store_status(_session_db_path_for_profile(profile), exc) from exc
     except PersistenceError as exc:
-        cause = exc.__cause__ if isinstance(exc.__cause__, sqlite3.Error) else None
-        if is_transient_store_error(exc) or isinstance(cause, sqlite3.OperationalError):
+        failure = store_failure_info(exc)
+        transient = is_transient_store_error(exc)
+        if transient or failure.operational:
             _log.exception("GET /api/sessions failed")
             # 503, not 500: the store is busy, not gone — the desktop keeps its
             # sidebar instead of reading a 500 as an authoritative empty list.
-            transient = is_transient_store_error(exc)
             raise HTTPException(
                 status_code=503 if transient else 500,
                 detail=(
@@ -291,7 +293,7 @@ def get_sessions(
         # the search index counts only when it reads as a malformed image.
         db_path = _session_db_path_for_profile(profile)
         if not (isinstance(exc, CorruptStoreError) and (
-                cause is None or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(cause))):
+                not failure.driver or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(exc.__cause__))):
             _log.exception("GET /api/sessions failed")
             raise HTTPException(status_code=500, detail="Internal server error") from exc
         _log.error("GET /api/sessions: state.db at %s is corrupt: %s", db_path, exc)

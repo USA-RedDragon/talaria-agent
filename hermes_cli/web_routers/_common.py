@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import logging
 import re
-import sqlite3
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -232,13 +231,13 @@ def corrupt_store_as_status(db_path):
     payload, warning once per store per :data:`_CORRUPT_STORE_WARN_INTERVAL_S`.
     Busy/locked and every other error propagate unchanged."""
     from persistence.core.errors import CorruptStoreError, StoreReplaced
+    from storage_errors import store_failure_info
     from storage_errors import is_malformed_db_error
 
     try:
         yield
     except (CorruptStoreError, StoreReplaced) as exc:
-        cause = exc.__cause__
-        if isinstance(cause, sqlite3.DatabaseError) and not is_malformed_db_error(cause):
+        if store_failure_info(exc).database and not is_malformed_db_error(exc.__cause__):
             raise
         raise corrupt_store_status(db_path, exc) from exc
 
@@ -247,9 +246,11 @@ def is_transient_store_error(exc: BaseException) -> bool:
     """Busy right now (lock, busy or disk I/O), not damaged: the 503-versus-500 split of a dashboard read. A SQLite
     cause counts only as an ``OperationalError`` and never as "no more rows available", as the raw error did."""
     from persistence.core.errors import DiskFull, TransientStoreError
+    from storage_errors import store_failure_info
 
-    cause = exc.__cause__
-    if isinstance(cause, sqlite3.Error) and (
-            not isinstance(cause, sqlite3.OperationalError) or "no more rows available" in str(cause).lower()):
+    if not isinstance(exc, TransientStoreError) or isinstance(exc, DiskFull):
         return False
-    return isinstance(exc, TransientStoreError) and not isinstance(exc, DiskFull)
+    failure = store_failure_info(exc)
+    return not failure.driver or (
+        failure.operational and "no more rows available" not in str(exc.__cause__ or exc).lower()
+    )

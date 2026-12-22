@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.session_recovery import inspect_session_database, recover_session_database
+from persistence.core.errors import StoreUnavailable
 from persistence.sqlite.admin import SQLiteStoreAdmin, _lost_and_found
 from persistence.sqlite.admin._lost_and_found import find_sqlite3_cli
 from tests.hermes_cli.test_session_recovery import (
@@ -91,6 +92,25 @@ def test_recover_copies_the_same_rows_into_a_current_schema_output(tmp_path):
     rows = _database(tmp_path / "out" / "admin.db")["rows"]
     assert len(rows["sessions"]) == expected["sessions"] and len(rows["messages"]) == expected["messages"]
     assert rows["telegram_dm_topic_bindings"]
+
+
+def test_recover_translates_an_unopenable_destination(tmp_path, monkeypatch):
+    from persistence.sqlite.admin import _recovery
+
+    source = tmp_path / "state.db"
+    _make_source(source)
+    before = _source_state(source)
+    output = tmp_path / "new.db"
+    open_destination = _recovery._fresh_destination
+
+    def block_destination(path, **kwargs):
+        path.mkdir()
+        return open_destination(path, **kwargs)
+
+    monkeypatch.setattr(_recovery, "_fresh_destination", block_destination)
+    with pytest.raises(StoreUnavailable, match="unable to open database file"):
+        SQLiteStoreAdmin.recover_transcripts(source, output)
+    assert _source_state(source) == before
 
 
 def test_recover_of_a_damaged_leaf_reports_the_same_failed_copy(tmp_path):

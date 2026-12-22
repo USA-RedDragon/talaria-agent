@@ -680,9 +680,10 @@ class BackupAdmin(AdminFile):
 
         ``inspect_only`` reports which canonical tables are readable instead, and writes nothing at ``output``.
         """
-        if inspect_only:
-            return _recovery.inspect_session_database(source, work_dir=work_dir)
-        return _recovery.recover_session_database(
-            source, output, work_dir=work_dir, chunk_size=chunk_size, progress_cb=progress_cb,
-            allow_partial=allow_partial,
-        )
+        with translated():
+            if inspect_only:
+                return _recovery.inspect_session_database(source, work_dir=work_dir)
+            return _recovery.recover_session_database(
+                source, output, work_dir=work_dir, chunk_size=chunk_size, progress_cb=progress_cb,
+                allow_partial=allow_partial,
+            )

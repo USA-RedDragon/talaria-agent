@@ -9,14 +9,15 @@ import — must run without opening the session store, which a malformed schema 
 import json
 import os
 import shutil
-import sqlite3
 import sys
 from functools import partial
 from pathlib import Path
 
 from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
-from persistence.core.errors import PersistenceError, PermanentStoreError, AuthorityRefusal, SessionWriteGuarded
+from persistence.core.errors import (
+    STORE_FAILURES, AuthorityRefusal, PermanentStoreError, PersistenceError, SessionWriteGuarded,
+)
 from persistence.housekeeping.maintenance import PruneCriteria
 
 
@@ -215,7 +216,6 @@ def _cmd_repair(args):
 
 def _cmd_recover(args):
     """Offline recovery: works on a disposable copy of the source; never touches the active database."""
-    import sqlite3
     from hermes_cli.session_recovery import (
         SessionRecoveryError, inspect_session_database, recover_session_database, write_recovery_report,
     )
@@ -250,7 +250,7 @@ def _cmd_recover(args):
                 progress_cb=progress, allow_partial=allow_partial,
             )
             progress.finish()
-    except (SessionRecoveryError, OSError, sqlite3.DatabaseError) as exc:
+    except (SessionRecoveryError, OSError, *STORE_FAILURES) as exc:
         print(f"Error: session recovery failed: {exc}\nThe supplied source database was not replaced or deleted.")
         return 1
     if report_path is None:
@@ -1596,8 +1596,8 @@ def cmd_sessions(args, sessions_parser=None):
                 return 1
         try:
             return handler(args, persistence=persistence)
-        except (sqlite3.OperationalError, PermanentStoreError) as e:
-            from sqlite_support import schema_not_built
+        except PermanentStoreError as e:
+            from storage_errors import schema_not_built
 
             if not observational or not schema_not_built(e):
                 raise

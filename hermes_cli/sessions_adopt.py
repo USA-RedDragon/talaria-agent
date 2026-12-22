@@ -11,7 +11,6 @@ shared operator access.
 from __future__ import annotations
 
 from collections import Counter
-import sqlite3
 import sys
 
 from persistence import STORE_FAILURES
@@ -98,8 +97,7 @@ def _refusal(exc) -> str:
 def _unreadable_store(exc: Exception, store: str) -> str:
     """One line for a store adopt cannot read: what is wrong and what to run. Adopt opens the store
     read-only, so it neither upgrades a store from an older release nor waits out another writer."""
-    from sqlite_support import schema_not_built
-    from storage_errors import is_lock_contention
+    from storage_errors import is_lock_contention, schema_not_built
 
     if is_lock_contention(exc):
         return f'Error: {store} is locked by another program. Close that program, then run this command again.'
@@ -121,7 +119,7 @@ def cmd_adopt(args) -> int:
         return 0
     try:
         rows = adoptable_sessions(path)
-    except (sqlite3.Error, *STORE_FAILURES) as exc:
+    except STORE_FAILURES as exc:
         print(_unreadable_store(exc, f'{display_hermes_home()}/state.db'), file=sys.stderr)
         return 1
     if not rows:

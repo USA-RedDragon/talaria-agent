@@ -7,7 +7,8 @@ cli-level names through ``from cli import ...`` at call time so facade monkeypat
 from __future__ import annotations
 
 import logging
-import sqlite3
+
+from persistence.core.errors import STORE_FAILURES
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cli")
@@ -39,9 +40,7 @@ def _run_state_db_auto_maintenance(session_db) -> None:
                 continue
             try:
                 count = repair()
-            # Every SessionDB refusal: sqlite/IO, AuthorityRefusal (ValueError), and the
-            # hermes_state_errors busy/replaced family (RuntimeError).
-            except (sqlite3.Error, OSError, ValueError, RuntimeError) as _exc:
+            except (*STORE_FAILURES, OSError, ValueError, RuntimeError) as _exc:
                 # Latched below regardless: a repair this store refuses (live ledger work,
                 # locked file) must surface once, not retry silently on every start.
                 logger.warning(skip_msg, _exc)
