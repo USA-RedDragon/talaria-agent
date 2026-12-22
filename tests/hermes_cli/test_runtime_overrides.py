@@ -46,24 +46,32 @@ def test_runtime_backend_layers_managed_config_without_touching_home(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_gateway_config_read_does_not_wait_on_event_loop(monkeypatch):
+async def test_gateway_config_read_does_not_wait_on_event_loop(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    managed = tmp_path / "mounted"
+    managed.mkdir()
+    managed_file = managed / "config.yaml"
+    managed_file.write_text("gateway:\n  multiplex_profiles: false\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "no-user-config"))
     started = threading.Event()
     release = threading.Event()
-    config = gateway_config.GatewayConfig()
+    original = Path.read_text
     loop_thread = threading.get_ident()
 
-    def read(*, strict):
-        assert threading.get_ident() != loop_thread
-        assert strict
-        started.set()
-        assert release.wait(timeout=5)
-        return config
+    def read(path, *args, **kwargs):
+        if path == managed_file:
+            assert threading.get_ident() != loop_thread
+            started.set()
+            assert release.wait(timeout=5)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(gateway_config, "load_gateway_config", read)
+    monkeypatch.setattr(Path, "read_text", read)
     task = asyncio.create_task(gateway_config.load_gateway_config_async(strict=True))
     try:
         assert await asyncio.to_thread(started.wait, 3)
         assert not task.done()
     finally:
         release.set()
-    assert await task is config
+    assert (await task).multiplex_profiles is False

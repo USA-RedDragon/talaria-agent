@@ -943,7 +943,8 @@ def socket_safe_tmpdir() -> str:
 LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
                                   "HERMES_INSTALL_STATE_DIR", "HERMES_INSTALL_ID", "HERMES_POD_UID",
                                   "HERMES_PROFILE_NAME", "HERMES_RUNTIME_OVERRIDES_DIR",
-                                  "HERMES_RUNTIME_OVERRIDES_DRIVER", "HERMES_SECRET_FILES_DIR"})
+                                  "HERMES_RUNTIME_OVERRIDES_DRIVER", "HERMES_SECRET_FILES_DIR",
+                                  "HERMES_ROTATING_CREDENTIALS_DIR"})
 
 
 def is_launch_only_env_key(name: str) -> bool:

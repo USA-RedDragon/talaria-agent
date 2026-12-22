@@ -29,6 +29,7 @@ from typing import Any, Dict, Optional
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname
 from agent.secret_scope import get_secret as _get_secret
+from agent.secret_sources.rotation import CredentialSlot, CredentialSnapshot, RotatingCredentialSource
 
 logger = logging.getLogger(__name__)
 
@@ -422,7 +423,8 @@ def _oauth_http_error(exc: Any, *, what: str) -> AnthropicOAuthError:
 
 
 def _post_oauth_token(
-    data: bytes, *, content_type: str, timeout: int, what: str, user_agent: str = _OAUTH_TOKEN_USER_AGENT
+    data: bytes, *, content_type: str, timeout: int, what: str, user_agent: str = _OAUTH_TOKEN_USER_AGENT,
+    single_attempt: bool = False,
 ) -> dict[str, Any]:
     """POST to the token endpoints in order; raise the last error if all fail."""
     import urllib.error
@@ -436,11 +438,15 @@ def _post_oauth_token(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
+            if single_attempt:
+                raise ValueError("Anthropic rejected the credential exchange") from None
             last_error = _oauth_http_error(exc, what=what)
             logger.debug("Anthropic token %s failed at %s: %s", what, endpoint, last_error)
             if last_error.relogin_required:
                 break  # a dead grant is dead at every endpoint; do not replay it
         except Exception as exc:
+            if single_attempt:
+                raise ValueError("Anthropic credential exchange did not complete") from None
             last_error = exc
             logger.debug("Anthropic token %s failed at %s: %s", what, endpoint, exc)
     raise last_error or ValueError(f"Anthropic token {what} failed")
@@ -455,7 +461,8 @@ def _oauth_token_state(result: dict[str, Any], *, fallback_refresh_token: str = 
     }
 
 
-def refresh_anthropic_oauth_pure(refresh_token: str, *, use_json: bool = False) -> dict[str, Any]:
+def refresh_anthropic_oauth_pure(refresh_token: str, *, use_json: bool = False,
+                                 single_attempt: bool = False) -> dict[str, Any]:
     """Refresh an Anthropic OAuth token without mutating local credential files."""
     import urllib.parse
     if not refresh_token:
@@ -463,11 +470,27 @@ def refresh_anthropic_oauth_pure(refresh_token: str, *, use_json: bool = False) 
     payload = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": _OAUTH_CLIENT_ID}
     encode, content_type = ((json.dumps, "application/json") if use_json
                             else (urllib.parse.urlencode, "application/x-www-form-urlencoded"))
+    options = {"single_attempt": True} if single_attempt else {}
     result = _post_oauth_token(encode(payload).encode(), content_type=content_type, timeout=10, what="refresh",
-                               user_agent=_OAUTH_TOKEN_USER_AGENT)
+                               user_agent=_OAUTH_TOKEN_USER_AGENT, **options)
     if not result.get("access_token"):
         raise ValueError("Anthropic refresh response was missing access_token")
     return _oauth_token_state(result, fallback_refresh_token=refresh_token)
+
+
+async def rotate_claude_oauth_slot(source: RotatingCredentialSource, slot: CredentialSlot,
+                                   version: int) -> CredentialSnapshot:
+    """Refresh a broker-owned Claude account without reading or writing CLI files."""
+    def exchange(payload: bytes) -> bytes:
+        record = json.loads(payload)
+        oauth = record["claudeAiOauth"]
+        refreshed = refresh_anthropic_oauth_pure(oauth["refreshToken"], use_json=False, single_attempt=True)
+        merged = _merge_keychain_credential_payload(
+            record, refreshed["access_token"], refreshed["refresh_token"], refreshed["expires_at_ms"],
+        )
+        return json.dumps(merged, allow_nan=False).encode("utf-8")
+
+    return await source.rotate(slot, version, exchange)
 
 
 def _refresh_oauth_token(creds: dict[str, Any]) -> Optional[str]:
