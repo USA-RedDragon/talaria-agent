@@ -10,6 +10,7 @@ from agent.chat_completion_helpers import _StreamingCall
 from agent.interrupt_control import InterruptControlMixin
 from agent.tool_executor import _poll_sequential_future
 from tests.gateway.test_session_list_deep_limit import _native
+from tools import created_paths
 
 
 class Lane(InterruptControlMixin):
@@ -48,7 +49,7 @@ def _monitor(agent, release):
 
 @pytest.mark.asyncio
 async def test_gateway_quiet_and_eighteen_waiting_lanes(tmp_path, monkeypatch):
-    store, client = await _native(tmp_path, monkeypatch, 18)
+    store, client = await _native(tmp_path, monkeypatch, 19)
     lanes = [Lane() for _ in range(18)]
     release = threading.Event()
     futures = [Future() for _ in range(9)]
@@ -56,12 +57,27 @@ async def test_gateway_quiet_and_eighteen_waiting_lanes(tmp_path, monkeypatch):
     tasks = []
     workers = []
 
+    session = {'session_id': 'chat0000'}
+
+    def leftovers():
+        entries = created_paths.load(session['session_id'])['entries']
+        assert len(created_paths.uncovered_entries(entries)) == 2000
+
     async def listing():
         result = await client.dispatch({'id': 1, 'method': 'session.list',
                                         'params': {'scope': 'stored', 'limit': 200, 'picker': True}})
         assert len(result['result']['sessions']) == 18
+        for method, field in (('subagent.list', 'subagents'), ('process.list', 'processes')):
+            reply = await client.dispatch({'id': 2, 'method': method, 'params': session.copy()})
+            assert field in reply.get('result', {}), reply
+        await asyncio.to_thread(leftovers)
 
     try:
+        resumed = await client.dispatch({'id': 0, 'method': 'session.resume', 'params': session.copy()})
+        assert resumed['result']['session_id'] == session['session_id']
+        created_paths._save(session['session_id'], {'entries': [
+            {'path': f'{tmp_path}/work/build/output/{i}', 'source': 'file_tool', 'by': session['session_id'],
+             'exists': True, 'size': i} for i in range(2000)]})
         await listing()
         start, cpu = time.monotonic(), time.process_time()
         await asyncio.sleep(2)
@@ -81,9 +97,9 @@ async def test_gateway_quiet_and_eighteen_waiting_lanes(tmp_path, monkeypatch):
         for agent in lanes:
             agent.checks = 0
         start, cpu = time.monotonic(), time.process_time()
-        for _ in range(3):
+        for tick in range(1, 4):
             await listing()
-            await asyncio.sleep(1)
+            await asyncio.sleep(max(0, start + 2 * tick - time.monotonic()))
         busy = (time.process_time() - cpu) / (time.monotonic() - start)
         print(f'gateway idle={idle * 1000:.2f}m active={busy * 1000:.2f}m checks={sum(a.checks for a in lanes)}')
         assert busy <= .2, busy
