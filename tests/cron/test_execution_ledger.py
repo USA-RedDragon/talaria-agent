@@ -17,6 +17,27 @@ def _point_ledger(monkeypatch, tmp_path):
     return executions
 
 
+def test_current_ledger_skips_repeat_migrations_and_repairs_schema_changes(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    calls = []
+    initialize = executions._initialize_schema
+
+    def record(conn):
+        calls.append(1)
+        initialize(conn)
+
+    monkeypatch.setattr(executions, "_initialize_schema", record)
+    assert executions.get_execution("absent") is None
+    assert executions.get_execution("absent") is None
+    assert len(calls) == 1
+    with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+        conn.execute("DROP INDEX idx_executions_occurrence")
+    assert executions.get_execution("absent") is None
+    with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_executions_occurrence'").fetchone()
+    assert len(calls) == 2
+
+
 def test_execution_transitions_are_durable(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
 

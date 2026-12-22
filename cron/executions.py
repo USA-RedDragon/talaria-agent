@@ -56,7 +56,19 @@ def _connect() -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_ensure_schema)
+
+
+_MIGRATED_COLUMNS = {"handoff_pending", "handoff_started_at", "delivery_outcome", "scheduled_instant", "progress_at"}
+_EXECUTION_INDEXES = {"idx_executions_job_claimed", "idx_executions_status_claimed", "idx_executions_occurrence"}
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    schema = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE tbl_name='executions'"))
+    if ("'missed'" in (schema.get("executions") or "") and _EXECUTION_INDEXES <= schema.keys()
+            and _MIGRATED_COLUMNS <= {row[1] for row in conn.execute("PRAGMA table_info(executions)")}):
+        return
+    _initialize_schema(conn)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
