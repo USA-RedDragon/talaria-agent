@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
+from persistence_assembly import open_companion_reader
+
 STORE_NAME = "store.json"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -500,40 +502,9 @@ def apply_auto_mute(store: dict[str, Any],
             item["muted_reason"] = "messaged twice with no follow-up in its chat"
 
 
-# Session sources that are the user's own chats (not job runs, subagents or tool sessions).
-USER_SOURCES = ("local", "cli", "gui", "tui", "desktop", "acp")
-
-
-def _user_words(content: Any, kind: Any, metadata: Any) -> bool:
-    """Whether a user-role row is the user's own words: authorship says so, or an old row with no
-    authorship and no display kind that is not a bracketed system notice."""
-    try:
-        meta = json.loads(metadata) if metadata else {}
-    except (TypeError, ValueError):
-        meta = {}
-    authorship = meta.get("authorship") if isinstance(meta, dict) else None
-    if isinstance(authorship, dict):
-        return authorship.get("by") == "user"
-    text = (content or "").lstrip() if isinstance(content, str) else ""
-    return not kind and bool(text) and text[0] not in "[<"
-
-
 def _clip(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "\u2026"
-
-
-def _human_only(conn: Any, alias: str = "") -> str:
-    """SQL (an ``AND ...`` clause) that drops chats a harness marked ``synthetic`` at creation (the
-    ``synthetic`` flag of ``session.create``, kept in ``model_config``), so tests, e2e runs and agents
-    driving the API never teach the companion what the user cares about. Empty when the store has no
-    ``model_config`` column. Source and per-row authorship cover job runs, subagents and agent messages."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-    if "model_config" not in cols:
-        return ""
-    col = f"{alias}model_config"
-    return (f" AND COALESCE(json_extract(CASE WHEN json_valid({col}) THEN {col} END, "
-            "'$.synthetic'), 0) = 0")
 
 
 class ChatReader:
@@ -541,120 +512,51 @@ class ChatReader:
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
-
-    def _connect(self):
-        import sqlite3
-        return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
+        self._reader = open_companion_reader(self.db_path)
 
     def recent_chats(self, since: datetime, *, after: dict[str, int], per_chat: int = 15,
                      clip: int = 300, reply_clip: int = 500) -> list[dict[str, Any]]:
         """The user's chats active since ``since`` that have user messages newer than their
         cursor in ``after``: title, the newest ``per_chat`` user messages (clipped) and the
         last assistant reply, oldest chat first."""
-        marks = ",".join("?" * len(USER_SOURCES))
-        out = []
-        with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"SELECT id, title FROM sessions WHERE source IN ({marks}) AND archived = 0 "
-                f"AND hidden = 0{_human_only(conn)} AND last_activity_at >= ? "
-                "ORDER BY last_activity_at",
-                (*USER_SOURCES, since.timestamp())).fetchall()
-            for session_id, title in rows:
-                msgs = [
-                    {"id": mid, "text": _clip(content, clip),
-                     "at": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes")}
-                    for mid, content, ts, kind, meta in conn.execute(
-                        "SELECT id, content, timestamp, display_kind, display_metadata FROM "
-                        "messages WHERE session_id = ? AND role = 'user' AND id > ? "
-                        "AND timestamp >= ? ORDER BY id",
-                        (session_id, int(after.get(session_id) or 0), since.timestamp()))
-                    if _user_words(content, kind, meta)]
-                if not msgs:
-                    continue
-                reply = conn.execute(
-                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' "
-                    "AND content IS NOT NULL AND content != '' ORDER BY id DESC LIMIT 1",
-                    (session_id,)).fetchone()
-                out.append({"session_id": session_id, "title": title or session_id,
-                            "user_messages": msgs[-per_chat:], "cursor": msgs[-1]["id"],
-                            "last_reply": _clip(reply[0], reply_clip) if reply else ""})
-        return out
+        chats = self._reader.recent_chats(since.timestamp(), after=after, per_chat=per_chat)
+        return [
+            {"session_id": chat.session_id, "title": chat.title,
+             "user_messages": [
+                 {"id": msg.id, "text": _clip(msg.content, clip),
+                  "at": datetime.fromtimestamp(msg.timestamp).astimezone().isoformat(timespec="minutes")}
+                 for msg in chat.messages],
+             "cursor": chat.cursor,
+             "last_reply": _clip(chat.last_reply, reply_clip) if chat.last_reply is not None else ""}
+            for chat in chats
+        ]
 
     def user_messages_since(self, session_id: str, since: datetime, *,
                             clip: int = 300) -> list[dict[str, Any]]:
         """The user's own messages in ``session_id`` after ``since``, oldest first, clipped."""
-        with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT content, timestamp, display_kind, display_metadata FROM messages "
-                "WHERE session_id = ? AND role = 'user' AND timestamp > ? ORDER BY id",
-                (session_id, since.timestamp())).fetchall()
-        return [{"at": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes"),
-                 "text": _clip(content, clip)}
-                for content, ts, kind, meta in rows if _user_words(content, kind, meta)]
+        return [{"at": datetime.fromtimestamp(msg.timestamp).astimezone().isoformat(timespec="minutes"),
+                 "text": _clip(msg.content, clip)}
+                for msg in self._reader.user_messages_since(session_id, since.timestamp())]
 
     def user_history(self, since: datetime) -> list[dict[str, Any]]:
         """Every message in the user's own words since ``since`` in his chats (archived ones too,
         hidden ones not), oldest first: session id, chat title, folder, message id, text, time."""
-        marks = ",".join("?" * len(USER_SOURCES))
-        with contextlib.closing(self._connect()) as conn:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-            folder = ("COALESCE(s.git_repo_root, s.cwd)" if {"cwd", "git_repo_root"} <= cols
-                      else "NULL")
-            rows = conn.execute(
-                f"SELECT s.id, s.title, {folder}, m.id, m.content, m.timestamp, m.display_kind, "
-                "m.display_metadata FROM messages m JOIN sessions s ON s.id = m.session_id "
-                f"WHERE s.source IN ({marks}) AND s.hidden = 0{_human_only(conn, 's.')} "
-                "AND m.role = 'user' "
-                "AND m.timestamp >= ? ORDER BY m.id", (*USER_SOURCES, since.timestamp())).fetchall()
-        return [{"session_id": sid, "title": title or sid, "folder": path or "", "id": mid,
-                 "text": content, "at": datetime.fromtimestamp(ts).astimezone()}
-                for sid, title, path, mid, content, ts, kind, meta in rows
-                if _user_words(content, kind, meta)]
+        return [{"session_id": row.session_id, "title": row.title, "folder": row.folder, "id": row.message.id,
+                 "text": row.message.content, "at": datetime.fromtimestamp(row.message.timestamp).astimezone()}
+                for row in self._reader.user_history(since.timestamp())]
 
     def skill_loads(self, since: datetime) -> list[dict[str, Any]]:
         """The skills his agents loaded (``skill_view``) in his chats since ``since``: session id,
         skill name and when. A skill an agent opens while working in a chat ties that chat to the
         skill's topic, whatever the chat was titled or labeled."""
-        marks = ",".join("?" * len(USER_SOURCES))
-        with contextlib.closing(self._connect()) as conn:
-            if "tool_calls" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
-                return []
-            rows = conn.execute(
-                "SELECT m.session_id, m.tool_calls, m.timestamp FROM messages m "
-                "JOIN sessions s ON s.id = m.session_id "
-                f"WHERE s.source IN ({marks}) AND s.hidden = 0{_human_only(conn, 's.')} "
-                "AND m.role = 'assistant' AND m.tool_calls LIKE '%skill_view%' "
-                "AND m.timestamp >= ? ORDER BY m.id", (*USER_SOURCES, since.timestamp())).fetchall()
-        out = []
-        for sid, calls, ts in rows:
-            try:
-                parsed = json.loads(calls or "[]")
-            except ValueError:
-                continue
-            for call in parsed if isinstance(parsed, list) else []:
-                fn = (call or {}).get("function") or {}
-                if fn.get("name") != "skill_view":
-                    continue
-                try:
-                    name = json.loads(fn.get("arguments") or "{}").get("name")
-                except (ValueError, AttributeError):
-                    continue
-                if isinstance(name, str) and name.strip():
-                    out.append({"session_id": sid, "skill": name.strip().split("/")[-1],
-                                "at": datetime.fromtimestamp(ts).astimezone()})
-        return out
+        return [{"session_id": row.session_id, "skill": row.skill,
+                 "at": datetime.fromtimestamp(row.timestamp).astimezone()}
+                for row in self._reader.skill_loads(since.timestamp())]
 
     def last_user_at(self, session_id: str) -> Optional[datetime]:
         """When the user last wrote in ``session_id``, or None."""
-        with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT content, timestamp, display_kind, display_metadata FROM messages "
-                "WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 200",
-                (session_id,)).fetchall()
-        for content, ts, kind, meta in rows:
-            if _user_words(content, kind, meta):
-                return datetime.fromtimestamp(ts).astimezone()
-        return None
+        ts = self._reader.last_user_at(session_id)
+        return datetime.fromtimestamp(ts).astimezone() if ts is not None else None
 
 
 DISCOVERY_INSTRUCTIONS = """You read short excerpts of one person's recent chats with his AI agents \

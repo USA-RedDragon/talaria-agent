@@ -23,12 +23,14 @@ day, and an item is forwarded once, to one chat. Forwards are recorded in ``stor
 
 from __future__ import annotations
 
-import contextlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
+
+from persistence.conversation.companion import USER_SOURCES
+from persistence_assembly import open_companion_reader
 
 FORWARD_SETTINGS: dict[str, Any] = {
     "forward": True,
@@ -160,22 +162,13 @@ def route(item: dict[str, Any], peers: list[Peer], settings: dict[str, Any], *,
 def load_peers(db_path: Path) -> list[Peer]:
     """The user's chats from state.db: top-level, not hidden, with their folder. Subagent lanes
     (a parent session or a non-chat source) are marked, not dropped, so they are never a target."""
-    import sqlite3
-    from cron.companion import USER_SOURCES
-    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)) as conn:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-        folder = "COALESCE(git_repo_root, cwd)" if {"cwd", "git_repo_root"} <= cols else "NULL"
-        cwd = "cwd" if "cwd" in cols else "NULL"
-        parent = "parent_session_id" if "parent_session_id" in cols else "NULL"
-        rows = conn.execute(f"SELECT id, title, {folder}, {cwd}, source, {parent}, archived FROM sessions "
-                            "WHERE hidden = 0").fetchall()
-    out = []
-    for sid, title, root, cwd_, source, parent_id, archived in rows:
-        out.append(Peer(id=sid, title=title or "", folder=root or cwd_ or "",
-                        folders=[f for f in (cwd_,) if f and f != root],
-                        subagent=bool(parent_id) or source not in USER_SOURCES,
-                        archived=bool(archived)))
-    return out
+    return [
+        Peer(id=row.id, title=row.title, folder=row.folder or row.cwd or "",
+             folders=[f for f in (row.cwd,) if f and f != row.folder],
+             subagent=bool(row.parent_session_id) or row.source not in USER_SOURCES,
+             archived=row.archived)
+        for row in open_companion_reader(db_path).peers()
+    ]
 
 
 def enrich(rows: list[dict[str, Any]], store_dir: Path) -> list[dict[str, Any]]:

@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
 from persistence.authority.runtime import TurnCarryReader
+from persistence.conversation.companion import CompanionReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
@@ -34,6 +35,7 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "open_companion_reader",
     "open_group_activity_reader",
     "open_legacy_hosted_rooms",
     "open_persistence",
@@ -321,6 +323,13 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
     has no physical admin capability."""
     return _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
                        lambda backend: backend.open_profile_repair(scope, read_only=read_only))
+
+
+def open_companion_reader(db_path: Path) -> CompanionReader:
+    """Read companion projections from an explicit state file, including older schemas."""
+    from persistence.sqlite.conversation.companion import SQLiteCompanionReader
+
+    return SQLiteCompanionReader(db_path)
 
 
 def store_location(scope: ProfileScope) -> Optional[Path]:

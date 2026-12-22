@@ -338,6 +338,15 @@ def test_cli_gate_and_discover_use_the_profile_home(tmp_path, monkeypatch, chats
     import shutil
     shutil.copy(chats, home / "state.db")
     monkeypatch.setenv("HERMES_HOME", str(home))
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _at(5, 12).astimezone(tz)
+
+    monkeypatch.setattr(companion, "datetime", FixedDateTime)
+    monkeypatch.setattr(cli, "_priors", lambda home: {})
+
     def ask(prompt):
         if not prompt.startswith(companion.DISCOVERY_INSTRUCTIONS):
             return json.dumps({"tags": {}, "interests": []})
