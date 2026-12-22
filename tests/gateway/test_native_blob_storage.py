@@ -9,6 +9,7 @@ import pytest
 from gateway import session_ingress_media as media
 from hermes_constants import get_hermes_home
 from persistence.core.errors import AuthorityRefusal
+from session_rules.media import HOSTED_DOCUMENT_LINE
 
 
 class RemoteBlobs:
@@ -189,7 +190,7 @@ def test_hosted_legacy_path_holds_same_object_as_canonical_candidate(remote, tmp
         [canonical] = media.capture_native_media([_stage(tmp_path)])
         old = tmp_path / 'document_cache' / 'native-inputs' / canonical['sha256'] / 'note.txt'
         db.admissions.admit(epoch=authority.epoch, principal_id='actor', session_id='s', request_id='hosted:old',
-                            payload={'text': f'Prompt{media.HOSTED_DOCUMENT_LINE}{old}\n'})
+                            payload={'text': f'Prompt{HOSTED_DOCUMENT_LINE}{old}\n'})
         assert media.release_unheld_media(db, [canonical]) == 0
         assert remote.objects == {_key(canonical): b'authorized input'}
 
@@ -232,7 +233,7 @@ def test_hosted_preclaim_preserves_legacy_document_path_from_attested_manifest(r
                     'name': 'doc.txt', 'mime': 'text/plain', 'size': len(data)}]
     expected = attested_submission_payload(prompt, attachments, [digest])
     path = get_hermes_home() / 'document_cache' / 'native-inputs' / digest / 'doc.txt'
-    payload = {'text': prompt + media.HOSTED_DOCUMENT_LINE + str(path) + '\n'}
+    payload = {'text': prompt + HOSTED_DOCUMENT_LINE + str(path) + '\n'}
     assert expected != payload
     remote.objects[f'cache/documents/native-inputs/{digest}/doc.txt'] = data
     verify_attested_documents(attachments, [digest], prompt=prompt, committed=payload)

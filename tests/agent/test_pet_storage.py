@@ -282,7 +282,7 @@ def test_hatch_rpc_keeps_drafts_and_blobs_in_requested_profile(home, remote, mon
     from agent.pet.generate import imagegen
 
     monkeypatch.setattr(imagegen, 'resolve_provider', lambda **kw: workers.append(get_hermes_home()))
-    monkeypatch.setattr(imagegen, 'list_sprite_providers', lambda: [])
+    monkeypatch.setattr(imagegen, 'list_sprite_providers', list)
     server.handle_request({'id': 3, 'method': 'pet.generate.status', 'params': {'profile': 'worker'}})
     assert workers == [worker, worker]
     assert 'pet.generate.status' in server._LONG_HANDLERS

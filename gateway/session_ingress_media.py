@@ -25,7 +25,6 @@ from hermes_dir_acl import make_user_dir
 
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
-from session_rules.media import HOSTED_DOCUMENT_LINE as HOSTED_DOCUMENT_LINE
 from utils import fsync_directory
 
 logger = logging.getLogger(__name__)
