@@ -29,6 +29,7 @@ __all__ = [
     "Persistence",
     "close_all_stores",
     "close_stores_under",
+    "legacy_attachment_keys",
     "live_stores",
     "open_persistence",
     "open_persistence_reader",
@@ -177,6 +178,13 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift)
     raise ValueError(f"unknown persistence provider {provider!r}")
+
+
+def legacy_attachment_keys(home: Path) -> Iterator[tuple[str, str]]:
+    """Read-only migration map for files in the legacy SQLite attachment layout."""
+    from persistence.sqlite.gateway.hosted_room_attachments import legacy_attachment_keys as keys
+
+    return keys(home)
 
 
 def _state_db(scope: ProfileScope) -> Path:

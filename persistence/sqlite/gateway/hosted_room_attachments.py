@@ -1,7 +1,14 @@
-"""``HostedRoomAttachmentRepository`` on SQLite: room attachment rows and their content-deduplicated blob files
-in the hosted-room tables of either file.
+"""SQLite hosted room attachment rows and their content-deduplicated blobs.
 
-Blob bytes are files under ``<dir of the file>/hosted-room-attachments/blobs/`` (``HostedFiles.attachment_root``). A blob is written or verified inside the write transaction that records it, so a committed row always names a verified file; released blobs are unlinked after the commit, and the orphan sweep renames ``.tmp-`` staging files, ``.prune-`` quarantine files and unreferenced ``blob_*`` files inside its own write and unlinks them after it. The first attachment verb on a file in a process first runs the file's setup: the attachment tables in their own ``BEGIN IMMEDIATE``, the reconciliation of commitments their durable events name, then the prune with its sweep. ``put`` prunes again before it stores, so an expired upload never holds quota. On a read-only handle the read verbs skip that setup and only read: a file without the attachment tables holds no attachment, a missing blob reads as on a writable handle, a commitment its durable event names is never read as expired (the reconciliation's rule, applied on the read), and tables older than this version are refused, never migrated. The quotas are the ``session_rules.hosted_attachments`` constants.
+The database owns the byte store. Local files retain the private directory beside
+it; remote keys additionally name the placement because the install's two files
+share one home. Put writes or verifies bytes inside the row write. After prune
+commits, the sweep rechecks ownership under a writer fence before deleting remote
+objects or quarantining local files. Private quarantine names are unlinked later.
+
+First touch initializes the tables, reconciles commitments against durable events,
+then prunes. Put prunes again before quota checks. Read-only handles skip setup,
+refuse outdated tables, and apply the reconciliation rule while reading.
 """
 
 from __future__ import annotations
@@ -15,10 +22,13 @@ import stat
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
+import blob_storage
 from hermes_dir_acl import make_user_dir
 from persistence import JsonValue, PermanentStoreError
 from persistence.gateway.hosted_rooms import (
@@ -40,9 +50,9 @@ from session_rules.hosted_rooms import clock
 
 from .._backend import SQLiteStore, register_repository, translated
 from ._hosted_rooms_common import table_columns, table_exists
-from ._hosted_store import HostedFiles
+from ._hosted_store import ATTACHMENT_DIR_NAME, HostedFiles, shared_state_path
 
-__all__ = ["SQLiteHostedRoomAttachmentRepository", "retain_message_attachments"]
+__all__ = ["SQLiteHostedRoomAttachmentRepository", "legacy_attachment_keys", "retain_message_attachments"]
 
 _T = TypeVar("_T")
 
@@ -125,9 +135,45 @@ def _initialize(conn: sqlite3.Connection) -> None:
 # ── blob files ────────────────────────────────────────────────────────────────
 
 
-def _blob_path(blob_root: Path, blob_id: str) -> Path:
+_PREFIX = f"{ATTACHMENT_DIR_NAME}/blobs/"
+
+
+@dataclass(frozen=True)
+class _RemoteBlobs:
+    storage: blob_storage.Storage
+    prefix: str
+
+    def key(self, blob_id: str) -> str:
+        _validate_blob_id(blob_id)
+        return self.prefix + blob_id
+
+
+_BlobRoot = Path | _RemoteBlobs
+
+
+def _validate_blob_id(blob_id: str) -> None:
     if _BLOB_ID_RE.fullmatch(blob_id) is None:
         raise AttachmentIntegrityError("stored blob id is invalid")
+
+
+def legacy_attachment_keys(home: Path) -> Iterator[tuple[str, str]]:
+    """Map each owned local blob to its placement-specific key, never setting up the databases."""
+    from sqlite_support import read_only_db_uri
+
+    for placement, db in (("profile", home / "state.db"), ("shared", shared_state_path(home))):
+        if db.parent != home or not db.is_file():
+            continue
+        with closing(sqlite3.connect(read_only_db_uri(db), uri=True)) as conn:
+            if not table_exists(conn, "hosted_room_attachment_blobs"):
+                continue
+            rows = conn.execute("SELECT blob_id FROM hosted_room_attachment_blobs ORDER BY blob_id").fetchall()
+        for (blob_id,) in rows:
+            _validate_blob_id(blob_id)
+            yield _PREFIX + blob_id, f"{_PREFIX}{placement}/{blob_id}"
+
+
+def _blob_path(blob_root: Path, blob_id: str) -> Path:
+    _validate_blob_id(blob_id)
     return blob_root / blob_id
 
 
@@ -155,21 +201,35 @@ def _open_blob(blob_root: Path, *, blob_id: str, size: int) -> int:
     return descriptor
 
 
-def _read_blob(blob_root: Path, *, blob_id: str, size: int, sha256: str) -> bytes:
-    descriptor = _open_blob(blob_root, blob_id=blob_id, size=size)
-    try:
-        with os.fdopen(descriptor, "rb", closefd=False) as handle:
-            data = handle.read(MAX_ATTACHMENT_BYTES + 1)
-    finally:
-        os.close(descriptor)
+def _read_blob(blob_root: _BlobRoot, *, blob_id: str, size: int, sha256: str) -> bytes:
+    if isinstance(blob_root, _RemoteBlobs):
+        key = blob_root.key(blob_id)
+        try:
+            with closing(blob_root.storage.get(key)) as handle:
+                data = handle.read(MAX_ATTACHMENT_BYTES + 1)
+        except OSError as exc:
+            raise AttachmentIntegrityError("canonical attachment blob is unavailable") from exc
+    else:
+        descriptor = _open_blob(blob_root, blob_id=blob_id, size=size)
+        try:
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                data = handle.read(MAX_ATTACHMENT_BYTES + 1)
+        finally:
+            os.close(descriptor)
     if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
         raise AttachmentIntegrityError("canonical attachment blob failed SHA-256 validation")
     return data
 
 
-def _read_blob_range(blob_root: Path, *, blob_id: str, size: int, offset: int, length: int) -> bytes:
+def _read_blob_range(blob_root: _BlobRoot, *, blob_id: str, size: int, offset: int, length: int) -> bytes:
     """One slice of the blob; the row's SHA-256 is the caller's whole-file digest and the
     receiver verifies the reassembled bytes against it, so no slice is hashed here."""
+    if isinstance(blob_root, _RemoteBlobs):
+        key = blob_root.key(blob_id)
+        try:
+            return blob_root.storage.get_range(key, offset=offset, length=length, size=size)
+        except OSError as exc:
+            raise AttachmentIntegrityError("canonical attachment blob is unavailable") from exc
     descriptor = _open_blob(blob_root, blob_id=blob_id, size=size)
     try:
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
@@ -389,9 +449,19 @@ class SQLiteHostedRoomAttachmentRepository:
     def _blob_root(self, placement: HostedPlacement) -> Path:
         return self._files.attachment_root(placement) / "blobs"
 
-    def _read_root(self, placement: HostedPlacement, now: float) -> Path:
+    def _byte_store(self, placement: HostedPlacement) -> _BlobRoot:
+        local = self._blob_root(placement)
+        home = self._files.path(placement).parent
+        if local != home / ATTACHMENT_DIR_NAME / "blobs":
+            return local  # Explicit custom roots are always private filesystem stores.
+        storage = blob_storage.storage_for_home(home)
+        if isinstance(storage, blob_storage.Filesystem):
+            return local
+        return _RemoteBlobs(storage, f"{_PREFIX}{placement}/")
+
+    def _read_root(self, placement: HostedPlacement, now: float) -> _BlobRoot:
         """The blob directory for a read verb: a writable handle runs ``_open`` first; a read-only handle only reads, so it creates, chmods, prunes and migrates nothing."""
-        return self._blob_root(placement) if self._store.read_only else self._open(placement, now)
+        return self._byte_store(placement) if self._store.read_only else self._open(placement, now)
 
     def _read_rows(self, placement: HostedPlacement, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """``fn`` on a read connection of the placement's file; a read-only handle refuses attachment tables older than this version instead of migrating them."""
@@ -404,35 +474,36 @@ class SQLiteHostedRoomAttachmentRepository:
             return fn(conn)
         return self._files._hosted_read(placement, _current)
 
-    def _open(self, placement: HostedPlacement, now: float) -> Path:
+    def _open(self, placement: HostedPlacement, now: float) -> _BlobRoot:
         """Prepare the private root, run the first-touch schema, reconciliation and prune of this file once per process, and return the blob directory."""
         self._files.refuse_read_only()
         root = self._files.attachment_root(placement)
-        blob_root = root / "blobs"
-        make_user_dir(root, parents=True, exist_ok=True, mode=0o700)
-        make_user_dir(blob_root, parents=True, exist_ok=True, mode=0o700)
-        for path in (root, blob_root):
-            try:
-                os.chmod(path, 0o700)
-            except OSError:
-                pass
+        blob_root = self._byte_store(placement)
+        if isinstance(blob_root, Path):
+            for path in (root, blob_root):
+                make_user_dir(path, parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.chmod(path, 0o700)
+                except OSError:
+                    pass
         with _STARTED_LOCK:
-            if self._startup_key(placement, root) in _STARTED:
+            if self._startup_key(placement, blob_root) in _STARTED:
                 return blob_root
             self._files._hosted_write(placement, _initialize, immediate=True)
             self._reconcile_room_events(placement, now)
-            self._prune(placement, now)
-            _STARTED.add(self._startup_key(placement, root))
+            self._prune(placement, now, blob_root)
+            _STARTED.add(self._startup_key(placement, blob_root))
         return blob_root
 
-    def _startup_key(self, placement: HostedPlacement, root: Path) -> tuple[str, str, int, int] | None:
+    def _startup_key(self, placement: HostedPlacement, root: _BlobRoot) -> tuple[str, str, int, int] | None:
         """Identity of the database FILE, so a recreated file is set up again."""
         db_path = self._files.path(placement)
         try:
             info = db_path.stat()
         except OSError:
             return None
-        return str(db_path.resolve()), str(root.resolve()), info.st_dev, info.st_ino
+        namespace = root.prefix if isinstance(root, _RemoteBlobs) else str(root.resolve())
+        return str(db_path.resolve()), namespace, info.st_dev, info.st_ino
 
     def _reconcile_room_events(self, placement: HostedPlacement, now: float) -> int:
         """Recover only attachment commitments named by the durable event payload."""
@@ -476,7 +547,7 @@ class SQLiteHostedRoomAttachmentRepository:
             return int(changed)
         return self._files._hosted_write(placement, _txn, immediate=True)
 
-    def _prune(self, placement: HostedPlacement, now: float) -> int:
+    def _prune(self, placement: HostedPlacement, now: float, blob_root: _BlobRoot | None = None) -> int:
         """Internal step ``prune_expired_attachments``: mark disbanded rooms' rows, delete expired rows and their last
         blob references, then unlink the released blobs after the commit and sweep orphans."""
         def _txn(conn: sqlite3.Connection) -> tuple[int, list[str]]:
@@ -536,17 +607,42 @@ class SQLiteHostedRoomAttachmentRepository:
                     ((blob_id,) for blob_id in removed_blob_ids),
                 )
             return removed, removed_blob_ids
-        removed, removed_blob_ids = self._files._hosted_write(placement, _txn, immediate=True)
-        blob_root = self._blob_root(placement)
-        for blob_id in removed_blob_ids:
-            _blob_path(blob_root, blob_id).unlink(missing_ok=True)
-        self._sweep_orphans(placement)
+        removed, _ = self._files._hosted_write(placement, _txn, immediate=True)
+        self._sweep_orphans(placement, blob_root)
         return removed
 
-    # Moves stray staging, quarantine and unreferenced blob files aside inside a write, then unlinks them.
-    def _sweep_orphans(self, placement: HostedPlacement) -> None:
-        """Internal step ``sweep_orphan_blobs``."""
-        blob_root = self._blob_root(placement)
+    def _sweep_remote(self, placement: HostedPlacement, root: _RemoteBlobs) -> None:
+        # List before deleting: mutating an in-progress listing can skip pages. The
+        # listing is only a hint; even a put visible before its SQL commit must be
+        # checked against current references under the same write fence as put.
+        candidates: set[str] = set()
+        cursor = None
+        while True:
+            page = root.storage.list(root.prefix, cursor=cursor)
+            for item in page.items:
+                if item.key.startswith(root.prefix):
+                    name = item.key[len(root.prefix):]
+                    if _BLOB_ID_RE.fullmatch(name):
+                        candidates.add(name)
+            cursor = page.cursor
+            if cursor is None:
+                break
+
+        def _txn(conn: sqlite3.Connection) -> None:
+            live = {row[0] for row in conn.execute("SELECT blob_id FROM hosted_room_attachment_blobs")}
+            for blob_id in candidates - live:
+                root.storage.delete(root.key(blob_id))
+
+        if candidates:
+            self._files._hosted_write(placement, _txn, immediate=True)
+
+    def _sweep_orphans(self, placement: HostedPlacement, blob_root: _BlobRoot | None = None) -> None:
+        """Reclaim only objects orphaned after the prune transaction has committed."""
+        if blob_root is None:
+            blob_root = self._byte_store(placement)
+        if isinstance(blob_root, _RemoteBlobs):
+            self._sweep_remote(placement, blob_root)
+            return
 
         # The listing runs inside the write transaction, so a concurrent put's blob and row land
         # wholly before or wholly after it.
@@ -555,13 +651,34 @@ class SQLiteHostedRoomAttachmentRepository:
                 candidates = tuple(blob_root.iterdir())
             except OSError:
                 return []
+            if not candidates or not table_exists(conn, "hosted_room_attachment_blobs"):
+                return []
+            live = {row[0] for row in conn.execute("SELECT blob_id FROM hosted_room_attachment_blobs")}
+            # The install's two DBs share the legacy directory. Take the second
+            # writer fence *after* listing (a newly created DB cannot own an
+            # earlier candidate). Never wait on a reciprocal sweep: retry later.
+            home = self._files.path(placement).parent
+            other = home / "state.db" if placement == "shared" else shared_state_path(home)
+            if other.parent != home or blob_root != home / ATTACHMENT_DIR_NAME / "blobs":
+                return _quarantine(candidates, live)
+            try:
+                other.stat()
+            except FileNotFoundError:
+                return _quarantine(candidates, live)
+            except OSError:
+                return []
+            uri = other.absolute().as_uri() + "?mode=rw"
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=0)) as sibling:
+                    sibling.execute("BEGIN IMMEDIATE")
+                    if table_exists(sibling, "hosted_room_attachment_blobs"):
+                        live.update(row[0] for row in sibling.execute("SELECT blob_id FROM hosted_room_attachment_blobs"))
+                    return _quarantine(candidates, live)
+            except sqlite3.Error:
+                return []
+
+        def _quarantine(candidates: tuple[Path, ...], live: set[str]) -> list[Path]:
             quarantined: list[Path] = []
-            live = {
-                str(row["blob_id"])
-                for row in conn.execute(
-                    "SELECT blob_id FROM hosted_room_attachment_blobs"
-                )
-            }
             for index, path in enumerate(candidates):
                 if not (
                     path.name.startswith((".tmp-", ".prune-"))
@@ -605,7 +722,7 @@ class SQLiteHostedRoomAttachmentRepository:
             # Long-lived gateways keep one store instance. Reclaim abandoned
             # uploads before applying quotas so an expired failed send cannot
             # permanently exhaust the room without a process restart.
-            self._prune(placement, now)
+            self._prune(placement, now, blob_root)
 
             def _txn(conn: sqlite3.Connection) -> dict[str, Any]:
                 existing = conn.execute(
@@ -669,8 +786,10 @@ class SQLiteHostedRoomAttachmentRepository:
                     if physical + len(data) > MAX_GATEWAY_BLOB_BYTES:
                         raise AttachmentQuotaError("gateway attachment quota exceeded")
                     blob_id = f"blob_{secrets.token_hex(16)}"
-                    target = _blob_path(blob_root, blob_id)
-                    _write_blob(target, data)
+                    if isinstance(blob_root, _RemoteBlobs):
+                        blob_root.storage.put(blob_root.key(blob_id), data, if_absent=True)
+                    else:
+                        _write_blob(_blob_path(blob_root, blob_id), data)
                     conn.execute(
                         """INSERT INTO hosted_room_attachment_blobs
                            (blob_id, sha256, size, ref_count, created_at)
@@ -946,7 +1065,7 @@ class SQLiteHostedRoomAttachmentRepository:
         with translated():
             blob_root = self._read_root(placement, clock(now))
             row = self._read_rows(placement, _first)
-            # No execution lock or SQLite snapshot spans filesystem/hash work.
+            # No execution lock or SQLite snapshot spans blob I/O or hashing.
             data = _read_blob(
                 blob_root, blob_id=str(row["blob_id"]), size=int(row["size"]), sha256=str(row["sha256"]),
             )
