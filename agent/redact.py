@@ -1020,15 +1020,18 @@ def _is_flag_path_reference(flag: str, value: str) -> bool:
 
 def _redact_cli_secrets(text: str, mask=None) -> str:
     """Mask credentials written as command-line flags and connection-string keys."""
+    if "-" not in text and "=" not in text:
+        return text
+
     def sub(m: "re.Match[str]") -> str:
         return _mask_flag_value(m, mask)
 
-    if "=" in text or " " in text:
+    if "-" in text and ("=" in text or " " in text):
         if _CLI_SECRET_FLAG_GATE.search(text):
             text = _CLI_SECRET_FLAG_RE.sub(sub, text)
-        if _CLI_LOGIN_GATE.search(text):
+        if "-p" in text and _CLI_LOGIN_GATE.search(text):
             text = _CLI_LOGIN_P_RE.sub(sub, text)
-    if _CONNSTR_GATE.search(text):
+    if "=" in text and _CONNSTR_GATE.search(text):
         text = _CONNSTR_SECRET_KEY_RE.sub(sub, text)
     return text
 

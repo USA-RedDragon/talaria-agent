@@ -17,6 +17,19 @@ def _ensure_redaction_enabled(monkeypatch):
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
 
 
+def test_cli_redaction_skips_impossible_scans(monkeypatch):
+    from agent import redact
+
+    class Unexpected:
+        def search(self, text):
+            pytest.fail("unnecessary regex scan")
+
+    for gate in ("_CLI_SECRET_FLAG_GATE", "_CLI_LOGIN_GATE", "_CONNSTR_GATE"):
+        monkeypatch.setattr(redact, gate, Unexpected())
+    text = "plain streamed output with no options or assignments\n" * 200
+    assert redact._redact_cli_secrets(text) == text
+
+
 class TestKnownPrefixes:
 
     def test_dotted_sk_and_prefixless_zhipu_keys_fully_masked_on_every_surface(self):
