@@ -52,6 +52,36 @@ def _write_session_change(db_path, title):
     conn.close()
 
 
+def test_idle_watches_share_scope_but_follow_a_retargeted_profile(watcher_home, monkeypatch):
+    import persistence_assembly
+
+    home, _ = watcher_home
+    first, second = home / "one", home / "two"
+    first.mkdir()
+    second.mkdir()
+    link = home / "active"
+    link.symlink_to(first, target_is_directory=True)
+    monkeypatch.setattr(server, "_hermes_home", str(link))
+    monkeypatch.setattr(server, "_served_profile_homes", set())
+    calls = []
+    scope = persistence_assembly.profile_scope
+
+    def counted(*args, **kwargs):
+        result = scope(*args, **kwargs)
+        calls.append(result.profile_dir)
+        return result
+
+    monkeypatch.setattr(persistence_assembly, "profile_scope", counted)
+    for _ in range(3):
+        server._sessions_sig()
+        server._groups_sig()
+    assert calls.count(first) == 1
+    link.unlink()
+    link.symlink_to(second, target_is_directory=True)
+    server._sessions_sig()
+    assert calls.count(second) == 1
+
+
 def test_first_sighting_seeds_without_broadcasting(watcher_home):
     home, events = watcher_home
     (home / "cron" / "jobs.json").write_text("[]")

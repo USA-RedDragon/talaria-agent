@@ -5,6 +5,7 @@ rebound onto server.py's globals at install time (method_ctx.bind_module)."""
 from __future__ import annotations
 
 import itertools
+from functools import lru_cache
 from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -370,6 +371,12 @@ def _watched_homes() -> tuple[Path, ...]:
     return (_watcher_home(), *_served_profile_homes)
 
 
+@lru_cache(maxsize=64)
+def _watch_store(canonical_home: Path):
+    from persistence_assembly import profile_scope, store_location
+    return store_location(profile_scope(home=canonical_home))
+
+
 def _sessions_sig():
     """Session-table content across the active and served profile stores.
 
@@ -378,10 +385,9 @@ def _sessions_sig():
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
     """
-    from persistence_assembly import profile_scope, store_location
     entries = []
     for root in _watched_homes():
-        location = store_location(profile_scope(home=root))
+        location = _watch_store(root.expanduser().resolve())
         signature = None if location is None else _session_db_content_sig(location)
         # (home, store, signature): the payload reads the moved ids from the store and the home's listing config.
         entries.append(None if signature is None else (root, location, signature))
@@ -482,15 +488,15 @@ def _groups_sig() -> dict:
     from functools import partial
 
     from gateway.hosted_rooms import default_db_path
-    from persistence_assembly import profile_scope, store_location
+    from hermes_constants import get_hermes_home
     from tui_gateway.hosted_room_service import live_room_services
     services = live_room_services()
     # Each file with how it is read: a served home's own store, the install's shared room store through the
     # active home, and each room service's store through its own handle; a store with no file is skipped.
     stores = {Path(path).resolve(): reader for path, reader in (
         *((location, (location, "profile"))
-          for location in (store_location(profile_scope(home=root)) for root in _watched_homes())),
-        (default_db_path(), (store_location(profile_scope()), "shared")),
+          for location in (_watch_store(root.expanduser().resolve()) for root in _watched_homes())),
+        (default_db_path(), (_watch_store(get_hermes_home().expanduser().resolve()), "shared")),
         *((service.db_path, (service.store, service.placement)) for service in services)) if reader[0] is not None}
     rooms: dict[str, list] = {}
     for store, (target, placement) in stores.items():
