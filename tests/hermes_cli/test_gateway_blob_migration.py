@@ -57,6 +57,7 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
         "cache/images/dashboard_20261221_a1b2c3d4_paste.png": b"paste",
         "image_cache/dashboard_20261221_a1b2c3d4_paste.png": b"legacy paste",
         "images/pdf_p1_abcd.png": b"pdf page",
+        "images/clip_abcd.png": b"clipboard image",
         "cache/images/upload_sample.png": b"file attach image",
         "assets/avatar.webp": b"profile avatar",
         "kanban/attachments/task-1/deliverable.pdf": b"default board",
@@ -78,9 +79,9 @@ def test_migration_copies_only_known_blobs_and_is_idempotent(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     first = migrate_blobs(source, destination)
-    assert (first.copied, first.existing) == (15, 0)
+    assert (first.copied, first.existing) == (16, 0)
     second = migrate_blobs(source, destination)
-    assert (second.copied, second.existing) == (0, 15)
+    assert (second.copied, second.existing) == (0, 16)
     assert {entry.key for entry in destination.list().items} == {
         key.replace("document_cache/native-inputs/", "cache/documents/native-inputs/")
         .replace("hosted-room-attachments/blobs/", "hosted-room-attachments/blobs/profile/") for key in keys

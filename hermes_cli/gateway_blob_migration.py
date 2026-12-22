@@ -16,7 +16,7 @@ _NATIVE = re.compile(r"(?:cache/documents|document_cache)/native-inputs/[a-f0-9]
 _NATIVE_PREFIX = "cache/documents/native-inputs/"
 _OLD_NATIVE_PREFIX = "document_cache/native-inputs/"
 _PICKED_IMAGES = ("cache/images/dashboard_", "image_cache/dashboard_", "cache/images/upload_",
-                  "image_cache/upload_", "images/upload_", "images/pdf_p")
+                  "image_cache/upload_", "images/upload_", "images/pdf_p", "images/clip_")
 _AVATARS = frozenset({"assets/avatar.png", "assets/avatar.jpg", "assets/avatar.webp"})
 _ARCHIVED_BOARD = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}-[0-9]+(?:-[1-9][0-9]*)?")
 _COPY_CHUNK = 1024 * 1024
