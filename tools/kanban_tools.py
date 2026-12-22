@@ -1134,7 +1134,7 @@ def _handle_attachments(args: dict, **kw) -> str:
         return json.dumps({
             "ok": True, "task_id": tid,
             "attachments": [
-                _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
+                _fields(a, _ATTACHMENT_FIELDS) for a in kb.worker_attachments(conn, tid)]})
 
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:

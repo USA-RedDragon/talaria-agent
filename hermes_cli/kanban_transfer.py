@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_blobs import AttachmentStore
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.archive_safe import (
     archive_root_dirs,
@@ -143,6 +144,7 @@ def export_board(
             _scrub_local_state(snapshot)
             snapshot.commit()
             counts = _count_rows(snapshot)
+            attachments = AttachmentStore(slug).export(snapshot, staged / "attachments") if include_attachments else 0
 
         meta = kb.read_board_metadata(slug)
         # Both name a location on the exporting machine; the importer
@@ -152,7 +154,6 @@ def export_board(
         meta["project_id"] = None
         _write_json(staged / "board.json", meta)
 
-        attachments = copy_regular_files(kb.attachments_root(slug), staged / "attachments") if include_attachments else 0
         logs = copy_regular_files(kb.worker_logs_dir(slug), staged / "logs") if include_logs else 0
 
         from hermes_cli.version_info import get_version_info
@@ -301,7 +302,7 @@ def import_board(
         raise ValueError("a kanban board archive must contain exactly one top-level directory")
     archive_root = roots.pop()
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory() as tmpdir, contextlib.ExitStack() as rollback:
         staging = Path(tmpdir)
         safe_extract_targz(archive, staging)
         extracted = staging / archive_root
@@ -322,12 +323,14 @@ def import_board(
         staged_meta = _read_board_metadata(extracted / "board.json")
 
         board_root = kb.board_dir(target)
+        AttachmentStore(target).import_files(extracted / "attachments", rollback)
         board_root.mkdir(parents=True, exist_ok=True)
         shutil.move(str(staged_db), str(board_root / "kanban.db"))
         for tree in ("attachments", "logs"):
             src = extracted / tree
             if src.is_dir():
                 shutil.move(str(src), str(board_root / tree))
+        rollback.pop_all()
 
     # Rewritten rather than moved across: the archive's copy names a slug
     # and a workdir that belong to the exporting machine.

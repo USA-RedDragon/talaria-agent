@@ -323,3 +323,303 @@ def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
         assert kb.list_attachments(conn, task_id) == []
     finally:
         conn.close()
+
+
+@pytest.fixture
+def remote(kanban_home, tmp_path, monkeypatch):
+    import asyncio
+    import blob_storage
+
+    # Independent object directory, with no client-visible local path.
+    bucket = blob_storage.Filesystem(tmp_path / "bucket")
+
+    class Remote:
+        def local_path(self, key):
+            return None
+
+        def put(self, key, data, content_type="application/octet-stream", *, if_absent=False):
+            assert if_absent
+            bucket.put(key, data, content_type, if_absent=True)
+
+        def __getattr__(self, name):
+            return getattr(bucket, name)
+
+    def configured(home=None):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        assert home == kanban_home
+        return Remote()
+
+    monkeypatch.setattr(blob_storage, "storage_for_home", configured)
+    return bucket
+
+
+def test_remote_attachment_collision_and_last_reference_delete(kanban_home, remote):
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        key = f"kanban/attachments/{tid}/report.txt"
+        remote.put(key, b"old")
+        aid = kb.store_attachment_bytes(conn, tid, "report.txt", b"new")
+        att = kb.get_attachment(conn, aid)
+        assert att.filename == "report (1).txt"
+        assert remote.local_path(key).read_bytes() == b"old"
+        uploaded = remote.local_path(Path(att.stored_path).relative_to(kanban_home).as_posix())
+        assert uploaded.read_bytes() == b"new"
+        duplicate = kb.add_attachment(conn, tid, filename="copy", stored_path=att.stored_path)
+        kb.delete_attachment(conn, aid)
+        assert uploaded.exists()
+        kb.delete_attachment(conn, duplicate)
+        assert not uploaded.exists()
+        assert not Path(att.stored_path).exists()
+
+
+def test_remote_named_board_cold_download_and_worker_context(client, remote, kanban_home):
+    kb.create_board("docs")
+    with kbc.connect_closing(board="docs") as conn:
+        tid = _make_task(conn)
+        api = "/api/plugins/kanban"
+        upload = client.post(f"{api}/tasks/{tid}/attachments?board=docs",
+                             files={"file": ("proof.pdf", b"proof", "application/pdf")})
+        assert upload.status_code == 200, upload.text
+        att = upload.json()["attachment"]
+        path = Path(att["stored_path"])
+        key = f"kanban/boards/docs/attachments/{tid}/proof.pdf"
+        assert path == kanban_home / key
+        assert remote.local_path(key).read_bytes() == b"proof"
+        path.unlink(missing_ok=True)
+        url = f"{api}/attachments/{att['id']}?board=docs"
+        assert client.get(url).content == b"proof"
+        path.unlink(missing_ok=True)
+        assert str(path) in kb.build_worker_context(conn, tid)
+        assert path.read_bytes() == b"proof"
+        assert client.delete(url).status_code == 200
+        assert not path.exists() and not remote.exists(key)
+
+
+def test_remote_cross_task_row_cannot_fetch_or_delete(client, remote, kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        key = "kanban/attachments/other/secret.pdf"
+        remote.put(key, b"private")
+        path = kanban_home / key
+        aid = kb.add_attachment(conn, tid, filename=path.name, stored_path=str(path))
+        url = f"/api/plugins/kanban/attachments/{aid}"
+        assert client.get(url).status_code == 404
+        assert not path.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"private")
+        assert client.get(url).status_code == 404
+        kb.delete_attachment(conn, aid)
+        assert remote.exists(key) and path.exists()
+
+
+def test_remote_scratch_rollback_and_parent_handoff(remote, kanban_home, monkeypatch):
+    from hermes_cli import kanban_db_workspace as workspace
+
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        child = _make_task(conn, "child")
+        kb.link_tasks(conn, tid, child)
+        ws = workspace.resolve_workspace(kb.get_task(conn, tid))
+        workspace.set_workspace_path(conn, tid, ws)
+        source = ws / "out.txt"
+        source.write_bytes(b"output")
+        key = f"kanban/attachments/{tid}/out.txt"
+        remote.put(key, b"prior")
+        staged = f"kanban/attachments/{tid}/out_1.txt"
+        metadata = {"artifacts": [str(source)]}
+
+        def fail(*args, **kwargs):
+            assert remote.local_path(staged).read_bytes() == b"output"
+            raise RuntimeError("DB failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kb, "_insert_completion_attachment", fail)
+            with pytest.raises(RuntimeError, match="DB failure"):
+                kb.complete_task(conn, tid, result="ok", metadata=metadata)
+        assert not remote.exists(staged)
+        assert remote.local_path(key).read_bytes() == b"prior"
+        assert source.exists()
+        assert kb.complete_task(conn, tid, result="ok", metadata=metadata)
+        path = kanban_home / staged
+        assert kb.latest_run(conn, tid).metadata["artifacts"] == [str(path)]
+        path.unlink(missing_ok=True)
+        kb.build_worker_context(conn, child)
+        assert path.read_bytes() == b"output"
+
+
+def test_remote_notification_uses_registered_paths_only(remote, kanban_home, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(kanban_home))
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        task = kb.get_task(conn, tid)
+        aid = kb.store_attachment_bytes(conn, tid, "proof.pdf", b"proof")
+        path = Path(kb.get_attachment(conn, aid).stored_path)
+        path.unlink(missing_ok=True)
+        forged = path.with_name("not-registered.pdf")
+        remote.put(forged.relative_to(kanban_home).as_posix(), b"private")
+        kb.create_board("elsewhere")
+        other = kb.task_attachments_dir(tid, board="elsewhere") / "other.pdf"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"other")
+        local = kb.workspaces_root("elsewhere") / "task" / "attachments" / "local.pdf"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"local")
+    adapter = AsyncMock()
+    asyncio.run(GatewayKanbanWatchersMixin()._deliver_kanban_artifacts(
+        adapter=adapter, chat_id="chat", metadata={}, task=task,
+        event_payload={"artifacts": [str(path), str(forged), str(other)]},
+    ))
+    adapter.send_document.assert_awaited_once_with(chat_id="chat", file_path=str(path), metadata={})
+    assert path.read_bytes() == b"proof" and not forged.exists()
+    from gateway.kanban_watchers import _delivery_paths
+    assert _delivery_paths([str(local)], "elsewhere", tid) == [str(local)]
+
+
+def test_remote_board_transfer_archive_and_purge(remote, kanban_home, tmp_path):
+    from hermes_cli import kanban_transfer as transfer
+
+    kb.create_board("alpha")
+    with kbc.connect_closing(board="alpha") as conn:
+        tid = _make_task(conn)
+        aid = kb.store_attachment_bytes(conn, tid, "photo.png", b"picture", board="alpha")
+        path = Path(kb.get_attachment(conn, aid).stored_path)
+    path.unlink(missing_ok=True)
+    original = path.relative_to(kanban_home).as_posix()
+    exported = transfer.export_board("alpha", str(tmp_path / "export"))
+    assert exported["counts"]["attachment_files"] == 1
+    restored = transfer.import_board(exported["archive"], slug="beta")
+    assert restored["attachments_restored"] == 1
+    copied = f"kanban/boards/beta/attachments/{tid}/photo.png"
+    assert remote.local_path(copied).read_bytes() == b"picture"
+    kb.remove_board("beta", archive=False)
+    assert not remote.exists(copied)
+    assert remote.exists(original)
+    archived = Path(kb.remove_board("alpha")["new_path"]) / "attachments" / tid / "photo.png"
+    assert not remote.exists(original)
+    assert remote.local_path(archived.relative_to(kanban_home).as_posix()).read_bytes() == b"picture"
+
+
+def test_remote_unrelated_database_and_symlink_cannot_restore(remote, kanban_home, tmp_path, client):
+    foreign = tmp_path / "foreign.db"
+    kb.init_db(db_path=foreign)
+    with kbc.connect_closing(db_path=foreign) as conn:
+        tid = _make_task(conn)
+        key = f"kanban/attachments/{tid}/proof.txt"
+        path = kanban_home / key
+        remote.put(key, b"proof")
+        kb.add_attachment(conn, tid, filename=path.name, stored_path=str(path))
+        assert str(path) not in kb.build_worker_context(conn, tid)
+        assert str(path) not in kb.build_worker_context(conn, tid, restore=False)
+        assert not path.exists()
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        key = f"kanban/attachments/{tid}/proof.txt"
+        path = kanban_home / key
+        remote.put(key, b"proof")
+        path.parent.mkdir(parents=True)
+        path.symlink_to(foreign)
+        aid = kb.add_attachment(conn, tid, filename=path.name, stored_path=str(path))
+        assert client.get(f"/api/plugins/kanban/attachments/{aid}").status_code == 404
+        assert str(path) not in kb.build_worker_context(conn, tid)
+        assert path.is_symlink()
+
+
+def test_custom_attachment_root_keeps_local_names(remote, tmp_path, monkeypatch):
+    import os
+    custom = tmp_path / "user-files"
+    monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", str(custom))
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        name = "time:12." if os.name != "nt" else "time.txt"
+        aid = kb.store_attachment_bytes(conn, tid, name, b"here")
+        path = custom / tid / name
+        assert path.read_bytes() == b"here"
+        assert str(path) in kb.build_worker_context(conn, tid)
+        kb.delete_attachment(conn, aid)
+        assert not path.exists() and not remote.list().items
+
+
+@pytest.mark.parametrize("archive", [True, False])
+def test_s3_hard_task_deletion_cleans_attachments(kanban_home, monkeypatch, archive):
+    import blob_storage
+    from tests.test_blob_storage_s3 import Bucket
+
+    bucket = Bucket()
+    monkeypatch.setattr(blob_storage, "_new_s3_client", lambda config: bucket)
+    (kanban_home / "config.yaml").write_text(
+        "blob_storage:\n  driver: s3\n  s3:\n    bucket: test-bucket\n    region: us-east-1\n    prefix: media\n"
+    )
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        aid = kb.store_attachment_bytes(conn, tid, "report.txt", b"report", content_type="text/plain")
+        path = Path(kb.get_attachment(conn, aid).stored_path)
+        key = f"media/default/kanban/attachments/{tid}/report.txt"
+        assert bucket.calls == [("test-bucket", key, "text/plain", "*")]
+        assert not kb.delete_archived_task(conn, tid)
+        if archive:
+            assert kb.archive_task(conn, tid)
+        path.unlink(missing_ok=True)
+        assert str(path) in kb.build_worker_context(conn, tid)
+        assert path.read_bytes() == b"report"
+        assert (kb.delete_archived_task if archive else kb.delete_task)(conn, tid)
+        assert kb.get_attachment(conn, aid) is None
+        assert not bucket.objects and not path.exists()
+
+
+def test_remote_worker_bind_rechecks_claim_and_recovers_after_cache_loss(remote, monkeypatch):
+    import json
+    import os
+    from gateway import session_kanban
+    from persistence.core.errors import AuthorityRefusal
+
+    kb.create_board("docs")
+    with kbc.connect_closing(board="docs") as conn:
+        tid = kb.create_task(conn, title="worker", assignee="default")
+        aid = kb.store_attachment_bytes(conn, tid, "data.csv", b"data", board="docs")
+        path = Path(kb.get_attachment(conn, aid).stored_path)
+        task = kb.claim_task(conn, tid)
+        path.unlink(missing_ok=True)
+        assert str(path) in kb.build_worker_context(conn, tid, restore=False)
+        assert not path.exists()
+    context = dict(task_id=tid, board="docs", run_id=task.current_run_id, claim_lock=task.claim_lock,
+                   db=str(kb.kanban_db_path("docs")), workspaces_root=str(kb.workspaces_root("docs")),
+                   workspace=str(kb.workspaces_root("docs")), profile="default", branch=None, tenant=None,
+                   goal_mode=False, max_runtime_seconds=None)
+    monkeypatch.setattr(session_kanban, "_watch_submitter", lambda *args: None)
+    monkeypatch.setattr(os, "chdir", lambda *args: None)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+
+    def bind(**overrides):
+        session_kanban.bind_worker_context({"policy": {
+            "source": "kanban", "kanban_json": json.dumps(context | overrides),
+        }})
+
+    with pytest.raises(AuthorityRefusal):
+        bind(claim_lock="wrong")
+    assert not path.exists()
+    bind()
+    assert path.read_bytes() == b"data"
+
+
+def test_remote_respects_existing_local_files_and_does_not_clobber_edits(kanban_home, remote):
+    with kbc.connect_closing() as conn:
+        tid = _make_task(conn)
+        before = kb.task_attachments_dir(tid) / "draft.md"
+        before.parent.mkdir(parents=True)
+        before.write_bytes(b"pending migration")
+        aid = kb.store_attachment_bytes(conn, tid, before.name, b"new draft")
+        path = Path(kb.get_attachment(conn, aid).stored_path)
+        assert path.name == "draft (1).md"
+        assert path.read_bytes() == b"new draft"
+        path.write_bytes(b"edited locally")
+        assert str(path) in kb.build_worker_context(conn, tid)
+        assert path.read_bytes() == b"edited locally"
+        assert before.read_bytes() == b"pending migration"
+        path.unlink()
+        kb.worker_attachments(conn, tid)
+        assert path.read_bytes() == b"new draft"

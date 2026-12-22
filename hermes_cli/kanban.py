@@ -789,7 +789,7 @@ def _cmd_attachments(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
-        atts = kb.list_attachments(conn, args.task_id)
+        atts = kb.worker_attachments(conn, args.task_id)
     if _json_out(args, [_obj_dict(a, _ATTACHMENT_FIELDS) for a in atts], ascii=True):
         return 0
     if not atts:

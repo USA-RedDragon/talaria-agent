@@ -36,7 +36,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
-from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -467,54 +467,41 @@ def list_task_attachments(task_id: str, board: Optional[str] = Query(None)):
 
 
 @router.post("/tasks/{task_id}/attachments")
-async def upload_task_attachment(
+def upload_task_attachment(
     task_id: str,
     file: UploadFile = File(...),
     board: Optional[str] = Query(None),
     uploaded_by: Optional[str] = Form(None)):
-    """Store an upload under ``attachments_root(board)/<task_id>/`` (sanitised,
-    collision-resolved name; ``_safe_attachment_name`` ValueError → 400) and record it."""
+    """FastAPI runs the spooled file, database and blob operations off-loop."""
     with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
-        safe_name = _safe_attachment_name(file.filename or "")
-        dest_dir = kanban_db.task_attachments_dir(task_id, board=board)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = _collision_free_path(dest_dir, safe_name)  # foo.pdf → foo (1).pdf …
-        total = 0  # stream in chunks with a hard size cap so one upload can't fill the disk
         try:
-            with open(dest_path, "wb") as out:  # noqa: ASYNC230 -- chunked local write of the upload stream; open() is non-blocking in practice
-                while chunk := await file.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > KANBAN_ATTACHMENT_MAX_BYTES:
-                        out.close()
-                        dest_path.unlink(missing_ok=True)
-                        raise HTTPException(
-                            status_code=413, detail=f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit")
-                    out.write(chunk)
+            att_id = kanban_db.store_attachment_bytes(
+                conn, task_id, file.filename or "", file.file.read(KANBAN_ATTACHMENT_MAX_BYTES + 1),
+                board=board, content_type=file.content_type, uploaded_by=uploaded_by or "dashboard",
+                max_bytes=KANBAN_ATTACHMENT_MAX_BYTES,
+            )
+        except kanban_db.AttachmentTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"failed to store attachment: {exc}")
-        att_id = kanban_db.add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
-            content_type=file.content_type, size=total, uploaded_by=(uploaded_by or "dashboard"))
+            raise HTTPException(status_code=500, detail="failed to store attachment") from exc
         att = kanban_db.get_attachment(conn, att_id)
         return {"attachment": _attachment_dict(att) if att else None}
 
 
 @router.get("/attachments/{attachment_id}")
 def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
+    from hermes_cli.kanban_blobs import AttachmentStore
     with _board_conn(board) as (board, conn):
         att = kanban_db.get_attachment(conn, attachment_id)
         if att is None:
             raise HTTPException(status_code=404, detail="attachment not found")
-        # Defense in depth against a tampered DB row: the blob must still live under the board's attachments root.
-        root = kanban_db.attachments_root(board=board).resolve()
         try:
-            stored = Path(att.stored_path).resolve()
-            stored.relative_to(root)
-        except (ValueError, OSError):
-            raise HTTPException(status_code=404, detail="attachment file unavailable")
-        if not stored.is_file():
-            raise HTTPException(status_code=404, detail="attachment file missing on disk")
+            stored = AttachmentStore(board, conn).materialize(att.task_id, Path(att.stored_path))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="attachment file unavailable") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="attachment storage unavailable") from exc
         return FileResponse(path=str(stored), filename=att.filename, media_type=att.content_type or "application/octet-stream")
 
 

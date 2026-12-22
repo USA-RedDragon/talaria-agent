@@ -154,6 +154,9 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")
 
+    from hermes_cli.kanban_blobs import AttachmentStore
+    blobs = AttachmentStore(normed)
+
     # If the user removed the currently-active board, revert to default.
     if _kb.get_current_board() == normed:
         _kb.clear_current_board()
@@ -174,7 +177,8 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
         while target.exists():  # rapid double-archive
             target = archive_root / f"{normed}-{ts}-{suffix}"
             suffix += 1
-        d.rename(target)
+        with blobs.removing(d, target):
+            d.rename(target)
         # Leave an ``archived`` tombstone at the original slug. Stale dashboard
         # tabs / gateway pollers can keep calling connect(board=slug) after the
         # archive; without a marker the resurrect-guard cannot tell an archived
@@ -191,7 +195,8 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
         )
         return {"slug": normed, "action": "archived", "new_path": str(target)}
     import shutil
-    shutil.rmtree(d)
+    with blobs.removing(d):
+        shutil.rmtree(d)
     return {"slug": normed, "action": "deleted", "new_path": ""}
 
 

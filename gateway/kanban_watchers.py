@@ -37,6 +37,24 @@ _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
 
 
+def _delivery_paths(paths: list[str], board: Optional[str], task_id: Optional[str]) -> list[str]:
+    """Only an exact task row can trigger a blob read, never event or prose text alone."""
+    from gateway.platforms.base import BasePlatformAdapter
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    from hermes_cli.kanban_blobs import is_attachment_path
+
+    candidates = dict.fromkeys(os.path.expanduser(p) for p in paths if p)
+    with kb.pin_first_board_resolution():
+        managed = {p for p in candidates if is_attachment_path(Path(p), board)}
+        ready: set[str] = set()
+        if managed and task_id:
+            with kbc.connect_closing(board=board) as conn:
+                ready = {a.stored_path for a in kb.worker_attachments(conn, task_id, paths=managed)}
+    # Local only: rejection must not fall back to fetching from a sandbox.
+    return [safe for p in candidates if (p not in managed or p in ready) and os.path.isfile(p)
+            and (safe := BasePlatformAdapter.validate_media_delivery_path(p))]
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
 
@@ -149,7 +167,8 @@ class GatewayKanbanWatchersMixin:
         """Undo a claimed notification cursor after send failure."""
         self._kanban_sub_op(board, "rewind_notify_cursor", sub, claimed_cursor=claimed_cursor, old_cursor=old_cursor)
 
-    async def _deliver_kanban_artifacts(self, *, adapter, chat_id: str, metadata: dict, event_payload: Optional[dict], task) -> None:
+    async def _deliver_kanban_artifacts(self, *, adapter, chat_id: str, metadata: dict, event_payload: Optional[dict], task,
+                                        board: Optional[str] = None) -> None:
         """Upload artifact files referenced by a completed kanban task.
 
         Sources, in priority order: ``event_payload['artifacts']``,
@@ -173,16 +192,9 @@ class GatewayKanbanWatchersMixin:
         # prose mentions of it must not upload the file a second time.
         staged_names = {os.path.basename(p) for p in raw_paths}
         raw_paths += [p for p in prose_paths if os.path.basename(p) not in staged_names]
-        candidates: list[str] = []
-        for path in raw_paths:
-            expanded = os.path.expanduser(path) if path else ""
-            if expanded and expanded not in candidates and os.path.isfile(expanded):
-                candidates.append(expanded)
-        if not candidates:
+        if not raw_paths:
             return
-
-        from gateway.platforms.base import BasePlatformAdapter
-        candidates = BasePlatformAdapter.filter_local_delivery_paths(candidates)
+        candidates = await asyncio.to_thread(_delivery_paths, raw_paths, board, getattr(task, "id", None))
         if not candidates:
             return
 

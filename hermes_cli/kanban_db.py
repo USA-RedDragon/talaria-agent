@@ -1732,15 +1732,36 @@ def _safe_attachment_name(raw: str) -> str:
     return name[:200]
 
 
-def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
-    """``foo.pdf`` -> ``foo.pdf``, ``foo (1).pdf``, ... first one that doesn't exist."""
-    stem, dot, ext = safe_name.partition(".")
-    candidate = safe_name
-    n = 1
-    while (dest_dir / candidate).exists():
-        candidate = f"{stem} ({n}){dot}{ext}"
-        n += 1
-    return dest_dir / candidate
+def worker_handoff(conn: sqlite3.Connection, task_id: str) -> list[Attachment]:
+    """Also restore registered artifacts in completed parents' handoffs."""
+    for row in conn.execute(
+        "SELECT parent_id FROM task_links JOIN tasks ON tasks.id = parent_id "
+        "WHERE child_id = ? AND status = 'done'", (task_id,),
+    ):
+        runs = (run for run in list_runs(conn, row[0]) if run.outcome == "completed")
+        latest = max(runs, key=lambda run: run.started_at, default=None)
+        if latest and (paths := _cleaned_artifact_paths(latest.metadata)):
+            worker_attachments(conn, row[0], paths=set(paths))
+    return worker_attachments(conn, task_id)
+
+
+def worker_attachments(
+    conn: sqlite3.Connection, task_id: str, *, paths: set[str] | None = None, validate_only: bool = False,
+) -> list[Attachment]:
+    """Restore only this task's registered files before handing paths to tools."""
+    from hermes_cli.kanban_blobs import AttachmentStore
+    attachments = list_attachments(conn, task_id)
+    if not attachments:
+        return []
+    store = AttachmentStore(None, conn)
+    ready = []
+    for att in attachments:
+        if paths is not None and att.stored_path not in paths:
+            continue
+        with contextlib.suppress(FileNotFoundError, ValueError):
+            store.materialize(task_id, Path(att.stored_path), validate_only=validate_only)
+            ready.append(att)
+    return ready
 
 
 def store_attachment_bytes(
@@ -1757,20 +1778,18 @@ def store_attachment_bytes(
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
     safe_name = _safe_attachment_name(filename)
-    dest_dir = task_attachments_dir(task_id, board=board)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = _collision_free_path(dest_dir, safe_name)
-    dest_path.write_bytes(data)
+    from hermes_cli.kanban_blobs import AttachmentStore
+    store = AttachmentStore(board, conn)
+    dest_path = store.create(task_id, safe_name, data, content_type)
     try:
         return add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
+            conn, task_id, filename=dest_path.name, stored_path=str(dest_path),
             content_type=content_type, size=len(data), uploaded_by=uploaded_by,
         )
     except Exception:
         # Don't leave an orphan blob if the metadata insert fails (most
         # commonly: the task id doesn't exist).
-        with contextlib.suppress(OSError):
-            dest_path.unlink(missing_ok=True)
+        store.delete(task_id, dest_path)
         raise
 
 
@@ -1821,10 +1840,9 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
         ).fetchone() is not None
         _append_event(conn, att.task_id, "attachment_removed", {"filename": att.filename})
     if not has_remaining_blob_reference:
-        with contextlib.suppress(OSError):
-            p = Path(att.stored_path)
-            if p.is_file():
-                p.unlink()
+        from hermes_cli.kanban_blobs import AttachmentStore
+        with contextlib.suppress(ValueError, OSError):
+            AttachmentStore(None, conn).delete(att.task_id, Path(att.stored_path))
     return att
 
 
@@ -2674,7 +2692,7 @@ def complete_task(
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
-    with write_txn(conn):
+    with _artifact_txn(conn) as rollback:
         # Hard invariant even for human review approval: a parent may have
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
@@ -2711,7 +2729,7 @@ def complete_task(
         if conn.execute(sql, params).rowcount != 1:
             return False
         if isinstance(metadata, dict):
-            _stage_completion_artifacts(conn, task_id, metadata, now)
+            metadata = _stage_completion_artifacts(conn, task_id, metadata, now, rollback)
         run_id = _end_run(
             conn, task_id, outcome="completed", status="done", summary=handoff_summary,
             metadata=metadata,
@@ -2808,21 +2826,13 @@ def _gate_empty_completion(
     raise EmptyCompletionError(task_id)
 
 
-def _stage_completion_artifacts(
-    conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
-    uploaded_by: str = "kanban_complete",
-) -> list[Path]:
-    """Copy scratch artifacts to the attachments dir and record each as an
-    attachment row; returns the copies so the caller can discard them if its
-    transaction rolls back."""
-    _persist_scratch_completion_artifacts(conn, task_id, metadata)
-    staged = [Path(stored_path) for stored_path in metadata.pop("_staged_artifacts", [])]
-    for path in staged:
-        _insert_completion_attachment(
-            conn, task_id, filename=path.name, stored_path=str(path),
-            size=path.stat().st_size, created_at=now, uploaded_by=uploaded_by,
-        )
-    return staged
+@contextlib.contextmanager
+def _artifact_txn(conn: sqlite3.Connection):
+    """Undo only the blobs created by this attempt, including on COMMIT failure."""
+    with contextlib.ExitStack() as rollback:
+        with write_txn(conn):
+            yield rollback
+        rollback.pop_all()
 
 
 def _cleaned_artifact_paths(metadata: Any) -> list[str]:
@@ -2915,108 +2925,57 @@ def _merge_completion_prose_artifacts(
     return updated
 
 
-def _persist_scratch_completion_artifacts(
-    conn: sqlite3.Connection, task_id: str, metadata: dict,
-) -> None:
-    """Copy scratch-workspace completion artifacts before cleanup removes them."""
+def _stage_completion_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, rollback: contextlib.ExitStack,
+    *, uploaded_by: str = "kanban_complete",
+) -> dict:
+    """Only managed scratch copies become new rows; caller paths never drive rollback."""
+    from hermes_cli.kanban_blobs import AttachmentStore
+
     raw_artifacts = metadata.get("artifacts")
     if not isinstance(raw_artifacts, (list, tuple)):
-        return
-
+        return metadata
     workspace = _scratch_workspace(conn, task_id)
     if workspace is None:
-        return
+        return metadata
     is_managed, board = _managed_scratch_path_info(workspace)
     if not is_managed:
-        return
-
-    try:
-        workspace_root = workspace.resolve()
-    except OSError:
-        return
-
-    attachment_dir = task_attachments_dir(task_id, board=board)
+        return metadata
+    workspace_root = workspace.resolve()
     persisted: list[str] = []
-    used_destinations: set[Path] = set()
-    changed = False
-
-    def _discard_copies() -> None:
-        _discard_staged_copies(used_destinations, attachment_dir)
-
-    for item in raw_artifacts:
-        artifact = str(item).strip() if isinstance(item, str) else ""
-        if not artifact:
-            continue
-        src = Path(artifact).expanduser()
+    store = None
+    for artifact in _cleaned_artifact_paths(metadata):
         try:
-            resolved_src = src.resolve()
-        except OSError:
-            persisted.append(artifact)
-            continue
-
-        if not resolved_src.is_relative_to(workspace_root):
-            persisted.append(artifact)
-            continue
-
-        problem = None
-        if not src.is_file():
-            problem = f"declared scratch artifact is unavailable or not a regular file: {artifact}"
-        elif resolved_src.stat().st_size > KANBAN_ATTACHMENT_MAX_BYTES:
-            problem = (
-                f"declared scratch artifact exceeds the "
-                f"{KANBAN_ATTACHMENT_MAX_BYTES}-byte limit: {artifact}"
-            )
-        if problem:
-            _discard_copies()
-            raise ArtifactPreservationError(problem)
-
-        dest: Optional[Path] = None
-        try:
-            attachment_dir.mkdir(parents=True, exist_ok=True)
-            dest = _unique_attachment_path(attachment_dir, resolved_src.name, used_destinations)
-            _copy_capped(resolved_src, dest, artifact)
+            src = Path(artifact).expanduser().resolve()
+            if not src.is_relative_to(workspace_root):
+                persisted.append(artifact)
+                continue
+            if not src.is_file():
+                raise ArtifactPreservationError(
+                    f"declared scratch artifact is unavailable or not a regular file: {artifact}"
+                )
+            with src.open("rb") as source:
+                data = source.read(KANBAN_ATTACHMENT_MAX_BYTES + 1)
+            if len(data) > KANBAN_ATTACHMENT_MAX_BYTES:
+                raise ArtifactPreservationError(
+                    f"declared scratch artifact exceeds the {KANBAN_ATTACHMENT_MAX_BYTES}-byte limit: {artifact}"
+                )
+            if store is None:
+                store = AttachmentStore(board, conn)
+            dest = store.create(task_id, src.name, data, artifact=True)
+        except ArtifactPreservationError:
+            raise
         except Exception as exc:
-            if dest is not None:
-                with contextlib.suppress(OSError):
-                    dest.unlink(missing_ok=True)
-            _discard_copies()
-            if isinstance(exc, ArtifactPreservationError):
-                raise
             raise ArtifactPreservationError(
                 f"could not preserve declared scratch artifact {artifact}: {exc}"
             ) from exc
-        used_destinations.add(dest)
-        persisted.append(str(dest.resolve()))
-        changed = True
-
-    if changed:
-        metadata["artifacts"] = persisted
-        metadata["_staged_artifacts"] = [
-            path for path in persisted if path.startswith(str(attachment_dir.resolve()))
-        ]
-
-
-def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
-    """Remove staged attachment copies whose DB rows never committed; a leaked
-    copy would make the retry stage ``name_1.ext`` next to an orphan."""
-    for copied in copies:
-        with contextlib.suppress(OSError):
-            Path(copied).unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        attachment_dir.rmdir()
-
-
-def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
-    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file, dest.open("xb") as destination_file:
-        copied = 0
-        while chunk := source_file.read(1024 * 1024):
-            copied += len(chunk)
-            if copied > KANBAN_ATTACHMENT_MAX_BYTES:
-                raise ArtifactPreservationError(
-                    f"declared scratch artifact grew beyond the size limit: {artifact}"
-                )
-            destination_file.write(chunk)
+        rollback.callback(store.delete, task_id, dest)
+        _insert_completion_attachment(
+            conn, task_id, filename=dest.name, stored_path=str(dest), size=len(data),
+            created_at=now, uploaded_by=uploaded_by,
+        )
+        persisted.append(str(dest))
+    return dict(metadata, artifacts=persisted) if store else metadata
 
 
 def _insert_completion_attachment(
@@ -3031,18 +2990,6 @@ def _insert_completion_attachment(
         (task_id, filename, stored_path, size, uploaded_by, created_at),
     )
     _append_event(conn, task_id, "attached", {"filename": filename, "size": size, "by": uploaded_by})
-
-
-def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
-    """Return a non-conflicting path under ``directory`` for ``filename``."""
-    safe_name = Path(filename).name or "artifact"
-    stem, suffix = Path(safe_name).stem or "artifact", Path(safe_name).suffix
-    candidate = directory / safe_name
-    idx = 1
-    while candidate in used or candidate.exists():
-        candidate = directory / f"{stem}_{idx}{suffix}"
-        idx += 1
-    return candidate
 
 
 def edit_task(
@@ -3289,99 +3236,91 @@ def request_review(
     # review-bound card the reviewer's completion is the cleanup trigger.
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
     now = int(time.time())
-    # Staged copies live outside the txn: a rollback after staging must not
-    # leave orphans that make the retry stage ``name_1.ext`` beside them.
-    staged_copies: list[Path] = []
-    try:
-        with write_txn(conn):
-            if not _parents_satisfied(conn, task_id):
-                return _ret(False, "parent dependencies are not satisfied")
-            trow = conn.execute(
-                "SELECT assignee, status, claim_lock, current_run_id, worker_pid, "
-                "worker_started_at FROM tasks WHERE id = ?", (task_id,),
+    with _artifact_txn(conn) as rollback:
+        if not _parents_satisfied(conn, task_id):
+            return _ret(False, "parent dependencies are not satisfied")
+        trow = conn.execute(
+            "SELECT assignee, status, claim_lock, current_run_id, worker_pid, "
+            "worker_started_at FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if trow is None:
+            return _ret(False, "task not found")
+        # Refuse to clear a live worker's claim without proof of ownership
+        # (expected_run_id) or an explicit human override (force=True);
+        # the same fence as complete_task (_claim_is_live).
+        if expected_run_id is None and not force and _claim_is_live(trow):
+            return _ret(
+                False, "task is running under a live claim; pass expected_run_id "
+                "(worker ownership) or force=True (explicit operator "
+                "override) instead of clearing the live run's claim",
+            )
+        if reviewer is None:
+            reviewer = _prior_reviewer(conn, task_id)
+            if reviewer is False:
+                return _ret(
+                    False, "re-review has no durable reviewer provenance (the "
+                    "latest changes_requested event is missing or "
+                    "malformed); pass reviewer= explicitly",
+                )
+        reviewer = _canonical_assignee(reviewer)
+        # The actor is the run that did the work. ``assignee`` is the actor
+        # only while a worker holds the card; on a never-claimed card it is
+        # whoever the operator assigned -- possibly the reviewer itself,
+        # which is what ``kanban create --assignee <reviewer>`` followed by
+        # ``request-review`` produces. Recording the reviewer as its own
+        # implementer is worse than recording nothing: request_changes()
+        # routes on this field, and it already refuses a handoff that
+        # carries no implementer provenance.
+        implementer = None
+        if trow["current_run_id"] is not None:
+            arow = conn.execute(
+                "SELECT profile FROM task_runs WHERE id = ?",
+                (trow["current_run_id"],),
             ).fetchone()
-            if trow is None:
-                return _ret(False, "task not found")
-            # Refuse to clear a live worker's claim without proof of ownership
-            # (expected_run_id) or an explicit human override (force=True);
-            # the same fence as complete_task (_claim_is_live).
-            if expected_run_id is None and not force and _claim_is_live(trow):
-                return _ret(
-                    False, "task is running under a live claim; pass expected_run_id "
-                    "(worker ownership) or force=True (explicit operator "
-                    "override) instead of clearing the live run's claim",
-                )
-            if reviewer is None:
-                reviewer = _prior_reviewer(conn, task_id)
-                if reviewer is False:
-                    return _ret(
-                        False, "re-review has no durable reviewer provenance (the "
-                        "latest changes_requested event is missing or "
-                        "malformed); pass reviewer= explicitly",
-                    )
-            reviewer = _canonical_assignee(reviewer)
-            # The actor is the run that did the work. ``assignee`` is the actor
-            # only while a worker holds the card; on a never-claimed card it is
-            # whoever the operator assigned -- possibly the reviewer itself,
-            # which is what ``kanban create --assignee <reviewer>`` followed by
-            # ``request-review`` produces. Recording the reviewer as its own
-            # implementer is worse than recording nothing: request_changes()
-            # routes on this field, and it already refuses a handoff that
-            # carries no implementer provenance.
-            implementer = None
-            if trow["current_run_id"] is not None:
-                arow = conn.execute(
-                    "SELECT profile FROM task_runs WHERE id = ?",
-                    (trow["current_run_id"],),
-                ).fetchone()
-                implementer = arow["profile"] if arow else None
-            if implementer is None and trow["assignee"] != reviewer:
-                implementer = trow["assignee"]
-            assignee_sql = ", assignee = ?" if reviewer is not None else ""
-            run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
-            params: tuple[Any, ...] = (
-                *(() if reviewer is None else (reviewer,)), task_id,
-                *(() if expected_run_id is None else (int(expected_run_id),)),
+            implementer = arow["profile"] if arow else None
+        if implementer is None and trow["assignee"] != reviewer:
+            implementer = trow["assignee"]
+        assignee_sql = ", assignee = ?" if reviewer is not None else ""
+        run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
+        params: tuple[Any, ...] = (
+            *(() if reviewer is None else (reviewer,)), task_id,
+            *(() if expected_run_id is None else (int(expected_run_id),)),
+        )
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status        = 'review',
+                   claim_lock    = NULL,
+                   claim_expires = NULL,
+                   worker_pid    = NULL
+            """ + assignee_sql + """
+             WHERE id = ?
+               AND status IN ('running', 'ready')
+            """ + run_guard,
+            params,
+        )
+        if cur.rowcount != 1:
+            return _ret(
+                False, "task is not in running/ready (or expected_run_id did not match the current run)",
             )
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                   SET status        = 'review',
-                       claim_lock    = NULL,
-                       claim_expires = NULL,
-                       worker_pid    = NULL
-                """ + assignee_sql + """
-                 WHERE id = ?
-                   AND status IN ('running', 'ready')
-                """ + run_guard,
-                params,
+        if isinstance(metadata, dict):
+            metadata = _stage_completion_artifacts(
+                conn, task_id, metadata, now, rollback, uploaded_by="kanban_request_review",
             )
-            if cur.rowcount != 1:
-                return _ret(
-                    False, "task is not in running/ready (or expected_run_id did not match the current run)",
-                )
-            if isinstance(metadata, dict):
-                staged_copies = _stage_completion_artifacts(
-                    conn, task_id, metadata, now, uploaded_by="kanban_request_review",
-                )
-            run_id = _end_or_synthesize_run(
-                conn, task_id, outcome="review_requested", status="review",
-                summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-                profile=implementer,
-            )
-            payload: dict = {
-                "summary": _first_line(summary, 400) or None,
-                "implementer": implementer,
-                "reviewer": reviewer,
-            }
-            staged = _cleaned_artifact_paths(metadata)
-            if staged:
-                payload["artifacts"] = staged
-            _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
-    except Exception:
-        if staged_copies:
-            _discard_staged_copies(staged_copies, staged_copies[0].parent)
-        raise
+        run_id = _end_or_synthesize_run(
+            conn, task_id, outcome="review_requested", status="review",
+            summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
+            profile=implementer,
+        )
+        payload: dict = {
+            "summary": _first_line(summary, 400) or None,
+            "implementer": implementer,
+            "reviewer": reviewer,
+        }
+        staged = _cleaned_artifact_paths(metadata)
+        if staged:
+            payload["artifacts"] = staged
+        _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
     return _ret(True)
 
 
@@ -3833,11 +3772,26 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     return True
 
 
-def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
-    """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
+def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> list[Path]:
+    """Remove related rows and return unshared blobs for post-commit cleanup."""
+    paths = [Path(row[0]) for row in conn.execute(
+        "SELECT DISTINCT stored_path FROM task_attachments a WHERE task_id = ? "
+        "AND NOT EXISTS (SELECT 1 FROM task_attachments b WHERE b.stored_path = a.stored_path "
+        "AND b.task_id != a.task_id)", (task_id,),
+    )]
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
-    for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
+    for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs", "task_attachments"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+    return paths
+
+
+def _delete_task_blobs(conn: sqlite3.Connection, task_id: str, paths: list[Path]) -> None:
+    from hermes_cli.kanban_blobs import AttachmentStore
+    if paths:
+        with contextlib.suppress(ValueError, OSError):
+            store = AttachmentStore(None, conn)
+            for path in paths:
+                store.delete(task_id, path)
 
 
 def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3846,9 +3800,10 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
-        _delete_task_relations(conn, task_id)
+        paths = _delete_task_relations(conn, task_id)
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        return cur.rowcount == 1
+    _delete_task_blobs(conn, task_id, paths)
+    return cur.rowcount == 1
 
 
 def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3857,7 +3812,8 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False
-        _delete_task_relations(conn, task_id)
+        paths = _delete_task_relations(conn, task_id)
+    _delete_task_blobs(conn, task_id, paths)
     recompute_ready(conn)
     return True
 
@@ -3893,7 +3849,7 @@ def schedule_task(
 
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
+def build_worker_context(conn: sqlite3.Connection, task_id: str, *, restore: bool = True) -> str:
     """Everything a worker should read about its task: header, body,
     attachments, prior attempts, done-parent handoffs, the assignee's recent
     work, comments. Lists are tail-capped and fields char-capped
@@ -3909,7 +3865,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     now = int(time.time())
     lines: list[str] = []
     _ctx_header(lines, task)
-    _ctx_attachments(lines, list_attachments(conn, task_id))
+    attachments = worker_handoff(conn, task_id) if restore else worker_attachments(conn, task_id, validate_only=True)
+    _ctx_attachments(lines, attachments)
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
