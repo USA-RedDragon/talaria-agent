@@ -11,6 +11,8 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import time
 from io import BytesIO
 from pathlib import Path
@@ -106,6 +108,144 @@ def test_prune_drops_old_copies_and_keeps_the_total_under_the_cap(monkeypatch):
     monkeypatch.setenv("HERMES_SEEN_IMAGES_MAX_BYTES", "1")
     assert seen_images.prune() == 1
     assert seen_images.read(new["id"]) is None
+
+
+def test_prune_stats_each_image_file_at_most_once(monkeypatch):
+    full, thumb, meta = seen_images._paths("ab" * 32)
+    full.parent.mkdir(parents=True)
+    for path in (full, thumb, meta):
+        path.write_bytes(b"data")
+    without_thumb = seen_images._paths("ab" + "0" * 62)
+    for path in (without_thumb[0], without_thumb[2]):
+        path.write_bytes(b"data")
+
+    stat = os.stat
+    image_stats = []
+
+    def count_stat(path, *args, **kwargs):
+        if Path(path).parent == full.parent:
+            image_stats.append(Path(path))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "stat", count_stat)
+        assert seen_images.prune() == 0
+    assert sorted(image_stats) == sorted([full, thumb, meta, without_thumb[0], without_thumb[2]])
+
+
+def _store_in_fresh_process(data, *, blocked_unlink=None):
+    subprocess.run(
+        [sys.executable, "-c", """
+import sys
+import threading
+from pathlib import Path
+from tools import seen_images
+
+if sys.argv[1]:
+    unlink = Path.unlink
+
+    def guarded_unlink(self, *args, **kwargs):
+        if str(self) == sys.argv[1]:
+            raise PermissionError(str(self))
+        return unlink(self, *args, **kwargs)
+
+    Path.unlink = guarded_unlink
+
+assert seen_images.store(sys.stdin.buffer.read()) is not None
+for thread in threading.enumerate():
+    if thread.name == 'seen-images-prune':
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+""", str(blocked_unlink) if blocked_unlink is not None else ""],
+        input=data, check=True, timeout=15,
+    )
+
+
+def _expired_copy(image_id):
+    full, _, meta = seen_images._paths(image_id)
+    full.parent.mkdir(parents=True, exist_ok=True)
+    for path in (full, meta):
+        path.write_bytes(b"fixture")
+        os.utime(path, (time.time() - 500 * 86400,) * 2)
+    return full
+
+
+def test_recent_successful_prune_is_reused_after_process_restart():
+    data = _png()
+    first = _expired_copy("a" * 64)
+    _store_in_fresh_process(data)
+    assert not first.exists()
+
+    second = _expired_copy("b" * 64)
+    _store_in_fresh_process(data)
+    assert second.exists()
+
+
+@pytest.mark.parametrize("invalid", ["expired", "future", "corrupt", "changed_policy"])
+def test_prune_rechecks_store_when_the_stamp_is_not_current(invalid, monkeypatch):
+    data = _png()
+    _store_in_fresh_process(data)
+    stamp = seen_images.root() / seen_images._PRUNE_STAMP
+    if invalid == "expired":
+        os.utime(stamp, (time.time() - seen_images._PRUNE_EVERY_S,) * 2)
+    elif invalid == "future":
+        os.utime(stamp, (time.time() + seen_images._PRUNE_EVERY_S,) * 2)
+    elif invalid == "corrupt":
+        stamp.write_bytes(b"wrong")
+    else:
+        monkeypatch.setenv("HERMES_SEEN_IMAGES_RETENTION_DAYS", "399")
+    expired = _expired_copy("a" * 64)
+    _store_in_fresh_process(data)
+    assert not expired.exists()
+
+
+def test_partial_prune_can_retry_after_process_restart():
+    data = _png()
+    expired = _expired_copy("a" * 64)
+    _store_in_fresh_process(data, blocked_unlink=expired)
+    assert expired.exists()
+    assert not (seen_images.root() / seen_images._PRUNE_STAMP).exists()
+    _store_in_fresh_process(data)
+    assert not expired.exists()
+
+
+def test_prune_leaves_the_scan_to_the_process_holding_the_lock():
+    from pm.filesystem import lock_path
+
+    expired = _expired_copy("a" * 64)
+    fd = lock_path(seen_images.root() / ".prune.lock", timeout=0)
+    assert fd is not None
+    try:
+        _store_in_fresh_process(_png())
+        assert expired.exists()
+        assert not (seen_images.root() / seen_images._PRUNE_STAMP).exists()
+    finally:
+        os.close(fd)
+    _store_in_fresh_process(_png())
+    assert not expired.exists()
+
+
+def test_prune_targets_the_home_of_the_storing_context(tmp_path, monkeypatch):
+    import threading
+
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    unrouted = _expired_copy("a" * 64)
+    monkeypatch.setattr(seen_images, "_last_routed_prune", {})
+    for n in range(2):
+        routed = tmp_path / f"routed-{n}"
+        token = set_hermes_home_override(routed)
+        try:
+            expired = _expired_copy("a" * 64)
+            assert seen_images.store(_png()) is not None
+        finally:
+            reset_hermes_home_override(token)
+        for worker in threading.enumerate():
+            if worker.name == "seen-images-prune":
+                worker.join(timeout=10)
+                assert not worker.is_alive()
+        assert not expired.exists()
+    assert unrouted.exists()
 
 
 def test_vision_analyze_on_a_device_file_outside_the_chat_folder_records_a_copy(tmp_path, monkeypatch):

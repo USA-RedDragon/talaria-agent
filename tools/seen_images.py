@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from io import BytesIO
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 DIR_NAME = "seen_images"
 ID_RE = re.compile(r"[0-9a-f]{64}")
+_SHARD_RE = re.compile(r"[0-9a-f]{2}")
 MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_PER_RESULT = 8
@@ -39,11 +41,14 @@ THUMB_BYTES = 96 * 1024
 RETENTION_DAYS = 400
 MAX_TOTAL_BYTES = 4 * 1024 ** 3
 _PRUNE_EVERY_S = 3600
+_PRUNE_RETRY_S = 60
+_PRUNE_STAMP = ".pruned-v1"
 _TOUCH_EVERY_S = 86400
 
 _DATA_URL = re.compile(r"data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)", re.IGNORECASE)
 _prune_lock = threading.Lock()
 _last_prune = 0.0
+_last_routed_prune: dict[Path, float] = {}
 
 
 def _env_number(name: str, default: float) -> float:
@@ -127,7 +132,8 @@ def store(data: bytes, mime: Optional[str] = None) -> Optional[dict]:
     if kind is None:
         return None
     image_id = hashlib.sha256(data).hexdigest()
-    full, thumb, meta = _paths(image_id)
+    base = root()
+    full, thumb, meta = _paths(image_id, base)
     record = None
     try:
         if meta.is_file() and full.is_file():
@@ -144,7 +150,7 @@ def store(data: bytes, mime: Optional[str] = None) -> Optional[dict]:
             _write(thumb, small)
             record["thumb_bytes"] = len(small)
         _write(meta, json.dumps(record).encode())
-    _maybe_prune()
+    _maybe_prune(base)
     return {k: record[k] for k in ("id", "mime", "bytes", "w", "h", "thumb") if k in record}
 
 
@@ -273,25 +279,73 @@ def read(image_id: str, size: str = "full") -> Optional[tuple[str, bytes]]:
         return None
 
 
-def _maybe_prune() -> None:
+def _set_last_prune(key: Optional[Path], when: float) -> None:
     global _last_prune
+    if key is None:
+        _last_prune = when
+    else:
+        _last_routed_prune[key] = when
+
+
+def _prune_due(key: Optional[Path], now: float) -> bool:
+    last = _last_prune if key is None else _last_routed_prune.get(key, 0.0)
+    return not 0 <= now - last < _PRUNE_EVERY_S
+
+
+def _maybe_prune(base: Path) -> None:
+    from hermes_constants import get_hermes_home_override
+
+    key = base if get_hermes_home_override() else None
     now = time.time()
-    if now - _last_prune < _PRUNE_EVERY_S or not _prune_lock.acquire(blocking=False):
+    if not _prune_due(key, now) or not _prune_lock.acquire(blocking=False):
         return
     try:
-        if now - _last_prune < _PRUNE_EVERY_S:
+        if not _prune_due(key, now):
             return
-        _last_prune = now
-        threading.Thread(target=_prune_safely, daemon=True, name="seen-images-prune").start()
+        _set_last_prune(key, now)
+        threading.Thread(target=_prune_safely, args=(base, key), daemon=True, name="seen-images-prune").start()
     finally:
         _prune_lock.release()
 
 
-def _prune_safely() -> None:
+def _prune_safely(base: Path, key: Optional[Path]) -> None:
+    from pm.filesystem import lock_path
+
+    last = time.time() - (_PRUNE_EVERY_S - _PRUNE_RETRY_S)
     try:
-        prune()
+        fd = lock_path(base / ".prune.lock", timeout=0)
+        if fd is None:
+            return
+        try:
+            keep_s, cap = _prune_limits()
+            stamp = base / _PRUNE_STAMP
+            policy = repr((keep_s, cap)).encode("ascii")
+            now = time.time()
+            try:
+                info = stamp.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and 0 <= now - info.st_mtime < _PRUNE_EVERY_S:
+                    with stamp.open("rb") as handle:
+                        if handle.read(len(policy) + 1) == policy:
+                            last = info.st_mtime
+                            return
+            except OSError:
+                pass
+            _prune(base, now, keep_s, cap)
+            last = time.time()
+            _write(stamp, policy)
+        finally:
+            os.close(fd)
     except Exception as exc:
         logger.debug("seen_images: prune failed: %s", exc)
+    finally:
+        with _prune_lock:
+            _set_last_prune(key, last)
+
+
+def _prune_limits() -> tuple[float, int]:
+    keep_s = _env_number("HERMES_SEEN_IMAGES_RETENTION_DAYS", RETENTION_DAYS) * 86400
+    cap = int(_env_number("HERMES_SEEN_IMAGES_MAX_BYTES", MAX_TOTAL_BYTES))
+    return keep_s, cap
 
 
 def prune(now: Optional[float] = None) -> int:
@@ -300,33 +354,62 @@ def prune(now: Optional[float] = None) -> int:
     base = root()
     if not base.is_dir():
         return 0
-    now = time.time() if now is None else now
-    keep_s = _env_number("HERMES_SEEN_IMAGES_RETENTION_DAYS", RETENTION_DAYS) * 86400
-    cap = int(_env_number("HERMES_SEEN_IMAGES_MAX_BYTES", MAX_TOTAL_BYTES))
+    return _prune(base, time.time() if now is None else now, *_prune_limits())
+
+
+def _prune(base: Path, now: float, keep_s: float, cap: int) -> int:
     entries: list[tuple[float, int, str]] = []
-    for shard in base.iterdir():
-        if not shard.is_dir():
-            continue
-        for meta in shard.glob("*.json"):
-            image_id = meta.stem
-            if not ID_RE.fullmatch(image_id):
+    with os.scandir(base) as shards:
+        for shard in shards:
+            if not _SHARD_RE.fullmatch(shard.name) or not shard.is_dir(follow_symlinks=False):
                 continue
-            full, thumb, _ = _paths(image_id)
             try:
-                age = max(p.stat().st_mtime for p in (meta, full) if p.exists())
-                size = sum(p.stat().st_size for p in (meta, full, thumb) if p.exists())
-            except (OSError, ValueError):
+                with os.scandir(shard.path) as files:
+                    names = {entry.name for entry in files}
+            except FileNotFoundError:
                 continue
-            entries.append((age, size, image_id))
+            for name in names:
+                if not name.endswith(".json") or not name.startswith(shard.name):
+                    continue
+                image_id = name[:-5]
+                if not ID_RE.fullmatch(image_id):
+                    continue
+                try:
+                    meta = os.stat(os.path.join(shard.path, name), follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(meta.st_mode):
+                    continue
+                age, size = meta.st_mtime, meta.st_size
+                for suffix in (".img", ".thumb"):
+                    companion = image_id + suffix
+                    if companion not in names:
+                        continue
+                    try:
+                        info = os.stat(os.path.join(shard.path, companion), follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        size += info.st_size
+                        if suffix == ".img":
+                            age = max(age, info.st_mtime)
+                entries.append((age, size, image_id))
     removed, total = 0, sum(e[1] for e in entries)
+    error = None
     for age, size, image_id in sorted(entries):
         if now - age <= keep_s and total <= cap:
             break
-        for p in _paths(image_id):
+        for p in _paths(image_id, base):
             try:
                 p.unlink()
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                error = exc
+                break
+        else:
+            removed += 1
         total -= size
-        removed += 1
+    if error is not None:
+        raise error
     return removed
