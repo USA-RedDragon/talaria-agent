@@ -63,14 +63,8 @@ def test_step_notes_skip_covered_delete_provenance(home, monkeypatch):
                       {'path': str(home / 'file'), 'size': 30}], 'write_file')
     assert cp.load('root')['entries'][0]['covered']
     copies = []
-    original = cp.copy.deepcopy
-
-    def tracked(value):
-        if isinstance(value, dict) and any(e.get('covered') for e in value.get('entries', ())):
-            copies.append(1)
-        return original(value)
-
-    monkeypatch.setattr(cp, 'copy', SimpleNamespace(deepcopy=tracked))
+    original = cp.load
+    monkeypatch.setattr(cp, 'load', lambda key: copies.append(1) or original(key))
     assert '100 B' in df.step_note(agent, kick=False)
     assert df.step_note(agent, kick=False) is None
     assert not copies

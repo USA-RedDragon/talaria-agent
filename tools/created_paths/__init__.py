@@ -36,7 +36,6 @@ finishes, and a keep that is a day old is asked about again at the next real fin
 
 from __future__ import annotations
 
-import copy
 import functools
 import json
 import logging
@@ -169,7 +168,19 @@ _READ_LOCKS = weakref.WeakValueDictionary()
 def load(key: str) -> dict:
     """The chat's record: ``{"chat", "entries": [...], "tree": {subagent id: parent id}, "names": {subagent id:
     task name}}``."""
-    return copy.deepcopy(_snapshot(key))
+    return _clone_json(_snapshot(key))
+
+
+def _clone_json(value):
+    if isinstance(value, list):
+        return [_clone_json(v) for v in value]
+    if isinstance(value, dict):
+        result = value.copy()
+        for k, v in value.items():
+            if type(v) is dict or type(v) is list:
+                result[k] = _clone_json(v)
+        return result
+    return value
 
 
 def load_listing(key: str):

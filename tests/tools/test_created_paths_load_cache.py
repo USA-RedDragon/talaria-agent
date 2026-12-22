@@ -22,8 +22,8 @@ def test_command_readers_and_unchanged_home_do_not_clone_the_ledger(monkeypatch,
     _write('chat', _record(tmp_path, 5))
     data = cp.load('chat')
     copies = []
-    original = cp.copy.deepcopy
-    monkeypatch.setattr(cp, 'copy', SimpleNamespace(deepcopy=lambda d: copies.append(1) or original(d)))
+    original = cp.load
+    monkeypatch.setattr(cp, 'load', lambda key: copies.append(1) or original(key))
     assert cp.device_home(agent) == str(tmp_path)
     cp.remember_home('chat', str(tmp_path))
     assert cp.own_traced(agent) == set(cp.own_paths(agent)) == {e['path'] for e in data['entries']}
@@ -124,6 +124,28 @@ def test_listing_shares_only_immutable_visible_data(monkeypatch, tmp_path):
     _write("chat", _record(tmp_path, 6))
     assert len(cp.load_listing("chat")["entries"]) == 6
     assert row["decision"]["reason"] == "original"
+
+
+def test_mutable_load_copies_nested_json_without_generic_deepcopy(monkeypatch, tmp_path):
+    import copy
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data = _record(tmp_path, 2)
+    data["entries"][0]["extra"] = {"rows": [{"value": 1}]}
+    data["entries"][1]["path"] = f"{tmp_path}/lane-0/item"
+    data["entries"][1]["extra"] = [["nested"]]
+    _write("chat", data)
+    original = cp.load("chat")
+    copies = []
+    deepcopy = copy.deepcopy
+    with monkeypatch.context() as m:
+        m.setattr(copy, "deepcopy", lambda obj, *args: copies.append(obj) or deepcopy(obj, *args))
+        loaded = cp.load("chat")
+    assert not copies
+    row, = loaded["entries"]
+    row["extra"]["rows"][0]["value"] = 42
+    row["covered"][0]["extra"][0].clear()
+    assert cp.load("chat") == original
 
 
 def test_record_copies_only_changed_rows(monkeypatch, tmp_path):
