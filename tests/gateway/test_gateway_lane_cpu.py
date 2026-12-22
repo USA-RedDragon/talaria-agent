@@ -341,6 +341,9 @@ async def test_eighteen_midturn_lanes(tmp_path, monkeypatch):
                         monitor.agent._touch_activity('receiving stream response')
                     for beat in beats:
                         beat.child._touch_activity('receiving stream response')
+                if tick == 2:
+                    added = await asyncio.to_thread(created_paths.record, lanes[0], [{'path': f'{base}/new'}], 'write_file')
+                    assert len(added) == 1
                 await asyncio.gather(*(asyncio.to_thread(disk_footprint.step_note, a, kick=False) for a in lanes))
                 for lane in lanes[6:12]:
                     await asyncio.to_thread(created_paths.remember_home, created_paths.chat_key(lane), str(tmp_path))

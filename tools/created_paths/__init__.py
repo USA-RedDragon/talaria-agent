@@ -47,6 +47,7 @@ import shlex
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -139,6 +140,7 @@ def _file(key: str) -> Path:
 
 _LOADED: dict[str, tuple[tuple, dict]] = {}
 _LOADED_LOCK = threading.Lock()
+_READ_LOCKS = weakref.WeakValueDictionary()
 
 
 def load(key: str) -> dict:
@@ -153,6 +155,13 @@ def _snapshot(key: str) -> dict:
     if not key:
         return empty
     path = _file(key)
+    with _LOADED_LOCK:
+        gate = _READ_LOCKS.setdefault(path, threading.Lock())
+    with gate:
+        return _read_snapshot(key, path, empty)
+
+
+def _read_snapshot(key: str, path: Path, empty: dict) -> dict:
     try:
         st = path.stat()
     except FileNotFoundError:

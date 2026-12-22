@@ -33,6 +33,37 @@ def test_command_readers_and_unchanged_home_do_not_clone_the_ledger(monkeypatch,
     assert data['home'] == str(tmp_path)
 
 
+def test_cold_readers_share_one_parse_without_blocking_another_chat(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    _write('chat', _record(tmp_path, 100))
+    _write('other', _record(tmp_path, 1))
+    original = cp._load_uncached
+    reads = []
+    entered, release = threading.Event(), threading.Event()
+
+    def held(key, empty):
+        if key == 'chat':
+            reads.append(1)
+            entered.set()
+            assert release.wait(5)
+        return original(key, empty)
+
+    monkeypatch.setattr(cp, '_load_uncached', held)
+    with ThreadPoolExecutor(19) as pool:
+        try:
+            jobs = [pool.submit(cp.load, 'chat') for _ in range(18)]
+            assert entered.wait(2)
+            assert len(pool.submit(cp.load, 'other').result(2)['entries']) == 1
+        finally:
+            release.set()
+        rows = [j.result(2)['entries'] for j in jobs]
+    assert len(reads) == 1
+    rows[0][0]['size'] = 99
+    assert all(len(row) == 100 and row[0]['size'] == 0 for row in rows[1:])
+
+
 def test_an_unchanged_record_is_parsed_once(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write("chat", _record(tmp_path, 50))
