@@ -111,7 +111,7 @@ def _unnamed_label(arguments: Any) -> ToolLabel:
                      name="", preview=_arg_preview("", arguments))
 
 
-def label_for_tool_name(name: str, arguments: Any = None) -> Optional[ToolLabel]:
+def label_for_tool_name(name: str, arguments: Any = None, *, include_local: bool = True) -> Optional[ToolLabel]:
     if not isinstance(name, str) or not name.strip():
         return None
     connector = parse_connector_name(name)
@@ -127,7 +127,7 @@ def label_for_tool_name(name: str, arguments: Any = None) -> Optional[ToolLabel]
         if tool:
             return ToolLabel(kind="mcp", app=app_title(server), action=_action_phrase(tool),
                              emoji=MCP_EMOJI, name=name, preview=_arg_preview(name, arguments))
-    return _local_tool_label(name, arguments)
+    return _local_tool_label(name, arguments) if include_local else None
 
 
 def _bridge_labels(function_name: str, args: dict[str, Any]) -> list[ToolLabel]:
@@ -150,8 +150,8 @@ def labels_for_call(function_name: str, function_args: Any) -> list[ToolLabel]:
     if function_name in ("tool_search", "tool_describe"):
         return _bridge_labels(function_name, args)
     if function_name != "tool_call":
-        label = label_for_tool_name(function_name, args)
-        return [label] if label is not None and label.kind != "tool" else []
+        label = label_for_tool_name(function_name, args, include_local=False)
+        return [label] if label is not None else []
     entries = args.get("calls")
     entries = entries if isinstance(entries, list) else [args]
     labels = []

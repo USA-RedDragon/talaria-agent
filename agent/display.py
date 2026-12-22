@@ -211,87 +211,65 @@ def _shell_basename(head: str) -> str:
     return head.rsplit("/", 1)[-1] if head else ""
 
 
-def _scan_quoted(text: str) -> Iterator[tuple[int, str, bool]]:
-    """Yield ``(index, char, inside_quotes)``; a quote closes unless backslash-escaped."""
-    quote: str | None = None
-    for i, ch in enumerate(text):
-        if quote:
-            yield i, ch, True
-            if ch == quote and (i == 0 or text[i - 1] != "\\"):
-                quote = None
-        elif ch in {"'", '"'}:
-            quote = ch
-            yield i, ch, True
+_SHELL_BOUNDARY = re.compile(r"['\";\n]|&&|\|\|")
+_SHELL_SPACE = re.compile(r"['\"\s]")
+
+
+def _split_unquoted(text: str, boundary: re.Pattern[str]) -> Iterator[str]:
+    start = pos = 0
+    while match := boundary.search(text, pos):
+        pos = match.end()
+        token = match.group()
+        if token in {"'", '"'}:
+            while (end := text.find(token, pos)) != -1 and text[end - 1] == "\\":
+                pos = end + 1
+            if end == -1:
+                break
+            pos = end + 1
         else:
-            yield i, ch, False
+            if match.start() > start:
+                yield text[start:match.start()]
+            start = pos
+    if start < len(text):
+        yield text[start:]
 
 
 def _split_shell_words(segment: str) -> list[str]:
-    parts: list[list[str]] = [[]]
-    for _, ch, quoted in _scan_quoted(segment):
-        if not quoted and ch.isspace():
-            parts.append([])
-        else:
-            parts[-1].append(ch)
-    return ["".join(p) for p in parts if p]
+    if "'" not in segment and '"' not in segment:
+        return segment.split()
+    return list(_split_unquoted(segment, _SHELL_SPACE))
 
 
-def _strip_shell_pipe_tail(segment: str) -> str:
+def _strip_shell_pipe_tail(words: list[str]) -> list[str]:
     """Drop a trailing ``| head/tail/wc/sort/uniq ...`` pipeline stage."""
-    words = _split_shell_words(segment)
     for i, word in enumerate(words):
-        if word == "|" and _shell_basename(words[i + 1] if i + 1 < len(words) else "") in _SHELL_PIPE_TAIL_HEADS:
-            words = words[:i]
-            break
-    return " ".join(words).strip()
+        if word == "|" and i + 1 < len(words) and _shell_basename(words[i + 1]) in _SHELL_PIPE_TAIL_HEADS:
+            return words[:i]
+    return words
 
 
-def _split_shell_compound(command: str) -> list[str]:
-    """Split on unquoted ``&&`` / ``||`` / ``;`` / newline, dropping pipe tails per segment."""
-    raw: list[list[str]] = [[]]
-    skip = False
-    for i, ch, quoted in _scan_quoted(command):
-        if skip:
-            skip = False
-        elif not quoted and (command.startswith("&&", i) or command.startswith("||", i)):
-            raw.append([])
-            skip = True
-        elif not quoted and ch in {";", "\n"}:
-            raw.append([])
-        else:
-            raw[-1].append(ch)
-    segments = (_strip_shell_pipe_tail("".join(buf).strip()) for buf in raw)
-    return [s for s in segments if s]
-
-
-def _shell_head_word(segment: str) -> str:
+def _shell_head_word(words: list[str]) -> str:
     """Command name of a segment, skipping leading ``VAR=value`` assignments."""
-    words = _split_shell_words(segment)
-    while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
-        words.pop(0)
-    return _shell_basename(words[0] if words else "")
+    for word in words:
+        if not re.match(r"^[A-Za-z_]\w*=", word):
+            return _shell_basename(word)
+    return ""
 
 
-def _clean_shell_segment(segment: str) -> str:
+def _clean_shell_segment(words: list[str]) -> list[str]:
     """Drop redirections (``> file``, ``2>&1``) from a segment."""
-    words = _split_shell_words(segment)
     out: list[str] = []
-    i = 0
-    while i < len(words):
-        word = words[i]
+    tokens = iter(words)
+    for word in tokens:
         if re.match(r"^\d*(?:>>?|<)$", word):
-            i += 2  # operator + target
-        elif re.match(r"^\d*(?:>&|<&)\d+$", word):
-            i += 1
-        else:
+            next(tokens, None)
+        elif not re.match(r"^\d*(?:>&|<&)\d+$", word):
             out.append(word)
-            i += 1
-    return " ".join(out).strip()
+    return out
 
 
-def _is_shell_boundary_echo(segment: str) -> bool:
-    words = _split_shell_words(segment)
-    if _shell_basename(words[0] if words else "") != "echo":
+def _is_shell_boundary_echo(words: list[str]) -> bool:
+    if _shell_basename(words[0]) != "echo":
         return False
     return bool(re.search(r"-{2,}|_exit=|(?:^|\s|=)\$[?{]|PIPESTATUS", " ".join(words[1:])))
 
@@ -301,14 +279,17 @@ def summarize_shell_command(command: str) -> str:
     original = _oneline(command)
     if not original:
         return ""
-    segments = _split_shell_compound(original)
+    segments = [_strip_shell_pipe_tail(_split_shell_words(part.strip()))
+                for part in _split_unquoted(original, _SHELL_BOUNDARY)]
+    segments = [words for words in segments if words]
     if len(segments) <= 1:
-        return _clean_shell_segment(segments[0] if segments else original) or original
+        words = segments[0] if segments else _split_shell_words(original)
+        return " ".join(_clean_shell_segment(words)) or original
     core: list[str] = []
     for segment in segments:
         cleaned = _clean_shell_segment(segment)
         if cleaned and _shell_head_word(cleaned) not in _SHELL_SILENT_HEADS and not _is_shell_boundary_echo(cleaned):
-            core.append(cleaned)
+            core.append(" ".join(cleaned))
     if not core:
         return original
     count = len(core) - 1

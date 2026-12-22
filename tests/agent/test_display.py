@@ -34,6 +34,21 @@ def test_cute_tool_message_falls_back_when_renderer_raises(monkeypatch):
     assert isinstance(result, str) and result
 
 
+def test_shell_preview_tokenizes_each_segment_once(monkeypatch):
+    seen = []
+    split = display_module._split_shell_words
+
+    def counted(segment):
+        seen.append(segment)
+        return split(segment)
+
+    monkeypatch.setattr(display_module, "_split_shell_words", counted)
+    payload = "x" * 4096 + " && a; b | tail"
+    command = f"cd /tmp && MODE=1 run '{payload}' 2>&1 | head -5; echo ---"
+    assert display_module.summarize_shell_command(command) == f"MODE=1 run '{payload}'"
+    assert len(seen) == 3
+
+
 class TestBuildToolPreview:
     """Tests for build_tool_preview defensive handling and normal operation."""
 

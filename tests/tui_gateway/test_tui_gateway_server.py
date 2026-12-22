@@ -2876,6 +2876,28 @@ def test_history_to_messages_unwraps_merged_assistant_carrier():
     ) == [{"role": "assistant", "text": "real completed answer"}]
 
 
+def test_history_to_messages_builds_one_preview_per_local_tool(monkeypatch):
+    from agent import display
+
+    calls = []
+    preview = display.build_tool_preview
+
+    def counted(name, args, max_len=None):
+        calls.append((name, max_len))
+        return preview(name, args, max_len)
+
+    monkeypatch.setattr(display, 'build_tool_preview', counted)
+    args = {'command': 'echo ' + 'x' * 200}
+    call = {'id': 'c', 'function': {'name': 'terminal', 'arguments': json.dumps(args)}}
+    [row] = server._history_to_messages([
+        {'role': 'assistant', 'content': '', 'tool_calls': [call]},
+        {'role': 'tool', 'content': 'ok', 'tool_call_id': 'c'},
+    ])
+    assert row['args'] == args and row['context'] == args['command'][:77] + '...'
+    assert 'labels' not in row
+    assert calls == [('terminal', 80)]
+
+
 def test_history_to_messages_ships_full_tool_args():
     # This is the display projection. `context` is an 80-char preview for
     # collapsed row titles. A renderer that shows the full call (the expanded
