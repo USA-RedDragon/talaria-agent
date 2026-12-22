@@ -6,6 +6,18 @@ import shlex
 from agent.redact import redact_sensitive_text
 
 
+def test_non_header_logs_skip_header_substitutions(monkeypatch):
+    from agent import redact_headers as headers
+    text = 'worker: completed a tool call\n' * 4000
+    with monkeypatch.context() as patch:
+        patch.setattr(headers, '_SECRET_HEADER_LINE_RE', None)
+        patch.setattr(headers, '_COOKIE_HEADER_LINE_RE', None)
+        assert headers.redact_header_credentials(text) == text
+    for name in (*headers.SECRET_HEADER_NAME_LIST, 'APİ-KEY', 'X-ACCEſS-TOKEN'):
+        assert headers.redact_header_credentials(text + name + ' \t: private') == text + name + ' \t: ***'
+    assert headers.redact_header_credentials(text + 'CoOKıE: sid=hidden') == text + 'CoOKıE: ***'
+
+
 def test_json_headers_remain_parseable_without_exposing_credentials():
     for name in ("x-api-key", "X-Goog-Api-Key", "apikey", "Cookie", "Set-Cookie"):
         for value in ('abcd="opaque-session-secret-1234567890"; Path=/',

@@ -54,6 +54,8 @@ def sanitize_command_for_display(text: str | None, *, prose: bool = False) -> st
     ``prose=True`` is the lighter pass for question text (see ``_PROSE_BIDI_CONTROLS``)."""
     if not text:
         return ""
+    if text.isascii() and text.isprintable() and ' ' * 21 not in text:
+        return text
     out = _APPROVAL_NON_ASCII_RE.sub(lambda m: _escape_approval_run(m.group(), prose), text)
     out = _APPROVAL_BLANK_RE.sub(lambda m: f"\n⟨+{m.group().count(chr(10)) - 1} blank lines⟩\n", out)
     return _APPROVAL_PAD_RE.sub(lambda m: f" ⟨+{len(m.group())} whitespace chars⟩ ", out)
