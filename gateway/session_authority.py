@@ -614,7 +614,7 @@ class SessionAuthority:
     async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None):
         from gateway.session_authorities import require_serving
         from gateway.session_history_mount import is_history_mount
-        from gateway.session_runtime_workers import joined_task, shared_read
+        from gateway.session_runtime_workers import generation_retry, joined_task, shared_read
         sid, store = ref.session_id, authority_persistence(self)
 
         def prepare(transfer_ids):
@@ -633,7 +633,11 @@ class SessionAuthority:
             return (live.source, stream.execution, live.route, tuple(entry[1]) if entry is not None else ())
 
         stream = live.event_stream
+        delay = 0
         while self.sessions.get(sid) is live:
+            delay = await generation_retry(delay)
+            if self.sessions.get(sid) is not live:
+                break
             require_serving(self)
             before = stamp()
             try:

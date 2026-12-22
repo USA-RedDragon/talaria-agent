@@ -93,6 +93,46 @@ async def test_resume_only_flushes_for_the_usage_snapshot(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['restore', 'pending'])
+async def test_generation_contention_does_not_spin(tmp_path, monkeypatch, operation):
+    from gateway import session_local_recovery as recovery
+    from tests.fixtures.storage_holder import raw_holder
+
+    authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
+    holder = raw_holder(authority.persistence)
+    entered, release = threading.Event(), threading.Event()
+    probes = []
+    generation = holder.read_generation
+
+    def unavailable():
+        probes.append(1)
+        entered.set()
+        return generation() if release.is_set() else object()
+
+    async def read():
+        if operation == 'restore':
+            return await recovery.arestore_local_session(authority, ref.session_id)
+        async with authority._prepared_pending(ref, authority.sessions[ref.session_id]) as (current, _):
+            assert current
+            return authority._handle(ref).ref
+
+    monkeypatch.setattr(holder, 'read_generation', unavailable)
+    task = asyncio.create_task(read())
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        started, cpu = time.monotonic(), time.process_time()
+        await asyncio.sleep(.4)
+        busy = (time.process_time() - cpu) / (time.monotonic() - started)
+        print(operation, 'generation probes', len(probes), 'CPU', busy)
+        assert not task.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(task, 2) == ref
+    assert len(probes) <= 26
+    assert busy <= .2
+
+
+@pytest.mark.asyncio
 async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monkeypatch):
     from tests.fixtures.storage_holder import raw_holder
     authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)

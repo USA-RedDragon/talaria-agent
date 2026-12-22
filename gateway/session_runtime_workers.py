@@ -116,6 +116,13 @@ def track_mutation(authority, operation):
     return task
 
 
+async def generation_retry(delay):
+    """A busy writer makes even two adjacent generation checks disagree. Wait outside both locks."""
+    if delay:
+        await asyncio.sleep(delay)
+    return min(.1, delay * 2 or .002)
+
+
 async def shared_read(reads, key, start):
     """Share only overlapping reads on the owner loop. The last departing waiter stops any retries."""
     flight = reads.get(key)

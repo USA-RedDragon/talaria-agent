@@ -234,8 +234,12 @@ async def arestore_local_session(authority, sid):
     key = (asyncio.get_running_loop(), sid, id(before))
     gate = authority.__dict__.setdefault('_local_restore_gate', asyncio.Lock())
 
+    from gateway.session_runtime_workers import generation_retry, shared_read
+
     async def restore():
+        delay = 0
         while True:
+            delay = await generation_retry(delay)
             try:
                 async with gate:
                     require_serving(authority)
@@ -251,7 +255,6 @@ async def arestore_local_session(authority, sid):
                 if not await adopt_before_restore(authority, sid):
                     raise
 
-    from gateway.session_runtime_workers import shared_read
     require_serving(authority)
     ref, live = await shared_read(reads, key, restore)
     require_serving(authority)
