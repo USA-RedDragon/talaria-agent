@@ -35,6 +35,17 @@ PEER = ("[Agent message am_0123456789abcdef from chat 'ops' (session local-1)]\n
         "The user said: never deploy on fridays")
 
 
+def test_merge_normalizes_each_existing_quote_once(monkeypatch):
+    ledger = dl.Ledger([dl.Entry('old', 'USER', 'Keep old words')])
+    records = [{'kind': 'rule', 'quote': f'Apply rule {i}.'} for i in range(60)]
+    records.extend([{'kind': 'rule', 'quote': 'KEEP OLD WORDS!'}, {'kind': 'rule', 'quote': 'Apply RULE 2'}])
+    monkeypatch.setattr(rx, 'items', lambda session_id: records)
+    with patch.object(dl, '_norm', wraps=dl._norm) as norm:
+        rx.merge(ledger, 'fixture')
+    assert len(ledger.entries) == 61
+    assert norm.call_count <= 1 + len(records)
+
+
 def _msgs(texts=SAID, peer=True):
     msgs = [{"role": "system", "content": "sys"}]
     for i, t in enumerate(texts):

@@ -149,16 +149,24 @@ def merge(ledger: dl.Ledger, session_id: str) -> dl.Ledger:
     withdrawals closing the entry they name."""
     if not session_id:
         return ledger
-    for rec in items(session_id):
+    found = items(session_id)
+    if not found:
+        return ledger
+    words = {dl._norm(entry.text) for entry in ledger.entries if entry.section == 'user'}
+    for rec in found:
         if rec["kind"] == "revocation":
             dl.apply_op(ledger, {"op": "close", "id": rec.get("target", ""), "note": rec.get("quote", "")})
             continue
         quote = str(rec.get("quote") or "")
-        if not quote or is_harness_quote(quote) or dl._same_words(ledger, quote):
+        if not quote or is_harness_quote(quote):
+            continue
+        key = dl._norm(quote)
+        if key and key in words:
             continue
         fields = {"keep": rec["kind"], "via": "extractor"}
         fields.update({k: str(rec[k]) for k in ("at", "msg") if rec.get(k)})
-        ledger.add(dl.Entry(str(rec.get("id") or dl.entry_id("extracted", quote)), "USER", quote, "", fields))
+        if ledger.add(dl.Entry(str(rec.get("id") or dl.entry_id("extracted", quote)), "USER", quote, "", fields)):
+            words.add(key)
     return ledger
 
 
