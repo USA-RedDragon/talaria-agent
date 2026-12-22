@@ -231,39 +231,34 @@ async def arestore_local_session(authority, sid):
 
     before = authority.sessions.get(sid)
     reads = authority.__dict__.setdefault('_local_restore_reads', {})
-    key = (asyncio.get_running_loop(), sid)
+    key = (asyncio.get_running_loop(), sid, id(before))
     gate = authority.__dict__.setdefault('_local_restore_gate', asyncio.Lock())
 
-    async def serialized_prepare():
-        async with gate:
-            require_serving(authority)
-            return await asyncio.to_thread(prepare)
+    async def restore():
+        while True:
+            try:
+                async with gate:
+                    require_serving(authority)
+                    generation, item, proof = await asyncio.to_thread(prepare)
+                    async with async_locked(store._lock):
+                        require_serving(authority)
+                        if before is not None and authority.sessions.get(sid) is not before:
+                            raise AuthorityRefusal('not_found')
+                        if generation == sessions.read_generation() and _route_snapshot(store, item[2]) == proof[0]:
+                            ref = publish_local_session(authority, sid, item, route_proof=proof)
+                            return ref, authority.sessions[sid]
+            except _CatchUpPending:
+                if not await adopt_before_restore(authority, sid):
+                    raise
 
-    def forget(done):
-        if reads.get(key) is done:
-            del reads[key]
-        if not done.cancelled():
-            done.exception()
+    from gateway.session_runtime_workers import shared_read
+    require_serving(authority)
+    ref, live = await shared_read(reads, key, restore)
+    require_serving(authority)
+    if authority.sessions.get(sid) is not live:
+        raise AuthorityRefusal('not_found')
+    return ref
 
-    while True:
-        require_serving(authority)
-        try:
-            read = reads.get(key)
-            if read is None or read.done():
-                read = reads[key] = asyncio.create_task(serialized_prepare())
-                read.add_done_callback(forget)
-            generation, item, proof = await asyncio.shield(read)
-        except _CatchUpPending:
-            if not await adopt_before_restore(authority, sid):
-                raise
-            continue
-        async with gate, async_locked(store._lock):
-            require_serving(authority)
-            current = authority.sessions.get(sid)
-            if before is not None and current is not before:
-                raise AuthorityRefusal('not_found')
-            if generation == sessions.read_generation() and _route_snapshot(store, item[2]) == proof[0]:
-                return publish_local_session(authority, sid, item, route_proof=proof)
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):

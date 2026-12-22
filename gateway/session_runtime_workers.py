@@ -116,6 +116,23 @@ def track_mutation(authority, operation):
     return task
 
 
+async def shared_read(reads, key, start):
+    """Share only overlapping reads on the owner loop. The last departing waiter stops any retries."""
+    flight = reads.get(key)
+    if flight is None or flight[0].done():
+        task = asyncio.create_task(start())
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        flight = reads[key] = [task, 0]
+    flight[1] += 1
+    try:
+        return await asyncio.shield(flight[0])
+    finally:
+        flight[1] -= 1
+        if not flight[1] and reads.get(key) is flight:
+            del reads[key]
+            flight[0].cancel()
+
+
 async def joined_task(task):
     """Defer cancellation until a task that owns a durable operation has finished."""
     cancelled = None

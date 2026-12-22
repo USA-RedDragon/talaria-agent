@@ -106,6 +106,61 @@ async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_cancel_last_restore_waiter_does_not_publish(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+
+    authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    prepare = recovery.prepare_local_session
+    published = []
+
+    def held(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', held)
+    monkeypatch.setattr(recovery, 'publish_local_session', lambda *a, **kw: published.append(True))
+    task = asyncio.create_task(recovery.arestore_local_session(authority, ref.session_id))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    async with authority._local_restore_gate:
+        assert not published
+
+
+@pytest.mark.asyncio
+async def test_restore_validates_before_the_next_session_can_invalidate_it(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+
+    authority, caps, first, _ = await _local_session(tmp_path, monkeypatch)
+    actor = SessionActor('owner', 'fixture', caps, 'sock0')
+    second = create_local_session(authority, actor, dict(request_id='second', source='gui', cwd=str(tmp_path),
+                                                         model='frozen', toolsets=[]))
+    prepare = recovery.prepare_local_session
+    calls = []
+
+    def writing(*args, **kwargs):
+        sid = args[1]
+        calls.append(sid)
+        if sid == second.session_id and calls.count(sid) == 1:
+            authority.persistence.sessions.update_system_prompt(sid, 'changed')
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', writing)
+    refs = [first, second]
+    assert await asyncio.gather(*(recovery.arestore_local_session(authority, ref.session_id) for ref in refs)) == refs
+    assert calls == [first.session_id, second.session_id, second.session_id]
+
+
+@pytest.mark.asyncio
 async def test_parallel_restore_does_not_retry_its_own_generation_checks(tmp_path, monkeypatch):
     from gateway import session_local_recovery as recovery
     from gateway.session_contract import SessionActor
