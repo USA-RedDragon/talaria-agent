@@ -1793,7 +1793,7 @@ def _resume_lineage_ids(holder: StoreHolder, session_id: str) -> list[str]:
     from persistence.sqlite.conversation._store.sessions import get_session
     if not session_id:
         return [session_id]
-    session = get_session(holder, session_id)
+    session = get_session(holder, session_id, compact=True)
     if not session or _is_explicit_fork_child_row(holder, session):
         return [session_id]
     # _is_compression_child_row is the per-hop gate: the child must not be an explicit
@@ -1804,7 +1804,7 @@ def _resume_lineage_ids(holder: StoreHolder, session_id: str) -> list[str]:
     while len(chain) < 100:  # defensive bound, same as _session_lineage_root_to_tip
         if not _is_compression_child_row(holder, current):
             break
-        parent = get_session(holder, current["parent_session_id"])
+        parent = get_session(holder, current["parent_session_id"], compact=True)
         if not parent or parent["id"] in seen:
             break
         seen.add(parent["id"])

@@ -866,7 +866,7 @@ def patch_session_model_config(holder: StoreHolder, session_id: str, patch: dict
 
 def get_session_model_config_value(holder: StoreHolder, session_id: str, key: str, default: Any = None) -> Any:
     """Read one key out of a session's model_config JSON (tolerant parse)."""
-    session = get_session(holder, session_id) or {}
+    session = get_session(holder, session_id, compact=True) or {}
     return _parse_model_config(session.get("model_config")).get(key, default)
 
 

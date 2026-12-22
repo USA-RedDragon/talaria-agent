@@ -34,6 +34,23 @@ def _compression_parent(db: StoreHolder, session_id: str = "parent") -> None:
     end_session(db, session_id, "compression")
 
 
+def test_lineage_and_config_reads_do_not_drain_pending_usage(db, monkeypatch):
+    from persistence.sqlite.conversation._store.messages import _resume_lineage_ids
+    from persistence.sqlite.conversation._store.sessions import get_session_model_config_value
+    from persistence.sqlite.conversation._store.todos import _lineage_back
+
+    _compression_parent(db)
+    create_session(db, 'child', source='webui', parent_session_id='parent')
+    flushes = []
+    monkeypatch.setattr(db, 'flush_for_read', lambda: flushes.append(1))
+    assert _resume_lineage_ids(db, 'child') == ['parent', 'child']
+    assert _lineage_back(db, 'child') == ['child', 'parent']
+    assert get_session_model_config_value(db, 'child', 'absent', 'fallback') == 'fallback'
+    assert not flushes
+    assert get_session(db, 'child')
+    assert len(flushes) == 1
+
+
 def test_find_live_compression_child_returns_unique_direct_child(db: StoreHolder) -> None:
     _compression_parent(db)
     create_session(db, "child", source="webui", parent_session_id="parent")

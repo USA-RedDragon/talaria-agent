@@ -24,14 +24,14 @@ def _lineage_back(holder: StoreHolder, session_id: str) -> list:
     from persistence.sqlite.conversation._store.compression import _is_compression_child_row
     from persistence.sqlite.conversation._store.sessions import get_session
     ids, seen = [session_id], {session_id}
-    row = get_session(holder, session_id)
+    row = get_session(holder, session_id, compact=True)
     while row and len(ids) < _TODO_LINEAGE_LIMIT and _is_compression_child_row(holder, row):
         parent = row["parent_session_id"]
         if parent in seen:
             break
         seen.add(parent)
         ids.append(parent)
-        row = get_session(holder, parent)
+        row = get_session(holder, parent, compact=True)
     return ids
 
 
