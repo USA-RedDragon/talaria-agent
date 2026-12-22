@@ -271,3 +271,95 @@ def test_carry_wakes_parked_stream_in_either_order(request_first):
         assert release.wait(1)
         task.result(3)
     assert not agent._interrupt_waiters
+
+
+@pytest.mark.asyncio
+async def test_eighteen_midturn_lanes(tmp_path, monkeypatch):
+    from collections import Counter
+    from types import SimpleNamespace
+    from agent.activity_tracking import ActivityTrackingMixin
+    from tools import disk_footprint
+    from tools.delegate_tool_child_run import _ChildRun, _Heartbeat
+
+    class ActiveLane(ActivityTrackingMixin, Lane):
+        _inherited_conversation_id = 'active'
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    lanes = [ActiveLane() for _ in range(18)]
+    for i, lane in enumerate(lanes):
+        lane._subagent_id = f'child-{i}'
+        lane.session_id = f'session-{i}'
+    base = str(tmp_path / 'work')
+    created_paths._save('active', {'home': str(tmp_path), 'tree': {a._subagent_id: 'active' for a in lanes},
+                        'entries': [{'path': base if not i else f'{base}/src/file-{i}', 'dir': not i,
+                                     'source': 'file_tool', 'by': 'child-0', 'exists': True, 'size': 1,
+                                     'time': 1.0, 'checked': 1.0, 'exact': True, 'tool': 'write_file'}
+                                    for i in range(12000)]})
+    for lane in lanes:
+        disk_footprint.step_note(lane, kick=False)
+    assert created_paths.device_home(lanes[0]) == str(tmp_path)
+    assert len(created_paths.load('active')['entries'][0]['covered']) == 11999
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    stream_release = threading.Event()
+    monitors = [_monitor(a, stream_release) for a in lanes[:6]]
+    beats = [_Heartbeat(a, None, i) for i, a in enumerate(lanes[12:])]
+    waits = Counter()
+    wait = threading.Event.wait
+    ready = set()
+    parked = asyncio.Event()
+
+    def track(event, timeout=None):
+        thread = threading.current_thread().name
+        if thread.startswith('midturn_'):
+            waits[thread] += 1
+            if thread not in ready:
+                ready.add(thread)
+                if len(ready) == len(lanes):
+                    loop.call_soon_threadsafe(parked.set)
+        return wait(event, timeout)
+
+    monkeypatch.setattr(threading.Event, 'wait', track)
+    with ThreadPoolExecutor(18, thread_name_prefix='midturn') as pool, ThreadPoolExecutor(12) as workers:
+        try:
+            for monitor in monitors:
+                workers.submit(monitor._run_call)
+            tasks = [loop.run_in_executor(pool, m._poll_until_done) for m in monitors]
+            for lane in lanes[6:12]:
+                tasks.append(loop.run_in_executor(pool, _poll_sequential_future, lane, workers.submit(release.wait),
+                                                  'terminal', None, time.monotonic(), None))
+            for i, beat in enumerate(beats):
+                beat.start()
+                tasks.append(loop.run_in_executor(pool, _ChildRun.wait_liveness_aware,
+                                                  SimpleNamespace(child=beat.child), beat.settled, 60 if i % 2 else None))
+            await asyncio.wait_for(parked.wait(), 5)
+            start, cpu = time.monotonic(), time.process_time()
+            for tick in range(1, 4):
+                for _ in range(100):
+                    for monitor in monitors:
+                        monitor.last_chunk_time['t'] = time.time()
+                        monitor.agent._touch_activity('receiving stream response')
+                    for beat in beats:
+                        beat.child._touch_activity('receiving stream response')
+                await asyncio.gather(*(asyncio.to_thread(disk_footprint.step_note, a, kick=False) for a in lanes))
+                for lane in lanes[6:12]:
+                    await asyncio.to_thread(created_paths.remember_home, created_paths.chat_key(lane), str(tmp_path))
+                await asyncio.sleep(max(0, start + tick * 2 - time.monotonic()))
+            wall = time.monotonic() - start
+            busy = (time.process_time() - cpu) / wall
+            print(f'midturn={busy * 1000:.2f}m wall={wall:.2f}s wait calls={dict(waits)}')
+            assert busy <= .2, busy
+            assert len(waits) == 18 and max(waits.values()) <= 2
+            assert not any(task.done() for task in tasks)
+            for lane in lanes[:12]:
+                lane.interrupt()
+            for beat in beats:
+                beat.settled.set()
+            results = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+            assert results[6:12] == [('interrupted', None)] * 6
+        finally:
+            stream_release.set()
+            release.set()
+            for beat in beats:
+                beat.settled.set()
+                beat.stop()
