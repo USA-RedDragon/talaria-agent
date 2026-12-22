@@ -36,9 +36,21 @@ def request(agent: Any, *, tool_round: bool = True) -> None:
     with no result reads as cut, so it stops where every call it made has its result."""
     agent._handoff_boundary_top_only = not tool_round
     agent._handoff_boundary = True
+    _notify_carry(agent)
+
+
+def mark_restarting_child(agent: Any) -> None:
+    if getattr(agent, "_delegate_restart_handoff", False) is not True:
+        agent._delegate_restart_handoff = True
+        _notify_carry(agent)
+
+
+def _notify_carry(agent: Any) -> None:
     # Unlike worker-backed requests, direct_api_call has no interrupt poller.
     # Only its request-local hook is safe here; never close the agent or its pool.
     if carrying_child(agent):
+        from agent.interrupt_control import wake_interrupt_waiters
+        wake_interrupt_waiters(agent)
         abort = getattr(agent, "_active_request_abort", None)
         if callable(abort):
             try:

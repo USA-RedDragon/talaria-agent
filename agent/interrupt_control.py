@@ -244,6 +244,32 @@ def _ic_child_tids(agent) -> set:
     return tids
 
 
+_waiters_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def interrupt_wakeup(agent):
+    if not isinstance(agent, InterruptControlMixin):
+        yield None
+        return
+    wake = threading.Event()
+    with _waiters_lock:
+        waiters = vars(agent).setdefault('_interrupt_waiters', set())
+        waiters.add(wake)
+    try:
+        yield wake
+    finally:
+        with _waiters_lock:
+            waiters.discard(wake)
+
+
+def wake_interrupt_waiters(agent):
+    with _waiters_lock:
+        waiters = tuple(getattr(agent, '__dict__', {}).get('_interrupt_waiters', ()))
+    for wake in waiters:
+        wake.set()
+
+
 class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
@@ -290,6 +316,7 @@ class InterruptControlMixin:
                 # closer runs); run_conversation resets it once the turn is closed.
                 self._turn_user_cancelled = tool_interrupt_reason in USER_CANCEL_REASONS
             self._interrupt_requested = True
+            wake_interrupt_waiters(self)
             self._interrupt_spares_children = spares_children
             self._turn_user_intervened = True
             # The turn record and the log must agree on WHO asked for the stop (#112647).
@@ -528,6 +555,7 @@ class InterruptControlMixin:
                 f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
             )
             self._interrupt_requested = True
+            wake_interrupt_waiters(self)
             self._interrupt_message = None
             self._turn_user_intervened = True
 

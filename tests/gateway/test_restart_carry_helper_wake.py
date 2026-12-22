@@ -208,8 +208,19 @@ async def test_a_helper_that_finishes_during_the_carry_wakes_the_subagent_once_o
     _finished_child(db, record=_record_with_cwd(tmp_path))
     gate = threading.Event()
 
+    from agent.chat_completion_helpers import _StreamingCall
+    published = threading.Event()
+    call = _StreamingCall._call
+
+    def held_after_response(request):
+        call(request)
+        if request.agent.session_id == HELPER and request.result["response"] is not None:
+            published.set()
+            assert gate.wait(20)
+
+    monkeypatch.setattr(_StreamingCall, "_call", held_after_response)
+
     def helper_call(**_kwargs):
-        assert gate.wait(20)
         return _response(RESULT)
 
     old_wake = []
@@ -220,8 +231,8 @@ async def test_a_helper_that_finishes_during_the_carry_wakes_the_subagent_once_o
         return _response("Fixed it with the helper's finding.")
 
     scene = _Scene(db, seams, helper_calls=[helper_call], subagent_wake_calls=[subagent_woken_here])
-    await asyncio.to_thread(wait_until, lambda: scene.waiting() and scene.helper.calls, timeout=20,
-                            what="the subagent waits while its helper is in a model call")
+    await asyncio.to_thread(wait_until, lambda: scene.waiting() and published.is_set(), timeout=20,
+                            what="the helper published its final response before the carry")
 
     _reserve_profile(tmp_path)
     runner = _idle(_old_runner(owner, restart_turn_carry_ceiling_seconds=1080.0))

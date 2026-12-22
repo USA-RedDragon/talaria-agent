@@ -936,18 +936,30 @@ def _abandoned_sequential_result(agent, ref: _ToolCallRef, message: str, result_
 
 
 def _poll_sequential_future(agent, future, function_name: str, deadline: float | None, started: float, authorization_gate) -> tuple[str, Any]:
-    """Wait for the worker in interrupt-poll slices, extending the deadline by human approval
-    wait; returns ``("done", result)``, ``("timeout", None)`` or ``("interrupted", None)``.
-    A disabled deadline still polls: this loop is what makes a non-cooperative tool
-    interruptible, so no deadline must not mean no interrupt checks."""
+    """Wait for completion, interrupt, heartbeat or the approval-adjusted deadline.
+    Agents without interrupt notifications still check the flag in bounded slices."""
+    from agent.interrupt_control import interrupt_wakeup
+    with interrupt_wakeup(agent) as wake:
+        if wake is not None:
+            future.add_done_callback(lambda _: wake.set())
+        return _wait_sequential(agent, future, function_name, deadline, started, authorization_gate, wake)
+
+
+def _wait_sequential(agent, future, function_name, deadline, started, authorization_gate, wake):
     _last_heartbeat = 0
     while True:
-        wait_slice = _SEQUENTIAL_INTERRUPT_POLL_SECONDS
+        wait_slice = _SEQUENTIAL_INTERRUPT_POLL_SECONDS if wake is None else max(
+            0, 30 + _last_heartbeat - (time.monotonic() - started))
         if deadline is not None:
             remaining = deadline + authorization_gate.excluded_seconds() - time.monotonic()
             if remaining <= 0:
                 return "timeout", None
             wait_slice = min(wait_slice, remaining)
+        if wake is not None:
+            wake.clear()
+            if not future.done() and not agent._interrupt_requested:
+                wake.wait(wait_slice)
+            wait_slice = 0
         try:
             return "done", future.result(timeout=wait_slice)
         except concurrent.futures.TimeoutError:

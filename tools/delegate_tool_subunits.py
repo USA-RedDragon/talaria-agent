@@ -30,6 +30,8 @@ import uuid
 import weakref
 from typing import Any, Optional
 
+from agent.turn_boundary_handoff import mark_restarting_child
+
 logger = logging.getLogger("tools.delegate_tool")
 
 UNITS_ATTR = "_child_units"
@@ -341,7 +343,7 @@ def carry_to_boundaries(agent: Any) -> list:
                     u.carried[i] = _child_state(c)
                 finally:
                     e.set()
-            child._delegate_restart_handoff = True  # a wait it starts now ends at once
+            mark_restarting_child(child)  # a wait it starts now ends at once
             child._handoff_capture = at_boundary  # its cleanup calls it once its run ended
             unit.carried.setdefault(index, None)
             boundary.request(child, tool_round=False)
@@ -419,7 +421,7 @@ def hand_off(agent: Any) -> list:
         spec = json.loads(json.dumps(unit.spec, default=str)) if unit.spec else None
         if not done and spec is not None:
             for child, i in zip(unit.children, unit.indexes):
-                child._delegate_restart_handoff = True
+                mark_restarting_child(child)
                 try:
                     # A child carried to its boundary already ended: its state is the one it had there.
                     state = unit.carried.get(i) if carried and unit.carried.get(i) else _child_state(child)

@@ -29,6 +29,8 @@ from tools.delegate_tool_child_run import (
     _close_child, _detach_child, _fabricated_entry, _release_handed_off_child, _signal_child_stop,
 )
 
+from agent.turn_boundary_handoff import mark_restarting_child
+
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
 RESTART_TOOL_REASON = "gateway restart"
@@ -350,7 +352,7 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
             from tools.delegate_tool_subunits import hand_off as _hand_off_children, is_waiting
             if units := _hand_off_children(child):  # its own children go to the next gateway with it
                 state[str(index)].update(units=units, waiting=is_waiting(child))
-            child._delegate_restart_handoff = True
+            mark_restarting_child(child)
             _signal_child_stop(child, tool_reason=RESTART_TOOL_REASON)
 
         if boundary_until is not None:
@@ -366,7 +368,7 @@ def _handoff_fn(children: dict[int, Any]) -> Callable[..., None]:
                 if not _in_turn(child):
                     continue
                 event = threading.Event()
-                child._delegate_restart_handoff = True  # a wait it starts now ends at once; its helpers are kept
+                mark_restarting_child(child)  # a wait it starts now ends at once; its helpers are kept
 
                 def at_boundary(i=index, c=child, e=event) -> None:
                     c._handoff_capturing = True  # its stop may wait for its own subagents' boundaries
@@ -615,7 +617,7 @@ class _ResumedUnit:
                 for _, _, child in built:
                     _detach_child(parent, child)
                     if self._handing_off:  # unfinished: its tool state stays for the next gateway
-                        child._delegate_restart_handoff = True
+                        mark_restarting_child(child)
                         _release_handed_off_child(child)
                     else:
                         _close_child(child, "Failed to close a resumed subagent that was stopped")
