@@ -87,6 +87,11 @@ def read_or_create_install_id(root: Path | None = None) -> Optional[str]:
 
 def get_install_id(*, cache: dict[str, Optional[str]] | None = None) -> Optional[str]:
     """Return the process-cached stable id for the active Hermes root."""
+    pinned = os.environ.get("HERMES_INSTALL_ID")
+    if pinned is not None:
+        if not _INSTALL_ID_RE.fullmatch(pinned):
+            raise ValueError("HERMES_INSTALL_ID must be a 32-character lowercase hexadecimal installation ID")
+        return pinned
     root = get_default_hermes_root()
     root_key = str(root)
     target_cache = _INSTALL_ID_CACHE if cache is None else cache
