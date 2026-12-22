@@ -22,7 +22,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
-from persistence.core.errors import PersistenceError
 from storage_errors import store_failure_info
 
 logger = logging.getLogger(__name__)
@@ -259,8 +258,7 @@ def is_row_rejection(exc: BaseException) -> bool:
     In particular, "no more rows available" signals contention, not a rejected row."""
     failure = store_failure_info(exc)
     if failure.driver:
-        detail = exc.__cause__ if isinstance(exc, PersistenceError) and exc.__cause__ is not None else exc
-        return failure.programming and "binding parameter" in str(detail).lower()
+        return failure.row_rejected
     return isinstance(exc, (TypeError, ValueError, AttributeError, OverflowError))
 
 

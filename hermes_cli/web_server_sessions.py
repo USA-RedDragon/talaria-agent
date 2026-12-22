@@ -346,7 +346,6 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     )
     from storage_errors import store_failure_info
     from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
-    from storage_errors import is_malformed_db_error
 
     if not read_only:
         return open_persistence(profile_scope(home=db_path.parent))
@@ -393,7 +392,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
         raise
     except (PersistenceError, UnicodeDecodeError) as exc:
         if isinstance(exc, CorruptStoreError) and (
-                not store_failure_info(exc).database or is_malformed_db_error(exc.__cause__)):
+                not (failure := store_failure_info(exc)).database or failure.malformed):
             # Same structured 503 the analytics routers publish (``corrupt_store_as_status``): a
             # corrupt image names the repair (`hermes doctor`), never a generic "schema unavailable".
             from hermes_cli.web_routers._common import corrupt_store_status

@@ -37,7 +37,6 @@ from storage_errors import store_failure_info
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
-from storage_errors import is_malformed_db_error
 
 list_router = APIRouter()
 search_router = APIRouter()
@@ -186,7 +185,7 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
     try:
         return store.sessions.resolve_id(session_id)
     except CorruptStoreError as exc:
-        if store_failure_info(exc).database and not is_malformed_db_error(exc.__cause__):
+        if (failure := store_failure_info(exc)).database and not failure.malformed:
             raise
         _log.error("state.db is corrupt while resolving session %s: %s", session_id, exc)
         raise HTTPException(
@@ -293,7 +292,7 @@ def get_sessions(
         # the search index counts only when it reads as a malformed image.
         db_path = _session_db_path_for_profile(profile)
         if not (isinstance(exc, CorruptStoreError) and (
-                not failure.driver or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(exc.__cause__))):
+                not failure.driver or not isinstance(exc, SearchIndexCorrupt) or failure.malformed)):
             _log.exception("GET /api/sessions failed")
             raise HTTPException(status_code=500, detail="Internal server error") from exc
         _log.error("GET /api/sessions: state.db at %s is corrupt: %s", db_path, exc)

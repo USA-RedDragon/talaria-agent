@@ -32,3 +32,16 @@ def test_diagnostic_contract_is_bound_to_the_backend():
     from persistence_assembly import storage_diagnostics
 
     assert isinstance(storage_diagnostics(), errors.StorageDiagnostics)
+
+
+@pytest.mark.parametrize(('cause', 'field'), [
+    (sqlite3.InterfaceError('Error binding parameter 1'), 'row_rejected'),
+    (sqlite3.OperationalError('no such table: sessions'), 'missing_table'),
+    (sqlite3.OperationalError('no more rows available'), 'exhausted'),
+    (sqlite3.DatabaseError('database disk image is malformed'), 'malformed'),
+])
+def test_driver_messages_are_classified_before_they_reach_callers(cause, field):
+    with pytest.raises(errors.PersistenceError) as raised, translated():
+        raise cause
+    assert getattr(store_failure_info(raised.value), field)
+    assert not getattr(store_failure_info(sqlite3.OperationalError('unrelated')), field)

@@ -37,9 +37,7 @@ _TRANSIENT = (
 
 def _missing_table(exc: BaseException) -> bool:
     """The store refused a statement on a table its file does not have (not counted either)."""
-    cause = exc.__cause__
-    return (isinstance(exc, PermanentStoreError) and store_failure_info(exc).operational
-            and str(cause).startswith("no such table"))
+    return isinstance(exc, PermanentStoreError) and store_failure_info(exc).missing_table
 
 
 @dataclass

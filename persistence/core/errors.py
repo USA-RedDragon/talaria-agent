@@ -408,6 +408,10 @@ class StoreFailureInfo(NamedTuple):
     database: bool = False
     operational: bool = False
     programming: bool = False
+    row_rejected: bool = False
+    missing_table: bool = False
+    exhausted: bool = False
+    malformed: bool = False
 
 
 @runtime_checkable

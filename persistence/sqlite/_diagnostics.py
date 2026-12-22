@@ -191,11 +191,19 @@ def schema_not_built(exc: BaseException) -> bool:
 
 
 def driver_failure_info(exc: BaseException) -> StoreFailureInfo:
+    if not isinstance(exc, sqlite3.Error):
+        return StoreFailureInfo()
+    programming = isinstance(exc, (sqlite3.ProgrammingError, sqlite3.InterfaceError))
+    operational = isinstance(exc, sqlite3.OperationalError)
     return StoreFailureInfo(
-        driver=isinstance(exc, sqlite3.Error),
+        driver=True,
         database=isinstance(exc, sqlite3.DatabaseError),
-        operational=isinstance(exc, sqlite3.OperationalError),
-        programming=isinstance(exc, (sqlite3.ProgrammingError, sqlite3.InterfaceError)),
+        operational=operational,
+        programming=programming,
+        row_rejected=programming and "binding parameter" in str(exc).lower(),
+        missing_table=operational and str(exc).startswith("no such table"),
+        exhausted="no more rows available" in str(exc).lower(),
+        malformed=is_malformed_db_error(exc),
     )
 
 

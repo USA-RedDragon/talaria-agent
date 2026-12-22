@@ -232,12 +232,11 @@ def corrupt_store_as_status(db_path):
     Busy/locked and every other error propagate unchanged."""
     from persistence.core.errors import CorruptStoreError, StoreReplaced
     from storage_errors import store_failure_info
-    from storage_errors import is_malformed_db_error
 
     try:
         yield
     except (CorruptStoreError, StoreReplaced) as exc:
-        if store_failure_info(exc).database and not is_malformed_db_error(exc.__cause__):
+        if (failure := store_failure_info(exc)).database and not failure.malformed:
             raise
         raise corrupt_store_status(db_path, exc) from exc
 
@@ -251,6 +250,4 @@ def is_transient_store_error(exc: BaseException) -> bool:
     if not isinstance(exc, TransientStoreError) or isinstance(exc, DiskFull):
         return False
     failure = store_failure_info(exc)
-    return not failure.driver or (
-        failure.operational and "no more rows available" not in str(exc.__cause__ or exc).lower()
-    )
+    return not failure.driver or (failure.operational and not failure.exhausted)
