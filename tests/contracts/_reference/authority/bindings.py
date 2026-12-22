@@ -456,6 +456,17 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             raise ProofRejected("session", sid)
         return True
 
+    def readable_history(self, session_ids, *, profile_id: str, subject: str, may_create: bool,
+                         owner: OwnerRule | None) -> frozenset[SessionId]:
+        allowed = set()
+        for sid in session_ids:
+            try:
+                if self.authorize_history(session_id=sid, profile_id=profile_id, subject=subject, may_create=may_create, owner=owner):
+                    allowed.add(sid)
+            except ProofRejected:
+                continue
+        return frozenset(allowed)
+
     def _require_history_claim(self, meta: Mapping[str, Any], row: Optional[Mapping[str, Any]], sid: str, subject: str, native_transport: bool,
                                owner: Optional[OwnerRule]) -> None:
         """The history-claim check: an unrouted, unclaimed row outside this subject's own history refuses ``ProofRejected`` unless ``native_transport`` (the registry's answer) holds."""

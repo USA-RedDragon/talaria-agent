@@ -116,7 +116,7 @@ def _native_reader(authority, actor):
             and {'session:read', 'session:create'} <= actor.capabilities)
 
 
-def legacy_readable(authority, actor, sid, *, row=None, own_profile=None, rule=None):
+def legacy_readable(authority, actor, sid, *, row=None, own_profile=None, rule=None, readable=None):
     """Whether this picker lists old local row *sid* (unadopted: no receipt, no route) to *actor*, so a
     read of it may show it without adopting it (``gateway/session_stored_reads.py``).
     A listing passes what it already holds: *row*, *sid*'s compact row as read in its snapshot, and the store's
@@ -131,6 +131,8 @@ def legacy_readable(authority, actor, sid, *, row=None, own_profile=None, rule=N
     try:
         validate_legacy_row(_own_profile(store) if own_profile is None else own_profile, legacy_row(row),
                             subject=actor.subject, rule=rule)
+        if readable is not None:
+            return sid in readable
         return store.bindings.authorize_history(session_id=sid, profile_id=actor.profile_id, subject=actor.subject,
                                                 may_create='session:create' in actor.capabilities, owner=rule)
     except AuthorityRefusal as exc:
@@ -286,6 +288,10 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
                                                  [entry.session.session_id for entry in rows])
             judge = (marks, memo, check, rule)
             note_stage('marks', time.perf_counter() - listed)
+        legacy_ids = [entry.session.session_id for entry in rows if not entry.session.chat_id]
+        readable = store.bindings.readable_history(legacy_ids, profile_id=actor.profile_id, subject=actor.subject,
+                                                   may_create='session:create' in actor.capabilities,
+                                                   owner=rule) if legacy_ids else None
         live_facts = _live_facts(authority, store, (entry.session.chat_id for entry in rows))
         for entry in rows:
             offset += 1
@@ -293,7 +299,7 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
                 walk['consumed'] = offset - start
             last = short and offset == end
             offered = _offered(authority, actor, store, entry.session, entry, own_profile, rule, seen, judge,
-                               platforms, live_facts=live_facts)
+                               platforms, live_facts=live_facts, readable=readable)
             if offered is not None:
                 yield *offered, offset, last
         if short:
@@ -320,7 +326,7 @@ def _live_facts(authority, store, owners):
     return _store_facts(store, ids) if ids else ({}, {})
 
 
-def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None, *, live_facts):
+def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None, *, live_facts, readable=None):
     """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
     *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read.
     *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``.
@@ -374,7 +380,8 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             return None
         seen.add(closed['id'])
         return closed, (closed['id'], sid, entry)
-    if not legacy_readable(authority, actor, sid, row=tip, own_profile=own_profile, rule=rule):
+    if not legacy_readable(authority, actor, sid, row=tip, own_profile=own_profile, rule=rule,
+                           readable=readable if tip is row and not row.chat_id else None):
         return None
     return _picker_row(row.session_id, row, tip, sid), (root_id or row.session_id, sid, entry)
 

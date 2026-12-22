@@ -350,6 +350,11 @@ class SessionBindingRepository(Protocol):
         """One read. ``native_transport`` None skips the claim check (the listing); a boolean runs the claim check (row missing or routed, record present, own-profile owner match under ``owner``, then the registry answer) with the gateway's answer, then the authorization: a missing or routed row is False; a history-control record names ``subject`` under ``owner`` (True) or refuses ``permission_denied`` (its profile half is the home path that wrote it into this store and is not compared, so a store that moved with its home keeps its records); a row that is neither legacy history (a local surface's, or a client app's under ``owner``) nor an import is False; a stored owner the subject does not own under ``owner`` refuses; no ``may_create`` refuses; else True."""
         ...
 
+    def readable_history(self, session_ids: Sequence[SessionId], *, profile_id: str, subject: str, may_create: bool,
+                         owner: OwnerRule | None) -> frozenset[SessionId]:
+        """The ids authorize_history accepts without a claim check; omit refused and missing rows."""
+        ...
+
     def api_binding(self, session_id: SessionId) -> ApiBinding | None:
         """The stored API binding receipt, parsed, or None."""
         ...

@@ -147,6 +147,13 @@ class SQLiteSessionBindingRepository:
         with refused():
             return _binding_history.authorize_history_read(self._store.holder(), actor, session_id, native_transport, owner)
 
+    def readable_history(self, session_ids, *, profile_id: str, subject: str, may_create: bool,
+                         owner: OwnerRule | None) -> frozenset[SessionId]:
+        actor = HistoryActor(profile_id, subject, login_label(subject), may_create)
+        with refused():
+            return frozenset(SessionId(sid) for sid in _binding_history.readable_history(
+                self._store.holder(), actor, session_ids, owner))
+
     def api_binding(self, session_id: SessionId) -> Optional[ApiBinding]:
         with refused():
             receipt = _binding_api.api_binding_receipt(self._store.holder(), session_id)

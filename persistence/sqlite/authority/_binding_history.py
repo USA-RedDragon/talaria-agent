@@ -44,8 +44,15 @@ def authorize_history(conn, actor, session_id, *, claim=False, owner=None):
     if row['session_key'] or row['chat_id'] or row['origin_json']:
         return False
     key = BINDING_PREFIX + session_id
-    binding = json.dumps([actor.profile_id, actor.subject], separators=(',', ':'))
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+    allowed = _allowed(actor, row, saved, owner)
+    if allowed and claim and saved is None:
+        binding = json.dumps([actor.profile_id, actor.subject], separators=(',', ':'))
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, binding))
+    return allowed
+
+
+def _allowed(actor, row, saved, owner):
     if saved is not None:
         if not binding_names(saved[0], actor.subject, owner):
             raise AuthorityRefusal('permission_denied')
@@ -56,9 +63,27 @@ def authorize_history(conn, actor, session_id, *, claim=False, owner=None):
         raise AuthorityRefusal('permission_denied')
     if not actor.may_create:
         raise AuthorityRefusal('permission_denied')
-    if claim:
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, binding))
     return True
+
+
+def readable_history(holder, actor, session_ids, owner):
+    from ..conversation._store.session_list import picker_rows
+    columns = ('id', 'source', 'user_id', 'session_key', 'chat_id', 'origin_json', 'bound', 'binding')
+    with holder._read_ctx() as conn:
+        rows = picker_rows(conn,
+            'SELECT s.id, s.source, s.user_id, s.session_key, s.chat_id, s.origin_json, '
+            'm.key IS NOT NULL AS bound, m.value AS binding FROM sessions s '
+            'LEFT JOIN state_meta m ON m.key = ? || s.id WHERE s.id IN (SELECT value FROM json_each(?))',
+            (BINDING_PREFIX, json.dumps(session_ids)), columns)
+    for row in rows:
+        if row['session_key'] or row['chat_id'] or row['origin_json']:
+            continue
+        try:
+            if _allowed(actor, row, (row['binding'],) if row['bound'] else None, owner):
+                yield row['id']
+        except AuthorityRefusal as exc:
+            if exc.reason != 'permission_denied':
+                raise
 
 
 def history_binding(conn, session_id):

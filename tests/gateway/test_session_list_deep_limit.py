@@ -37,6 +37,30 @@ async def _native(tmp_path, monkeypatch, count):
 
 
 @pytest.mark.asyncio
+async def test_legacy_page_checks_ownership_in_bulk_after_a_write(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.gateway.test_session_list_scale import _statements
+
+    store, native = await _native(tmp_path, monkeypatch, 60)
+    try:
+        async def page():
+            reply = await native.dispatch({'id': 1, 'method': 'session.list', 'params': {'scope': 'stored', 'limit': 200}})
+            return {row['session_id'] for row in reply['result']['sessions']}
+
+        before = await page()
+        assert len(before) == 60
+        raw_holder(store.persistence)._execute_write(lambda conn: conn.execute(
+            'INSERT INTO state_meta(key,value) VALUES(?,?)',
+            ('gateway.history_control.v1.chat0003', '["home","another-owner"]')))
+        with _statements(monkeypatch) as statements:
+            assert await page() == before - {'chat0003'}
+        assert len(statements) < 20
+    finally:
+        await native.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_a_deep_stored_listing_reads_past_the_first_200(tmp_path, monkeypatch):
     store, native = await _native(tmp_path, monkeypatch, 230)
     try:
