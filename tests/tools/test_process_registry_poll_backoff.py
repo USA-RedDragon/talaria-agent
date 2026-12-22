@@ -44,15 +44,31 @@ def _drive(registry, session, replies, on_sleep=None):
             count[0] = 0
             return {"output": next(replies)}
 
-    def fake_sleep(_seconds):
-        count[0] += 1
-        if on_sleep is not None:
-            on_sleep(len(gaps), count[0])
+    def fake_wait(seconds):
+        for _ in range(round(seconds / SLICE)):
+            count[0] += 1
+            if on_sleep is not None:
+                on_sleep(len(gaps), count[0])
+            if session._poll_kick.is_set():
+                break
 
-    with patch("tools.process_registry.time.sleep", side_effect=fake_sleep), \
+    with patch.object(session._poll_kick, 'wait', side_effect=fake_wait), \
             patch.object(registry, "_move_to_finished"):
         registry._env_poller_loop(session, FakeEnv(), "/tmp/bg.log", "/tmp/bg.pid", "/tmp/bg.exit")
     return gaps
+
+
+def test_poller_parks_once_until_handoff(registry):
+    session = _session()
+    waits = []
+
+    def stop(seconds):
+        waits.append(seconds)
+        session.handed_off = True
+
+    with patch.object(session._poll_kick, 'wait', stop):
+        registry._env_poller_loop(session, None, 'log', 'pid', 'exit')
+    assert waits == [pr.ENV_POLL_INTERVAL_SECONDS]
 
 
 def _quiet(n, size=5):

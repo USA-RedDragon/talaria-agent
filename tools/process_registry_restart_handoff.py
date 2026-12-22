@@ -125,6 +125,7 @@ class ProcessHandoffMixin:
                 if session.exited:
                     continue
                 session.handed_off = True
+                session._poll_kick.set()
             stopping.append(session)
         deadline = time.monotonic() + HANDOFF_POLLER_JOIN_SECONDS
         for session in stopping:

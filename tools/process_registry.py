@@ -685,7 +685,7 @@ class ProcessSession:
     _completion_event: threading.Event = field(default_factory=_CompletionEvent, repr=False)
     # Env poller backoff (``_env_poller_loop``): set by a waiter or a poll/log read to run the next
     # poll now; True while the poller sits in a gap longer than ENV_POLL_INTERVAL_SECONDS.
-    _poll_kick: bool = field(default=False, repr=False)
+    _poll_kick: threading.Event = field(default_factory=threading.Event, repr=False)
     _poll_backed_off: bool = field(default=False, repr=False)
     _poll_interest_at: float = field(default=0.0, repr=False)  # monotonic time of the last registry read
 
@@ -694,7 +694,7 @@ class ProcessSession:
         while, and run the next poll now if the poller sits in a backed-off gap."""
         self._poll_interest_at = time.monotonic()
         if self._poll_backed_off:
-            self._poll_kick = True
+            self._poll_kick.set()
     # Set by the _move_to_finished call that moved the session out of _running; only that call
     # publishes the completion, so a duplicate finisher must not release waiters early.
     _finish_claimed: bool = field(default=False, repr=False)
@@ -1626,13 +1626,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # A waiter arriving while the poller sits in a long gap runs the next poll now.
             event.kick = session._note_interest
         while not session.exited and not session.handed_off:
-            # A handoff stops the poller, and a kick runs the next poll, within a tenth of the base interval.
-            for _ in range(self._env_poll_slices(session, quiet_ticks)):
-                if session.handed_off or session._poll_kick:
-                    break
-                time.sleep(ENV_POLL_INTERVAL_SECONDS / 10)
-            session._poll_kick = False
-            if session.handed_off:
+            delay = self._env_poll_slices(session, quiet_ticks) * ENV_POLL_INTERVAL_SECONDS / 10
+            session._poll_kick.wait(delay)
+            session._poll_kick.clear()
+            if session.handed_off or session.exited:
                 return
             try:
                 # Read only the bytes written since the last poll, plus the process status.
