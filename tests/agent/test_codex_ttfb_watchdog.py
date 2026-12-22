@@ -19,7 +19,10 @@ Raw SSE comments are outside this layer.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -105,6 +108,95 @@ def _install_codex_event_stream(agent, monkeypatch, event_factory, closes):
         "_close_request_openai_client",
         lambda _client, reason=None: closes.append(reason),
     )
+
+
+@pytest.mark.parametrize("post_event", [False, True])
+def test_codex_activity_clears_wait_notice_without_waking_on_every_delta(tmp_path, monkeypatch, post_event):
+    from agent import interrupt_control
+    from agent.chat_completion_nonstream import _NonStreamRequest
+    from agent.codex_runtime import _codex_watchdog_state_var
+
+    agent = _make_codex_agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent, "_compute_non_stream_stale_timeout", lambda _: 120.0)
+    monkeypatch.setenv("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", "120")
+    shown, cleared = threading.Event(), threading.Event()
+    primed, parked = threading.Event(), threading.Event()
+    start, burst, burst_done, finish = (threading.Event() for _ in range(4))
+    notices, wakes, closes = [], [], []
+
+    def notice(text):
+        notices.append(text)
+        (shown if text else cleared).set()
+
+    def stream():
+        if post_event:
+            yield SimpleNamespace(type="response.output_text.delta", delta="prior")
+            state = _codex_watchdog_state_var.get()
+            with state.lock:
+                state.last_event_ts -= 65
+                state.last_progress_ts -= 65
+            primed.set()
+        assert start.wait(5)
+        yield SimpleNamespace(type="response.output_text.delta", delta="first")
+        assert burst.wait(5)
+        for _ in range(500):
+            yield SimpleNamespace(type="response.output_text.delta", delta=".")
+        burst_done.set()
+        assert finish.wait(5)
+        yield SimpleNamespace(
+            type="response.completed",
+            response=SimpleNamespace(status="completed", id="resp-1", usage=None),
+        )
+
+    register = interrupt_control.interrupt_wakeup
+
+    @contextmanager
+    def count_wakes(owner):
+        with register(owner) as wake:
+            signal, clear, wait = wake.set, wake.clear, wake.wait
+
+            def counted():
+                wakes.append(1)
+                signal()
+
+            def after_priming():
+                if post_event:
+                    assert primed.wait(3)
+                clear()
+
+            def waiting(timeout):
+                if shown.is_set():
+                    parked.set()
+                return wait(timeout)
+
+            wake.set = counted
+            wake.clear = after_priming
+            wake.wait = waiting
+            yield wake
+
+    monkeypatch.setattr(interrupt_control, "interrupt_wakeup", count_wakes)
+    monkeypatch.setattr(agent, "_emit_wait_notice", notice)
+    _install_codex_event_stream(agent, monkeypatch, stream, closes)
+    request = _NonStreamRequest(agent, {"model": "gpt-5.5", "input": "hi"})
+    request.call_start -= 65
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(request.run)
+        try:
+            assert parked.wait(3), "request did not park with a displayed wait notice"
+            initial_wakes = len(wakes)
+            start.set()
+            assert cleared.wait(2), "provider output did not clear the notice"
+            burst.set()
+            assert burst_done.wait(3)
+            assert len(wakes) == initial_wakes + 1
+            assert len(notices) == 2
+            assert not task.done()
+        finally:
+            start.set()
+            burst.set()
+            finish.set()
+        assert task.result(3).output_text == ("prior" if post_event else "") + "first" + "." * 500
+    assert closes == ["request_complete"]
 
 
 def test_local_endpoint_ttfb_default_uses_local_stale_ceiling(tmp_path, monkeypatch):

@@ -1322,6 +1322,18 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     watchdog_state.last_progress_ts = now
                     if watchdog_state.phase_aware:
                         watchdog_state.retry_started_ts = None
+                wake = watchdog_state.wake
+                if wake is not None:
+                    notice_at = watchdog_state.notice_started_ts
+                    notice_resumed = (
+                        notice_at is not None and now > notice_at
+                        and watchdog_state.retry_started_ts is None
+                        and (not watchdog_state.phase_aware or watchdog_state.last_progress_ts is not None)
+                    )
+                    if notice_resumed:
+                        watchdog_state.notice_started_ts = None
+                    if first_event or first_progress or notice_resumed:
+                        wake.set()
         if first_event:
             logger.info("Codex stream first parsed event at %.3f (attempt=%s/%s, model=%s)",
                 now, attempt + 1, max_stream_retries + 1, model)
@@ -1465,6 +1477,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 watchdog_state.retry_started_ts = time.time()
                 watchdog_state.last_event_ts = None
                 watchdog_state.last_progress_ts = None
+                if watchdog_state.wake is not None:
+                    watchdog_state.wake.set()
                 logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
                     watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
         intercepted_events: list = []

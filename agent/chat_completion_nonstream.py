@@ -1,15 +1,11 @@
-"""Request-local worker lifecycle, watchdog polling, and wait status."""
+"""Request-local worker lifecycle, watchdog deadlines, and wait status."""
 
 from agent import chat_completion_helpers as h
 from agent import chat_completion_wait_notice as wn
 
 
 class _NonStreamRequest:
-    """One non-streaming request on a worker thread, polled by the caller.
-
-    State shared between the worker (``_call``) and the poll loop lives on the
-    instance; ``_abort_request`` may run from the poll (stranger) thread.
-    """
+    """One non-streaming request on a worker thread, monitored by the caller."""
 
     def __init__(self, agent, api_kwargs: dict):
         self.agent = agent
@@ -35,6 +31,8 @@ class _NonStreamRequest:
                 last_progress_ts=None,
                 retry_started_ts=None,
                 phase_aware=self.wd.idle_requires_progress,
+                wake=None,
+                notice_started_ts=None,
             )
             if self.codex_token is not None
             else None
@@ -269,57 +267,86 @@ class _NonStreamRequest:
         h._join_worker_for_relay_teardown(self.thread, label="Non-streaming")
         raise InterruptedError("Agent interrupted during API call")
 
-    def run(self):
-        from agent.turn_boundary_handoff import carrying_child
-        agent, wd = self.agent, self.wd
-        if wd.codex:
-            # Reset before the worker starts so a marker left over from a previous
-            # call on this agent can't be misread as the first event for this one.
-            with self.codex_watchdog_state.lock:
-                self.codex_watchdog_state.last_event_ts = None
-                self.codex_watchdog_state.last_progress_ts = None
-                self.codex_watchdog_state.retry_started_ts = None
-        agent._touch_activity("waiting for non-streaming API response")
+    def _watchdog_deadlines(self, snapshot):
+        wd = self.wd
+        last_event_ts, last_progress_ts, retry_started_ts, attempt_started_ts = snapshot
+        if wd.ttfb_enabled and last_event_ts is None:
+            yield attempt_started_ts, wd.ttfb_timeout, self._ttfb_kill
+        if self._pre_progress(last_event_ts, last_progress_ts):
+            yield attempt_started_ts, wd.progress_timeout, self._progress_kill
+        if (retry_started_ts is None and wd.idle_enabled and last_event_ts is not None
+                and (not wd.idle_requires_progress or last_progress_ts is not None)):
+            yield last_event_ts, wd.idle_timeout, self._idle_kill
+        yield self.call_start, wd.stale_timeout, self._stale_kill
 
-        self.thread = t = h.threading.Thread(target=h._context_thread_target(self._call), daemon=True)
-        t.start()
+    def _monitor_worker(self, wake, done):
+        from agent.turn_boundary_handoff import carrying_child
+
+        t, agent = self.thread, self.agent
         poll_count = 0
+        heartbeat_at = self.call_start + 30.0
         while t.is_alive():
-            t.join(timeout=0.3)
+            if wake is None:
+                t.join(timeout=0.3)
+                poll_count += 1
+            else:
+                wake.clear()
+                if done.is_set():
+                    t.join()
+                    return
             # A completed response/error wins the race. Otherwise abandon only this
             # attempt, before the TTFB watchdog or a retry can hold up the carry.
-            if (carrying_child(agent) and t.is_alive()
+            if (carrying_child(agent) and (done is None or not done.is_set()) and t.is_alive()
                     and self.result["response"] is None and self.result["error"] is None):
                 self.cancelled = True
                 self._abort_request("restart_handoff")
                 h._join_worker_for_relay_teardown(t, label="Restart handoff")
                 raise InterruptedError("Model call handed off for restart")
-            poll_count += 1
-            # Keep the quiet gateway heartbeat; only silence warrants a notice.
-            # Resumed events clear our notice on the next poll, not 30s later.
             now = h.time.time()
             elapsed = now - self.call_start
-            self._emit_wait_notice(elapsed, heartbeat=poll_count % 100 == 0)
-            last_event_ts, last_progress_ts, retry_started_ts, attempt_started_ts = self._codex_watchdog_snapshot()
-            attempt_elapsed = now - attempt_started_ts
-            if (wd.ttfb_enabled and last_event_ts is None and attempt_elapsed > wd.ttfb_timeout):
-                self._ttfb_kill(attempt_elapsed)
-                break
-            if (self._pre_progress(last_event_ts, last_progress_ts)
-                    and attempt_elapsed > wd.progress_timeout):
-                self._progress_kill(attempt_elapsed)
-                break
-            idle_elapsed = now - last_event_ts if last_event_ts is not None else None
-            if (retry_started_ts is None and wd.idle_enabled and idle_elapsed is not None
-                    and (not wd.idle_requires_progress or last_progress_ts is not None)
-                    and idle_elapsed > wd.idle_timeout):
-                self._idle_kill(idle_elapsed)
-                break
-            if elapsed > wd.stale_timeout:
-                self._stale_kill(elapsed)
-                break
+            heartbeat = poll_count % 100 == 0 if wake is None else now >= heartbeat_at
+            if heartbeat:
+                heartbeat_at = now + 30.0
+            previous_notice = self.wait_notice_started_ts
+            self._emit_wait_notice(elapsed, heartbeat=heartbeat)
+            notice_changed = previous_notice != self.wait_notice_started_ts
+            if wake is not None and notice_changed and self.codex_watchdog_state is not None:
+                with self.codex_watchdog_state.lock:
+                    self.codex_watchdog_state.notice_started_ts = self.wait_notice_started_ts
+            deadline = heartbeat_at
+            for origin, timeout, kill in self._watchdog_deadlines(self._codex_watchdog_snapshot()):
+                if now - origin > timeout:
+                    kill(now - origin)
+                    return
+                deadline = min(deadline, origin + timeout)
             if agent._interrupt_requested:
                 self._interrupt(elapsed)
+            if wake is not None and not notice_changed:
+                wake.wait(max(0.001, deadline - h.time.time()))
+
+    def run(self):
+        from agent.interrupt_control import interrupt_wakeup
+
+        agent = self.agent
+        agent._touch_activity("waiting for non-streaming API response")
+        worker_call = h._context_thread_target(self._call)
+        with interrupt_wakeup(agent) as wake:
+            done = h.threading.Event() if wake is not None else None
+            if self.codex_watchdog_state is not None:
+                self.codex_watchdog_state.wake = wake
+
+            def call_and_signal():
+                try:
+                    worker_call()
+                finally:
+                    done.set()
+                    wake.set()
+
+            target = worker_call if wake is None else call_and_signal
+            self.thread = h.threading.Thread(target=target, daemon=True)
+            self.thread.start()
+            self._monitor_worker(wake, done)
+
         if self.result["error"] is not None:
             raise self.result["error"]
         # Success — the provider proved responsive: clear the breaker (#58962).
