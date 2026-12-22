@@ -14,7 +14,6 @@ cached prefix on every call. Only the known last-turn-only generations
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from agent.anthropic_endpoints import (
@@ -26,40 +25,21 @@ from agent.anthropic_endpoints import (
     _is_third_party_anthropic_endpoint,
     _model_name_is_deepseek_thinking,
 )
+from agent.claude_model import claude_family_version, is_claude_3, is_claude_model
 
 
-_CLAUDE_VERSION_RE = re.compile(
-    # Semantic minors are short version components. Snapshot dates such as
-    # claude-opus-4-20250514 must remain 4.0 rather than becoming 4.20250514.
-    r"claude[-_.](opus|sonnet|haiku|fable|mythos)[-_.](\d+)(?:[-_.](\d{1,2})(?=$|[-_.]))?",
-    re.IGNORECASE,
-)
-# Claude 3.x ids put the family after the version (claude-3-5-haiku); 4+ ids are version-gated below.
-_LAST_TURN_ONLY_RE = re.compile(r"claude[-_.]?3(?!\d)", re.IGNORECASE)
-_KEEP_ALL_FROM = {"opus": (4, 5), "sonnet": (4, 6), "haiku": (5, 5)}
-
-
-def claude_family_version(model: Any) -> tuple[str, tuple[int, int]] | None:
-    if not isinstance(model, str):
-        return None
-    match = _CLAUDE_VERSION_RE.search(model.strip())
-    if not match:
-        return None
-    family = match.group(1).lower()
-    major = int(match.group(2))
-    minor = int(match.group(3) or 0)
-    return family, (major, minor)
+_KEEP_ALL_FROM = {"opus": (4, 5), "sonnet": (4, 6), "haiku": (5, 5), "fable": (5, 0), "mythos": (5, 0)}
 
 
 def model_preserves_prior_thinking(model: Any) -> bool:
     """Whether Anthropic keeps prior assistant thinking in model-visible context."""
-    if not isinstance(model, str) or "claude" not in model.lower() or _LAST_TURN_ONLY_RE.search(model):
+    if not is_claude_model(model) or is_claude_3(model):
         return False
     parsed = claude_family_version(model)
     if parsed is None:
         return True
     family, version = parsed
-    return version >= _KEEP_ALL_FROM.get(family, (5, 0))
+    return family not in _KEEP_ALL_FROM or version >= _KEEP_ALL_FROM[family]
 
 
 # Routes whose thinking blocks carry signatures the upstream verifies: they replay signed blocks, and a

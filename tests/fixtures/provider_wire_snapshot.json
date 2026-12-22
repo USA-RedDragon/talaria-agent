@@ -1651,6 +1651,9 @@
     }
    ],
    "model": "claude-opus-5-5",
+   "output_config": {
+    "effort": "low"
+   },
    "system": "You are a test agent.",
    "tool_choice": {
     "type": "auto"
@@ -4234,6 +4237,11 @@
   "off": {
    "__bedrock_converse__": true,
    "__bedrock_region__": "us-east-1",
+   "additionalModelRequestFields": {
+    "output_config": {
+     "effort": "low"
+    }
+   },
    "messages": [
     {
      "content": [

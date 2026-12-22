@@ -86,8 +86,7 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     precisely when the endpoint cannot report its window, so the check must not add startup
     latency or a failing request."""
     from agent.model_metadata import (
-        DEFAULT_CONTEXT_LENGTHS, _load_model_metadata_disk_cache, _longest_key_match,
-        _strip_provider_prefix, get_cached_context_length,
+        _load_model_metadata_disk_cache, _strip_provider_prefix, catalog_context_length, get_cached_context_length,
     )
     model = _strip_provider_prefix(str(model or ""))
     if not model:
@@ -100,8 +99,7 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     ctx = entry.get("context_length") if isinstance(entry, dict) else None
     if isinstance(ctx, int) and ctx > 0:
         return ctx
-    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
-    return hit[1] if hit else None
+    return catalog_context_length(model)
 
 
 def warn_once_on_pin_disagreement(model: str, base_url: str, config_context_length) -> bool:

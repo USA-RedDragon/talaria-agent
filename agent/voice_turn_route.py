@@ -75,6 +75,10 @@ def _lowest_effort(agent: Any) -> Optional[str]:
     """The weakest enabled level the active route accepts when it cannot switch reasoning OFF, else
     None (OFF goes on the wire as configured). Static knowledge only; a route that 400s on the disable
     anyway is learned by turn_recovery and remembered by ``end_voice_turn_route``."""
+    if agent.api_mode in {"anthropic_messages", "bedrock_converse"}:
+        from agent.claude_model import is_claude_model
+        if is_claude_model(agent.model):
+            return None
     from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT, known_reasoning_floor
     off = {"enabled": False}
     if known_reasoning_floor(off, agent.provider, agent.base_url, agent.model, TASK) is not off:
@@ -89,10 +93,6 @@ def _lowest_effort(agent: Any) -> Optional[str]:
             "provider": agent.provider, "base_url": agent.base_url, "is_codex_backend": route.is_codex_backend,
             "is_xai_responses": route.is_xai_responses, "reasoning_config": {"enabled": True, "effort": "none"}})
         return None if effort in (None, "none") else effort
-    if agent.api_mode == "anthropic_messages":
-        from agent.anthropic_adapter import _MANDATORY_THINKING_CLAUDE_SUBSTRINGS, _model_matches
-        # Mandatory-thinking Claude omits the disable and thinks at its default effort.
-        return REASONING_FLOOR_EFFORT if _model_matches(agent.model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS) else None
     return None
 
 

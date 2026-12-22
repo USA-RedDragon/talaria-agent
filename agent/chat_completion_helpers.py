@@ -737,7 +737,7 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
     client so the outer retry builds a fresh pool. Streaming returns the event stream; else a SimpleNamespace."""
     from agent.bedrock_adapter import (_get_bedrock_runtime_client, invalidate_runtime_client,
         is_stale_connection_error, is_streaming_access_denied_error, normalize_converse_response,
-        recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection)
+        recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection, send_converse_with_thinking_retry)
     from agent.host_routing.policy import refuse_unconverted, wire_models
 
     refuse_unconverted("Bedrock Converse", *wire_models(api_kwargs))
@@ -747,12 +747,12 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
     method = client.converse_stream if stream else client.converse
     finish = (lambda raw: raw.get("stream", [])) if stream else normalize_converse_response
     try:
-        raw_response = method(**api_kwargs)
+        raw_response = send_converse_with_thinking_retry(method, api_kwargs, region)
     except Exception as exc:
         retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
                         or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
         if retry_kwargs is not None:
-            return finish(method(**retry_kwargs))
+            return finish(send_converse_with_thinking_retry(method, retry_kwargs, region))
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
             return on_stream_denied(client, api_kwargs, exc)
         if is_stale_connection_error(exc):
@@ -2542,14 +2542,14 @@ class _BedrockStream:
     def _fall_back_to_converse(self, client, final_kwargs: dict, exc: Exception):
         # InvokeModel-only IAM policies cannot stream; fall back inside the same Relay
         # attempt (one lifecycle boundary).
-        from agent.bedrock_adapter import normalize_converse_response
+        from agent.bedrock_adapter import normalize_converse_response, send_converse_with_thinking_retry
         self.agent._disable_streaming = True
         self.agent._safe_print("\n⚠  AWS IAM denied bedrock:InvokeModelWithResponseStream — "
             "falling back to non-streaming InvokeModel.\n"
             "   Grant that action to restore streaming output.\n", diagnostic=True)
         logger.info("bedrock: converse_stream denied by IAM (%s) — "
             "using non-streaming converse() on this route.", type(exc).__name__)
-        return normalize_converse_response(client.converse(**final_kwargs))
+        return normalize_converse_response(send_converse_with_thinking_retry(client.converse, final_kwargs, self.region))
 
     def _worker(self):
         agent = self.agent
@@ -3379,7 +3379,9 @@ class _StreamingCall(StreamingWaitMonitor):
         runaway = None
 
         from agent import relay_llm
-        from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
+        from agent.anthropic_adapter import (
+            normalize_stream_usage, open_anthropic_message_stream, sanitize_anthropic_kwargs,
+        )
         accumulator = relay_llm.AnthropicStreamAccumulator()
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
@@ -3387,9 +3389,12 @@ class _StreamingCall(StreamingWaitMonitor):
             refuse_unconverted("Anthropic Messages stream", getattr(self.agent, "model", None), *wire_models(next_api_kwargs))
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
-            manager = request_client.messages.stream(**final_kwargs)
+            manager = open_anthropic_message_stream(
+                request_client.messages.stream, final_kwargs, base_url=getattr(request_client, "base_url", None),
+            )
+            raw_stream = manager.__enter__()
             _stream_context["manager"] = manager
-            return normalize_stream_usage(manager.__enter__())
+            return normalize_stream_usage(raw_stream)
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream

@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from agent.claude_model import claude_family, claude_family_version
+
 
 # floor_seconds -> slugs. Order irrelevant — longest slug wins at match time.
 _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
@@ -30,9 +32,6 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
         # Codex context-size floor, so this is their only protection. Anchored so gpt-5.5 and the
         # gpt-4.x / gpt-5.1-chat lines keep the effort-tier defaults (#112909).
         "gpt-5.6", "gpt-6",
-        # Mythos-class named models (claude-fable-5, claude-mythos-5): 1M ctx + 128K output, a heavier
-        # thinking phase than the numbered line — otherwise the stale detector trips the circuit breaker.
-        "claude-fable", "claude-mythos",
         # Gemini 4 (gemini-4-argon): thinks longer than 3.x, and a long-decode turn re-prefills the
         # whole output so far at every hop before the next token arrives.
         "gemini-4",
@@ -49,11 +48,9 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
         # mid-think stalls observed (#62353).
         "minimax-m2",
     ),
-    # Anthropic Claude 4.x+ thinking variants (anchored so 3.x never matches).
-    240: ("claude-opus-4", "claude-opus-5"),
     # qwen3 family: instruct variants also match — a slightly longer wait on a hung provider
     # beats a pattern (``qwen3-.*-thinking``) that breaks on the next naming shape.
-    180: ("qwen3", "claude-sonnet-5", "claude-sonnet-4.5", "claude-sonnet-4.6", "grok-4-fast-non-reasoning"),
+    180: ("qwen3", "grok-4-fast-non-reasoning"),
 }
 
 
@@ -78,6 +75,15 @@ def get_reasoning_stale_timeout_floor(model: object) -> Optional[float]:
     """
     if not model or not isinstance(model, str):
         return None
+    if claude_family(model) in {"fable", "mythos"}:
+        return 600.0
+    parsed = claude_family_version(model)
+    if parsed is not None:
+        family, version = parsed
+        if family == "opus" and version >= (4, 0):
+            return 240.0
+        if family == "sonnet" and version >= (4, 5):
+            return 180.0
     name = model.strip().lower().rsplit("/", 1)[-1]
     for _slug, floor, pattern in _SORTED_REASONING_FLOORS:
         if pattern.search(name):

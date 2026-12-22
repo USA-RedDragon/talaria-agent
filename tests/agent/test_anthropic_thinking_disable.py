@@ -7,9 +7,8 @@ thinking off is trying to stop paying for.  The disable has to be sent:
 
     thinking: {"type": "disabled"}
 
-Reasoning-mandatory families (claude-fable, claude-mythos, claude-opus-5-5)
-reject that with an HTTP 400, so they keep the omission — a
-silently-ignored disable is a much better failure than a dead turn.
+Reasoning-mandatory families reject that with an HTTP 400, so they omit the
+mode and request the lowest effort instead. Sonnet 5.5 accepts between_tools.
 
 Legacy manual-thinking Claude (<= 4.5) needs no disable at all: thinking is
 opt-in there via ``budget_tokens``, so sending nothing already means off.
@@ -66,8 +65,28 @@ class TestThinkingOffIsSentExplicitly:
         """Fable, Mythos and Opus 5.5 answer a disable with HTTP 400, so don't send one."""
         kwargs = _kwargs(model, {"enabled": False})
         assert "thinking" not in kwargs
+        assert kwargs["output_config"] == {"effort": "low"}
 
-    @pytest.mark.parametrize("model", ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"])
+    @pytest.mark.parametrize("model", [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "claude-opus-7-0",
+        "claude-opus-latest",
+        "claude-unreleased-7",
+        "claude-sonnet-5-50",
+        "anthropic/claude-opus-5.6-20261222[1m]",
+        "us.anthropic.claude-haiku-5-5-20261222-v1:0",
+    ])
+    def test_new_or_unknown_claude_uses_low_effort_without_off_modes(self, model: str) -> None:
+        kwargs = _kwargs(model, {"enabled": False, "effort": "high"})
+        assert "thinking" not in kwargs
+        assert kwargs["output_config"] == {"effort": "low"}
+
+    @pytest.mark.parametrize("model", [
+        "claude-sonnet-5-5", "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-sonnet-5.5[1m]", "us.anthropic.claude-sonnet-5-5-20261115-v1:0",
+    ])
     def test_between_tools_is_the_off_switch_where_disabled_400s(self, model: str) -> None:
         """Sonnet 5.5 400s on ``disabled``; its documented lowest setting is ``between_tools``.
         Sonnet 5 still takes the plain disable."""
@@ -79,10 +98,10 @@ class TestThinkingOffIsSentExplicitly:
         kwargs = _kwargs("claude-sonnet-4-5", {"enabled": False})
         assert "thinking" not in kwargs
 
-    def test_haiku_keeps_the_omission(self) -> None:
-        """Haiku is legacy-manual, so absence already means off."""
+    def test_haiku_45_accepts_disable_without_an_effort_dial(self) -> None:
         kwargs = _kwargs("anthropic/claude-haiku-4.5", {"enabled": False})
-        assert "thinking" not in kwargs
+        assert kwargs["thinking"] == {"type": "disabled"}
+        assert "output_config" not in kwargs
 
     def test_kimi_keeps_its_documented_omission(self) -> None:
         """Kimi speaks the adaptive contract but is out of scope here (#13848)."""
@@ -105,8 +124,9 @@ class TestEnablePathIsUnchanged:
         assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert kwargs["output_config"] == {"effort": "max"}
 
-    def test_legacy_enable_still_sends_budget_tokens(self) -> None:
-        kwargs = _kwargs("claude-sonnet-4-5", {"enabled": True, "effort": "high"})
+    @pytest.mark.parametrize("model", ["claude-sonnet-4-5", "claude-opus-4", "claude-sonnet-4-20260401"])
+    def test_legacy_enable_still_sends_budget_tokens(self, model: str) -> None:
+        kwargs = _kwargs(model, {"enabled": True, "effort": "high"})
         assert kwargs["thinking"]["type"] == "enabled"
         assert kwargs["thinking"]["budget_tokens"] > 0
 
@@ -119,6 +139,14 @@ class TestEnablePathIsUnchanged:
         skip sent it no thinking at all."""
         kwargs = _kwargs("anthropic/claude-haiku-5.5", {"enabled": True, "effort": "high"})
         assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+
+    @pytest.mark.parametrize(("model", "effort"), [
+        ("us.anthropic.claude-opus-4-6-v1:0", "max"), ("anthropic/claude-sonnet-4.60", "xhigh"),
+        ("claude-opus-4-6-thinking", "max"),
+    ])
+    def test_xhigh_downgrade_is_limited_to_46(self, model: str, effort: str) -> None:
+        kwargs = _kwargs(model, {"enabled": True, "effort": "xhigh"})
+        assert kwargs["output_config"]["effort"] == effort
 
     def test_no_reasoning_config_sends_no_thinking_field(self) -> None:
         assert "thinking" not in _kwargs("anthropic/claude-opus-5", None)
@@ -134,9 +162,7 @@ class TestDisableVerdictHelper:
         for model in ("minimax-m2.7", "qwen3-max", "kimi-k2.5"):
             assert _accepts_thinking_disable(model) is False, model
 
-    def test_unknown_claude_releases_default_to_disableable(self) -> None:
-        """Mirrors _supports_adaptive_thinking: new Claude gets the modern
-        contract without a code change."""
+    def test_unknown_claude_releases_do_not_send_disable(self) -> None:
         from agent.anthropic_adapter import _accepts_thinking_disable
 
-        assert _accepts_thinking_disable("anthropic/claude-opus-6") is True
+        assert _accepts_thinking_disable("anthropic/claude-opus-6") is False

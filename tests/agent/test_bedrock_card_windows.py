@@ -131,7 +131,6 @@ class TestCatalogFamilyFallThrough:
         # A next tier the direct-API catalog lists before the Bedrock table catches up (Terra was this case).
         ("openai.gpt-6.2-terra", "gpt-6.2-terra", 1_050_000),
         ("us.openai.gpt-6.2-terra", "gpt-6.2-terra", 1_050_000),
-        ("global.anthropic.claude-sonnet-6", "claude-sonnet-6", 1_000_000),
         ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.xai.grok-5", "grok-5", 2_000_000),
     ])
     def test_known_family_resolves_from_the_catalog_before_the_default(self, model_id, catalog_key, window,
@@ -143,10 +142,9 @@ class TestCatalogFamilyFallThrough:
             assert get_bedrock_context_length(model_id, probe=False) == window
         assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
-    def test_family_catch_all_answers_an_unlisted_claude(self):
+    def test_unknown_claude_family_keeps_conservative_window(self):
         from agent.bedrock_adapter import get_bedrock_context_length
-        # No catalog row of its own: the "claude" family entry (200K, the smallest current Claude card).
-        assert get_bedrock_context_length("us.anthropic.claude-sonnet-9-9", probe=False) == 200_000
+        assert get_bedrock_context_length("us.anthropic.claude-unlisted-9-9", probe=False) == 200_000
 
     def test_the_bedrock_table_still_wins_over_the_catalog(self):
         """GPT-6.1 Sol: card 1M, direct-API catalog 1,050,000. The hosted (smaller) value stays."""

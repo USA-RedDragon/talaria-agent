@@ -5,17 +5,17 @@ land on the 200K ``claude`` catch-all (#154406), on the Claude API or on Bedrock
 import pytest
 
 from agent.bedrock_adapter import get_bedrock_context_length
-from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS, _longest_key_match, get_model_context_length
+from agent.model_metadata import catalog_context_length, get_model_context_length
 
 
 @pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-haiku-5.5", "claude-haiku-5"])
 def test_haiku_5_offline_window_is_1m(model):
-    assert _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model)[1] == 1_000_000
+    assert catalog_context_length(model) == 1_000_000
 
 
 @pytest.mark.parametrize("model", ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-3-5-haiku-20241022"])
 def test_older_haiku_keeps_the_200k_window(model):
-    assert _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model)[1] == 200_000
+    assert catalog_context_length(model) == 200_000
 
 
 def test_custom_anthropic_endpoint_without_window_metadata_resolves_1m(monkeypatch):

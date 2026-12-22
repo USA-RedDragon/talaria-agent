@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import subprocess
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from typing import Any, Dict, List, Optional
 
 from utils import normalize_proxy_env_vars
@@ -27,6 +27,7 @@ from agent.anthropic_endpoints import (
 from agent.anthropic_message_convert import (
     convert_messages_to_anthropic, convert_tools_to_anthropic, normalize_model_name,
 )
+from agent.claude_model import claude_family_version, is_claude_3, is_claude_model
 from agent.errors import EmptyStreamError
 from agent.tool_history_as_text import tool_history_for_request
 
@@ -81,52 +82,15 @@ ADAPTIVE_EFFORT_MAP = {
     "minimal": "low",
 }
 
-# Thinking-mode classification. Claude 4.6 replaced budget-based extended thinking with *adaptive*
-# thinking; 4.7 additionally forbids the manual ``thinking`` block and drops temperature/top_p/
-# top_k. Newer releases share no common version substring, so an allowlist of "modern" versions
-# would go stale and silently route a new model down the legacy path: unknown Claude models
-# DEFAULT to the modern contract and only explicit *legacy* lists are kept (mirroring
-# _get_anthropic_max_output's default-to-newest). Non-Claude Anthropic-Messages models (minimax,
-# qwen3, GLM, ...) fall through to the legacy manual-thinking path, which they need.
-# Older Claude families that need manual thinking (budget_tokens only); ``claude-3`` covers
-# 3/3.5/3.7 and the ``-2025`` entries are date-stamped 4.0 ids.
-_LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS = (
-    "claude-3", "claude-opus-4-0", "claude-opus-4.0", "claude-opus-4-1", "claude-opus-4.1",
-    "claude-sonnet-4-0", "claude-sonnet-4.0", "claude-opus-4-2025", "claude-sonnet-4-2025",
-    "claude-opus-4-5", "claude-opus-4.5", "claude-sonnet-4-5", "claude-sonnet-4.5", "claude-haiku-4-5",
-    "claude-haiku-4.5",
-)
-# Adaptive families that reject the "xhigh" effort (arrived with Opus 4.7) and still accept
-# sampling params.
-_NO_XHIGH_CLAUDE_SUBSTRINGS = ("claude-opus-4-6", "claude-opus-4.6", "claude-sonnet-4-6", "claude-sonnet-4.6")
-# Adaptive families where thinking is mandatory: ``thinking: {"type": "disabled"}`` answers HTTP
-# 400 (Portal flags them ``reasoning.mandatory``). The failure is asymmetric — a missing entry
-# 400s the turn, a spurious one only leaves thinking on — so when in doubt, add the family.
-_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5")
-# Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
-# short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
-_BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
-
-
-def _is_claude_model(model: str | None) -> bool:
-    return "claude" in (model or "").lower()
-
-
-def _model_matches(model: str, substrings) -> bool:
-    """Case-insensitive substring match of ``model`` against a family list."""
-    m = model.lower()
-    return any(v in m for v in substrings)
+_ADAPTIVE_THINKING_FROM = {"opus": (4, 6), "sonnet": (4, 6), "haiku": (5, 0)}
+_NO_XHIGH_CLAUDE = {("opus", (4, 6)), ("sonnet", (4, 6))}
 
 
 # Max output tokens per model (Anthropic docs + Cline catalog). Anthropic requires max_tokens; a
 # fixed 16384 starved thinking-enabled models (thinking tokens count toward the limit).
-# ``claude-fable`` = Mythos-class named models (1M context); ``minimax`` is a third-party
-# Anthropic-compatible endpoint; DashScope enforces ``qwen3`` max_tokens in [1, 65536].
+# MiniMax and DashScope (Qwen) enforce provider-specific output caps.
 _ANTHROPIC_OUTPUT_LIMITS = {
-    "claude-fable": 128_000, "claude-sonnet-5": 128_000, "claude-opus-4-8": 128_000,
-    "claude-opus-4-7": 128_000, "claude-opus-4-6": 128_000, "claude-sonnet-4-6": 64_000,
-    "claude-opus-4-5": 64_000, "claude-sonnet-4-5": 64_000, "claude-haiku-4-5": 64_000,
-    "claude-opus-4": 32_000, "claude-sonnet-4": 64_000, "claude-3-7-sonnet": 128_000,
+    "claude-haiku-4-5": 64_000, "claude-3-7-sonnet": 128_000,
     "claude-3-5-sonnet": 8_192, "claude-3-5-haiku": 8_192, "claude-3-opus": 4_096,
     "claude-3-sonnet": 4_096, "claude-3-haiku": 4_096, "minimax": 131_072, "qwen3": 65_536,
 }
@@ -135,9 +99,15 @@ _ANTHROPIC_DEFAULT_OUTPUT_LIMIT = 128_000
 
 
 def _get_anthropic_max_output(model: str) -> int:
-    """Max output tokens for ``model`` via longest substring match against
-    ``_ANTHROPIC_OUTPUT_LIMITS`` (so date-stamped ids and ``:1m``/``:fast`` suffixes resolve, and
-    ``claude-3-5-sonnet`` beats ``claude-3-5``). Dots normalize to hyphens (``claude-opus-4.6``)."""
+    """Max output tokens from the Claude family rule or provider-specific limits."""
+    parsed = claude_family_version(model)
+    if parsed is not None:
+        family, (major, minor) = parsed
+        if major == 4:
+            if family == "opus" and minor <= 5:
+                return 64_000 if minor == 5 else 32_000
+            if family == "sonnet":
+                return 64_000
     m = model.lower().replace(".", "-")
     best_key = max((key for key in _ANTHROPIC_OUTPUT_LIMITS if key in m), key=len, default=None)
     return _ANTHROPIC_OUTPUT_LIMITS[best_key] if best_key else _ANTHROPIC_DEFAULT_OUTPUT_LIMIT
@@ -172,50 +142,50 @@ def _resolve_anthropic_messages_max_tokens(requested, model: str, context_length
 
 
 def _supports_adaptive_thinking(model: str) -> bool:
-    """True for Claude models using adaptive thinking (4.6+): unknown Claude models default to
-    adaptive, the explicit legacy list stays manual, and non-Claude models return False — except
-    Kimi/Moonshot, whose Anthropic-compatible endpoints implement the adaptive contract."""
-    return _model_name_is_kimi_family(model) or (
-        _is_claude_model(model) and not _model_matches(model, _LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS)
-    )
+    if not is_claude_model(model):
+        return _model_name_is_kimi_family(model)
+    if is_claude_3(model):
+        return False
+    parsed = claude_family_version(model)
+    if parsed is None:
+        return True
+    family, version = parsed
+    return version >= _ADAPTIVE_THINKING_FROM.get(family, (0, 0))
 
 
 def _supports_xhigh_effort(model: str) -> bool:
-    """True for models accepting the 'xhigh' effort (Opus 4.7+). Opus/Sonnet 4.6 400 on it —
-    callers downgrade xhigh->max when this returns False."""
-    return _supports_adaptive_thinking(model) and not _model_matches(model, _NO_XHIGH_CLAUDE_SUBSTRINGS)
+    return _supports_adaptive_thinking(model) and claude_family_version(model) not in _NO_XHIGH_CLAUDE
 
 
 def _accepts_thinking_disable(model: str) -> bool:
-    """True when ``model`` accepts an explicit ``thinking: {"type": "disabled"}``. Adaptive Claude
-    thinks by default, so "off" only works if the disable is sent; mandatory-thinking families
-    400 on it and keep the omit behavior. Legacy manual-thinking models are opt-in via
-    budget_tokens, so omission is already off. Scoped to Claude: Kimi's documented disable is
-    omission, and sending it a new parameter on the strength of Claude's contract is a guess."""
-    return (
-        _is_claude_model(model)
-        and _supports_adaptive_thinking(model)
-        and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS)
-    )
+    parsed = claude_family_version(model)
+    if parsed is None:
+        return False
+    family, version = parsed
+    if family == "haiku" and version == (4, 5):
+        return True
+    return family in _ADAPTIVE_THINKING_FROM and _ADAPTIVE_THINKING_FROM[family] <= version < (5, 5)
+
+
+def _claude_thinking_off_mode(model: str) -> str | None:
+    if claude_family_version(model) == ("sonnet", (5, 5)):
+        return "between_tools"
+    if _accepts_thinking_disable(model):
+        return "disabled"
+    if is_claude_model(model) and _supports_adaptive_thinking(model):
+        return "low"
+    return None
 
 
 def _is_pre_thinking_haiku(model: str) -> bool:
-    """Haiku generations that never get a thinking request (through 4.5). Haiku 5.5+ uses adaptive thinking."""
-    from agent.anthropic_thinking_policy import claude_family_version
-
-    if "haiku" not in model.lower():
-        return False
     parsed = claude_family_version(model)
-    return parsed is None or parsed[0] != "haiku" or parsed[1] < (5, 5)
+    return bool(parsed and parsed[0] == "haiku" and parsed[1] < (5, 5)) or (
+        is_claude_3(model) and "haiku" in model.lower()
+    )
 
 
 def _forbids_sampling_params(model: str) -> bool:
-    """True for models that 400 on any non-default temperature/top_p/top_k (Opus 4.7 and later;
-    unknown Claude defaults to forbidding). The 4.6 family and the legacy manual-thinking families
-    still accept them. Callers omit the fields entirely — the API rejects anything non-null."""
-    return _is_claude_model(model) and not _model_matches(
-        model, _NO_XHIGH_CLAUDE_SUBSTRINGS + _LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS
-    )
+    return is_claude_model(model) and _supports_xhigh_effort(model)
 
 
 def _supports_fast_mode(model: str) -> bool:
@@ -660,12 +630,10 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
     4.7+ ``thinking.display`` defaults to "omitted", hiding the reasoning Hermes shows in its CLI,
     so "summarized" is requested to keep the activity feed populated."""
     if reasoning_config.get("enabled") is False:
-        # Adaptive models think by DEFAULT, so omitting the parameter is not a disable — the user
-        # silently keeps paying. Mandatory-thinking models 400 on the disable, so they keep the
-        # omission: a silently-ignored disable beats a dead turn.
-        if _model_matches(model, _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS):
-            return {"thinking": {"type": "between_tools"}}
-        return {"thinking": {"type": "disabled"}} if _accepts_thinking_disable(model) else {}
+        mode = _claude_thinking_off_mode(model)
+        if mode == "low":
+            return {"output_config": {"effort": mode}}
+        return {"thinking": {"type": mode}} if mode else {}
     if _is_pre_thinking_haiku(model):
         return {}
     effort = str(reasoning_config.get("effort", "medium")).lower()
@@ -684,6 +652,61 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
 
 # OpenAI tool_choice -> Anthropic; any other string is a forced tool name.
 _TOOL_CHOICE_MAP = {None: {"type": "auto"}, "auto": {"type": "auto"}, "required": {"type": "any"}}
+
+
+_THINKING_DISABLE_REJECTED: set[tuple[str, str]] = set()
+_THINKING_DISABLE_ERROR_RE = re.compile(r"\bthinking[\"'`]? cannot be disabled\b", re.IGNORECASE)
+
+
+def _thinking_disable_key(base_url: Any, model: str) -> tuple[str, str]:
+    return _normalize_base_url_text(base_url).rstrip("/"), model.lower()
+
+
+def _minimum_thinking_request(model: str, api_kwargs: dict[str, Any]) -> dict[str, Any]:
+    kwargs = {k: v for k, v in api_kwargs.items() if k != "thinking"}
+    if _supports_adaptive_thinking(model):
+        kwargs["output_config"] = {**(kwargs.get("output_config") or {}), "effort": "low"}
+    return kwargs
+
+
+def _thinking_disable_rejection(exc: Exception) -> bool:
+    if getattr(exc, "status_code", None) == 400:
+        body = getattr(exc, "body", None)
+        detail = body.get("error", body) if isinstance(body, dict) else body
+        message = detail.get("message", "") if isinstance(detail, dict) else detail or str(exc)
+    else:
+        response = getattr(exc, "response", None)
+        if not isinstance(response, dict) or response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 400:
+            return False
+        error = response.get("Error", {})
+        if error.get("Code") != "ValidationException":
+            return False
+        message = error.get("Message", "")
+    return bool(_THINKING_DISABLE_ERROR_RE.search(str(message)))
+
+
+def send_with_claude_thinking_retry(base_url, model, fields, send):
+    if not is_claude_model(model) or (fields.get("thinking") or {}).get("type") != "disabled":
+        return send(fields)
+    key = _thinking_disable_key(base_url, model)
+    if key in _THINKING_DISABLE_REJECTED:
+        return send(_minimum_thinking_request(model, fields))
+    try:
+        return send(fields)
+    except Exception as exc:
+        if not _thinking_disable_rejection(exc):
+            raise
+        if key[0]:
+            _THINKING_DISABLE_REJECTED.add(key)
+    return send(_minimum_thinking_request(model, fields))
+
+
+@contextmanager
+def open_anthropic_message_stream(stream_fn, api_kwargs, *, base_url=None):
+    with ExitStack() as stack:
+        yield send_with_claude_thinking_retry(
+            base_url, api_kwargs.get("model"), api_kwargs, lambda kwargs: stack.enter_context(stream_fn(**kwargs)),
+        )
 
 
 def build_anthropic_kwargs(
@@ -741,6 +764,10 @@ def build_anthropic_kwargs(
     # long tool runs.
     if reasoning_config and isinstance(reasoning_config, dict):
         kwargs.update(_thinking_kwargs(reasoning_config, model, effective_max_tokens))
+        if (kwargs.get("thinking") or {}).get("type") == "disabled" and _thinking_disable_key(
+            base_url or "https://api.anthropic.com", model,
+        ) in _THINKING_DISABLE_REJECTED:
+            kwargs = _minimum_thinking_request(model, kwargs)
     # Safety net so upstream 4.6 -> 4.7 migrations don't need coordinated edits everywhere callers
     # (auxiliary_client, ...) set sampling params.
     if _forbids_sampling_params(model):
@@ -852,9 +879,10 @@ def _is_stream_unavailable_error(exc: Exception) -> bool:
     return is_streaming_access_denied_error(exc)
 
 
-def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response):
+def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response, *, base_url=None):
     """``messages.stream()`` -> final Message, ticking the best-effort callbacks."""
-    with stream_fn(**{k: v for k, v in api_kwargs.items() if k != "stream"}) as stream:
+    kwargs = {k: v for k, v in api_kwargs.items() if k != "stream"}
+    with open_anthropic_message_stream(stream_fn, kwargs, base_url=base_url) as stream:
         stream = normalize_stream_usage(stream)  # MiniMax usage:null (#60683), same as the main turn
         if callable(on_response):
             try:
@@ -913,11 +941,12 @@ def create_anthropic_message(
 
     refuse_unconverted("Anthropic Messages", *wire_models(api_kwargs))
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
+    base_url = getattr(client, "base_url", None)
     messages_api = getattr(client, "messages", None)
     stream_fn = getattr(messages_api, "stream", None)
     if prefer_stream and callable(stream_fn):
         try:
-            return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
+            return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response, base_url=base_url)
         except TimeoutError:
             raise
         except Exception as exc:
@@ -926,4 +955,5 @@ def create_anthropic_message(
             logger.debug(
                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
             )
-    return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+    kwargs = {k: v for k, v in api_kwargs.items() if k != "stream"}
+    return send_with_claude_thinking_retry(base_url, kwargs.get("model"), kwargs, lambda req: messages_api.create(**req))

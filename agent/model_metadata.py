@@ -297,12 +297,6 @@ _BEDROCK_PROBE_FAILURE_CACHE: dict[tuple, float] = {}
 # Lookups are longest-key-first substring matches, so dict order is cosmetic
 # and a specific key must be STRICTLY longer than its catch-all.
 DEFAULT_CONTEXT_LENGTHS = {
-    # Anthropic — bare ids only (prefixed ids resolve via OpenRouter/models.dev
-    # and would collide: "anthropic/claude-sonnet-4" ⊂ "anthropic/claude-sonnet-4.6").
-    "claude-fable-5": 1000000, "claude-fable": 1000000, "claude-mythos": 1000000, "claude-opus-5": 1000000, "claude-sonnet-5": 1000000, "claude-haiku-5": 1000000,
-    "claude-opus-4-8": 1000000, "claude-opus-4.8": 1000000, "claude-opus-4-7": 1000000, "claude-opus-4.7": 1000000,
-    "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-opus-4.6": 1000000, "claude-sonnet-4.6": 1000000,
-    "claude": 200000,  # catch-all for older Claude models (Haiku 4.5 too; Haiku 5.5 is 1M)
     # OpenAI direct-API windows (Codex OAuth has its own caps). 5.4-nano/-mini are 400k, not 1.05M;
     # gpt-5.3-codex-spark is OAuth-only and listed so "gpt-5" (400k) doesn't win; bare gpt-5.6 aliases Sol (1.05M, OpenAI docs).
     "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000,
@@ -572,6 +566,26 @@ def _longest_key_match(table: dict[str, int], model_lower: str) -> Optional[tupl
         if _catalog_key_matches(key, model_lower):
             return key, value
     return None
+
+
+_CLAUDE_1M_FROM = {"opus": (4, 6), "sonnet": (4, 6), "haiku": (5, 0)}
+
+
+def catalog_context_length(model: str) -> Optional[int]:
+    """Offline context estimate; live provider metadata and explicit pins take precedence."""
+    from agent.claude_model import claude_family, claude_family_version, is_claude_model
+
+    if is_claude_model(model):
+        if claude_family(model) in {"fable", "mythos"}:
+            return 1_000_000
+        parsed = claude_family_version(model)
+        if parsed is not None:
+            family, version = parsed
+            if family in _CLAUDE_1M_FROM and version >= _CLAUDE_1M_FROM[family]:
+                return 1_000_000
+        return 200_000
+    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
+    return hit[1] if hit else None
 
 
 def _ollama_show_context(data: dict[str, Any], *, gguf_first: bool, minimum: Optional[int] = None) -> Optional[int]:
@@ -1609,7 +1623,7 @@ _PRE_CATALOG_STALE_KEYS = frozenset({
     "minimax-m3",  # 1M; "minimax" catch-all persisted 204,800
     "muse-spark-1.3", "muse-spark",  # 1M; pre-entry builds fell through to the 256K fallback
     "grok-4.3", "grok-4.6", "grok-4.7",  # 1M / 500K / 500K; "grok-4" catch-all persisted 256,000
-    "grok-4-fast", "grok-4.20", "claude-haiku-5", "gpt-5.6",  # 2M / 1M: 256K fallback; 1M / 1.05M: "claude" / "gpt-5" catch-alls
+    "grok-4-fast", "grok-4.20", "gpt-5.6",  # 2M / 1M: 256K fallback; 1.05M: "gpt-5" catch-all
     "qwen3.6-plus",  # 1M; "qwen" catch-all persisted 131,072
     # V4 / V4.1 Flash: 1M. Pre-entry builds matched the family catch-all and persisted 128K.
     "deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "deepseek-v4-pro",
@@ -1620,6 +1634,11 @@ _PRE_CATALOG_STALE_KEYS = frozenset({
 def _stale_pre_catalog_cache_entry(model: str, cached: int) -> bool:
     """True when a persisted window is a pre-catalog leftover: the model resolves (longest-key-first) to a
     _PRE_CATALOG_STALE_KEYS key and the cached value is <= the largest shorter matching catch-all (or 256K)."""
+    from agent.claude_model import claude_family_version
+
+    parsed = claude_family_version(model)
+    if parsed is not None and parsed[0] == "haiku" and parsed[1] >= _CLAUDE_1M_FROM["haiku"]:
+        return cached <= 200_000
     model_lower = model.lower()
     matches = [(key, value) for key, value in DEFAULT_CONTEXT_LENGTHS.items() if _catalog_key_matches(key, model_lower)]
     if not matches:
@@ -2168,12 +2187,9 @@ def _resolve_custom_endpoint_context_length(model: str, base_url: str, api_key: 
         "Set model.context_length in config.yaml to override.",
         model, base_url, f"{DEFAULT_FALLBACK_CONTEXT:,}",
     )
-    # 3b. Hardcoded catalog as a last resort: a proxied Anthropic gateway fails the probes above
-    # but its model name still matches DEFAULT_CONTEXT_LENGTHS.
-    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
-    if hit:
-        logger.info("Using hardcoded context length %s for model %r (custom endpoint, catalog match on %r)", f"{hit[1]:,}", model, hit[0])
-        return hit[1]
+    if ctx := catalog_context_length(model):
+        logger.info("Using hardcoded context length %s for model %r (custom endpoint)", f"{ctx:,}", model)
+        return ctx
     # Same silent-256K bug class as the step-9 fallback — warn here too.
     _warn_context_length_fallback(model, base_url)
     return DEFAULT_FALLBACK_CONTEXT
@@ -2414,10 +2430,8 @@ def get_model_context_length(
     local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if _self_hosted_server(base_url, api_key, provider) else None
     if local_ctx:
         return local_ctx
-    # 8. Hardcoded defaults: `key in model` only — the reverse would let "claude-sonnet-4" match "claude-sonnet-4-6" and return 1M.
-    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
-    if hit:
-        return hit[1]
+    if ctx := catalog_context_length(model):
+        return ctx
     # 9. Default fallback — warn (deduped) so small-context models don't silently get 256K.
     _warn_context_length_fallback(model, base_url)
     return DEFAULT_FALLBACK_CONTEXT

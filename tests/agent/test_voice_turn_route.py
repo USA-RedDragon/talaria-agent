@@ -67,7 +67,10 @@ def test_voice_turn_routes_then_restores(tmp_path, monkeypatch, voice_window_ok)
 
 @pytest.mark.parametrize("model,api_mode,expected", [
     ("gpt-6-astra", "codex_responses", "low"),        # Responses ladder has no "none"
-    ("claude-opus-5-5", "anthropic_messages", "low"),  # mandatory thinking
+    ("claude-opus-5-5", "anthropic_messages", None),   # the adapter applies its own floor
+    ("claude-sonnet-5-6", "anthropic_messages", None),
+    ("claude-sonnet-5-5", "anthropic_messages", None),
+    ("claude-opus-7-0", "anthropic_messages", None),
     ("gpt-5.6-sol", "codex_responses", None),          # "none" is on its ladder: stays off
     ("claude-sonnet-4-6", "anthropic_messages", None),  # accepts thinking.type=disabled
 ])
@@ -80,6 +83,22 @@ def test_reasoning_off_falls_to_the_lowest_valid_level(model, api_mode, expected
                             base_url="https://api.openai.com/v1" if "gpt" in model else "https://api.anthropic.com")
     got = _voice_reasoning(agent, {"enabled": False})
     assert got == ({"enabled": True, "effort": expected} if expected else {"enabled": False})
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-5-6"])
+def test_anthropic_voice_reasoning_off_matches_text_wire(model):
+    from types import SimpleNamespace
+
+    from agent.anthropic_adapter import build_anthropic_kwargs
+    from agent.voice_turn_route import _voice_reasoning
+
+    agent = SimpleNamespace(model=model, api_mode="anthropic_messages", provider="anthropic",
+                            base_url="https://api.anthropic.com")
+    messages = [{"role": "user", "content": "hi"}]
+    off = {"enabled": False}
+    assert build_anthropic_kwargs(model, messages, None, 16, _voice_reasoning(agent, off)) == (
+        build_anthropic_kwargs(model, messages, None, 16, off)
+    )
 
 
 def test_session_runtime_view_preserves_requested_provider_during_voice_turn():

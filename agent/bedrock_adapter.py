@@ -1354,6 +1354,21 @@ def build_converse_kwargs(
     return kwargs
 
 
+def send_converse_with_thinking_retry(method, api_kwargs: dict, region: str):
+    fields = api_kwargs.get("additionalModelRequestFields")
+    if not isinstance(fields, dict):
+        return method(**api_kwargs)
+    from agent.anthropic_adapter import send_with_claude_thinking_retry
+
+    def send(updated_fields):
+        kwargs = {**api_kwargs, "additionalModelRequestFields": updated_fields}
+        if not updated_fields:
+            kwargs.pop("additionalModelRequestFields")
+        return method(**kwargs)
+
+    return send_with_claude_thinking_retry(f"bedrock-converse:{region}", api_kwargs.get("modelId"), fields, send)
+
+
 def call_converse(
     region: str, model: str, messages: list[dict], tools: Optional[list[dict]] = None,
     max_tokens: Optional[int] = 4096, temperature: Optional[float] = None, top_p: Optional[float] = None,
@@ -1485,25 +1500,11 @@ def _extract_provider_from_arn(arn: str) -> str:
 
 
 # --- Bedrock model context lengths ---
-# Static fallback when the live probe is unavailable (agent/model_metadata.py). Keys match by longest
-# substring, so versioned entries win over the generic "anthropic.claude-opus-4".
+# Static fallback when the live probe is unavailable (agent/model_metadata.py). Keys match by longest substring.
 
 BEDROCK_CONTEXT_LENGTHS: dict[str, int] = {
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-xai-grok-4-6.html
     "xai.grok-4.6": 500_000,
-    # Anthropic Claude: 1M GA vs 200K. The 1M entries must match agent/model_metadata.py
-    # DEFAULT_CONTEXT_LENGTHS or context compresses early — Opus 5 reached that table and not this
-    # one, so the offline path resolved 128K for a 1M model (#74263); the pairing is now tested.
-    **dict.fromkeys((
-        "anthropic.claude-fable-5", "anthropic.claude-fable", "anthropic.claude-sonnet-5", "anthropic.claude-opus-5",
-        "anthropic.claude-opus-4-8", "anthropic.claude-opus-4-7", "anthropic.claude-mythos",
-        "anthropic.claude-opus-4-6", "anthropic.claude-sonnet-4-6",
-    ), 1_000_000),
-    **dict.fromkeys((
-        "anthropic.claude-sonnet-4-5", "anthropic.claude-haiku-4-5", "anthropic.claude-opus-4", "anthropic.claude-sonnet-4",
-        "anthropic.claude-3-5-sonnet", "anthropic.claude-3-5-haiku", "anthropic.claude-3-opus", "anthropic.claude-3-sonnet",
-        "anthropic.claude-3-haiku",
-    ), 200_000),
     # Amazon Nova
     **dict.fromkeys(("amazon.nova-pro", "amazon.nova-lite"), 300_000), "amazon.nova-micro": 128_000,
     # Meta Llama / Mistral / DeepSeek
@@ -1540,7 +1541,7 @@ _DEFAULT_WINDOW_WARNED: set = set()  # one fallback WARNING per model id per pro
 # (GPT-6.1 Terra was 128K here while the catalog had 1,050,000). Other issuers' catalog rows are vendor-direct
 # windows that overstate Bedrock (Llama 3 8B: card 8K, "llama" 131,072; Qwen3 32B: card 32K, "qwen" 131,072),
 # so those models keep the default.
-_CATALOG_FAMILY_ID_RE = re.compile(r"(?:^|[./])(?:anthropic|openai|xai)\.([a-z0-9][a-z0-9.:-]*)$")
+_CATALOG_FAMILY_ID_RE = re.compile(r"(?:^|[./])(?:anthropic|openai|xai)\.([a-z0-9][a-z0-9.:-]*(?:\[1m\])?)$")
 
 # Probe padding tiers (tokens): a wildly oversized payload yields an opaque InternalServerException
 # instead of a clean ValidationException.
@@ -1595,9 +1596,8 @@ def bedrock_static_context_length(model_id: str) -> Optional[int]:
     family = _CATALOG_FAMILY_ID_RE.search(lowered)
     if family is None:
         return None
-    from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS, _longest_key_match
-    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, family.group(1))
-    return hit[1] if hit else None
+    from agent.model_metadata import catalog_context_length
+    return catalog_context_length(family.group(1))
 
 
 def get_bedrock_context_length(model_id: str, region: str = "", probe: bool = True) -> int:
