@@ -232,6 +232,12 @@ async def arestore_local_session(authority, sid):
     before = authority.sessions.get(sid)
     reads = authority.__dict__.setdefault('_local_restore_reads', {})
     key = (asyncio.get_running_loop(), sid)
+    gate = authority.__dict__.setdefault('_local_restore_gate', asyncio.Lock())
+
+    async def serialized_prepare():
+        async with gate:
+            require_serving(authority)
+            return await asyncio.to_thread(prepare)
 
     def forget(done):
         if reads.get(key) is done:
@@ -244,14 +250,14 @@ async def arestore_local_session(authority, sid):
         try:
             read = reads.get(key)
             if read is None or read.done():
-                read = reads[key] = asyncio.create_task(asyncio.to_thread(prepare))
+                read = reads[key] = asyncio.create_task(serialized_prepare())
                 read.add_done_callback(forget)
             generation, item, proof = await asyncio.shield(read)
         except _CatchUpPending:
             if not await adopt_before_restore(authority, sid):
                 raise
             continue
-        async with async_locked(store._lock):
+        async with gate, async_locked(store._lock):
             require_serving(authority)
             current = authority.sessions.get(sid)
             if before is not None and current is not before:

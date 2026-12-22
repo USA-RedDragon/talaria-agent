@@ -87,6 +87,38 @@ async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monke
     assert not flushes
 
 
+@pytest.mark.asyncio
+async def test_parallel_restore_does_not_retry_its_own_generation_checks(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from tests.fixtures.storage_holder import raw_holder
+
+    authority, caps, _, _ = await _local_session(tmp_path, monkeypatch)
+    actor = SessionActor('owner', 'fixture', caps, 'sock0')
+    refs = [create_local_session(authority, actor, dict(request_id=f'open-{i}', source='gui', cwd=str(tmp_path),
+                                                        model='frozen', toolsets=[])) for i in range(18)]
+    holder = raw_holder(authority.persistence)
+    read_generation = holder.read_generation
+    checks = []
+    lock = threading.Lock()
+
+    def generation():
+        checks.append(1)
+        if not lock.acquire(blocking=False):
+            return object()
+        try:
+            threading.Event().wait(.002)
+            return read_generation()
+        finally:
+            lock.release()
+
+    monkeypatch.setattr(holder, 'read_generation', generation)
+    reads = [recovery.arestore_local_session(authority, ref.session_id) for ref in refs]
+    assert await asyncio.wait_for(asyncio.gather(*reads), 8) == refs
+    assert len(checks) <= 4 * len(refs)
+
+
 def _grow(db, physical, rows):
     batch = []
     for i in range(rows):
