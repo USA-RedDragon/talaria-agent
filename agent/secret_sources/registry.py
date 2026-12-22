@@ -185,6 +185,9 @@ def _ensure_builtin_sources() -> None:
         if _BUILTINS_LOADED:
             return
         _BUILTINS_LOADED = True
+        from agent.secret_sources.deployment import open_secret_source
+        for driver in ("mounted", "env"):
+            register_source(open_secret_source(driver), builtin=True)
         for module_name, class_name, label in _BUILTIN_SOURCES:
             try:
                 module = __import__(module_name, fromlist=[class_name])
@@ -359,6 +362,13 @@ class _Applier:
         self.report.provenance[var] = AppliedVar(var, source.name, source.shape, overrode_env=existed,
                                                  authoritative=override and var not in self.preserve)
         return True
+
+
+async def apply_all_async(secrets_cfg: dict, home_path: Path,
+                          environ: MutableMapping[str, str]) -> ApplyReport:
+    import asyncio
+
+    return await asyncio.to_thread(apply_all, secrets_cfg, home_path, environ)
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,

@@ -1465,28 +1465,28 @@ def _remediation_hint(source_name: str, error_kind, secrets_cfg: dict, *, scope:
 
 
 def _load_secrets_config(home_path: Path) -> dict:
-    """Read just the ``secrets:`` section of config.yaml, isolated so a malformed config can't break dotenv."""
+    """Read the profile's secret mappings and administrator-managed mappings."""
+    from hermes_cli.config import _deep_merge
     from hermes_cli.config_backend import config_exists, read_config_doc_readonly
+    from hermes_cli.managed_scope import load_managed_config
 
+    managed = load_managed_config().get("secrets") or {}
+    if not isinstance(managed, dict):
+        managed = {}
     config_path = home_path / "config.yaml"
     if not config_exists(config_path):
-        return {}
-    # Prefer the shared raw-config cache: this is the first config.yaml read of a normal startup, so
-    # populating it lets main.py's early bridge and hermes_logging reuse one parse instead of 3-4.
-    if home_path == _process_hermes_home():
-        try:
+        return managed
+    try:
+        if home_path == _process_hermes_home():
             from hermes_cli.config import read_raw_config
 
             data = read_raw_config() or {}
-            return data.get("secrets") or {}
-        except Exception:
-            pass
-    # Routed profiles re-enter their scope on every poll/turn; only re-parse after the file changed.
-    try:
-        data = read_config_doc_readonly(config_path) or {}
+        else:
+            data = read_config_doc_readonly(config_path) or {}
+        profile = data.get("secrets") or {}
     except Exception:
-        return {}
-    return data.get("secrets") or {}
+        return managed
+    return _deep_merge(profile, managed) if isinstance(profile, dict) else managed
 
 
 def _process_hermes_home() -> Path:

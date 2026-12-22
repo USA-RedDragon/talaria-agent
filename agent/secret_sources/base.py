@@ -105,7 +105,7 @@ class FetchResult:
     contribute; ``applied``/``skipped`` serve the legacy fetch-and-apply entry
     points and stay empty in ``fetch()``."""
 
-    secrets: dict[str, str] = field(default_factory=dict)
+    secrets: dict[str, str] = field(default_factory=dict, repr=False)
     applied: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
