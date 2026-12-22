@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import threading
+import time
 from pathlib import Path, PurePath
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -37,6 +38,7 @@ EXCLUDED_SKILL_DIRS = frozenset((
 # Progressive-disclosure support dirs inside a skill package: loaded explicitly
 # via skill_view(skill, file_path=...), never scanned as standalone skills.
 SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))
+_SKILL_CHILD_EXCLUSIONS = EXCLUDED_SKILL_DIRS | SKILL_SUPPORT_DIRS
 
 # Filesystem-walk memo. The skills tree signature, the prompt manifest and the project-root walk-up run on
 # hot paths (every catalog read, slash lookup, per-turn index check, system-prompt build, compression, resume
@@ -51,56 +53,124 @@ _FS_RACY_NS = 2_000_000_000
 _FS_MEMO: dict = {}
 _FS_MEMO_LOCK = threading.Lock()
 _FS_MEMO_MAX = 256
+_SKILL_DIR_MEMO: dict = {}
+_SKILL_DIR_MEMO_MAX = 8192
 
 
 def _fs_memo_fresh(entry) -> bool:
-    import time
-    _value, stamps, absent, walked_ns, born = entry
-    if time.monotonic() - born > FS_MEMO_MAX_AGE_S:
+    _value, stamps, absent, racy, born = entry
+    if racy or time.monotonic() - born > FS_MEMO_MAX_AGE_S:
         return False
     for path, mtime, ctime in stamps:
-        if walked_ns - max(mtime, ctime) < _FS_RACY_NS:
-            return False
         try:
             st = os.stat(path)
         except OSError:
             return False
         if st.st_mtime_ns != mtime or st.st_ctime_ns != ctime:
             return False
-    return not any(os.path.lexists(path) for path in absent)
+    return not absent or not any(os.path.lexists(path) for path in absent)
 
 
-def fs_memo(key, compute):
+def fs_memo(key, compute, *, prestamped=False):
     """The value ``compute()`` returned for *key* while the directories it walked are unchanged.
 
-    ``compute()`` returns ``(value, dirs, absent)``: every directory whose listing the value depends on, and
-    every path that must stay missing (a root that does not exist yet). Only ``value`` is returned."""
-    import time
+    ``compute()`` returns ``(value, paths, absent)``: existing dependencies and paths that must stay
+    missing. With ``prestamped=True``, existing dependencies are ``(path, mtime_ns, ctime_ns)``
+    sampled by the caller before reading. Only ``value`` is returned."""
     with _FS_MEMO_LOCK:
-        hit = _FS_MEMO.get(key)
+        cache = _FS_MEMO
+        hit = cache.get(key)
     if hit is not None and _fs_memo_fresh(hit):
         return hit[0]
     born = time.monotonic()
-    value, dirs, absent = compute()
+    cutoff = time.time_ns() - _FS_RACY_NS
+    value, paths, absent = compute()
+    stamps = tuple(paths) if prestamped else _fs_memo_stamps(paths)
+    racy = any(mtime > cutoff or ctime > cutoff for _, mtime, ctime in stamps)
+    entry = (value, stamps, tuple(absent), racy, born)
+    with _FS_MEMO_LOCK:
+        if len(cache) >= _FS_MEMO_MAX:
+            cache.clear()
+        cache[key] = entry
+    return value
+
+
+def _fs_memo_stamps(paths):
     stamps = []
-    for path in dirs:
+    for path in paths:
         try:
             st = os.stat(path)
         except OSError:
-            continue  # gone since the walk listed it: its parent's stamp shows that
+            continue
         stamps.append((path, st.st_mtime_ns, st.st_ctime_ns))
-    entry = (value, tuple(stamps), tuple(absent), time.time_ns(), born)
-    with _FS_MEMO_LOCK:
-        if len(_FS_MEMO) >= _FS_MEMO_MAX:
-            _FS_MEMO.clear()
-        _FS_MEMO[key] = entry
-    return value
+    return tuple(stamps)
 
 
 def invalidate_fs_memo() -> None:
     """Drop every memoized walk: a writer changed the skills tree and the next read must see it."""
+    global _FS_MEMO, _SKILL_DIR_MEMO
     with _FS_MEMO_LOCK:
-        _FS_MEMO.clear()
+        _FS_MEMO = {}
+        _SKILL_DIR_MEMO = {}
+
+
+def _read_skill_directory(path):
+    dirs, files, reusable = [], [], True
+    with os.scandir(path) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    dirs.append(entry.name)
+                elif entry.name in ("SKILL.md", "DESCRIPTION.md"):
+                    files.append(entry.name)
+                reusable = reusable and not entry.is_symlink()
+            except OSError:
+                reusable = False
+    names = children = ()
+    if dirs:
+        names = tuple(sorted(dirs))
+        excluded = _SKILL_CHILD_EXCLUSIONS if "SKILL.md" in files else EXCLUDED_SKILL_DIRS
+        children = tuple(name for name in names if name not in excluded)
+    return (names, children, tuple(files)), reusable
+
+
+def _skill_directory(path, st, cutoff, cache):
+    stable = st.st_mtime_ns <= cutoff and st.st_ctime_ns <= cutoff
+    if stable:
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+        hit = cache.get(path)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    listing, reusable = _read_skill_directory(path)
+    if stable and reusable:
+        with _FS_MEMO_LOCK:
+            if len(cache) >= _SKILL_DIR_MEMO_MAX:
+                cache.clear()
+            cache[path] = stamp, listing
+    return listing
+
+
+def walk_skill_directories(root: str, *, max_depth: int | None = None):
+    """Yield each directory's pre-listing stat, child names, and skill index filenames.
+
+    Child types are reusable only with a settled directory stamp and no symlinks: their targets
+    can change type without moving the directory's stamp. A failed listing yields a null stat.
+    """
+    cache = _SKILL_DIR_MEMO
+    cutoff = time.time_ns() - _FS_RACY_NS
+    pending = [(root, 0)]
+    while pending:
+        path, depth = pending.pop()
+        try:
+            st = os.stat(path)
+            dirs, children, files = _skill_directory(path, st, cutoff, cache)
+        except OSError:
+            yield path, None, (), ()
+            continue
+        yield path, st, dirs, files
+        if children and (max_depth is None or depth < max_depth):
+            for name in reversed(children):
+                pending.append((os.path.join(path, name), depth + 1))
 
 
 def is_excluded_skill_path(path, *, root: Optional[Path] = None) -> bool:

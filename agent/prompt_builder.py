@@ -24,11 +24,10 @@ from hermes_constants import (
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
-    TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
+    SKILL_PROMPT_DESC_LIMIT, TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
     fs_memo, get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
     invalidate_fs_memo, iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
-    skill_matches_platform, skill_matches_platform_list,
+    skill_matches_platform, skill_matches_platform_list, walk_skill_directories,
 )
 from tools.threat_patterns import scan_for_threats as _scan_for_threats
 from utils import atomic_json_write, file_cache_version
@@ -1264,33 +1263,31 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
 
 
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
-    """File-signature manifest of every SKILL.md and DESCRIPTION.md. Re-walked (and every file re-read for its
-    digest) only when a directory it listed or a file it digested changed: this runs on every turn's index
-    check and every prompt build, and read each skill file each time. Callers only read it, so one dict is
-    shared."""
-    return fs_memo(("skills_manifest", str(skills_dir)), lambda: _walk_skills_manifest(skills_dir))
+    """File-signature manifest of every SKILL.md and DESCRIPTION.md, shared read-only."""
+    return fs_memo(("skills_manifest", str(skills_dir)), lambda: _walk_skills_manifest(skills_dir), prestamped=True)
 
 
 def _walk_skills_manifest(skills_dir: Path) -> tuple:
-    """``(manifest, dirs listed + files digested, [skills_dir if absent])`` for ``fs_memo``."""
+    """``(manifest, directory and file stamps, missing paths)`` for ``fs_memo``."""
     manifest: dict[str, list[int]] = {}
-    listed: list[str] = []
+    stamps, absent = [], []
     skills_dir_str = str(skills_dir)
     prefix_len = len(os.path.join(skills_dir_str, ""))
-    for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
-        listed.append(root)
-        has_skill_md = "SKILL.md" in files
-        dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
-        for filename in ("SKILL.md", "DESCRIPTION.md"):
+    for root, directory_stat, _, files in walk_skill_directories(skills_dir_str):
+        if directory_stat is None:
+            absent.append(root)
+            continue
+        stamps.append((root, directory_stat.st_mtime_ns, directory_stat.st_ctime_ns))
+        for filename in files:
             path = os.path.join(root, filename)
             try:
-                if filename in files:
-                    st = os.stat(path)
-                    manifest[path[prefix_len:]] = list(file_cache_version(path, st, always_digest=True))
-                    listed.append(path)
+                st = os.stat(path)
             except OSError:
-                pass
-    return manifest, listed, ([] if os.path.isdir(skills_dir_str) else [skills_dir_str])
+                absent.append(path)
+                continue
+            manifest[path[prefix_len:]] = list(file_cache_version(path, st, always_digest=True))
+            stamps.append((path, st.st_mtime_ns, st.st_ctime_ns))
+    return manifest, stamps, absent
 
 
 def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> Optional[dict]:

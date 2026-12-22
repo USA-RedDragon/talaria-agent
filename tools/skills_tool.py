@@ -48,32 +48,17 @@ def clear_skills_cache() -> None:
     invalidate_fs_memo()
 
 
-def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
-    """Append ``(dir, mtime_ns, child dir names)`` for *root* and the dirs below it the catalog walks
-    (``iter_skill_index_files``: no excluded dirs, no support dirs of a skill), depth-bounded. The child
-    names, not only mtimes: an install and an uninstall inside one coarse mtime tick (1-2 s on some
-    filesystems) leave every mtime equal, and the change must still show. ~1 ms for 170 dirs."""
-    from agent.skill_utils import EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS
-    try:
-        mtime = os.stat(root).st_mtime_ns
-        with os.scandir(root) as it:
-            entries = list(it)
-    except OSError:
-        return
-    names, is_skill = [], False
-    for entry in entries:
-        with suppress(OSError):
-            if entry.is_dir():
-                names.append(entry.name)
-            elif entry.name == "SKILL.md":
-                is_skill = True
-    names.sort()
-    sig.append((str(root), mtime, tuple(names)))
-    if depth <= 0:
-        return
-    for name in names:
-        if name not in EXCLUDED_SKILL_DIRS and not (is_skill and name in SKILL_SUPPORT_DIRS):
-            _dir_tree_signature(os.path.join(root, name), sig, depth - 1)
+def _dir_tree_signature(root, sig, stamps, absent) -> None:
+    """Record a depth-bounded signature, including names to distinguish same-tick changes."""
+    from agent.skill_utils import walk_skill_directories
+
+    for path, st, names, _ in walk_skill_directories(root, max_depth=_SIGNATURE_MAX_DEPTH):
+        if st is None:
+            absent.append(path)
+            continue
+        mtime = st.st_mtime_ns
+        sig.append((path, mtime, names))
+        stamps.append((path, mtime, st.st_ctime_ns))
 
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
@@ -85,14 +70,13 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     roots = tuple(str(d) for d in dirs_to_scan)
 
     def _walk() -> tuple:
-        sig: list = []
+        sig, stamps, absent = [], [], []
         for d in roots:
-            _dir_tree_signature(d, sig)
-        walked = {row[0] for row in sig}
-        return tuple(sig), list(walked), [d for d in roots if d not in walked]
+            _dir_tree_signature(d, sig, stamps, absent)
+        return tuple(sig), stamps, absent
     # The tree walk is the cost: redone only when a directory it listed changed (see ``fs_memo``). The
     # disabled set and platform are config reads, joined fresh each call.
-    return (fs_memo(("skills_tree_sig", roots), _walk), frozenset(disabled), platform)
+    return (fs_memo(("skills_tree_sig", roots), _walk, prestamped=True), frozenset(disabled), platform)
 
 
 HERMES_HOME = get_hermes_home()  # all skills live in ~/.hermes/skills/ (seeded from bundled)

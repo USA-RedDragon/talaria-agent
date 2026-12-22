@@ -4,6 +4,8 @@ must still show (writers invalidate at once, other processes within the TTL)."""
 
 import os
 import time
+from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +73,35 @@ def test_racy_tree_is_still_walked_every_call(tmp_path, monkeypatch):
     assert calls
 
 
+def test_expired_signature_reuses_unchanged_directory_listings(tmp_path, monkeypatch, settled):
+    _write_skill(tmp_path, "cat", "one")
+    root = tmp_path / "skills"
+    before = st._skills_scan_signature([root], set())
+    monkeypatch.setattr(su, "FS_MEMO_MAX_AGE_S", 0.0)
+
+    scans = _count_scandir(monkeypatch)
+    assert st._skills_scan_signature([root], set()) == before
+    assert scans == []
+
+
+def test_expired_signature_reclassifies_a_symlink_when_its_target_appears(tmp_path, monkeypatch, settled):
+    root = tmp_path / "skills"
+    root.mkdir()
+    target = tmp_path / "target"
+    link = root / "link"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"symlinks unavailable: {e}")
+    before = st._skills_scan_signature([root], set())
+
+    target.mkdir()
+    monkeypatch.setattr(su, "FS_MEMO_MAX_AGE_S", 0.0)
+    after = st._skills_scan_signature([root], set())
+    assert [row[0] for row in before[0]] == [str(root)]
+    assert [row[0] for row in after[0]] == [str(root), str(link)]
+
+
 def test_change_by_another_process_shows_on_the_next_call(tmp_path, settled):
     """No writer invalidates here (another terminal installed it): the directory stamps show it."""
     _write_skill(tmp_path, "cat", "one")
@@ -103,6 +134,43 @@ def test_in_place_skill_edit_changes_the_prompt_manifest(tmp_path, settled):
     before = _build_skills_manifest(root)
     (root / "cat" / "one" / "SKILL.md").write_text("---\nname: one\ndescription: edited!\n---\n", encoding="utf-8")
     assert _build_skills_manifest(root) != before
+
+
+def test_manifest_reuses_unchanged_directory_listings_after_an_in_place_edit(tmp_path, monkeypatch, settled):
+    from agent.prompt_builder import _build_skills_manifest
+
+    _write_skill(tmp_path, "cat", "one")
+    _write_skill(tmp_path, "cat", "two")
+    root = tmp_path / "skills"
+    before = _build_skills_manifest(root)
+    (root / "cat" / "one" / "SKILL.md").write_text("# edited\n", encoding="utf-8")
+
+    scans = _count_scandir(monkeypatch)
+    assert _build_skills_manifest(root) != before
+    assert scans == []
+
+
+@pytest.mark.parametrize("filename", ["SKILL.md", "DESCRIPTION.md"])
+def test_racy_manifest_detects_same_stamp_in_place_edit(tmp_path, monkeypatch, filename):
+    from agent.prompt_builder import _build_skills_manifest
+
+    _write_skill(tmp_path, "cat", "one")
+    root = tmp_path / "skills"
+    relative = f"cat/one/{filename}"
+    path = root / relative
+    path.write_text("# old\n", encoding="utf-8")
+    stat = path.stat()
+    frozen = SimpleNamespace(st_mtime_ns=stat.st_mtime_ns, st_ctime_ns=stat.st_ctime_ns,
+                             st_ino=stat.st_ino, st_size=stat.st_size)
+    real_stat = os.stat
+    monkeypatch.setattr(time, "time_ns", lambda: max(frozen.st_mtime_ns, frozen.st_ctime_ns))
+    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: frozen if str(p) == str(path) else real_stat(p, *a, **kw))
+
+    before = _build_skills_manifest(root)[relative]
+    path.write_text("# new\n", encoding="utf-8")
+    after = _build_skills_manifest(root)[relative]
+    assert before[:-1] == after[:-1]
+    assert before[-1] != after[-1]
 
 
 def test_manifest_does_not_reread_unchanged_skill_files(tmp_path, monkeypatch, settled):
@@ -145,20 +213,20 @@ def test_project_root_walkup_is_memoized(tmp_path, monkeypatch, settled):
     assert su.find_project_root(sub) == (tmp_path / "repo" / "a").resolve()
 
 
-def test_signature_microbenchmark(tmp_path, settled):
-    for c in range(12):
-        for s in range(14):
-            _write_skill(tmp_path, f"cat{c}", f"s{c}_{s}")
-    roots = [tmp_path / "skills"]
-    n = 200
-    t0 = time.perf_counter()
-    for _ in range(n):
-        _reset()
-        st._skills_scan_signature(roots, set())
-    cold = (time.perf_counter() - t0) / n
-    t0 = time.perf_counter()
-    for _ in range(n):
-        st._skills_scan_signature(roots, set())
-    warm = (time.perf_counter() - t0) / n
-    print(f"signature walk {cold * 1e3:.3f} ms cold, {warm * 1e3:.4f} ms memoized")
-    assert warm < cold / 3
+def test_signature_stats_each_directory_once_per_call(tmp_path, monkeypatch, settled):
+    _write_skill(tmp_path, "cat", "one")
+    root = tmp_path / "skills"
+    dirs = {str(root), str(root / "cat"), str(root / "cat" / "one")}
+    stats = Counter()
+    real_stat = os.stat
+
+    def count_stat(path, *args, **kwargs):
+        if str(path) in dirs:
+            stats[str(path)] += 1
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", count_stat)
+    for _ in range(2):
+        st._skills_scan_signature([root], set())
+        assert stats == Counter(dirs)
+        stats.clear()
