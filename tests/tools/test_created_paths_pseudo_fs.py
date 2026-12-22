@@ -43,6 +43,16 @@ def test_pseudo_filesystem_paths_are_told_by_mount_data(path, pseudo):
     assert cp.is_pseudo_path(path, MOUNTS) is pseudo
 
 
+def test_one_mount_snapshot_per_trace_batch(home, monkeypatch):
+    reads = []
+    monkeypatch.setattr(cp, '_mount_table', lambda: reads.append(1) or MOUNTS)
+    items = [{'path': f'/home/u/scratch/{i}'} for i in range(50)] + [{'path': '/run/transient'}]
+    assert len(cp.record(Agent(), items, 'terminal', source='trace')) == 50
+    assert len(reads) == 1
+    monkeypatch.setattr(cp, '_mount_table', lambda: MOUNTS + 'proc /home/u/scratch proc rw 0 0\n')
+    assert not cp.record(Agent(), [{'path': '/home/u/scratch/new'}], 'terminal', source='trace')
+
+
 def test_a_recorded_proc_is_dropped_when_the_record_is_read(home):
     agent = Agent(subagent_id="sa-0-688f4600")
     cp.record(agent, [{"path": "/home/u/.cache/keepme", "dir": True}], "terminal")

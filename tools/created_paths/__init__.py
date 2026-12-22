@@ -448,12 +448,13 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
         covered_by = _covered_by(data)
         index = {e.get("path"): e for e in _all_entries(data)}
         changed = False
+        table = _mount_table()
         for item in items:
             path = item.get("path") if isinstance(item, dict) else None
             if not _valid_path(path):
                 continue
             path = posixpath.normpath(path)
-            if is_pseudo_path(path):
+            if is_pseudo_path(path, table):
                 continue
             gone = isinstance(item, dict) and item.get("gone") is True
             if gone and path in index:  # made and removed again: a record of the path, live or gone, stands
