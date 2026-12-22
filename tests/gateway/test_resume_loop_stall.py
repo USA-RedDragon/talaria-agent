@@ -106,6 +106,51 @@ async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('changed', [False, True])
+async def test_concurrent_viewers_share_pending_reads_not_subscriptions(tmp_path, monkeypatch, changed):
+    from gateway.session_contract import SessionActor
+    from gateway import session_local_recovery as recovery
+
+    authority, caps, ref, _ = await _local_session(tmp_path, monkeypatch)
+    viewers = [SessionActor('owner', 'fixture', caps, f'sock{i}') for i in range(4)]
+    admissions = authority.persistence.admissions
+    listing = admissions.list
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+    ready = asyncio.Barrier(len(viewers))
+    target = recovery.atranscript_target
+
+    revision = [0]
+
+    async def together(*args):
+        result = await target(*args)
+        if await ready.wait() == len(viewers) - 1:
+            monkeypatch.setattr(authority.persistence.sessions, 'read_generation', lambda: revision[0])
+        return result
+
+    def held(**kw):
+        result = listing(**kw)
+        calls.append(kw['session_id'])
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(recovery, 'atranscript_target', together)
+    monkeypatch.setattr(admissions, 'list', held)
+    tasks = [asyncio.create_task(authority.attach(actor, ref, history=False)) for actor in viewers]
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        revision[0] += int(changed)
+        tasks[0].cancel()
+    finally:
+        release.set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert len({snapshot.subscription_id for snapshot in results[1:]}) == 3
+    assert calls == [ref.session_id] * (2 if changed else 1)
+
+
+@pytest.mark.asyncio
 async def test_cancel_last_restore_waiter_does_not_publish(tmp_path, monkeypatch):
     from gateway import session_local_recovery as recovery
 

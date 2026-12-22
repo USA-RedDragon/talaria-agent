@@ -164,6 +164,7 @@ class SessionAuthority:
     def __init__(self, runner, *, profile_id, instance_id, epoch, persistence):
         self.runner = runner
         self._prepared_view = threading.local()
+        self._viewer_reads = {}
         self.profile_id = profile_id
         self.instance_id = instance_id
         self.persistence = persistence
@@ -490,7 +491,8 @@ class SessionAuthority:
 
             locked = time.perf_counter()
             try:
-                async with self._prepared_pending(ref, live, read_extra=read_history) as (current, view):
+                viewer = (history, tail if prepared_tail is not None else None)
+                async with self._prepared_pending(ref, live, read_extra=read_history, viewer=viewer) as (current, view):
                     note_stage('lockwait', time.perf_counter() - locked)
                     if not current:
                         raise AuthorityRefusal('not_found')
@@ -609,9 +611,10 @@ class SessionAuthority:
                                 authorship=admission_authorship(row))
 
     @contextlib.asynccontextmanager
-    async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False):
+    async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None):
         from gateway.session_authorities import require_serving
-        from gateway.session_runtime_workers import joined_task
+        from gateway.session_history_mount import is_history_mount
+        from gateway.session_runtime_workers import joined_task, shared_read
         sid, store = ref.session_id, authority_persistence(self)
 
         def prepare(transfer_ids):
@@ -633,9 +636,13 @@ class SessionAuthority:
         while self.sessions.get(sid) is live:
             require_serving(self)
             before = stamp()
-            read = asyncio.to_thread(prepare, before[3])
             try:
-                prepared = await joined_task(asyncio.create_task(read)) if join_io else await read
+                if viewer is not None and not is_history_mount(live):
+                    key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer)
+                    prepared = await shared_read(self._viewer_reads, key, partial(asyncio.to_thread, prepare, before[3]))
+                else:
+                    read = asyncio.to_thread(prepare, before[3])
+                    prepared = await joined_task(asyncio.create_task(read)) if join_io else await read
             except KeyError:
                 if self.sessions.get(sid) is not live:
                     break
