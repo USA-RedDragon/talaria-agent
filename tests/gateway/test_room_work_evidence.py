@@ -6,11 +6,11 @@ import sqlite3
 import pytest
 
 from gateway import hosted_room_driver as driver
-from gateway import hosted_room_work_records as work
-from gateway import hosted_room_work_storage as storage
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_holder import hosted_work_evidence, raw_holder
+
+work = hosted_work_evidence()
 
 
 class _RolledBack(Exception):
@@ -132,7 +132,7 @@ def test_migration_preserves_bytes_invalid_rows_and_caller_transaction(store, mo
     def migrate(conn):
         work.initialize(conn)
         assert conn.execute(f"SELECT record_json FROM {work.SOURCE_TABLE} WHERE room_id='room'").fetchone()[0] == raw
-        assert conn.execute(f"SELECT record_json FROM {storage.INVALID_TABLE}").fetchone()[0] == "not-json"
+        assert conn.execute(f"SELECT record_json FROM {work.INVALID_TABLE}").fetchone()[0] == "not-json"
         conn.execute(f"UPDATE {work.SOURCE_TABLE} SET record_json='bad' WHERE room_id='room'")
     write(store, migrate)
     # Ordinary init/capture must never scan and mutate unrelated damaged evidence.
@@ -145,7 +145,7 @@ def test_migration_preserves_bytes_invalid_rows_and_caller_transaction(store, mo
     def full_store(conn):
         assert conn.execute(f"SELECT disposition,record_json FROM {work.SOURCE_TABLE} WHERE room_id='room'").fetchone()[:] == ("invalid", "bad")
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(f"DELETE FROM {storage.INVALID_TABLE}")
+            conn.execute(f"DELETE FROM {work.INVALID_TABLE}")
         monkeypatch.setattr(work, "MAX_STORE_BYTES", 1)
         work.initialize(conn)
         with pytest.raises(work.WorkRecordCapacityError):

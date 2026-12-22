@@ -1170,7 +1170,8 @@ class HostedRoomAttachmentStore:
         authority_gateway_id: str,
         authority_epoch: int,
     ) -> None:
-        from gateway.hosted_rooms_common import table_exists as _table_exists
+        def _table_exists(conn, table):
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
         if not _table_exists(conn, "hosted_rooms"):
             raise AttachmentNotFoundError("Group Chat is unavailable to viewers")

@@ -691,6 +691,31 @@ class HostedRoomPeerRepository(Protocol):
 
 
 @runtime_checkable
+class LegacyHostedRoomRepository(Protocol):
+    """Compatibility operations on an explicitly named room file; arguments are validated by the caller.
+
+    All operations may set up the room schema on first use, including the one-time import for the shared store.
+    """
+
+    def claim_authority(
+        self, *, room_id: str, expected_gateway_id: str, expected_epoch: int, new_gateway_id: str,
+        event_id: str, now: float | None = None,
+    ) -> dict[str, JsonValue]:
+        """Append the transfer and advance the authority in one write. An identical event replays only while its authority is still current."""
+        ...
+
+    def peer_room_is_reserved(self, *, room_id: str, target_profile: str, now: float | None = None) -> bool:
+        """Whether the room and target profile have an unexpired, unrevoked reservation."""
+        ...
+
+    def list_remote_run_receipts(
+        self, *, room_id: str | None = None, target_profile: str | None = None, session_id: str | None = None,
+    ) -> list[dict[str, JsonValue]]:
+        """Receipts matching all supplied filters, ordered by creation time, task id and execution generation."""
+        ...
+
+
+@runtime_checkable
 class HostedRoomReplicaRepository(Protocol):
     """Replicated room logs and the authority takeover primitives. The caller validates the room, page and reason and resolves ``local_gateway_id`` before the call."""
 

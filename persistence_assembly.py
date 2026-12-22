@@ -26,12 +26,14 @@ from persistence.authority.runtime import TurnCarryReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
+from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
 
 __all__ = [
     "Persistence",
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "open_legacy_hosted_rooms",
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
@@ -181,6 +183,12 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift)
     raise ValueError(f"unknown persistence provider {provider!r}")
+
+
+def open_legacy_hosted_rooms(db_path: str | Path) -> LegacyHostedRoomRepository:
+    from persistence.sqlite.gateway.legacy_hosted_rooms import SQLiteLegacyHostedRoomRepository
+
+    return SQLiteLegacyHostedRoomRepository(Path(db_path))
 
 
 def _state_db(scope: ProfileScope) -> Path:

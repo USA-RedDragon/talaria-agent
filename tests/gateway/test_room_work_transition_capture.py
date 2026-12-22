@@ -4,7 +4,7 @@ import json
 import pytest
 
 from gateway import hosted_room_driver as driver
-from gateway import hosted_room_work_records as work
+from session_rules import hosted_rooms as work
 from persistence.gateway.hosted_rooms import HostedTaskIdentity, InvalidTaskTransitionError
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder

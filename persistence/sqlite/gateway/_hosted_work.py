@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from persistence.gateway.hosted_rooms import AuthorityHistoryError, DriverStateError
 from session_rules.hosted_rooms import (
-    INVALID_TABLE, LIMITATIONS, MAX_AUTHORITY_SPANS, MAX_BYTES, MAX_RECEIPTS, MAX_STORE_BYTES, MAX_STORE_ROWS,
-    MAX_TASKS, PENDING_TABLE, SOURCE_TABLE, TARGET_TABLE, _RECEIPT_FIELDS, _TASK_FIELDS, AuthoritySpan,
+    BLOCKED_DELIVERY_STATUSES, INVALID_TABLE, LIMITATIONS, MAX_AUTHORITY_SPANS, MAX_BYTES, MAX_RECEIPTS,
+    MAX_STORE_BYTES, MAX_STORE_ROWS, MAX_TASKS, PENDING_TABLE, SOURCE_TABLE, TARGET_TABLE,
+    _RECEIPT_FIELDS, _TASK_FIELDS, AuthoritySpan,
     InvalidStoredWorkRecord, WorkRecordCapacityError, WorkRecordError, WorkRecordPrefixError, _gateway,
     _validate_roster, at_sequence, digest, encode, retained_fields, roster_digest, scope, validate,
     validate_history, validate_provenance, validate_stored,
@@ -445,3 +447,84 @@ def capture_locked(conn, *, room_id, local_gateway_id, through_seq=None):
         return previous_record
     save_locked(conn, SOURCE_TABLE, record)
     return record
+
+
+def prepare_delivery_locked(
+    conn: sqlite3.Connection, *, room_id: str, target_install_id: str, route_generation: str,
+    local_gateway_id: str, through_seq: int,
+) -> dict[str, Any] | None:
+    """Freeze a source view now; expose it only after its history is acknowledged."""
+    initialize(conn)
+    current = conn.execute("SELECT authority_gateway_id,authority_epoch FROM hosted_rooms WHERE room_id=?", (room_id,)).fetchone()
+    if current is None or current["authority_gateway_id"] != local_gateway_id:
+        raise WorkRecordError("work record source is unavailable")
+    key = (room_id, current["authority_gateway_id"], current["authority_epoch"], target_install_id)
+    old = conn.execute(f"SELECT * FROM {PENDING_TABLE} WHERE room_id=? AND producer_gateway_id=? AND producer_epoch=? AND target_install_id=?", key).fetchone()
+    old_record = validate_stored_locked(conn, PENDING_TABLE, old) if old is not None else None
+    if old is not None and old["disposition"] != "current":
+        raise WorkRecordError("pending work record is not current")
+    if old is not None and old["status"] != "acked":
+        if old["route_generation"] == route_generation and old["status"] in BLOCKED_DELIVERY_STATUSES:
+            return None
+        record = old_record
+        current = conn.execute("SELECT authority_gateway_id,authority_epoch,members_json FROM hosted_rooms WHERE room_id=?", (room_id,)).fetchone()
+        if (current is None or record["home_install_id"] != local_gateway_id
+                or record["authority"] != {"gateway_id": current["authority_gateway_id"], "epoch": current["authority_epoch"]}
+                or record["roster_sha256"] != roster_digest(json.loads(current["members_json"]))):
+            raise WorkRecordError("pending work record source changed")
+    else:
+        record = capture_locked(conn, room_id=room_id, local_gateway_id=local_gateway_id)
+        if old is not None and (old["revision"], old["digest"]) == (record["revision"], record["digest"]):
+            return None
+    if old is not None and old["status"] != "acked":
+        # A legitimate migrated JSON spelling is still immutable pending bytes.
+        conn.execute(f"""UPDATE {PENDING_TABLE} SET route_generation=?,status='pending'
+            WHERE room_id=? AND producer_gateway_id=? AND producer_epoch=? AND target_install_id=?
+            AND disposition='current'""", (route_generation, *key))
+    else:
+        save_locked(conn, PENDING_TABLE, record, target_install_id=target_install_id, route_generation=route_generation)
+    # Persist the anchor even while history is behind. Recapturing the moving
+    # source tip on each attempt can otherwise starve a busy group indefinitely.
+    return record if record["history"]["seq"] <= through_seq else None
+
+
+def delivery_status_locked(
+    conn: sqlite3.Connection, *, room_id: str, target_install_id: str, route_generation: str,
+    record: Mapping[str, Any], status: str,
+) -> bool:
+    initialize(conn)
+    row = conn.execute(f"SELECT * FROM {PENDING_TABLE} WHERE room_id=? AND target_install_id=? "
+                       "AND producer_gateway_id=? AND producer_epoch=? AND disposition='current'",
+                       (room_id, target_install_id, record["authority"]["gateway_id"], record["authority"]["epoch"])).fetchone()
+    if row is None:
+        return False
+    try:
+        if validate_stored_locked(conn, PENDING_TABLE, row) != record:
+            return False
+    except InvalidStoredWorkRecord:
+        return False
+    return conn.execute(f"""UPDATE {PENDING_TABLE} SET status=? WHERE room_id=? AND target_install_id=?
+        AND route_generation=? AND revision=? AND digest=? AND producer_gateway_id=? AND producer_epoch=?
+        AND disposition='current'""",
+        (status, room_id, target_install_id, route_generation, record["revision"], record["digest"],
+         record["authority"]["gateway_id"], record["authority"]["epoch"])).rowcount == 1
+
+
+
+def acknowledgement(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact passive ACK shape; never an admission or execution receipt."""
+    ack = {"room_id": record["room_id"], "revision": record["revision"],
+           "digest": record["digest"], "passive": True}
+    if record["version"] == 2:
+        ack.update(version=2, authority=record["authority"], lineage_sha256=record["lineage_sha256"])
+    return ack
+
+
+def acknowledge_locked(
+    conn: sqlite3.Connection, *, room_id: str, target_install_id: str, route_generation: str,
+    record: Mapping[str, Any], ack: Mapping[str, Any],
+) -> bool:
+    if encode(ack) != encode(acknowledgement(record)):
+        return False
+    return delivery_status_locked(conn, room_id=room_id, target_install_id=target_install_id,
+                                  route_generation=route_generation, record=record, status="acked")

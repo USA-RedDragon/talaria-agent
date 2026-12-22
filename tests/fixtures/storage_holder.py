@@ -304,6 +304,17 @@ def hosted_room_reload():
     return _reload
 
 
+def hosted_work_evidence():
+    from persistence.sqlite.gateway import _hosted_work
+    return _hosted_work
+
+
+def initialize_hosted_room_file(path):
+    from persistence.sqlite.gateway._hosted_rooms_schema import ROOMS_STEP
+    from persistence.sqlite.gateway._hosted_store import _connect_shared
+    _connect_shared(path, (ROOMS_STEP,)).close()
+
+
 def rewind_store_operation(name):
     """The backend's rewind operation *name* itself (``rewind_to_message`` the write, ``get_messages_as_conversation``
     the read), for a spy patched where production looks it up (``persistence.sqlite.conversation._store.rewind.<name>``)."""
