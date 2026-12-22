@@ -3618,18 +3618,12 @@ MATERIAL:
             if route is not None:
                 _SUMMARY_ROUTE_PIN.set(route)
 
-    def _summary_needs_chunks(self, turns_to_summarize: list[dict[str, Any]]) -> bool:
-        """Whether the region exceeds one summary request's input budget (then it is digested in chunks)."""
-        records = self._serialize_records_for_summary(turns_to_summarize)
-        return len(self._plan_summary_chunks(records)) > 1
-
     def _summary_input_covering_all_records(
-        self, turns_to_summarize: list[dict[str, Any]], prompt_started_at: float,
+        self, records: list[str], prompt_started_at: float,
     ) -> str:
         """The final summary call's input. A region that fits the budget is sent whole; a larger one is digested
         in ordered chunks (every record in exactly one chunk) and the digests, folded in rounds while they still
         exceed the budget, are what the final call merges. No record is ever elided."""
-        records = self._serialize_records_for_summary(turns_to_summarize)
         cap = self._SUMMARY_INPUT_MAX_CHARS
         separator = "\n\n"
         telemetry = getattr(self, "_active_compression_telemetry", None)
@@ -3825,14 +3819,14 @@ MATERIAL:
         ))[:_MAX_PRUNED_SKILL_MARKERS]
         # A region past one request's input budget is digested in ordered chunks, every record in exactly one
         # (no record is elided); the final call merges the digests.
-        if self._summary_needs_chunks(turns_to_summarize):
+        records = self._serialize_records_for_summary(turns_to_summarize)
+        if len(self._plan_summary_chunks(records)) > 1:
             typed_turns = []
             try:
-                content_to_summarize = self._summary_input_covering_all_records(turns_to_summarize, prompt_started_at)
+                content_to_summarize = self._summary_input_covering_all_records(records, prompt_started_at)
             except Exception as e:  # health: allow BLE001 -- a failed chunk call is a failed summary call
                 return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
         elif getattr(self, "tail_mode", "lean") == "lean":
-            records = self._serialize_records_for_summary(turns_to_summarize)
             slices: list = []
             content_to_summarize, coverage = self._sample_summary_records(records, slices)
             self._record_summary_input_coverage(coverage)
@@ -3846,7 +3840,7 @@ MATERIAL:
             content_to_summarize = TYPED_TURNS_POINTER
         else:
             typed_turns = []
-            content_to_summarize = self._bound_summary_input(self._serialize_for_summary(turns_to_summarize))
+            content_to_summarize = self._bound_summary_input("\n\n".join(records))
         has_user_turn = getattr(self, "_summary_has_user_turn", None)
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)

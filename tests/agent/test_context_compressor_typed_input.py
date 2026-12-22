@@ -17,6 +17,22 @@ def _summarizer_messages(turns):
     return compressor, mock_call.call_args.kwargs["messages"]
 
 
+def test_summary_serializes_records_once_across_budget_paths():
+    turns = [{'role': 'user', 'content': 'Check these build logs'}]
+    turns.extend({'role': 'assistant', 'content': f'build log {i}: ' + 'x' * 1000} for i in range(12))
+    for mode, cap in [('lean', 50000), ('legacy', 50000), ('lean', 4000)]:
+        compressor = ContextCompressor(model='test/model', quiet_mode=True)
+        compressor.tail_mode = mode
+        with (patch.object(ContextCompressor, '_SUMMARY_INPUT_MAX_CHARS', cap),
+              patch.object(compressor, '_serialize_records_for_summary', wraps=compressor._serialize_records_for_summary) as serialize,
+              patch.object(compressor, '_digest_summary_parts', side_effect=lambda parts, *args: ['digest'] * len(parts)) as digest,
+              patch.object(compressor, '_call_summary_llm', return_value='## Historical Task Snapshot\nDone.') as call):
+            compressor._generate_summary(turns)
+        assert call.called
+        assert digest.called == (cap == 4000)
+        serialize.assert_called_once_with(turns)
+
+
 def test_async_delegation_result_is_not_sent_as_a_user_turn():
     """A subagent's result can quote web or tool text; it must not pass for the user's words."""
     _, messages = _summarizer_messages([
