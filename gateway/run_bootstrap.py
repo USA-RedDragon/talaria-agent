@@ -1377,7 +1377,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
     # Config verdicts come before the duplicate-instance guard: `--replace` must not stop a healthy
     # gateway for a launch that cannot start.
-    resolved_config = config if config is not None else load_gateway_config_for_runner()
+    resolved_config = config if config is not None else await asyncio.to_thread(load_gateway_config_for_runner)
     # The first turn's prompt needs the host toolchain probe (five subprocess calls); start it now
     # so it runs beside the boot imports instead of serially inside the pre-READY warm-up.
     _start_gateway_early_environment_probe()
@@ -1388,7 +1388,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     if profile_homes and not getattr(resolved_config, 'multiplex_profiles', False):
         profile_homes = []  # implicit default downgraded: this named launch serves only itself
         if config is None:  # the first load read the default root's platforms under its scope
-            resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
+            resolved_config = await asyncio.to_thread(_reload_config_keeping_multiplex_verdict, resolved_config)
 
     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.
@@ -1439,7 +1439,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
         _recovered, _plugin_recovery = await recover_plugins_for_start()
         if _recovered and config is None:
-            resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
+            resolved_config = await asyncio.to_thread(_reload_config_keeping_multiplex_verdict, resolved_config)
 
         from gateway.run_runtime import initialize_gateway_runtime, pin_launch_store, unpin_launch_store
         _launch_store_pin = await asyncio.to_thread(pin_launch_store)

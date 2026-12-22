@@ -1013,6 +1013,12 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     return config
 
 
+async def load_gateway_config_async(*, strict: bool = False) -> GatewayConfig:
+    import asyncio
+
+    return await asyncio.to_thread(load_gateway_config, strict=strict)
+
+
 def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> GatewayConfig:
     from gateway import config_loader
     from gateway.platforms._shared import abort_yaml_env_refresh

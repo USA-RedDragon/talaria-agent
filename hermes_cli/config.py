@@ -2297,7 +2297,14 @@ def config_write_lock(config_path: Optional[Path] = None):
     Reentrant per thread (``hermes_cli.auth._file_lock``), taken after ``_CONFIG_LOCK``."""
     from hermes_cli.auth import _file_lock
 
+    from hermes_cli.config_backend import _route
+
     path = Path(config_path) if config_path is not None else get_config_path()
+    backend, home = _route(path)
+    if transaction := getattr(backend, "write_transaction", None):
+        with transaction(home):
+            yield
+        return
     with _CONFIG_WRITE_LOCK_HOLDERS_GUARD:
         holder = _CONFIG_WRITE_LOCK_HOLDERS.setdefault(str(path), threading.local())
     with _CONFIG_LOCK, _file_lock(
