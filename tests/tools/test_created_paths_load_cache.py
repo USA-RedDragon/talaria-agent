@@ -100,6 +100,32 @@ def test_a_trace_batch_compacts_once_and_reloads_with_provenance(monkeypatch, tm
     assert row['covered'][0]['by'] == 'chat'
 
 
+def test_listing_shares_only_immutable_visible_data(monkeypatch, tmp_path):
+    import pytest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data = _record(tmp_path, 3)
+    data["entries"][0]["decision"] = {"action": "keep", "reason": "original"}
+    data["entries"][1].update(path=f"{tmp_path}/lane-0/file", decision=data["entries"][0]["decision"])
+    data["entries"][2]["exists"] = False
+    data["names"]["child"] = "task"
+    _write("chat", data)
+    assert cp.load("chat")["entries"][0]["covered"]
+    listing = cp.load_listing("chat")
+    assert cp.load_listing("chat") is listing
+    row, = listing["entries"]
+    assert "covered" not in row
+    with pytest.raises(TypeError):
+        row["decision"]["reason"] = "changed"
+    with pytest.raises(TypeError):
+        row["path"] = "changed"
+    with pytest.raises(TypeError):
+        listing["names"]["child"] = "changed"
+    _write("chat", _record(tmp_path, 6))
+    assert len(cp.load_listing("chat")["entries"]) == 6
+    assert row["decision"]["reason"] == "original"
+
+
 def test_a_saved_record_is_read_again(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _write("chat", _record(tmp_path, 5))

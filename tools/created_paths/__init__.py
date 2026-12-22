@@ -48,7 +48,9 @@ import sys
 import threading
 import time
 import weakref
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from tools.created_paths.cache_paths import (
@@ -138,7 +140,28 @@ def _file(key: str) -> Path:
     return store_dir() / (_SAFE_KEY.sub("_", key)[:200] + ".json")
 
 
-_LOADED: dict[str, tuple[tuple, dict]] = {}
+def _freeze(value):
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(map(_freeze, value))
+    return value
+
+
+@dataclass
+class _Ledger:
+    stamp: Optional[tuple]
+    data: dict
+
+    @functools.cached_property
+    def listing(self):
+        live = uncovered_entries([e for e in self.data["entries"] if e.get("path")])
+        return _freeze({"names": self.data["names"], "entries": [
+            {k: v for k, v in row.items() if k != "covered"} for row in live
+        ]})
+
+
+_LOADED: dict[str, _Ledger] = {}
 _LOADED_LOCK = threading.Lock()
 _READ_LOCKS = weakref.WeakValueDictionary()
 
@@ -149,11 +172,20 @@ def load(key: str) -> dict:
     return copy.deepcopy(_snapshot(key))
 
 
+def load_listing(key: str):
+    """Immutable live rows and task names, without the covered deletion records."""
+    return _ledger(key).listing
+
+
 def _snapshot(key: str) -> dict:
     """Borrow the published ledger for read-only calculations. Never mutate or return its rows."""
+    return _ledger(key).data
+
+
+def _ledger(key: str) -> _Ledger:
     empty = {"chat": key, "entries": [], "tree": {}, "names": {}}
     if not key:
-        return empty
+        return _Ledger(None, empty)
     path = _file(key)
     with _LOADED_LOCK:
         gate = _READ_LOCKS.setdefault(path, threading.Lock())
@@ -161,24 +193,25 @@ def _snapshot(key: str) -> dict:
         return _read_snapshot(key, path, empty)
 
 
-def _read_snapshot(key: str, path: Path, empty: dict) -> dict:
+def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
     try:
         st = path.stat()
     except FileNotFoundError:
-        return empty
+        return _Ledger(None, empty)
     except OSError:
         st = None
     stamp = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir()) if st is not None else None
     if stamp is not None:
         with _LOADED_LOCK:
             hit = _LOADED.get(key)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
+        if hit is not None and hit.stamp == stamp:
+            return hit
     data = _load_uncached(key, empty)
+    ledger = _Ledger(stamp, data)
     if stamp is not None and data is not empty:
         with _LOADED_LOCK:
-            _LOADED[key] = (stamp, data)
-    return data
+            _LOADED[key] = ledger
+    return ledger
 
 
 def _load_uncached(key: str, empty: dict) -> dict:
