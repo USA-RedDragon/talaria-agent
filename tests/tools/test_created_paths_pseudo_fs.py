@@ -43,6 +43,18 @@ def test_pseudo_filesystem_paths_are_told_by_mount_data(path, pseudo):
     assert cp.is_pseudo_path(path, MOUNTS) is pseudo
 
 
+def test_warm_path_checks_skip_mount_table_walks(monkeypatch):
+    table = MOUNTS + 'proc /home/u/guest\\040kernel proc rw 0 0\n'
+    assert cp.is_pseudo_path('/home/u/guest kernel', table)
+    checked = []
+    within = cp._within
+    monkeypatch.setattr(cp, '_within', lambda path, root: checked.append(root) or within(path, root))
+    assert cp.is_pseudo_path('/home/u/guest kernel/cpu', table)
+    assert not cp.is_pseudo_path('/home/u/guest kernels', table)
+    assert not cp.is_pseudo_path('/home/u/scratch/f', table)
+    assert not set(checked) - set(cp._KERNEL_MOUNTS)
+
+
 def test_one_mount_snapshot_per_trace_batch(home, monkeypatch):
     reads = []
     monkeypatch.setattr(cp, '_mount_table', lambda: reads.append(1) or MOUNTS)

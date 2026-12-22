@@ -247,8 +247,11 @@ def _mount_table() -> str:
 
 
 @functools.lru_cache(maxsize=4)
-def _mounts(table: str) -> tuple[tuple[str, str], ...]:
-    return tuple(_parse_mounts(table))
+def _pseudo_mounts(table: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    points = frozenset(point for point, fstype in _parse_mounts(table)
+                       if fstype in _PSEUDO_TYPES or fstype in _RAM_TYPES
+                       and any(_within(point, k) for k in (*_KERNEL_MOUNTS, "/run")))
+    return points, tuple(point.rstrip("/") + "/" for point in points)
 
 
 def _parse_mounts(table: str) -> list[tuple[str, str]]:
@@ -269,12 +272,8 @@ def is_pseudo_path(path: str, table: Optional[str] = None) -> bool:
     path = posixpath.normpath(path)
     if any(_within(path, m) for m in _KERNEL_MOUNTS):
         return True
-    for point, fstype in _mounts(_mount_table() if table is None else table):
-        if not _within(path, point):
-            continue
-        if fstype in _PSEUDO_TYPES or fstype in _RAM_TYPES and any(_within(point, k) for k in (*_KERNEL_MOUNTS, "/run")):
-            return True
-    return False
+    points, prefixes = _pseudo_mounts(_mount_table() if table is None else table)
+    return path in points or path.startswith(prefixes)
 
 
 def _sudo_ok(path: Any, roots: Iterable[str]) -> bool:
