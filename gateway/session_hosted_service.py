@@ -261,7 +261,7 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
         """Reconstruct the private producer from durable task state before claim."""
         import json
         from gateway.hosted_room_driver import list_tasks
-        from gateway.session_hosted_attachments import committed_submission_payload
+        from gateway.session_hosted_attachments import committed_submission_payload, match_hosted_submission
         from tui_gateway.hosted_room_driver import HostedRoomBinding
         try:
             if not row['request_id'].startswith('hosted:'):
@@ -278,9 +278,11 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
                         if t['identity'] == identity)
             rpc = self._resolve_member_transport(HostedRoomBinding(identity.room_id,
                 room['authority_gateway_id'], room['authority_epoch']), task)
-            if (getattr(rpc, 'ref', None) != ref
-                    or row['payload'] != committed_submission_payload(rpc, task['payload']['prompt'], task['payload'].get('attachments'))):
+            if getattr(rpc, 'ref', None) != ref:
                 raise ValueError('changed hosted binding')
+            prompt = task['payload']['prompt']
+            expected = committed_submission_payload(rpc, prompt, task['payload'].get('attachments'))
+            documents = match_hosted_submission(prompt, expected, row['payload'])
             retired = attempt_retired(task, generation)
             # A retired attempt still needs a seated, served member: only the attempt check is skipped.
             if rpc.authorizer('execute', None if retired else identity, None if retired else generation) is not True:
@@ -289,6 +291,13 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
             raise AuthorityRefusal('permission_denied') from exc
         if retired:
             raise retired_attempt_conflict()
+        # New documents were already restored under their canonical names above.
+        # Older rows still contain the legacy path in their immutable prompt text.
+        from pathlib import Path
+        from gateway.session_ingress_media import native_media_size, restore_native_media
+        if expected['text'] != row['payload']['text']:
+            restore_native_media([{'path': path, 'sha256': Path(path).parent.name, 'size': native_media_size(path)}
+                                  for path in documents])
         return task
 
     def approve(self, *, session_id, request_id, choice):

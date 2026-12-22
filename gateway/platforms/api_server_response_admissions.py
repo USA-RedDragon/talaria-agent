@@ -116,10 +116,11 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
 
 
 async def _admit(adapter, durable_key, request_id, binding, run_kwargs, model):
+    import asyncio
     from gateway.session_api_turn import admit_api_turn_async
     *admitted, replay = await admit_api_turn_async(
         adapter, _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model))
-    return admitted_context(tuple(admitted), replay=replay)
+    return await asyncio.to_thread(admitted_context, tuple(admitted), replay=replay)
 
 
 def _stored_owner(adapter, session_id):
@@ -163,7 +164,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     if durable_key:
         admitted = await find_admission(adapter, durable_key, request_id)
         if admitted is not None:
-            return admitted_context(admitted, replay=True), None
+            return await asyncio.to_thread(admitted_context, admitted, replay=True), None
     previous = body.get('previous_response_id')
     response_store = adapter._current_response_store()
     if body.get('conversation'):

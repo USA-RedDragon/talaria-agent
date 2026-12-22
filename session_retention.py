@@ -126,12 +126,13 @@ def collect_retired_spillover(store, store_home) -> None:
 
 def collect_retired_media(store, store_home) -> None:
     """Release retired media candidates no admission or retained transcript row owns, and drop the candidates whose file is gone; spillover candidates first. Synchronous store reads and writes: async callers run it off the event loop."""
-    from gateway.session_ingress_media import release_unheld_media
+    from gateway.session_ingress_media import missing_native_references, release_unheld_media
     collect_retired_spillover(store, store_home)
     rows = store.admissions.retired_candidates("media")
     if rows:
-        release_unheld_media(store, [reference for _key, reference in rows])
-        gone = [key for key, reference in rows if not Path(reference["path"]).exists()]
+        references = [reference for _key, reference in rows]
+        release_unheld_media(store, references)
+        gone = [rows[i][0] for i in missing_native_references(references)]
         if gone:
             store.admissions.drop_retired_candidates(gone)
 

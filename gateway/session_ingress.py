@@ -324,11 +324,15 @@ async def execute_admission(authority, ref, row):
     native = row['admission_id'] in authority.native_waiters
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
-        event = restore_native(row['payload'], authority.runner)
+        payload = row['payload']
+        event = (await asyncio.to_thread(restore_native, payload, authority.runner)
+                 if payload['native_text_v1'].get('media') else restore_native(payload, authority.runner))
     else:
         from gateway.session_ingress_media import restore_attachments
+        attachments = (await asyncio.to_thread(restore_attachments, row['payload'])
+                       if row['payload'].get('attachments_v1') else {})
         event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+                             message_id=row['admission_id'], **attachments)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
@@ -377,7 +381,9 @@ async def execute_admission(authority, ref, row):
         async with _admission_scope(authority, ref, home, row, event, captured):
             if is_api:
                 # Committed media resolves under the owning profile's home, like admission did.
-                prepared = prepare_api_execution(authority, ref, row['payload'])
+                prepared = (await asyncio.to_thread(prepare_api_execution, authority, ref, row['payload'])
+                            if row['payload'].get('api_turn_v1', {}).get('media')
+                            else prepare_api_execution(authority, ref, row['payload']))
                 api_execution.set(prepared)
                 if isinstance(event.text, list):
                     # The durable transcript keeps the committed media references (the same

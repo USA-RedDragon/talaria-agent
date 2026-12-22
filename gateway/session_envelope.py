@@ -206,28 +206,8 @@ async def prepare_native(runner, event):
     # copied context carries the admission's capture lease.
     media = None
     if frozen.media_urls:
-        from gateway.session_ingress_media import _lease_scope, abandon_capture, release_abandoned_capture
-        from gateway.session_runtime_workers import track_mutation
-        scope = _lease_scope.get()
-        work = asyncio.to_thread(capture_native_media, frozen.media_urls)
-        capture = (track_mutation(scope.authority, work) if scope is not None and scope.authority is not None
-                   else asyncio.create_task(work))
-        try:
-            # Cancelling this waiter must not cancel the thread's completion observer: the thread
-            # may publish a path after the caller's lease context has already exited.
-            media = await asyncio.shield(capture)
-        except asyncio.CancelledError:
-            if scope is not None and scope.authority is not None:
-                scope.abandoned = True
-                def finished(done):
-                    if not done.cancelled():
-                        done.exception()  # observe a failed copy too; partial publishes still collect
-                    track_mutation(scope.authority, release_abandoned_capture(scope))
-                capture.add_done_callback(finished)
-            raise
-        except BaseException:
-            await abandon_capture(scope)
-            raise
+        from gateway.session_ingress_media import run_capture_off_loop
+        media = await run_capture_off_loop(capture_native_media, frozen.media_urls)
     return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
 
 
@@ -335,7 +315,8 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     if 'automation' in payload['native_text_v1']:
         from gateway.session_automation import check_automation_route
         return await asyncio.to_thread(check_automation_route, runner, payload, session_id, available_source, adapter)
-    event = restore_native(payload, runner)
+    event = (await asyncio.to_thread(restore_native, payload, runner)
+             if payload['native_text_v1'].get('media') else restore_native(payload, runner))
     # Validate the stored sender without recapturing files or trusting the binding caller.
     from gateway.session_ingress_context import reauthorize_roles
     provenance = payload['native_text_v1'].get('provenance')

@@ -29,10 +29,17 @@ def hosted_document_references(request_id, payload, media_root):
     if not str(request_id).startswith('hosted:') or not isinstance(payload.get('text'), str):
         return []
     root = Path(media_root)
+    roots = {root}
+    # The zero-PVC migration normalizes legacy and current logical paths to a
+    # single object key. Both profile-local spellings are legitimate owners.
+    if root.parts[-3:] == ('cache', 'documents', 'native-inputs'):
+        roots.add(root.parents[2] / 'document_cache' / 'native-inputs')
+    elif root.parts[-2:] == ('document_cache', 'native-inputs'):
+        roots.add(root.parents[1] / 'cache' / 'documents' / 'native-inputs')
     references = []
     for value in _HOSTED_DOCUMENT_RE.findall(payload['text']):
         path = Path(value)
-        if (path.is_absolute() and path.parent.parent == root and _SHA256_NAME.fullmatch(path.parent.name)
+        if (path.is_absolute() and path.parent.parent in roots and _SHA256_NAME.fullmatch(path.parent.name)
                 and not _API_IMAGE_NAME.fullmatch(path.name)):
             references.append({'path': value, 'sha256': path.parent.name})
     return references

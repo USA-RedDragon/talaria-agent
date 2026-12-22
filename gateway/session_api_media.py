@@ -85,8 +85,7 @@ def rehydrate_api_images(content, media):
     an image whose committed bytes are gone becomes a text notice rather than a dangling URL."""
     if not isinstance(content, list):
         return content
-    from gateway.session_ingress_media import restore_native_media
-    from persistence.core.errors import AuthorityRefusal
+    from gateway.session_ingress_media import read_native_media_bytes
     by_digest = {reference['sha256']: reference for reference in media or ()}
     mimes = {ext: mime for mime, ext in MIME_EXT.items()}
     parts = []
@@ -95,13 +94,15 @@ def rehydrate_api_images(content, media):
         reference = by_digest.get(url[len(RETAINED):]) if url.startswith(RETAINED) else None
         if url.startswith(RETAINED):
             try:
-                path = Path(restore_native_media([reference])[0]) if reference else None
-            except AuthorityRefusal:
-                path = None
-            if path is None:
+                path = Path(reference['path']) if reference else None
+                raw = (read_native_media_bytes(path, size=reference['size'])
+                       if path is not None and path.parent.name == reference['sha256'] else None)
+            except (OSError, ValueError, KeyError, TypeError):
+                raw = None
+            if raw is None:
                 part = {'type': 'text', 'text': '[Image no longer retained]'}
             else:
-                data = base64.b64encode(path.read_bytes()).decode()
+                data = base64.b64encode(raw).decode()
                 part = {**part, 'image_url': {**part['image_url'],
                         'url': f'data:{mimes.get(path.suffix, "image/png")};base64,{data}'}}
         parts.append(part)

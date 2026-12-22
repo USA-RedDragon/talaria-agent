@@ -160,9 +160,12 @@ def test_a_secondary_whose_retirement_times_out_keeps_its_lock_but_is_never_star
             authority.persistence = storage_handle(authority.profile_id)
         for read in ("_read_ctx", "_read_all"):  # the retained store's own reads fail the same way
             monkeypatch.setattr(raw_holder(beta.persistence), read, unreadable)
+        import threading
+        owner_thread = threading.get_ident()
         api_read = []
 
         def collect(store):
+            assert threading.get_ident() != owner_thread
             if store is beta.persistence:
                 unreadable()
             api_read.append(store)
@@ -172,7 +175,7 @@ def test_a_secondary_whose_retirement_times_out_keeps_its_lock_but_is_never_star
         host._sync_voice_mode_state_to_adapter = host._bind_voice_input_callback = lambda adapter: None
         api_adapter = SimpleNamespace(gateway_runner=runner)
         try:
-            host._publish_primary_adapter(Platform.API_SERVER, api_adapter)
+            asyncio.run(host._publish_and_recover_primary_adapter(Platform.API_SERVER, api_adapter))
         except sqlite3.OperationalError as exc:
             pytest.fail(f"the retained store's read error stopped API adapter publication: {exc}")
         assert host.adapters[Platform.API_SERVER] is api_adapter

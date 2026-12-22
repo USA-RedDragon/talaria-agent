@@ -532,20 +532,31 @@ def _file_to_data_url(path: Path) -> Optional[str]:
     loop shrinks on rejection, so lenient providers pay no silent quality tax);
     MIMEs outside the accepted set are transcoded to PNG. None when unreadable,
     blocked by the read guard, or untranscodable — the caller reports ``skipped``."""
+    if not _image_read_allowed(path):
+        return None
+    try:
+        raw = path.read_bytes()
+    except Exception as exc:
+        logger.warning("image_routing: failed to read %s — %s", path, exc)
+        return None
+    return _image_bytes_to_data_url(path, raw)
+
+
+def _image_read_allowed(path: Path) -> bool:
     try:
         from agent.file_safety import raise_if_read_blocked
 
         raise_if_read_blocked(str(path))
     except ValueError as exc:
         logger.warning("image_routing: blocked local image attachment %s -- %s", path, exc)
-        return None
+        return False
     except Exception:
         pass  # Keep attachment routing best-effort if the guard itself is unavailable.
-    try:
-        raw = path.read_bytes()
-    except Exception as exc:
-        logger.warning("image_routing: failed to read %s — %s", path, exc)
-        return None
+    return True
+
+
+def _image_bytes_to_data_url(path: Path, raw: bytes) -> Optional[str]:
+    """Encode the bytes checked by the caller, with identical live/replay MIME grading."""
     mime = _guess_mime(path, raw=raw)
     if mime not in _accepted_mimes():
         if (transcoded := _transcode_to_png(raw)) is None:

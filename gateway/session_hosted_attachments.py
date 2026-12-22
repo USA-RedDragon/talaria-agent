@@ -214,12 +214,12 @@ def _attested_inputs(attachments, digests):
     """
     from gateway.hosted_room_driver import validate_bound_task_manifest
     from gateway.hosted_room_attachments import _SHA256_RE
-    from gateway.session_ingress_media import _ATTACHMENT_MIMES, _media_root
+    from gateway.session_ingress_media import _ATTACHMENT_MIMES, committed_native_inputs_root
     manifest = validate_bound_task_manifest(attachments)
     if (not isinstance(digests, list) or len(digests) != len(manifest)
             or any(not isinstance(d, str) or _SHA256_RE.fullmatch(d) is None for d in digests)):
         raise AuthorityRefusal('permission_denied')
-    root = _media_root()
+    root = committed_native_inputs_root()
     inputs = []
     for item, digest in zip(manifest, digests):
         name = digest + Path(item['name']).suffix if item['mime'] in _ATTACHMENT_MIMES else item['name']
@@ -251,7 +251,49 @@ def attested_submission_payload(prompt, attachments, digests):
     return {'text': text, **({'attachments_v1': {'media': media, 'media_types': media_types}} if media else {})}
 
 
-def verify_attested_documents(attachments, digests):
+def match_hosted_submission(prompt, expected, committed):
+    """Check exact payload identity, allowing only the known layout alias of an attested blob.
+
+    User-authored prompt text is compared literally. Only the appended authorized
+    document suffix and explicit media references are eligible aliases.
+    Returns the committed document paths for subsequent integrity checks.
+    """
+    from gateway.session_ingress_media import same_native_media_path
+
+    expected_media = expected.get('attachments_v1', {}).get('media', [])
+    committed_media = committed.get('attachments_v1', {}).get('media', [])
+    expanded = dict(committed)
+    if len(expected_media) != len(committed_media):
+        raise ValueError('input changed')
+    if expected_media:
+        normalized = []
+        for want, saved in zip(expected_media, committed_media):
+            if not same_native_media_path(want['path'], saved['path']):
+                raise ValueError('input changed')
+            normalized.append({**saved, 'path': want['path']})
+        expanded['attachments_v1'] = {**committed['attachments_v1'], 'media': normalized}
+
+    expected_text = expected['text']
+    text = expanded['text']
+    if not text.startswith(prompt):
+        raise ValueError('input changed')
+    wanted = expected_text[len(prompt):].split(HOSTED_DOCUMENT_LINE)
+    saved = text[len(prompt):].split(HOSTED_DOCUMENT_LINE)
+    if len(wanted) != len(saved) or wanted[0] != saved[0]:
+        raise ValueError('input changed')
+    paths = []
+    for want, actual in zip(wanted[1:], saved[1:]):
+        if (not actual.endswith('\n') or '\n' in actual[:-1] or '\r' in actual
+                or not same_native_media_path(want[:-1], actual[:-1])):
+            raise ValueError('input changed')
+        paths.append(actual[:-1])
+    expanded['text'] = expected_text
+    if expanded != expected:
+        raise ValueError('input changed')
+    return paths
+
+
+def verify_attested_documents(attachments, digests, *, prompt=None, committed=None):
     """Refuse ``storage_unavailable`` unless every retained document at the destination
     still hashes to its source-attested digest.
 
@@ -263,5 +305,10 @@ def verify_attested_documents(attachments, digests):
     if not attachments:
         return
     from gateway.session_ingress_media import _ATTACHMENT_MIMES, restore_native_media
-    restore_native_media([reference for item, reference in _attested_inputs(attachments, digests)
-                          if item['mime'] not in _ATTACHMENT_MIMES])
+    documents = [reference for item, reference in _attested_inputs(attachments, digests)
+                 if item['mime'] not in _ATTACHMENT_MIMES]
+    if committed is not None:
+        expected = attested_submission_payload(prompt, attachments, digests)
+        paths = match_hosted_submission(prompt, expected, committed)
+        documents = [{**ref, 'path': path} for ref, path in zip(documents, paths, strict=True)]
+    restore_native_media(documents)

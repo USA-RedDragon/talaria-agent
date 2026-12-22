@@ -14,6 +14,25 @@ def _image():
 
 
 @pytest.mark.asyncio
+async def test_api_image_capture_runs_off_owner_loop(api, owner, monkeypatch):
+    import threading
+    from gateway import session_api_media
+    from gateway.session_api_turn import admit_api_turn_async
+
+    owner_thread = threading.get_ident()
+    capture = session_api_media.commit_api_images
+    threads = []
+
+    def record_capture(content):
+        threads.append(threading.get_ident())
+        return capture(content)
+
+    monkeypatch.setattr(session_api_media, 'commit_api_images', record_capture)
+    await admit_api_turn_async(api, session_id='image', request_id='async', user_message=_image(), conversation_history=[])
+    assert threads and owner_thread not in threads
+
+
+@pytest.mark.asyncio
 async def test_api_image_survives_a_sweep_before_its_admission_commits(api, owner, monkeypatch):
     from tests.fixtures.storage_holder import admission_store_operation
     from gateway.session_api_turn import admit_api_turn, admit_api_turn_async

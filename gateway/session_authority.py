@@ -974,7 +974,7 @@ class SessionAuthority:
             # Deletion can retire this session while the caller waits on its writer.
             self.authorize(actor, request.ref, 'session:submit')
             from gateway.session_ingress_media import capture_lease
-            with capture_lease():  # captured bytes are held from capture until commit or refusal
+            with capture_lease(self):  # captured bytes are held from capture until commit or refusal
                 return await self._submit(actor, request, queue_only=queue_while_restarting is True,
                                           _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
                                           api_target=api_target, hosted=hosted)
@@ -988,7 +988,7 @@ class SessionAuthority:
                 'clarify_batch', 'client'}
                 or not isinstance(request.payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
-        from gateway.session_ingress_media import admit_attachments
+        from gateway.session_ingress_media import admit_attachments, run_capture_off_loop
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
@@ -1001,8 +1001,10 @@ class SessionAuthority:
             return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
                                                        request_id=request.request_id))
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
-                   **admit_display(request.payload), **admit_cli_turn(request.payload),
-                   **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+                   **admit_display(request.payload), **admit_cli_turn(request.payload)}
+        if (attachments := request.payload.get('attachments')) is not None:
+            from copy import deepcopy
+            payload.update(await run_capture_off_loop(admit_attachments, deepcopy(attachments), admitted=admitted))
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source

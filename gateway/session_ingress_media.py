@@ -1,4 +1,4 @@
-"""Immutable local-media references for owner-only native admission.
+"""Immutable blob references and private path projections for owner-only native admission.
 
 The existing managed document cache supplies profile routing, delivery eligibility
 and upload limits. Its flat age-based cleanup skips this retained subdirectory:
@@ -11,6 +11,7 @@ from contextvars import ContextVar
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -18,16 +19,21 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from blob_storage import Filesystem, storage_for_home
+from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from hermes_dir_acl import make_user_dir
 
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
+from session_rules.media import HOSTED_DOCUMENT_LINE as HOSTED_DOCUMENT_LINE
 from utils import fsync_directory
 
 logger = logging.getLogger(__name__)
 
 _API_IMAGE_NAME = re.compile(r'api_[0-9a-f]{32}\.(png|jpg|gif|webp)')
 _SHA256_NAME = re.compile(r'[0-9a-f]{64}')
+_NATIVE_PREFIX = 'cache/documents/native-inputs/'
+_LEGACY_NATIVE_PREFIX = 'document_cache/native-inputs/'
 
 
 # Retained paths a capture published or reused whose admission has not committed or been refused
@@ -35,11 +41,18 @@ _SHA256_NAME = re.compile(r'[0-9a-f]{64}')
 # orders a capture's lease-then-publish against a release's lease-check-then-unlink, per path.
 _leases = Counter()
 _lease_lock = threading.Lock()
+# Blocking I/O is ordered per path, never under the lease-state mutex that the
+# event loop may need when ending an admission scope.
+_path_locks = tuple(threading.Lock() for _ in range(128))
 _lease_scope = ContextVar('native_media_lease_scope', default=None)
 # One set per running release: the paths a capture published, reused or ended a lease on since that
 # release began. Its held set is read in a write that ends before its unlinks, so an admission
 # committed in between is only seen through its lease.
 _releases = {}
+
+def _path_lock(path):
+    # A migrated legacy spelling and the canonical path may refer to the same key.
+    return _path_locks[hash((path.parent.name, path.name)) % len(_path_locks)]
 
 
 def _touch(path):
@@ -110,6 +123,33 @@ async def release_abandoned_capture(scope):
         await asyncio.to_thread(release_unheld_media, authority_persistence(scope.authority), references)
 
 
+async def run_capture_off_loop(fn, *args, **kwargs):
+    """Keep the worker's completion observable when an admission waiter is cancelled."""
+    import asyncio
+    from gateway.session_runtime_workers import track_mutation
+
+    scope = _lease_scope.get()
+    work = asyncio.to_thread(fn, *args, **kwargs)
+    authority = scope.authority if scope is not None else None
+    capture = track_mutation(authority, work) if authority is not None else asyncio.create_task(work)
+    try:
+        return await asyncio.shield(capture)
+    except asyncio.CancelledError:
+        if authority is not None:
+            scope.abandoned = True
+
+            def finished(done):
+                if not done.cancelled():
+                    done.exception()
+                track_mutation(authority, release_abandoned_capture(scope))
+
+            capture.add_done_callback(finished)
+        raise
+    except BaseException:
+        await abandon_capture(scope)
+        raise
+
+
 def native_inputs_store():
     """The store's path as the profile names it, unresolved. The one value ``make_user_dir`` gets:
     ``resolve()`` erases a link planted below the Hermes home (``cache/documents`` -> elsewhere),
@@ -125,6 +165,112 @@ def native_inputs_root():
 
 
 _media_root = native_inputs_root
+
+
+def _blob_location():
+    """Return the backend, logical local root, and its prefix in the backend.
+
+    Default filesystem mode keeps the historic user-supplied cache redirect, without
+    granting ACLs through it. Remote stores do not honor redirects: the logical root
+    must stay below the profile, both for key derivation and for materialization.
+    """
+    home = get_hermes_home().resolve()
+    assert_named_profile_home_live(get_hermes_home())
+    backend = storage_for_home(home)
+    configured = native_inputs_store()
+    root = configured.resolve()
+    if isinstance(backend, Filesystem):
+        try:
+            prefix = configured.relative_to(get_hermes_home()).as_posix()
+        except ValueError:
+            # The explicit cache directory override is a supported local path.
+            return Filesystem(root), root, ''
+        if home / prefix != root:
+            return Filesystem(root), root, ''
+    else:
+        prefix = configured.relative_to(get_hermes_home()).as_posix()
+        if (home / prefix != root or prefix + '/' not in {_NATIVE_PREFIX, _LEGACY_NATIVE_PREFIX}
+                or (home / _NATIVE_PREFIX).resolve() != home / _NATIVE_PREFIX):
+            raise ValueError('redirected native input root')
+        root, prefix = home / _NATIVE_PREFIX, _NATIVE_PREFIX.rstrip('/')
+    return backend, root, prefix + '/'
+
+
+def _legacy_root(root):
+    return root.parents[2] / _LEGACY_NATIVE_PREFIX
+
+
+def _path_spellings(path, backend, root):
+    if not isinstance(backend, Filesystem) and path.parent.parent in (root, _legacy_root(root)):
+        return (str(root / path.parent.name / path.name),
+                str(_legacy_root(root) / path.parent.name / path.name))
+    return (str(path),)
+
+
+def committed_native_inputs_root():
+    """The logical root for new committed references, independent of cache eviction."""
+    return _blob_location()[1]
+
+
+def same_native_media_path(left, right):
+    """Compare only admissible native paths, accounting for the legacy S3 spelling."""
+    if left == right:  # The expected path was built from the authenticated manifest.
+        return True
+    backend, root, prefix = _blob_location()
+    left, right = Path(left), Path(right)
+    return (_blob_key(left, left.parent.name, backend, root, prefix)
+            == _blob_key(right, right.parent.name, backend, root, prefix))
+
+
+def native_media_size(path):
+    """Size lookup for a previously matched prompt-document path."""
+    backend, root, prefix = _blob_location()
+    path = Path(path)
+    return backend.stat(_blob_key(path, path.parent.name, backend, root, prefix)).size
+
+
+def legacy_native_references(references):
+    """Legacy spelling of an already validated canonical batch, for exact API retries."""
+    if not references:
+        return None
+    backend, root, prefix = _blob_location()
+    if isinstance(backend, Filesystem):
+        return None
+    result = []
+    for reference in references:
+        path = Path(reference['path'])
+        _blob_key(path, reference['sha256'], backend, root, prefix)
+        result.append({**reference, 'path': str(_legacy_root(root) / path.parent.name / path.name)})
+    return result
+
+
+
+def _blob_key(path, digest, backend, root, prefix):
+    roots = (root,) if isinstance(backend, Filesystem) else (root, _legacy_root(root))
+    if (path.parent.parent not in roots or path.parent.name != digest
+            or not _SHA256_NAME.fullmatch(digest) or path.resolve() != path):
+        raise ValueError('foreign or aliased media reference')
+    return f'{prefix}{digest}/{path.name}'
+
+
+def _checked_blob(backend, key, digest, expected_size, output=None):
+    """Check and optionally copy the same stream, bounding even malformed objects."""
+    if type(expected_size) is not int or expected_size < 0:
+        raise ValueError('invalid media size')
+    actual = hashlib.sha256()
+    size = 0
+    with backend.get(key) as source:
+        while chunk := source.read(min(1024 * 1024, expected_size - size + 1)):
+            size += len(chunk)
+            if size > expected_size:
+                raise ValueError('changed media size')
+            actual.update(chunk)
+            if output is not None:
+                output.write(chunk)
+    if size != expected_size:
+        raise ValueError('changed media size')
+    if actual.hexdigest() != digest:
+        raise ValueError('changed media bytes')
 
 
 # Public ``prompt.submit`` attachments: a local client stages image bytes in the
@@ -161,15 +307,34 @@ def admit_attachments(attachments, *, admitted=None):
                    or not isinstance(item['path'], str) or item['mime'] not in _ATTACHMENT_MIMES
                    for item in attachments)):
         raise AuthorityRefusal('invalid_params')
-    from gateway.platforms.base import get_image_cache_dir
+    from gateway.platforms.base import get_image_cache_dir, get_inbound_media_max_bytes
+    from hermes_cli.attachment_blobs import attachment_blob_key, materialize_attachment
+
     staging = get_image_cache_dir().resolve()
+    home = get_hermes_home().resolve()
+    allowed = ('cache/images', 'image_cache')
     paths = [Path(item['path']) for item in attachments]
-    if any(not path.is_absolute() or path.resolve().parent != staging for path in paths):
-        raise AuthorityRefusal('invalid_params')
+    for path in paths:
+        if not path.is_absolute():
+            raise AuthorityRefusal('invalid_params')
+        resolved = path.resolve()
+        if resolved.parent == staging:
+            continue  # existing local staging contract, including configured cache roots
+        if resolved != path or not attachment_blob_key(home, path, allowed_dirs=allowed):
+            raise AuthorityRefusal('invalid_params')
     mimes = [item['mime'] for item in attachments]
     row = admitted() if admitted is not None else None
     committed = row['payload'].get('attachments_v1') if row is not None else None
     try:
+        # The public attachment path already passed the owner-local staging fence.
+        # Only app-generated names may hydrate; unrelated paths never probe blob storage.
+        for path in paths:
+            if not path.exists() and not path.is_symlink():
+                try:
+                    materialize_attachment(home, path, allowed_dirs=allowed,
+                                           max_bytes=max(0, get_inbound_media_max_bytes()) or None)
+                except FileNotFoundError:
+                    pass  # lost-ACK retry still reconciles against committed bytes
         hashes = _attachment_hashes(paths)
     except (OSError, ValueError) as exc:
         raise AuthorityRefusal('invalid_params') from exc
@@ -191,7 +356,7 @@ def admit_attachments(attachments, *, admitted=None):
         if row['status'] != 'terminal':
             restore_native_media(committed['media'])
         return {'attachments_v1': committed}
-    return {'attachments_v1': {'media': capture_native_media(paths), 'media_types': mimes}}
+    return {'attachments_v1': {'media': capture_native_media(paths, single_link=True), 'media_types': mimes}}
 
 
 def ingress_fingerprint(payload, raw=None):
@@ -289,18 +454,12 @@ def _attachment_hashes(paths):
     for path in paths:
         try:
             # Staging must not provide a second name for a file outside it.
-            if path.lstat().st_nlink != 1:
-                raise AuthorityRefusal('invalid_params')
-            hashes.append(_sha256(path))
+            with _open_regular(path, single_link=True) as source:
+                hashes.append(hashlib.file_digest(source, 'sha256').hexdigest())
         except FileNotFoundError:
             # One pruned file cannot skip validation of the remaining batch.
             hashes.append(None)
     return hashes
-
-
-def _sha256(path):
-    with _open_regular(path) as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
 def restore_attachments(payload):
@@ -311,18 +470,19 @@ def restore_attachments(payload):
     return {'media_urls': restore_native_media(data['media']), 'media_types': list(data['media_types'])}
 
 
-def _open_regular(path):
+def _open_regular(path, *, single_link=False):
     if not path.is_absolute() or path.is_symlink():
         raise ValueError('native media must be a local regular file')
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0))
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or (single_link and info.st_nlink != 1):
         os.close(fd)
         raise ValueError('native media must be a regular file')
     return os.fdopen(fd, 'rb')
 
 
-def capture_native_media(paths):
-    from gateway.platforms.base import get_inbound_media_max_bytes, validate_inbound_media_size
+def capture_native_media(paths, *, single_link=False):
+    from gateway.platforms.base import get_inbound_media_max_bytes
     references = []
     limit = max(0, get_inbound_media_max_bytes())
     # ``gateway.max_inbound_media_bytes`` bounds the whole admission, not each file: with
@@ -332,46 +492,77 @@ def capture_native_media(paths):
     # can be reused by another capture before either admission is committed.
     staged = []
     try:
+        if not paths:
+            return references
+        try:
+            backend, root, prefix = _blob_location()
+        except ValueError as exc:
+            raise AuthorityRefusal('invalid_params') from exc
         for value in paths:
-            _capture_file(Path(value), limit, total, references, staged)
+            _capture_file(Path(value), limit, total, references, staged, root, single_link)
             total = sum(reference['size'] for reference in references)
-        for temporary, reference in zip(staged, references):
+        if not references:
+            return references
+        keys = [_blob_key(Path(ref['path']), ref['sha256'], backend, root, prefix) for ref in references]
+        for reference, key in zip(references, keys):
+            # Detect a pre-existing damaged byte stream before publishing any batch member.
+            try:
+                if backend.exists(key):
+                    _checked_blob(backend, key, reference['sha256'], reference['size'])
+            except (OSError, ValueError) as exc:
+                raise AuthorityRefusal('storage_unavailable') from exc
+        for temporary, reference, key in zip(staged, references, keys):
             target = Path(reference['path'])
-            root = target.parent.parent
-            if target.parent.resolve() != target.parent:
-                raise AuthorityRefusal('invalid_params')
-            make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, exist_ok=True)
-            with _lease_lock:
-                scope = _lease_scope.get()
-                if scope is not None:
-                    scope.append(str(target))
-                    _leases[str(target)] += 1
-                _touch(str(target))
-                if target.exists() or target.is_symlink():
-                    restore_native_media([reference])
-                    os.utime(target)  # a fresh capture restarts the retention age (sweep_settled_media)
+            local = backend.local_path(key)
+            if local is not None and local.resolve() == target:
+                make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, parents=True, exist_ok=True)
+            with _path_lock(target):
+                with _lease_lock:
+                    scope = _lease_scope.get()
+                    if scope is not None:
+                        scope.append(str(target))
+                        _leases[str(target)] += 1
+                    _touch(str(target))
+                home = get_hermes_home()
+                assert_named_profile_home_live(home)
+                content_type = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+                try:
+                    with _open_regular(temporary) as source:
+                        backend.put(key, source, content_type=content_type, if_absent=True)
+                except FileExistsError:
+                    try:
+                        _checked_blob(backend, key, reference['sha256'], reference['size'])
+                    except (OSError, ValueError) as exc:
+                        raise AuthorityRefusal('storage_unavailable') from exc
+                    if local is not None and local.resolve() == target:
+                        os.utime(target, follow_symlinks=False)
+                    else:
+                        # Preserve retention age on remote recapture too, without changing bytes.
+                        with _open_regular(temporary) as source:
+                            backend.put(key, source, content_type=content_type)
                 else:
-                    os.replace(temporary, target)
-            for directory in (target.parent, root, root.parent, root.parent.parent, root.parent.parent.parent):
-                fsync_directory(directory)
+                    try:
+                        assert_named_profile_home_live(home)
+                    except FileNotFoundError:
+                        backend.delete(key)
+                        raise
+            if local is not None and local.resolve() == target:
+                for directory in (target.parent, root, root.parent, root.parent.parent, root.parent.parent.parent):
+                    fsync_directory(directory)
     finally:
         for temporary in staged:
             temporary.unlink(missing_ok=True)
     return references
 
 
-def _capture_file(path, limit, total, references, staged):
+def _capture_file(path, limit, total, references, staged, root, single_link):
     from gateway.platforms.base import validate_inbound_media_size
     try:
-        source = _open_regular(path)
+        source = _open_regular(path, single_link=single_link)
     except (OSError, ValueError) as exc:
         raise AuthorityRefusal('invalid_params') from exc
     with source:
-        root = _media_root()
-        if root.resolve() != root:
-            raise AuthorityRefusal('invalid_params')
-        make_user_dir(native_inputs_store(), mode=0o700, parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix='.capture-', dir=root)
+        fd, name = tempfile.mkstemp(prefix='hermes-native-capture-')
         temporary = Path(name)
         staged.append(temporary)
         with os.fdopen(fd, 'wb') as output:
@@ -384,14 +575,11 @@ def _capture_file(path, limit, total, references, staged):
                     raise AuthorityRefusal('invalid_params') from exc
                 digest.update(chunk)
                 output.write(chunk)
-            output.flush()
-            os.fsync(output.fileno())
+
         target = root / digest.hexdigest() / path.name
         if target.parent.resolve() != target.parent:
             raise AuthorityRefusal('invalid_params')
         reference = {'path': str(target), 'sha256': digest.hexdigest(), 'size': size}
-        if target.exists() or target.is_symlink():
-            restore_native_media([reference])
         references.append(reference)
 
 
@@ -404,29 +592,14 @@ def validate_media_batch_size(sizes):
         raise AuthorityRefusal('invalid_params') from exc
 
 
-# A hosted room's non-image document is retained under ``native-inputs/<sha256>/<name>`` like any
-# other input, but rides in the committed prompt as a path line (``session_hosted_attachments``),
-# not as a structured reference. Same literal the hosted payload builders append.
-HOSTED_DOCUMENT_LINE = '\n[Shared attachment] file: '
-_HOSTED_DOCUMENT_RE = re.compile(re.escape(HOSTED_DOCUMENT_LINE) + r'([^\n]+)\n')
-
-
 def hosted_document_references(request_id, payload):
     """Retained document references a hosted admission's prompt names (``[]`` for other rows).
 
     Only content-addressed names under this profile's retained root count, and never an API
     image name: those are held by ``api_turn_v1`` in every status, so a member's prompt text
     can name one without gaining deletion authority over it."""
-    if not str(request_id).startswith('hosted:') or not isinstance(payload.get('text'), str):
-        return []
-    root = _media_root()
-    references = []
-    for value in _HOSTED_DOCUMENT_RE.findall(payload['text']):
-        path = Path(value)
-        if (path.is_absolute() and path.parent.parent == root and _SHA256_NAME.fullmatch(path.parent.name)
-                and not _API_IMAGE_NAME.fullmatch(path.name)):
-            references.append({'path': value, 'sha256': path.parent.name})
-    return references
+    from session_rules.media import hosted_document_references as references
+    return references(request_id, payload, _media_root())
 
 
 def admission_media_references(payload):
@@ -502,12 +675,14 @@ def sweep_settled_media(store, *, now=None):
     _last_sweep[key] = now
     cutoff = now - MEDIA_CACHE_MAX_AGE_HOURS * 3600
     stale = {}
+    backend, root, prefix = _blob_location()
     for media in store.admissions.settled_media():
         for reference in media:
             try:
-                if Path(reference['path']).stat(follow_symlinks=False).st_mtime < cutoff:
+                blob_key = _blob_key(Path(reference['path']), reference['sha256'], backend, root, prefix)
+                if backend.stat(blob_key).mtime < cutoff:
                     stale[reference['path']] = reference
-            except OSError:
+            except (OSError, ValueError):
                 continue
     return release_unheld_media(store, list(stale.values()), retain_history=False) if stale else 0
 
@@ -528,24 +703,54 @@ def collect_unheld_api_images(store):
         logger.warning(
             'Skipped retained API image collection: %s is not the active profile store', store_location(store.scope))
         return 0
-    root = _media_root()
     try:
-        return release_unheld_media(store, [
-            {'path': str(path), 'sha256': path.parent.name} for path in (root.glob('*/api_*') if root.is_dir() else ())
-            if _API_IMAGE_NAME.fullmatch(path.name) and path.name[4:36] == path.parent.name[:32]])
-    except (sqlite3.DatabaseError, *STORE_FAILURES):
+        backend, root, prefix = _blob_location()
+        cursor = None
+        candidates = []
+        while True:
+            page = backend.list(prefix, cursor=cursor)
+            for item in page.items:
+                path = root / item.key.removeprefix(prefix)
+                digest = path.parent.name
+                if (path.parent.parent == root and _SHA256_NAME.fullmatch(digest)
+                        and _API_IMAGE_NAME.fullmatch(path.name) and path.name[4:36] == digest[:32]):
+                    candidates.append({'path': str(path), 'sha256': digest})
+            cursor = page.cursor
+            if cursor is None:
+                break
+        return release_unheld_media(store, candidates)
+    except (sqlite3.DatabaseError, OSError, ValueError, *STORE_FAILURES):
         # Callers run after a committed delete or during startup recovery: neither may fail on it.
         # ``DatabaseError`` also covers a corrupt store, not only ``OperationalError`` (locked, limits).
         logger.exception('API image collection failed; files stay for the next sweep')
         return 0
 
 
-def _collectable(references, root):
-    return [reference for reference in references if Path(reference['path']).parent.parent == root
-            and Path(reference['path']).parent.name == reference['sha256'] and Path(reference['path']).exists()]
+def _collectable(references, backend, root, prefix):
+    for reference in references:
+        try:
+            key = _blob_key(Path(reference['path']), reference['sha256'], backend, root, prefix)
+            # Physical absence matters to local inode checks. For remote keys do
+            # not issue a network HEAD before the DB eliminates all held objects.
+            if not isinstance(backend, Filesystem) or backend.exists(key):
+                yield reference
+        except (OSError, ValueError):
+            continue
 
 
-def _unlink_unheld(references, held, identities, touched):
+def missing_native_references(references):
+    """Indices of verified-absent keys; I/O failures leave retirement records retryable."""
+    backend, root, prefix = _blob_location()
+    for index, reference in enumerate(references):
+        try:
+            key = _blob_key(Path(reference['path']), reference['sha256'], backend, root, prefix)
+            if not backend.exists(key):
+                yield index
+        except (OSError, ValueError):
+            continue
+
+
+def _unlink_unheld(references, held, identities, touched, backend, root, prefix):
     """Unlink each reference outside *held* that no capture lease, *touched* path or held file
     identity keeps; the count."""
     released = 0
@@ -554,12 +759,23 @@ def _unlink_unheld(references, held, identities, touched):
         if reference['path'] in held:
             continue
         try:
-            with _lease_lock:
-                if (reference['path'] in _leases or reference['path'] in touched
-                        or path.parent.resolve() != path.parent
-                        or _file_identity(path) in identities):
+            with _path_lock(path):
+                with _lease_lock:
+                    if any(alias in _leases or alias in touched for alias in _path_spellings(path, backend, root)):
+                        continue
+                key = _blob_key(path, reference['sha256'], backend, root, prefix)
+                local = backend.local_path(key)
+                if local is not None and _file_identity(local) in identities:
                     continue
-                path.unlink()
+                if local is None or local != path:
+                    if not backend.exists(key):
+                        continue  # already gone, including another spelling in the same batch
+                    # Keep the object retryable if local projection eviction fails.
+                    mirror = Filesystem(get_hermes_home().resolve())
+                    for prefix_ in (_NATIVE_PREFIX, _LEGACY_NATIVE_PREFIX):
+                        relative = f"{prefix_}{path.parent.name}/{path.name}"
+                        mirror.delete(relative)
+                backend.delete(key)
             released += 1
             path.parent.rmdir()
         except (OSError, ValueError):
@@ -577,24 +793,44 @@ def release_unheld_media(store, references, *, retain_history=True):
     interface handle: the held set is computed under its writer and the unlinks follow its commit,
     skipping every path a capture published, reused or ended a lease on since the release began: an
     admission that committed after the held set was read held such a lease until its commit."""
-    root = _media_root()
-    references = _collectable(references or (), root)
     if not references:
+        return 0
+    backend, root, prefix = _blob_location()
+    # A storage handle from another profile cannot prove that active-profile
+    # remote bytes are unheld. Default filesystem preserves its legacy scope.
+    if not isinstance(backend, Filesystem) and store.scope.profile_dir != get_hermes_home().resolve():
         return 0
     touched = set()
     with _lease_lock:
         _releases[id(touched)] = touched
     try:
+        references = list(_collectable(references, backend, root, prefix))
+        if not references:
+            return 0
         last_id = 0
         if retain_history:
             last_id, seen = store.admissions.history_mentions(references)
+            if not isinstance(backend, Filesystem):
+                # The ledger projects one spelling per digest/name match. A transcript
+                # holding either path protects the single authoritative object key.
+                seen = {alias for value in seen for alias in _path_spellings(Path(value), backend, root)}
             references = [reference for reference in references if reference['path'] not in seen]
             if not references:
                 return 0
         found = store.admissions.unheld_media(references, after_id=last_id, retain_history=retain_history,
                                               media_root=str(root))
-        identities = _held_file_identities(found.held, root)
-        return 0 if identities is None else _unlink_unheld(found.candidates, found.held, identities, touched)
+        # Remote object keys have no aliases; retain conservative inode checks
+        # in default filesystem mode, including its explicit legacy redirect.
+        if isinstance(backend, Filesystem):
+            identities = _held_file_identities(found.held, root)
+            held = found.held
+        else:
+            identities = set()
+            held = set(found.held)
+            for value in found.held:
+                held.update(_path_spellings(Path(value), backend, root))
+        return 0 if identities is None else _unlink_unheld(
+            found.candidates, held, identities, touched, backend, root, prefix)
     finally:
         with _lease_lock:
             del _releases[id(touched)]
@@ -603,22 +839,50 @@ def release_unheld_media(store, references, *, retain_history=True):
 def restore_native_media(references):
     if not references:
         return []
-    root = _media_root()
     paths = []
     try:
+        backend, root, prefix = _blob_location()
         for reference in references:
             if set(reference) != {'path', 'sha256', 'size'}:
                 raise ValueError('invalid media reference')
             path = Path(reference['path'])
-            if (path.parent.parent != root or path.resolve() != path
-                    or path.parent.name != reference['sha256']):
-                raise ValueError('foreign media reference')
-            with _open_regular(path) as source:
-                if os.fstat(source.fileno()).st_size != reference['size']:
-                    raise ValueError('changed media size')
-                if hashlib.file_digest(source, 'sha256').hexdigest() != reference['sha256']:
-                    raise ValueError('changed media bytes')
+            digest, size = reference['sha256'], reference['size']
+            key = _blob_key(path, digest, backend, root, prefix)
+            local = backend.local_path(key)
+            if local is not None and local.resolve() == path:
+                _checked_blob(backend, key, digest, size)
+            else:
+                # A local copy is not proof of object existence or integrity. Check the
+                # actual stream before exposing any copy, under the original logical path.
+                with _path_lock(path), tempfile.TemporaryFile() as snapshot:
+                    _checked_blob(backend, key, digest, size, snapshot)
+                    home = get_hermes_home().resolve()
+                    assert_named_profile_home_live(get_hermes_home())
+                    mirror = Filesystem(home)
+                    mirror_key = path.relative_to(home).as_posix()
+                    snapshot.seek(0)
+                    try:
+                        mirror.put(mirror_key, snapshot, if_absent=True)
+                    except FileExistsError:
+                        _checked_blob(mirror, mirror_key, digest, size)
             paths.append(str(path))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
     return paths
+
+
+def read_native_media_bytes(path, *, size=None):
+    """Read the bounded, digest-verified snapshot directly for byte consumers, not a mirror."""
+    from io import BytesIO
+    from gateway.platforms.base import get_inbound_media_max_bytes
+    backend, root, prefix = _blob_location()
+    path = Path(path)
+    digest = path.parent.name
+    key = _blob_key(path, digest, backend, root, prefix)
+    size = backend.stat(key).size if size is None else size
+    limit = max(0, get_inbound_media_max_bytes())
+    if limit and size > limit:
+        raise ValueError('retained media exceeds current size limit')
+    output = BytesIO()
+    _checked_blob(backend, key, digest, size, output)
+    return output.getvalue()

@@ -196,18 +196,39 @@ def admit_api_steps(adapter, **kwargs):
     request_id = kwargs.get('request_id') or kwargs.get('active_run_id') or uuid.uuid4().hex
     if not isinstance(kwargs['user_message'], list):
         return (yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs))
+    from gateway.session_api import OffLoopIO
     from gateway.session_api_media import commit_api_images
-    from gateway.session_ingress_media import capture_lease, drop_capture_lease, release_unheld_media
+    from gateway.session_ingress_media import (
+        capture_lease, drop_capture_lease, legacy_native_references, release_unheld_media,
+    )
     # Content-addressed bytes another admission may name are held from capture until this one
     # commits or is refused: a concurrent release would otherwise unlink them in between.
-    with capture_lease():
-        payload['api_turn_v1']['media'] = commit_api_images(kwargs['user_message'])
+    with capture_lease() as scope:
+        def capture_inputs():
+            fresh = commit_api_images(kwargs['user_message'])
+            return fresh, legacy_native_references(fresh)
+
+        try:
+            fresh, legacy = yield OffLoopIO(capture_inputs)
+        except Exception:
+            from pathlib import Path
+            drop_capture_lease()
+            unpublished = [{'path': path, 'sha256': Path(path).parent.name} for path in set(scope.all_paths)]
+            if unpublished:
+                yield OffLoopIO(partial(release_unheld_media, store, unpublished))
+            raise
+        payload['api_turn_v1']['media'] = fresh
         # Retained bytes belong to an accepted admission. A refused request (or an exact retry of a
         # retired one, whose references were erased) owns nothing, so its bytes are collected unless
         # another admission holds them.
-        release = partial(release_unheld_media, store, payload['api_turn_v1']['media'])
+        release = OffLoopIO(partial(release_unheld_media, store, fresh))
         try:
-            admitted = yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs)
+            if legacy is not None:
+                saved = yield OffLoopIO(lambda: store.admissions.find(principal_id='api', session_id=sid, request_id=request_id))
+                if saved is not None and saved.payload.get('api_turn_v1', {}).get('media') == legacy:
+                    payload['api_turn_v1']['media'] = legacy
+            admitted = yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings,
+                                                     declared_key, kwargs, legacy_media=legacy)
         except Exception:
             drop_capture_lease()
             yield release
@@ -216,11 +237,23 @@ def admit_api_steps(adapter, **kwargs):
     return admitted
 
 
-def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs):
+def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs, *, legacy_media=None):
     from persistence.authority.admissions import ApiTargetClaim
     store = authority_persistence(authority)
-    row = store.admissions.retired_replay(epoch=authority.epoch, principal_id='api',
-        session_id=sid, request_id=request_id, payload=payload)
+    def retired_replay(input_payload):
+        return store.admissions.retired_replay(epoch=authority.epoch, principal_id='api',
+            session_id=sid, request_id=request_id, payload=input_payload)
+    try:
+        row = retired_replay(payload)
+    except AuthorityRefusal as exc:
+        if (exc.reason != 'admission_conflict' or legacy_media is None
+                or payload['api_turn_v1']['media'] == legacy_media):
+            raise
+        # A deleted old row remembers only the original full fingerprint. Try
+        # the one alternate layout, keeping every other authenticated field exact.
+        row = retired_replay({**payload, 'api_turn_v1': {**payload['api_turn_v1'], 'media': legacy_media}})
+        if row is None:
+            raise
     if row is not None:
         check_api_settings(adapter, settings)
         from gateway.session_contract import SessionRef
@@ -270,9 +303,28 @@ def recover_api_turns(adapter):
 
 def recover_authority_api_turns(adapter, authority):
     from gateway.session_ingress_media import collect_unheld_api_images
-    import logging
     store = authority_persistence(authority)
     collect_unheld_api_images(store)
+    _recover_api_admissions(authority, store)
+
+
+async def recover_api_turns_async(adapter):
+    from gateway.session_authorities import owner_scope, serving_authorities
+    for authority in serving_authorities(adapter.gateway_runner):
+        with owner_scope(authority):
+            await recover_authority_api_turns_async(adapter, authority)
+
+
+async def recover_authority_api_turns_async(adapter, authority):
+    from gateway.session_ingress_media import collect_unheld_api_images
+    store = authority_persistence(authority)
+    await asyncio.to_thread(collect_unheld_api_images, store)
+    # Scheduling a recovered admission must remain on the owning asyncio loop.
+    _recover_api_admissions(authority, store)
+
+
+def _recover_api_admissions(authority, store):
+    import logging
     from gateway.session_api_media import compact_settled_api_payloads
     compact_settled_api_payloads(store)
     targets = sorted(store.admissions.pending_targets(statuses=frozenset({'queued'}), principal_id='api'))

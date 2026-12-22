@@ -2,6 +2,8 @@
 import asyncio
 import hashlib
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
@@ -102,6 +104,15 @@ def _pin_api_identity(runner, source, *, transport_profile=None):
     return identity.transport_profile if identity is not None else None
 
 
+@dataclass(frozen=True)
+class OffLoopIO:
+    """An admission step that waits for storage I/O, not the ordered ledger writer."""
+    call: Callable
+
+    def __call__(self):
+        return self.call()
+
+
 def run_steps(steps):
     """Drive a write-step generator (see ``run_steps_off_loop``) inline: tests and sync callers."""
     result = error = None
@@ -131,7 +142,11 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
             except StopIteration as done:
                 return done.value
             try:
-                result, error = await tracked_write(authority, write, ordered=True), None
+                if isinstance(write, OffLoopIO):
+                    result = await asyncio.to_thread(write)
+                else:
+                    result = await tracked_write(authority, write, ordered=True)
+                error = None
             except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
                 result, error = None, exc
     async def serialized():

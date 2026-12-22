@@ -22,7 +22,6 @@ every later turn), missing files (the gateway's settled-media sweep collects the
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
 from pathlib import Path
@@ -76,18 +75,17 @@ def _retained_data_url(ref: str) -> Optional[str]:
     """Data URL for a retained local image this profile still holds unchanged, else ``None``."""
     if not ref:
         return None
-    from agent.image_routing import _file_to_data_url
-    from gateway.session_ingress_media import native_inputs_root
+    from agent.image_routing import _image_bytes_to_data_url, _image_read_allowed
+    from gateway.session_ingress_media import read_native_media_bytes
 
     path = Path(ref)
-    try:
-        if path.parent.parent != native_inputs_root() or path.is_symlink() or not path.is_file():
-            return None
-        if hashlib.sha256(path.read_bytes()).hexdigest() != path.parent.name:
-            return None
-    except OSError:
+    if not _image_read_allowed(path):
         return None
-    return _file_to_data_url(path)
+    try:
+        raw = read_native_media_bytes(path)
+    except (OSError, ValueError):
+        return None
+    return _image_bytes_to_data_url(path, raw)
 
 
 def replay_frontier(total: int, keep: int) -> int:
