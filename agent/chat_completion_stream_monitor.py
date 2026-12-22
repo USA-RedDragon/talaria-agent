@@ -260,12 +260,6 @@ class StreamingWaitMonitor:
             raise
 
     def _poll_until_done(self) -> None:
-        from agent.interrupt_control import interrupt_wakeup
-        with interrupt_wakeup(self.agent) as wake:
-            self._monitor_wake = wake
-            self._wait_for_stream(wake)
-
-    def _wait_for_stream(self, wake):
         _HEARTBEAT_INTERVAL = 30.0  # seconds between gateway activity touches
         self._mon = SimpleNamespace(
             last_heartbeat=time.time(), last_load_poll=0.0,
@@ -281,19 +275,7 @@ class StreamingWaitMonitor:
                      self._lifetime.cap, self.api_kwargs.get("model", "unknown"))
         from agent.turn_boundary_handoff import carrying_child
         while not self._call_done.is_set():
-            if wake is None or _is_local_base or sleep_watch or self._lifetime.cap:
-                self._call_done.wait(timeout=0.3)
-            else:
-                wake.clear()
-                if self._call_done.is_set():
-                    break
-                if not self.agent._interrupt_requested and not carrying_child(self.agent):
-                    now = time.time()
-                    delay = min(self._mon.last_heartbeat + _HEARTBEAT_INTERVAL - now,
-                                self.last_chunk_time['t'] + self._stream_stale_timeout - now)
-                    if self._mon.wait_notice_started_ts is not None:
-                        delay = min(delay, 0.3)
-                    wake.wait(max(0.3, delay))
+            self._call_done.wait(timeout=0.3)
             if (carrying_child(self.agent) and not self._call_done.is_set()
                     and self.result["response"] is None and self.result["error"] is None):
                 # Cancel the attempt without charging a restart to provider health.

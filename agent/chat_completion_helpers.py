@@ -3760,9 +3760,6 @@ class _StreamingCall(StreamingWaitMonitor):
             self._call()
         finally:
             self._call_done.set()
-            wake = getattr(self, '_monitor_wake', None)
-            if wake is not None:
-                wake.set()
 
     def _shutdown_stale_attempt_socket(self, response: Any) -> None:
         """Best-effort ``shutdown()`` on the killed attempt's socket (monitor thread).

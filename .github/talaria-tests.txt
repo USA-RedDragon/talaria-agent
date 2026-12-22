@@ -372,7 +372,6 @@ tests/gateway/test_feishu_approval_buttons.py
 tests/gateway/test_follow_profile_followups.py
 tests/gateway/test_gateway_command_line_matcher.py
 tests/gateway/test_gateway_inline_bootstrap_identity.py
-tests/gateway/test_gateway_lane_cpu.py
 tests/gateway/test_gateway_platform_event_hook.py
 tests/gateway/test_gateway_shutdown.py
 tests/gateway/test_gateway_silence_tokens.py

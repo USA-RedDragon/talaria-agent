@@ -150,8 +150,6 @@ class DurableTurnLease:
                 self.agent._interrupt_requested = True
                 self.agent._interrupt_message = message
                 self.agent._tool_interrupt_reason = _REASON_LEASE_LOST
-                from agent.interrupt_control import wake_interrupt_waiters
-                wake_interrupt_waiters(self.agent)
 
     def commit_liveness_abort(self, snapshot, message: str) -> bool:
         """Commit point for the watchdog's stall observation.
