@@ -230,10 +230,23 @@ async def arestore_local_session(authority, sid):
         return generation, item, local_route_proof(authority, item)
 
     before = authority.sessions.get(sid)
+    reads = authority.__dict__.setdefault('_local_restore_reads', {})
+    key = (asyncio.get_running_loop(), sid)
+
+    def forget(done):
+        if reads.get(key) is done:
+            del reads[key]
+        if not done.cancelled():
+            done.exception()
+
     while True:
         require_serving(authority)
         try:
-            generation, item, proof = await asyncio.to_thread(prepare)
+            read = reads.get(key)
+            if read is None or read.done():
+                read = reads[key] = asyncio.create_task(asyncio.to_thread(prepare))
+                read.add_done_callback(forget)
+            generation, item, proof = await asyncio.shield(read)
         except _CatchUpPending:
             if not await adopt_before_restore(authority, sid):
                 raise

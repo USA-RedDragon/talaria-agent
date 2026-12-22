@@ -617,7 +617,7 @@ class SessionAuthority:
         def prepare(transfer_ids):
             generation = store.sessions.read_generation()
             with store.messages.read_snapshot() as consistent:
-                row = store.sessions.get(sid)
+                row = store.sessions.get(sid, compact=True)
                 admissions = store.admissions.list(session_id=sid)
                 transfers = {aid: store.admissions.get(admission_id=aid) for aid in transfer_ids}
                 extra = read_extra() if row is not None and read_extra is not None else None

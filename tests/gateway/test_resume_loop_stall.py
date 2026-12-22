@@ -45,6 +45,48 @@ async def _local_session(tmp_path, monkeypatch):
     return authority, caps, ref, physical
 
 
+@pytest.mark.asyncio
+async def test_concurrent_restore_shares_validation_but_rechecks_after_a_commit(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    authority, _, ref, physical = await _local_session(tmp_path, monkeypatch)
+    calls = []
+    prepare = recovery.prepare_local_session
+    entered, release = threading.Event(), threading.Event()
+
+    def held(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        calls.append(1)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', held)
+    tasks = [asyncio.create_task(recovery.arestore_local_session(authority, ref.session_id)) for _ in range(18)]
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        tasks[0].cancel()
+        await asyncio.to_thread(authority.persistence.sessions.update_system_prompt, physical, 'new')
+    finally:
+        release.set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1:] == [ref] * 17
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
+    holder = raw_holder(authority.persistence)
+    flushes = []
+    monkeypatch.setattr(holder, 'flush_for_read', lambda: flushes.append(1))
+    async with authority._prepared_pending(ref, authority.sessions[ref.session_id]) as (current, _):
+        assert current
+        assert authority._handle(ref).execution_state == 'idle'
+    assert not flushes
+
+
 def _grow(db, physical, rows):
     batch = []
     for i in range(rows):

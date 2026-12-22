@@ -492,6 +492,7 @@ tests/gateway/test_resume_display_window.py
 tests/gateway/test_resume_inflight_reply.py
 tests/gateway/test_resume_inflight_turn.py
 tests/gateway/test_resume_latest_local_cli.py
+tests/gateway/test_resume_loop_stall.py
 tests/gateway/test_resume_tail_window.py
 tests/gateway/test_resume_omit_messages.py
 tests/gateway/test_resume_prompt_contract.py
