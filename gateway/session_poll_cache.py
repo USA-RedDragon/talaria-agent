@@ -3,6 +3,25 @@ import json
 import sys
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
+
+
+_snapshot = threading.local()
+
+
+@contextmanager
+def poll_snapshot(authority, generation):
+    previous = getattr(_snapshot, 'current', None)
+    _snapshot.current = (authority, generation)
+    try:
+        yield
+    finally:
+        _snapshot.current = previous
+
+
+def poll_generation(authority):
+    current = getattr(_snapshot, 'current', None)
+    return current[1] if current is not None and current[0] is authority else None
 
 
 class PollCache:
@@ -52,7 +71,9 @@ def cache_for(authority):
 
 def stored_value(authority, key, load):
     cache = cache_for(authority)
-    generation = authority.persistence.sessions.read_generation()
+    generation = poll_generation(authority)
+    if generation is None:
+        generation = authority.persistence.sessions.read_generation()
     value = cache.get(key, generation)
     if value is None:
         value = load()
