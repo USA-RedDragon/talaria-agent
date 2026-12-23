@@ -662,8 +662,18 @@ class AuthorityConnection:
         from gateway.session_local_inventory import snapshot_info
         if set(params) != {'session_id'}:
             raise AuthorityRefusal('invalid_params')
-        await self.authority.resolve(self.actor, ref)
-        return await snapshot_info(self.authority, ref, reuse=False)  # asked for: the inventory of now
+        authority = self.authority
+        live = getattr(authority, 'sessions', {}).get(ref.session_id)
+        if live is not None and live.source is not None:
+            generation = authority_persistence(authority).sessions.read_generation()
+            if live.info_generation == generation:
+                await authority.aauthorize(self.actor, ref, 'session:read')
+                return await snapshot_info(authority, ref)
+            await authority.resolve(self.actor, ref)
+            live.info_generation = generation
+        else:
+            await authority.resolve(self.actor, ref)
+        return await snapshot_info(authority, ref, reuse=False)
 
     async def list_sessions(self, ref, params):
         if 'session:read' not in self.actor.capabilities:

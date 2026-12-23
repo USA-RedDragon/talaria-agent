@@ -137,7 +137,7 @@ def _session_provider(view, config=None):
 #: for this long once built. The hub re-attaches every chat it watches one after the other when its socket
 #: moves to the gateway that took over (a ``session.resume`` each), and each resume built them all again: on a
 #: busy node that was most of each resume, the chats behind it waited (a streaming reply among them paused for
-#: seconds) and the API turns of that moment waited for the CPU. ``session.info`` builds them anew.
+#: seconds) and the API turns of that moment waited for the CPU. A cold ``session.info`` builds them anew.
 INVENTORY_REUSE_S = 10.0
 _REUSE_MAX = 512
 _reused: dict = {}
@@ -285,7 +285,7 @@ def reused_session_inventory(authority, policy, agent, cwd, *, reuse_s=None):
 
 async def snapshot_info(authority, ref, *, reuse=True, for_input=False):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop. *reuse*: the profile-wide
-    sections built moments ago stand (``reused_session_inventory``); ``session.info`` builds them anew."""
+    sections built moments ago stand (``reused_session_inventory``); a cold ``session.info`` builds them anew."""
     from gateway.session_authorities import require_serving
     from gateway.session_local import local_session_info
     from gateway.session_policy import policy_for_source

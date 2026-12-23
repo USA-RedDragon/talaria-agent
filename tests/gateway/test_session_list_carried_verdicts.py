@@ -23,7 +23,7 @@ def test_a_new_gateway_starts_with_the_verdicts_its_predecessor_judged(busy, mon
     monkeypatch.setattr(L, "_carried_path", lambda: tmp_path / "listing-verdicts.json")
     first = L.stored_picker_sessions(authority, peer, limit=200, picker=True)
     assert L.export_listing_memo([authority]) > 0
-    for key in ("_stored_listing_walks", "_stored_listing_reads", "_stored_listing_verdicts"):
+    for key in ("_stored_listing_walks", "_stored_listing_reads", "_stored_listing_verdicts", "_poll_cache"):
         authority.__dict__.pop(key, None)  # a fresh process: nothing in memory
     judged = []
     real = L._stored_closed

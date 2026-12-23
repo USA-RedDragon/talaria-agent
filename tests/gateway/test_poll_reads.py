@@ -40,3 +40,31 @@ async def test_tail_replays_without_reads_and_follows_append(tmp_path, monkeypat
     finally:
         await client.close()
         store.close_all_db_handles()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['info', 'stored', 'live'])
+async def test_poll_uses_generation_and_rechecks_title(tmp_path, monkeypatch, kind):
+    store, client = await _native(tmp_path, monkeypatch, 3)
+    try:
+        await rpc(client, 'session.resume')
+        sid = 'chat0001' if kind == 'stored' else 'chat0000'
+
+        async def read():
+            if kind == 'info':
+                return await rpc(client, 'session.info', sid)
+            page = await rpc(client, 'session.list', None, scope=kind, limit=20000, picker=True)
+            return next(row for row in page['sessions'] if row['session_id'] == sid)
+
+        first = await read()
+        with monkeypatch.context() as mp, _statements(mp) as queries:
+            assert await read() == first
+        assert not queries
+        store.persistence.sessions.set_title(sid, 'renamed')
+        assert (await read())['title'] == 'renamed'
+        if kind == 'stored':
+            await rpc(client, 'session.resume', sid)
+            page = await rpc(client, 'session.list', None, scope=kind, limit=20000, picker=True)
+            assert all(row['session_id'] != sid for row in page['sessions'])
+    finally:
+        await client.close()
+        store.close_all_db_handles()

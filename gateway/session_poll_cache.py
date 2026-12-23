@@ -8,6 +8,7 @@ from collections import OrderedDict
 class PollCache:
     def __init__(self):
         self.lock = threading.Lock()
+        self.listing_lock = threading.Lock()
         self.entries = OrderedDict()
         self.size = 0
 
@@ -32,4 +33,15 @@ class PollCache:
 
 
 def cache_for(authority):
-    return authority.__dict__.setdefault('_poll_cache', PollCache())
+    return getattr(authority, '_poll_cache', None) or authority.__dict__.setdefault('_poll_cache', PollCache())
+
+
+def stored_value(authority, key, load):
+    cache = cache_for(authority)
+    generation = authority.persistence.sessions.read_generation()
+    value = cache.get(key, generation)
+    if value is None:
+        value = load()
+        if value is not None:
+            cache.put(key, generation, value)
+    return value

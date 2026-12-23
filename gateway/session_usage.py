@@ -232,8 +232,13 @@ def snapshot_usage(authority, ref, agent) -> dict | None:
         result["compression_count"] = carried_compression_count(authority.sessions.get(ref.session_id), agent)
         return tui_usage(result)
     from gateway.session_persistence import authority_persistence
-    row = authority_persistence(authority).sessions.get(ref.session_id)
-    return tui_usage(_stored_stats(row.as_session_row())) if row else None
+    from gateway.session_poll_cache import stored_value
+
+    def read():
+        row = authority_persistence(authority).sessions.get(ref.session_id, compact=True)
+        return tui_usage(_stored_stats(row.as_session_row())) if row else None
+
+    return stored_value(authority, ('usage', ref.session_id), read)
 
 
 async def account_usage(connection, ref, params):

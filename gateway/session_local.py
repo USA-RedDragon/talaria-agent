@@ -439,7 +439,9 @@ def _agentless_model(authority, session_id, policy):
     """The model of a session with no built agent: one swapped mid-turn whose commit still waits for the turn
     boundary, else what its policy says it will run."""
     from gateway.session_live_switch import live_applied_model
-    return live_applied_model(authority, session_id) or _lazy_model(authority, policy)
+    from gateway.session_poll_cache import stored_value
+    applied = stored_value(authority, ('applied', session_id), lambda: [live_applied_model(authority, session_id)])
+    return applied[0] or _lazy_model(authority, policy)
 
 
 def _lazy_model(authority, policy):
@@ -584,12 +586,23 @@ def _classic_cli_fields(authority, ref, live, agent, policy):
     agent. ``archived`` is a JSON boolean (``bool(row.get("archived"))``), never SQLite ``1``:
     Desktop's hidden Bot Chat probe uses ``archived === true``."""
     import contextlib
-    stored_id, store = ref.session_id, authority_persistence(authority)
-    with contextlib.suppress(Exception):
-        stored_id = store.bindings.receipt(ref.session_id).entry['session_id'] or stored_id
-    row = None
-    with contextlib.suppress(Exception):
+    from gateway.session_poll_cache import stored_value
+
+    def read_fields():
+        stored_id, store = ref.session_id, authority_persistence(authority)
+        with contextlib.suppress(Exception):
+            stored_id = store.bindings.receipt(ref.session_id).entry['session_id'] or stored_id
         row = store.sessions.get(stored_id, compact=True)
+        if row is None:
+            return None
+        return {'title': row.title, 'started_at': row.started_at, 'last_active_at': row.last_activity_at or row.started_at,
+                'archived': bool(row.archived)}
+
+    fields = None
+    with contextlib.suppress(Exception):
+        fields = stored_value(authority, ('classic', ref.session_id), read_fields)
+    if fields is None:
+        fields = {'title': None, 'started_at': None, 'last_active_at': None, 'archived': False}
     yolo = bool(policy is not None and getattr(policy, 'yolo', False))
     with contextlib.suppress(Exception):
         from tools.approval import is_session_yolo_enabled
@@ -603,9 +616,6 @@ def _classic_cli_fields(authority, ref, live, agent, policy):
         from agent.redact import mask_secret
         hint = mask_secret(str(agent.api_key))
     tools = getattr(agent, 'tools', None) if agent is not None else None
-    started = row.started_at if row is not None else None
-    return {'title': row.title if row is not None else None, 'started_at': started,
-            'last_active_at': (row.last_activity_at if row is not None else None) or started, 'yolo': yolo,
-            'archived': bool(row.archived) if row is not None else False,
+    return {**fields, 'yolo': yolo,
             'api_mode': api_mode or None, 'tool_count': len(tools) if isinstance(tools, list) else None,
             'credential_hint': hint}

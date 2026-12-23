@@ -188,19 +188,43 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         if audience is not None:
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
+    from gateway.session_poll_cache import cache_for
     from persistence.sqlite.conversation._store.local import snapshot_lineage_index
     store = authority_persistence(authority)
-    # Taken before the snapshot: equal later only when nothing committed since, so reads kept under it still hold.
-    generation = store.sessions.read_generation()
-    reads = _CachedReads(store, _read_cache(authority), generation)
-    # The snapshot fixes every receipt, so the page's batches share one local lineage index.
-    with store.messages.read_snapshot() as check, snapshot_lineage_index():
-        page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
-                            workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
-                            audience=audience, session_ids=session_ids, rule=rule, drops=drops)
-        if check():
+    cache = cache_for(authority)
+
+    def read(key=None):
+        generation = store.sessions.read_generation()
+        if key is not None:
+            stamp = _live_stamp(authority)
+            cached = cache.get(key, (generation, stamp))
+            if cached is not None:
+                return cached
+        reads = _CachedReads(store, _read_cache(authority), generation)
+        with store.messages.read_snapshot() as check, snapshot_lineage_index():
+            page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
+                                workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
+                                audience=audience, session_ids=session_ids, rule=rule, drops=drops)
+            if not check():
+                return page
             reads.keep()
+        if key is not None and stamp == _live_stamp(authority):
+            cache.put(key, (generation, stamp), page)
         return page
+
+    if audience is not None or session_ids is not None or type(include_hidden) is not bool:
+        return read()
+    key = ('stored', actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, binding, limit, picker, offset)
+    with cache.listing_lock:
+        return read(key)
+
+
+def _live_stamp(authority):
+    sessions = authority.sessions.copy()
+    if authority.retiring or authority.retired or any(live.claiming or live.settling for live in sessions.values()):
+        return object()
+    return tuple((sid, live.route, live.source and live.source.platform, live.source and live.source.user_id,
+                  bool(live.subscribers), live.detached, live.returned_claims) for sid, live in sessions.items())
 
 
 def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,

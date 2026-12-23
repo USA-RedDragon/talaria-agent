@@ -86,6 +86,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
     """Every live session *actor* may read, with its handle, picker row and closed-and-unviewed verdict."""
     from gateway.session_local_close import closed_idle_unviewed
     from gateway.session_persistence import authority_persistence
+    from gateway.session_poll_cache import stored_value
     entries = []
     snapshot = tuple(authority.sessions)
     for start in range(0, len(snapshot), LISTING_BATCH):
@@ -95,7 +96,9 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         owners = {sid: authority.sessions[sid] for sid in batch}
         while True:
             returned = [live.returned_claims for live in owners.values()]
-            rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)
+            rows, pending = await asyncio.to_thread(
+                stored_value, authority, ('live', tuple(batch)),
+                lambda: _store_facts(authority_persistence(authority), batch))
             if authority.retiring or authority.retired:
                 return []
             if returned == [live.returned_claims for live in owners.values()]:

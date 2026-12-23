@@ -73,7 +73,15 @@ def live_picker_page(authority, sessions, limit, workspace=None, picker=False, a
         sessions = [row for row in sessions if row['session_id'] in kept]
     page = sessions[:limit]
     if picker and page:
-        segments = current_segments(authority, [row['session_id'] for row in page])
-        fill_picker_fields(store, [(row, row['session_id'], segments.get(row['session_id'], row['session_id']),
-                                    None) for row in page])
+        from gateway.session_poll_cache import stored_value
+        ids = tuple(row['session_id'] for row in page)
+
+        def load():
+            segments = current_segments(authority, list(ids))
+            fields = [{'session_id': sid, 'source': row.get('source')} for sid, row in zip(ids, page)]
+            fill_picker_fields(store, [(row, sid, segments.get(sid, sid), None) for row, sid in zip(fields, ids)])
+            return fields
+
+        for row, fields in zip(page, stored_value(authority, ('picker', ids), load)):
+            row.update(fields)
     return page
