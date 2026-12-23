@@ -113,7 +113,8 @@ def test_retaindb_binds_the_home_initialize_receives(homes, fake_retaindb):
     provider = fake_retaindb.RetainDBMemoryProvider()
     provider.initialize("s", hermes_home=str(alpha))  # no context override: the ambient home is the root
     try:
-        assert provider._queue._db_path == alpha / "retaindb_queue.db"
+        assert (alpha / "retaindb_queue.db").is_file()
+        assert not (alpha.parent.parent / "retaindb_queue.db").exists()
         assert provider._client.project == "hermes-alpha"
     finally:
         provider.shutdown()

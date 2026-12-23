@@ -1,6 +1,6 @@
 """RetainDB memory plugin — MemoryProvider interface.
 
-Cross-session memory via the RetainDB cloud API: durable SQLite write-behind queue, semantic
+Cross-session memory via the RetainDB cloud API: durable write-behind queue, semantic
 search + profile, context overlay, dialectic/agent self-model prefetch, shared file store tools.
 Config: RETAINDB_API_KEY (required, scoped secret), RETAINDB_BASE_URL (default https://api.retaindb.com),
 RETAINDB_PROJECT (optional; defaults to "default"); the non-secret two also read config.yaml ``memory.retaindb``.
@@ -13,19 +13,20 @@ import logging
 import os
 import queue
 import re
-import sqlite3
 import threading
 import time
-from contextlib import suppress
-from datetime import datetime, timezone, UTC
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import quote
 
 from agent.memory_provider import MemoryProvider, spawn_context_thread
 from agent.secret_scope import get_secret
 from agent.file_safety import raise_if_read_blocked
 from tools.registry import tool_error
+
+if TYPE_CHECKING:
+    from persistence.memory.retaindb import RetainDBWriteQueue
 
 logger = logging.getLogger(__name__)
 
@@ -182,74 +183,38 @@ class _Client:
 
 
 class _WriteQueue:
-    """SQLite-backed async write queue. Survives crashes — pending rows replay on startup."""
+    """Send durable pending writes asynchronously, replaying them on startup."""
 
-    def __init__(self, client: _Client, db_path: Path):
-        self._client, self._db_path, self._q = client, db_path, queue.Queue()
+    def __init__(self, client: _Client, outbox: RetainDBWriteQueue):
+        self._client, self._outbox, self._q = client, outbox, queue.Queue()
+        self._shutdown_lock, self._shutdown = threading.Lock(), False
+        for write in outbox.list_pending(limit=200):
+            self._q.put((write.write_id, write.user_id, write.session_id, write.messages))
         self._thread = spawn_context_thread(self._loop, name="retaindb-writer")
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._local = threading.local()  # one cached connection per thread, all tracked in _connections
-        self._connections: set[sqlite3.Connection] = set()
-        self._connections_lock, self._shutdown_lock, self._shutdown = threading.Lock(), threading.Lock(), False
-        conn = self._execute("CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, "
-                             "session_id TEXT, messages_json TEXT, created_at TEXT, last_error TEXT)").connection
         self._thread.start()
-        replay = conn.execute("SELECT id, user_id, session_id, messages_json FROM pending ORDER BY id ASC LIMIT 200").fetchall()
-        for row_id, user_id, session_id, msgs_json in replay:  # rows left from a previous crash
-            self._q.put((row_id, user_id, session_id, json.loads(msgs_json)))
-
-    def _get_conn(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = self._local.conn = sqlite3.connect(str(self._db_path), timeout=30, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            with self._connections_lock:
-                self._connections.add(conn)
-        return conn
-
-    def _execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
-        cur = self._get_conn().execute(sql, params)
-        cur.connection.commit()
-        return cur
-
-    def _close(self, *conns: sqlite3.Connection) -> None:
-        for conn in conns:
-            with self._connections_lock:
-                self._connections.discard(conn)
-            with suppress(Exception):
-                conn.close()
-
-    def _close_thread_conn(self) -> None:
-        conn, self._local.conn = getattr(self._local, "conn", None), None
-        self._close(*([conn] if conn is not None else []))
 
     def enqueue(self, user_id: str, session_id: str, messages: list) -> None:
-        now = datetime.now(UTC).isoformat()
         with self._shutdown_lock:
             if self._shutdown:
                 return
-            cur = self._execute("INSERT INTO pending (user_id, session_id, messages_json, created_at) VALUES (?,?,?,?)",
-                                (user_id, session_id, json.dumps(messages, ensure_ascii=False), now))
-            self._q.put((cur.lastrowid, user_id, session_id, messages))
+            write_id = self._outbox.append(user_id, session_id, messages, at=time.time())
+            self._q.put((write_id, user_id, session_id, messages))
 
-    def _flush_row(self, row_id: int, user_id: str, session_id: str, messages: list) -> None:
+    def _flush_row(self, write_id: int, user_id: str, session_id: str, messages: list) -> None:
         try:
             self._client.ingest_session(user_id, session_id, messages)
-            self._execute("DELETE FROM pending WHERE id = ?", (row_id,))
+            self._outbox.acknowledge(write_id)
         except Exception as exc:
             logger.warning("RetainDB ingest failed (will retry): %s", exc)
-            self._execute("UPDATE pending SET last_error = ? WHERE id = ?", (str(exc), row_id))
+            self._outbox.record_failure(write_id, str(exc))
             time.sleep(2)
 
     def _loop(self) -> None:
-        try:
-            while (item := self._q.get()) is not _ASYNC_SHUTDOWN:
-                try:
-                    self._flush_row(*item)
-                except Exception as exc:
-                    logger.error("RetainDB writer error: %s", exc)
-        finally:
-            self._close_thread_conn()  # sqlite3 connections must close on their owning thread
+        while (item := self._q.get()) is not _ASYNC_SHUTDOWN:
+            try:
+                self._flush_row(*item)
+            except Exception as exc:
+                logger.error("RetainDB writer error: %s", exc)
 
     def shutdown(self) -> None:
         with self._shutdown_lock:
@@ -257,12 +222,7 @@ class _WriteQueue:
                 return
             self._shutdown = True
             self._q.put(_ASYNC_SHUTDOWN)
-        self._close_thread_conn()  # caller thread owns the connection opened in __init__
         self._thread.join(timeout=10)
-        if not self._thread.is_alive():  # exited executor workers may have left tracked handles (check_same_thread=False)
-            with self._connections_lock:
-                stragglers = list(self._connections)
-            self._close(*stragglers)
 
 
 def _compact(s: str) -> str:
@@ -342,8 +302,10 @@ class RetainDBMemoryProvider(MemoryProvider):
         self._agent_id = kwargs.get("agent_id", "hermes") or "hermes"
         # Bind to the profile the manager names, not the ambient one (multiplexing contract, MemoryProvider).
         from hermes_constants import get_hermes_home
+        from persistence_assembly import open_retaindb_write_queue
+
         home = Path(kwargs["hermes_home"]) if kwargs.get("hermes_home") else get_hermes_home()
-        self._queue = _WriteQueue(self._client, home / "retaindb_queue.db")
+        self._queue = _WriteQueue(self._client, open_retaindb_write_queue(home))
         soul = (home / "SOUL.md").read_text(encoding="utf-8-sig", errors="replace").strip() if (home / "SOUL.md").exists() else ""
         if soul:  # seed agent identity from SOUL.md in background
             seed = lambda: self._client.seed_agent_identity(self._agent_id, soul, source="soul_md")

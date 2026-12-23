@@ -1,35 +1,24 @@
 from __future__ import annotations
 
-import sqlite3
 from unittest.mock import MagicMock
 
 import agent.file_safety as fs
 
 import pytest
 
+from persistence_assembly import open_retaindb_write_queue
 from plugins.memory import retaindb
 from plugins.memory.retaindb import RetainDBMemoryProvider
 
 
-def test_write_queue_closes_owner_connection(tmp_path):
-    queue = retaindb._WriteQueue(object(), tmp_path / "retaindb.db")
-    owner_conn = queue._local.conn
-    worker = retaindb.threading.Thread(target=queue._get_conn)
-    worker.start()
-    worker.join()
-    queue.shutdown()
-    assert not queue._connections
-    with pytest.raises(sqlite3.ProgrammingError):
-        owner_conn.execute("SELECT 1")
-
-
 def test_write_queue_ignores_enqueue_after_shutdown(tmp_path):
-    queue = retaindb._WriteQueue(object(), tmp_path / "retaindb.db")
+    outbox = open_retaindb_write_queue(tmp_path)
+    queue = retaindb._WriteQueue(object(), outbox)
     queue.shutdown()
 
     queue.enqueue("user", "session", [])
 
-    assert not queue._connections
+    assert outbox.list_pending(limit=200) == []
 
 
 def test_prefetch_does_not_spawn_when_previous_batch_is_alive(monkeypatch):

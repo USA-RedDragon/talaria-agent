@@ -30,6 +30,7 @@ from persistence.core.errors import StorageDiagnostics
 from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
+from persistence.memory.retaindb import RetainDBWriteQueue
 from persistence.projects import ProjectRepository
 from persistence.verification import VerificationEvidenceRepository
 
@@ -47,6 +48,7 @@ __all__ = [
     "open_persistence_reader",
     "open_profile_repair",
     "open_projects",
+    "open_retaindb_write_queue",
     "open_store_admin",
     "open_turn_carry_reader",
     "open_verification_evidence",
@@ -357,6 +359,12 @@ def projects_change_token(home: Path) -> Hashable | None:
     from persistence.sqlite.projects import sqlite_projects_change_token
 
     return sqlite_projects_change_token(home)
+
+
+def open_retaindb_write_queue(home: Path) -> RetainDBWriteQueue:
+    from persistence.sqlite.memory.retaindb import SQLiteRetainDBWriteQueue
+
+    return SQLiteRetainDBWriteQueue(home)
 
 
 def open_verification_evidence(home: Path) -> VerificationEvidenceRepository:

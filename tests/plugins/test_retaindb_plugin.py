@@ -1,13 +1,13 @@
 """Tests for the RetainDB memory plugin.
 
-Covers: _Client HTTP client, _WriteQueue SQLite queue, _build_overlay formatter,
-RetainDBMemoryProvider lifecycle/tools/prefetch, thread management, connection pooling.
+Covers the RetainDB HTTP client, durable outbox, overlay, and provider lifecycle.
 """
 
 import json
 import sqlite3
-import time
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,28 +27,10 @@ def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.delenv("RETAINDB_PROJECT", raising=False)
 
 @pytest.fixture(autouse=True)
-def _cap_retaindb_sleeps(monkeypatch):
-    """Cap production-code sleeps so background-thread tests run fast.
+def _disable_retaindb_retry_delay(monkeypatch):
+    from plugins.memory import retaindb
 
-    The retaindb ``_WriteQueue._flush_row`` does ``time.sleep(2)`` after
-    errors. Across multiple tests that trigger the retry path, that adds
-    up. Cap the module's bound ``time.sleep`` to 0.05s — tests don't care
-    about the exact retry delay, only that it happens. The test file's
-    own ``time.sleep`` stays real since it uses a different reference.
-    """
-    try:
-        from plugins.memory import retaindb as _retaindb
-    except ImportError:
-        return
-
-    real_sleep = _retaindb.time.sleep
-
-    def _capped_sleep(seconds):
-        return real_sleep(min(float(seconds), 0.05))
-
-    import types as _types
-    fake_time = _types.SimpleNamespace(sleep=_capped_sleep, time=_retaindb.time.time)
-    monkeypatch.setattr(_retaindb, "time", fake_time)
+    monkeypatch.setattr(retaindb, "time", SimpleNamespace(sleep=lambda _: None, time=retaindb.time.time))
 
 # We need the repo root on sys.path so the plugin can import agent.memory_provider
 import sys
@@ -56,6 +38,7 @@ _repo_root = str(Path(__file__).resolve().parents[2])
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
+from persistence_assembly import open_retaindb_write_queue
 from plugins.memory.retaindb import (
     _Client,
     _WriteQueue,
@@ -117,61 +100,70 @@ class TestClient:
 # _WriteQueue tests
 # ===========================================================================
 
+def test_retained_batch_is_persisted_before_send_and_acknowledged_after():
+    events = []
+    messages = [{"role": "user", "content": "durable turn"}]
+
+    class Outbox:
+        def list_pending(self, *, limit):
+            return []
+
+        def append(self, user_id, session_id, messages, *, at):
+            events.append(("append", user_id, session_id, messages))
+            return 17
+
+        def acknowledge(self, write_id):
+            events.append(("acknowledge", write_id))
+
+    class Client:
+        def ingest_session(self, user_id, session_id, messages):
+            events.append(("ingest", user_id, session_id, messages))
+
+    queue = _WriteQueue(Client(), Outbox())
+    try:
+        queue.enqueue("user1", "session1", messages)
+    finally:
+        queue.shutdown()
+
+    assert events == [
+        ("append", "user1", "session1", messages),
+        ("ingest", "user1", "session1", messages),
+        ("acknowledge", 17),
+    ]
+
+
 class TestWriteQueue:
-    """Test the SQLite-backed write queue with real SQLite."""
-
-    def _make_queue(self, tmp_path, client=None):
-        if client is None:
-            client = MagicMock()
-            client.ingest_session = MagicMock(return_value={"status": "ok"})
-        db_path = tmp_path / "test_queue.db"
-        return _WriteQueue(client, db_path), client, db_path
-
     def test_flush_deletes_row_on_success(self, tmp_path):
-        q, _client, db_path = self._make_queue(tmp_path)
-        q.enqueue("user1", "sess1", [{"role": "user", "content": "hi"}])
-        q.shutdown()  # blocks until drain
-        # Row should be gone
-        conn = sqlite3.connect(str(db_path))
-        rows = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
-        conn.close()
-        assert rows == 0
+        outbox = open_retaindb_write_queue(tmp_path)
+        client = MagicMock()
+        queue = _WriteQueue(client, outbox)
+        messages = [{"role": "user", "content": "hi"}]
+        queue.enqueue("user1", "sess1", messages)
+        queue.shutdown()
 
-    def test_crash_recovery_replays_pending(self, tmp_path):
-        """Simulate crash: create rows, then new queue should replay them."""
-        db_path = tmp_path / "recovery_test.db"
-        # First: create a queue and insert rows, but don't let them flush
-        client1 = MagicMock()
-        client1.ingest_session = MagicMock(side_effect=RuntimeError("fail"))
-        q1 = _WriteQueue(client1, db_path)
-        q1.enqueue("user1", "sess1", [{"role": "user", "content": "lost turn"}])
-        # Wait until the error is recorded (poll with short interval).
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            conn = sqlite3.connect(str(db_path))
-            row = conn.execute("SELECT last_error FROM pending").fetchone()
-            conn.close()
-            if row and row[0]:
-                break
-            time.sleep(0.05)
-        q1.shutdown()
+        client.ingest_session.assert_called_once_with("user1", "sess1", messages)
+        assert open_retaindb_write_queue(tmp_path).list_pending(limit=200) == []
 
-        # Now create a new queue — it should replay the pending rows
-        client2 = MagicMock()
-        client2.ingest_session = MagicMock(return_value={"status": "ok"})
-        q2 = _WriteQueue(client2, db_path)
-        # Poll for the replay to happen.
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            if client2.ingest_session.called:
-                break
-            time.sleep(0.05)
-        q2.shutdown()
+    def test_failed_batch_replays_after_reopen(self, tmp_path):
+        db_path = tmp_path / "retaindb_queue.db"
+        messages = [{"role": "user", "content": "lost turn — retry"}]
+        failing_client = MagicMock()
+        failing_client.ingest_session.side_effect = RuntimeError("transient upload failure")
+        queue = _WriteQueue(failing_client, open_retaindb_write_queue(tmp_path))
+        queue.enqueue("user1", "sess1", messages)
+        queue.shutdown()
 
-        # The replayed row should have been ingested via client2
-        client2.ingest_session.assert_called_once()
-        call_args = client2.ingest_session.call_args
-        assert call_args[0][0] == "user1"  # user_id
+        failing_client.ingest_session.assert_called_once_with("user1", "sess1", messages)
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT last_error FROM pending").fetchall() == [("transient upload failure",)]
+
+        recovered = open_retaindb_write_queue(tmp_path)
+        client = MagicMock()
+        restarted = _WriteQueue(client, recovered)
+        restarted.shutdown()
+
+        client.ingest_session.assert_called_once_with("user1", "sess1", messages)
+        assert recovered.list_pending(limit=200) == []
 
 # ===========================================================================
 # _build_overlay tests

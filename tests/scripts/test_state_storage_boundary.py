@@ -44,7 +44,7 @@ LOCAL = {
     # External database formats and plugin-private databases.
     'hermes_cli/browser_connect.py', 'tools/browser_real_profile_logins.py', 'tools/read_extract.py',
     'optional-skills/mcp/fastmcp/templates/database_server.py', 'plugins/plugin_storage.py',
-    'plugins/memory/retaindb/__init__.py', 'plugins/platforms/matrix/adapter.py',
+    'plugins/platforms/matrix/adapter.py',
     # SQLite file utilities, runtime diagnostics and backup of non-store files.
     'sqlite_support.py', 'hermes_cli/sqlite_safe_read.py', 'hermes_cli/sqlite_util.py',
     'hermes_cli/doctor_platform.py', 'hermes_cli/backup_integrity.py', 'hermes_cli/backup_restore.py',
