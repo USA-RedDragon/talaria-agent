@@ -285,12 +285,16 @@ def _project(authority, ref, params, kind):
         return {'control': control_snapshot(authority, ref)}
     if kind == 'todos' and not params.get('subagent_id'):
         return todos_snapshot(authority, ref)
-    _require_current_route(authority, ref)
+    from gateway.session_poll_cache import stored_value
+    live = authority.sessions[ref.session_id]
+    key = ('roster-target', ref.session_id, live.route, live.source and live.source.platform)
+    target = stored_value(authority, key, lambda: physical_target(authority, ref))
+    _require_current_route(authority, ref, target)
     # Every kind reads the roster the chat lists (``subagents``): a process of a waiting subagent belongs to the
     # chat as long as its subagent does, however the parent agent was rebuilt.
-    agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
+    agent, records = _owner_objects(authority, ref, include_fallback_evicted=True, target=target)
     if kind == 'subagents':
-        return partial(_finished_roster, authority, physical_target(authority, ref),
+        return partial(_finished_roster, authority, target,
                        [subagent_row(record) for record in records], params)
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
@@ -302,11 +306,18 @@ def _project(authority, ref, params, kind):
 def _finished_roster(authority, target, rows, params):
     from gateway.session_finished_subagents import finished_subagents
     from gateway.session_persistence import authority_persistence
+    from gateway.session_poll_cache import stored_value
     store = authority_persistence(authority)
-    conversation = {target, store.lineage.tip(target) or target}
-    finished, total, after = finished_subagents(
-        store, sorted(conversation), {r.get('subagent_id') for r in rows}, scope=target,
-        limit=params['finished_limit'], after=params.get('finished_after'))
+    active = frozenset(r.get('subagent_id') for r in rows)
+    limit, cursor = params['finished_limit'], params.get('finished_after')
+    if cursor is not None and not isinstance(cursor, str):
+        raise AuthorityRefusal('invalid_cursor', field='finished_after')
+
+    def load():
+        conversation = {target, store.lineage.tip(target) or target}
+        return finished_subagents(store, sorted(conversation), active, scope=target, limit=limit, after=cursor)
+
+    finished, total, after = stored_value(authority, ('finished', target, active, limit, cursor), load)
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}
 
 
@@ -502,10 +513,11 @@ def _interrupt_delegations(authority, ref):
                                         parent_session_id=physical_target(authority, ref), reason='/stop')
 
 
-def _require_current_route(authority, ref):
+def _require_current_route(authority, ref, target=None):
     """The route still serves this conversation (a reused route must not lend its objects)."""
     live = authority.sessions[ref.session_id]
-    target = physical_target(authority, ref)
+    if target is None:
+        target = physical_target(authority, ref)
     store = authority.runner.session_store
     with store._lock:
         entry = store._entries.get(live.route)
@@ -513,7 +525,7 @@ def _require_current_route(authority, ref):
             raise AuthorityRefusal('stale_generation')
 
 
-def _owner_objects(authority, ref, *, include_fallback_evicted=False):
+def _owner_objects(authority, ref, *, include_fallback_evicted=False, target=None):
     """``(agent, subagent records)`` of this in-process session. Process-local registries cannot
     describe (or stop) another interpreter's live objects: a managed worker is refused rather than
     answered with an empty success."""
@@ -521,11 +533,16 @@ def _owner_objects(authority, ref, *, include_fallback_evicted=False):
     if managed_policy(authority, ref) is not None:
         raise AuthorityRefusal('unsupported_projection')
     agent = authority.agent(ref)
-    session_id = physical_target(authority, ref) if include_fallback_evicted else None
+    lineage = None
+    if target is not None:
+        from gateway.session_poll_cache import stored_value
+        lineage = stored_value(authority, ('ancestry', target),
+                               lambda: list(_compression_lineage(authority.persistence, target)))
+    session_id = (target or physical_target(authority, ref)) if include_fallback_evicted else None
     route = authority.sessions[ref.session_id].route if include_fallback_evicted else None
     session_db = getattr(authority, 'persistence', None) if include_fallback_evicted else None
     return agent, subagent_records(
-        agent, session_id=session_id, session_db=session_db, route=route,
+        agent, session_id=session_id, session_db=session_db, route=route, lineage=lineage,
         include_fallback_evicted=include_fallback_evicted)
 
 
@@ -596,7 +613,7 @@ def _has_fallback_evicted_ancestor(agent, target_sids, expected_db, route, regis
     return False
 
 
-def subagent_records(parent, session_id=None, *, session_db=None, route=None, include_fallback_evicted=True):
+def subagent_records(parent, session_id=None, *, session_db=None, route=None, lineage=None, include_fallback_evicted=True):
     registry = sys.modules.get('tools.delegate_tool_registry')
     target_sid = (session_id or getattr(parent, 'session_id', None)) if include_fallback_evicted else None
     if registry is None or (parent is None and not target_sid):
@@ -604,7 +621,7 @@ def subagent_records(parent, session_id=None, *, session_db=None, route=None, in
     expected_db = session_db if session_db is not None else getattr(parent, '_session_db', None)
     effective_route = route if route is not None else getattr(parent, 'gateway_session_key', None)
     # A rotating /compress moves the conversation to a new stored id; an evicted parent keeps its earlier one.
-    target_sids = _compression_lineage(expected_db, target_sid)
+    target_sids = _compression_lineage(expected_db, target_sid) if lineage is None else frozenset(lineage)
     with registry._active_subagents_lock:
         records = list(registry._active_subagents.values())
         owned = {id(record): record for record in records

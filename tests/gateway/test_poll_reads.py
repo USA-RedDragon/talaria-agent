@@ -68,3 +68,41 @@ async def test_poll_uses_generation_and_rechecks_title(tmp_path, monkeypatch, ki
     finally:
         await client.close()
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, monkeypatch):
+    from tests.gateway.test_session_subagent_finished_roster import _child, _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (client, authority, mine, other, mine_sid, other_sid):
+        _child(authority.persistence, 'first', mine_sid, 'sa-first', 'first goal')
+        _child(authority.persistence, 'foreign', other_sid, 'sa-foreign', 'foreign goal')
+        before = await rpc(client, 'subagent.list', mine.session_id)
+        assert [row['subagent_id'] for row in before['finished']] == ['sa-first']
+        with monkeypatch.context() as mp, _statements(mp) as queries:
+            assert await rpc(client, 'subagent.list', mine.session_id) == before
+        assert not queries
+        _child(authority.persistence, 'second', mine_sid, 'sa-second', 'second goal')
+        after = await rpc(client, 'subagent.list', mine.session_id)
+        assert {r['subagent_id'] for r in after['finished']} == {'sa-first', 'sa-second'}
+        assert (await rpc(client, 'subagent.list', other.session_id))['finished'][0]['goal'] == 'foreign goal'
+
+
+@pytest.mark.asyncio
+async def test_resume_info_reuses_persisted_fields_but_tracks_edits(tmp_path, monkeypatch):
+    from gateway.session_contract import SessionRef
+    from gateway.session_local_inventory import snapshot_info
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        ref = SessionRef(client.authority.profile_id, 'chat0000')
+        await rpc(client, 'session.resume')
+        before = await snapshot_info(client.authority, ref)
+        with monkeypatch.context() as mp, _statements(mp) as queries:
+            assert (await snapshot_info(client.authority, ref))['title'] == before['title']
+        assert not queries
+        store.persistence.sessions.set_title(ref.session_id, 'new title')
+        assert (await snapshot_info(client.authority, ref))['title'] == 'new title'
+    finally:
+        await client.close()
+        store.close_all_db_handles()
