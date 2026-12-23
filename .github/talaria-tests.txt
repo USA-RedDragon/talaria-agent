@@ -442,6 +442,8 @@ tests/gateway/test_native_profile_create.py
 tests/gateway/test_native_profile_registry_grant.py
 tests/gateway/test_native_warning_coverage.py
 tests/gateway/test_normalize_empty_agent_response.py
+tests/gateway/test_offloop_write_retirement_join.py
+tests/gateway/test_owner_loop_writes_class.py
 tests/gateway/test_parked_profile_rescan.py
 tests/gateway/test_peer_client_approvals.py
 tests/gateway/test_peer_dm_bot_chat_authority.py
@@ -555,6 +557,7 @@ tests/gateway/test_session_list_live_hidden.py
 tests/gateway/test_session_list_scale.py
 tests/gateway/test_session_live_model_swap_boundaries.py
 tests/gateway/test_session_live_swap_resume_model.py
+tests/gateway/test_session_local_mcp_refreeze.py
 tests/gateway/test_session_lock_health.py
 tests/gateway/test_session_mutation_compress.py
 tests/gateway/test_session_mutation_compress_managed.py
@@ -582,6 +585,7 @@ tests/gateway/test_session_transcript_tool_details.py
 tests/gateway/test_session_trash_delete.py
 tests/gateway/test_session_viewer_automation.py
 tests/gateway/test_session_ws_upgrade_failure_logged.py
+tests/gateway/test_settlement_lock_liveness.py
 tests/gateway/test_shared_clarify.py
 tests/gateway/test_shutdown_flush.py
 tests/gateway/test_shutdown_flush_recovery.py

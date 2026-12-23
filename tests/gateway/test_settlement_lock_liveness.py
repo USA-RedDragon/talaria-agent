@@ -164,7 +164,10 @@ async def test_submit_claim_and_discard_behind_a_held_writer_leave_the_loop_free
     with db:
         receipt = await _loop_stays_free(
             tmp_path, lambda: authority.submit(ACTOR, Submission('work', REF, {'text': 'work'}, 'queue')))
-        assert receipt.status == 'queued' and not mutation_tasks(authority)
+        assert receipt.status == 'queued'
+        # The receipt is ready before its publication reader is returned off-loop.
+        await async_wait_until(lambda: not mutation_tasks(authority), timeout=5,
+                               what='the admission and its publication reader cleanup to finish')
         row, first = await _loop_stays_free(tmp_path, lambda: authority._claim_next(REF, live))
         assert row['admission_id'] == first['admission_id'] == receipt.admission_id
         assert live.event_stream.execution == {'authority_epoch': authority.epoch,
@@ -225,11 +228,28 @@ async def test_admission_schedules_its_drain_in_the_admitting_callers_step(tmp_p
     was synchronous: a drain started inside the write task could claim, run or pause the input
     before its waiter exists (a lost pause notice), and claim beside another drain's remote
     authorization await. A caller cancelled mid-commit still leaves its committed input a drain."""
+    from gateway.session_runtime_workers import mutation_tasks
+    from tests.fixtures.storage_holder import admission_store_operation
+
     db, authority = _authority(tmp_path, monkeypatch)
     order = []
+    drained, before_commit = asyncio.Event(), asyncio.Event()
+    finish_commit = threading.Event()
+    loop, owner_thread = asyncio.get_running_loop(), threading.get_ident()
+    authorize = admission_store_operation('authorize_admission')
+
+    def hold_before_commit(holder, conn, **kwargs):
+        if kwargs['request_id'] == 'cancelled-mid-commit':
+            assert threading.get_ident() != owner_thread and conn.in_transaction
+            loop.call_soon_threadsafe(before_commit.set)
+            assert finish_commit.wait(5), 'the test never released the admission transaction'
+        return authorize(holder, conn, **kwargs)
+
+    monkeypatch.setattr('persistence.sqlite.authority._admission_store.authorize_admission', hold_before_commit)
 
     async def drain():
         order.append('drain')
+        drained.set()
 
     def schedule(ref):
         order.append('schedule')
@@ -241,17 +261,22 @@ async def test_admission_schedules_its_drain_in_the_admitting_callers_step(tmp_p
         await asyncio.sleep(0)
         assert order == ['schedule', 'caller', 'drain'] and receipt.status == 'queued'
 
-        from gateway.session_runtime_workers import mutation_tasks
         order.clear()
-        task = asyncio.ensure_future(_submit(authority, 'cancelled-mid-commit'))
-        while not mutation_tasks(authority):
-            await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        drained.clear()
+        task = asyncio.create_task(_submit(authority, 'cancelled-mid-commit'))
+        try:
+            # The first submission can still have tracked cleanup. Synchronize with
+            # the second submission's own transaction, not the global task roster.
+            await asyncio.wait_for(before_commit.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert order == [], 'the drain was scheduled before the admission committed'
+        finally:
+            finish_commit.set()
         await async_wait_until(lambda: not mutation_tasks(authority), timeout=5, what='the mid-commit write to finish')
-        # The commit's done-callback schedules the drain, and the drain task runs a step after
-        # that: wait for the observable, not for one particular tick.
-        async with asyncio.timeout(5):
-            while order != ['schedule', 'drain']:
-                await asyncio.sleep(0)
+        await asyncio.wait_for(drained.wait(), 5)
+        assert order == ['schedule', 'drain']
+        committed = authority.persistence.admissions.find(
+            principal_id=ACTOR.subject, session_id=REF.session_id, request_id='cancelled-mid-commit')
+        assert committed is not None and committed.status == 'queued'
