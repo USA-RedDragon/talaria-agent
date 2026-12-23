@@ -194,6 +194,23 @@ def test_clear_labels_keeps_the_stamp(backend, scope_a):
     assert _activity(backend, scope_a, "sf-act6") == (T0S, "", ACTIVITY_PROVENANCE_UNKNOWN)
 
 
+def test_activity_cleanup_fenced_by_heartbeat_and_first_end(backend, scope_a):
+    sessions = backend.open(scope_a).sessions
+    sid = sessions.create(_new("sf-activity-close", source="subagent"))
+    sessions.touch_activity(sid, T0S, description="next turn")
+    before = _activity(backend, scope_a, sid)
+    assert before[:2] == (T0S, "next turn")
+    sessions.clear_activity_labels(sid, through=T0S - 1)
+    assert _activity(backend, scope_a, sid) == before
+    sessions.end(sid, "agent_close", activity_at=T0S - 1)
+    assert _activity(backend, scope_a, sid) == before
+    sessions.end(sid, "agent_close", activity_at=T0S + 1)
+    assert _activity(backend, scope_a, sid) == before
+    sessions.reopen(sid)
+    sessions.end(sid, "agent_close", activity_at=T0S)
+    assert _activity(backend, scope_a, sid) == (T0S, "", ACTIVITY_PROVENANCE_UNKNOWN)
+
+
 def test_touch_moves_the_activity_watermark_read_by_listings(backend, scope_a):
     # The roster and the gateway listing read the activity watermark where present; touch_activity is how it comes to be present.
     store_a = backend.open(scope_a)

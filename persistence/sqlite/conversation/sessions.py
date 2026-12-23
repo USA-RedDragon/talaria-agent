@@ -421,10 +421,10 @@ class SQLiteSessionRepository:
                 raise RetiredSessionError(spec.session_id, "not_found") from exc
         return SessionId(spec.session_id)
 
-    def end(self, session_id: SessionId, reason: str) -> None:
+    def end(self, session_id: SessionId, reason: str, *, activity_at: Optional[float] = None) -> None:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            end_session(holder, session_id, reason)
+            end_session(holder, session_id, reason, activity_at=activity_at)
 
     def set_title(self, session_id: SessionId, title: Optional[str]) -> bool:
         holder = self._store.holder()
@@ -792,10 +792,10 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             touch_session_activity(holder, session_id, at, description=description, provenance=provenance)
 
-    def clear_activity_labels(self, session_id: SessionId) -> None:
+    def clear_activity_labels(self, session_id: SessionId, *, through: Optional[float] = None) -> None:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            clear_session_activity_labels(holder, session_id)
+            clear_session_activity_labels(holder, session_id, through=through)
 
     # ── reads ──
 

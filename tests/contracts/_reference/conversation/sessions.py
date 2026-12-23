@@ -501,13 +501,16 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         table[session_id] = row
         return self._record(scope, row)
 
-    def end(self, session_id: SessionId, reason: str) -> None:
+    def end(self, session_id: SessionId, reason: str, *, activity_at: Optional[float] = None) -> None:
         scope = self._backend.scope
         row = self._table(scope).get(session_id)
         if row is None or row["ended_at"] is not None:
             return
         row["ended_at"] = _now()
         row["end_reason"] = reason
+        if activity_at is not None and (row["last_activity_at"] is None or row["last_activity_at"] <= activity_at):
+            row.update(last_activity_at=activity_at, last_activity_description="",
+                       last_activity_provenance=ACTIVITY_PROVENANCE_UNKNOWN)
         advance_conversation_generation(self._backend, scope, str(session_id), reason)
 
     def reopen(self, session_id: SessionId) -> None:
@@ -651,13 +654,15 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
             row["last_activity_description"] = bound_activity_description(description)
             row["last_activity_provenance"] = normalize_activity_provenance(provenance)
 
-    def clear_activity_labels(self, session_id: SessionId) -> None:
+    def clear_activity_labels(self, session_id: SessionId, *, through: Optional[float] = None) -> None:
         scope = self._backend.scope
         if not session_id:
             return
         with self._flags_lock:
             row = self._table(scope).get(session_id)
             if row is None:
+                return
+            if through is not None and row["last_activity_at"] is not None and row["last_activity_at"] > through:
                 return
             provenance = row["last_activity_provenance"]
             if not row["last_activity_description"] and (not provenance or provenance == ACTIVITY_PROVENANCE_UNKNOWN):

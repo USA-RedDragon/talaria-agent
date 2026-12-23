@@ -947,8 +947,8 @@ class SessionRepository(Protocol):
         """Insert a bare row only if the id is new and not retired, with the sanitized title (no title source; ``created_source`` and ``profile_name`` unset), in one transaction; returns the row. An existing row raises :class:`SessionExists`, a retired id ``RetiredSessionError('session_deleted')``, a held title :class:`TitleConflict` (nothing kept), an oversized title ``ValueError``."""
         ...
 
-    def end(self, session_id: SessionId, reason: str) -> None:
-        """Stamp ``ended_at`` and ``reason`` on a live row; the first end wins. An end that landed advances the peer's conversation generation."""
+    def end(self, session_id: SessionId, reason: str, *, activity_at: Optional[float] = None) -> None:
+        """Stamp ``ended_at`` and ``reason`` on a live row; the first end wins. An end that landed advances the peer's conversation generation and optionally settles an observed heartbeat with idle labels unless a newer stamp is present."""
         ...
 
     def reopen(self, session_id: SessionId) -> None:
@@ -1176,8 +1176,8 @@ class SessionRepository(Protocol):
         """Stamp ``last_activity_at`` (default now) with its labels when it is newer than the stored stamp. Waits at most the activity patience (``StoreContention``)."""
         ...
 
-    def clear_activity_labels(self, session_id: SessionId) -> None:
-        """Clear the activity labels and keep the stamp; skips the write when already clear."""
+    def clear_activity_labels(self, session_id: SessionId, *, through: Optional[float] = None) -> None:
+        """Clear labels but keep the stamp; skip when already clear or the stamp is newer than ``through``."""
         ...
 
     # ── reads ──

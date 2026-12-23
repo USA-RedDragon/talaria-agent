@@ -53,6 +53,77 @@ def media_root(tmp_path):
     return str(tmp_path / "media")
 
 
+@pytest.fixture
+def child(store, db):
+    from agent.activity_tracking import ActivityTrackingMixin
+
+    create_session(db, 'child', 'subagent')
+    child = ActivityTrackingMixin()
+    child.session_id = 'child'
+    child.persistence = child._session_db = store
+    child.platform = 'subagent'
+    return child
+
+
+@pytest.mark.parametrize('blocked', ['heartbeat', 'clear'])
+def test_owned_child_close_settles_contended_activity(store, db, child, blocked):
+    from persistence.core.context import delegated_work
+    from run_agent import AIAgent
+
+    token = delegated_work.set(True)
+    try:
+        if blocked == 'heartbeat':
+            with db._delegated_writer:
+                child._touch_activity('starting turn')
+            child._reset_activity_labels_after_turn()
+            assert store.sessions.get('child').last_activity_at is None
+        else:
+            child._touch_activity('starting turn')
+            with db._delegated_writer:
+                child._reset_activity_labels_after_turn()
+            assert store.sessions.get('child').last_activity_description == 'starting turn'
+        before = db._write_count
+        AIAgent._finalize_owned_session_row(child)
+        assert db._write_count == before + 1
+        row = store.sessions.get('child')
+        assert row.end_reason == 'agent_close'
+        assert row.last_activity_at == child._last_activity_ts
+        assert row.last_activity_description == ''
+        assert row.last_activity_provenance == 'unknown'
+    finally:
+        delegated_work.reset(token)
+
+
+def test_delayed_child_cleanup_keeps_newer_activity(store, child):
+    from run_agent import AIAgent
+
+    child._touch_activity('starting turn')
+    # A successor can publish between lease release and label cleanup.
+    newer = child._last_activity_ts + 1
+    store.sessions.touch_activity('child', newer, description='next turn')
+    child._reset_activity_labels_after_turn()
+    AIAgent._finalize_owned_session_row(child)
+    row = store.sessions.get('child')
+    assert (row.last_activity_at, row.last_activity_description) == (newer, 'next turn')
+
+
+def test_late_touch_return_does_not_hide_last_heartbeat(store, child, monkeypatch):
+    repo = type(store.sessions)
+    touch = repo.touch_activity
+
+    def interleave(self, sid, stamp, **kwargs):
+        touch(self, sid, stamp, **kwargs)
+        if kwargs['description'] == 'first':
+            # A forced stamp completes while the first caller is still returning.
+            child._touch_activity('last', force_persist=True)
+
+    monkeypatch.setattr(repo, 'touch_activity', interleave)
+    child._touch_activity('first')
+    assert store.sessions.get('child').last_activity_description == 'last'
+    child._reset_activity_labels_after_turn()
+    assert store.sessions.get('child').last_activity_description == ''
+
+
 class TestListSessionsRich:
     """Tests for enhanced session listing with preview and last_active."""
 

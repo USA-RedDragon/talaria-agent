@@ -1073,7 +1073,9 @@ class AIAgent(
         if getattr(self, "_end_session_on_close", True) and session_db and session_id:
             from agent.agent_init_session import agent_interface
             store = agent_interface(self)
-            _quietly(lambda: store.sessions.end(session_id, "agent_close") if store is not None
+            heartbeat = getattr(self, "_session_activity_for_close", None)
+            activity = {"activity_at": heartbeat[1]} if heartbeat and heartbeat[0] == session_id else {}
+            _quietly(lambda: store.sessions.end(session_id, "agent_close", **activity) if store is not None
                      else session_db.end_session(session_id, "agent_close"))
         if getattr(self, "_owns_session_db", False) and session_db is not None:
             self._owns_session_db = False

@@ -440,13 +440,21 @@ _ORPHAN_ADOPTION_MAX_GAP_S = 900.0
 _NON_CONTINUATION_CHILD_FILTER_SQL = _non_continuation_child_sql("{alias}")
 
 
-def end_session(holder: StoreHolder, session_id: str, end_reason: str) -> None:
+def end_session(holder: StoreHolder, session_id: str, end_reason: str, *, activity_at: Optional[float] = None) -> None:
     """Mark a session ended; the first end_reason wins (a compression split must keep
     ``'compression'`` even if a stale end_session() lands later); reopen_session() to re-end."""
-    holder._execute_write(lambda conn: _end_and_bump(holder,
-        conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
-        (time.time(), end_reason, session_id), session_id, end_reason,
-    ))
+    def _end(conn):
+        changed = _end_and_bump(holder, conn,
+            "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
+            (time.time(), end_reason, session_id), session_id, end_reason,
+        )
+        if changed and activity_at is not None:
+            conn.execute(
+                "UPDATE sessions SET last_activity_at=?, last_activity_description='', last_activity_provenance=? "
+                "WHERE id=? AND (last_activity_at IS NULL OR last_activity_at<=?)",
+                (activity_at, ActivityProvenance.UNKNOWN.value, session_id, activity_at),
+            )
+    holder._execute_write(_end)
 
 
 def _end_and_bump(holder: StoreHolder, conn, sql: str, params: tuple, session_id: str, reason: str) -> int:
@@ -727,7 +735,7 @@ def touch_session_activity(
     )
 
 
-def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
+def clear_session_activity_labels(holder: StoreHolder, session_id: str, *, through: Optional[float] = None) -> None:
     """Clear activity labels after a turn (``last_activity_at`` is kept so idle / watchdog clocks stay
     continuous). A no-op clear skips the write transaction.
 
@@ -750,8 +758,10 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
     if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
         return
     holder._write_sql(
-        "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ?",
-        ("", ActivityProvenance.UNKNOWN.value, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
+        "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ? "
+        "AND (? IS NULL OR last_activity_at IS NULL OR last_activity_at <= ?)",
+        ("", ActivityProvenance.UNKNOWN.value, session_id, through, through),
+        patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
     )
 
 

@@ -116,12 +116,16 @@ class ActivityTrackingMixin:
         if last_mono and (now_mono - last_mono) < SESSION_ACTIVITY_HEARTBEAT_MIN_INTERVAL_SECONDS:
             return
         self._session_activity_last_persist_mono = now_mono
+        # Remember only a heartbeat actually offered to this session, not a
+        # later rate-limited tick or the wall clock at agent.close().
+        stamp = getattr(self, "_last_activity_ts", None)
         from agent.runtime_session_store import call_off_event_loop  # Relay callbacks run on a loop (#139029)
+        missed = False
         try:
             call_off_event_loop(
                 touch,
                 session_id,
-                getattr(self, "_last_activity_ts", None),
+                stamp,
                 description=getattr(self, "_last_activity_desc", None),
                 provenance=normalize_activity_provenance(
                     getattr(self, "_last_activity_provenance", None)
@@ -129,7 +133,16 @@ class ActivityTrackingMixin:
             )
         except Exception:
             # Heartbeat is observation-only; never let its I/O break the loop.
+            missed = True
             logger.debug("session activity heartbeat write failed (ignored)", exc_info=True)
+        if store is not None and stamp is not None:
+            # Forced heartbeats can finish out of order. Compare their clocks,
+            # never hold the watchdog lock across the write itself.
+            with _activity_lock(self):
+                previous = getattr(self, "_session_activity_heartbeat", None)
+                if (getattr(self, "session_id", None) == session_id
+                        and (not previous or previous[0] != session_id or stamp > previous[1])):
+                    self._session_activity_heartbeat = (session_id, stamp, missed)
 
     def _reset_activity_labels_after_turn(self) -> None:
         """Drop mid-turn activity labels once the turn is no longer running.
@@ -152,5 +165,17 @@ class ActivityTrackingMixin:
         if not callable(clear):
             return
         from agent.runtime_session_store import call_off_event_loop
+        heartbeat = getattr(self, "_session_activity_heartbeat", None)
+        if store is not None and heartbeat and heartbeat[0] == session_id:
+            # The lease is already released: never erase a successor's labels.
+            # Only carry a missed write to the owning agent's end transaction.
+            _, stamp, missed = heartbeat
+            try:
+                call_off_event_loop(clear, session_id, through=stamp)
+            except Exception:
+                missed = True
+                logger.debug("session activity label clear failed (ignored)", exc_info=True)
+            self._session_activity_for_close = (session_id, stamp) if missed else None
+            return
         with suppress(Exception):  # never let durable cleanup I/O break turn teardown
             call_off_event_loop(clear, session_id)
