@@ -1182,8 +1182,8 @@ class SessionRepository(Protocol):
 
     # ── reads ──
 
-    def get(self, session_id: SessionId, *, compact: bool = False) -> Optional[SessionRecord]:
-        """The row, after queued usage is flushed (``compact``: the listing's read, with no prompt text resolved and no usage flush; the record carries the unresolved prompt and tool-pin hashes); on a thread running an asyncio event loop the read does not wait for the usage writer and sees the committed totals."""
+    def get(self, session_id: SessionId, *, compact: bool = False, fresh_usage: bool = False) -> Optional[SessionRecord]:
+        """The row, after queued usage is flushed (``compact``: the listing's read, with no prompt text resolved and no usage flush unless ``fresh_usage``; the record carries the unresolved prompt and tool-pin hashes); on a thread running an asyncio event loop the read does not wait for the usage writer and sees the committed totals."""
         ...
 
     def owns_session(self, session_id: SessionId) -> bool:

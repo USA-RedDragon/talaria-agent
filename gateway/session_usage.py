@@ -235,7 +235,7 @@ def snapshot_usage(authority, ref, agent) -> dict | None:
     from gateway.session_poll_cache import stored_value
 
     def read():
-        row = authority_persistence(authority).sessions.get(ref.session_id, compact=True)
+        row = authority_persistence(authority).sessions.get(ref.session_id, compact=True, fresh_usage=True)
         return tui_usage(_stored_stats(row.as_session_row())) if row else None
 
     return stored_value(authority, ('usage', ref.session_id), read)
