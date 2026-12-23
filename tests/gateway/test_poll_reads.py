@@ -90,6 +90,33 @@ async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_info_polls_share_profile_builds_after_a_write(tmp_path, monkeypatch):
+    from gateway import session_local_inventory as inventory
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    try:
+        ids = ('chat0000', 'chat0001')
+        for sid in ids:
+            await rpc(client, 'session.resume', sid)
+        calls = []
+        original = inventory._policy_tools
+
+        def counted(policy, config):
+            calls.append(policy.source)
+            return original(policy, config)
+
+        monkeypatch.setattr(inventory, '_policy_tools', counted)
+        for title in ('first', 'next'):
+            calls.clear()
+            store.persistence.sessions.set_title(ids[0], title)
+            assert (await rpc(client, 'session.info', ids[0]))['title'] == title
+            assert (await rpc(client, 'session.info', ids[1]))['title'] != title
+            assert calls == ['cli']
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_resume_info_reuses_persisted_fields_but_tracks_edits(tmp_path, monkeypatch):
     from gateway.session_contract import SessionRef
     from gateway.session_local_inventory import snapshot_info

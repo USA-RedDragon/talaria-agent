@@ -144,6 +144,7 @@ _reused: dict = {}
 _reuse_locks: dict = {}
 _reuse_guard = threading.Lock()
 _reuse_window = contextvars.ContextVar("inventory_reuse_s", default=0.0)
+_reuse_generation = contextvars.ContextVar("inventory_generation", default=None)
 
 
 def _policy_key(policy):
@@ -174,7 +175,7 @@ def _section(authority, name, key, build):
     window = _reuse_window.get()
     if window <= 0 or key is False or (isinstance(key, tuple) and any(part is False for part in key)):
         return build()
-    full = (id(authority), getattr(authority, "profile_id", None), name, key)
+    full = (id(authority), getattr(authority, "profile_id", None), name, key, _reuse_generation.get())
     try:
         hash(full)
     except TypeError:
@@ -283,7 +284,7 @@ def reused_session_inventory(authority, policy, agent, cwd, *, reuse_s=None):
         _reuse_window.reset(token)
 
 
-async def snapshot_info(authority, ref, *, reuse=True, for_input=False):
+async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generation=None):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop. *reuse*: the profile-wide
     sections built moments ago stand (``reused_session_inventory``); a cold ``session.info`` builds them anew."""
     from gateway.session_authorities import require_serving
@@ -309,7 +310,12 @@ async def snapshot_info(authority, ref, *, reuse=True, for_input=False):
                             else str(((config or {}).get('model') or {}).get('provider') or ''))
             inventory = {'provider': provider}
         else:
-            inventory = reused_session_inventory(authority, policy, agent, info.get('cwd'), reuse_s=None if reuse else 0.0)
+            token = _reuse_generation.set(generation)
+            try:
+                inventory = reused_session_inventory(authority, policy, agent, info.get('cwd'),
+                                                     reuse_s=None if reuse else 0.0)
+            finally:
+                _reuse_generation.reset(token)
         return info, inventory, snapshot_usage(authority, ref, agent)
 
     try:

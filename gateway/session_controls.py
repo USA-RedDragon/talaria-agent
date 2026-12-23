@@ -668,9 +668,10 @@ class AuthorityConnection:
             generation = authority_persistence(authority).sessions.read_generation()
             if live.info_generation == generation:
                 await authority.aauthorize(self.actor, ref, 'session:read')
-                return await snapshot_info(authority, ref)
-            await authority.resolve(self.actor, ref)
-            live.info_generation = generation
+            else:
+                await authority.resolve(self.actor, ref)
+                live.info_generation = generation
+            return await snapshot_info(authority, ref, generation=generation)
         else:
             await authority.resolve(self.actor, ref)
         return await snapshot_info(authority, ref, reuse=False)
