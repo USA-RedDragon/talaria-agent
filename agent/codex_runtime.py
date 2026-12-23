@@ -1250,6 +1250,66 @@ def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dic
     return sanitized
 
 
+def _codex_delta_stream(stream):
+    """Select the known SDK delta model before validation, only on this new stream.
+
+    openai 2.54 tries the entire Responses union for every token before consulting
+    its discriminator. Keep SDK framing, errors, close and typed events (including
+    extra fields) intact. Its lazy Stream reads _cast_to on first iteration; don't
+    change the shared client, custom streams or strict response validation.
+    """
+    # The public with_raw_response.create().parse(to=Stream[...]) changes the
+    # outbound headers and still needs the SDK's internal model-builder hook.
+    # Pin this local specialization to the exact SDK contract we exercise.
+    import openai
+
+    if (getattr(openai, "__version__", None) != "2.54.0"
+            or type(stream) is not getattr(openai, "Stream", None)):
+        return stream
+    client = getattr(stream, "_client", None)
+    if (type(client) is not getattr(openai, "OpenAI", None)
+            or getattr(client, "_strict_response_validation", None) is not False):
+        return stream
+    try:
+        from openai._models import construct_type
+        from openai.types.responses import (
+            ResponseFunctionCallArgumentsDeltaEvent, ResponseReasoningSummaryTextDeltaEvent,
+            ResponseReasoningTextDeltaEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
+        )
+        from pydantic import ValidationError
+    except ImportError:
+        return stream
+    if getattr(stream, "_cast_to", None) is not ResponseStreamEvent:
+        return stream
+
+    models = {
+        "response.output_text.delta": ResponseTextDeltaEvent,
+        "response.function_call_arguments.delta": ResponseFunctionCallArgumentsDeltaEvent,
+        "response.reasoning_summary_text.delta": ResponseReasoningSummaryTextDeltaEvent,
+        "response.reasoning_text.delta": ResponseReasoningTextDeltaEvent,
+    }
+
+    if not callable(construct_type) or not all(callable(getattr(m, "model_validate", None)) for m in models.values()):
+        return stream
+
+    class DeltaBuilder:
+        @staticmethod
+        def build(*, response, data):
+            kind = data.get("type") if isinstance(data, dict) else None
+            model = models.get(kind) if isinstance(kind, str) else None
+            if model is None:
+                return construct_type(type_=ResponseStreamEvent, value=data)
+            try:
+                return model.model_validate(data)
+            except ValidationError:
+                # The default SDK tolerates partial events (e.g. absent logprobs)
+                # by constructing the discriminator's model after validation fails.
+                return construct_type(type_=model, value=data)
+
+    stream._cast_to = DeltaBuilder
+    return stream
+
+
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):
     """One streaming Responses API request over raw ``responses.create(stream=True)`` events."""
     import httpx as _httpx
@@ -1351,7 +1411,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
-        return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
+        return _codex_delta_stream(active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs)))
 
     def _log_failure(exc: BaseException) -> None:
         request_body_bytes, exception_chain = _codex_request_failure_details(exc)

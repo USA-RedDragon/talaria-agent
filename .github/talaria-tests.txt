@@ -63,6 +63,7 @@ tests/agent/test_codex_responses_adapter.py
 tests/agent/test_codex_runtime_history_seed.py
 tests/agent/test_codex_runtime_prompt_handoff.py
 tests/agent/test_codex_sdk_transform_bypass.py
+tests/agent/test_codex_stream_cpu.py
 tests/agent/test_codex_usage_attribution.py
 tests/agent/test_command_token_source.py
 tests/agent/test_compaction_events.py
