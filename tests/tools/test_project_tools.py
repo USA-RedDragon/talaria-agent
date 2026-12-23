@@ -10,17 +10,17 @@ from tools.registry import registry
 
 
 def _use_projects_db(monkeypatch, tmp_path):
-    db_path = tmp_path / "projects.db"
-    original_connect_closing = pdb.connect_closing
-    monkeypatch.setattr(pdb, "connect_closing", lambda: original_connect_closing(db_path=db_path))
-    return db_path, original_connect_closing
+    projects_home = tmp_path
+    original_open_projects = pdb.open_projects
+    monkeypatch.setattr(pdb, "open_projects", lambda: original_open_projects(projects_home))
+    return projects_home, original_open_projects
 
 
 def test_agent_session_project_create_keeps_profile_active_pointer_and_leaves_the_session(monkeypatch, tmp_path):
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        active_id = pdb.create_project(conn, name="Foreground", folders=["/work/foreground"])
-        pdb.set_active(conn, active_id)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        active_id = conn.create_project(name="Foreground", folders=["/work/foreground"])
+        conn.set_active(active_id)
 
     workspace_moves: list[tuple[str, str, str]] = []
     project_tools.set_project_workspace_callback(lambda *args: workspace_moves.append(args))
@@ -34,9 +34,9 @@ def test_agent_session_project_create_keeps_profile_active_pointer_and_leaves_th
     finally:
         project_tools.set_project_workspace_callback(None)
 
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == active_id
-        created = pdb.get_project(conn, result["id"])
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == active_id
+        created = conn.get_project(result["id"])
 
     assert result["success"] is True
     assert created is not None
@@ -45,45 +45,45 @@ def test_agent_session_project_create_keeps_profile_active_pointer_and_leaves_th
 
 
 def test_project_create_leaves_the_profile_active_pointer(monkeypatch, tmp_path):
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        previous_id = pdb.create_project(conn, name="Previous", folders=["/work/previous"])
-        pdb.set_active(conn, previous_id)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        previous_id = conn.create_project(name="Previous", folders=["/work/previous"])
+        conn.set_active(previous_id)
 
     result = json.loads(project_tools.project_create("Created", path="/work/created"))
 
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == previous_id
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == previous_id
 
     assert result["success"] is True
 
 
 def test_legacy_project_switch_sets_profile_active_pointer(monkeypatch, tmp_path):
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        active_id = pdb.create_project(conn, name="Active", folders=["/work/active"])
-        target_id = pdb.create_project(conn, name="Target", folders=["/work/target"])
-        pdb.set_active(conn, active_id)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        active_id = conn.create_project(name="Active", folders=["/work/active"])
+        target_id = conn.create_project(name="Target", folders=["/work/target"])
+        conn.set_active(active_id)
 
     result = json.loads(project_tools.project_switch(target_id))
 
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == target_id
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == target_id
 
     assert result["success"] is True
     assert result["id"] == target_id
 
 
 def test_agent_session_project_switch_keeps_profile_active_pointer(monkeypatch, tmp_path):
-    db_path = tmp_path / "projects.db"
-    original_connect_closing = pdb.connect_closing
+    projects_home = tmp_path
+    original_open_projects = pdb.open_projects
 
-    with original_connect_closing(db_path=db_path) as conn:
-        active_id = pdb.create_project(conn, name="Foreground", folders=["/work/foreground"])
-        background_id = pdb.create_project(conn, name="Background", folders=["/work/background"])
-        pdb.set_active(conn, active_id)
+    with original_open_projects(projects_home) as conn:
+        active_id = conn.create_project(name="Foreground", folders=["/work/foreground"])
+        background_id = conn.create_project(name="Background", folders=["/work/background"])
+        conn.set_active(active_id)
 
-    monkeypatch.setattr(pdb, "connect_closing", lambda: original_connect_closing(db_path=db_path))
+    monkeypatch.setattr(pdb, "open_projects", lambda: original_open_projects(projects_home))
     workspace_moves: list[tuple[str, str, str]] = []
     project_tools.set_project_workspace_callback(lambda *args: workspace_moves.append(args))
 
@@ -92,8 +92,8 @@ def test_agent_session_project_switch_keeps_profile_active_pointer(monkeypatch, 
     finally:
         project_tools.set_project_workspace_callback(None)
 
-    with original_connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == active_id
+    with original_open_projects(projects_home) as conn:
+        assert conn.get_active_id() == active_id
 
     assert result["success"] is True
     assert result["id"] == background_id
@@ -102,25 +102,25 @@ def test_agent_session_project_switch_keeps_profile_active_pointer(monkeypatch, 
 
 def test_session_without_workspace_callback_switch_sets_profile_active_pointer(monkeypatch, tmp_path):
     """CLI/messaging agents pass a task_id but have no GUI workspace to move — the pointer is the switch."""
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        active_id = pdb.create_project(conn, name="Active", folders=["/work/active"])
-        target_id = pdb.create_project(conn, name="Target", folders=["/work/target"])
-        pdb.set_active(conn, active_id)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        active_id = conn.create_project(name="Active", folders=["/work/active"])
+        target_id = conn.create_project(name="Target", folders=["/work/target"])
+        conn.set_active(active_id)
 
     result = json.loads(project_tools.project_switch(target_id, task_id="cli-session"))
 
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == target_id
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == target_id
     assert result["success"] is True
 
 
 def test_session_switch_to_pathless_project_sets_profile_active_pointer(monkeypatch, tmp_path):
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        active_id = pdb.create_project(conn, name="Active", folders=["/work/active"])
-        pathless_id = pdb.create_project(conn, name="Pathless")
-        pdb.set_active(conn, active_id)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        active_id = conn.create_project(name="Active", folders=["/work/active"])
+        pathless_id = conn.create_project(name="Pathless")
+        conn.set_active(active_id)
 
     workspace_moves: list[tuple[str, str, str]] = []
     project_tools.set_project_workspace_callback(lambda *args: workspace_moves.append(args))
@@ -129,8 +129,8 @@ def test_session_switch_to_pathless_project_sets_profile_active_pointer(monkeypa
     finally:
         project_tools.set_project_workspace_callback(None)
 
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == pathless_id
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == pathless_id
     assert workspace_moves == []
 
 
@@ -166,9 +166,9 @@ def test_two_sessions_switch_projects_independently(gui_sessions, tmp_path):
     folders = {name: tmp_path / name for name in ("foreground", "a", "b")}
     for folder in folders.values():
         folder.mkdir()
-    with pdb.connect_closing() as conn:
-        foreground = pdb.create_project(conn, name="Foreground", folders=[str(folders["foreground"])])
-        pdb.set_active(conn, foreground)
+    with pdb.open_projects() as conn:
+        foreground = conn.create_project(name="Foreground", folders=[str(folders["foreground"])])
+        conn.set_active(foreground)
     tab_a = gui_sessions("tab-a", str(folders["foreground"]))
     tab_b = gui_sessions("tab-b", str(folders["foreground"]))
 
@@ -180,8 +180,8 @@ def test_two_sessions_switch_projects_independently(gui_sessions, tmp_path):
 
     # Each tab's workspace moved; the profile-global pointer the sidebar owns did not.
     assert (tab_a["cwd"], tab_b["cwd"]) == (str(folders["a"]), str(folders["b"]))
-    with pdb.connect_closing() as conn:
-        assert pdb.get_active_id(conn) == foreground
+    with pdb.open_projects() as conn:
+        assert conn.get_active_id() == foreground
     listed_a, listed_b = _tool("list", "tab-a"), _tool("list", "tab-b")
     assert listed_a["active_id"] == project_a
     assert listed_b["active_id"] == project_b
@@ -194,14 +194,14 @@ def test_two_sessions_switch_projects_independently(gui_sessions, tmp_path):
     assert _tool("switch", "tab-a", name="Foreground")["id"] == foreground
     assert _tool("list", "tab-a")["active_id"] == foreground
     assert _tool("list", "tab-b")["active_id"] == project_a
-    with pdb.connect_closing() as conn:
-        assert pdb.get_active_id(conn) == foreground
+    with pdb.open_projects() as conn:
+        assert conn.get_active_id() == foreground
 
 
 def test_project_list_reports_no_project_for_a_detached_session(gui_sessions, tmp_path):
-    with pdb.connect_closing() as conn:
-        active = pdb.create_project(conn, name="Sidebar pick", folders=[str(tmp_path)])
-        pdb.set_active(conn, active)
+    with pdb.open_projects() as conn:
+        active = conn.create_project(name="Sidebar pick", folders=[str(tmp_path)])
+        conn.set_active(active)
     gui_sessions("detached")
 
     listed = _tool("list", "detached")
@@ -220,8 +220,8 @@ def test_project_list_keeps_the_sessions_project_on_unmounted_docker(gui_session
     monkeypatch.setenv("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "false")
     folder = tmp_path / "project"
     folder.mkdir()
-    with pdb.connect_closing() as conn:
-        project = pdb.create_project(conn, name="Project", folders=[str(folder)])
+    with pdb.open_projects() as conn:
+        project = conn.create_project(name="Project", folders=[str(folder)])
     session = gui_sessions("docker-tab", str(folder))
     session["explicit_cwd"] = True
     server._register_session_cwd(session)
@@ -234,25 +234,24 @@ def test_idempotent_create_from_a_session_keeps_profile_active_pointer(gui_sessi
     folders = {name: tmp_path / name for name in ("foreground", "existing")}
     for folder in folders.values():
         folder.mkdir()
-    with pdb.connect_closing() as conn:
-        foreground = pdb.create_project(conn, name="Foreground", folders=[str(folders["foreground"])])
-        existing = pdb.create_project(
-            conn, name="Existing", folders=[str(folders["existing"])], primary_path=str(folders["existing"]))
-        pdb.set_active(conn, foreground)
+    with pdb.open_projects() as conn:
+        foreground = conn.create_project(name="Foreground", folders=[str(folders["foreground"])])
+        existing = conn.create_project(name="Existing", folders=[str(folders["existing"])], primary_path=str(folders["existing"]))
+        conn.set_active(foreground)
     tab = gui_sessions("tab", str(folders["foreground"]))
 
     result = _tool("create", "tab", name="Again", path=str(folders["existing"]))
 
     assert result["id"] == existing
     assert tab["cwd"] == str(folders["foreground"])  # create only creates
-    with pdb.connect_closing() as conn:
-        assert pdb.get_active_id(conn) == foreground
+    with pdb.open_projects() as conn:
+        assert conn.get_active_id() == foreground
 
 
 def test_switch_reports_moved_when_the_callback_moved_the_session(monkeypatch, tmp_path):
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
-    with connect_closing(db_path=db_path) as conn:
-        target_id = pdb.create_project(conn, name="Target", folders=["/work/target"])
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
+    with open_projects(projects_home) as conn:
+        target_id = conn.create_project(name="Target", folders=["/work/target"])
     project_tools.set_project_workspace_callback(lambda *args: True)
     try:
         result = json.loads(project_tools.project_switch(target_id, task_id="gui-session"))
@@ -282,15 +281,15 @@ def test_legacy_callback_returning_none_counts_as_moved(monkeypatch, tmp_path):
 def test_switch_that_could_not_move_says_so_and_switches_the_pointer(monkeypatch, tmp_path, callback, task_id, reason):
     """A success that left the chat in its old folder made the agent keep working there: the result
     names the miss, and the profile-global pointer takes the switch instead."""
-    db_path, connect_closing = _use_projects_db(monkeypatch, tmp_path)
+    projects_home, open_projects = _use_projects_db(monkeypatch, tmp_path)
     project_tools.set_project_workspace_callback(callback)
     try:
         made = json.loads(project_tools.project_create("Wt", path="/work/wt"))
         result = json.loads(project_tools.project_switch(made["id"], task_id=task_id))
     finally:
         project_tools.set_project_workspace_callback(None)
-    with connect_closing(db_path=db_path) as conn:
-        assert pdb.get_active_id(conn) == result["id"]
+    with open_projects(projects_home) as conn:
+        assert conn.get_active_id() == result["id"]
     assert result["success"] is True and result["moved"] is False
     assert reason in result["not_moved_reason"]
 

@@ -395,14 +395,11 @@ def _sessions_sig():
 
 
 def _projects_sig():
-    """Per-file stat signature of projects.db (+ WAL) for the watcher home and every served
-    sibling profile. The CLI and other windows write projects.db directly — nothing in
-    their process touches this gateway's transports — so the file is the only shared
-    signal, exactly like state.db (#53046, #56757)."""
-    return _files_sig(
-        root / name
-        for root in _watched_homes()
-        for name in ("projects.db", "projects.db-wal"))
+    """Project-store changes across the watcher home and every served sibling profile."""
+    from persistence_assembly import projects_change_token
+
+    return tuple((root, token) for root in sorted(_watched_homes())
+                 if (token := projects_change_token(root)) is not None)
 
 
 def _pairing_sig():

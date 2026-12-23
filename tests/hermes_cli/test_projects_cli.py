@@ -25,12 +25,12 @@ def test_create_list_show(capsys, tmp_path):
     out = capsys.readouterr().out
     assert "Created project" in out
 
-    with pdb.connect_closing() as conn:
-        projects = pdb.list_projects(conn)
+    with pdb.open_projects() as conn:
+        projects = conn.list_projects()
         assert len(projects) == 1
         assert projects[0].name == "My App"
         # --use set it active.
-        assert pdb.get_active_id(conn) == projects[0].id
+        assert conn.get_active_id() == projects[0].id
 
     assert _run(["list"]) == 0
     assert "my-app" in capsys.readouterr().out
@@ -44,18 +44,14 @@ def test_create_list_show(capsys, tmp_path):
 def test_rename_and_archive(tmp_path):
     _run(["create", "Old Name", str(tmp_path)])
     assert _run(["rename", "old-name", "New Name"]) == 0
-    with pdb.connect_closing() as conn:
-        assert pdb.get_project(conn, "old-name").name == "New Name"
+    with pdb.open_projects() as conn:
+        assert conn.get_project("old-name").name == "New Name"
 
     assert _run(["archive", "old-name"]) == 0
-    with pdb.connect_closing() as conn:
-        assert pdb.list_projects(conn) == []
-        assert len(pdb.list_projects(conn, include_archived=True)) == 1
+    with pdb.open_projects() as conn:
+        assert conn.list_projects() == []
+        assert len(conn.list_projects(include_archived=True)) == 1
 
     assert _run(["restore", "old-name"]) == 0
-    with pdb.connect_closing() as conn:
-        assert len(pdb.list_projects(conn)) == 1
-
-
-
-
+    with pdb.open_projects() as conn:
+        assert len(conn.list_projects()) == 1

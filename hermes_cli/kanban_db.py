@@ -1047,8 +1047,8 @@ def _resolve_project_link(
 
     project_repo: Optional[str] = None
     try:
-        with _pdb.connect_closing() as _pconn:
-            project_obj = _pdb.get_project(_pconn, project_id)
+        with _pdb.open_projects() as repository:
+            project_obj = repository.get_project(project_id)
     except Exception:
         project_obj = None
     if project_obj is None and project_source_task_id:

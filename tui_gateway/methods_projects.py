@@ -17,15 +17,14 @@ class _NoProject(Exception):
     """Raised inside a projects handler when ``params['id']`` resolves to None."""
 
 
-def _projects_payload(conn) -> dict:
-    from hermes_cli import projects_db as pdb
+def _projects_payload(project_repo) -> dict:
     return {
-        "projects": [p.to_dict() for p in pdb.list_projects(conn, include_archived=True)],
-        "active_id": pdb.get_active_id(conn)}
+        "projects": [p.to_dict() for p in project_repo.list_projects(include_archived=True)],
+        "active_id": project_repo.get_active_id()}
 
 
 def _projects_method(name: str):
-    """Register a projects RPC, injecting (pdb, conn) and unifying error mapping; profile-scoped
+    """Register a projects RPC, injecting the project repository and unifying error mapping; profile-scoped
     so app-global remote mode reads that profile's ``projects.db``."""
     def decorator(fn):
         @method(name)
@@ -33,8 +32,8 @@ def _projects_method(name: str):
         def handler(rid, params: dict) -> dict:
             try:
                 from hermes_cli import projects_db as pdb
-                with pdb.connect_closing() as conn:
-                    return fn(rid, params, pdb, conn)
+                with pdb.open_projects() as project_repo:
+                    return fn(rid, params, project_repo)
             except _NoProject:
                 return _err(rid, _E_NO_PROJECT, "no such project")
             except ValueError as e:
@@ -45,9 +44,9 @@ def _projects_method(name: str):
     return decorator
 
 
-def _require_project(pdb, conn, params: dict):
+def _require_project(project_repo, params: dict):
     """The project named by ``params['id']`` (or raise ``_NoProject``)."""
-    proj = pdb.get_project(conn, str(params.get("id") or ""))
+    proj = project_repo.get_project(str(params.get("id") or ""))
     if proj is None:
         raise _NoProject
     return proj
@@ -59,13 +58,13 @@ def _pick(params: dict, *keys: str) -> dict:
 
 def _register_project_mutator(suffix: str, fn_name: str, takes_path: bool, kwargs_of) -> None:
     """``projects.<suffix>``: resolve ``params['id']`` (5062 when missing), call
-    ``pdb.<fn_name>(conn, id[, path], **kwargs_of(params))``, answer with the refreshed project."""
+    ``project_repo.<fn_name>(id[, path], **kwargs_of(params))``, answer with the refreshed project."""
     @_projects_method(f"projects.{suffix}")
-    def _(rid, params, pdb, conn) -> dict:
-        proj = _require_project(pdb, conn, params)
+    def _(rid, params, project_repo) -> dict:
+        proj = _require_project(project_repo, params)
         args = (str(params.get("path") or ""),) if takes_path else ()
-        getattr(pdb, fn_name)(conn, proj.id, *args, **kwargs_of(params))
-        return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
+        getattr(project_repo, fn_name)(proj.id, *args, **kwargs_of(params))
+        return _ok(rid, {"project": project_repo.get_project(proj.id).to_dict()})
 
 
 _register_project_mutator(
@@ -79,52 +78,51 @@ _register_project_mutator("set_primary", "set_primary", True, lambda p: {})
 
 
 @_projects_method("projects.list")
-def _(rid, params, pdb, conn) -> dict:
-    return _ok(rid, _projects_payload(conn))
+def _(rid, params, project_repo) -> dict:
+    return _ok(rid, _projects_payload(project_repo))
 
 
 @_projects_method("projects.get")
-def _(rid, params, pdb, conn) -> dict:
-    return _ok(rid, {"project": _require_project(pdb, conn, params).to_dict()})
+def _(rid, params, project_repo) -> dict:
+    return _ok(rid, {"project": _require_project(project_repo, params).to_dict()})
 
 
 @_projects_method("projects.create")
-def _(rid, params, pdb, conn) -> dict:
-    pid = pdb.create_project(
-        conn, name=str(params.get("name") or ""), folders=params.get("folders") or [],
+def _(rid, params, project_repo) -> dict:
+    pid = project_repo.create_project(name=str(params.get("name") or ""), folders=params.get("folders") or [],
         **_pick(params, "slug", "primary_path", "description", "icon", "color", "board_slug"))
     if params.get("use"):
-        pdb.set_active(conn, pid)
+        project_repo.set_active(pid)
     from hermes_cli.observability.shared_metrics_signals import record_feature_used
     record_feature_used("projects")
-    proj = pdb.get_project(conn, pid)
+    proj = project_repo.get_project(pid)
     return _ok(rid, {"project": proj.to_dict() if proj else None})
 
 
 @_projects_method("projects.archive")
-def _(rid, params, pdb, conn) -> dict:
-    proj = _require_project(pdb, conn, params)
-    (pdb.restore_project if params.get("restore") else pdb.archive_project)(conn, proj.id)
-    return _ok(rid, _projects_payload(conn))
+def _(rid, params, project_repo) -> dict:
+    proj = _require_project(project_repo, params)
+    (project_repo.restore_project if params.get("restore") else project_repo.archive_project)(proj.id)
+    return _ok(rid, _projects_payload(project_repo))
 
 
 @_projects_method("projects.delete")
-def _(rid, params, pdb, conn) -> dict:
-    pdb.delete_project(conn, _require_project(pdb, conn, params).id)
-    return _ok(rid, _projects_payload(conn))
+def _(rid, params, project_repo) -> dict:
+    project_repo.delete_project(_require_project(project_repo, params).id)
+    return _ok(rid, _projects_payload(project_repo))
 
 
 @_projects_method("projects.set_active")
-def _(rid, params, pdb, conn) -> dict:
-    pdb.set_active(conn, _require_project(pdb, conn, params).id if params.get("id") else None)
-    return _ok(rid, {"active_id": pdb.get_active_id(conn)})
+def _(rid, params, project_repo) -> dict:
+    project_repo.set_active(_require_project(project_repo, params).id if params.get("id") else None)
+    return _ok(rid, {"active_id": project_repo.get_active_id()})
 
 
 @_projects_method("projects.for_cwd")
-def _(rid, params, pdb, conn) -> dict:
+def _(rid, params, project_repo) -> dict:
     cwd = _completion_cwd(
         {"cwd": str(params.get("cwd") or "").strip()} if params.get("cwd") else {})
-    proj = pdb.project_for_path(conn, cwd)
+    proj = project_repo.project_for_path(cwd)
     return _ok(rid, {
         "project": proj.to_dict() if proj else None, "cwd": cwd,
         "branch": git_probe.branch(cwd)})
@@ -205,7 +203,7 @@ def _repo_discovery_policy_is_default(policy: dict) -> bool:
         _repo_discovery_policy(DEFAULT_CONFIG["desktop"]))
 
 
-def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
+def _scan_discovered_repos_remote(project_repo, policy: dict) -> bool:
     """Backend-side disk scan of the policy roots into the discovery cache. Best-effort:
     failures log and leave the cache untouched. True only when the scan is authoritative
     (every root walked to completion, cap not hit) — only then is the cache write
@@ -217,7 +215,6 @@ def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
     label) pairs into the discovery cache.
     See #81723.
     """
-    from hermes_cli import projects_db as pdb
     roots = policy.get("roots") or []
     excludes = policy.get("exclude_paths") or []
     pairs: list[tuple[str, str | None]] = []
@@ -255,8 +252,7 @@ def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
             break
     if pairs:
         try:
-            pdb.record_discovered_repos(
-                conn, pairs, replace=authoritative, policy_key=_repo_discovery_policy_key(policy))
+            project_repo.record_discovered_repos(pairs, replace=authoritative, policy_key=_repo_discovery_policy_key(policy))
         except Exception:
             logger.debug("discover_repos cache write failed", exc_info=True)
             authoritative = False
@@ -264,7 +260,7 @@ def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
 
 
 def _discover_repos_payload(
-    db, *, conn=None, backfill: bool = True, include_cached: bool = True, persistence=None) -> list[dict]:
+    db, *, project_repo=None, backfill: bool = True, include_cached: bool = True, persistence=None) -> list[dict]:
     """Merge cached filesystem-scanned repos with session-derived roots, junk-filtered, with
     session totals. ``backfill`` persists resolved roots onto session rows — kept OFF the
     per-turn tree path and done only on explicit refresh."""
@@ -303,8 +299,8 @@ def _discover_repos_payload(
         # `last_seen` is scan time, not user activity — never fold it into `last_active`.
         try:
             from hermes_cli import projects_db as pdb
-            with (contextlib.nullcontext(conn) if conn is not None else pdb.connect_closing()) as c:
-                for entry in pdb.list_discovered_repos(c):
+            with (contextlib.nullcontext(project_repo) if project_repo is not None else pdb.open_projects()) as repository:
+                for entry in repository.list_discovered_repos():
                     root = str(entry.get("root") or "")
                     if root and not _is_repo_junk(root):
                         agg = _agg(root)
@@ -367,17 +363,16 @@ def _project_tree_inputs(
     from hermes_cli import projects_db as pdb
     policy = _repo_discovery_policy()
     policy_key = _repo_discovery_policy_key(policy)
-    with pdb.connect_closing() as conn:
+    with pdb.open_projects() as project_repo:
         if include_discovered:
-            pdb.reconcile_discovered_repos_policy(
-                conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
-        projects = [p.to_dict() for p in pdb.list_projects(conn)]
-        active_id = pdb.get_active_id(conn)
+            project_repo.reconcile_discovered_repos_policy(policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
+        projects = [p.to_dict() for p in project_repo.list_projects()]
+        active_id = project_repo.get_active_id()
         # backfill stays off the hot tree path — grouping uses the live resolver.
         discovered = []
         if include_discovered:
             discovered = _discover_repos_payload(
-                None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
+                None, project_repo=project_repo, backfill=False, include_cached=policy["enabled"], persistence=persistence)
     return sessions, projects, discovered, active_id
 
 

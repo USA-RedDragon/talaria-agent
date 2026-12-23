@@ -1402,8 +1402,8 @@ def _project_info_for_cwd(cwd: str) -> dict | None:
         return None
     try:
         from hermes_cli import projects_db as pdb
-        with pdb.connect_closing() as conn:
-            project = pdb.project_for_path(conn, cwd)
+        with pdb.open_projects() as project_repo:
+            project = project_repo.project_for_path(cwd)
         return None if project is None else {
             "id": project.id, "slug": project.slug, "name": project.name, "primary_path": project.primary_path}
     except Exception:

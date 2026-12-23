@@ -758,8 +758,8 @@ def test_create_explicit_scratch_ignores_ambient_board_project(
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    with pdb.connect_closing() as pconn:
-        project_id = pdb.create_project(pconn, name="Ambient", primary_path=str(repo))
+    with pdb.open_projects() as pconn:
+        project_id = pconn.create_project(name="Ambient", primary_path=str(repo))
     kb.write_board_metadata("default", project_id=project_id)
     kb.create_board("target", name="Target", project_id=project_id if target_scoped else "")
 

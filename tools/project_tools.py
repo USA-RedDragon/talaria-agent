@@ -64,18 +64,17 @@ def _apply_workspace(task_id: Optional[str], path: Optional[str], name: str) -> 
     return ("pending" if verdict == "pending" else True), None
 
 
-def _resolve(conn, token: str):
-    from hermes_cli import projects_db as pdb
+def _resolve(projects, token: str):
     token = (token or "").strip()
     if not token:
         return None
-    projects = pdb.list_projects(conn, include_archived=True)
+    entries = projects.list_projects(include_archived=True)
     # Exact id / slug / name first, then case-insensitive slug / name.
-    for proj in projects:
+    for proj in entries:
         if token in (proj.id, proj.slug) or proj.name == token:
             return proj
     low = token.lower()
-    for proj in projects:
+    for proj in entries:
         if proj.slug.lower() == low or proj.name.lower() == low:
             return proj
     return None
@@ -90,8 +89,8 @@ def _activated(proj, task_id: Optional[str]) -> str:
     primary = _primary_path(proj)
     moved, reason = _apply_workspace(task_id, primary, proj.name)
     if not moved:
-        with pdb.connect_closing() as conn:
-            pdb.set_active(conn, proj.id)
+        with pdb.open_projects() as projects:
+            projects.set_active(proj.id)
     result = {"success": True, "id": proj.id, "slug": proj.slug, "name": proj.name,
               "primary_path": primary, "moved": moved}
     if reason is not None:
@@ -102,12 +101,11 @@ def _activated(proj, task_id: Optional[str]) -> str:
     return json.dumps(result)
 
 
-def _calling_session_project_id(conn, task_id: Optional[str]) -> tuple[bool, Optional[str]]:
+def _calling_session_project_id(projects, task_id: Optional[str]) -> tuple[bool, Optional[str]]:
     """``(scoped, project_id)`` for the calling session. The GUI gateway registers each session's
     workspace (``cwd_source``) in the terminal override table, and a Desktop or TUI chat the gateway
     owns runs its turn with its frozen policy bound (its ``cwd`` is the workspace); any other caller
     (CLI, scripts, kanban) is unscoped and falls back to the profile-global pointer."""
-    from hermes_cli import projects_db as pdb
     from tools.terminal_tool import resolve_task_overrides
     overrides = resolve_task_overrides(task_id) if task_id else {}
     if "cwd_source" in overrides:
@@ -121,25 +119,25 @@ def _calling_session_project_id(conn, task_id: Optional[str]) -> tuple[bool, Opt
         if not task_id or policy is None or policy.source not in ("gui", "tui"):
             return False, None
         cwd = policy.cwd
-    project = pdb.project_for_path(conn, cwd) if cwd else None
+    project = projects.project_for_path(cwd) if cwd else None
     return True, project.id if project else None
 
 
 def project_list(task_id: Optional[str] = None) -> str:
     from hermes_cli import projects_db as pdb
-    with pdb.connect_closing() as conn:
+    with pdb.open_projects() as projects:
         # Another tab's switch moves the profile-global pointer; this chat's project is its own cwd.
-        scoped, active = _calling_session_project_id(conn, task_id)
+        scoped, active = _calling_session_project_id(projects, task_id)
         if not scoped:
-            active = pdb.get_active_id(conn)
-        projects = pdb.list_projects(conn)
+            active = projects.get_active_id()
+        entries = projects.list_projects()
     return json.dumps({
         "active_id": active,
         "projects": [
             {
                 "id": p.id, "slug": p.slug, "name": p.name,
                 "primary_path": _primary_path(p), "active": p.id == active}
-            for p in projects]})
+            for p in entries]})
 
 
 def project_create(name: str, path: Optional[str] = None, task_id: Optional[str] = None) -> str:
@@ -151,15 +149,15 @@ def project_create(name: str, path: Optional[str] = None, task_id: Optional[str]
     if folder:
         folder = os.path.abspath(os.path.expanduser(folder))
     try:
-        with pdb.connect_closing() as conn:
-            existing = pdb.find_by_primary_path(conn, folder) if folder else None
+        with pdb.open_projects() as projects:
+            existing = projects.find_by_primary_path(folder) if folder else None
             if existing is not None:
                 # Idempotent create: the folder already belongs to a project. Reusing it beats minting
                 # a duplicate — duplicated projects render N identical sidebar subtrees (#75820).
                 proj = existing
             else:
-                pid = pdb.create_project(conn, name=name, folders=[folder] if folder else [], primary_path=folder or None)
-                proj = pdb.get_project(conn, pid)
+                pid = projects.create_project(name=name, folders=[folder] if folder else [], primary_path=folder or None)
+                proj = projects.get_project(pid)
     except ValueError as exc:
         return json.dumps({"success": False, "error": str(exc)})
     if proj is None:
@@ -171,8 +169,8 @@ def project_create(name: str, path: Optional[str] = None, task_id: Optional[str]
 
 def project_switch(project: str, task_id: Optional[str] = None) -> str:
     from hermes_cli import projects_db as pdb
-    with pdb.connect_closing() as conn:
-        proj = _resolve(conn, project)
+    with pdb.open_projects() as projects:
+        proj = _resolve(projects, project)
         if proj is None:
             return json.dumps({"success": False, "error": f"no project matching '{project}'"})
     return _activated(proj, task_id)

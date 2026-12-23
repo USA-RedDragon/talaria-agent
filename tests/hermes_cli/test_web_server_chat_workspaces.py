@@ -44,9 +44,9 @@ def test_workspaces_lists_projects_and_discovered_repos(client, tmp_path):
     proj_dir.mkdir()
     repo_dir = tmp_path / "scanned"
     repo_dir.mkdir()
-    with pdb.connect_closing() as conn:
-        pdb.create_project(conn, name="Demo", folders=[str(proj_dir)])
-        pdb.record_discovered_repos(conn, [(str(repo_dir), "scanned")], replace=True, policy_key="k")
+    with pdb.open_projects() as conn:
+        conn.create_project(name="Demo", folders=[str(proj_dir)])
+        conn.record_discovered_repos([(str(repo_dir), "scanned")], replace=True, policy_key="k")
 
     body = client.get("/api/chat/workspaces").json()
 

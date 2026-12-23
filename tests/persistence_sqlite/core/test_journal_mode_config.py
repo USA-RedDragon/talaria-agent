@@ -283,7 +283,7 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     from cron import executions
     from gateway import delivery_ledger
     from gateway.platforms.api_server import ResponseStore
-    from hermes_cli import projects_db
+    from persistence.sqlite import projects
     from hermes_cli import kanban_db_connect as kbc
     from persistence.sqlite._holder import StoreHolder
     from persistence_assembly import open_discord_recovery_ledger, open_persistence_reader
@@ -346,7 +346,7 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     finally:
         kanban_conn.close()
 
-    projects_conn = projects_db.connect(db_path=tmp_path / "projects.db")
+    projects_conn = projects._connect(tmp_path / "projects.db")
     try:
         observed["projects"] = projects_conn.execute(
             "PRAGMA journal_mode"

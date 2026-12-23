@@ -27,8 +27,8 @@ async def _chat(tmp_path, monkeypatch, source='gui'):
     monkeypatch.setattr(local_desktop_ui, '_workspace_routes', {})
     monkeypatch.setattr(local_desktop_ui, '_process_routes', {})
     monkeypatch.setattr(project_tools, '_workspace_callback', None)
-    db_path, connect_closing = tmp_path / 'projects.db', pdb.connect_closing
-    monkeypatch.setattr(pdb, 'connect_closing', lambda: connect_closing(db_path=db_path))
+    projects_home, open_projects = tmp_path, pdb.open_projects
+    monkeypatch.setattr(pdb, 'open_projects', lambda: open_projects(projects_home))
     home = _home(monkeypatch)
     start, worktree = tmp_path / 'start', tmp_path / 'worktree'
     start.mkdir(), worktree.mkdir()
@@ -36,7 +36,7 @@ async def _chat(tmp_path, monkeypatch, source='gui'):
     owner = _connect(authority)
     sid = (await _call(owner, 'session.create', request_id='t', source=source, cwd=str(start)))['session_id']
     return SimpleNamespace(built=built, store=store, authority=authority, owner=owner, sid=sid, start=start,
-                           worktree=worktree, db_path=db_path, connect_closing=connect_closing)
+                           worktree=worktree, projects_home=projects_home, open_projects=open_projects)
 
 
 def _in_turn(chat, fn):
@@ -103,8 +103,8 @@ async def test_the_move_lands_when_the_turn_ends(tmp_path, monkeypatch):
         created = _in_turn(chat, turn)
         assert created['moved'] == 'pending' and str(chat.worktree) in created['note'], created
         assert chat.built[-1].ran[-1] == str(chat.start)  # the turn that asked keeps its folder
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            assert pdb.get_active_id(conn) is None  # a chat that moves leaves the shared pointer alone
+        with chat.open_projects(chat.projects_home) as conn:
+            assert conn.get_active_id() is None  # a chat that moves leaves the shared pointer alone
 
         events = []
         stream = chat.authority.sessions[chat.sid].event_stream
@@ -203,8 +203,8 @@ async def test_list_after_a_move_names_the_chats_own_project(tmp_path, monkeypat
     try:
         other = tmp_path / 'other'
         other.mkdir()
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            pdb.set_active(conn, pdb.create_project(conn, name='Other', folders=[str(other)], primary_path=str(other)))
+        with chat.open_projects(chat.projects_home) as conn:
+            conn.set_active(conn.create_project(name='Other', folders=[str(other)], primary_path=str(other)))
         created = _move(chat, chat.worktree)
         await _boundary(chat)
         listed = _in_turn(chat, lambda: json.loads(project_tools.project_list(task_id=chat.sid)))
@@ -220,10 +220,10 @@ async def test_list_in_a_chat_without_project_tools_keeps_the_shared_pointer(tmp
     from tools import project_tools
     chat = await _chat(tmp_path, monkeypatch, source='cli')
     try:
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            pointer = pdb.create_project(conn, name='Pointer', folders=[str(tmp_path / 'p')])
-            pdb.create_project(conn, name='Start', folders=[str(chat.start)])
-            pdb.set_active(conn, pointer)
+        with chat.open_projects(chat.projects_home) as conn:
+            pointer = conn.create_project(name='Pointer', folders=[str(tmp_path / 'p')])
+            conn.create_project(name='Start', folders=[str(chat.start)])
+            conn.set_active(pointer)
         listed = _in_turn(chat, lambda: json.loads(project_tools.project_list(task_id=chat.sid)))
         assert listed['active_id'] == pointer
     finally:
@@ -286,8 +286,8 @@ async def test_a_cli_chat_on_the_gateway_keeps_its_folder(tmp_path, monkeypatch)
         assert chat.authority.sessions[chat.sid].pending_workspace is None
         await _boundary(chat)
         assert _policy(chat.authority, chat.sid).cwd == str(chat.start)
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            assert pdb.get_active_id(conn) == result['id']
+        with chat.open_projects(chat.projects_home) as conn:
+            assert conn.get_active_id() == result['id']
     finally:
         await _closed(chat)
 
@@ -297,16 +297,16 @@ async def test_create_from_a_desktop_chat_leaves_the_chat_and_the_active_project
     from hermes_cli import projects_db as pdb
     chat = await _chat(tmp_path, monkeypatch)
     try:
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            pointer = pdb.create_project(conn, name='Pointer', folders=[str(tmp_path / 'p')])
-            pdb.set_active(conn, pointer)
+        with chat.open_projects(chat.projects_home) as conn:
+            pointer = conn.create_project(name='Pointer', folders=[str(tmp_path / 'p')])
+            conn.set_active(pointer)
         result = _create(chat, chat.worktree)
         assert result['success'] is True and 'moved' not in result, result
         assert chat.authority.sessions[chat.sid].pending_workspace is None
         await _boundary(chat)
         assert _policy(chat.authority, chat.sid).cwd == str(chat.start)
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            assert pdb.get_active_id(conn) == pointer
+        with chat.open_projects(chat.projects_home) as conn:
+            assert conn.get_active_id() == pointer
     finally:
         await _closed(chat)
 
@@ -318,8 +318,8 @@ async def test_a_delegated_childs_switch_never_moves_the_parent(tmp_path, monkey
     from tools.terminal_tool import register_container_alias
     chat = await _chat(tmp_path, monkeypatch)
     try:
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            pdb.create_project(conn, name='Worktree', folders=[str(chat.worktree)], primary_path=str(chat.worktree))
+        with chat.open_projects(chat.projects_home) as conn:
+            conn.create_project(name='Worktree', folders=[str(chat.worktree)], primary_path=str(chat.worktree))
 
         def child_call():
             register_container_alias('child-task', chat.sid)  # what delegate_task does at spawn
@@ -343,8 +343,8 @@ async def test_a_messaging_chat_viewed_in_desktop_is_told_it_did_not_move(tmp_pa
     authority = chat.authority
     authority.sessions['telegram-row'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='42'), 'tg:42')
     try:
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            pid = pdb.create_project(conn, name='Worktree', folders=[str(chat.worktree)], primary_path=str(chat.worktree))
+        with chat.open_projects(chat.projects_home) as conn:
+            pid = conn.create_project(name='Worktree', folders=[str(chat.worktree)], primary_path=str(chat.worktree))
         turn = SimpleNamespace(_approval_owner=(authority, 'telegram-row', 1), _publish_execution=lambda *a: True,
                                _ctx=SimpleNamespace(session_id='telegram-row', session_key='tg:42'))
         token = local_desktop_ui.wire(turn, SimpleNamespace())
@@ -354,8 +354,8 @@ async def test_a_messaging_chat_viewed_in_desktop_is_told_it_did_not_move(tmp_pa
             local_desktop_ui.release(token)
         assert result['moved'] is False and result['not_moved_reason'], result
         assert authority.sessions['telegram-row'].pending_workspace is None
-        with chat.connect_closing(db_path=chat.db_path) as conn:
-            assert pdb.get_active_id(conn) == pid
+        with chat.open_projects(chat.projects_home) as conn:
+            assert conn.get_active_id() == pid
     finally:
         await _closed(chat)
 

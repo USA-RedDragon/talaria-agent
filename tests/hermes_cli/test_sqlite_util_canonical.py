@@ -67,7 +67,7 @@ _STORE_OPENERS = (
     ("cron.incidents", "_connect"),
     ("cron.notepad", "_connect"),
     ("cron.delivery_queue", "_connect"),
-    ("hermes_cli.projects_db", "connect"),
+    ("persistence.sqlite.projects", "_connect"),
 )
 
 
@@ -98,7 +98,7 @@ def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, 
         monkeypatch.setattr(module, "open_db", spy)
     opener = getattr(module, attr)
     args = ()
-    if module_name == "hermes_cli.projects_db":
+    if module_name == "persistence.sqlite.projects":
         args = (tmp_path / "projects.db",)
     conn = opener(*args)
     try:

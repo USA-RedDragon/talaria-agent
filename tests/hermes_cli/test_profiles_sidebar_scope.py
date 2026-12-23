@@ -88,8 +88,8 @@ def _seed_session(home, session_id, *, source, cwd=None, tokens=None, cost=None,
 def _seed_project(home, name, folder):
     from hermes_cli import projects_db
 
-    with projects_db.connect_closing(db_path=home / "projects.db") as conn:
-        return projects_db.create_project(conn, name=name, folders=[str(folder)])
+    with projects_db.open_projects(home) as conn:
+        return conn.create_project(name=name, folders=[str(folder)])
 
 
 def _slice_ids(payload, slice_name):

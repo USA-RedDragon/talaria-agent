@@ -52,8 +52,8 @@ def client(kanban_home):
 def project(tmp_path):
     repo = tmp_path / "widget-repo"
     repo.mkdir()
-    with pdb.connect_closing() as conn:
-        pid = pdb.create_project(conn, name="Widget", primary_path=str(repo))
+    with pdb.open_projects() as conn:
+        pid = conn.create_project(name="Widget", primary_path=str(repo))
     return {"id": pid, "primary_path": str(repo)}
 
 

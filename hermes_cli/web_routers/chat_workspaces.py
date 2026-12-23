@@ -53,13 +53,13 @@ def _collect_workspaces(profile: Optional[str], scan: bool) -> dict:
             raise
         persistence = None
     try:
-        with pdb.connect_closing() as conn:
+        with pdb.open_projects() as project_repo:
             policy = gateway._repo_discovery_policy()
             if scan and policy["enabled"]:
-                gateway._scan_discovered_repos_remote(conn, policy)
-            projects = [p.to_dict() for p in pdb.list_projects(conn)]
+                gateway._scan_discovered_repos_remote(project_repo, policy)
+            projects = [p.to_dict() for p in project_repo.list_projects()]
             repos = gateway._discover_repos_payload(
-                None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
+                None, project_repo=project_repo, backfill=False, include_cached=policy["enabled"], persistence=persistence)
     finally:
         if persistence is not None:
             persistence.close()

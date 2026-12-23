@@ -17,9 +17,9 @@ import inspect
 import logging
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Hashable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
 from persistence.authority.runtime import TurnCarryReader
@@ -30,6 +30,7 @@ from persistence.core.errors import StorageDiagnostics
 from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
+from persistence.projects import ProjectRepository
 
 __all__ = [
     "Persistence",
@@ -44,9 +45,11 @@ __all__ = [
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
+    "open_projects",
     "open_store_admin",
     "open_turn_carry_reader",
     "profile_scope",
+    "projects_change_token",
     "set_storage_observer",
     "storage_diagnostics",
     "storage_health",
@@ -340,6 +343,18 @@ def open_companion_reader(db_path: Path) -> CompanionReader:
     from persistence.sqlite.conversation.companion import SQLiteCompanionReader
 
     return SQLiteCompanionReader(db_path)
+
+
+def open_projects(home: Path) -> AbstractContextManager[ProjectRepository]:
+    from persistence.sqlite.projects import open_sqlite_projects
+
+    return open_sqlite_projects(home)
+
+
+def projects_change_token(home: Path) -> Hashable | None:
+    from persistence.sqlite.projects import sqlite_projects_change_token
+
+    return sqlite_projects_change_token(home)
 
 
 def store_location(scope: ProfileScope) -> Optional[Path]:

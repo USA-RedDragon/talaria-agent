@@ -60,8 +60,8 @@ def test_create_board_accepts_project_id(fresh_home):
 def test_create_task_inherits_board_project(fresh_home, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    with pdb.connect_closing() as pconn:
-        proj_id = pdb.create_project(pconn, name="Widget", primary_path=str(repo))
+    with pdb.open_projects() as pconn:
+        proj_id = pconn.create_project(name="Widget", primary_path=str(repo))
 
     kb.create_board("scoped", name="Scoped", project_id=proj_id)
     conn = kbc.connect(board="scoped")
@@ -75,9 +75,9 @@ def test_create_task_inherits_board_project(fresh_home, tmp_path):
 def test_create_task_explicit_project_beats_board(fresh_home, tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    with pdb.connect_closing() as pconn:
-        board_proj = pdb.create_project(pconn, name="BoardProj", primary_path=str(tmp_path / "a"))
-        task_proj = pdb.create_project(pconn, name="TaskProj", primary_path=str(tmp_path / "b"))
+    with pdb.open_projects() as pconn:
+        board_proj = pconn.create_project(name="BoardProj", primary_path=str(tmp_path / "a"))
+        task_proj = pconn.create_project(name="TaskProj", primary_path=str(tmp_path / "b"))
 
     kb.create_board("scoped2", name="Scoped2", project_id=board_proj)
     conn = kbc.connect(board="scoped2")
@@ -94,8 +94,8 @@ def test_create_task_explicit_scratch_beats_board(fresh_home, tmp_path):
     scratch, while an omitted kind still inherits the project worktree."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    with pdb.connect_closing() as pconn:
-        proj_id = pdb.create_project(pconn, name="Widget", primary_path=str(repo))
+    with pdb.open_projects() as pconn:
+        proj_id = pconn.create_project(name="Widget", primary_path=str(repo))
 
     kb.create_board("scoped3", name="Scoped3", project_id=proj_id)
     conn = kbc.connect(board="scoped3")

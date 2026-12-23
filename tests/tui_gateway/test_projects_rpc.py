@@ -228,9 +228,9 @@ def test_remote_scan_failure_merges_instead_of_replacing_cache(tmp_path, monkeyp
 
     # A cached repo the partial scan never visits, parked OUTSIDE the scan roots.
     seed = _git_repo(tmp_path / "elsewhere" / "seed-repo")
-    with pdb.connect_closing() as conn:
-        pdb.record_discovered_repos(conn, [(seed, "seed-repo")])
-        seeded = [r["root"] for r in pdb.list_discovered_repos(conn)]
+    with pdb.open_projects() as conn:
+        conn.record_discovered_repos([(seed, "seed-repo")])
+        seeded = [r["root"] for r in conn.list_discovered_repos()]
     assert seed in seeded
 
     good = _git_repo(tmp_path / "good-repo")
@@ -249,9 +249,9 @@ def test_remote_scan_failure_merges_instead_of_replacing_cache(tmp_path, monkeyp
 
     policy = {"enabled": True, "roots": [good, bad_root], "exclude_paths": []}
 
-    with pdb.connect_closing() as conn:
+    with pdb.open_projects() as conn:
         authoritative = server._scan_discovered_repos_remote(conn, policy)
-        joined = [r["root"] for r in pdb.list_discovered_repos(conn)]
+        joined = [r["root"] for r in conn.list_discovered_repos()]
 
     # The scan found the good repo and merged it, but the failed root means the
     # result is not authoritative, so it must NOT have replaced the cache.
@@ -281,9 +281,9 @@ def test_remote_scan_missing_root_does_not_wipe_cache(tmp_path):
 
     # A cached repo the scan never visits, parked OUTSIDE the scan roots.
     seed = _git_repo(tmp_path / "elsewhere" / "seed-repo")
-    with pdb.connect_closing() as conn:
-        pdb.record_discovered_repos(conn, [(seed, "seed-repo")])
-        seeded = [r["root"] for r in pdb.list_discovered_repos(conn)]
+    with pdb.open_projects() as conn:
+        conn.record_discovered_repos([(seed, "seed-repo")])
+        seeded = [r["root"] for r in conn.list_discovered_repos()]
     assert seed in seeded
 
     good = _git_repo(tmp_path / "good-repo")
@@ -295,9 +295,9 @@ def test_remote_scan_missing_root_does_not_wipe_cache(tmp_path):
 
     policy = {"enabled": True, "roots": [good, missing_root], "exclude_paths": []}
 
-    with pdb.connect_closing() as conn:
+    with pdb.open_projects() as conn:
         authoritative = server._scan_discovered_repos_remote(conn, policy)
-        joined = [r["root"] for r in pdb.list_discovered_repos(conn)]
+        joined = [r["root"] for r in conn.list_discovered_repos()]
 
     # The missing root is not authoritative, so the scan must merge, not wipe.
     assert not authoritative
@@ -324,14 +324,14 @@ def test_remote_scan_full_authoritative_replaces_cache(tmp_path):
     scandir.mkdir()
     fresh = _git_repo(scandir / "fresh-repo")
 
-    with pdb.connect_closing() as conn:
-        pdb.record_discovered_repos(conn, [(stale, "stale-repo")])
+    with pdb.open_projects() as conn:
+        conn.record_discovered_repos([(stale, "stale-repo")])
 
     policy = {"enabled": True, "roots": [str(scandir)], "exclude_paths": []}
 
-    with pdb.connect_closing() as conn:
+    with pdb.open_projects() as conn:
         authoritative = server._scan_discovered_repos_remote(conn, policy)
-        joined = [r["root"] for r in pdb.list_discovered_repos(conn)]
+        joined = [r["root"] for r in conn.list_discovered_repos()]
 
     assert authoritative
     assert fresh in joined
@@ -589,8 +589,8 @@ def _cached_repo_labels(home: Path) -> list[str]:
     """Labels in ``home``'s discovered-repo cache, read straight off disk."""
     from hermes_cli import projects_db as pdb
 
-    with pdb.connect_closing(home / "projects.db") as conn:
-        return sorted(str(entry.get("label") or "") for entry in pdb.list_discovered_repos(conn))
+    with pdb.open_projects(home) as conn:
+        return sorted(str(entry.get("label") or "") for entry in conn.list_discovered_repos())
 
 
 def test_projects_reads_are_scoped_to_the_requested_profile(monkeypatch, tmp_path):

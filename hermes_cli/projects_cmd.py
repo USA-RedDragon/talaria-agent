@@ -80,22 +80,22 @@ def _err(message: str) -> int:
     return 1
 
 
-def _resolve(conn, ident: str):
-    proj = pdb.get_project(conn, ident)
+def _resolve(projects, ident: str):
+    proj = projects.get_project(ident)
     if proj is None:
         _err(f"no such project: {ident}")
     return proj
 
 
 def _db_command(fn):
-    """Open the DB and run ``fn(args, conn)``; a ``str`` result is printed (rc 0), an ``int`` is the rc;
+    """Open the project repository and run ``fn(args, projects)``; a ``str`` result is printed (rc 0), an ``int`` is the rc;
     a ``ValueError`` prints ``project: …`` and exits 2."""
 
     @functools.wraps(fn)
     def wrapper(args: argparse.Namespace) -> int:
         try:
-            with pdb.connect_closing() as conn:
-                out = fn(args, conn)
+            with pdb.open_projects() as projects:
+                out = fn(args, projects)
         except ValueError as exc:
             print(f"project: {exc}", file=sys.stderr)
             return 2
@@ -108,12 +108,12 @@ def _db_command(fn):
 
 
 def _with_project(fn):
-    """Like ``_db_command`` but also resolves ``args.project`` into ``fn(args, conn, proj)``."""
+    """Like ``_db_command`` but also resolves ``args.project`` into ``fn(args, projects, proj)``."""
 
     @functools.wraps(fn)
-    def wrapper(args: argparse.Namespace, conn):
-        proj = _resolve(conn, args.project)
-        return 1 if proj is None else fn(args, conn, proj)
+    def wrapper(args: argparse.Namespace, projects):
+        proj = _resolve(projects, args.project)
+        return 1 if proj is None else fn(args, projects, proj)
 
     return _db_command(wrapper)
 
@@ -131,14 +131,13 @@ def _print_project(proj) -> None:
 
 
 @_db_command
-def _cmd_create(args, conn) -> int:
-    pid = pdb.create_project(
-        conn, name=args.name, slug=args.slug, folders=args.folders, primary_path=args.primary,
+def _cmd_create(args, projects) -> int:
+    pid = projects.create_project(name=args.name, slug=args.slug, folders=args.folders, primary_path=args.primary,
         description=args.description, icon=args.icon, color=args.color, board_slug=args.board,
     )
     if args.use:
-        pdb.set_active(conn, pid)
-    proj = pdb.get_project(conn, pid)
+        projects.set_active(pid)
+    proj = projects.get_project(pid)
     if proj is None:
         print("project: vanished after create", file=sys.stderr)
         return 2
@@ -148,9 +147,9 @@ def _cmd_create(args, conn) -> int:
 
 
 @_db_command
-def _cmd_list(args, conn):
-    active = pdb.get_active_id(conn)
-    projs = pdb.list_projects(conn, include_archived=getattr(args, "include_archived", False))
+def _cmd_list(args, projects):
+    active = projects.get_active_id()
+    projs = projects.list_projects(include_archived=getattr(args, "include_archived", False))
     if not projs:
         return "No projects yet. Create one with `hermes project create <name>`."
     for p in projs:
@@ -160,57 +159,57 @@ def _cmd_list(args, conn):
 
 
 @_with_project
-def _cmd_show(args, conn, proj) -> int:
+def _cmd_show(args, projects, proj) -> int:
     _print_project(proj)
     return 0
 
 
 @_with_project
-def _cmd_add_folder(args, conn, proj) -> str:
-    path = pdb.add_folder(conn, proj.id, args.path, label=args.label, is_primary=args.primary)
+def _cmd_add_folder(args, projects, proj) -> str:
+    path = projects.add_folder(proj.id, args.path, label=args.label, is_primary=args.primary)
     return f"Added {path} to {proj.slug}"
 
 
 @_with_project
-def _cmd_remove_folder(args, conn, proj):
-    if not pdb.remove_folder(conn, proj.id, args.path):
+def _cmd_remove_folder(args, projects, proj):
+    if not projects.remove_folder(proj.id, args.path):
         return _err(f"folder not in project: {args.path}")
     return f"Removed {args.path} from {proj.slug}"
 
 
 @_with_project
-def _cmd_rename(args, conn, proj) -> str:
-    pdb.update_project(conn, proj.id, name=args.name)
+def _cmd_rename(args, projects, proj) -> str:
+    projects.update_project(proj.id, name=args.name)
     return f"Renamed {proj.slug} -> {args.name}"
 
 
 @_with_project
-def _cmd_set_primary(args, conn, proj):
-    if not pdb.set_primary(conn, proj.id, args.path):
+def _cmd_set_primary(args, projects, proj):
+    if not projects.set_primary(proj.id, args.path):
         return _err(f"'{args.path}' is not a folder of {proj.slug}; add it first with `hermes project add-folder`.")
     return f"Set primary of {proj.slug} -> {args.path}"
 
 
 @_db_command
-def _cmd_use(args, conn):
+def _cmd_use(args, projects):
     if not args.project:
-        pdb.set_active(conn, None)
+        projects.set_active(None)
         return "Cleared active project"
-    proj = _resolve(conn, args.project)
+    proj = _resolve(projects, args.project)
     if proj is None:
         return 1
-    pdb.set_active(conn, proj.id)
+    projects.set_active(proj.id)
     return f"Active project: {proj.slug}"
 
 
 def _flag_command(op: str, verb: str):
-    """Handler for ``pdb.<op>(conn, proj.id)`` followed by ``"<verb> <slug>"``."""
-    return _with_project(lambda args, conn, proj: (getattr(pdb, op)(conn, proj.id), f"{verb} {proj.slug}")[1])
+    """Handler for ``projects.<op>(proj.id)`` followed by ``"<verb> <slug>"``."""
+    return _with_project(lambda args, projects, proj: (getattr(projects, op)(proj.id), f"{verb} {proj.slug}")[1])
 
 
 @_with_project
-def _cmd_bind_board(args, conn, proj) -> str:
-    pdb.update_project(conn, proj.id, board_slug=args.board)
+def _cmd_bind_board(args, projects, proj) -> str:
+    projects.update_project(proj.id, board_slug=args.board)
     if not args.board.strip():
         return f"Unbound board from {proj.slug}"
     if proj.primary_path:  # best-effort: point the bound board's default_workdir at the primary repo

@@ -30,8 +30,8 @@ async def test_desktop_project_switch_in_a_local_viewer_turn_moves_the_session(t
     monkeypatch.setattr(local_desktop_ui, '_workspace_routes', {})
     monkeypatch.setattr(local_desktop_ui, '_process_routes', {})
     monkeypatch.setattr(project_tools, '_workspace_callback', None)
-    db_path, connect_closing = tmp_path / 'projects.db', pdb.connect_closing
-    monkeypatch.setattr(pdb, 'connect_closing', lambda: connect_closing(db_path=db_path))
+    projects_home, open_projects = tmp_path, pdb.open_projects
+    monkeypatch.setattr(pdb, 'open_projects', lambda: open_projects(projects_home))
     home = _home(monkeypatch)
     start, worktree = tmp_path / 'start', tmp_path / 'worktree'
     start.mkdir(), worktree.mkdir()
@@ -54,8 +54,8 @@ async def test_desktop_project_switch_in_a_local_viewer_turn_moves_the_session(t
             local_desktop_ui.release(token)
         assert created['success'] is True and created['moved'] == 'pending', created
         assert built[-1].ran[-1] == str(start), [(b.cwd, b.ran) for b in built]
-        with connect_closing(db_path=db_path) as conn:
-            assert pdb.get_active_id(conn) is None  # a moved chat leaves the profile-global pointer alone
+        with open_projects(projects_home) as conn:
+            assert conn.get_active_id() is None  # a moved chat leaves the profile-global pointer alone
         assert authority.sessions[sid].pending_workspace == str(worktree)
 
         await apply_pending_workspace(authority, SessionRef(authority.profile_id, sid), authority.sessions[sid])

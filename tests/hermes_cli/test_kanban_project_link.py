@@ -22,9 +22,9 @@ def kanban_conn(tmp_path):
 
 
 def _make_project(name="Web App", repo="/tmp/webapp"):
-    with pdb.connect_closing() as pc:
-        pid = pdb.create_project(pc, name=name, folders=[repo])
-        return pdb.get_project(pc, pid)
+    with pdb.open_projects() as pc:
+        pid = pc.create_project(name=name, folders=[repo])
+        return pc.get_project(pid)
 
 
 def test_project_linked_task_gets_deterministic_worktree_and_branch(kanban_conn):
@@ -63,5 +63,3 @@ def test_unlinked_task_unchanged(kanban_conn):
     # No branch is persisted — the worker still owns the wt/<id> fallback for
     # genuinely ad-hoc worktree tasks, but unlinked scratch tasks have none.
     assert task.branch_name is None
-
-

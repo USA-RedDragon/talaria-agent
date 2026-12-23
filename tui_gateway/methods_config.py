@@ -77,8 +77,8 @@ def _projects_handler(name: str):
     return deco
 
 
-def _reconcile_repo_discovery(pdb, conn, policy, policy_key):
-    pdb.reconcile_discovered_repos_policy(conn, policy_key,
+def _reconcile_repo_discovery(project_repo, policy, policy_key):
+    project_repo.reconcile_discovered_repos_policy(policy_key,
                                           preserve_unversioned=_repo_discovery_policy_is_default(policy))
 
 
@@ -89,14 +89,14 @@ def _(rid, params: dict) -> dict:
     with _profile_db(params) as db:
         from hermes_cli import projects_db as pdb
         policy = _repo_discovery_policy()
-        with pdb.connect_closing() as conn:
-            _reconcile_repo_discovery(pdb, conn, policy, _repo_discovery_policy_key(policy))
+        with pdb.open_projects() as project_repo:
+            _reconcile_repo_discovery(project_repo, policy, _repo_discovery_policy_key(policy))
             # `scan=true` (remote-gateway desktop): its native scan only sees its own filesystem,
             # so the host scans the policy roots so zero-session repos surface.
             # See #81723.
             if params.get("scan") and policy["enabled"]:
-                _scan_discovered_repos_remote(conn, policy)
-            repos = _discover_repos_payload(db, conn=conn, include_cached=policy["enabled"])
+                _scan_discovered_repos_remote(project_repo, policy)
+            repos = _discover_repos_payload(db, project_repo=project_repo, include_cached=policy["enabled"])
         return _ok(rid, {"repos": repos, "discovery_policy": policy})
 
 
@@ -115,12 +115,12 @@ def _(rid, params: dict) -> dict:
     pairs = [(item, None) if isinstance(item, str) else (str(item["root"]), item.get("label"))
              for item in params.get("repos") or []
              if isinstance(item, str) or (isinstance(item, dict) and item.get("root"))]
-    with pdb.connect_closing() as conn:
-        _reconcile_repo_discovery(pdb, conn, policy, policy_key)
+    with pdb.open_projects() as project_repo:
+        _reconcile_repo_discovery(project_repo, policy, policy_key)
         if accepted:
-            pdb.record_discovered_repos(conn, pairs, replace=True, policy_key=policy_key)
+            project_repo.record_discovered_repos(pairs, replace=True, policy_key=policy_key)
         elif not policy["enabled"]:
-            pdb.clear_discovered_repos(conn, policy_key=policy_key)
+            project_repo.clear_discovered_repos(policy_key=policy_key)
     with _profile_db(params) as db:
         repos = _discover_repos_payload(db, include_cached=policy["enabled"])
         return _ok(rid, {"repos": repos, "accepted": accepted, "discovery_policy": policy})

@@ -69,8 +69,8 @@ def _project(cwd):
         return None
     from hermes_cli import projects_db as pdb
     try:
-        with pdb.connect_closing() as conn:
-            project = pdb.project_for_path(conn, cwd)
+        with pdb.open_projects() as project_repo:
+            project = project_repo.project_for_path(cwd)
     except Exception:  # health: allow BLE001 -- main's resolver: an unreadable projects.db names no project
         logger.debug("failed to resolve project for cwd", exc_info=True)
         return None

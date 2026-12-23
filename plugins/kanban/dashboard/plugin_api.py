@@ -1347,8 +1347,8 @@ def _resolve_project(ref: Optional[str]) -> tuple[Optional[str], Optional[str], 
         return None, None, None
     with _errors_to_500("projects unavailable"):
         from hermes_cli import projects_db as pdb
-        with pdb.connect_closing() as pconn:
-            proj = pdb.get_project(pconn, ref.strip())
+        with pdb.open_projects() as project_repo:
+            proj = project_repo.get_project(ref.strip())
     if proj is None:
         raise HTTPException(status_code=400, detail=f"project {ref!r} does not exist")
     return proj.id, proj.name, (proj.primary_path or None)
@@ -1358,8 +1358,8 @@ def _projects_by_id() -> dict[str, Any]:
     """Map every project id -> Project (archived included) for annotation."""
     try:
         from hermes_cli import projects_db as pdb
-        with pdb.connect_closing() as pconn:
-            return {p.id: p for p in pdb.list_projects(pconn, include_archived=True)}
+        with pdb.open_projects() as project_repo:
+            return {p.id: p for p in project_repo.list_projects(include_archived=True)}
     except Exception:
         return {}
 
@@ -1398,8 +1398,8 @@ def list_kanban_projects():
     """Live (non-archived) projects available for board scoping."""
     with _errors_to_500("failed to list projects"):
         from hermes_cli import projects_db as pdb
-        with pdb.connect_closing() as pconn:
-            projects = pdb.list_projects(pconn, include_archived=False)
+        with pdb.open_projects() as project_repo:
+            projects = project_repo.list_projects(include_archived=False)
     return {"projects": [
         {"id": p.id, "slug": p.slug, "name": p.name,
          "primary_path": p.primary_path or "", "icon": p.icon or "", "color": p.color or ""}
