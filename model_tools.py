@@ -1049,6 +1049,6 @@ def check_toolset_requirements() -> dict[str, bool]:
     return registry.check_toolset_requirements()
 
 
-def check_tool_availability(quiet: bool = False) -> tuple[list[str], list[dict]]:
+def check_tool_availability(quiet: bool = False, *, toolsets: set[str] | None = None) -> tuple[list[str], list[dict]]:
     """(available_toolsets, unavailable_info)."""
-    return registry.check_tool_availability(quiet=quiet)
+    return registry.check_tool_availability(quiet=quiet, toolsets=toolsets)

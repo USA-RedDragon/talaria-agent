@@ -5,6 +5,26 @@ from tests.gateway.test_session_list_deep_limit import _native
 from tests.gateway.test_session_list_scale import _statements
 
 
+def test_banner_only_probes_toolsets_that_can_appear(monkeypatch):
+    from hermes_cli.banner import compute_toolset_availability
+    from tools.registry import registry
+
+    probes = []
+
+    def unavailable(toolset, entries):
+        probes.append(toolset)
+        return False
+
+    monkeypatch.setattr(registry, '_toolset_has_exposable_tools', unavailable)
+    full = compute_toolset_availability()
+    assert len(probes) > 1
+    probes.clear()
+    selected = compute_toolset_availability(['terminal'])
+    assert selected['unavailable_toolsets'] == [item for item in full['unavailable_toolsets']
+                                               if item['name'] == 'terminal']
+    assert probes == ['terminal']
+
+
 async def rpc(client, method, sid='chat0000', **options):
     params = {'session_id': sid, **options} if sid else options
     reply = await client.dispatch({'id': 1, 'method': method, 'params': params})

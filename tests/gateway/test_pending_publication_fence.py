@@ -45,6 +45,42 @@ async def test_unrelated_commit_does_not_replay_pending_read(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_claim_rechecks_only_its_token_after_unrelated_late_commits(tmp_path, monkeypatch):
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, other, _, _):
+        repo = authority.persistence.admissions
+        live = authority.sessions[ref.session_id]
+        head, _ = repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                             session_id=ref.session_id, request_id='head', payload={'text': 'mine'})
+        token, check = repo.publication_token, repo.publication_check
+        snapshots, checks = [], []
+        owner = threading.get_ident()
+
+        def capture(**kwargs):
+            snapshots.append(kwargs['session_id'])
+            return token(**kwargs)
+
+        @contextmanager
+        def race(**kwargs):
+            assert threading.get_ident() != owner
+            with check(**kwargs) as current:
+                checks.append(kwargs['token'])
+                if len(checks) <= 3:
+                    assert current is not None and current()
+                    repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                               session_id=other.session_id, request_id=f'other-{len(checks)}',
+                               payload={'text': 'elsewhere'})
+                    assert not current()
+                yield current
+
+        monkeypatch.setattr(repo, 'publication_token', capture)
+        monkeypatch.setattr(repo, 'publication_check', race)
+        claimed, _ = await authority._claim_next(ref, live)
+        assert claimed['admission_id'] == head.admission_id
+        assert len(checks) == 4
+        assert snapshots == [ref.session_id]
+
+
+@pytest.mark.asyncio
 async def test_write_after_worker_revalidation_is_seen_before_publication(tmp_path, monkeypatch):
     async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _):
         store = authority.persistence

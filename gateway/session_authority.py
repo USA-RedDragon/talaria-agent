@@ -640,9 +640,13 @@ class SessionAuthority:
                          if publication and not transfer_ids else None)
                 if not consistent():
                     return None
+            return revalidate((generation, (sid, admissions, row, transfers), extra, token), leases)
+
+        def revalidate(snapshot, leases):
+            token = snapshot[3]
             check = (leases.enter_context(store.admissions.publication_check(session_id=sid, token=token))
                      if token is not None else None)
-            return generation, (sid, admissions, row, transfers), extra, check
+            return snapshot, check
 
         def stamp():
             entry = self.steer_transfers.get(sid)
@@ -650,12 +654,15 @@ class SessionAuthority:
 
         stream = live.event_stream
         delay = 0
+        retry_snapshot = None
         while self.sessions.get(sid) is live:
-            delay = await generation_retry(delay)
+            if retry_snapshot is None:
+                delay = await generation_retry(delay)
+                before = stamp()
+                rechecks = 0
             if self.sessions.get(sid) is not live:
                 break
             require_serving(self)
-            before = stamp()
             async with contextlib.AsyncExitStack() as cleanup:
                 try:
                     if viewer is not None and not is_history_mount(live):
@@ -668,7 +675,11 @@ class SessionAuthority:
                         if publication and not before[3]:
                             leases = contextlib.ExitStack()
                             cleanup.callback(release, leases)
-                        read = asyncio.to_thread(prepare, before[3], leases)
+                        if retry_snapshot is None:
+                            read = asyncio.to_thread(prepare, before[3], leases)
+                        else:
+                            read = asyncio.to_thread(revalidate, retry_snapshot, leases)
+                            retry_snapshot = None
                         prepared = await joined_task(asyncio.create_task(read)) if join_io or publication else await read
                 except KeyError:
                     if self.sessions.get(sid) is not live:
@@ -682,8 +693,16 @@ class SessionAuthority:
                 if (prepared is None or before[0] is not current[0] or before[1] is not current[1]
                         or before[2:] != current[2:]):
                     continue
-                generation, projection, extra, check = prepared
+                snapshot, check = prepared
+                generation, projection, extra, _ = snapshot
                 if not (check is not None and check()) and generation != store.sessions.read_generation():
+                    # A commit between worker validation and the loop may be unrelated.
+                    # Retry just the scoped comparison on a fresh lease, retaining the
+                    # original live stamp. A changed token, unavailable reader or sustained
+                    # churn goes back through the full read with normal backoff.
+                    if check is not None and rechecks < 3:
+                        retry_snapshot = snapshot
+                        rechecks += 1
                     continue
                 previous = self._prefetched
                 self._prepared_view.value = projection

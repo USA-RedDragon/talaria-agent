@@ -467,12 +467,11 @@ def compute_toolset_availability(enabled_toolsets: list[str] | None = None) -> d
     """
     from model_tools import check_tool_availability, TOOLSET_REQUIREMENTS
     enabled_toolsets = enabled_toolsets or []
-    _, unavailable_toolsets = check_tool_availability(quiet=True)
-    # The availability check walks the GLOBAL registry, so it includes toolsets outside this
-    # agent's platform set (e.g. `discord` on a CLI session) which must never surface in
-    # "Available Tools". Restrict to enabled toolsets; an enabled toolset with unmet deps
-    # legitimately shows as disabled/lazy below.
     _enabled_ts = {str(t) for t in enabled_toolsets}
+    # Skip unrelated probes before starting their workers, not just when rendering
+    # the result. Keep the full discovery pass for composite-only and empty lists.
+    scope = _enabled_ts if _enabled_ts.intersection(TOOLSET_REQUIREMENTS) else None
+    _, unavailable_toolsets = check_tool_availability(quiet=True, toolsets=scope)
     if _enabled_ts:
         unavailable_toolsets = [
             item for item in unavailable_toolsets if str(item.get("id", item.get("name", ""))) in _enabled_ts]
