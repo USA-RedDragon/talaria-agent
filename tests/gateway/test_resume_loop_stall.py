@@ -83,10 +83,10 @@ async def test_resume_only_flushes_for_the_usage_snapshot(tmp_path, monkeypatch)
     try:
         flushes = []
         holder = raw_holder(store.persistence)
-        monkeypatch.setattr(holder, 'flush_for_read', lambda: flushes.append(1))
+        monkeypatch.setattr(holder, 'flush_for_read', lambda session_id=None: flushes.append(session_id))
         reply = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 'chat0000'}})
         assert reply['result']['session_id'] == 'chat0000'
-        assert len(flushes) == 1
+        assert flushes == ['chat0000']
     finally:
         await client.close()
         store.close_all_db_handles()
@@ -138,7 +138,7 @@ async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monke
     authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
     holder = raw_holder(authority.persistence)
     flushes = []
-    monkeypatch.setattr(holder, 'flush_for_read', lambda: flushes.append(1))
+    monkeypatch.setattr(holder, 'flush_for_read', lambda session_id=None: flushes.append(session_id))
     async with authority._prepared_pending(ref, authority.sessions[ref.session_id]) as (current, _):
         assert current
         assert authority._handle(ref).execution_state == 'idle'
