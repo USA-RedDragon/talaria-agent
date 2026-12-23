@@ -39,8 +39,12 @@ class _UsageApplier:
                 try:
                     update_token_counts(transaction, session_id, **kwargs)
                 except Exception as exc:  # health: allow BLE001 -- isolate a rejected delta only after safe rollback
-                    if isinstance(exc, sqlite3.Error) and not isinstance(
-                        exc, (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError)
+                    # Expression errors (e.g. malformed JSON on one row) use
+                    # SQLITE_ERROR. Busy, I/O and unknown errors still belong
+                    # to the transaction owner, never a per-row retry.
+                    if isinstance(exc, sqlite3.Error) and not (
+                        isinstance(exc, (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError))
+                        or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
                     ):
                         raise
                     conn.execute("ROLLBACK TO usage_delta")
@@ -179,7 +183,7 @@ class SQLiteUsageRepository:
 
     def queue_usage(self, session_id: SessionId, delta: UsageDelta) -> None:
         with refusals(session_id=session_id):
-            self._store.holder().queue_token_counts(session_id, **_delta_kwargs(delta))
+            self._store.holder().queue_token_counts(session_id, admission_timeout=5.0, **_delta_kwargs(delta))
 
     def flush_usage(self, timeout: float = 5.0) -> bool:
         with refusals():

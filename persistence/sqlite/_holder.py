@@ -1530,7 +1530,21 @@ class StoreHolder:
         )
         return [(row[0], row[1]) for row in rows]
 
-    def queue_token_counts(self, session_id: str, **kwargs) -> None:
+    def _wait_for_token_capacity_locked(self, timeout: float) -> None:
+        """Only synchronous producers can wait for a slot. Do not wait for a
+        full flush, or retry an exception from an already submitted write."""
+        if timeout <= 0 or self._token_issued - self._token_done < self._TOKEN_QUEUE_CAPACITY:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._token_queue_cond.wait_for(
+                lambda: self._token_issued - self._token_done < self._TOKEN_QUEUE_CAPACITY
+                or self._token_writer_stop or self._token_writer_thread is None,
+                timeout=timeout,
+            )
+
+    def queue_token_counts(self, session_id: str, *, admission_timeout: float = 0.0, **kwargs) -> None:
         """Enqueue without taking the writer mutex. Never evict already accepted
         usage; a producer that outruns the bounded queue gets explicit contention."""
         if _token_delta_applier is None:
@@ -1541,8 +1555,12 @@ class StoreHolder:
             if not self._token_writer_stop or alive:
                 if not alive:
                     self._start_token_writer_locked()
+                self._wait_for_token_capacity_locked(admission_timeout)
                 if self._token_issued - self._token_done >= self._TOKEN_QUEUE_CAPACITY:
+                    logger.warning("async token accounting: queue full; refused delta for session=%s", session_id)
                     raise sqlite3.OperationalError("database is locked (accounting queue full)")
+                if self._token_writer_thread is None:
+                    raise sqlite3.OperationalError("database is locked (accounting writer stopped)")
                 self._token_issued += 1
                 self._token_tail[session_id] = self._token_issued
                 self._token_queue.append((session_id, kwargs))
@@ -1626,7 +1644,11 @@ class StoreHolder:
                 thread = self._token_writer_thread
                 if (timeout > 0 and self._token_queue and not self._token_writer_busy
                         and (thread is None or not thread.is_alive())):
-                    self._start_token_writer_locked()
+                    try:
+                        self._start_token_writer_locked()
+                    except RuntimeError as exc:
+                        logger.warning("async token accounting: cannot resume writer: %s", exc)
+                        return False
         while True:
             with self._token_queue_cond:
                 if not self._token_queue and not self._token_writer_busy:

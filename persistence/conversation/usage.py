@@ -2,12 +2,12 @@
 
 ``UsageRepository`` is the token and cost accounting of one profile's store: per-call deltas queued onto the session row and its per-route attribution rows, auxiliary usage kept off the session counters, the stored billing route, and the reads the status, dashboard and one-shot callers use. Every verb acts on the handle's bound profile.
 
-Main-loop accounting: callers queue one :class:`UsageDelta` per API call (``queue_usage``; callers ``agent/turn_usage.py``, ``agent/codex_runtime.py``) and drain the queue with ``flush_usage`` (callers the CLI shutdown, ``agent/session_persistence.py`` at finalize, ``agent/managed_worker.py``, ``agent/insights.py``). The queue and its writer belong to the backend's shared store holder, not to the caller: deltas apply in queue order, a backend may merge adjacent deltas whose merge equals applying them in sequence (same session, route, cost fields, source, task and prompt-cache clock; deltas carrying different clocks are applied one after the other, never merged, so the last applied clock is the stored one), and an apply error is logged and the delta dropped, never raised into a turn. The exact readers (``SessionRepository.get``, ``get_model_config_value``, ``update_model``, ``replace_session_config``, ``set_billing_route``, ``recent_route``) drain the queue first, except that ``SessionRepository.get``, ``recent_route`` and the session listings, called on a thread running an asyncio event loop, read the committed totals without waiting for the writer; ``usage_totals`` and ``auxiliary_usage_by_task`` do not drain.
+Main-loop accounting: callers queue one :class:`UsageDelta` per API call (``queue_usage``; callers ``agent/turn_usage.py``, ``agent/codex_runtime.py``) and drain the queue with ``flush_usage`` (callers the CLI shutdown, ``agent/session_persistence.py`` at finalize, and ``agent/turn_truncation.py``). The queue and its writer belong to the backend's shared store holder, not to the caller: deltas apply in queue order, a backend may merge adjacent deltas whose merge equals applying them in sequence (same session, route, cost fields, source, task and prompt-cache clock; deltas carrying different clocks are applied one after the other, never merged, so the last applied clock is the stored one), and asynchronous apply errors are logged, never raised into a turn. Only known-unapplied lock refusals may be retried. Route writes fence pending usage for the session first. Full session reads, ``recent_route`` and ``prompt_cache_clock`` attempt a session fence; listings attempt a store-wide fence. These reads return committed data without waiting on an asyncio event loop or if the fence times out. Compact metadata reads without fresh usage, ``usage_totals`` and ``auxiliary_usage_by_task`` do not drain.
 
 Applying one delta:
 
-1. Row guard, its own write: a missing session row is inserted with the delta's ``source`` (``unknown`` without one) and the store owner's profile; an ``unknown`` placeholder takes a real source; a deleted session is not recreated (the apply fails and the delta is dropped).
-2. One write: the counters and ``api_call_count`` add; ``estimated_cost_usd`` adds with None as 0; ``actual_cost_usd`` adds only when the delta carries one; ``cost_status``, ``cost_source`` and ``pricing_version`` take the delta's value when it carries one. When the delta accounts usage (a counter, a call or a truthy estimated or actual cost), the row's billing provider, base URL, mode and model fill only while unset; but the first accounted main-loop delta (stored call count 0, no ``task``, model and provider set, either differing from the row) replaces the row's model and route. A delta carrying a ``prompt_cache_clock`` replaces the stored clock with it; one without leaves it. When the delta has usage (a counter, a call or a truthy estimate; an actual cost alone is not usage), the attribution row keyed by (model, provider, base URL, mode, task) adds the same counters, calls and costs and stamps ``last_seen``; missing main-loop route fields come from the session row, ``model`` ``unknown`` and the others empty when the row has none.
+1. Row guard, in the same transaction as the counters: a missing session row is inserted with the delta's ``source`` (``unknown`` without one) and the store owner's profile; an ``unknown`` placeholder takes a real source; a deleted session is not recreated (the apply fails and the delta is dropped).
+2. The counters and ``api_call_count`` add; ``estimated_cost_usd`` adds with None as 0; ``actual_cost_usd`` adds only when the delta carries one; ``cost_status``, ``cost_source`` and ``pricing_version`` take the delta's value when it carries one. When the delta accounts usage (a counter, a call or a truthy estimated or actual cost), the row's billing provider, base URL, mode and model fill only while unset; but the first accounted main-loop delta (stored call count 0, no ``task``, model and provider set, either differing from the row) replaces the row's model and route. A delta carrying a ``prompt_cache_clock`` replaces the stored clock with it; one without leaves it. When the delta has usage (a counter, a call or a truthy estimate; an actual cost alone is not usage), the attribution row keyed by (model, provider, base URL, mode, task) adds the same counters, calls and costs and stamps ``last_seen``; missing main-loop route fields come from the session row, ``model`` ``unknown`` and the others empty when the row has none.
 
 ``task`` on a delta names a per-turn route (``voice_chat``): its calls count in the session counters and land in their own attribution row, which never becomes the recent route and is summed by ``auxiliary_usage_by_task``.
 
@@ -156,7 +156,7 @@ class UsageRepository(Protocol):
         ...
 
     def set_billing_route(self, session_id: SessionId, *, provider: str, base_url: str, billing_mode: Optional[str] = None) -> None:
-        """Drain the usage queue, then replace the session row's billing provider and base URL unconditionally; ``billing_mode=None`` keeps the stored mode.
+        """Fence queued usage for this session, then replace the session row's billing provider and base URL unconditionally; ``billing_mode=None`` keeps the stored mode.
 
         The model, ``model_config`` and the stored prompt are untouched; an unknown session is left unknown. Later deltas fill the route only while unset, so a set route stays once usage is accounted; before any accounted usage the first accounted delta's route replaces it.
         """
@@ -165,7 +165,7 @@ class UsageRepository(Protocol):
     # ── reads ─────────────────────────────────────────────────────────────────
 
     def recent_route(self, session_id: SessionId) -> Optional[RouteUsage]:
-        """Drain the usage queue (not waiting on a thread running an event loop), then the most recently recorded main-loop attribution row: no task, model not ``unknown``, provider not empty, newest ``last_seen`` with ties to the row created later. ``None`` when there is none."""
+        """Fence queued usage for this session (not waiting on a thread running an event loop), then the most recently recorded main-loop attribution row: no task, model not ``unknown``, provider not empty, newest ``last_seen`` with ties to the row created later. ``None`` when there is none."""
         ...
 
     def usage_totals(self, query: UsageTotalsQuery = UsageTotalsQuery()) -> UsageTotals:
@@ -180,7 +180,7 @@ class UsageRepository(Protocol):
         ...
 
     def prompt_cache_clock(self, session_id: SessionId) -> Optional[PromptCacheClockRecord]:
-        """Drain the usage queue (not waiting on a thread running an event loop), then one read of the session's clock: the stored clock, ``last_assistant_at`` and the generation. ``None`` for an unknown session.
+        """Fence queued usage for this session (not waiting on a thread running an event loop), then one read of the session's clock: the stored clock, ``last_assistant_at`` and the generation. ``None`` for an unknown session.
 
         ``last_assistant_at`` is the resume fallback for sessions stored before the clock existed: the time of the newest active ``assistant`` row, and only while the session's cache read plus cache write tokens are above zero; ``None`` otherwise. The read is advisory for its callers: a store failure raises as any read does, and the clock's reader reports it as ``storage_unavailable`` rather than failing the turn.
         """
@@ -193,11 +193,11 @@ class UsageRepository(Protocol):
     # ── queue and barrier (no transaction of their own) ───────────────────────
 
     def queue_usage(self, session_id: SessionId, delta: UsageDelta) -> None:
-        """Enqueue ``delta`` on the store holder's usage writer, which applies queued deltas in order (module docstring). After the writer was stopped by close, the delta applies synchronously and may raise."""
+        """Enqueue ``delta`` on the store holder's usage writer, which applies queued deltas in order (module docstring). A full queue may refuse admission with ``StoreContention`` before accepting a delta. After the writer was stopped by close, the delta applies synchronously and may raise; pending earlier usage must not be overtaken."""
         ...
 
     def flush_usage(self, timeout: float = 5.0) -> bool:
-        """Block until every delta queued before the call is applied; ``False`` when ``timeout`` seconds pass first. Never raises; with no live writer the caller applies the leftovers itself."""
+        """Fence the prefix accepted before this call. Return ``False`` on timeout, exhausted retries or failed/unknown settlement; a failed settlement remains visible for the holder's lifetime. A stopped writer leaves the final drain to the caller."""
         ...
 
 

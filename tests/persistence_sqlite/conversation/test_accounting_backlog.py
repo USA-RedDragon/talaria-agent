@@ -97,11 +97,15 @@ def test_post_commit_lock_error_never_replays_usage(backend, scope_a, monkeypatc
     assert not store.usage.flush_usage(timeout=0)
 
 
-@pytest.mark.parametrize("failure", ["constraint", "callback"])
+@pytest.mark.parametrize("failure", ["constraint", "callback", "sql_expression"])
 def test_rejected_delta_rolls_back_its_guard_without_losing_neighbors(backend, scope_a, monkeypatch, failure):
     store = backend.open(scope_a)
     holder = store.holder()
-    if failure == "constraint":
+    if failure == "sql_expression":
+        # A row-specific SQL expression may raise SQLITE_ERROR, not SQLITE_CONSTRAINT.
+        holder._write_sql("""CREATE TRIGGER invalid_json BEFORE UPDATE OF input_tokens ON sessions
+                             WHEN NEW.id='rejected' BEGIN SELECT json_extract(NEW.id, '$.model'); END""")
+    elif failure == "constraint":
         holder._write_sql("""CREATE TRIGGER reject_counter BEFORE UPDATE OF input_tokens ON sessions
                              WHEN NEW.id='rejected' BEGIN SELECT RAISE(ABORT, 'refused'); END""")
     else:
@@ -143,6 +147,13 @@ def test_lock_retry_budget_parks_backlog_until_next_flush(backend, scope_a, monk
         assert holder._token_queue and not holder._token_writer_busy
         assert not store.usage.flush_usage(timeout=0)
         sibling.rollback()
+
+    def exhausted():
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as m:
+        m.setattr(holder, "_start_token_writer_locked", exhausted)
+        assert not store.usage.flush_usage()
     assert store.usage.flush_usage()
     assert store.sessions.get("stuck").input_tokens == 10
 
@@ -201,6 +212,48 @@ def test_queue_capacity_refuses_excess_without_evicting_accepted_usage(backend, 
     assert store.usage.flush_usage()
     assert store.sessions.get("a").input_tokens == 4
     assert store.sessions.get("b").input_tokens == 2
+
+
+def test_codex_producer_accounts_for_call_crossing_capacity(backend, scope_a, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.codex_runtime import _queue_token_counts
+
+    store = backend.open(scope_a)
+    holder = store.holder()
+    agent = SimpleNamespace(_session_db=holder, persistence=store, _session_db_created=True,
+                            session_id="charged", platform="cli")
+    entered, release = _gate_writer(monkeypatch, holder)
+    wait = holder._token_queue_cond.wait
+    reached = threading.Event()
+
+    def observe_wait(timeout):
+        if threading.current_thread() is producer:
+            reached.set()
+        return wait(timeout)
+
+    def submit():
+        _queue_token_counts(agent, "accounting failed (%s): %s", counts=lambda: dict(
+            input_tokens=3, api_call_count=1, model="paid", billing_provider="p", actual_cost_usd=0.25))
+        reached.set()
+
+    producer = threading.Thread(target=submit)
+    monkeypatch.setattr(holder._token_queue_cond, "wait", observe_wait)
+    holder.queue_token_counts("charged", input_tokens=1, api_call_count=1, model="initial", billing_provider="p")
+    try:
+        assert entered.wait(5)
+        for _ in range(8191):
+            holder.queue_token_counts("charged", input_tokens=1, api_call_count=1, model="initial", billing_provider="p")
+        producer.start()
+        assert reached.wait(5)
+    finally:
+        release.set()
+    producer.join(5)
+    assert not producer.is_alive()
+    assert store.usage.flush_usage(20)
+    row = store.sessions.get("charged")
+    assert (row.input_tokens, row.api_call_count, row.actual_cost_usd) == (8195, 8193, 0.25)
+    assert store.usage.recent_route("charged").route.model == "paid"
 
 
 def test_stopped_caller_drain_persists_more_than_one_batch(backend, scope_a):
