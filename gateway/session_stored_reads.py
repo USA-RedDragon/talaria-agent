@@ -520,12 +520,52 @@ async def transcript(connection, ref, params):
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
                                          tool_details=tool_details)
-    target = _readable_target(connection, ref, params)
+    from gateway.session_poll_cache import cache_for
     authority = connection.authority
+    store = authority_persistence(authority)
+    cache = cache_for(authority)
+    live = authority.sessions.get(ref.session_id)
+    key = ('transcript', binding, cursor, limit, inline_images, tool_details)
+    generation = None
+    if live is not None and live.source is not None:
+        authorize(connection, ref, params, 'session:read')
+        proof = _route_proof(authority, live)
+        if proof is not None:
+            generation, cached = await asyncio.to_thread(_cached_page, store, cache, key, proof)
+            if authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live):
+                generation = None
+            elif cached is not None:
+                authorize(connection, ref, params, 'session:read')
+                return cached
+    target = _readable_target(connection, ref, params)
 
     def read():
-        store = authority_persistence(authority)
-        return {'session_id': ref.session_id, **read_transcript(
+        result = {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
             profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details)}
+        if generation is not None and (not result['reset'] or held is None):
+            cache.put(key, generation, result)
+        return result
     return await asyncio.to_thread(read)
+
+
+def _route_proof(authority, live):
+    from gateway.config import Platform
+    from gateway.session_local_recovery import local_adapter
+    source = live.source
+    if source is None:
+        return None
+    if source.platform != Platform.LOCAL:
+        return live.route, source.to_dict()
+    adapter = local_adapter(authority)
+    entry = authority.runner.session_store._entries.get(live.route)
+    if entry is None or adapter.authority is not authority or not adapter.authorize_source(source):
+        return None
+    return live.route, source.to_dict(), entry.session_id, adapter.policies.get(source.chat_id)
+
+
+def _cached_page(store, cache, key, proof):
+    from agent.redact_phone_policy import chat_keeps_phone_numbers
+    from storage_limits import resolved_max_resume_messages
+    generation = store.sessions.read_generation(), proof, resolved_max_resume_messages(), chat_keeps_phone_numbers()
+    return generation, cache.get(key, generation)

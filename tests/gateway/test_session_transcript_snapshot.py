@@ -289,6 +289,7 @@ async def test_a_rewrite_between_the_backfill_and_the_snapshot_still_reaches_the
             if not fired:
                 fired.append(db.messages.set_user_message_content(target, queued, 'expanded prompt'))
             return whole
+        _append(db, target, 'assistant', 'next reply')
         monkeypatch.setattr(session_stored_reads, '_whole_lineage', rewrite_after_the_backfill)
         await reader.poll()
         await reader.poll()
@@ -387,6 +388,7 @@ async def test_a_display_index_that_never_stays_whole_resets_the_poller(tmp_path
             reader = Reader(owner, ref.session_id, limit=2)
             await reader.poll()
             messages = authority_persistence(authority).messages  # the handle the read goes through
+            _append(db, target, 'user', 'message 3')
             complete, broken = messages.display_index_complete, [True]
             monkeypatch.setattr(messages, 'display_index_complete',
                                 lambda segment: not broken[0] and complete(segment))
