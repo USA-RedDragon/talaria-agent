@@ -45,6 +45,128 @@ def _idle(fanout):
 
 
 @pytest.mark.asyncio
+async def test_idle_ws_mailbox_restarts_without_thread_start(monkeypatch):
+    """A publish under the session lock must not wait for a new OS thread per peer."""
+    from tui_gateway.transport import bind_transport, current_transport, reset_transport
+
+    starts = []
+    start = threading.Thread.start
+
+    def observed_start(thread):
+        starts.append(thread.name)
+        return start(thread)
+
+    class CheckedSocket(_Socket):
+        async def send_text(self, text):
+            assert current_transport() is None, "the drain inherited the producer's transport"
+            await super().send_text(text)
+
+    loop = asyncio.get_running_loop()
+    sockets = [CheckedSocket(), CheckedSocket()]
+    fanout = FanoutTransport(*(WSTransport(sock, loop) for sock in sockets))
+    frames = [_event(str(n)) for n in range(4)]
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", observed_start)
+        token = bind_transport(fanout)
+        try:
+            for frame in frames:
+                assert fanout.write(frame)
+                await async_wait_until(lambda: _idle(fanout), what="both socket drains idle")
+        finally:
+            reset_transport(token)
+            fanout.close()
+    assert all(sock.frames == frames for sock in sockets)
+    assert not starts
+
+
+@pytest.mark.asyncio
+async def test_enqueue_at_writer_exit_restarts_mailbox(monkeypatch):
+    socket = _Socket()
+    fanout = FanoutTransport(WSTransport(socket, asyncio.get_running_loop()))
+    take = fanout._take_batch
+    exits = []
+
+    def enqueue_at_exit(peer, failed):
+        batch = take(peer, failed)
+        if batch is None and not exits:
+            # Writer has relinquished its mailbox but its callback hasn't returned.
+            exits.append(peer.writing)
+            assert fanout.write(_event("next"))
+        return batch
+
+    monkeypatch.setattr(fanout, "_take_batch", enqueue_at_exit)
+    assert fanout.write(_event("first"))
+    await async_wait_until(lambda: _idle(fanout), what="replacement drain exited")
+    assert exits == [False]
+    assert socket.frames == [_event("first"), _event("next")]
+
+
+@pytest.mark.asyncio
+async def test_continuously_replenished_inline_sender_yields_between_batches():
+    loop = asyncio.get_running_loop()
+    sent, beats = [], []
+
+    class InlinePeer:
+        _loop = loop
+
+        async def write_many_async(self, frames):
+            sent.extend(frames)
+            loop.call_soon(lambda: beats.append(len(sent)))
+            if len(sent) < 40:
+                assert fanout.write(_event(str(len(sent))))
+            return True
+
+    fanout = FanoutTransport(InlinePeer())
+    assert fanout.write(_event("0"))
+    await async_wait_until(lambda: _idle(fanout), what="replenished mailbox drained")
+    assert sent == [_event(str(i)) for i in range(40)]
+    assert beats == list(range(1, 41))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reattach", [False, True])
+async def test_cancelled_send_only_prunes_its_own_generation(reattach):
+    socket = _Socket("paused")
+    transport = WSTransport(socket, asyncio.get_running_loop())
+    fanout = FanoutTransport(transport)
+    assert fanout.write(_event("paused"))
+    await asyncio.wait_for(socket.entered["paused"].wait(), timeout=5)
+    if reattach:
+        assert fanout.detach(transport)
+        assert fanout.attach(transport)
+        assert fanout.write(_event("replacement"))
+    fanout._peers[0].send_task.cancel()
+    await async_wait_until(lambda: _idle(fanout), what="cancelled sender retired")
+    assert fanout.contains(transport) == reattach
+    assert socket.frames == ([_event("replacement")] if reattach else [])
+
+
+def test_closed_socket_loop_does_not_strand_writer():
+    loop = asyncio.new_event_loop()
+    transport = WSTransport(_Socket(), loop)
+    fanout = FanoutTransport(transport)
+    loop.close()
+    assert not fanout.write(_event("closed"))
+    assert not fanout.contains(transport)
+    assert _idle(fanout)
+
+
+@pytest.mark.asyncio
+async def test_socket_replaced_before_queued_writer_starts():
+    loop = asyncio.get_running_loop()
+    old, new = _Socket(), _Socket()
+    previous = WSTransport(old, loop)
+    fanout = FanoutTransport(previous)
+    assert fanout.write(_event("old"))
+    assert fanout.detach(previous)
+    assert fanout.attach(WSTransport(new, loop))
+    assert fanout.write(_event("new"))
+    await async_wait_until(lambda: _idle(fanout), what="replacement socket drained")
+    assert not old.frames
+    assert new.frames == [_event("new")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "action",
     ["detach", "reattach", "close", "overflow", "overflow-reattach", "overflow-detach"],

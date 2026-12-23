@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import asyncio
 import contextlib
 import contextvars
 import errno
@@ -161,6 +162,7 @@ class _FanoutPeer:
     pending: deque = field(default_factory=deque)
     pending_bytes: int = 0
     writing: bool = False
+    send_task: asyncio.Task | None = None
     attached: bool = True
     generation: int = 0
 
@@ -169,7 +171,7 @@ class FanoutTransport:
     """Ordered, bounded session-event mailboxes; RPC replies remain request-local.
 
     One slow socket must not stop the emitting turn or any healthy subscriber.
-    Each peer has at most one daemon writer and a bounded backlog. On overflow
+    Each peer has at most one writer and a bounded backlog. On overflow
     it loses its subscription; unless the writer supplies a resume notice for a
     still-healthy socket, that peer's transport is closed so the client
     notices, reconnects and replays history. Closing the socket also drops any
@@ -243,58 +245,80 @@ class FanoutTransport:
         with self._lock:
             return peer.generation == generation
 
-    def _drain(self, peer: _FanoutPeer) -> None:
-        while True:
-            with self._lock:
-                # A detached peer's mailbox is empty except for the one overflow
-                # notice ``write`` leaves behind; deliver it, then let go.
-                if not peer.pending:
-                    peer.writing = False
-                    if not peer.attached:
-                        self._remove(peer)
-                    return
-                generation = peer.generation
-                # Everything queued so far goes out as ONE batch: a producer with no per-frame I/O
-                # (an in-process turn streaming tokens) otherwise outruns one cross-thread round trip
-                # per frame and overflows a healthy socket's mailbox. In flight stays bounded: the
-                # next batch is taken only after this one is on the wire.
-                batch = list(peer.pending)
-                peer.pending.clear()
-                peer.pending_bytes = 0
+    def _start_writer(self, peer: _FanoutPeer) -> None:
+        """Called with the mailbox lock held. Only blocking transports need a thread."""
+        if peer.writing:
+            return
+        peer.writing = True
+        loop = getattr(peer.transport, "_loop", None)
+        if loop is not None and (getattr(peer.transport, "write_many_if_current_async", None)
+                                 or getattr(peer.transport, "write_many_async", None)):
+            # Never wait for Thread.start under the publisher's session and fanout locks.
+            # Like the standalone writer, don't carry the producer's request context.
             try:
-                # Duck-typed on purpose: importing ``tui_gateway.ws`` here would pull
-                # ``tui_gateway.server`` in on this drain thread, racing any concurrent
-                # importer with a partially initialized module.
-                write_current = getattr(peer.transport, "write_many_if_current_async", None)
-                write_many = write_current or getattr(peer.transport, "write_many_async", None)
-                loop = getattr(peer.transport, "_loop", None)
-                if write_many is not None and loop is not None:
-                    # write() acknowledges buffered tokens/timeouts, not socket
-                    # progress. Await the real send so WS cannot move an
-                    # unbounded backlog underneath this bounded mailbox.
-                    from agent.async_utils import safe_schedule_threadsafe
-                    frames = [frame for frame, _size in batch]
-                    if write_current is not None:
-                        send = write_current(frames, lambda generation=generation: self._is_current(peer, generation))
-                    elif self._is_current(peer, generation):
-                        send = write_many(frames)
-                    else:
-                        continue
-                    future = safe_schedule_threadsafe(send, loop)
-                    ok = future is not None and future.result()
-                else:
-                    ok = all(not self._is_current(peer, generation) or peer.transport.write(frame)
-                             for frame, _size in batch)
+                loop.call_soon_threadsafe(self._send_next, peer, context=contextvars.Context())
+            except RuntimeError:  # socket loop closed
+                peer.writing = False
+                self._remove(peer)
+            return
+        threading.Thread(target=self._drain, args=(peer,), name="tui-fanout", daemon=True).start()
+
+    def _take_batch(self, peer: _FanoutPeer, failed: int | None):
+        with self._lock:
+            if failed == peer.generation:
+                peer.writing = False
+                self._remove(peer)
+                return None
+            # Empty check and release of writer ownership must be atomic with enqueue.
+            # A detached peer can still have a final overflow notice to deliver.
+            if not peer.pending:
+                peer.writing = False
+                if not peer.attached:
+                    self._remove(peer)
+                return None
+            batch, peer.pending = peer.pending, deque()
+            peer.pending_bytes = 0
+            return peer.generation, batch
+
+    def _send_next(self, peer: _FanoutPeer, failed: int | None = None) -> None:
+        """On the socket loop, one batch per callback, even if every send completes inline."""
+        item = self._take_batch(peer, failed)
+        if item is None:
+            return
+        generation, batch = item
+
+        def sent(task):
+            peer.send_task = None
+            try:
+                ok = task.result()
+            except (Exception, asyncio.CancelledError):
+                logger.debug("fanout write failed; pruning peer", exc_info=True)
+                ok = False
+            self._send_next(peer, None if ok else generation)
+
+        async def send():
+            # write() acknowledges buffered tokens/timeouts, not socket progress.
+            # Do not take the next batch until this one is on the wire.
+            frames = [frame for frame, _size in batch]
+            write_current = getattr(peer.transport, "write_many_if_current_async", None)
+            if write_current is not None:
+                return await write_current(frames, lambda: self._is_current(peer, generation))
+            return not self._is_current(peer, generation) or await peer.transport.write_many_async(frames)
+
+        peer.send_task = asyncio.create_task(send())
+        peer.send_task.add_done_callback(sent)
+
+    def _drain(self, peer: _FanoutPeer) -> None:
+        failed = None
+        while (item := self._take_batch(peer, failed)) is not None:
+            generation, batch = item
+            try:
+                ok = all(not self._is_current(peer, generation) or peer.transport.write(frame)
+                         for frame, _size in batch)
             except Exception:
                 logger.debug("fanout write failed; pruning peer", exc_info=True)
                 ok = False
-            if not ok:
-                with self._lock:
-                    if peer.generation != generation:
-                        continue
-                    peer.writing = False
-                    self._remove(peer)
-                return
+            failed = None if ok else generation
 
     def _signal_overflow_detach(self, transport: Transport) -> None:
         # Outside the fanout lock: abort()/close() may re-enter contains/detach, and
@@ -337,17 +361,11 @@ class FanoutTransport:
                         peer.pending.append((notice, 0))
                         if peer not in self._peers:
                             self._peers.append(peer)
-                        if not peer.writing:
-                            peer.writing = True
-                            threading.Thread(target=self._drain, args=(peer,),
-                                             name="tui-fanout", daemon=True).start()
+                        self._start_writer(peer)
                     continue
                 peer.pending.append((frame, size))
                 peer.pending_bytes += size
-                if not peer.writing:
-                    peer.writing = True
-                    threading.Thread(target=self._drain, args=(peer,),
-                                     name="tui-fanout", daemon=True).start()
+                self._start_writer(peer)
             remaining = any(peer.attached for peer in self._peers)
         for transport in overflowed:
             self._signal_overflow_detach(transport)

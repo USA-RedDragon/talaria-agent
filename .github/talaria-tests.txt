@@ -1334,6 +1334,8 @@ tests/agent/test_scrubber_per_delta_cost.py
 tests/agent/test_strip_think_blocks_prefilter.py
 tests/tools/test_process_registry_poll_cost.py
 tests/tui_gateway/test_fanout_serialize_once.py
+tests/tui_gateway/test_fanout_send_membership.py
+tests/tui_gateway/test_fanout_burst_batching.py
 tests/tools/test_process_registry_poll_backoff.py
 tests/cron/test_transient_catchup.py
 tests/cron/test_quota_hold.py
