@@ -4,27 +4,24 @@ completion, and never upgrades targeted checks into "repo green"."""
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
-import sqlite3
 import tempfile
-import threading
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from hermes_constants import get_hermes_home
+from persistence.verification import (
+    VerificationEvent,
+    VerificationEvidence,
+    VerificationEvidenceRepository,
+)
 
 
-_DB_LOCK = threading.Lock()
 _MAX_OUTPUT_SUMMARY_CHARS = 2000
-_MAX_EVIDENCE_AGE_DAYS = 30
-_MAX_EVENTS_PER_SESSION_ROOT = 100
-_MAX_TOTAL_UNREFERENCED_EVENTS = 10_000
 _AD_HOC_SCRIPT_NAME_PREFIXES = ("hermes-verify-", "hermes-ad-hoc-")
-_VERIFY_SCHEMA_VERSION = 1
 # Latest verify-command run per (session, root) whose own exit status the shell hid, with the
 # time it ran. Read by the stop nudge in this same process, so it stays in memory; bounded for
 # long-lived gateways.
@@ -54,44 +51,6 @@ _PYTEST_SPELLINGS = (
     ["python", "-m", "pytest"], ["python3", "-m", "pytest"],
     ["uv", "run", "pytest"], ["poetry", "run", "pytest"], ["pipenv", "run", "pytest"],
 )
-_SCHEMA_DDL = (
-    """
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-        """,
-    """
-        CREATE TABLE IF NOT EXISTS verification_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            root TEXT NOT NULL,
-            command TEXT NOT NULL,
-            canonical_command TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            scope TEXT NOT NULL,
-            status TEXT NOT NULL,
-            exit_code INTEGER NOT NULL,
-            output_summary TEXT NOT NULL
-        )
-        """,
-    """
-        CREATE TABLE IF NOT EXISTS verification_state (
-            session_id TEXT NOT NULL,
-            root TEXT NOT NULL,
-            last_event_id INTEGER,
-            last_edit_at TEXT,
-            changed_paths_json TEXT NOT NULL DEFAULT '[]',
-            PRIMARY KEY (session_id, root)
-        )
-        """,
-    """
-        CREATE INDEX IF NOT EXISTS idx_verification_events_session_root
-        ON verification_events(session_id, root, id DESC)
-        """,
-)
 
 
 @dataclass(frozen=True)
@@ -100,28 +59,8 @@ class _ShellSegment:
     following_operator: str | None = None
 
 
-@dataclass(frozen=True)
-class VerificationEvidence:
-    """A classified command result worth recording."""
-
-    command: str
-    canonical_command: str
-    kind: str
-    scope: str
-    status: str
-    exit_code: int
-    cwd: str
-    root: str
-    session_id: str
-    output_summary: str = ""
-
-
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
-
-
-def _db_path() -> Path:
-    return get_hermes_home() / "verification_evidence.db"
 
 
 def _ledger_enabled() -> bool:
@@ -132,28 +71,6 @@ def _ledger_enabled() -> bool:
 
     # A hosted agent's commands, paths and output are its own: none recorded in this host's ledger.
     return host_feature_enabled("tool_host_artifacts") and verify_on_stop_enabled()
-
-
-def _connect() -> sqlite3.Connection:
-    from hermes_cli.sqlite_util import open_db
-
-    return open_db(_db_path(), db_label="verification_evidence.db", initialize=_ensure_schema)
-
-
-def _transaction():
-    from hermes_cli.sqlite_util import transaction
-
-    return transaction(_connect())
-
-
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    for ddl in _SCHEMA_DDL:
-        conn.execute(ddl)
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-        (str(_VERIFY_SCHEMA_VERSION),),
-    )
-    conn.commit()
 
 
 def _split_shell_segments(command: str, *, posix: bool = True) -> list[_ShellSegment]:
@@ -494,41 +411,6 @@ def _summarize_output(output: str) -> str:
     )
 
 
-def _prune_old_events(conn: sqlite3.Connection, *, session_id: str, root: str) -> None:
-    """Bound ledger growth without deleting the current state pointer.
-
-    Order matters: per-(session, root) cap, expire stale state rows, then expire
-    old events and cap the total — never dropping an event still referenced
-    by a ``verification_state.last_event_id``.
-    """
-    cutoff = (datetime.now(UTC) - timedelta(days=_MAX_EVIDENCE_AGE_DAYS)).isoformat()
-    conn.execute(
-        "DELETE FROM verification_events WHERE session_id = ? AND root = ? AND id NOT IN ("
-        " SELECT id FROM verification_events WHERE session_id = ? AND root = ?"
-        " ORDER BY id DESC LIMIT ?)",
-        (session_id, root, session_id, root, _MAX_EVENTS_PER_SESSION_ROOT),
-    )
-    conn.execute(
-        "DELETE FROM verification_state"
-        " WHERE (last_edit_at IS NOT NULL AND last_edit_at < ?)"
-        " OR (last_edit_at IS NULL AND last_event_id IN ("
-        " SELECT id FROM verification_events WHERE created_at < ?))",
-        (cutoff, cutoff),
-    )
-    conn.execute(
-        "DELETE FROM verification_events WHERE created_at < ? AND id NOT IN ("
-        " SELECT last_event_id FROM verification_state WHERE last_event_id IS NOT NULL)",
-        (cutoff,),
-    )
-    conn.execute(
-        "DELETE FROM verification_events WHERE id NOT IN ("
-        " SELECT id FROM verification_events ORDER BY id DESC LIMIT ?)"
-        " AND id NOT IN ("
-        " SELECT last_event_id FROM verification_state WHERE last_event_id IS NOT NULL)",
-        (_MAX_TOTAL_UNREFERENCED_EVENTS,),
-    )
-
-
 def _project_facts(cwd: str | Path | None) -> Optional[dict[str, Any]]:
     """Workspace facts for ``cwd``; ``None`` when detection fails or finds nothing."""
     try:
@@ -541,13 +423,6 @@ def _project_facts(cwd: str | Path | None) -> Optional[dict[str, Any]]:
 
 def _root_for(facts: dict[str, Any] | None, cwd: str | Path | None) -> str:
     return str((facts or {}).get("root") or Path(cwd or ".").resolve())
-
-
-def _load_changed_paths(raw: Any) -> list[Any]:
-    try:
-        return json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
 
 
 def classify_verification_command(
@@ -663,46 +538,17 @@ def record_verify_run(
     ))
 
 
-def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
-    """Insert a classified evidence row and repoint the workspace state."""
-    created_at = _utc_now()
-    e = evidence
-    _UNATTRIBUTED_RUNS.pop((e.session_id, e.root), None)
-    with _DB_LOCK, _transaction() as conn:
-        cur = conn.execute(
-            "INSERT INTO verification_events("
-            " created_at, session_id, cwd, root, command, canonical_command,"
-            " kind, scope, status, exit_code, output_summary"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (created_at, e.session_id, e.cwd, e.root, e.command, e.canonical_command, e.kind, e.scope,
-             e.status, e.exit_code, e.output_summary),
-        )
-        if cur.lastrowid is None:
-            raise RuntimeError("verification event insert did not return an id")
-        event_id = int(cur.lastrowid)
-        conn.execute(
-            "INSERT INTO verification_state("
-            " session_id, root, last_event_id, last_edit_at, changed_paths_json"
-            ") VALUES (?, ?, ?, NULL, '[]')"
-            " ON CONFLICT(session_id, root) DO UPDATE SET"
-            " last_event_id = excluded.last_event_id,"
-            " last_edit_at = NULL,"
-            " changed_paths_json = '[]'",
-            (e.session_id, e.root, event_id),
-        )
-        # A full passing ``hermes verify`` proves the workspace. Partial or
-        # failed runs must not wipe another session's edit record (#103650).
-        if e.kind == "verify" and e.status == "passed" and e.scope == "full":
-            conn.execute(
-                "UPDATE verification_state"
-                " SET last_event_id = ?, last_edit_at = NULL, changed_paths_json = '[]'"
-                " WHERE root = ? AND session_id != ?",
-                (event_id, e.root, e.session_id),
-            )
-        _prune_old_events(conn, session_id=e.session_id, root=e.root)
-        conn.commit()
+def _repository() -> VerificationEvidenceRepository:
+    from persistence_assembly import open_verification_evidence
 
-    return {"id": event_id, **e.__dict__, "created_at": created_at}
+    return open_verification_evidence(get_hermes_home())
+
+
+def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
+    created_at = _utc_now()
+    _UNATTRIBUTED_RUNS.pop((evidence.session_id, evidence.root), None)
+    event_id = _repository().record(evidence, created_at=created_at)
+    return VerificationEvent(event_id, created_at, evidence).to_dict()
 
 
 def mark_workspace_edited(
@@ -720,46 +566,9 @@ def mark_workspace_edited(
     changed_paths = sorted({str(p) for p in (paths or []) if p})
     edited_at = _utc_now()
 
-    with _DB_LOCK, _transaction() as conn:
-        row = conn.execute(
-            "SELECT changed_paths_json FROM verification_state WHERE session_id = ? AND root = ?",
-            (sid, root),
-        ).fetchone()
-        # Merge with what was already recorded, bounded to the last 200 paths.
-        existing = _load_changed_paths(row["changed_paths_json"]) if row is not None else []
-        merged = sorted(set(existing) | set(changed_paths))[-200:]
-        conn.execute(
-            "INSERT INTO verification_state("
-            " session_id, root, last_event_id, last_edit_at, changed_paths_json"
-            ") VALUES (?, ?, NULL, ?, ?)"
-            " ON CONFLICT(session_id, root) DO UPDATE SET"
-            " last_edit_at = excluded.last_edit_at,"
-            " changed_paths_json = excluded.changed_paths_json",
-            (sid, root, edited_at, json.dumps(merged)),
-        )
-        conn.commit()
+    _repository().mark_edited(session_id=sid, root=root, edited_at=edited_at, changed_paths=changed_paths)
 
     return {"session_id": sid, "root": root, "last_edit_at": edited_at, "changed_paths": changed_paths}
-
-
-def _newest_workspace_verify(
-    conn: sqlite3.Connection, *, root: str, since: str | None
-) -> Optional[sqlite3.Row]:
-    """Latest full passing ``hermes verify`` for ``root``, optionally not older than ``since``."""
-    if since:
-        return conn.execute(
-            "SELECT * FROM verification_events"
-            " WHERE root = ? AND kind = 'verify' AND status = 'passed' AND scope = 'full'"
-            " AND created_at >= ?"
-            " ORDER BY id DESC LIMIT 1",
-            (root, since),
-        ).fetchone()
-    return conn.execute(
-        "SELECT * FROM verification_events"
-        " WHERE root = ? AND kind = 'verify' AND status = 'passed' AND scope = 'full'"
-        " ORDER BY id DESC LIMIT 1",
-        (root,),
-    ).fetchone()
 
 
 def verification_status(*, session_id: str | None, cwd: str | Path | None) -> dict[str, Any]:
@@ -777,31 +586,8 @@ def verification_status(*, session_id: str | None, cwd: str | Path | None) -> di
 
     sid = str(session_id or "default")
     root = _root_for(facts, cwd)
-    with _DB_LOCK, _transaction() as conn:
-        state = conn.execute(
-            "SELECT last_event_id, last_edit_at, changed_paths_json"
-            " FROM verification_state WHERE session_id = ? AND root = ?",
-            (sid, root),
-        ).fetchone()
-        if state is None:
-            return {"status": "unverified", "evidence": None, "root": root, "session_id": sid, "changed_paths": []}
-        event = None
-        if state["last_event_id"] is not None:
-            event = conn.execute("SELECT * FROM verification_events WHERE id = ?", (state["last_event_id"],)).fetchone()
-        last_edit_at = state["last_edit_at"]
-        stale = bool(event is not None and last_edit_at and last_edit_at > event["created_at"])
-        if event is None or stale:
-            shared = _newest_workspace_verify(conn, root=root, since=last_edit_at)
-            if shared is not None:
-                event = shared
-                stale = False
-
-        result = {
-            "evidence": None, "root": root, "session_id": sid,
-            "changed_paths": _load_changed_paths(state["changed_paths_json"]),
-        }
-        if event is None:
-            return {"status": "unverified", **result}
-
-        evidence = dict(event)
-        return {"status": "stale" if stale else evidence["status"], **result, "evidence": evidence}
+    status = _repository().status(session_id=sid, root=root)
+    return {
+        "status": status.status, "evidence": status.event.to_dict() if status.event else None,
+        "root": root, "session_id": sid, "changed_paths": status.changed_paths,
+    }

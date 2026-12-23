@@ -31,6 +31,7 @@ from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
 from persistence.projects import ProjectRepository
+from persistence.verification import VerificationEvidenceRepository
 
 __all__ = [
     "Persistence",
@@ -48,6 +49,7 @@ __all__ = [
     "open_projects",
     "open_store_admin",
     "open_turn_carry_reader",
+    "open_verification_evidence",
     "profile_scope",
     "projects_change_token",
     "set_storage_observer",
@@ -355,6 +357,12 @@ def projects_change_token(home: Path) -> Hashable | None:
     from persistence.sqlite.projects import sqlite_projects_change_token
 
     return sqlite_projects_change_token(home)
+
+
+def open_verification_evidence(home: Path) -> VerificationEvidenceRepository:
+    from persistence.sqlite.verification import SQLiteVerificationEvidenceRepository
+
+    return SQLiteVerificationEvidenceRepository(home)
 
 
 def store_location(scope: ProfileScope) -> Optional[Path]:

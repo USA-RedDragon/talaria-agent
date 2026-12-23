@@ -8,16 +8,20 @@ fail if the deterministic ``close()`` is ever removed again.
 """
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
 from agent import verification_evidence as ve
+from persistence import PermanentStoreError
+from persistence.sqlite.verification import SQLiteVerificationEvidenceRepository
+from persistence.verification import VerificationEvidence
+
 
 @pytest.fixture(autouse=True)
 def _ledger_on(monkeypatch):
     """The ledger is inert unless verify-on-stop is enabled; these tests exercise the ledger."""
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
-
 
 
 class _TrackingConnection:
@@ -50,11 +54,6 @@ class _TrackingConnection:
         setattr(self._real, name, value)
 
 
-def _point_ledger(monkeypatch, tmp_path):
-    monkeypatch.setattr(ve, "_db_path", lambda: tmp_path / "verification_evidence.db")
-    return ve
-
-
 def _track_connections(monkeypatch):
     opened, closed = [], []
     real_connect = sqlite3.connect
@@ -64,7 +63,7 @@ def _track_connections(monkeypatch):
         opened.append(id(conn))
         return _TrackingConnection(conn, closed)
 
-    monkeypatch.setattr(ve.sqlite3, "connect", tracking_connect)
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
     return opened, closed
 
 
@@ -75,7 +74,6 @@ def _python_project(root):
 def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
     """Recording, editing, and status reads must close every connection opened."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    _point_ledger(monkeypatch, tmp_path)
     _python_project(tmp_path)
     opened, closed = _track_connections(monkeypatch)
 
@@ -92,22 +90,31 @@ def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
 
 
 def test_exception_during_operation_still_closes_connection(monkeypatch, tmp_path):
-    """A failing statement inside the transaction must roll back and close."""
-    _point_ledger(monkeypatch, tmp_path)
+    """If repointing workspace state fails, the event insert rolls back and closes."""
+    repository = SQLiteVerificationEvidenceRepository(tmp_path)
+    repository.status(session_id="s1", root=str(tmp_path))
+    database = tmp_path / "verification_evidence.db"
+    connect = sqlite3.connect
+    with closing(connect(database)) as conn:
+        conn.execute("""CREATE TRIGGER reject_state BEFORE INSERT ON verification_state
+                        BEGIN SELECT RAISE(ABORT, 'state rejected'); END""")
     opened, closed = _track_connections(monkeypatch)
 
-    with pytest.raises(sqlite3.IntegrityError):
-        with ve._transaction() as conn:
-            # Missing NOT NULL columns -> constraint failure inside the block.
-            conn.execute("INSERT INTO verification_events (id) VALUES (1)")
+    evidence = VerificationEvidence(
+        command="npm test", canonical_command="npm test", kind="test", scope="full",
+        status="passed", exit_code=0, cwd=str(tmp_path), root=str(tmp_path), session_id="s1",
+    )
+    with pytest.raises(PermanentStoreError, match="state rejected"):
+        repository.record(evidence, created_at="2026-12-22T19:00:00+00:00")
 
     assert len(opened) == 1
-    assert len(closed) == 1
+    assert opened == closed
+    with closing(connect(database)) as conn:
+        assert conn.execute("SELECT count(*) FROM verification_events").fetchone()[0] == 0
 
 
 def test_schema_init_failure_still_closes_connection(monkeypatch, tmp_path):
     """A PRAGMA/DDL failure after connect() must still close the connection."""
-    _point_ledger(monkeypatch, tmp_path)
     opened, closed = [], []
     real_connect = sqlite3.connect
 
@@ -122,11 +129,10 @@ def test_schema_init_failure_still_closes_connection(monkeypatch, tmp_path):
         opened.append(id(conn))
         return _FailingSchemaConnection(conn, closed)
 
-    monkeypatch.setattr(ve.sqlite3, "connect", tracking_connect)
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
 
-    with pytest.raises(sqlite3.OperationalError):
-        with ve._transaction():
-            pass
+    with pytest.raises(PermanentStoreError, match="simulated schema init failure"):
+        SQLiteVerificationEvidenceRepository(tmp_path).status(session_id="s1", root=str(tmp_path))
 
     assert len(opened) == 1
     assert len(closed) == 1

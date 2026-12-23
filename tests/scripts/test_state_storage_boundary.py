@@ -33,7 +33,7 @@ FIXTURES = {
 }
 LOCAL = {
     # Private application ledgers and caches.
-    'agent/verification_evidence.py', 'cron/delivery_queue.py', 'cron/executions.py', 'cron/incidents.py',
+    'cron/delivery_queue.py', 'cron/executions.py', 'cron/incidents.py',
     'cron/notepad.py', 'cron/occurrences.py', 'hermes_cli/data_cleanup_holders.py',
     'gateway/platforms/api_server_response_store.py', 'gateway/platforms/api_server_run_idempotency.py',
     # The telemetry outbox and its local smoke probes.

@@ -62,7 +62,7 @@ def test_open_db_closes_the_half_open_connection_when_initialize_raises(monkeypa
 
 # Every store that opens its own SQLite file (path -> module attribute holding the opener).
 _STORE_OPENERS = (
-    ("agent.verification_evidence", "_connect"),
+    ("persistence.sqlite.verification", "_connect"),
     ("cron.executions", "_connect"),
     ("cron.incidents", "_connect"),
     ("cron.notepad", "_connect"),
@@ -82,8 +82,6 @@ def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, 
             monkeypatch.setattr(module, name, tmp_path / f"{name.lower()}.db")
     if module_name == "cron.incidents":
         monkeypatch.setattr(module._executions, "EXECUTIONS_FILE", tmp_path / "executions.db")
-    if module_name == "agent.verification_evidence":
-        monkeypatch.setattr(module, "_db_path", lambda: tmp_path / "ve.db")
 
     calls = []
     real_open_db = sqlite_util.open_db
@@ -100,6 +98,8 @@ def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, 
     args = ()
     if module_name == "persistence.sqlite.projects":
         args = (tmp_path / "projects.db",)
+    elif module_name == "persistence.sqlite.verification":
+        args = (tmp_path / "verification_evidence.db",)
     conn = opener(*args)
     try:
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
