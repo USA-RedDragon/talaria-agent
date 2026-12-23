@@ -243,8 +243,13 @@ async def test_restart_resume_burst_stays_under_cpu_budget(tmp_path, monkeypatch
         start, cpu = time.monotonic(), time.process_time()
         elapsed = await asyncio.wait_for(asyncio.gather(*(resume(sid) for sid in ids)), timeout=45)
         wall, used = time.monotonic() - start, time.process_time() - cpu
+        completed = len(elapsed)
+        assert completed == len(ids)
+        p95 = sorted(elapsed)[(95 * completed - 1) // 100]
         print(f'restart wall={wall:.3f}s cpu={used:.3f}s busy={used / wall * 1000:.1f}m '
-              f'per resume cpu={used / len(ids) * 1000:.1f}ms mean wall={sum(elapsed) / len(ids):.3f}s '
+              f'completed={completed} throughput={completed / wall:.2f}/s '
+              f'cpu/reopen={used / completed:.6f}s mean wall={sum(elapsed) / completed:.3f}s '
+              f'p95={p95:.3f}s max={max(elapsed):.3f}s '
               f'generation checks={len(probes)}')
         assert used / wall <= .2
         assert len(probes) <= 10 * len(ids)
@@ -401,7 +406,8 @@ def _mixed_gateway(directory, seconds):
     assert result.returncode == 0, result.stdout + result.stderr
     metrics = json.loads((home / 'metrics.json').read_text())
     busy = metrics['cpu'] / metrics['wall']
-    print(f'mixed gateway={busy * 1000:.2f}m {metrics}', flush=True)
+    throughput = sum(metrics['completed'].values()) / metrics['wall']
+    print(f'mixed gateway={busy * 1000:.2f}m scheduled throughput={throughput:.3f}/s {metrics}', flush=True)
     assert metrics['completed'] == _HUB_MIX
     assert metrics['parents'] == _HUB_MIX['session.resume']
     assert metrics['inputs'] == metrics['children'] == 2 * metrics['parents']
@@ -481,7 +487,8 @@ async def test_gateway_hub_polling_cpu_budget(tmp_path, tmp_path_factory, monkey
             assert reply['jsonrpc'] == '2.0' and reply['id'] == request_id and 'error' not in reply
             _validate_hub_result(method, params, reply['result'])
         print(f'hub polling {phase}={busy * 1000:.2f}m cpu={used:.3f}s wall={wall:.3f}s '
-              f'projected={projected * 1000:.2f}m real_cadence={real_cadence} frames={len(frames)}', flush=True)
+              f'projected={projected * 1000:.2f}m real_cadence={real_cadence} frames={len(frames)} '
+              f'throughput={len(frames) / wall:.3f}/s', flush=True)
         return busy
 
     try:
