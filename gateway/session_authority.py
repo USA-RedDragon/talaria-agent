@@ -621,7 +621,7 @@ class SessionAuthority:
                        and callable(getattr(store.admissions, 'publication_check', None)))
 
         def release(leases):
-            # ExitStack releases the stream lock first. The reader may need a
+            # The stream lock is released first. The reader may need a
             # physical close on retirement; never block here, or add a cancellation
             # point between stamping a claim and handing it back to its drain.
             closing = asyncio.get_running_loop().run_in_executor(None, leases.close)
@@ -656,7 +656,7 @@ class SessionAuthority:
                 break
             require_serving(self)
             before = stamp()
-            async with contextlib.AsyncExitStack() as cleanup:
+            with contextlib.ExitStack() as cleanup:
                 try:
                     if viewer is not None and not is_history_mount(live):
                         key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer)
@@ -674,24 +674,36 @@ class SessionAuthority:
                     if self.sessions.get(sid) is not live:
                         break
                     raise
-                await cleanup.enter_async_context(async_locked(stream.lock))
-                if self.sessions.get(sid) is not live:
-                    break
-                require_serving(self)
-                current = stamp()
-                if (prepared is None or before[0] is not current[0] or before[1] is not current[1]
-                        or before[2:] != current[2:]):
+                if prepared is None:
                     continue
                 generation, projection, extra, check = prepared
-                if not (check is not None and check()) and generation != store.sessions.read_generation():
-                    continue
-                previous = self._prefetched
-                self._prepared_view.value = projection
-                try:
-                    yield True, extra
-                finally:
-                    self._prepared_view.value = previous
-                return
+                while self.sessions.get(sid) is live:
+                    async with async_locked(stream.lock):
+                        if self.sessions.get(sid) is not live:
+                            break
+                        require_serving(self)
+                        current = stamp()
+                        if before[0] is not current[0] or before[1] is not current[1] or before[2:] != current[2:]:
+                            break
+                        fresh = (check.unchanged() if check is not None
+                                 else generation == store.sessions.read_generation())
+                        if fresh:
+                            previous = self._prefetched
+                            self._prepared_view.value = projection
+                            try:
+                                yield True, extra
+                            finally:
+                                self._prepared_view.value = previous
+                            return
+                        if check is None:
+                            break
+                    # A late commit may be unrelated. Keep this lease and projection,
+                    # but never the stream lock, across the scoped worker check. Join
+                    # even on cancellation before releasing the reader. Re-fence both
+                    # the live stamp and the version on every return to the loop.
+                    refresh = asyncio.get_running_loop().run_in_executor(None, check.refresh)
+                    if not await joined_task(refresh):
+                        break
         yield False, None
 
     async def publish_pending(self, ref):

@@ -36,6 +36,7 @@ __all__ = [
     "CarrierRewind",
     "ClaimedAdmission",
     "GateRefusal",
+    "PublicationCheck",
     "QueuedFold",
     "QueuedReplacement",
     "RetryRewriteRefused",
@@ -244,6 +245,18 @@ def steer_replayed(row: AdmissionRecord | Mapping[str, Any]) -> bool:
     return status == "terminal" and outcome in (STEERING, "steered")
 
 
+@dataclass(frozen=True, slots=True)
+class PublicationCheck:
+    """Single-owner lease. Only ``unchanged`` may run at the publication point.
+
+    On a version race ``refresh`` compares the original token again in a worker.
+    Its success is provisional: always check ``unchanged`` after the handoff.
+    """
+
+    unchanged: Callable[[], bool]
+    refresh: Callable[[], bool]
+
+
 @runtime_checkable
 class AdmissionRepository(Protocol):
     """The admission ledger of the handle's profile; every verb is one transaction."""
@@ -365,7 +378,7 @@ class AdmissionRepository(Protocol):
         None on either side means the caller must use the full generation fence."""
         ...
 
-    def publication_check(self, *, session_id: str, token: object) -> AbstractContextManager[Callable[[], bool] | None]:
+    def publication_check(self, *, session_id: str, token: object) -> AbstractContextManager[PublicationCheck | None]:
         """Revalidate a pinned publication off-loop, leasing a non-waiting freshness check until exit."""
         ...
 

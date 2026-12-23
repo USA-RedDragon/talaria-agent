@@ -19,6 +19,7 @@ from persistence.authority.admissions import (
     CapturedResult,
     AdmissionGate,
     ClaimedAdmission,
+    PublicationCheck,
     QueuedFold,
     QueuedReplacement,
     TranscriptRewrite,
@@ -235,37 +236,43 @@ class SQLiteAdmissionRepository:
                 return
             previous = conn.execute('PRAGMA busy_timeout').fetchone()[0]
             active = True
+            before = None
 
             def version():
                 return conn.total_changes, conn.execute('PRAGMA main.data_version').fetchone()[0]
 
-            def current():
+            def usable():
+                return active and holder is self._store.attached_holder_nowait() and not conn.in_transaction
+
+            def unchanged():
                 try:
-                    if not active or holder is not self._store.attached_holder_nowait() or conn.in_transaction:
+                    return usable() and version() == before
+                except sqlite3.Error:
+                    return False
+
+            def refresh():
+                nonlocal before
+                before = None
+                try:
+                    if not usable():
                         return False
-                    if version() == before:
-                        return True
-                    # A commit during the worker-to-loop handoff may belong to another
-                    # session. Linearize at one fresh indexed statement on this exclusive
-                    # zero-timeout WAL reader. No checkout, writer lock or retry here.
-                    # Bound even a replacement row larger than the original payload.
+                    # Sample BEFORE the SELECT. A commit during or after the read
+                    # must invalidate the result at the next owner-loop check.
+                    candidate = version()
                     limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
                     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, 65536))
                     try:
-                        return (self._publication_rows(holder, conn, session_id) == token
-                                and holder is self._store.attached_holder_nowait())
+                        if self._publication_rows(holder, conn, session_id) != token or not usable():
+                            return False
                     finally:
                         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+                    before = candidate
+                    return True
                 except sqlite3.Error:
                     return False
             try:
                 conn.execute('PRAGMA busy_timeout=0')
-                try:
-                    before = version()
-                    valid = self._publication_rows(holder, conn, session_id) == token
-                except sqlite3.Error:
-                    valid = False
-                yield current if valid else None
+                yield PublicationCheck(unchanged, refresh) if refresh() else None
             finally:
                 active = False
                 conn.execute(f'PRAGMA busy_timeout={int(previous)}')
