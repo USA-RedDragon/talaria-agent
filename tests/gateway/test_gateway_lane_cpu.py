@@ -668,6 +668,29 @@ async def test_eighteen_midturn_lanes(tmp_path, monkeypatch):
                 beat.stop()
 
 
+@pytest.mark.asyncio
+async def test_resume_shares_folder_probes_across_transcript_writes(tmp_path, monkeypatch):
+    from gateway import session_local_inventory as inventory
+    from tests.fixtures.legacy_seed import append_message
+    from tui_gateway import git_probe
+
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    probes = []
+    branch, project = git_probe.branch, inventory._project
+    monkeypatch.setattr(git_probe, 'branch', lambda cwd: probes.append('branch') or branch(cwd))
+    monkeypatch.setattr(inventory, '_project', lambda cwd: probes.append('project') or project(cwd))
+    try:
+        for sid in ('chat0000', 'chat0001'):
+            append_message(store.persistence, sid, 'assistant', sid + ' updated')
+            reply = await client.dispatch({'id': sid, 'method': 'session.resume', 'params': {'session_id': sid}})
+            assert reply['result']['messages'][-1]['content'] == sid + ' updated'
+            assert reply['result']['info']['cwd'] == str(tmp_path)
+        assert probes == ['branch', 'project']
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
 def test_resume_resolves_one_tool_selection_per_policy_refresh(monkeypatch):
     from gateway import session_policy
     from gateway.session_policy_refresh import refreshed_policy

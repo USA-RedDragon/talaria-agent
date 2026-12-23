@@ -175,7 +175,10 @@ def _section(authority, name, key, build):
     if window <= 0 or key is False or (isinstance(key, tuple) and any(part is False for part in key)):
         return build()
     from gateway.session_poll_cache import poll_generation
-    generation = poll_generation(authority)
+    # Git and projects.db know nothing about state.db. A transcript write (or
+    # a contended generation probe) must not spawn Git and reopen projects.db
+    # per viewer. Keep the same per-authority, per-folder expiry and cold bypass.
+    generation = None if name in ('branch', 'project') else poll_generation(authority)
     if generation is not None and name in ('availability', 'cli_notices'):
         from tools.registry import check_fn_cache_epoch, registry
         key = key, registry.current_scope_key(), registry._generation, check_fn_cache_epoch()
