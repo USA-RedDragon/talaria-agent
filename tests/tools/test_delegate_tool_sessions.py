@@ -63,7 +63,13 @@ def test_a_child_rotated_past_any_hop_budget_resolves_to_its_newest_segment(tmp_
             db.sessions.end(f"seg-{i - 1:03d}", "compression")
             seed_session(db, f"seg-{i:03d}", "subagent", parent_session_id=f"seg-{i - 1:03d}", model_config=marker)
         reads, get_session = [], db.sessions.get
-        monkeypatch.setattr(db.sessions, "get", lambda sid: reads.append(sid) or get_session(sid))
+
+        def compact_read(sid, *, compact):
+            assert compact is True
+            reads.append(sid)
+            return get_session(sid, compact=compact)
+
+        monkeypatch.setattr(db.sessions, "get", compact_read)
         assert stored_child_session(db, "sa-0-long", ["parent"]) == "seg-079"
         # The 80 segments share their chain: one lookup reads each row once, not a walk per segment.
         assert len(reads) == len(set(reads)) == 81, len(reads)

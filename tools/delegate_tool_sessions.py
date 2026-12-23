@@ -21,7 +21,7 @@ BRIEF_CONTEXT_KEY = "_delegate_context"
 def stored_child_brief(store: Any, session_id: str) -> tuple[Optional[str], Optional[str]]:
     """``(goal, context)`` stamped on the child's stored session (*store* is the storage interface handle);
     None for one that was not stamped."""
-    row = store.sessions.get(session_id) if session_id else None
+    row = store.sessions.get(session_id, compact=True) if session_id else None
     cfg = row.model_config if row is not None else None
     if not isinstance(cfg, Mapping):
         return None, None
@@ -65,7 +65,7 @@ def _lineage_reader(store: Any, ancestors: frozenset[str]):
 
     def get(session_id: str) -> Any:
         if session_id not in rows:
-            rows[session_id] = store.sessions.get(session_id)
+            rows[session_id] = store.sessions.get(session_id, compact=True)
         return rows[session_id]
 
     def owns(session_id: str) -> bool:

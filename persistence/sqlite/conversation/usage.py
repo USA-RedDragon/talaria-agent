@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Mapping, Optional
 
 from persistence import SessionId
@@ -15,7 +16,7 @@ from .._holder import StoreHolder, set_token_delta_applier
 from ._store.stored_reads import _listing_revisions, _message_reads
 from ._store.sessions import get_recent_session_model_route
 from ._store.usage import (
-    auxiliary_usage_by_task, get_prompt_cache_clock, prompt_cache_generation, record_auxiliary_usage,
+    UsageTransaction, auxiliary_usage_by_task, get_prompt_cache_clock, prompt_cache_generation, record_auxiliary_usage,
     update_session_billing_route, update_token_counts, usage_totals,
 )
 from ._errors import refusals
@@ -23,9 +24,34 @@ from ._errors import refusals
 __all__ = ["SQLiteUsageRepository"]
 
 
-def _apply_usage_delta(holder: StoreHolder, session_id: str, kwargs: dict[str, Any]) -> None:
-    """Write one queued delta: ``update_token_counts``."""
-    update_token_counts(holder, session_id, **kwargs)
+class _UsageApplier:
+    def __call__(self, holder: StoreHolder, session_id: str, kwargs: dict[str, Any]) -> None:
+        update_token_counts(holder, session_id, **kwargs)
+
+    def apply_batch(self, holder: StoreHolder, batch: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, Exception]]:
+        """Isolate rejected rows. Storage errors must escape to the transaction owner;
+        only report individual failures once the containing transaction commits."""
+        def write(conn):
+            transaction = UsageTransaction(holder, conn)
+            failures = []
+            for session_id, kwargs in batch:
+                conn.execute("SAVEPOINT usage_delta")
+                try:
+                    update_token_counts(transaction, session_id, **kwargs)
+                except Exception as exc:  # health: allow BLE001 -- isolate a rejected delta only after safe rollback
+                    if isinstance(exc, sqlite3.Error) and not isinstance(
+                        exc, (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError)
+                    ):
+                        raise
+                    conn.execute("ROLLBACK TO usage_delta")
+                    failures.append((session_id, exc))
+                conn.execute("RELEASE usage_delta")
+            return failures
+
+        return holder._execute_write(write)
+
+
+_apply_usage_delta = _UsageApplier()
 
 
 def _delta_kwargs(delta: UsageDelta) -> dict[str, Any]:

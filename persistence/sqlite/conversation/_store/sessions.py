@@ -757,7 +757,7 @@ def update_session_meta(
     holder: StoreHolder, session_id: str, model_config_json: str, model: Optional[str] = None,
 ) -> None:
     """Update model_config and (COALESCE) optionally model."""
-    holder.flush_token_counts()  # barrier against queued token deltas — see update_session_model
+    holder.fence_token_writes(session_id)  # see update_session_model
     holder._write_sql(
         "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
         (model_config_json, model, session_id),
@@ -806,7 +806,7 @@ def update_session_model(
     """
     # Flush first: a still-queued pre-switch delta applied after this UPDATE would trip the
     # first_accounted_route overwrite and resurrect the old route.
-    holder.flush_token_counts()
+    holder.fence_token_writes(session_id)
     patch: dict[str, Any] = {"browser_model_lock": None}
     if model:
         patch["model"] = model
@@ -910,11 +910,11 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
     tool-pin hashes, not their text (a stored system prompt is tens of KB, and the join decoded it twice)."""
     if compact:
         if fresh_usage:
-            holder.flush_for_read()
+            holder.flush_for_read(session_id)
         row = holder._read_one(
             f"SELECT s.* FROM sessions s WHERE s.id = ? AND {not_trashed_sql('s')}", (session_id,))
         return _session_row_dict(row) if row else None
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
         "COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved "
@@ -942,7 +942,7 @@ def get_recent_session_model_route(holder: StoreHolder, session_id: str) -> Opti
     highest ``api_call_count`` forever, and /status and /usage would keep calling it current.
     ``rowid DESC`` breaks same-timestamp ties toward the route that first appeared later; without
     it SQLite's temp-sort order is unspecified and the retired route can win."""
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         """SELECT model, billing_provider, billing_base_url, billing_mode,
                       api_call_count

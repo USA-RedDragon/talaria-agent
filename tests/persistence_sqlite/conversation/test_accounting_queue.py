@@ -183,11 +183,12 @@ def test_a_stopped_writer_applies_the_delta_synchronously(side):
     assert _raw_totals(side.path, SESSION) == (107, 2, 2)
 
 
-def test_the_stopped_writer_fallback_raises_where_the_writer_only_logs(side):
+def test_the_stopped_writer_fallback_raises_where_the_writer_reports_failed_flush(side):
     reader = side.reader()
     try:
         reader.queue(SESSION, 7)
-        assert reader.flush() is True
+        assert reader.flush() is False
+        assert reader.flush(timeout=0) is False
         assert _raw_totals(side.path, SESSION) == (0, 0, 0)
         reader.stop_writer()
         with pytest.raises(side.write_refusal, match="readonly database"):

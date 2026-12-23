@@ -58,7 +58,7 @@ from persistence.sqlite._state.dbfile import (
 )
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
-from persistence.core.errors import CompressionInProgress, DeclarativeDrift
+from persistence.core.errors import AuthorityRefusal, CompressionInProgress, DeclarativeDrift
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
@@ -210,6 +210,10 @@ def _close_time_checkpoint_configurable() -> bool:
 def _foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
     """Compatibility delegate to the state-holder authority."""
     return _state_holders.foreign_state_db_holders(db_path)
+
+
+class _WriteLockTimeout(sqlite3.OperationalError):
+    """Write lock patience exhausted before BEGIN or after a confirmed rollback."""
 
 
 # The accounting queue applies each (session_id, delta) through the usage family's transaction,
@@ -365,6 +369,9 @@ class StoreHolder:
         self._token_queue_cond = threading.Condition(threading.Lock())
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
+        self._token_write_failed = False
+        self._token_issued = self._token_done = 0
+        self._token_tail: dict[str, int] = {}
         self._token_atexit_hook: Optional[Callable[[], None]] = None
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
@@ -891,7 +898,7 @@ class StoreHolder:
             # raising a sticky DeletedWalGenerationError that permanently refuses
             # later writes (#105567). Inside the lock the probe only ever sees the
             # stable post-close state (identity cleared → adopt / reopen path).
-            fn_started = False
+            fn_started = rolled_back = False
             try:
                 with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
                     self._raise_if_db_replaced()
@@ -904,7 +911,9 @@ class StoreHolder:
                         self._conn.commit()
                     except BaseException:
                         try:
+                            active = self._conn.in_transaction
                             self._conn.rollback()
+                            rolled_back = active
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
                             pass
                         raise
@@ -915,8 +924,11 @@ class StoreHolder:
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                     _try_incremental_merge_fts(self)
                 return result
-            except WriterMutexTimeout:
-                # No transaction began; preserve local contention attribution and never replay it.
+            except (WriterMutexTimeout, _WriteLockTimeout) as exc:
+                # Only a refusal of this write certifies that no mutation landed.
+                # Do not pass a nested/maintenance refusal to a retrying queue.
+                if fn_started:
+                    raise sqlite3.OperationalError(str(exc)) from exc
                 raise
             except (SessionCompressionInProgressError, CompressionInProgress):
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
@@ -935,6 +947,10 @@ class StoreHolder:
                     continue
                 raise
             except sqlite3.Error as exc:
+                # A commit can land before reporting an error. Never replay a
+                # settled or uncertain mutation (including maintenance failures).
+                if fn_started and not rolled_back:
+                    raise
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
                 if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):
@@ -948,7 +964,7 @@ class StoreHolder:
                         # the log, not the message: classify_persistence_error() buckets by phrase and
                         # a holder's argv (a worktree named fix-corrupt-db) would flip the bucket.
                         log_write_lock_holders(self.db_path, patience_s)
-                        raise sqlite3.OperationalError(
+                        raise _WriteLockTimeout(
                             f"database is locked (another Hermes process held the "
                             f"state.db write lock for over {patience_s:.0f}s — "
                             "likely a long maintenance operation such as VACUUM, "
@@ -1456,6 +1472,9 @@ class StoreHolder:
     # queue_token_counts() is a deque append; a single-writer thread applies deltas in
     # order, coalescing consecutive deltas whose route fields are EQUAL (so the merged
     # UPDATE equals applying them sequentially). Exact readers call flush_token_counts().
+    _TOKEN_QUEUE_CAPACITY = 8192
+    _TOKEN_RETRY_LIMIT = 3
+    _TOKEN_BATCH_SIZE = 16  # bound the number of updates under one writer mutex acquisition
     _TOKEN_DELTA_SUM_FIELDS = (
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
         "api_call_count",
@@ -1512,143 +1531,203 @@ class StoreHolder:
         return [(row[0], row[1]) for row in rows]
 
     def queue_token_counts(self, session_id: str, **kwargs) -> None:
-        """Enqueue a token/cost delta for the background writer (same kwargs as
-        :meth:`update_token_counts`). After close() stopped the writer, falls back to the
-        synchronous path and may raise."""
+        """Enqueue without taking the writer mutex. Never evict already accepted
+        usage; a producer that outruns the bounded queue gets explicit contention."""
         if _token_delta_applier is None:
             from . import SQLiteBackend  # loads the repositories; the usage family registers the applier
         with self._token_queue_cond:
             thread = self._token_writer_thread
-            writer_alive = thread is not None and thread.is_alive()
-            writer_stopped = self._token_writer_stop and not writer_alive
-            if not writer_stopped:
+            alive = thread is not None and thread.is_alive()
+            if not self._token_writer_stop or alive:
+                if not alive:
+                    self._start_token_writer_locked()
+                if self._token_issued - self._token_done >= self._TOKEN_QUEUE_CAPACITY:
+                    raise sqlite3.OperationalError("database is locked (accounting queue full)")
+                self._token_issued += 1
+                self._token_tail[session_id] = self._token_issued
                 self._token_queue.append((session_id, kwargs))
-                if not writer_alive:
-                    # Daemon so exit never hangs on accounting; the atexit hook drains
-                    # leftovers. ``not is_alive()`` respawns a writer that died unexpectedly.
-                    thread = threading.Thread(  # health: allow HX012 -- a daemon writer; the atexit hook drains its queue
-                        target=self._token_writer_loop, name="session-db-token-writer", daemon=True)
-                    self._token_writer_thread = thread
-                    thread.start()
-                    if self._token_atexit_hook is None:
-                        self_ref = weakref.ref(self)
+                if not self._token_writer_busy and len(self._token_queue) == 1:
+                    self._token_queue_cond.notify_all()
+                return
+            if self._token_queue or self._token_writer_busy:
+                raise sqlite3.OperationalError("database is locked (accounting drain incomplete)")
+        # After close, the synchronous fallback may raise; never overtake a parked batch.
+        _apply_token_delta(self, session_id, kwargs)
 
-                        def _drain_at_exit() -> None:
-                            db = self_ref()
-                            if db is not None:
-                                db._drain_token_queue_at_exit()
+    def _start_token_writer_locked(self) -> None:
+        # Daemon so exit never hangs on accounting; the atexit hook drains
+        # leftovers. ``not is_alive()`` respawns a writer that died unexpectedly.
+        thread = threading.Thread(  # health: allow HX012 -- a daemon writer; the atexit hook drains its queue
+            target=self._token_writer_loop, name="session-db-token-writer", daemon=True)
+        self._token_writer_thread = thread
+        thread.start()
+        if self._token_atexit_hook is None:
+            self_ref = weakref.ref(self)
 
-                        self._token_atexit_hook = _drain_at_exit
-                        atexit.register(_drain_at_exit)
-                self._token_queue_cond.notify_all()
-        if writer_stopped:
-            # close() ran: enqueueing would drop the delta silently, so apply inline.
-            _apply_token_delta(self, session_id, kwargs)
+            def _drain_at_exit() -> None:
+                db = self_ref()
+                if db is not None:
+                    db._drain_token_queue_at_exit()
+
+            self._token_atexit_hook = _drain_at_exit
+            atexit.register(_drain_at_exit)
+
+    def _claim_token_batch_locked(self):
+        """Claim at most one transaction. A single-delta applier can take one
+        adjacent run; it must never requeue an already committed prefix."""
+        self._token_writer_busy = True
+        batch = [self._token_queue.popleft()]
+        bulk = hasattr(_token_delta_applier, "apply_batch")
+        while self._token_queue and len(batch) < self._TOKEN_BATCH_SIZE:
+            if not bulk:
+                key = self._token_merge_key(*batch[0])
+                if key is None or key != self._token_merge_key(*self._token_queue[0]):
+                    break
+            batch.append(self._token_queue.popleft())
+        return batch
 
     def _apply_claimed_batch(self, batch) -> bool:
-        """Apply a batch whose ``busy`` flag the caller already claimed, then release. False when part
-        of it was requeued (see ``_apply_token_batch``)."""
+        """Advance the FIFO fence only on settlement. A known lock refusal puts
+        the original (not coalesced) entries back, retaining their sequence numbers."""
+        settled = None
         try:
-            return self._apply_token_batch(batch)
+            settled = self._apply_token_batch(batch)
+            return settled
         finally:
             with self._token_queue_cond:
+                if settled is None:  # interrupted mid-apply: do not risk a replay
+                    self._token_write_failed = True
+                if settled is not False:
+                    self._token_done = self._token_issued - len(self._token_queue)
+                    for sid, _ in batch:
+                        if self._token_tail.get(sid, 0) <= self._token_done:
+                            self._token_tail.pop(sid, None)
+                else:
+                    self._token_queue.extendleft(reversed(batch))
                 self._token_writer_busy = False
                 self._token_queue_cond.notify_all()
 
-    def flush_token_counts(self, timeout: float = 5.0) -> bool:
-        """Block until every queued token delta has been applied. False on timeout (callers
-        then read totals stale by the queued deltas). Never raises."""
-        # Lock-free fast path: reads queue-then-busy (see ordering notes below).
+    def flush_token_counts(self, timeout: float = 5.0, *, session_id: Optional[str] = None) -> bool:
+        """Fence already submitted usage, not later arrivals. Unknown settlement
+        makes explicit flushes fail for this holder's lifetime, even once idle."""
         if not self._token_queue and not self._token_writer_busy:
-            return True
-        batch = None
+            return not self._token_write_failed
+        deadline = time.monotonic() + timeout
         with self._token_queue_cond:
-            deadline = time.monotonic() + timeout
-            while self._token_queue or self._token_writer_busy:
-                # A live writer is authoritative even when stop-flagged: draining here would
-                # race its in-flight batch and reorder deltas (breaking last-non-None-wins /
-                # first-accounted-route / COALESCE-backfill fields). Only a dead writer lets
-                # the caller take leftovers; a claimed busy means "wait".
+            if self._token_writer_stop:
+                target = None
+            else:
+                # Without a sequence index (orphaned queue), drain to idle.
+                target = self._token_issued if session_id is None else self._token_tail.get(session_id, 0)
+                if self._token_tail and target <= self._token_done:
+                    return not self._token_write_failed
+                if not self._token_tail:
+                    target = None
                 thread = self._token_writer_thread
-                if (thread is None or not thread.is_alive()) and not self._token_writer_busy:
-                    self._token_writer_busy = True
-                    batch = list(self._token_queue)
-                    self._token_queue.clear()
-                    break
+                if (timeout > 0 and self._token_queue and not self._token_writer_busy
+                        and (thread is None or not thread.is_alive())):
+                    self._start_token_writer_locked()
+        while True:
+            with self._token_queue_cond:
+                if not self._token_queue and not self._token_writer_busy:
+                    return not self._token_write_failed
+                if target is not None and target <= self._token_done:
+                    return not self._token_write_failed
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
-                self._token_queue_cond.wait(remaining)
-        if batch:
-            return self._apply_claimed_batch(batch)
-        return True
+                thread = self._token_writer_thread
+                if self._token_writer_busy or (thread is not None and thread.is_alive()):
+                    self._token_queue_cond.wait(remaining)
+                    continue
+                # A retry burst just parked the queue. Only a NEW flush or
+                # enqueue restarts it. After stop the caller owns the final drain.
+                if not self._token_writer_stop:
+                    return False
+                batch = self._claim_token_batch_locked()
+            if not self._apply_claimed_batch(batch):
+                return False
 
-    def flush_for_read(self) -> bool:
-        """Read-side token barrier. On a thread running an asyncio loop it never waits: the writer can sit
-        behind another connection's write lock, and a gateway handler reading a session there would freeze
-        every socket for up to the 5 s flush budget. That read sees totals stale by the queued deltas,
-        which the next read picks up; write barriers keep calling ``flush_token_counts`` and still wait."""
+    def fence_token_writes(self, session_id: str) -> None:
+        """A route change must not pass an unapplied first-accounted delta.
+        A prior terminal error, unlike a queued write, cannot overtake it."""
+        if not self.flush_token_counts(session_id=session_id):
+            with self._token_queue_cond:
+                if session_id in self._token_tail:
+                    raise sqlite3.OperationalError("database is locked (session usage pending)")
+
+    def flush_for_read(self, session_id: Optional[str] = None) -> bool:
+        """Exact reads fence only their own session. Listings fence the whole
+        snapshot. An event loop always reads committed usage without waiting."""
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self.flush_token_counts()
-        return self.flush_token_counts(timeout=0.0)
+            return self.flush_token_counts(session_id=session_id)
+        return self.flush_token_counts(timeout=0.0, session_id=session_id)
 
     def _token_writer_loop(self) -> None:
+        refusals = 0
         while True:
             with self._token_queue_cond:
                 idle_deadline = time.monotonic() + self._TOKEN_WRITER_IDLE_SECONDS
                 while not self._token_queue and not self._token_writer_stop:
                     remaining = idle_deadline - time.monotonic()
                     if remaining <= 0:
-                        # Retire under the lock queue_token_counts() spawns under, so no
-                        # delta strands behind an exiting worker.
-                        self._token_writer_thread = None
-                        return
+                        break
                     self._token_queue_cond.wait(remaining)
-                if not self._token_queue:
+                if not self._token_queue or refusals >= self._TOKEN_RETRY_LIMIT or (refusals and self._token_writer_stop):
+                    if self._token_queue:
+                        logger.warning("async token accounting: lock retry budget exhausted; %d delta(s) pending",
+                                       len(self._token_queue))
                     self._token_writer_thread = None
-                    return  # stop requested and fully drained
-                # busy BEFORE clearing the queue: flush's lock-free fast path must never see
-                # "empty and idle" while a popped batch is unapplied.
-                self._token_writer_busy = True
-                batch = list(self._token_queue)
-                self._token_queue.clear()
-            self._apply_claimed_batch(batch)
+                    self._token_queue_cond.notify_all()
+                    return
+                batch = self._claim_token_batch_locked()
+            refusals = 0 if self._apply_claimed_batch(batch) else refusals + 1
 
     def _apply_token_batch(self, batch: list[tuple[str, dict[str, Any]]]) -> bool:
-        """Apply queued deltas in order, coalescing where safe. Never raises. False when a delta was
-        handed back to the queue: a write refused on the in-process writer mutex (``WriterMutexTimeout``
-        is raised before BEGIN, so nothing ran) goes back to the FRONT with everything after it, in
-        order, for the next pass. Dropping it would lose usage the old unbounded mutex wait kept."""
+        """Apply one bounded transaction. False only for known-safe lock retries."""
         try:
             coalesced = self._coalesce_token_deltas(batch)
         except Exception as exc:  # health: allow BLE001 -- coalescing only optimizes; the raw batch applies
-            # Coalescing must never kill the writer; the merge is only an optimization.
             logger.warning("async token accounting: coalesce failed, applying raw batch: %s", exc)
             coalesced = batch
-        for index, (session_id, kwargs) in enumerate(coalesced):
-            try:
-                _apply_token_delta(self, session_id, kwargs)
-            except WriterMutexTimeout:
-                with self._token_queue_cond:
-                    self._token_queue.extendleft(reversed(coalesced[index:]))
-                logger.debug("async token accounting: writer mutex busy; %d delta(s) requeued",
-                             len(coalesced) - index)
-                return False
-            except Exception as exc:  # health: allow BLE001 -- one failed delta is logged; the batch goes on
-                # Accounting loss is logged, never raised into a turn.
-                logger.warning("async token accounting: apply failed (session=%s): %s", session_id, exc)
+        try:
+            if len(coalesced) == 1:
+                _apply_token_delta(self, *coalesced[0])
+            else:
+                for sid, error in _token_delta_applier.apply_batch(self, coalesced):
+                    self._report_token_failure(sid, error)
+        except (WriterMutexTimeout, _WriteLockTimeout):
+            logger.debug("async token accounting: writer busy; %d delta(s) requeued", len(batch))
+            return False
+        except Exception as exc:  # health: allow BLE001 -- no replay of ambiguous commits
+            for sid, _ in coalesced:
+                self._report_token_failure(sid, exc)
         return True
+
+    def _token_merge_key(self, session_id, kwargs):
+        # A charge without usage changes the session total but never the model
+        # attribution. Merging it into a regular call would bill the model too.
+        if kwargs.get("absolute") or not (
+            kwargs.get("estimated_cost_usd") or any(kwargs.get(f) for f in self._TOKEN_DELTA_SUM_FIELDS)
+        ):
+            return None
+        return (session_id, *(kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS))
+
+    def _report_token_failure(self, session_id: str, exc: Exception) -> None:
+        # Deleted sessions deliberately discard late usage; no outstanding debt.
+        # Other errors leave settlement unknown. Never replay or claim success.
+        if not (isinstance(exc, AuthorityRefusal) and exc.reason == "not_found"):
+            self._token_write_failed = True
+        logger.warning("async token accounting: apply failed (session=%s): %s", session_id, exc)
 
     def _coalesce_token_deltas(self, batch: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
         """Merge adjacent incremental deltas with an identical route, so ordering across
         sessions and /model switches is preserved exactly. absolute=True never merges."""
         groups: list[tuple[Optional[tuple], str, dict[str, Any]]] = []
         for session_id, kwargs in batch:
-            key = None
-            if not kwargs.get("absolute"):
-                key = (session_id, *(kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS))
+            key = self._token_merge_key(session_id, kwargs)
             if groups and key is not None and groups[-1][0] == key:
                 merged = groups[-1][2]
                 for f in self._TOKEN_DELTA_SUM_FIELDS:
@@ -1676,36 +1755,9 @@ class StoreHolder:
                     "async token accounting: writer did not stop within %.0fs; "
                     "%d queued delta(s) not persisted", join_timeout, len(self._token_queue))
                 return
-        # Writer gone: apply leftovers synchronously under the same busy protocol. Wait out
-        # a flush caller-drain that already claimed busy — close() nulls the connection
-        # right after this returns and must not yank it mid-batch.
-        with self._token_queue_cond:
-            deadline = time.monotonic() + join_timeout
-            while self._token_writer_busy:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    logger.warning(
-                        "async token accounting: concurrent drain did not "
-                        "finish within %.0fs; %d queued delta(s) not persisted",
-                        join_timeout, len(self._token_queue))
-                    return
-                self._token_queue_cond.wait(remaining)
-            # busy BEFORE clearing the queue (same ordering as the writer loop).
-            batch = list(self._token_queue)
-            if batch:
-                self._token_writer_busy = True
-                self._token_queue.clear()
-        if batch:
-            # A requeue here means the writer mutex stayed busy past the write patience; close()
-            # takes that same mutex next without a bound, so retrying keeps the old wait-it-out
-            # behaviour instead of dropping the deltas at shutdown.
-            while not self._apply_claimed_batch(batch):
-                with self._token_queue_cond:
-                    if self._token_writer_busy or not self._token_queue:
-                        return
-                    self._token_writer_busy = True
-                    batch = list(self._token_queue)
-                    self._token_queue.clear()
+        if not self.flush_token_counts(timeout=join_timeout):
+            logger.warning("async token accounting: incomplete drain at close; %d delta(s) pending",
+                           len(self._token_queue))
 
     def _drain_token_queue_at_exit(self) -> None:
         with contextlib.suppress(Exception):  # never fatal at interpreter shutdown

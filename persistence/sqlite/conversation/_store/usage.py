@@ -2,10 +2,11 @@
 
 
 from __future__ import annotations
+import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import _insert_session_row, _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
+from persistence.sqlite.conversation._store.sessions import _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
 
 
 _TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
@@ -87,7 +88,7 @@ def update_session_billing_route(
     See #48173, #48248.
     """
     # Barrier against queued token deltas — see update_session_model.
-    holder.flush_token_counts()
+    holder.fence_token_writes(session_id)
 
     def _do(conn):
         conn.execute("""UPDATE sessions SET
@@ -98,8 +99,16 @@ def update_session_billing_route(
     holder._execute_write(_do)
 
 
+class UsageTransaction(NamedTuple):
+    """An existing writer transaction for a bounded run of accounting deltas."""
+
+    holder: StoreHolder
+    conn: sqlite3.Connection
+
+
 def update_token_counts(
-    holder: StoreHolder, session_id: str, input_tokens: int=0, output_tokens: int=0, model: str | None=None, cache_read_tokens: int=0,
+    holder: StoreHolder | UsageTransaction, session_id: str, input_tokens: int=0, output_tokens: int=0,
+    model: str | None=None, cache_read_tokens: int=0,
     cache_write_tokens: int=0, reasoning_tokens: int=0, estimated_cost_usd: Optional[float]=None,
     actual_cost_usd: Optional[float]=None, cost_status: Optional[str]=None, cost_source: Optional[str]=None,
     pricing_version: Optional[str]=None, billing_provider: Optional[str]=None, billing_base_url: Optional[str]=None,
@@ -116,14 +125,33 @@ def update_token_counts(
     values = dict(locals())
     values.pop('holder')
     values.pop('session_id')
-    values.pop('source')
-    # Ensure the row exists: under concurrent load create_session() may have failed on
-    # locking, and the UPDATE would silently affect 0 rows. When this guard is the first
-    # writer it must carry the agent's real source: the turn lease treats an existing row as
-    # proof the create already happened, so the creator never returns to repair an anonymous
-    # ``unknown`` placeholder and the session stays a phantom for life (#111999).
-    _insert_session_row(holder, session_id, source or "unknown", model=model)
-    holder._execute_write(lambda conn: _update_token_counts_in_transaction(holder, conn, session_id, **values))
+    if isinstance(holder, UsageTransaction):
+        _apply_token_delta_in_transaction(holder.holder, holder.conn, session_id, **values)
+    else:
+        holder._execute_write(lambda conn: _apply_token_delta_in_transaction(holder, conn, session_id, **values))
+
+
+def _apply_token_delta_in_transaction(holder, conn, session_id, *, source=None, **values):
+    """Run the constructor guard and the accounting mutation in the same transaction.
+
+    Most sessions already carry all the metadata the guard could supply. Avoid a no-op
+    constructor UPDATE (and its triggers, profile path resolution and lineage walk).
+    A missing or incomplete row still goes through the canonical upsert, including
+    tombstone refusal, profile derivation and compression ancestor repair.
+    """
+    from .compression import _UNSET_CREATED_SOURCES, stamp_compression_ancestors
+    from .worker_lifecycle import insert_session_row_in_transaction
+
+    row = conn.execute(
+        "SELECT source, created_source, model, profile_name, parent_session_id FROM sessions WHERE id=?",
+        (session_id,),
+    ).fetchone()
+    if (row is None or row["source"] == "unknown" or row["created_source"] in _UNSET_CREATED_SOURCES
+            or row["profile_name"] is None or (row["model"] is None and values.get("model") is not None)):
+        insert_session_row_in_transaction(holder, conn, session_id, source or "unknown", model=values.get("model"))
+    elif row["parent_session_id"]:
+        stamp_compression_ancestors(conn, session_id)
+    _update_token_counts_in_transaction(holder, conn, session_id, **values)
 
 
 def _update_token_counts_in_transaction(
@@ -186,7 +214,7 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
     "generation": prompt_cache_generation}``. ``last_assistant_at`` is the resume fallback for
     sessions stored before the clock existed, and only for sessions whose counters show the cache
     was ever read or written."""
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         "SELECT s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
         " THEN (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant'"
