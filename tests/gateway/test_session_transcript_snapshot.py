@@ -53,7 +53,9 @@ async def test_rows_appended_and_deleted_during_a_page_read_reset_the_next_poll(
             db.messages.clear_transcript(target)
             return result
         monkeypatch.setattr(session_stored_reads, 'read_page', racing)
+        db.sessions.set_title(target, 'force a new snapshot')
         await reader.poll()
+        assert not armed[0]
         assert _shape(reader.rows) == await reader.fresh() == []
         _append(db, target, 'user', 'after')
         await reader.poll()

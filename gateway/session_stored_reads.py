@@ -377,7 +377,7 @@ def _entries(rows, handoffs, chosen):
 
 
 def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None,
-              tool_details=0):
+              tool_details=0, tail=None):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -416,6 +416,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             next_key = (edge if beyond else None) if latest else (edge if edge is not None else after)
             more = beyond
         if projected or not more:
+            if tail is not None:
+                tail['at_end'] = not more
             return projected, next_key, through
         after = next_key
 
@@ -487,12 +489,17 @@ def _unproven(store, target, lineage, order, limit, result, whole, page):
     return rows, key, (target, through, _UNPROVEN_STATE), True, whole
 
 
-def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images, tool_details=0):
+def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images, tool_details=0,
+                    tail=None):
     """The reply fields ``rows``, ``next_cursor`` and ``reset`` of one page of physical *target*."""
     page = {'tool_details': tool_details} if tool_details else {}
+    if tail is not None:
+        page['tail'] = tail
     rows, key, poll, reset, whole = _poll(store, target, lineage, binding[2], held, limit,
                                           profile_home=profile_home, inline_images=inline_images, **page)
     next_cursor = _encode_cursor(binding, key, poll, whole) if key is not None or binding[2] == 'oldest' else None
+    if tail is not None and binding[2] == 'oldest' and poll[2] != _UNPROVEN_STATE and tail.get('at_end'):
+        tail['cursor'] = next_cursor
     return {'rows': rows, 'next_cursor': next_cursor, 'reset': reset}
 
 
@@ -540,11 +547,15 @@ async def transcript(connection, ref, params):
     target = _readable_target(connection, ref, params)
 
     def read():
+        tail = {}
         result = {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
-            profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details)}
+            profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details, tail=tail)}
         if generation is not None and (not result['reset'] or held is None):
             cache.put(key, generation, result)
+            if (end := tail.get('cursor')) and end != cursor:
+                cache.put(('transcript', binding, end, limit, inline_images, tool_details), generation,
+                          {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})
         return result
     return await asyncio.to_thread(read)
 

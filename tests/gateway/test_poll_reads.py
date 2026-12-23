@@ -23,7 +23,9 @@ async def test_tail_replays_without_reads_and_follows_append(tmp_path, monkeypat
             await rpc(client, 'session.resume', sid)
         initial = await page()
         cursor = initial['next_cursor']
-        empty = await page(cursor=cursor)
+        with monkeypatch.context() as mp, _statements(mp) as first_queries:
+            empty = await page(cursor=cursor)
+        assert not first_queries
         assert not empty['rows'] and not empty['reset']
         with monkeypatch.context() as mp, _statements(mp) as queries:
             assert await page(cursor=cursor) == empty
@@ -87,6 +89,24 @@ async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, 
         after = await rpc(client, 'subagent.list', mine.session_id)
         assert {r['subagent_id'] for r in after['finished']} == {'sa-first', 'sa-second'}
         assert (await rpc(client, 'subagent.list', other.session_id))['finished'][0]['goal'] == 'foreign goal'
+
+
+@pytest.mark.asyncio
+async def test_info_fields_use_one_generation_fence_per_poll(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        await rpc(client, 'session.resume')
+        await rpc(client, 'session.info')
+        holder = raw_holder(store.persistence)
+        original = holder.read_generation
+        probes = []
+        monkeypatch.setattr(holder, 'read_generation', lambda: probes.append(1) or original())
+        await rpc(client, 'session.info')
+        assert probes == [1]
+    finally:
+        await client.close()
+        store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
