@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
+from persistence.core.context import delegated_work
 from persistence.authority.coordination import (
     DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORPHAN_STALE_SECONDS,
     DELEGATION_REPLAY_MAX_AGE_SECONDS, OwnerStamp,
@@ -1022,6 +1023,15 @@ def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, 
         record["_approval_lease"] = lease
 
     def _worker() -> None:
+        # Child executors copy this context. Include ledger settlement, but never
+        # leave the scheduling hint on the pool worker for the next dispatch.
+        token = delegated_work.set(True)
+        try:
+            _run_and_finalize()
+        finally:
+            delegated_work.reset(token)
+
+    def _run_and_finalize() -> None:
         result: dict[str, Any] = {}
         status = "error"
         with _records_lock:

@@ -323,6 +323,7 @@ class StoreHolder:
         finally:
             del caller
         self._lock = threading.Lock()
+        self._delegated_writer = threading.Lock()
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.

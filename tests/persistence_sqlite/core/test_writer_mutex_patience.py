@@ -89,6 +89,87 @@ def test_write_patience_bounds_local_mutex_wait(db, operation):
     assert "locked" in str(errors[0]).lower()
 
 
+def test_child_writers_share_one_place_at_the_writer_mutex(db, monkeypatch):
+    """A child wave must not put every sibling ahead of each new interactive write."""
+    from concurrent.futures import ThreadPoolExecutor
+    from tools import async_delegation
+
+    entered, release, refused = threading.Event(), threading.Event(), threading.Event()
+    attempts, errors = [], []
+    mutex = db._lock
+
+    class Observed:
+        def acquire(self, *args, **kwargs):
+            attempts.append(threading.get_ident())
+            return mutex.acquire(*args, **kwargs)
+
+        def release(self):
+            mutex.release()
+
+    def hold(conn):
+        entered.set()
+        assert release.wait(5)
+
+    def follower():
+        try:
+            _refresh_shaped_write(db)
+        except WriterMutexTimeout:
+            refused.set()
+
+    def submit(fn):
+        async_delegation._submit_worker(
+            pool, 'test-wave', fn, lambda result: 'completed',
+            lambda error, elapsed: errors.append(error), '', time.time(),
+        )
+
+    monkeypatch.setattr(async_delegation, '_finalize', lambda *args: None)
+    with ThreadPoolExecutor(max_workers=2) as pool, monkeypatch.context() as patch:
+        patch.setattr(db, '_lock', Observed())
+        try:
+            submit(lambda: db._execute_write(hold))
+            assert entered.wait(3)
+            submit(follower)
+            assert refused.wait(2), 'child gate must honor the original write deadline'
+            with pytest.raises(WriterMutexTimeout):
+                _refresh_shaped_write(db)
+            assert len(attempts) == 2 and attempts[-1] == threading.get_ident()
+        finally:
+            release.set()
+    assert not errors
+    assert _refresh_shaped_write(db)
+
+
+def test_delegated_gate_is_per_database_and_released_on_rollback(db, tmp_path):
+    from persistence.core.context import delegated_work
+
+    other = StoreHolder(tmp_path / 'other.db')
+    holder, release = _hold_writer_mutex(db, hold_s=5)
+    token = delegated_work.set(True)
+    try:
+        # Failure acquiring the actual writer must release the child gate too.
+        with pytest.raises(WriterMutexTimeout):
+            _refresh_shaped_write(db)
+        release.set()
+        holder.join(5)
+
+        def rollback(conn):
+            conn.execute("UPDATE sessions SET title = 'rolled back' WHERE id = 'owned'")
+            raise ValueError('abort')
+
+        with pytest.raises(ValueError, match='abort'):
+            db._execute_write(rollback, patience_s=0.2)
+        assert _refresh_shaped_write(db)
+        assert get_session(db, 'owned')['title'] == 'kept'
+        # Holding one store's gate cannot delay a second profile's child.
+        with db._delegated_writer:
+            assert other._execute_write(lambda conn: conn.execute('SELECT 1').fetchone()[0], patience_s=0.2) == 1
+    finally:
+        delegated_work.reset(token)
+        release.set()
+        holder.join(5)
+        other.close()
+
+
 def test_uncontended_writes_still_commit_and_return_values(db):
     touch_session_activity(db, "owned", 123.0, description="receiving stream response")
     row = get_session(db, "owned")

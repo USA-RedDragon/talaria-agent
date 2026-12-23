@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__all__ = ["ProfileScope", "canonical_home_key"]
+__all__ = ["ProfileScope", "canonical_home_key", "delegated_work"]
+
+# Scheduling hint only. No session, store or authorization travels with it.
+delegated_work: ContextVar[bool] = ContextVar("delegated_work", default=False)
 
 
 def _canonical_dir(path: Path) -> Path:

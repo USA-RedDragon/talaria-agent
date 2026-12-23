@@ -6,6 +6,8 @@ import sys
 import threading
 import time
 
+from persistence.core.context import delegated_work
+
 logger = logging.getLogger("hermes_state")
 
 # One holder line per database per window: under a real stall every queued writer times out at
@@ -70,6 +72,23 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
+    # A wave of children otherwise queues ahead of *each* foreground transaction
+    # from submit through provider dispatch. Give them one place per database,
+    # not one per worker. Both waits spend the original patience, before BEGIN.
+    gate = db._delegated_writer if db is not None and delegated_work.get() else None
+    if gate is not None and not gate.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        _log_writer_owner(db, site)
+        raise WriterMutexTimeout("database is locked (in-process delegated writer exceeded write patience)")
+    try:
+        with _held_writer(lock, deadline, db, site):
+            yield
+    finally:
+        if gate is not None:
+            gate.release()
+
+
+@contextmanager
+def _held_writer(lock, deadline, db, site):
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
         if db is not None:
             _log_writer_owner(db, site)
