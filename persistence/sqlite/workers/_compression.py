@@ -133,7 +133,7 @@ class _ReceiptView:
     def flush_token_counts(self):
         return True
 
-    def flush_for_read(self):
+    def flush_for_read(self, session_id: Optional[str] = None) -> bool:
         return True
 
 
