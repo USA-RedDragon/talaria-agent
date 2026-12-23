@@ -267,14 +267,14 @@ async def _handle_room_member_grant_revoke(
                 store, placement="shared", claims=claims, expires_at=_hard_expiry(claims))
     except Exception as exc:
         if not isinstance(exc, (OSError, *STORE_FAILURES)) and not store_failure_info(exc).driver:
+            if isinstance(exc, (ValueError, KeyError, TypeError)):
+                return _room_grant_error_response(_openai_error=_openai_error)
             raise
         # This gateway's own store or secret failed: nothing was revoked and nothing is known about
         # the grant. "Invalid" here would tell a home it owes nothing, so answer a retryable fault.
         return _json_error(
             _openai_error, "Room grant store is unavailable.", err_type="server_error",
             code="room_grant_store_unavailable", status=503)
-    except (ValueError, KeyError, TypeError):  # this grant cannot pass here: unsigned, expired, not ours
-        return _room_grant_error_response(_openai_error=_openai_error)
     return web.json_response({"object": "hermes.room_member.grant.revocation", "revoked": True})
 
 
