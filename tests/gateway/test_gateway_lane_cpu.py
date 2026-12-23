@@ -50,54 +50,66 @@ def _monitor(agent, release):
     return monitor
 
 
-@pytest.mark.asyncio
-async def test_resume_backlog_never_charges_other_workers_while_parked(monkeypatch):
-    from types import SimpleNamespace
-    from gateway import session_resume_budget as budget
-
-    now = [0.0]
-    delays = []
-    real_sleep = asyncio.sleep
-
-    async def advance(seconds):
-        delays.append(seconds)
-        now[0] += seconds
-        await real_sleep(0)
-
-    monkeypatch.setattr(budget, 'time', SimpleNamespace(monotonic=lambda: now[0], process_time=lambda: now[0]))
-    monkeypatch.setattr(budget, 'asyncio', SimpleNamespace(Semaphore=asyncio.Semaphore,
-                        get_running_loop=asyncio.get_running_loop, sleep=advance))
-    ready, release = asyncio.Event(), asyncio.Event()
-
-    async def request(first=False):
-        async with budget.resume_slot():
-            if first:
-                ready.set()
-                await release.wait()
-                now[0] += .01
-            await real_sleep(0)
-
-    first = asyncio.create_task(request(True))
-    await ready.wait()
-    others = [asyncio.create_task(request()) for _ in range(8)]
-    release.set()
-    await asyncio.gather(first, *others)
-    assert 0 < sum(delays) < .2
+def _unrelated_worker():
+    # A different RPC consumes CPU while all the admission slots are parked.
+    # The old process-wide charge delayed the next admission by ~0.85s.
+    until = time.thread_time() + .14
+    while time.thread_time() < until:
+        sum(range(1000))
 
 
 @pytest.mark.asyncio
-async def test_viewer_backlog_does_not_keep_old_input_debt(monkeypatch):
-    from types import SimpleNamespace
-    from gateway import session_resume_budget as budget
+async def test_resume_backlog_never_charges_other_workers_while_parked():
+    from gateway.session_resume_budget import resume_slot
 
-    now = [0.0]
-    monkeypatch.setattr(budget, 'time', SimpleNamespace(monotonic=lambda: now[0], process_time=lambda: now[0]))
-    async with budget.resume_slot():
-        async with budget.resume_slot(for_input=True):
-            now[0] += 1
-        async with asyncio.timeout(.5):
-            async with budget.resume_slot(for_input=True) as priority:
-                assert priority
+    full, release = asyncio.Event(), asyncio.Event()
+    admitted, completed = [], []
+
+    async def viewer(n):
+        async with resume_slot() as priority:
+            assert not priority
+            admitted.append(n)
+            if len(admitted) == 3:
+                full.set()
+            await release.wait()
+            completed.append(n)
+
+    async with asyncio.TaskGroup() as group:
+        for n in range(40):
+            group.create_task(viewer(n))
+        await asyncio.wait_for(full.wait(), 2)
+        await asyncio.to_thread(_unrelated_worker)
+        assert len(admitted) == 3 and not completed
+        start = time.monotonic()
+        release.set()
+    assert time.monotonic() - start < .4
+    assert sorted(completed) == list(range(40))
+
+
+@pytest.mark.asyncio
+async def test_viewer_backlog_does_not_keep_old_input_debt():
+    from gateway.session_resume_budget import resume_slot
+
+    started, release = asyncio.Event(), asyncio.Event()
+    completed = []
+
+    async def deliver(n):
+        async with resume_slot(for_input=True) as priority:
+            assert priority
+            started.set()
+            await release.wait()
+            completed.append(n)
+
+    async with resume_slot(), resume_slot(), resume_slot():
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            for n in range(8):
+                group.create_task(deliver(n))
+            await started.wait()
+            await asyncio.to_thread(_unrelated_worker)
+            start = time.monotonic()
+            release.set()
+        assert time.monotonic() - start < .4
+        assert sorted(completed) == list(range(8))
 
 
 @pytest.mark.asyncio
