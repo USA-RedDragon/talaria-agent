@@ -1,9 +1,10 @@
 import asyncio
 import threading
+from contextlib import AsyncExitStack
 
 import pytest
 
-from tests.fixtures.storage_holder import admission_store_operation
+from tests.fixtures.storage_holder import admission_store_operation, raw_holder
 from tests.gateway.fixtures.loop_health import heartbeat_during, held_lock
 from tests.gateway.test_session_subagent_finished_roster import _two_chats
 
@@ -65,24 +66,37 @@ async def test_claim_stamp_wait_keeps_loop_responsive(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cold', [False, True], ids=['sqlite-read', 'cold-route-lock'])
 async def test_session_info_wait_keeps_loop_responsive(tmp_path, monkeypatch, cold):
-    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _):
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, _), AsyncExitStack() as leases:
         request = {'id': 1, 'method': 'session.info', 'params': {'session_id': ref.session_id}}
         assert 'result' in await connection.dispatch(request)
+        entered = threading.Event()
         if cold:
             authority.sessions.pop(ref.session_id)
             lock = authority.runner.session_store._lock
         else:
-            holder = authority.persistence._bound_store().holder()
-            monkeypatch.setattr(holder, '_checkout_read_conn', lambda: None)
+            holder = raw_holder(authority.persistence)
+            # Lease every available reader: a checkout miss alone can still pick up a recycled WAL reader.
+            while leases.enter_context(holder._read_ctx(pooled_only=True)) is not None:
+                pass
+            wait_for_reader_or_writer = holder._wait_for_reader_or_lock_writer
+
+            def trace_wait():
+                entered.set()
+                return wait_for_reader_or_writer()
+
+            monkeypatch.setattr(holder, '_wait_for_reader_or_lock_writer', trace_wait)
             lock = holder._lock
         async with held_lock(lock) as release:
             work = asyncio.create_task(connection.dispatch(request))
             try:
                 await heartbeat_during(work)
+                if not cold:
+                    assert entered.is_set(), 'session.info did not reach the SQLite lock wait'
             finally:
                 release.set()
                 result = await work
-        assert 'result' in result
+        assert result['result']['source'] == 'tui'
+        assert result['result']['started_at'] is not None
 
 
 def _hold_pending_read(monkeypatch, predicate):
