@@ -681,19 +681,16 @@ class AuthorityConnection:
             # queue against every write in the profile, including unrelated tool
             # completions. Check the logical row itself; never substitute a rotated
             # physical target. History mounts still need resolve's access checks.
-            async def check_row():
+            info = await snapshot_info(authority, ref, generation=generation, check_row=True)
+            stable = generation == sessions.read_generation()
+            if not stable:
+                # A delete may have committed before retirement reaches the loop.
                 row = await asyncio.to_thread(sessions.get, ref.session_id, compact=True)
                 if (row is None or authority.sessions.get(ref.session_id) is not live
                         or live.source is not source or live.route != route):
                     raise AuthorityRefusal('not_found')
-                await authority.aauthorize(self.actor, ref, 'session:read')
-
-            await check_row()
-            info = await snapshot_info(authority, ref, generation=generation)
-            if generation != sessions.read_generation():
-                # A delete may have committed before retirement reaches the loop.
-                await check_row()
-            else:
+            await authority.aauthorize(self.actor, ref, 'session:read')
+            if stable:
                 live.info_generation = generation
             return info
         else:

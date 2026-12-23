@@ -246,21 +246,25 @@ async def read(connection, ref, params, *, kind):
                                                                  or not params['subagent_id']))):
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
-    if kind in ('subagents', 'processes'):
+    paged = kind in ('subagents', 'processes')
+    if paged:
         params = {**params, 'finished_limit': page_size(params.get('finished_limit'))}
     # Cold adoption belongs to session.resume, never an ancillary poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
     authorize(connection, ref, params, 'session:read')
     live = authority.sessions[ref.session_id]
-    result = await asyncio.to_thread(locked_projection, authority, live, ref,
-                                     partial(_project, authority, ref, params, kind))
-    if kind not in ('subagents', 'processes'):
-        return result
-    page = await asyncio.to_thread(result)
-    if authority.sessions.get(ref.session_id) is not live:
+
+    def project():
+        result = locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind))
+        # Read the retained page after releasing the event lock. Nothing on the
+        # owner loop needs to run between capturing the live rows and this read.
+        return result() if paged else result
+
+    result = await asyncio.to_thread(project)
+    if paged and authority.sessions.get(ref.session_id) is not live:
         raise AuthorityRefusal('not_found')
-    return page
+    return result
 
 
 def locked_projection(authority, live, ref, project):
@@ -314,8 +318,11 @@ def _finished_roster(authority, target, rows, params):
         raise AuthorityRefusal('invalid_cursor', field='finished_after')
 
     def load():
-        conversation = {target, store.lineage.tip(target) or target}
-        return finished_subagents(store, sorted(conversation), active, scope=target, limit=limit, after=cursor)
+        # Borrow one WAL reader for the page, its compression chains and their
+        # outcomes. Without a pooled reader each read still stands on its own.
+        with store.messages.read_snapshot():
+            conversation = {target, store.lineage.tip(target) or target}
+            return finished_subagents(store, sorted(conversation), active, scope=target, limit=limit, after=cursor)
 
     finished, total, after = stored_value(authority, ('finished', target, active, limit, cursor), load)
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}

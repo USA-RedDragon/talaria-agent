@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 
 from tests.fixtures.legacy_seed import append_message
@@ -93,6 +96,66 @@ async def test_poll_uses_generation_and_rechecks_title(tmp_path, monkeypatch, ki
         store.close_all_db_handles()
 
 
+def _worker_submissions(monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    calls = []
+
+    def counted(pool, fn, *args):
+        calls.append(fn)
+        return submit(pool, fn, *args)
+
+    monkeypatch.setattr(loop, 'run_in_executor', counted)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_roster_reads_unlocked_page_in_same_worker(tmp_path, monkeypatch):
+    from gateway import session_ancillary as ancillary
+    from tests.gateway.test_session_subagent_finished_roster import _child, _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (client, authority, ref, _, sid, _):
+        _child(authority.persistence, 'first', sid, 'sa-first', 'first goal')
+        lock = authority.sessions[ref.session_id].event_stream.lock
+        owner = threading.get_ident()
+        finished = ancillary._finished_roster
+
+        def page(*args):
+            assert threading.get_ident() != owner
+            assert not lock._is_owned()
+            return finished(*args)
+
+        monkeypatch.setattr(ancillary, '_finished_roster', page)
+        calls = _worker_submissions(monkeypatch)
+        result = await ancillary.read(client, ref, {'session_id': ref.session_id}, kind='subagents')
+        assert [row['subagent_id'] for row in result['finished']] == ['sa-first']
+        assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_finished_roster_borrows_one_reader_per_page(tmp_path, monkeypatch):
+    from gateway.session_ancillary import _finished_roster
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.gateway.test_session_subagent_finished_roster import _child, _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (_, authority, _, _, sid, _):
+        store = authority.persistence
+        for i in range(5):
+            _child(store, f'child-{i}', sid, f'sa-{i}', f'goal {i}')
+        holder = raw_holder(store)
+        checkout = holder._checkout_read_conn
+        checkouts = []
+
+        def borrow():
+            checkouts.append(1)
+            return checkout()
+
+        monkeypatch.setattr(holder, '_checkout_read_conn', borrow)
+        page = await asyncio.to_thread(_finished_roster, authority, sid, [], {'finished_limit': 50})
+        assert {row['subagent_id'] for row in page['finished']} == {f'sa-{i}' for i in range(5)}
+        assert len(checkouts) == 1
+
+
 @pytest.mark.asyncio
 async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, monkeypatch):
     from tests.gateway.test_session_subagent_finished_roster import _child, _two_chats
@@ -109,6 +172,60 @@ async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, 
         after = await rpc(client, 'subagent.list', mine.session_id)
         assert {r['subagent_id'] for r in after['finished']} == {'sa-first', 'sa-second'}
         assert (await rpc(client, 'subagent.list', other.session_id))['finished'][0]['goal'] == 'foreign goal'
+
+
+@pytest.mark.asyncio
+async def test_live_info_checks_logical_row_in_snapshot_worker(tmp_path, monkeypatch):
+    from tests.gateway.test_session_subagent_finished_roster import _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (client, authority, ref, _, sid, _):
+        sessions = authority.persistence.sessions
+        params = {'session_id': ref.session_id}
+        await client.info(ref, params)
+        sessions.set_title(sid, 'current')
+        owner = threading.get_ident()
+        get = sessions.get
+        reads = []
+
+        def observed(key, *args, **kwargs):
+            assert threading.get_ident() != owner
+            reads.append(key)
+            return get(key, *args, **kwargs)
+
+        monkeypatch.setattr(sessions, 'get', observed)
+        calls = _worker_submissions(monkeypatch)
+        assert (await client.info(ref, params))['title'] == 'current'
+        assert ref.session_id in reads
+        assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['session.info', 'subagent.list'])
+async def test_poll_discards_result_when_live_session_replaced(tmp_path, monkeypatch, method):
+    from copy import copy
+
+    from gateway import session_ancillary as ancillary
+    from persistence.core.errors import AuthorityRefusal
+    from tests.gateway.test_session_subagent_finished_roster import _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (client, authority, ref, _, _, _):
+        params = {'session_id': ref.session_id}
+        live = authority.sessions[ref.session_id]
+        offload = asyncio.to_thread
+
+        async def replace_after_read(*args, **kwargs):
+            result = await offload(*args, **kwargs)
+            authority.sessions[ref.session_id] = copy(live)
+            return result
+
+        with monkeypatch.context() as mp:
+            mp.setattr(asyncio, 'to_thread', replace_after_read)
+            with pytest.raises(AuthorityRefusal, match='not_found'):
+                if method == 'session.info':
+                    await client.info(ref, params)
+                else:
+                    await ancillary.read(client, ref, params, kind='subagents')
+        assert authority.sessions[ref.session_id] is not live
 
 
 @pytest.mark.asyncio

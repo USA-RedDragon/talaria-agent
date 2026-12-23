@@ -292,7 +292,7 @@ def reused_session_inventory(authority, policy, agent, cwd, *, reuse_s=None):
         _reuse_window.reset(token)
 
 
-async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generation=None):
+async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generation=None, check_row=False):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop. *reuse*: the profile-wide
     sections built moments ago stand (``reused_session_inventory``); a cold ``session.info`` builds them anew."""
     from gateway.session_authorities import require_serving
@@ -305,6 +305,13 @@ async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generati
 
     def build():
         from gateway.session_poll_cache import poll_snapshot
+        if check_row:
+            # The live poll needs a logical row even when its displayed title comes
+            # from a rotated target. Check it in this worker, before any projection.
+            from gateway.session_persistence import authority_persistence
+            if authority_persistence(authority).sessions.get(ref.session_id, compact=True) is None:
+                raise AuthorityRefusal('not_found')
+            require_serving(authority)
         fence = generation
         if fence is None and reuse and getattr(authority, 'persistence', None) is not None:
             fence = authority.persistence.sessions.read_generation()
@@ -312,7 +319,7 @@ async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generati
             return fields()
 
     def fields():
-        if authority.sessions.get(ref.session_id) is not live:
+        if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != route:
             raise AuthorityRefusal('not_found')
         info = local_session_info(authority, ref)
         policy = policy_for_source(authority.runner, source)
