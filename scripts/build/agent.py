@@ -75,7 +75,7 @@ def write_metadata(project_path: Path, repo: Path) -> None:
     (info / "entry_points.txt").write_text(text + "\n", encoding="utf-8")
 
 
-def assemble(inputs: AgentInputs, out: Path) -> dict:
+def assemble(inputs: AgentInputs, out: Path, *, adjacent_bytecode_marker: str | None = None) -> dict:
     out = out.absolute()
     out.mkdir(parents=True, exist_ok=True)
     # An interrupted rebuild must not leave an old completion claim behind.
@@ -140,7 +140,8 @@ def assemble(inputs: AgentInputs, out: Path) -> dict:
                 (out / command).unlink(missing_ok=True)
         launch_python = f"{location(inputs.environment)}/bin/python" if inputs.target.endswith("-bionic") else python
         commands = write_launchers(out, entries, python=launch_python, repo=inputs.repo, site=site,
-                                   target=inputs.target, bin_dir=inputs.bin_dir)
+                                   target=inputs.target, bin_dir=inputs.bin_dir,
+                                   adjacent_bytecode_marker=adjacent_bytecode_marker)
     manifest = {"schema": 1, "target": inputs.target, "repo": inputs.repo,
                 "venv": location(inputs.environment), "store": tools,
                 "launchers": list(entries), "runtime": {

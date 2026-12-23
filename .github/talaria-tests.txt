@@ -973,6 +973,7 @@ tests/scripts/test_contributor_map.py
 tests/scripts/test_desktop_bundle_frontends.py
 tests/scripts/test_desktop_update_target.py
 tests/scripts/test_fresh_source_install.py
+tests/scripts/test_image_bytecode.py
 tests/scripts/test_install_ps1_chosen_channel.py
 tests/scripts/test_install_ps1_stable_default.py
 tests/scripts/test_install_sh_chosen_channel.py

@@ -12,9 +12,11 @@ from pm.store import current_target
 # Trees no image process imports from /opt/hermes: test and eval suites, docs and frontend sources, the venv
 # (its installer already wrote its pycs) and node packages.
 _SKIP_TOP = ("tests", "tests-js", "evals", "website", "docs", "web", "ui-tui", "apps", "node_modules", ".venv")
+_BYTECODE_MARKER = ".hermes-image-baked-pycache"
 
 
 def assemble_image(root: Path) -> None:
+    (root / _BYTECODE_MARKER).unlink(missing_ok=True)
     environment = root / ".venv"
     site = Path(sysconfig.get_path("purelib", vars={"base": str(environment), "platbase": str(environment)}))
     manifest = assemble(AgentInputs(
@@ -24,7 +26,7 @@ def assemble_image(root: Path) -> None:
         pm_runtime=root / "pm-runtime", bin_dir="libexec",
         resources={name: root / name for name in RESOURCE_ENV},
         frontends={"tui": root / "ui-tui", "web": root / "hermes_cli/web_dist"},
-    ), root)
+    ), root, adjacent_bytecode_marker=_BYTECODE_MARKER)
     # Preserve the venv command paths used by s6 and the privilege-drop shim.
     for name, command in manifest["runtime"]["commands"].items():
         link = environment / "bin" / name
@@ -78,6 +80,7 @@ def main(root: Path = Path("/opt/hermes")) -> None:
     # Every gateway start reads the in-tree plugin catalog; parsing its YAML cost seconds of CPU each time.
     from hermes_cli.plugin_catalog import write_catalog_index
     write_catalog_index(root / "plugin-catalog")
+    (root / _BYTECODE_MARKER).touch()
 
 
 if __name__ == "__main__":

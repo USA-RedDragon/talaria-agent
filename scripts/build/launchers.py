@@ -22,7 +22,8 @@ def render_wrapper(entry: str, repo: str, site: str) -> str:
     return text
 
 
-def posix_launcher(name: str, entry: str, *, python: str, repo: str, site: str, target: str) -> str:
+def posix_launcher(name: str, entry: str, *, python: str, repo: str, site: str, target: str,
+                   adjacent_bytecode_marker: str | None = None) -> str:
     import shlex
 
     def shell_path(value: str) -> str:
@@ -31,6 +32,11 @@ def posix_launcher(name: str, entry: str, *, python: str, repo: str, site: str, 
     module, func = entry.split(":", 1)
     bionic = target.endswith("-bionic")
     header = "#!/data/data/com.termux/files/usr/bin/sh" if bionic else "#!/usr/bin/env bash"
+    cache = 'export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-pycache}"\n'
+    if adjacent_bytecode_marker is not None:
+        # A prefix redirects reads too, hiding adjacent pycs. Once the bake is
+        # complete, leave any operator-supplied prefix alone and add no default.
+        cache = f'if [ ! -f {shell_path(adjacent_bytecode_marker)} ]; then\n    {cache}fi\n'
     extra = ""
     if bionic:
         extra = '''PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
@@ -69,8 +75,7 @@ export PYTHONPATH="$REPO:$SITE"
 # `import pywintypes` on Windows bundles; the win32 wrapper mirrors this
 # in launcher_wrapper.py). The -c bootstrap below runs addsitedir() on it.
 export HERMES_SITE="$SITE"
-export PYTHONPYCACHEPREFIX="${{PYTHONPYCACHEPREFIX:-${{XDG_CACHE_HOME:-$HOME/.cache}}/hermes-pycache}}"
-{extra}if [ "${{1-}}" = --run-module ]; then
+{cache}{extra}if [ "${{1-}}" = --run-module ]; then
     # The store launcher's switch (hermes_cli/_launchers.py): a macOS bundle's services run their
     # other modules (the launchd stderr wrapper) through this launcher. The name is checked before
     # it is spliced into the source, which keeps it visible to the gateway's process matching.
@@ -87,7 +92,7 @@ exec "$PYTHON" -P -c {shlex.quote(code)} "$@"
 
 def write_launchers(root: Path, entries: dict[str, str], *, python: str,
                     repo: str, site: str, target: str, bin_dir: str = "bin",
-                    run=subprocess.run) -> dict[str, str]:
+                    adjacent_bytecode_marker: str | None = None, run=subprocess.run) -> dict[str, str]:
     """Mint only declared commands; the caller owns completion publication."""
     bindir = root / bin_dir
     bindir.mkdir(parents=True, exist_ok=True)
@@ -104,7 +109,8 @@ def write_launchers(root: Path, entries: dict[str, str], *, python: str,
                        "HERMES_MINT_PYTHON": "<launcher_dir>\\..\\" + python.replace("/", "\\")}
                 run([str(root / python), str(Path(__file__).with_name("mint_launchers.py"))], env=env, check=True)
         else:
-            script = posix_launcher(name, entry, python=python, repo=repo, site=site, target=target)
+            script = posix_launcher(name, entry, python=python, repo=repo, site=site, target=target,
+                                    adjacent_bytecode_marker=adjacent_bytecode_marker)
             output = bindir / name
             output.write_text(script, encoding="utf-8")
             output.chmod(0o755)
