@@ -28,6 +28,9 @@ class Lane(InterruptControlMixin):
     def _touch_activity(self, *args):
         pass
 
+    def _emit_wait_notice(self, text):
+        pass
+
     def __getattribute__(self, name):
         if name == '_interrupt_requested':
             self.checks += 1
@@ -308,6 +311,177 @@ async def test_gateway_quiet_and_eighteen_waiting_lanes(tmp_path, monkeypatch):
         pool.shutdown(wait=True)
         for worker in workers:
             worker.join(2)
+        await client.close()
+        store.close_all_db_handles()
+
+
+_HUB_SECONDS = 314
+_HUB_MIX = {'session.info': 170, 'session.transcript': 163, 'session.list': 51,
+            'subagent.list': 10, 'session.resume': 6}
+_HUB_OPEN = tuple(f'chat{i:04d}' for i in range(10))
+_HUB_STORED = {f'chat{i:04d}' for i in range(10, 1500)}
+
+
+def _hub_schedule():
+    return sorted((_HUB_SECONDS * (call + 0.5) / count, method, call)
+                  for method, count in _HUB_MIX.items() for call in range(count))
+
+
+def _hub_request(method, call, cursors):
+    if method == 'session.list':
+        deep = call in (12, 25, 38)
+        return {'scope': 'stored' if deep or call % 2 else 'live',
+                'limit': 20000 if deep else 200, 'picker': True}
+    sid = _HUB_OPEN[call % len(_HUB_OPEN)]
+    params = {'session_id': sid}
+    if method == 'session.transcript':
+        params.update(limit=500, order='oldest', cursor=cursors[sid])
+    return params
+
+
+def _validate_hub_result(method, params, result):
+    if method == 'session.list':
+        assert result['scope'] == params['scope']
+        ids = {row['session_id'] for row in result['sessions']}
+        expected = set(_HUB_OPEN) if params['scope'] == 'live' else _HUB_STORED
+        assert len(result['sessions']) == len(ids) == min(params['limit'], len(expected))
+        assert ids <= expected
+    elif method == 'session.info':
+        assert result['title'] == params['session_id']
+        assert result['lazy'] is True
+    elif method == 'session.transcript':
+        assert result['session_id'] == params['session_id']
+        assert result['rows'] == [] and result['reset'] is False
+        assert result['next_cursor'] == params['cursor']
+    elif method == 'subagent.list':
+        assert result['subagents'] == []
+    elif method == 'session.resume':
+        assert result['session_id'] == params['session_id']
+        assert result['message_count'] == len(result['messages']) == 500
+        assert result['subscription_id']
+    else:
+        pytest.fail(f'unexpected method: {method}')
+
+
+@pytest.mark.asyncio
+async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
+    import json
+    import os
+    from collections import Counter
+    from persistence.conversation.messages import NewMessage
+    from session_rules.authorship import stamp_missing, typed
+    from tui_gateway.ws import WSTransport
+
+    real_cadence = os.environ.get('HERMES_TEST_HUB_REAL_CADENCE') == '1'
+    lane_count = int(os.environ.get('HERMES_TEST_HUB_WAIT_LANES', '18'))
+    assert lane_count in (3, 18)
+    replay_seconds = _HUB_SECONDS if real_cadence else _HUB_SECONDS / 20
+    store, client = await _native(tmp_path, monkeypatch, 1500)
+    loop = asyncio.get_running_loop()
+    frames = []
+
+    class Wire:
+        async def send_text(self, payload):
+            frames.append(payload)
+
+    transport = WSTransport(Wire(), loop)
+    lanes = [Lane() for _ in range(lane_count)]
+    release = threading.Event()
+    streams = lane_count // 2
+    futures = [Future() for _ in lanes[streams:]]
+    pool = ThreadPoolExecutor(max_workers=lane_count, thread_name_prefix='hubwait')
+    workers = []
+    tasks = []
+
+    async def dispatch(request_id, method, params):
+        reply = await client.dispatch({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+        assert reply['id'] == request_id and 'result' in reply and 'error' not in reply, (method, params, reply)
+        return reply
+
+    async def quiet_cpu(seconds):
+        start, cpu = time.monotonic(), time.process_time()
+        await asyncio.sleep(seconds)
+        return (time.process_time() - cpu) / (time.monotonic() - start)
+
+    def message(sid, row):
+        record = {'role': 'assistant' if row % 2 else 'user',
+                  'content': f'{sid} synthetic row {row}: ' + 'A synthetic conversation about routine work. ' * 6}
+        return NewMessage.from_live(record if row % 2 else stamp_missing(record, typed()))
+
+    async def replay(phase, background_rate, cursors):
+        frames.clear()
+        sent = []
+        start, cpu = time.monotonic(), time.process_time()
+        async with asyncio.timeout(replay_seconds + 120):
+            for request_id, (offset, method, call) in enumerate(_hub_schedule(), 1):
+                remaining = start + offset * replay_seconds / _HUB_SECONDS - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                params = _hub_request(method, call, cursors)
+                reply = await dispatch(request_id, method, params)
+                assert await transport.write_async(reply)
+                sent.append((request_id, method, params))
+            remaining = start + replay_seconds - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+        used = time.process_time() - cpu
+        wall = time.monotonic() - start
+        busy = (used + background_rate * max(0, _HUB_SECONDS - wall)) / _HUB_SECONDS
+        assert Counter(method for _, method, _ in sent) == _HUB_MIX
+        assert sum(params.get('limit') == 20000 for _, _, params in sent) == 3
+        for (request_id, method, params), payload in zip(sent, frames, strict=True):
+            reply = json.loads(payload)
+            assert reply['jsonrpc'] == '2.0' and reply['id'] == request_id and 'error' not in reply
+            _validate_hub_result(method, params, reply['result'])
+        print(f'hub polling {phase}={busy * 1000:.2f}m cpu={used:.3f}s wall={wall:.3f}s '
+              f'normalized={_HUB_SECONDS}s real_cadence={real_cadence} frames={len(frames)}', flush=True)
+        return busy
+
+    try:
+        cursors = {}
+        db = store.persistence
+        for sid in _HUB_OPEN:
+            db.sessions.set_title(sid, sid)
+            db.messages.append_batch(sid, [message(sid, row) for row in range(2, 500)])
+            params = {'session_id': sid}
+            resumed = await dispatch(f'open-{sid}', 'session.resume', params)
+            _validate_hub_result('session.resume', params, resumed['result'])
+            page = await dispatch(f'cursor-{sid}', 'session.transcript', {**params, 'limit': 500, 'order': 'oldest'})
+            assert page['result']['reset'] is True and len(page['result']['rows']) == 500
+            assert page['result']['rows'][-1]['text'].startswith(f'{sid} synthetic row 499: ')
+            cursors[sid] = page['result']['next_cursor']
+            assert cursors[sid]
+
+        quiet = await quiet_cpu(3)
+        print(f'hub gateway quiet without polling={quiet * 1000:.2f}m', flush=True)
+        idle = await replay('idle', quiet, cursors)
+        for agent in lanes[:streams]:
+            monitor = _monitor(agent, release)
+            monitor._stream_stale_timeout = _HUB_SECONDS + 180
+            worker = threading.Thread(target=monitor._run_call, daemon=True)
+            workers.append(worker)
+            worker.start()
+            tasks.append(loop.run_in_executor(pool, monitor._poll_until_done))
+        for agent, future in zip(lanes[streams:], futures):
+            tasks.append(loop.run_in_executor(pool, _poll_sequential_future, agent, future, 'test', None,
+                                              time.monotonic(), None))
+        wait_rate = await quiet_cpu(4)
+        assert not any(task.done() for task in tasks)
+        print(f'hub gateway waiting without polling={wait_rate * 1000:.2f}m lanes={lane_count}', flush=True)
+        busy = await replay('active', wait_rate, cursors)
+        for task in tasks:
+            assert not task.done(), task.exception()
+        assert busy <= .200, f'gateway active hub polling CPU {busy * 1000:.2f}m exceeds 200m'
+        assert idle <= .010, f'gateway idle hub polling CPU {idle * 1000:.2f}m exceeds 10m'
+    finally:
+        release.set()
+        for future in futures:
+            future.set_result('done')
+        await asyncio.gather(*tasks, return_exceptions=True)
+        pool.shutdown(wait=True)
+        for worker in workers:
+            worker.join(2)
+        transport.close()
         await client.close()
         store.close_all_db_handles()
 
