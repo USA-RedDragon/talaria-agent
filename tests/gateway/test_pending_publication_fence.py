@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -172,7 +173,8 @@ async def test_late_wal_read_does_not_block_publication_loop(tmp_path, monkeypat
         release, closed = threading.Event(), threading.Event()
         loop = asyncio.get_running_loop()
         check, rows = repo.publication_check, repo._publication_rows
-        leases, refreshes = [], []
+        scope = ContextVar('publication-owner', default=None)
+        leases, refreshes, owners = [], [], []
 
         def admit(target, key):
             record, _ = repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
@@ -197,6 +199,7 @@ async def test_late_wal_read_does_not_block_publication_loop(tmp_path, monkeypat
             if not leases or closed.is_set():
                 return result
             refreshes.append(conn)
+            owners.append(scope.get())
             if len(refreshes) == 1:
                 try:
                     assert threading.get_ident() != owner
@@ -214,8 +217,12 @@ async def test_late_wal_read_does_not_block_publication_loop(tmp_path, monkeypat
         monkeypatch.setattr(repo, 'publication_check', race)
         monkeypatch.setattr(repo, '_publication_rows', delayed)
         epoch, seq = stream.watermark()
-        work = asyncio.create_task(authority._claim_next(ref, live) if action == 'cancel'
-                                   else authority.publish_pending(ref))
+        marker = scope.set(ref)
+        try:
+            work = asyncio.create_task(authority._claim_next(ref, live) if action == 'cancel'
+                                       else authority.publish_pending(ref))
+        finally:
+            scope.reset(marker)
         expected = [head]
         try:
             await asyncio.wait_for(entered.wait(), 3)
@@ -247,6 +254,7 @@ async def test_late_wal_read_does_not_block_publication_loop(tmp_path, monkeypat
                 assert len(leases) == 2
         assert await asyncio.to_thread(closed.wait, 3)
         assert not leases[0].unchanged()
+        assert owners and all(owner_ref is ref for owner_ref in owners)
 
 
 @pytest.mark.asyncio

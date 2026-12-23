@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field
 from functools import partial
 import sqlite3
@@ -620,11 +620,16 @@ class SessionAuthority:
         publication = (publication and callable(getattr(store.admissions, 'publication_token', None))
                        and callable(getattr(store.admissions, 'publication_check', None)))
 
+        def offload(fn, *args):
+            # Keep the routed owner context on every use of this lease. Join the
+            # executor future directly: an extra task turn widens the WAL race.
+            return asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn, *args)
+
         def release(leases):
             # The stream lock is released first. The reader may need a
             # physical close on retirement; never block here, or add a cancellation
             # point between stamping a claim and handing it back to its drain.
-            closing = asyncio.get_running_loop().run_in_executor(None, leases.close)
+            closing = offload(leases.close)
             track_mutation(self, joined_task(closing))
 
         def prepare(transfer_ids, leases=None):
@@ -668,8 +673,8 @@ class SessionAuthority:
                         if publication and not before[3]:
                             leases = contextlib.ExitStack()
                             cleanup.callback(release, leases)
-                        read = asyncio.to_thread(prepare, before[3], leases)
-                        prepared = await joined_task(asyncio.create_task(read)) if join_io or publication else await read
+                        read = offload(prepare, before[3], leases)
+                        prepared = await joined_task(read) if join_io or publication else await read
                 except KeyError:
                     if self.sessions.get(sid) is not live:
                         break
@@ -701,8 +706,7 @@ class SessionAuthority:
                     # but never the stream lock, across the scoped worker check. Join
                     # even on cancellation before releasing the reader. Re-fence both
                     # the live stamp and the version on every return to the loop.
-                    refresh = asyncio.get_running_loop().run_in_executor(None, check.refresh)
-                    if not await joined_task(refresh):
+                    if not await joined_task(offload(check.refresh)):
                         break
         yield False, None
 
