@@ -173,7 +173,32 @@ def automation_session_admission(holder, *, session_id: str, identity: str) -> d
 _ANY_HEAD = object()
 
 
-def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict | bool | None:
+def _local_claim_current(conn, session_id, expected):
+    """Recheck the resident restore on the claiming writer, never on a second connection."""
+    from .._state.trash import not_trashed_sql
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_lineage import validate_local_lineage
+    from ._local import binding_record
+
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+    if saved is None or expected.session_id != session_id:
+        return False
+    try:
+        receipt = json.loads(saved[0])
+        if binding_record(receipt) != expected:
+            return False
+        # Also rejects an untracked compression past the stored tip. The
+        # next preflight can then adopt it through the tracked restore path.
+        target = validate_local_lineage(conn, receipt)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    row = conn.execute(f'SELECT session_key, chat_id, user_id FROM sessions s WHERE s.id=? AND {not_trashed_sql()}',
+                       (target,)).fetchone()
+    return row is not None and tuple(row) == (expected.route, session_id, expected.principal_id)
+
+
+def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
+                        local_binding=None) -> dict | bool | None:
     """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
@@ -197,6 +222,8 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             return False
         if row is None:
             return None
+        if local_binding is not None and not _local_claim_current(conn, session_id, local_binding):
+            return False
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=? WHERE admission_id=? AND status='queued'", (epoch, generation, row['admission_id']))

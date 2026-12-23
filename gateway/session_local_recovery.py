@@ -216,6 +216,51 @@ def local_route_proof(authority, prepared):
     return snapshot, stray
 
 
+async def restore_for_claim(authority, sid, live):
+    """Validate a resident route without publishing or repairing anything.
+
+    The drain holds this session's claim gate and mutation lock. A consistent
+    worker read suffices for preflight only: the claim transaction must compare
+    the returned binding and recheck the target and lineage before starting.
+    Repairs still need the ordinary restore's publication fence.
+    """
+    from gateway.session_authorities import require_serving
+    from gateway.session_events import async_locked
+    from gateway.session_history_mount import is_history_mount
+    from gateway.session_local_adoption import _binding
+    from gateway.session_local_startup import _adapter, _route_snapshot
+
+    def prepare():
+        with authority_persistence(authority).messages.read_snapshot() as consistent:
+            item = prepare_local_session(authority, sid, catch_up=False)
+            if not consistent():
+                return None
+        return item, local_route_proof(authority, item)
+
+    require_serving(authority)
+    if _adapter(authority) is not None and not is_history_mount(live):
+        store = authority.runner.session_store
+        try:
+            result = await asyncio.to_thread(prepare)
+        except _CatchUpPending:
+            result = None
+        async with async_locked(store._lock):
+            require_serving(authority)
+            if authority.sessions.get(sid) is not live:
+                raise AuthorityRefusal('not_found')
+            if result is not None and not is_history_mount(live):
+                item, proof = result
+                receipt, _, route, entry, _ = item
+                if (live.route == route and _route_snapshot(store, route) == proof[0]
+                        and _route_already_restored(store, route, entry.session_id, receipt['lineage'])):
+                    # Same live adapter, source identity and frozen policy checks as
+                    # a full restore. Under this lock only the no-op arm can run.
+                    publish_local_session(authority, sid, item, route_proof=proof)
+                    return _binding(receipt)
+    await arestore_local_session(authority, sid)
+    return None
+
+
 async def arestore_local_session(authority, sid):
     from gateway.session_authorities import require_serving
     from gateway.session_events import async_locked

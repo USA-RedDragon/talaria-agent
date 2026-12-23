@@ -1587,9 +1587,10 @@ class SessionAuthority:
                 from gateway.session_mutation_policy import apply_pending_workspace
                 await apply_pending_workspace(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
+            local_binding = None
             if first is not None and live.source.platform == Platform.LOCAL:
-                from gateway.session_local_recovery import arestore_local_session
-                await arestore_local_session(self, ref.session_id)
+                from gateway.session_local_recovery import restore_for_claim
+                local_binding = await restore_for_claim(self, ref.session_id, live)
                 if first['request_id'].startswith('hosted:'):
                     from gateway.session_hosted_transport import check_remote_hosted_admission
                     if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
@@ -1658,12 +1659,12 @@ class SessionAuthority:
                 return False, first
             self._require_admission_open()
             live.rescan = False
-            row = await self._claim_and_stamp(ref, live, first, store)
+            row = await self._claim_and_stamp(ref, live, first, store, local_binding=local_binding)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
-    async def _claim_and_stamp(self, ref, live, first, store):
+    async def _claim_and_stamp(self, ref, live, first, store, *, local_binding=None):
         from gateway.session_runtime_workers import joined_task, track_mutation
         loop = asyncio.get_running_loop()
         ready, stamped = loop.create_future(), loop.create_future()
@@ -1673,7 +1674,7 @@ class SessionAuthority:
 
         def claim():
             return store.admissions.claim(epoch=self.epoch, session_id=ref.session_id,
-                                          gate=self.gate_refusal(), head=head)
+                                          gate=self.gate_refusal(), head=head, local_binding=local_binding)
 
         async def own_claim():
             try:

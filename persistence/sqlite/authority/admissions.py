@@ -36,6 +36,7 @@ from . import _admission_store as store
 from ._runtime import refused, retry_terminal_admission
 
 if TYPE_CHECKING:
+    from persistence.authority.bindings import SessionBinding
     from persistence.gateway.hosted_rooms import HostedMemberGuard
 
 __all__ = ["SQLiteAdmissionRepository"]
@@ -75,10 +76,11 @@ class SQLiteAdmissionRepository:
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,
-              head: str | None | AnyHead = ANY_HEAD) -> ClaimedAdmission | Literal[False] | None:
+              head: str | None | AnyHead = ANY_HEAD,
+              local_binding: SessionBinding | None = None) -> ClaimedAdmission | Literal[False] | None:
         with refused():
             row = store.claim_session_input(self._store.holder(), epoch=epoch, session_id=session_id, gate=gate,
-                                            head=store._ANY_HEAD if head is ANY_HEAD else head)
+                                            head=store._ANY_HEAD if head is ANY_HEAD else head, local_binding=local_binding)
         return row if row is None or row is False else _claimed(row)
 
     def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],

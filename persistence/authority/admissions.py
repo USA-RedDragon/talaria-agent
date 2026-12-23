@@ -18,6 +18,7 @@ from .vocabulary import STEERING
 
 if TYPE_CHECKING:
     from ..gateway.hosted_rooms import HostedMemberGuard
+    from .bindings import SessionBinding
 
 __all__ = [
     "ANY_HEAD",
@@ -272,8 +273,12 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD,
+              local_binding: SessionBinding | None = None) -> ClaimedAdmission | Literal[False] | None:
         """Start the FIFO head under the next execution generation.
+
+        When given, ``local_binding`` is the validated local preflight receipt. After matching a nonempty head,
+        return False without starting it if that receipt, target identity or valid compression lineage moved.
 
         Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
         """
