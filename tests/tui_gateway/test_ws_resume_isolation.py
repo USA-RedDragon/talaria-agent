@@ -116,7 +116,10 @@ async def test_one_input_and_a_full_picker_do_not_block_another_turn_or_stop(tmp
                         assert (await receive("stop"))["result"]["withdrawn_inputs"] == []
                         assert agent._hard_interrupt_requested.is_set()
                         assert 1 not in replies and "read0" not in replies
-                        print(f"turn start {started - start:.3f}s, Stop {time.monotonic() - started:.3f}s")
+                        stopped = time.monotonic()
+                        print(f"turn start {started - start:.3f}s, Stop {stopped - started:.3f}s")
+                        assert started - start < 1, "turn start took a second under picker load"
+                        assert stopped - started < .5, "Stop took half a second under picker load"
                 finally:
                     one_viewer.set()
                     release.set()
