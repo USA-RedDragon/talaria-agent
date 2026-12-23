@@ -1,7 +1,9 @@
 """Exact scheduled identities, independent of mutable jobs.json dispatch stamps, plus the
 profile-local stale-schedule catch-up counter marker."""
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import datetime, timedelta, UTC
 import logging
+
+from cron.storage import cron_store
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,7 @@ def scheduled_instant(value):
 def completed_occurrence(job, instant):
     """Unknown/failed/pruned attempts cannot prove completion: keep them eligible."""
     from cron.constants import FIRE_CLAIM_SKEW_SECONDS
-    from cron.executions import _transaction
+    from cron.executions import _repository
 
     instant = scheduled_instant(instant)
     if instant is None:
@@ -30,12 +32,7 @@ def completed_occurrence(job, instant):
     # A skewed early fire (see claim_job_for_fire) legitimately completes just before its slot.
     earliest_real = datetime.fromisoformat(instant) - timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)
     try:
-        with _transaction() as conn:
-            rows = conn.execute(
-                "SELECT id, finished_at, claimed_at FROM executions "
-                "WHERE job_id=? AND scheduled_instant=? "
-                "AND status='completed'", (str(job['id']), instant)
-            ).fetchall()
+        rows = _repository().completed_occurrences(str(job['id']), instant)
         for row in rows:
             completed_at = scheduled_instant(row["finished_at"] or row["claimed_at"])
             # Legacy or malformed timestamps remain proof; only positively identified poison
@@ -107,15 +104,11 @@ def get_catch_up_occurrence_count() -> int:
     """Return the profile-local stale-schedule catch-up count."""
     from cron.jobs import _current_cron_store
 
-    path = _current_cron_store().cron_dir / "catch_up_occurrences"
-    try:
-        return max(0, int(path.read_text(encoding="utf-8-sig").strip()))
-    except (OSError, ValueError):
-        return 0
+    return cron_store(cron_dir=_current_cron_store().cron_dir).occurrences.catch_up_count()
 
 
 def record_catch_up_occurrence() -> None:
     """Increment the profile-local stale-schedule catch-up counter, best effort."""
-    from cron.jobs import _write_marker
+    from cron.jobs import _current_cron_store
 
-    _write_marker("catch_up_occurrences", str(get_catch_up_occurrence_count() + 1), ".count_")
+    cron_store(cron_dir=_current_cron_store().cron_dir).occurrences.record_catch_up()

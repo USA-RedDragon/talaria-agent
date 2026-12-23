@@ -90,25 +90,15 @@ def _refuse_backend_writers(home: Path) -> None:
 
 
 def _refuse_cron_writers(home: Path) -> None:
-    from contextlib import closing
-    import sqlite3
     from gateway.status import get_process_start_time, _pid_exists
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_cron_store
 
-    path = home / "cron" / "executions.db"
     try:
-        path.stat()
-    except FileNotFoundError:
-        return
-    # Importing cron initializes scheduler/config defaults. A deletion probe
-    # must only read the existing ledger, not recreate the data being removed.
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM executions WHERE status IN ('claimed','running')").fetchall()
-    except sqlite3.Error as exc:
-        raise RuntimeError(f"cannot inspect cron owners in {path}: {exc}") from exc
-    for raw in rows:
-        row = dict(raw)
+        rows = open_cron_store(home / "cron").executions.inspect_active_owners()
+    except PersistenceError as exc:
+        raise RuntimeError(f"cannot inspect cron owners for {home}: {exc}") from exc
+    for row in rows:
         pid = row["pid"]
         if row.get("handoff_pending"):
             raise RuntimeError(f"cron execution {row['id']} is being handed to a worker; wait for it to finish")

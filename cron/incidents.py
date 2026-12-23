@@ -14,15 +14,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-import sqlite3
-import threading
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Optional
 
 from cron import executions as _executions
-from hermes_constants import get_hermes_home
+from cron.storage import cron_store
 from hermes_time import now as _hermes_now
+from persistence.cron import CronIncidentRepository
 
 # Optional test override (mirrors ``cron.executions.EXECUTIONS_FILE``).
 EXECUTIONS_FILE: Optional[Path] = None
@@ -47,68 +45,12 @@ _DURATION_RE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b"
 )
 
-_lock = threading.RLock()
 
-
-def _db_path() -> Path:
-    """Shared cron DB path. The ``cron.executions`` override wins when installed so redirecting the
-    executions ledger also redirects the incident table (they must stay in the SAME database); then
-    this module's own override, then the canonical profile home."""
-    for override in (_executions.EXECUTIONS_FILE, EXECUTIONS_FILE):
-        if override is not None:
-            return Path(override)
-    return get_hermes_home().resolve() / "cron" / "executions.db"
-
-
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from cron.jobs import _ensure_cron_dir
-    from hermes_cli.sqlite_util import open_db
-
-    path = _db_path()
-    _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
-
-
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    from hermes_cli.sqlite_util import add_column_if_missing
-
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS cron_incidents (
-             id            TEXT PRIMARY KEY,
-             job_id        TEXT NOT NULL,
-             error_sig     TEXT NOT NULL,
-             state         TEXT NOT NULL,
-             failure_type  TEXT NOT NULL DEFAULT 'unknown',
-             first_seen_at TEXT NOT NULL,
-             last_seen_at  TEXT NOT NULL,
-             acked_at      TEXT,
-             alerted_at    TEXT,
-             closed_at     TEXT,
-             error         TEXT NOT NULL,
-             output_file   TEXT
-           )"""
-    )
-    # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
-    add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
-        "ON cron_incidents(job_id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_cron_incidents_state "
-        "ON cron_incidents(state)"
-    )
-
-
-@contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
-    with _lock, transaction(_connect()) as conn:
-        yield conn
+def _repository() -> CronIncidentRepository:
+    override = _executions.EXECUTIONS_FILE
+    if override is None:
+        override = EXECUTIONS_FILE
+    return cron_store(incidents_file=override).incidents
 
 
 def _normalize_error(error: str) -> str:
@@ -169,32 +111,7 @@ def upsert_incident(
     now = _hermes_now().isoformat()
     failure_type = failure_type or _classify_failure_type(error)
     output_file = str(output_file) if output_file is not None else None
-
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT id, state FROM cron_incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-        if row is not None:
-            reopen = row["state"] == "resolved"
-            conn.execute(
-                """UPDATE cron_incidents
-                   SET last_seen_at=?, error=?, output_file=?,
-                       state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
-                       alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
-                       closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
-                   WHERE id=?""",
-                (now, stored_error, output_file, incident_id),
-            )
-            return incident_id, reopen
-        conn.execute(
-            """INSERT INTO cron_incidents
-               (id, job_id, error_sig, state, failure_type,
-                first_seen_at, last_seen_at, error, output_file)
-               VALUES (?, ?, ?, 'detected', ?, ?, ?, ?, ?)""",
-            (incident_id, job_id, sig, failure_type, now, now,
-             stored_error, output_file),
-        )
-        return incident_id, True
+    return _repository().upsert(incident_id, job_id, sig, now, stored_error, failure_type, output_file)
 
 
 def set_incident_state(incident_id: str, state: str) -> bool:
@@ -205,33 +122,7 @@ def set_incident_state(incident_id: str, state: str) -> bool:
     if state not in INCIDENT_STATES:
         return False
     now = _hermes_now().isoformat()
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT state FROM cron_incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-        if row is None or row["state"] == "closed":
-            return False
-        if state == "alerted":
-            conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
-                (now, incident_id),
-            )
-            return True
-        if row["state"] == state:
-            return False
-        if state == "closed":
-            conn.execute(
-                """UPDATE cron_incidents
-                   SET state='closed', closed_at=?, acked_at=?
-                   WHERE id=? AND state != 'closed'""",
-                (now, now, incident_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE cron_incidents SET state=? WHERE id=?",
-                (state, incident_id),
-            )
-        return True
+    return _repository().set_state(incident_id, state, now)
 
 
 def ack_incident(incident_id: str) -> bool:
@@ -248,46 +139,21 @@ def close_incidents_for_recovered_job(job_id: str) -> int:
     same error re-opens a resolved incident and alerts again (see ``upsert_incident``), whereas
     ``closed`` keeps that signature silent."""
     now = _hermes_now().isoformat()
-    with _transaction() as conn:
-        cursor = conn.execute(
-            """UPDATE cron_incidents SET state='resolved', closed_at=?
-               WHERE job_id=? AND state IN ('detected', 'alerted')""",
-            (now, str(job_id or "")),
-        )
-        return int(cursor.rowcount or 0)
-
-
-def _state_filter(state: Optional[str]) -> tuple[str, tuple]:
-    return ("", ()) if state is None else (" WHERE state=?", (state,))
+    return _repository().resolve_for_job(str(job_id or ""), now)
 
 
 def list_incidents(state: Optional[str] = None) -> list[dict[str, Any]]:
     """Return incidents, newest-activity first, optionally filtered by state."""
     if state is not None and state not in INCIDENT_STATES:
         return []
-    where, params = _state_filter(state)
-    with _transaction() as conn:
-        # last_seen_at carries a DST-varying offset: order by instant, not text.
-        rows = conn.execute(
-            "SELECT * FROM cron_incidents" + where
-            + " ORDER BY julianday(last_seen_at) DESC, last_seen_at DESC, id DESC",
-            params,
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return _repository().list(state)
 
 
 def get_incident(incident_id: str) -> Optional[dict[str, Any]]:
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM cron_incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-    return dict(row) if row is not None else None
+    return _repository().get(incident_id)
 
 
 def count_incidents(state: Optional[str] = None) -> int:
     if state is not None and state not in INCIDENT_STATES:
         return 0
-    where, params = _state_filter(state)
-    with _transaction() as conn:
-        row = conn.execute("SELECT COUNT(*) AS n FROM cron_incidents" + where, params).fetchone()
-    return int(row["n"]) if row is not None else 0
+    return _repository().count(state)

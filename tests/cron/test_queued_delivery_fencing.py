@@ -2,6 +2,8 @@
 receipt and settlement rules as a direct send."""
 from cron import delivery_queue, executions, jobs, scheduler
 
+from tests.cron._sqlite_fixtures import delivery_transaction
+
 
 def test_claim_stolen_after_the_ownership_sample_queues_no_ghost_send(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -35,7 +37,7 @@ def test_dead_drain_owner_settles_the_run_it_fenced_unknown(tmp_path, monkeypatc
     assert jobs.get_job(job["id"])["last_status"] == "delivery_queued"
     claimed = delivery_queue.claim_next()
     delivery_queue._ACTIVE_DELIVERIES.discard(claimed["execution_id"])
-    with delivery_queue._transaction() as conn:  # the claiming gateway died mid-send
+    with delivery_transaction() as conn:  # the claiming gateway died mid-send
         conn.execute("UPDATE deliveries SET owner_process_id='gone', owner_pid=999999 "
                      "WHERE execution_id=?", (execution["id"],))
     sent = []

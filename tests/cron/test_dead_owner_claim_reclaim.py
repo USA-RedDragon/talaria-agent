@@ -29,6 +29,8 @@ import pytest
 import cron.scheduler as scheduler_mod
 from hermes_constants import hermes_home_key
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 @pytest.fixture()
 def executions(monkeypatch, tmp_path):
@@ -64,7 +66,7 @@ def _orphan_claimed_row(executions, job_id: str) -> str:
     ``claimed`` whose owner pid is dead.
     """
     record = executions.create_execution(job_id, source="direct")
-    with executions._transaction() as conn:
+    with execution_transaction() as conn:
         conn.execute(
             "UPDATE executions SET process_id='dead-cli-process', pid=?, "
             "process_started_at=NULL WHERE id=?",
@@ -96,7 +98,7 @@ class TestTickReapsDeadOwnerClaims:
     def test_running_row_from_dead_owner_is_also_reclaimed(self, executions):
         record = executions.create_execution("orphaned-running", source="direct")
         executions.mark_execution_running(record["id"])
-        with executions._transaction() as conn:
+        with execution_transaction() as conn:
             conn.execute(
                 "UPDATE executions SET process_id='dead-cli-process', pid=?, "
                 "process_started_at=NULL WHERE id=?",

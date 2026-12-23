@@ -7,6 +7,8 @@ import pytest
 from cron import jobs, executions, scheduler_authority
 from hermes_cli import gateway_client
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 def peer(monkeypatch, call):
     class Peer:
@@ -23,7 +25,7 @@ def test_recovered_receipt_finishes_foreign_execution_and_is_idempotent(tmp_path
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
         execution = executions.create_execution(job['id'], source='test')
         executions.mark_execution_running(execution['id'])
-        with executions._transaction() as conn:
+        with execution_transaction() as conn:
             conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?', ('old-owner', 999999, execution['id']))
         params = {'job_id': job['id'], 'request_id': execution['id'], 'extra_prompt': None}
         journal = scheduler_authority.journal_path(job['id'], execution['id'])
@@ -55,7 +57,7 @@ def test_definite_refusal_is_booked_and_journal_retired(tmp_path, monkeypatch):
         result = scheduler_authority.run_canonical_job(job, execution_id=execution['id'])
         assert result[0] is False and 'invalid_workdir' in result[3]
         # Recovery must also finish a refusal if the scheduler exited before its normal tail.
-        with executions._transaction() as conn:
+        with execution_transaction() as conn:
             conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?', ('old-owner', 999999, execution['id']))
         scheduler_authority.reconcile_pending()
         assert executions.get_execution(execution['id'])['status'] == 'failed'
@@ -126,7 +128,7 @@ def test_recovered_receipt_books_the_same_failure_verdicts_as_the_firer(tmp_path
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='telegram:1')
         execution = executions.create_execution(job['id'], source='test')
         executions.mark_execution_running(execution['id'])
-        with executions._transaction() as conn:
+        with execution_transaction() as conn:
             conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?', ('old-owner', 999999, execution['id']))
         params = {'job_id': job['id'], 'request_id': execution['id'], 'extra_prompt': None}
         journal = scheduler_authority.journal_path(job['id'], execution['id'])

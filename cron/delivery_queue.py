@@ -9,21 +9,19 @@ possibly-completed send.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Callable, Optional
 
 from agent.deadline import poll_until
 from agent.redact import redact_sensitive_text
 from cron.executions import _owner_is_live, _process_start_time
-from hermes_constants import get_hermes_home
+from cron.storage import cron_store
 from hermes_time import now as _hermes_now
+from persistence.cron import CronDeliveryRepository, ProcessOwner, Record
 
 logger = logging.getLogger(__name__)
 
@@ -36,130 +34,20 @@ MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
 
 
-def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
-    """Redact terminal payloads and retain only bounded outcome metadata."""
-    conn.execute(
-        """UPDATE deliveries SET job_json='{}', content=''
-           WHERE status IN ('delivered','failed','unknown','suppressed')
-             AND (job_json != '{}' OR content != '')"""
-    )
-    keep = max(0, int(MAX_TERMINAL_DELIVERIES))
-    terminal_count = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM deliveries "
-            "WHERE status IN ('delivered','failed','unknown','suppressed')"
-        ).fetchone()[0]
-    )
-    excess = terminal_count - keep
-    if excess > 0:
-        conn.execute(
-            """INSERT OR IGNORE INTO delivery_tombstones
-               (execution_id, terminal_status, finished_at)
-               SELECT execution_id, status, finished_at FROM deliveries
-               WHERE status IN ('delivered','failed','unknown','suppressed')
-               ORDER BY julianday(finished_at), finished_at,
-                        julianday(created_at), created_at, execution_id
-               LIMIT ?""",
-            (excess,),
-        )
-        conn.execute(
-            """DELETE FROM deliveries WHERE execution_id IN (
-                 SELECT execution_id FROM deliveries
-                 WHERE status IN ('delivered','failed','unknown','suppressed')
-                 ORDER BY julianday(finished_at), finished_at,
-                          julianday(created_at), created_at, execution_id
-                 LIMIT ?
-               )""",
-            (excess,),
-        )
+def _repository(home: Optional[Path] = None) -> CronDeliveryRepository:
+    return cron_store(home, deliveries_file=DELIVERY_DB).delivery
 
 
-def queue_path(home: Optional[Path] = None) -> Path:
-    """The queue file of ``home`` (the active home when None); a test override wins."""
-    if DELIVERY_DB is not None:
-        return DELIVERY_DB
-    root = Path(home) if home is not None else get_hermes_home()
-    return root.resolve() / "cron" / "deliveries.db"
+def queue_exists() -> bool:
+    return _repository().exists()
 
 
-def _path() -> Path:
-    return queue_path()
+def queue_change_stamp(home: Optional[Path] = None) -> object | None:
+    return _repository(home).change_stamp()
 
 
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    from hermes_cli.sqlite_util import add_column_if_missing
-
-    # SQLite cannot widen a CHECK in place. Preserve all old rows atomically,
-    # including claimed sends, while admitting a distinct never-sent disposition.
-    for table in ("deliveries", "delivery_tombstones"):
-        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        if row and "'suppressed'" not in row[0]:
-            conn.execute("SAVEPOINT notification_disposition")
-            try:
-                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
-                conn.execute(row[0].replace("'unknown'", "'unknown','suppressed'"))
-                conn.execute(f"INSERT INTO {table} SELECT * FROM {table}_old")
-                conn.execute(f"DROP TABLE {table}_old")
-                conn.execute("RELEASE notification_disposition")
-            except BaseException:
-                conn.execute("ROLLBACK TO notification_disposition")
-                conn.execute("RELEASE notification_disposition")
-                raise
-
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS deliveries (
-             execution_id TEXT PRIMARY KEY,
-             job_json TEXT NOT NULL,
-             content TEXT NOT NULL,
-             for_failure INTEGER NOT NULL DEFAULT 0,
-             status TEXT NOT NULL CHECK(status IN
-               ('pending','delivering','delivered','failed','unknown','suppressed')),
-             owner_process_id TEXT,
-             owner_pid INTEGER,
-             owner_started_at INTEGER,
-             created_at TEXT NOT NULL,
-             finished_at TEXT,
-             error TEXT
-           )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS delivery_tombstones (
-             execution_id TEXT PRIMARY KEY,
-             terminal_status TEXT NOT NULL CHECK(terminal_status IN
-               ('delivered','failed','unknown','suppressed')),
-             finished_at TEXT
-           )"""
-    )
-    add_column_if_missing(
-        conn, "deliveries", "for_failure",
-        "for_failure INTEGER NOT NULL DEFAULT 0",
-    )
-
-
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from hermes_cli.sqlite_util import open_db
-
-    path = _path()
-    conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return conn
-
-
-@contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    # Pruning is done explicitly by the paths that create terminal
-    # rows (_finish / recover_abandoned / _terminalize_wait_timeout);
-    # read-only polls must not pay for a full-table UPDATE + COUNT.
-    from hermes_cli.sqlite_util import transaction
-
-    with _lock, transaction(_connect()) as conn:
-        yield conn
+def _now_stamp() -> str:
+    return _hermes_now().isoformat()
 
 
 def enqueue(
@@ -170,88 +58,22 @@ def enqueue(
     for_failure: bool = False,
 ) -> dict:
     """Persist one idempotent delivery request before the worker waits."""
-    with _transaction() as conn:
-        # Serialize the tombstone check and insert with retention in other
-        # processes, which can move a terminal delivery into the tombstone table.
-        conn.execute("BEGIN IMMEDIATE")
-        tombstone = conn.execute(
-            "SELECT terminal_status, finished_at FROM delivery_tombstones "
-            "WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        if tombstone is not None:
-            return {
-                "execution_id": str(execution_id),
-                "status": tombstone["terminal_status"],
-                "finished_at": tombstone["finished_at"],
-            }
-        conn.execute(
-            """INSERT OR IGNORE INTO deliveries
-               (execution_id, job_json, content, for_failure, status, created_at)
-               VALUES (?, ?, ?, ?, 'pending', ?)""",
-            (
-                str(execution_id),
-                json.dumps(job, ensure_ascii=False, sort_keys=True),
-                str(content),
-                int(bool(for_failure)),
-                _hermes_now().isoformat(),
-            ),
-        )
-        row = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (str(execution_id),)
-        ).fetchone()
-    return dict(row)
+    return _repository().enqueue(execution_id, job, content, for_failure, _now_stamp)
 
 
 def get_status(execution_id: str) -> Optional[dict]:
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (str(execution_id),)
-        ).fetchone()
-        if row is not None:
-            return dict(row)
-        tombstone = conn.execute(
-            "SELECT execution_id, terminal_status, finished_at "
-            "FROM delivery_tombstones WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-    if tombstone is None:
-        return None
-    return {
-        "execution_id": tombstone["execution_id"],
-        "status": tombstone["terminal_status"],
-        "finished_at": tombstone["finished_at"],
-        "error": None,
-    }
+    return _repository().get_status(execution_id)
 
 
 def claim_next() -> Optional[dict]:
     """Atomically claim one pending send before touching the transport."""
     pid = os.getpid()
     started = _process_start_time(pid)
-    with _transaction() as conn:
-        # created_at carries a DST-varying offset: order by instant, not text.
-        row = conn.execute(
-            "SELECT execution_id FROM deliveries WHERE status='pending' "
-            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1"
-        ).fetchone()
-        if row is None:
-            return None
-        cur = conn.execute(
-            """UPDATE deliveries SET status='delivering', owner_process_id=?,
-               owner_pid=?, owner_started_at=?
-               WHERE execution_id=? AND status='pending'""",
-            (_PROCESS_ID, pid, started, row["execution_id"]),
-        )
-        if cur.rowcount != 1:
-            return None
-        claimed = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (row["execution_id"],)
-        ).fetchone()
-        _ACTIVE_DELIVERIES.add(row["execution_id"])
-    result = dict(claimed)
-    result["job"] = json.loads(result.pop("job_json"))
-    return result
+    with _lock:
+        row = _repository().claim_next(ProcessOwner(_PROCESS_ID, pid, started))
+        if row is not None:
+            _ACTIVE_DELIVERIES.add(row["execution_id"])
+        return row
 
 
 def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False) -> bool:
@@ -261,22 +83,8 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
         if error
         else None
     )
-    with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE deliveries SET status=?, finished_at=?, error=?
-               WHERE execution_id=? AND status='delivering'
-                 AND owner_process_id=? AND owner_pid=?""",
-            (
-                status,
-                _hermes_now().isoformat(),
-                safe_error,
-                execution_id,
-                _PROCESS_ID,
-                os.getpid(),
-            ),
-        )
-        _prune_terminal_unlocked(conn)
-    return cur.rowcount == 1
+    owner = ProcessOwner(_PROCESS_ID, os.getpid())
+    return _repository().finish(execution_id, status, _now_stamp, safe_error, owner, MAX_TERMINAL_DELIVERIES)
 
 
 def recover_abandoned() -> int:
@@ -285,39 +93,22 @@ def recover_abandoned() -> int:
     The firer settled long ago against a ``queued`` row, so each fenced row's outcome is written
     back here (job ``delivery_failed`` + error, ledger ``failed``) instead of leaving the run at
     ``delivery_queued`` forever."""
-    fenced: list[tuple[Optional[str], str]] = []
-    with _transaction() as conn:
-        rows = conn.execute(
-            "SELECT execution_id, job_json, owner_process_id, owner_pid, owner_started_at "
-            "FROM deliveries WHERE status='delivering'"
-        ).fetchall()
-        for row in rows:
-            same_process = row["owner_process_id"] == _PROCESS_ID
-            if same_process:
-                with _lock:
-                    if row["execution_id"] in _ACTIVE_DELIVERIES:
-                        continue
-            elif _owner_is_live(int(row["owner_pid"]), row["owner_started_at"]):
-                continue
-            error = (
-                "Gateway finished delivery but could not persist its outcome; "
-                "send was not retried."
-                if same_process
-                else "Gateway exited during delivery; send outcome is unknown and was not retried."
-            )
-            cur = conn.execute(
-                """UPDATE deliveries SET status='unknown', finished_at=?, error=?
-                   WHERE execution_id=? AND status='delivering'""",
-                (
-                    _hermes_now().isoformat(),
-                    error,
-                    row["execution_id"],
-                ),
-            )
-            if cur.rowcount:
-                # Read the job id now: pruning below redacts a terminal row's job_json.
-                fenced.append((json.loads(row["job_json"] or "{}").get("id"), row["execution_id"]))
-        _prune_terminal_unlocked(conn)
+    def recovery_reason(row: Record) -> str | None:
+        same_process = row["owner_process_id"] == _PROCESS_ID
+        if same_process:
+            if row["execution_id"] in _ACTIVE_DELIVERIES:
+                return None
+        elif _owner_is_live(int(row["owner_pid"]), row["owner_started_at"]):
+            return None
+        return (
+            "Gateway finished delivery but could not persist its outcome; "
+            "send was not retried."
+            if same_process
+            else "Gateway exited during delivery; send outcome is unknown and was not retried."
+        )
+
+    with _lock:
+        fenced = _repository().recover_abandoned(recovery_reason, _now_stamp, MAX_TERMINAL_DELIVERIES)
     from cron.delivery_outcome import settle_quietly
 
     for job_id, execution_id in fenced:
@@ -371,28 +162,13 @@ def _terminalize_wait_timeout(execution_id: str) -> str:
         "timed out while gateway delivery was in progress; outcome is unknown and "
         "was not retried"
     )
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT status FROM deliveries WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        if row is not None and row["status"] == "pending":
-            logger.warning(
-                "Cron delivery %s: no live gateway within the wait budget; "
-                "left queued for the next gateway",
-                execution_id,
-            )
-            return ""
-        conn.execute(
-            """UPDATE deliveries SET status='unknown', finished_at=?, error=?
-               WHERE execution_id=? AND status='delivering'""",
-            (now, uncertain_error, str(execution_id)),
+    row = _repository().fence_wait_timeout(execution_id, now, uncertain_error, MAX_TERMINAL_DELIVERIES)
+    if row is not None and row["status"] == "pending":
+        logger.warning(
+            "Cron delivery %s: no live gateway within the wait budget; left queued for the next gateway",
+            execution_id,
         )
-        row = conn.execute(
-            "SELECT status, error FROM deliveries WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        _prune_terminal_unlocked(conn)
+        return ""
     if row is None:
         return "timed out waiting for live gateway delivery"
     if row["status"] in {"delivered", "suppressed"}:

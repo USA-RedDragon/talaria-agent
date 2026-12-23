@@ -27,6 +27,7 @@ from persistence.conversation.companion import CompanionReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
+from persistence.cron import CronPersistence
 from persistence.gateway.api_responses import MAX_STORED_RESPONSES, ResponseRepository
 from persistence.gateway.api_runs import RunIdempotencyRepository
 from persistence.gateway.discord_recovery import DiscordRecoveryLedger
@@ -45,6 +46,7 @@ __all__ = [
     "open_api_response_repository",
     "open_api_run_idempotency_repository",
     "open_companion_reader",
+    "open_cron_store",
     "open_discord_recovery_ledger",
     "open_group_activity_reader",
     "open_legacy_hosted_rooms",
@@ -338,6 +340,16 @@ def open_api_run_idempotency_repository(*, db_path: str | None = None,
 
     return SQLiteRunIdempotencyRepository(_api_store_path(db_path, "runs_idempotency.db"),
                                           closed_key_retention_seconds=closed_key_retention_seconds)
+
+
+def open_cron_store(cron_dir: Path, *, executions_file: Path | None = None, incidents_file: Path | None = None,
+                    deliveries_file: Path | None = None, notepad_file: Path | None = None) -> CronPersistence:
+    from persistence.sqlite.cron import SQLiteCronPersistence
+
+    return SQLiteCronPersistence(
+        cron_dir, executions_file=executions_file, incidents_file=incidents_file,
+        deliveries_file=deliveries_file, notepad_file=notepad_file,
+    )
 
 
 def open_discord_recovery_ledger(home: Path) -> DiscordRecoveryLedger:

@@ -4,9 +4,12 @@ import sqlite3
 import subprocess
 import sys
 
+from tests.cron._sqlite_fixtures import delivery_transaction
+
 
 def test_enqueue_during_retention_never_recreates_delivered_request(tmp_path, monkeypatch):
     from cron import delivery_queue as queue
+    from persistence.sqlite.cron._delivery import _prune_terminal_unlocked
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = tmp_path / "deliveries.db"
@@ -28,11 +31,10 @@ def test_enqueue_during_retention_never_recreates_delivered_request(tmp_path, mo
                     [sys.executable, "-c", """
 import sqlite3
 import sys
-from cron import delivery_queue as queue
-queue.MAX_TERMINAL_DELIVERIES = 0
+from persistence.sqlite.cron._delivery import _prune_terminal_unlocked
 try:
     with sqlite3.connect(sys.argv[1], timeout=0) as conn:
-        queue._prune_terminal_unlocked(conn)
+        _prune_terminal_unlocked(conn, 0)
 except sqlite3.OperationalError as exc:
     if 'locked' not in str(exc):
         raise
@@ -46,16 +48,15 @@ check=False,
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            queue.sqlite3, "connect",
+            sqlite3, "connect",
             lambda *args, **kwargs: connect(*args, **kwargs, factory=InterleavedConnection),
         )
         replay = queue.enqueue("execution", {"id": "job"}, "duplicate")
 
     assert prunes, "the concurrent retention path must actually be attempted"
     # If enqueue held the SQLite writer lock, complete the deferred pruning now.
-    monkeypatch.setattr(queue, "MAX_TERMINAL_DELIVERIES", 0)
-    with queue._transaction() as conn:
-        queue._prune_terminal_unlocked(conn)
+    with delivery_transaction() as conn:
+        _prune_terminal_unlocked(conn, 0)
 
     assert replay["status"] == "delivered"
     assert queue.get_status("execution")["status"] == "delivered"

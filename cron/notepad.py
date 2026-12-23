@@ -1,5 +1,5 @@
 """Per-job durable KV notepad (cursors, watermarks) carried across cron wake-ups; profile-local
-SQLite next to the executions ledger (same connection/pragma pattern as ``cron/executions.py``).
+storage next to the executions ledger.
 
 Caps are a documented contract: ``MAX_VALUE_BYTES`` (16 KB per value, UTF-8) and
 ``MAX_JOB_TOTAL_BYTES`` (64 KB per job, key+value). Oversized writes raise ``ValueError`` and leave
@@ -9,14 +9,12 @@ the store untouched — the notepad is prompt-injected each run. Write path is t
 
 from __future__ import annotations
 
-import sqlite3
-import threading
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Optional
 
-from hermes_constants import get_hermes_home
+from cron.storage import cron_store
 from hermes_time import now as _hermes_now
+from persistence.cron import CronNotepadRepository
 
 # Optional test override. Production resolves the path at transaction time so multiplexed profile
 # ticks (set_hermes_home_override) cannot leak one profile's notepad rows into the import-time home
@@ -26,43 +24,10 @@ NOTEPAD_FILE: Optional[Path] = None
 MAX_VALUE_BYTES = 16 * 1024
 MAX_KEY_CHARS = 128
 MAX_JOB_TOTAL_BYTES = 64 * 1024
-_lock = threading.RLock()
 
 
-def _current_notepad_file() -> Path:
-    return NOTEPAD_FILE or (get_hermes_home().resolve() / "cron" / "notepad.db")
-
-
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from cron.jobs import _ensure_cron_dir
-    from hermes_cli.sqlite_util import open_db
-
-    path = _current_notepad_file()
-    _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/notepad.db", initialize=_initialize_schema)
-
-
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS cron_notepad (
-             job_id TEXT NOT NULL,
-             key TEXT NOT NULL,
-             value TEXT NOT NULL,
-             updated_at TEXT NOT NULL,
-             PRIMARY KEY (job_id, key)
-           )"""
-    )
-
-
-@contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
-    with _lock, transaction(_connect()) as conn:
-        yield conn
+def _repository() -> CronNotepadRepository:
+    return cron_store(notepad_file=NOTEPAD_FILE).notepad
 
 
 def _validate(job_id: str, key: str, value: str) -> None:
@@ -81,69 +46,25 @@ def set_note(job_id: str, key: str, value: str) -> dict[str, Any]:
     job_id, key, value = str(job_id), str(key), str(value)
     _validate(job_id, key, value)
     now = _hermes_now().isoformat()
-    with _transaction() as conn:
-        row = conn.execute(
-            """SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB))
-                 + LENGTH(CAST(value AS BLOB))), 0)
-               FROM cron_notepad WHERE job_id=? AND key<>?""",
-            (job_id, key),
-        ).fetchone()
-        other_bytes = int(row[0])
-        entry_bytes = len(key.encode("utf-8")) + len(value.encode("utf-8"))
-        if other_bytes + entry_bytes > MAX_JOB_TOTAL_BYTES:
-            raise ValueError(
-                f"notepad full: job '{job_id}' would exceed "
-                f"{MAX_JOB_TOTAL_BYTES} bytes total; delete unused keys first"
-            )
-        conn.execute(
-            """INSERT INTO cron_notepad (job_id, key, value, updated_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(job_id, key)
-               DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
-            (job_id, key, value, now),
-        )
-    return {"job_id": job_id, "key": key, "value": value, "updated_at": now}
+    return _repository().set(job_id, key, value, now, MAX_JOB_TOTAL_BYTES)
 
 
 def get_note(job_id: str, key: str) -> Optional[str]:
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT value FROM cron_notepad WHERE job_id=? AND key=?",
-            (str(job_id), str(key)),
-        ).fetchone()
-    return None if row is None else row["value"]
+    return _repository().get(str(job_id), str(key))
 
 
 def delete_note(job_id: str, key: str) -> bool:
-    with _transaction() as conn:
-        cur = conn.execute(
-            "DELETE FROM cron_notepad WHERE job_id=? AND key=?",
-            (str(job_id), str(key)),
-        )
-    return cur.rowcount > 0
+    return _repository().delete(str(job_id), str(key))
 
 
 def list_notes(job_id: str) -> list[dict[str, Any]]:
     """All entries for one job, sorted by key."""
-    with _transaction() as conn:
-        rows = conn.execute(
-            "SELECT job_id, key, value, updated_at FROM cron_notepad "
-            "WHERE job_id=? ORDER BY key",
-            (str(job_id),),
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return _repository().list(str(job_id))
 
 
 def clear_notepad(job_id: str) -> int:
-    """Delete every key for one job (called from ``cron.jobs.remove_job``). Returns row count;
-    no-ops without creating the DB when no notepad file exists yet."""
-    if not _current_notepad_file().exists():
-        return 0
-    with _transaction() as conn:
-        cur = conn.execute(
-            "DELETE FROM cron_notepad WHERE job_id=?", (str(job_id),)
-        )
-    return cur.rowcount
+    """Delete every key for one job without creating a notepad that doesn't exist."""
+    return _repository().clear(str(job_id))
 
 
 def render_notepad_section(job_id: str) -> str:

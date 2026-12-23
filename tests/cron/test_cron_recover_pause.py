@@ -6,6 +6,8 @@ import json
 from cron import executions, jobs, scheduler, scheduler_authority
 from hermes_cli import gateway_client
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 def _peer(monkeypatch, answer):
     class Peer:
@@ -19,7 +21,7 @@ def _peer(monkeypatch, answer):
 
 
 def _foreign_journal(job, fire):
-    with executions._transaction() as conn:
+    with execution_transaction() as conn:
         conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?', ('old-owner', 999999, fire))
     journal = scheduler_authority.journal_path(job['id'], fire)
     journal.parent.mkdir(parents=True, exist_ok=True)

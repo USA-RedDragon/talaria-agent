@@ -4,11 +4,11 @@ import pytest
 from cron import executions, incidents, jobs, scheduler
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 
+from tests.cron._sqlite_fixtures import delivery_connection
+
 
 def delivery_queue_rows():
-    from cron.delivery_queue import _connect
-
-    conn = _connect()
+    conn = delivery_connection()
     try:
         return [dict(r) for r in conn.execute("SELECT execution_id, status FROM deliveries")]
     finally:

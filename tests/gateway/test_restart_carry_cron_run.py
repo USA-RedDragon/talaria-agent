@@ -17,6 +17,8 @@ import pytest
 from gateway import turn_boundary, turn_carry, turn_handoff
 from tests.gateway.test_restart_turn_carry import _claimed_turn, _old_runner, _reserve_profile, _until
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch, tmp_path):
@@ -117,7 +119,7 @@ def test_the_next_gateway_leaves_the_carriers_cron_execution_alone(tmp_path, mon
     executions.mark_execution_running(execution["id"])
     # The carrier wrote the row: its pid, as its own pod sees it, is no live process here.
     carrier_pid = 2 ** 22 + 17
-    with executions._transaction() as conn:
+    with execution_transaction() as conn:
         conn.execute("UPDATE executions SET process_id=?, pid=?, process_started_at=? WHERE id=?",
                      ("carrier-process", carrier_pid, 12345, execution["id"]))
     monkeypatch.setattr(turn_carry, "live_carrier_pid", lambda home: carrier_pid)

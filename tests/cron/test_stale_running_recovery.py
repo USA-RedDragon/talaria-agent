@@ -17,7 +17,9 @@ from datetime import timedelta
 import pytest
 
 import cron.executions as executions_mod
-from cron.executions import _hermes_now, _transaction, recover_interrupted_executions
+from cron.executions import _hermes_now, recover_interrupted_executions
+
+from tests.cron._sqlite_fixtures import execution_transaction
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +31,7 @@ def _ledger(monkeypatch, tmp_path):
 
 def _seed_running(job_id: str, *, age_seconds: float, pid: int = 99999) -> str:
     claimed_at = (_hermes_now() - timedelta(seconds=age_seconds)).isoformat()
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         eid = uuid.uuid4().hex
         conn.execute(
             """INSERT INTO executions
@@ -41,7 +43,7 @@ def _seed_running(job_id: str, *, age_seconds: float, pid: int = 99999) -> str:
 
 
 def _status(eid: str) -> str:
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         return conn.execute("SELECT status FROM executions WHERE id=?", (eid,)).fetchone()["status"]
 
 
@@ -60,7 +62,7 @@ def test_live_owner_stale_claim_gets_recovered(monkeypatch):
     # A claim older than the bound whose owner stamped progress recently is a long healthy
     # run, not a wedge: the bound measures silence since ``progress_at``, not run length.
     busy = _seed_running("job-busy", age_seconds=bound + 60, pid=66666)
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         conn.execute(
             "UPDATE executions SET progress_at=? WHERE id=?",
             ((_hermes_now() - timedelta(seconds=120)).isoformat(), busy),
@@ -68,7 +70,7 @@ def test_live_owner_stale_claim_gets_recovered(monkeypatch):
     assert recover_interrupted_executions() == 0
     assert _status(busy) == "running"
     # Once the stamps stop for longer than the bound, the same row is reclaimed.
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         conn.execute(
             "UPDATE executions SET progress_at=? WHERE id=?",
             ((_hermes_now() - timedelta(seconds=bound + 1)).isoformat(), busy),

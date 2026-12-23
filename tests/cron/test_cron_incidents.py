@@ -15,6 +15,8 @@ import cron.jobs as cron_jobs
 import cron.scheduler as sched
 from hermes_time import now as _hermes_now
 
+from tests.cron._sqlite_fixtures import incident_transaction
+
 
 def _point_db(monkeypatch, tmp_path):
     """Point the incident store at a throwaway executions.db (same file shape
@@ -270,7 +272,7 @@ def test_repeat_failure_alerts_once_then_reminds_after_cooldown(monkeypatch, tmp
 
         # Cooldown elapsed: exactly one reminder, then silent again.
         stale = (_hermes_now() - timedelta(hours=7)).isoformat()
-        with inc._transaction() as conn:
+        with incident_transaction() as conn:
             conn.execute("UPDATE cron_incidents SET alerted_at=?", (stale,))
         _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
         _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
@@ -418,7 +420,7 @@ def test_alerted_gate_honours_cooldown_opt_out_and_legacy_rows(monkeypatch, tmp_
     assert sched._upsert_incident_for_failure(job, "repeat boom") == (False, inc_id)
 
     monkeypatch.setattr(sched, "_failure_repeat_alert_hours", lambda: 6.0)
-    with inc._transaction() as conn:
+    with incident_transaction() as conn:
         conn.execute("UPDATE cron_incidents SET alerted_at=NULL WHERE id=?", (inc_id,))
     assert sched._upsert_incident_for_failure(job, "repeat boom") == (False, inc_id)
 

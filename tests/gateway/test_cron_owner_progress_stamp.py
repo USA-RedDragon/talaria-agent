@@ -12,10 +12,12 @@ import cron.executions as executions_mod
 from tests.waiting import wait_until
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 def test_owner_progress_reaches_the_firers_ledger_row(tmp_path, monkeypatch):
     from cron import jobs, scheduler, scheduler_liveness
-    from cron.executions import _transaction, create_execution, mark_execution_running
+    from cron.executions import create_execution, mark_execution_running
     from cron.scheduler_authority import run_canonical_job
     from gateway import run, session_cron
     from gateway.config import GatewayConfig, Platform
@@ -42,7 +44,7 @@ def test_owner_progress_reaches_the_firers_ledger_row(tmp_path, monkeypatch):
     monkeypatch.setattr(authority, '_schedule', lambda ref: admitted.set())
 
     def firer_stamped():
-        with _transaction() as conn:
+        with execution_transaction() as conn:
             return conn.execute('SELECT progress_at FROM executions WHERE id=?', (execution['id'],)).fetchone()[0]
 
     def run_job(job, *, extra_prompt, execution_id, cancel_event):
@@ -73,7 +75,7 @@ def test_owner_progress_reaches_the_firers_ledger_row(tmp_path, monkeypatch):
             session_cron.unbind_owner(authority)
 
     asyncio.run(probe())
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         stamped = conn.execute('SELECT progress_at FROM executions WHERE id=?', (execution['id'],)).fetchone()[0]
     assert stamped is not None, "the firer's row never saw the owner's progress"
 

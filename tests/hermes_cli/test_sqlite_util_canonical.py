@@ -60,29 +60,15 @@ def test_open_db_closes_the_half_open_connection_when_initialize_raises(monkeypa
         opened[0].execute("SELECT 1")
 
 
-# Every store that opens its own SQLite file (path -> module attribute holding the opener).
-_STORE_OPENERS = (
-    ("persistence.sqlite.verification", "_connect"),
-    ("cron.executions", "_connect"),
-    ("cron.incidents", "_connect"),
-    ("cron.notepad", "_connect"),
-    ("cron.delivery_queue", "_connect"),
-    ("persistence.sqlite.projects", "_connect"),
-)
-
-
-@pytest.mark.parametrize("module_name, attr", _STORE_OPENERS)
-def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, module_name, attr):
+@pytest.mark.parametrize("module_name, filename", [
+    ("persistence.sqlite.verification", "verification_evidence.db"),
+    ("persistence.sqlite.projects", "projects.db"),
+])
+def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, module_name, filename):
     import importlib
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     module = importlib.import_module(module_name)
-    for name in ("EXECUTIONS_FILE", "NOTEPAD_FILE", "DELIVERY_DB"):
-        if hasattr(module, name):
-            monkeypatch.setattr(module, name, tmp_path / f"{name.lower()}.db")
-    if module_name == "cron.incidents":
-        monkeypatch.setattr(module._executions, "EXECUTIONS_FILE", tmp_path / "executions.db")
-
     calls = []
     real_open_db = sqlite_util.open_db
 
@@ -90,22 +76,41 @@ def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, 
         calls.append(kwargs)
         return real_open_db(path, **kwargs)
 
-    # Patch where production reads: a module-level ``from sqlite_util import open_db`` binds its own name.
     monkeypatch.setattr(sqlite_util, "open_db", spy)
     if getattr(module, "open_db", None) is real_open_db:
         monkeypatch.setattr(module, "open_db", spy)
-    opener = getattr(module, attr)
-    args = ()
-    if module_name == "persistence.sqlite.projects":
-        args = (tmp_path / "projects.db",)
-    elif module_name == "persistence.sqlite.verification":
-        args = (tmp_path / "verification_evidence.db",)
-    conn = opener(*args)
+    conn = module._connect(tmp_path / filename)
     try:
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
     finally:
         conn.close()
     assert len(calls) == 1 and calls[0]["db_label"], module_name
+
+
+@pytest.mark.parametrize("repository, method, args, filename", [
+    ("executions", "get", ("missing",), "executions.db"),
+    ("incidents", "get", ("missing",), "executions.db"),
+    ("notepad", "get", ("job", "key"), "notepad.db"),
+    ("delivery", "get_status", ("missing",), "deliveries.db"),
+])
+def test_cron_stores_use_the_canonical_open_db(monkeypatch, tmp_path, repository, method, args, filename):
+    from persistence_assembly import open_cron_store
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = []
+    real_open_db = sqlite_util.open_db
+
+    def spy(path, **kwargs):
+        conn = real_open_db(path, **kwargs)
+        calls.append((path, kwargs["db_label"], conn.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return conn
+
+    monkeypatch.setattr(sqlite_util, "open_db", spy)
+    cron_store = open_cron_store(tmp_path / "cron")
+    assert getattr(getattr(cron_store, repository), method)(*args) is None
+    [(path, label, timeout)] = calls
+    assert path == tmp_path / "cron" / filename
+    assert label and timeout > 0
 
 
 def test_plugin_db_wal_goes_through_the_shared_fallback(monkeypatch, tmp_path):

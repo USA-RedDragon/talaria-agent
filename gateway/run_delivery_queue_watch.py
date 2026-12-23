@@ -10,7 +10,6 @@ as the fallback for anything the stat cannot see.
 
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -40,18 +39,9 @@ class DeliveryQueueWatch:
         self._served = list(self._homes())
 
     def _stamp(self) -> tuple:
-        from cron.delivery_queue import queue_path
+        from cron.delivery_queue import queue_change_stamp
 
-        stamps = []
-        for home in self._served:
-            path = queue_path(home)
-            for candidate in (path, path.with_name(path.name + "-wal")):
-                try:
-                    info = os.stat(candidate)
-                except OSError:
-                    continue
-                stamps.append((str(candidate), info.st_mtime_ns, info.st_size))
-        return tuple(stamps)
+        return tuple(stamp for home in self._served if (stamp := queue_change_stamp(home)) is not None)
 
     def changed(self) -> bool:
         current = self._stamp()

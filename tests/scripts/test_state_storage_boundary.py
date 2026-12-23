@@ -32,9 +32,6 @@ FIXTURES = {
     'evals/shared_gateway/search_readonly_ab.py',
 }
 LOCAL = {
-    # Private application ledgers and caches.
-    'cron/delivery_queue.py', 'cron/executions.py', 'cron/incidents.py',
-    'cron/notepad.py', 'cron/occurrences.py', 'hermes_cli/data_cleanup_holders.py',
     # The telemetry outbox and its local smoke probes.
     'hermes_cli/observability/relay_shared_metrics.py',
     'hermes_cli/observability/shared_metrics.py', 'hermes_cli/observability/shared_metrics_install_run.py',

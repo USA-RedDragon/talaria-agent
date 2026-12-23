@@ -8,6 +8,10 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+from persistence.core.errors import CorruptStoreError
+from persistence.sqlite.cron import _executions as sqlite_executions
 
 
 def _point_ledger(monkeypatch, tmp_path):
@@ -20,13 +24,13 @@ def _point_ledger(monkeypatch, tmp_path):
 def test_current_ledger_skips_repeat_migrations_and_repairs_schema_changes(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     calls = []
-    initialize = executions._initialize_schema
+    initialize = sqlite_executions._initialize_schema
 
     def record(conn):
         calls.append(1)
         initialize(conn)
 
-    monkeypatch.setattr(executions, "_initialize_schema", record)
+    monkeypatch.setattr(sqlite_executions, "_initialize_schema", record)
     assert executions.get_execution("absent") is None
     assert executions.get_execution("absent") is None
     assert len(calls) == 1
@@ -85,6 +89,26 @@ def test_fresh_external_handoff_is_not_recovered_before_worker_adopts(
     adopted = executions.adopt_claimed_execution(record["id"])
     assert adopted["status"] == "running"
     assert adopted["handoff_pending"] == 0
+
+
+def test_handoff_grace_begins_after_opening_the_ledger(monkeypatch, tmp_path):
+    from hermes_cli import sqlite_util
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    claimed = executions.create_execution("job", source="builtin")
+    clock = 100.0
+    open_db = sqlite_util.open_db
+
+    def delayed_open(*args, **kwargs):
+        nonlocal clock
+        conn = open_db(*args, **kwargs)
+        clock = 106.0
+        return conn
+
+    monkeypatch.setattr(sqlite_util, "open_db", delayed_open)
+    monkeypatch.setattr(executions, "time", SimpleNamespace(time=lambda: clock))
+    handoff = executions.mark_execution_handoff_pending(claimed["id"])
+    assert handoff["handoff_started_at"] == 106.0
 
 
 def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
@@ -157,19 +181,16 @@ def test_foreign_process_cannot_start_or_finish_execution(monkeypatch, tmp_path)
 
 
 def test_execution_ledger_follows_the_current_profile_home(monkeypatch, tmp_path):
+    from agent.runtime_scope import bind_profile_scope
     from cron import executions
 
-    current_home = {"path": tmp_path / "default"}
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", None)
-    monkeypatch.setattr(executions, "get_hermes_home", lambda: current_home["path"])
-
-    default_row = executions.create_execution("default-job", source="builtin")
-    current_home["path"] = tmp_path / "worker"
-    worker_row = executions.create_execution("worker-job", source="builtin")
-
-    assert executions.list_executions() == [worker_row]
-    current_home["path"] = tmp_path / "default"
-    assert executions.list_executions() == [default_row]
+    with bind_profile_scope(tmp_path / "default", hydrate_secrets=False):
+        default_row = executions.create_execution("default-job", source="builtin")
+        with bind_profile_scope(tmp_path / "worker", hydrate_secrets=False):
+            worker_row = executions.create_execution("worker-job", source="builtin")
+            assert executions.list_executions() == [worker_row]
+        assert executions.list_executions() == [default_row]
     assert (tmp_path / "default" / "cron" / "executions.db").is_file()
     assert (tmp_path / "worker" / "cron" / "executions.db").is_file()
 
@@ -223,7 +244,7 @@ def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
     executions.EXECUTIONS_FILE.parent.mkdir(parents=True)
     executions.EXECUTIONS_FILE.write_bytes(b"not a sqlite database")
 
-    with __import__("pytest").raises(sqlite3.DatabaseError):
+    with __import__("pytest").raises(CorruptStoreError):
         executions.create_execution("new", source="builtin")
     assert executions.EXECUTIONS_FILE.read_bytes() == b"not a sqlite database"
 
@@ -448,7 +469,7 @@ class _TrackingConnection:
         setattr(self._real, name, value)
 
 
-def _count_open_connections(executions, monkeypatch):
+def _count_open_connections(monkeypatch):
     """Wrap sqlite3.connect to track open/close balance for the ledger module."""
     opened_ids = []
     closed_ids = []
@@ -459,7 +480,7 @@ def _count_open_connections(executions, monkeypatch):
         opened_ids.append(id(conn))
         return _TrackingConnection(conn, closed_ids)
 
-    monkeypatch.setattr(executions.sqlite3, "connect", tracking_connect)
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
     return opened_ids, closed_ids
 
 
@@ -467,7 +488,7 @@ def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
     """Regression for #69567: every ledger call must close its connection
     deterministically instead of relying on garbage collection."""
     executions = _point_ledger(monkeypatch, tmp_path)
-    opened, closed = _count_open_connections(executions, monkeypatch)
+    opened, closed = _count_open_connections(monkeypatch)
 
     record = executions.create_execution("leak-check", source="builtin")
     executions.mark_execution_running(record["id"])
@@ -484,7 +505,7 @@ def test_early_return_still_closes_connection(monkeypatch, tmp_path):
     """mark_execution_running returns None mid-block on a bad transition;
     the connection must still be closed rather than leaked."""
     executions = _point_ledger(monkeypatch, tmp_path)
-    opened, closed = _count_open_connections(executions, monkeypatch)
+    opened, closed = _count_open_connections(monkeypatch)
 
     assert executions.mark_execution_running("does-not-exist") is None
 

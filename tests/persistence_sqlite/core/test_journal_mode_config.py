@@ -280,12 +280,12 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     _configure_mode(monkeypatch, tmp_path, "delete")
     _disable_vulnerable_gate(monkeypatch)
 
-    from cron import executions
     from gateway import delivery_ledger
     from gateway.platforms.api_server import ResponseStore
     from hermes_cli import kanban_db_connect as kbc
     from persistence.sqlite import projects, verification
     from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite.cron import SQLiteCronPersistence
     from persistence_assembly import open_discord_recovery_ledger, open_persistence_reader
     from tests.fixtures.storage_holder import raw_holder
     from tools import async_delegation
@@ -301,11 +301,8 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
         finally:
             conn.close()
 
-    monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
-    executions.EXECUTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    cron_conn = executions._connect()
+    cron_conn = SQLiteCronPersistence(tmp_path / "cron").executions._connect()
     try:
-        executions._initialize_schema(cron_conn)
         observed["cron_executions"] = cron_conn.execute(
             "PRAGMA journal_mode"
         ).fetchone()[0].lower()

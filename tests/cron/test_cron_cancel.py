@@ -5,6 +5,8 @@ import time
 
 import pytest
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 @pytest.fixture(autouse=True)
 def _isolated_cancels(monkeypatch, tmp_path):
@@ -65,12 +67,12 @@ def test_cancel_run_targets_the_live_execution():
 def test_cancel_reaches_a_live_run_behind_a_refused_trigger():
     """A Run-now refused while a run is live books a newer failed row; the live run stays cancellable."""
     from cron.cancellation import cancel_run
-    from cron.executions import _transaction, create_execution, finish_execution
+    from cron.executions import create_execution, finish_execution
 
     live = _claim("job-busy")
     refused = create_execution("job-busy", source="test")
     finish_execution(refused["id"], success=False, error="Fire claim was not acquired")
-    with _transaction() as conn:  # the refused row is the job's newest attempt
+    with execution_transaction() as conn:  # the refused row is the job's newest attempt
         conn.execute("UPDATE executions SET claimed_at='2999-01-01T00:00:00+00:00' WHERE id=?", (refused["id"],))
 
     result = cancel_run("job-busy")

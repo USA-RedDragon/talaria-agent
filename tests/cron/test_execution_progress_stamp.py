@@ -14,7 +14,9 @@ import pytest
 
 import cron.executions as executions_mod
 from cron import scheduler
-from cron.executions import _transaction, create_execution, mark_execution_running
+from cron.executions import create_execution, mark_execution_running
+
+from tests.cron._sqlite_fixtures import execution_transaction
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +25,7 @@ def _ledger(monkeypatch, tmp_path):
 
 
 def _progress_at(execution_id: str):
-    with _transaction() as conn:
+    with execution_transaction() as conn:
         return conn.execute(
             "SELECT progress_at FROM executions WHERE id=?", (execution_id,)
         ).fetchone()["progress_at"]

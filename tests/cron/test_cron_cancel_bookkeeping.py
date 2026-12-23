@@ -15,6 +15,8 @@ import pytest
 
 from cron import executions, jobs, scheduler, scheduler_authority
 
+from tests.cron._sqlite_fixtures import execution_transaction
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -195,7 +197,7 @@ def test_the_job_list_still_shows_a_live_run_behind_a_refused_trigger(store):
     executions.mark_execution_running(live)
     refused = executions.create_execution(job["id"], source="test")["id"]
     executions.finish_execution(refused, success=False, error="Fire claim was not acquired")
-    with executions._transaction() as conn:  # the refused row is the job's newest attempt
+    with execution_transaction() as conn:  # the refused row is the job's newest attempt
         conn.execute("UPDATE executions SET claimed_at='2999-01-01T00:00:00+00:00' WHERE id=?", (refused,))
 
     [listed] = jobs.list_jobs(include_disabled=True)
