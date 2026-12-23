@@ -1347,3 +1347,6 @@ tests/agent/test_profiles_never_claude_real_config.py
 tests/gateway/test_goal_command_reply_first.py
 tests/gateway/test_goal_command_starts_turn.py
 tests/hermes_cli/test_gateway_goal_manager_signature.py
+tests/gateway/test_poll_reads.py
+tests/gateway/test_session_transcript_snapshot.py
+tests/gateway/test_session_list_carried_verdicts.py
