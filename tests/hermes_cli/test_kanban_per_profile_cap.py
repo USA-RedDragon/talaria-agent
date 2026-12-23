@@ -26,8 +26,8 @@ def isolated_kanban_home_with_profiles(monkeypatch):
     for mod in list(sys.modules.keys()):
         if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
             del sys.modules[mod]
-    from hermes_cli import kanban_db
-    from hermes_cli import kanban_db_dispatch
+    from persistence.sqlite.kanban import kanban_db
+    from persistence.sqlite.kanban import kanban_db_dispatch
     # The module purge above discards the conftest's memory-sample neutralizer;
     # re-apply it so the host's live memory pressure cannot cap this tick.
     monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
@@ -44,8 +44,8 @@ def test_cap_2_balances_two_profiles(isolated_kanban_home_with_profiles):
     """With cap=2: 2 alpha + 2 beta dispatched; remaining 3 alpha + 1 beta
     deferred to skipped_per_profile_capped."""
     kb = isolated_kanban_home_with_profiles
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")
         for i in range(5):
@@ -72,8 +72,8 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     eligible for dispatch on the next tick (after running tasks complete).
     This verifies the cap is per-tick state, not a permanent block."""
     kb = isolated_kanban_home_with_profiles
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")
         [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]

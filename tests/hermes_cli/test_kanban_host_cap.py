@@ -3,7 +3,7 @@
 Three gaps found in review of the original memory-guard PR:
 
 1. The standalone daemon path (``hermes kanban daemon --force`` /
-   :func:`hermes_cli.kanban_db_dispatch.run_daemon`) never resolved
+   :func:`persistence.sqlite.kanban.kanban_db_dispatch.run_daemon`) never resolved
    ``kanban.max_in_progress`` at all — the one shipped entry point that
    could still fan out an entire backlog in a single tick.
 2. ``max_in_progress`` was enforced per-board while the gateway dispatcher
@@ -22,9 +22,9 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_db_connect as kbc
 
 
 @pytest.fixture

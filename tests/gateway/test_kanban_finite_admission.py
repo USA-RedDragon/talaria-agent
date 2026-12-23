@@ -11,8 +11,8 @@ def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkey
     from gateway.session_contract import AdmissionReceipt, SessionActor, SessionRef
     from gateway.session_finite import execute_finite_admission, finite_turn_required, unattended_turn
     from gateway.session_kanban import run_task
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from persistence_assembly import profile_scope
     from tools.approval_context import _is_single_query_approval_context
 
@@ -73,8 +73,8 @@ def kanban_owner(tmp_path, monkeypatch):
     import json
     from gateway import run
     from gateway.session_controls import AuthorityConnection
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from tests.gateway.test_session_follow_profile_config import _owner
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))

@@ -125,8 +125,8 @@ def test_a_kanban_custom_provider_override_stays_on_the_profiles_endpoint(tmp_pa
     from types import SimpleNamespace
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import build_kanban_policy
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)

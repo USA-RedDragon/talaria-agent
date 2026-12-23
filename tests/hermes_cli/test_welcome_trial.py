@@ -349,9 +349,9 @@ def _kanban_worker_model(monkeypatch, tmp_path) -> str:
     from dataclasses import asdict
     from types import SimpleNamespace
     from contextlib import closing
-    from hermes_cli import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db as kb
     from hermes_cli.config import load_config
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from hermes_constants import get_hermes_home
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import build_kanban_policy

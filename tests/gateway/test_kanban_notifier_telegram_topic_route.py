@@ -11,9 +11,10 @@ from pathlib import Path
 
 from gateway.config import GatewayConfig, Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from hermes_cli import kanban_db as kanban
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner
-from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
 GROUP_A = "-1001111111111"
 GROUP_B = "-1002222222222"
@@ -61,7 +62,7 @@ def _topic_subscription(owner):
 
 
 def _collect(runner):
-    return _notifier_collect(runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30)
+    return _notifier_collect(runner, kanban, notifier_profile="default", gc_due=False, gc_retention_days=30)
 
 
 def test_topic_card_reaches_its_group_past_another_teams_earlier_route(tmp_path, monkeypatch):

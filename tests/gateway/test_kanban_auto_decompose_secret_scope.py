@@ -55,7 +55,7 @@ def test_auto_decompose_board_pin_stays_inside_the_tick(monkeypatch, tmp_path):
     import threading
 
     import hermes_cli
-    from hermes_cli import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db as kb
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)

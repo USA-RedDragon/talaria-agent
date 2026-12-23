@@ -44,7 +44,7 @@ def test_notifier_watcher_polls_without_dispatch_ownership():
     async def fake_to_thread(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
-    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db as _kb
 
     with patch(
         "hermes_cli.config.load_config",

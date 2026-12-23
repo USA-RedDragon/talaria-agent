@@ -53,8 +53,8 @@ agent:
     root.joinpath("config.yaml").write_text("toolsets:\n  - kanban\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
 
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
 
@@ -90,8 +90,8 @@ def test_default_spawn_does_not_pass_mutable_launch_overrides(monkeypatch, tmp_p
     root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
 
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
     captured = {}
@@ -150,8 +150,8 @@ def test_default_spawn_hands_the_assignee_owner_only_its_own_values(monkeypatch,
         monkeypatch.setenv(name, value)
 
     from agent.secret_scope import set_multiplex_active
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
 
@@ -195,8 +195,8 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
     from contextlib import closing
     from types import SimpleNamespace
 
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import build_kanban_policy
 

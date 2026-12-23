@@ -33,6 +33,7 @@ from persistence.gateway.api_runs import RunIdempotencyRepository
 from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
+from persistence.kanban import KanbanStore
 from persistence.memory.retaindb import RetainDBWriteQueue
 from persistence.projects import ProjectRepository
 from persistence.verification import VerificationEvidenceRepository
@@ -42,6 +43,7 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "copy_local_database",
+    "kanban_store",
     "live_stores",
     "open_api_response_repository",
     "open_api_run_idempotency_repository",
@@ -340,6 +342,12 @@ def open_api_run_idempotency_repository(*, db_path: str | None = None,
 
     return SQLiteRunIdempotencyRepository(_api_store_path(db_path, "runs_idempotency.db"),
                                           closed_key_retention_seconds=closed_key_retention_seconds)
+
+
+def kanban_store() -> KanbanStore:
+    from persistence.sqlite.kanban.store import SQLiteKanbanStore
+
+    return SQLiteKanbanStore()
 
 
 def open_cron_store(cron_dir: Path, *, executions_file: Path | None = None, incidents_file: Path | None = None,

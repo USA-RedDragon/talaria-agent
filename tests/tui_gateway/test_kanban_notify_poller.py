@@ -14,9 +14,9 @@ unsubscribe) and ``_format_kanban_event_text``.
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_notify as kbn
 from tui_gateway.server import (
     _collect_kanban_notifications,
     _format_kanban_event_text,

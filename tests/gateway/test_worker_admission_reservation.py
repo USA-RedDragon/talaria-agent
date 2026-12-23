@@ -195,7 +195,7 @@ def test_process_fingerprints_survive_a_clock_step_on_macos(stale_psutil_boot_re
     ``owner_started_at`` and the spawn ledger's ``_pid_alive_matches`` read the same live process
     the same way before and after a clock step."""
     from gateway.status import get_process_start_time
-    from hermes_cli.kanban_db_dispatch import _pid_recycled, _process_fingerprint
+    from persistence.sqlite.kanban.kanban_db_dispatch import _pid_recycled, _process_fingerprint
     from hermes_cli.process_identity import _pid_alive_matches, _process_create_time
     process = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

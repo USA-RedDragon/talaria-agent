@@ -28,8 +28,7 @@ def _board_task_counts(slug: str) -> dict[str, int]:
         if not kb.kanban_db_path(board=slug).exists():
             return {}
         with kbc.connect_closing(board=slug) as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-        return {r["status"]: int(r["n"]) for r in rows}
+            return conn.status_counts()
     except Exception:
         return {}
 

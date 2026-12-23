@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -272,26 +271,18 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     print(f"Watching kanban events (initial board '{kb.get_current_board()}'). Ctrl-C to stop.", flush=True)
     # Seed cursor at the latest id so we don't replay history.
     with kbc.connect_closing() as conn:
-        cursor = int(conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"])
+        cursor = conn.event_cursor()
 
     def tick():
         nonlocal cursor
         with kbc.connect_closing() as conn:
-            rows = conn.execute(
-                "SELECT e.id, e.task_id, e.kind, e.payload, e.created_at,        t.assignee, "
-                "t.tenant FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.id > ? "
-                "ORDER BY e.id ASC LIMIT 200",
-                (cursor,),
-            ).fetchall()
+            rows = conn.watch_events_after(cursor)
         for r in rows:
             cursor = max(cursor, int(r["id"]))
             if (kinds and r["kind"] not in kinds) or (args.assignee and r["assignee"] != args.assignee) \
                     or (args.tenant and r["tenant"] != args.tenant):
                 continue
-            try:
-                payload = json.loads(r["payload"]) if r["payload"] else None
-            except Exception:
-                payload = None
+            payload = r["payload"]
             pl = f" {payload}" if payload else ""
             print(
                 f"[{_fmt_ts(kb._to_epoch(r['created_at']))}] {r['task_id']:10s} "
@@ -312,10 +303,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     scratch_root = kb.workspaces_root()
     removed_ws = 0
     with kbc.connect_closing() as conn:
-        rows = conn.execute(
-            "SELECT id, workspace_kind, workspace_path, branch_name FROM tasks "
-            "WHERE status = 'archived'"
-        ).fetchall()
+        rows = conn.archived_workspaces()
         for row in rows:
             if row["workspace_kind"] == "worktree":
                 # Backstop for worktrees that escaped the completion/archive hook.

@@ -84,8 +84,8 @@ def test_saved_opt_in_roundtrip_reaches_schema_and_board(surface, tmp_path, monk
         assert _detect_kanban(), "Saved opt-in still hides the Kanban playbook"
         result = json.loads(registry.dispatch("kanban_create", {"title": "opt-in roundtrip", "assignee": "default"}))
         assert result.get("ok"), result
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli.kanban_db import get_task
+        from persistence.sqlite.kanban.kanban_db_connect import connect_closing
+        from persistence.sqlite.kanban.kanban_db import get_task
         with connect_closing() as conn:
             assert get_task(conn, result["task_id"]).title == "opt-in roundtrip"
         toggle(False)

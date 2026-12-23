@@ -4,7 +4,7 @@ import argparse
 
 import pytest
 
-from hermes_cli import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db as kb
 from hermes_cli import kanban_ops
 from hermes_cli.kanban import kanban_command
 from hermes_cli.kanban_parser import build_parser

@@ -60,30 +60,27 @@ def _event(event_id: int, kind: str = "created") -> dict:
     }
 
 
-class _Conn:
+class _Board:
     """Events 1..450 are already on disk; event 451 lands on the second poll."""
 
     def __init__(self):
-        self.calls: list[tuple[str, tuple]] = []
+        self.cursors: list[int] = []
+        self.tail_reads = 0
         self.thread_ids: list[int] = []
-        self._rows: list[dict] = []
 
-    def execute(self, sql, params=()):
-        self.calls.append((sql, tuple(params)))
+    def event_cursor(self):
+        self.tail_reads += 1
         self.thread_ids.append(threading.get_ident())
-        if "MAX(id)" in sql:
-            self._rows = [{"m": 450}]
-            return self
-        (cursor,) = params
-        polls = sum(1 for seen_sql, _ in self.calls if "MAX(id)" not in seen_sql)
-        on_disk = [_event(i) for i in range(1, 451)] + (
-            [_event(451, "spawned")] if polls >= 2 else []
-        )
-        self._rows = [row for row in on_disk if row["id"] > cursor][:200]
-        return self
+        return 450
 
-    def fetchall(self):
-        return self._rows
+    def events_after(self, cursor):
+        self.cursors.append(cursor)
+        self.thread_ids.append(threading.get_ident())
+        on_disk = [_event(i) for i in range(1, 451)] + (
+            [_event(451, "spawned")] if len(self.cursors) >= 2 else []
+        )
+        rows = [row for row in on_disk if row["id"] > cursor][:200]
+        return rows[-1]["id"] if rows else cursor, rows
 
     def close(self):
         pass
@@ -106,16 +103,12 @@ async def _drive(monkeypatch, mod, ws, conn, polls: int) -> None:
     await mod.stream_events(ws)
 
 
-def _poll_cursors(conn: _Conn) -> list[tuple]:
-    return [params for sql, params in conn.calls if "MAX(id)" not in sql]
-
-
 @pytest.mark.asyncio
 async def test_without_since_the_stream_starts_at_the_boards_tail(monkeypatch):
     mod = _load_plugin_module()
-    conn, ws = _Conn(), _Ws({})
+    conn, ws = _Board(), _Ws({})
     await _drive(monkeypatch, mod, ws, conn, polls=2)
-    assert _poll_cursors(conn)[0] == (450,), "the first poll must start at the tail, not at 0"
+    assert conn.cursors[0] == 450, "the first poll must start at the tail, not at 0"
     assert [event["id"] for frame in ws.sent for event in frame["events"]] == [451]
     assert ws.sent[-1]["cursor"] == 451
     assert len(set(conn.thread_ids)) == 1
@@ -125,16 +118,16 @@ async def test_without_since_the_stream_starts_at_the_boards_tail(monkeypatch):
 @pytest.mark.parametrize("since", ["0", "100"], ids=["replay-all", "catch-up"])
 async def test_an_explicit_since_replays_from_exactly_there(monkeypatch, since):
     mod = _load_plugin_module()
-    conn, ws = _Conn(), _Ws({"since": since})
+    conn, ws = _Board(), _Ws({"since": since})
     await _drive(monkeypatch, mod, ws, conn, polls=1)
-    assert not any("MAX(id)" in sql for sql, _ in conn.calls)
-    assert _poll_cursors(conn)[0] == (int(since),)
+    assert conn.tail_reads == 0
+    assert conn.cursors[0] == int(since)
     assert ws.sent[0]["events"][0]["id"] == int(since) + 1
 
 
 @pytest.mark.asyncio
 async def test_garbage_since_is_treated_as_no_cursor(monkeypatch):
     mod = _load_plugin_module()
-    conn, ws = _Conn(), _Ws({"since": "latest"})
+    conn, ws = _Board(), _Ws({"since": "latest"})
     await _drive(monkeypatch, mod, ws, conn, polls=1)
-    assert _poll_cursors(conn)[0] == (450,)
+    assert conn.cursors[0] == 450

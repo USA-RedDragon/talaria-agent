@@ -1,7 +1,7 @@
 """Tests for Kanban task file attachments (#35338).
 
 Covers three layers:
-  * ``hermes_cli.kanban_db`` accessors (add/list/get/delete + path helpers)
+  * ``persistence.sqlite.kanban.kanban_db`` accessors (add/list/get/delete + path helpers)
   * the dashboard REST surface (upload / list / download / delete)
   * worker-context surfacing so a kanban worker sees the absolute paths
 
@@ -20,8 +20,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
 
 
 # ---------------------------------------------------------------------------

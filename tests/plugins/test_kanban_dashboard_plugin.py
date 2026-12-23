@@ -21,8 +21,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -838,8 +838,8 @@ def test_event_dict_includes_run_id(client):
     """GET /tasks/:id returns events with run_id populated."""
     r = client.post("/api/plugins/kanban/tasks", json={"title": "e", "assignee": "worker"})
     tid = r.json()["task"]["id"]
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         kb.claim_task(conn, tid)

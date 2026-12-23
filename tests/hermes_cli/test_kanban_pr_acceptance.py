@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban.kanban_db_connect import connect
 
 
 @pytest.fixture

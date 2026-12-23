@@ -14,10 +14,10 @@ import pytest
 from agent.secret_scope import set_multiplex_active
 from gateway.config import Platform
 from gateway.run import GatewayRunner
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
 
 

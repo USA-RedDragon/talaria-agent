@@ -11,7 +11,7 @@ import pytest
 
 @pytest.fixture
 def dispatch_profile(tmp_path, monkeypatch):
-    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from persistence.sqlite.kanban import kanban_db as kb, kanban_db_dispatch as dispatch
 
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "worker"
@@ -32,8 +32,8 @@ def dispatch_profile(tmp_path, monkeypatch):
 
 
 def _dispatch(profile, config_yaml, **task):
-    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
-    from hermes_cli.kanban_db_connect import connect_closing
+    from persistence.sqlite.kanban import kanban_db as kb, kanban_db_dispatch as dispatch
+    from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
     (profile / "config.yaml").write_text(config_yaml, encoding="utf-8")
     with connect_closing(board="work") as conn:
@@ -100,8 +100,8 @@ _LAB_ENTRY = [{"name": "lab", "base_url": "https://lab.example.test/v1", "model"
 
 
 def test_a_cards_provider_always_comes_with_its_model(dispatch_profile):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect_closing
     from hermes_cli.kanban_worker_preflight import task_model
 
     config = {"model": {"provider": "openrouter", "default": "profile-model"}, "custom_providers": _LAB_ENTRY}
@@ -225,8 +225,9 @@ def test_owner_policy_takes_the_card_model_or_refuses_before_a_receipt(tmp_path,
 
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import build_kanban_policy
-    from hermes_cli import kanban_db as kb, models
-    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli import models
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from persistence.core.errors import AuthorityRefusal
 
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
@@ -412,8 +413,9 @@ def test_a_card_defers_when_its_config_plane_is_down(pin, dispatch_profile, monk
 
 def test_a_card_deferred_by_a_config_plane_403_spawns_once_the_plane_is_back(dispatch_profile, monkeypatch):
     """The deferral stores the plane's text; "HTTP 403" in it must not park the card as an auth blocker."""
-    from hermes_cli import config_backend, kanban_db as kb, kanban_db_dispatch as dispatch
-    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import config_backend
+    from persistence.sqlite.kanban import kanban_db as kb, kanban_db_dispatch as dispatch
+    from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
     profile, spawned = dispatch_profile
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
@@ -429,8 +431,9 @@ def test_a_card_deferred_by_a_config_plane_403_spawns_once_the_plane_is_back(dis
 def test_a_403_deferral_tied_with_a_reclaim_still_spawns_once_the_plane_is_back(dispatch_profile, monkeypatch):
     """Runs end on whole seconds: a reclaim and the deferral right after it in one tick can tie, and the guard
     must read the deferral, not the older reclaimed run."""
-    from hermes_cli import config_backend, kanban_db as kb, kanban_db_dispatch as dispatch
-    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import config_backend
+    from persistence.sqlite.kanban import kanban_db as kb, kanban_db_dispatch as dispatch
+    from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
     profile, spawned = dispatch_profile
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")

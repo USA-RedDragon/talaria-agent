@@ -9,9 +9,9 @@ import json
 
 import pytest
 
-from hermes_cli import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db as kb
 from hermes_cli import kanban_pr_acceptance as acceptance
-from hermes_cli.kanban_db_connect import connect
+from persistence.sqlite.kanban.kanban_db_connect import connect
 
 
 @pytest.fixture

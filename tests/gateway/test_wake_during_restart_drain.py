@@ -11,11 +11,12 @@ import pytest
 
 from gateway.config import Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from hermes_cli import kanban_db as kanban
 from gateway.platforms.event import MessageEvent
 from gateway.wake import WakeNotAccepted, deliver_wake
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_notify as kbn
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -63,7 +64,7 @@ async def test_kanban_wake_during_restart_drain_runs_after_restart(
         deliveries = await asyncio.to_thread(
             _notifier_collect,
             runner,
-            kb,
+            kanban,
             notifier_profile=None,
             gc_due=False,
             gc_retention_days=30,

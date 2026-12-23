@@ -9,8 +9,8 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 
 def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from persistence.core.errors import AuthorityRefusal
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
@@ -82,8 +82,8 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
 
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     from contextlib import closing
-    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb, kanban_db_dispatch as dispatch
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
@@ -105,8 +105,8 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     transaction is refused: no owner_admitted row, no resume, no submit."""
     import asyncio
     from contextlib import closing
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from persistence.core.errors import AuthorityRefusal
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))

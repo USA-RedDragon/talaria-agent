@@ -209,7 +209,7 @@ def test_primary_auth_failure_never_borrows_a_fallback_providers_key(tmp_path, m
 
 
 def _kanban_failures():
-    from hermes_cli import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db as kb
     from hermes_cli.auth import AuthError
     from hermes_cli.auth_constants import CODEX_RATE_LIMITED_CODE
     return [(AuthError('quota', provider='openai-codex', code=CODEX_RATE_LIMITED_CODE), kb.KANBAN_RATE_LIMIT_EXIT_CODE),
@@ -276,7 +276,7 @@ def test_primary_auth_failure_reaches_the_turns_refreshed_fallback_chain(tmp_pat
 
 def test_primary_auth_failure_with_an_unusable_turn_chain_keeps_the_kanban_start_exit(tmp_path, monkeypatch):
     from gateway import session_kanban
-    from hermes_cli import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db as kb
     from hermes_cli.auth import AuthError
     from tests.gateway.test_kanban_result_exit import _bound_claim
     path, context = _bound_claim(tmp_path / 'kanban', monkeypatch)

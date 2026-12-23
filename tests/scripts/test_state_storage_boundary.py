@@ -9,19 +9,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Kanban boards (including task recovery and the idle-exit check), not transcripts.
-BOARDS = {
-    'agent/kanban_turn_recovery.py', 'gateway/kanban_watchers_dispatcher.py',
-    'gateway/run_idle_exit.py', 'gateway/session_kanban.py', 'tui_gateway/session_notifications.py',
-    'hermes_cli/kanban.py', 'hermes_cli/kanban_boards.py', 'hermes_cli/kanban_db.py',
-    'hermes_cli/kanban_db_connect.py', 'hermes_cli/kanban_db_context.py',
-    'hermes_cli/kanban_db_default_assignee.py', 'hermes_cli/kanban_db_dispatch.py',
-    'hermes_cli/kanban_db_graph.py', 'hermes_cli/kanban_db_notify.py',
-    'hermes_cli/kanban_db_workspace.py', 'hermes_cli/kanban_ops.py',
-    'hermes_cli/kanban_owner_recovery.py', 'hermes_cli/kanban_pr_acceptance_store.py',
-    'hermes_cli/kanban_swarm.py', 'hermes_cli/kanban_transfer.py', 'plugins/kanban/dashboard/plugin_api.py',
-    'evals/kanban_graph_identity.py', 'evals/kanban_pr_acceptance_live.py', 'evals/kanban_scope_probe.py',
-}
 # Isolated test stores, intentional schema faults, offline forensic copies and an in-memory search benchmark.
 FIXTURES = {
     'evals/acp_empty_session_wire.py', 'evals/compaction/runner.py',
@@ -119,7 +106,7 @@ def _raw(node, path):
 def _violations(source, path):
     if not re.search(r'sqlite|conn|cursor|execute|_holder|_read_ctx|_read_pool', source):
         return set()
-    allowed = path in BOARDS | FIXTURES | LOCAL
+    allowed = path in FIXTURES | LOCAL
     lines = set()
     for node in ast.walk(ast.parse(source, filename=path)):
         if not allowed and _raw(node, path):

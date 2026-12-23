@@ -620,7 +620,7 @@ class TestMaybeAutoTitle:
 
     def test_kanban_worker_is_named_after_its_card_without_the_llm_thread(self, tmp_path, monkeypatch):
         """A worker's session takes the board card's title synchronously; no auxiliary model call (#111166)."""
-        from hermes_cli import kanban_db, kanban_db_connect
+        from persistence.sqlite.kanban import kanban_db, kanban_db_connect
 
         with kanban_db_connect.connect_closing(board="default") as conn:
             task_id = kanban_db.create_task(conn, title="Fix flaky worker startup", board="default")
@@ -638,7 +638,7 @@ class TestMaybeAutoTitle:
 
     def test_kanban_worker_with_an_overlong_card_title_is_still_named(self, tmp_path, monkeypatch):
         """Cards have no length cap; the store rejects past MAX_TITLE_LENGTH, so the card title is trimmed, not dropped."""
-        from hermes_cli import kanban_db, kanban_db_connect
+        from persistence.sqlite.kanban import kanban_db, kanban_db_connect
 
         card = "Investigate why the swap modal intermittently fails to render its confirmation step on mobile Safari after a retry"
         assert len(card) > MAX_TITLE_LENGTH

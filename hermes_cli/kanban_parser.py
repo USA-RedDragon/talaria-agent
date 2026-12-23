@@ -240,7 +240,7 @@ _SPECS = [
              help="Filter by originating chat/agent session id (set on tasks created from inside an ACP loop)"),
         _arg("--archived", action="store_true", help="Include archived tasks"),
         _json_flag(),
-        _arg("--sort", choices=sorted(kb.VALID_SORT_ORDERS.keys()),
+        _arg("--sort", choices=sorted(kb.TASK_SORT_ORDERS),
              help="Sort order for listed tasks (default: priority)"),
         _arg("--workflow-template-id", metavar="ID", help="Restrict to tasks with this workflow_template_id"),
         _arg("--step-key", dest="current_step_key", metavar="KEY",

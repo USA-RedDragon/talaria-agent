@@ -79,30 +79,22 @@ class _PollingWebSocket:
         pass
 
 
-class _TrackingConnection:
-    def __init__(self, rows_by_poll=None, on_execute=None):
+class _TrackingBoard:
+    def __init__(self, rows_by_poll=None, on_poll=None):
         self.rows_by_poll = list(rows_by_poll or [])
-        self.on_execute = on_execute
-        self.execute_calls = 0
+        self.on_poll = on_poll
+        self.polls = 0
         self.close_calls = 0
         self.thread_ids: list[int] = []
-        self._rows: list[dict] = []
 
-    def execute(self, sql, params):
-        self.execute_calls += 1
+    def events_after(self, cursor):
+        poll_index = self.polls
+        self.polls += 1
         self.thread_ids.append(threading.get_ident())
-        if self.on_execute is not None:
-            self.on_execute()
-        poll_index = self.execute_calls - 1
-        self._rows = (
-            self.rows_by_poll[poll_index]
-            if poll_index < len(self.rows_by_poll)
-            else []
-        )
-        return self
-
-    def fetchall(self):
-        return self._rows
+        if self.on_poll is not None:
+            self.on_poll()
+        rows = self.rows_by_poll[poll_index] if poll_index < len(self.rows_by_poll) else []
+        return rows[-1]["id"] if rows else cursor, rows
 
     def close(self):
         self.close_calls += 1
@@ -141,10 +133,10 @@ async def test_stream_events_reuses_connection_and_closes_after_disconnect(
         "task_id": "task-1",
         "run_id": None,
         "kind": "updated",
-        "payload": '{"status": "running"}',
+        "payload": {"status": "running"},
         "created_at": 1234,
     }
-    conn = _TrackingConnection(rows_by_poll=[[], [event_row]])
+    conn = _TrackingBoard(rows_by_poll=[[], [event_row]])
     connect_threads: list[int] = []
 
     def _connect(*, board=None):
@@ -173,7 +165,7 @@ async def test_stream_events_reuses_connection_and_closes_after_disconnect(
 
     assert ws.accepted
     assert len(connect_threads) == 1
-    assert conn.execute_calls == 2
+    assert conn.polls == 2
     assert conn.close_calls == 1
     assert len(set(connect_threads + conn.thread_ids)) == 1
     assert ws.sent == [{
@@ -196,8 +188,8 @@ async def test_stream_events_closes_connection_when_cancelled(monkeypatch):
 
     loop = asyncio.get_running_loop()
     first_fetch_done = asyncio.Event()
-    conn = _TrackingConnection(
-        on_execute=lambda: loop.call_soon_threadsafe(first_fetch_done.set),
+    conn = _TrackingBoard(
+        on_poll=lambda: loop.call_soon_threadsafe(first_fetch_done.set),
     )
     connect_threads: list[int] = []
 
@@ -230,6 +222,6 @@ async def test_stream_events_closes_connection_when_cancelled(monkeypatch):
     await task
 
     assert len(connect_threads) == 1
-    assert conn.execute_calls == 1
+    assert conn.polls == 1
     assert conn.close_calls == 1
     assert len(set(connect_threads + conn.thread_ids)) == 1

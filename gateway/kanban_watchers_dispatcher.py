@@ -8,7 +8,6 @@ the singleton lock and the health telemetry; everything that only needs the
 from __future__ import annotations
 
 import contextlib
-import sqlite3
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,7 +25,6 @@ def _kbd():
     from hermes_cli import kanban_db_dispatch
     return kanban_db_dispatch
 
-_CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malformed")
 
 
 @dataclass
@@ -151,9 +149,9 @@ class _KanbanDispatcher:
         return (resolved, stat.st_mtime_ns, stat.st_size)
 
     def is_corrupt_board_db_error(self, exc: Exception) -> bool:
-        if isinstance(exc, _kbc().KanbanDbCorruptError):
-            return True
-        return isinstance(exc, sqlite3.DatabaseError) and any(m in str(exc).lower() for m in _CORRUPT_DB_MARKERS)
+        from persistence.kanban.types import KanbanCorruption
+
+        return isinstance(exc, KanbanCorruption)
 
     def _quarantine_lifted(self, slug: str, fingerprint: tuple) -> bool:
         """Return False while *slug* stays quarantined; lift (and log) otherwise."""

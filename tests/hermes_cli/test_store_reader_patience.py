@@ -13,7 +13,8 @@ from functools import partial
 
 import pytest
 
-from hermes_cli import approvals_suggest, install_state, kanban_owner_recovery, worktree_ops
+from hermes_cli import approvals_suggest, install_state, worktree_ops
+from persistence.sqlite.kanban import kanban_owner_recovery
 from hermes_cli.observability import shared_metrics_snapshot
 from persistence import StoreContention
 from persistence_assembly import open_persistence, open_store_admin, profile_scope

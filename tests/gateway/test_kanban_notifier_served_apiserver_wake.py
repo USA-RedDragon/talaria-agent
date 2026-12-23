@@ -24,9 +24,9 @@ from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import _adapter_for_subscription
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner, _profile_runtime_scope
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session

@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import session_kanban
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect_closing
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
 
 def _bound_claim(tmp_path, monkeypatch):

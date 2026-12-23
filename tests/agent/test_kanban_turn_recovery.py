@@ -35,7 +35,7 @@ from agent.kanban_turn_recovery import (
     should_recover_turn,
     worker_claim_is_live,
 )
-from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+from persistence.sqlite.kanban.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",
@@ -265,8 +265,8 @@ def test_missing_db_pin_never_resolves_an_ambient_board(tmp_path, monkeypatch):
     is ambient NOW. With the pin gone the canonical resolver must not be consulted at all,
     even when it would return a fully live board whose row matches this worker (built with
     the real board API, so this is not a strawman)."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
 
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -452,8 +452,8 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
     """
     import agent.kanban_turn_recovery as rec
     from gateway import session_kanban
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     for key, value in (("HERMES_KANBAN_TASK", "t_foreign"), ("HERMES_KANBAN_DB", str(tmp_path / "nope.db")),

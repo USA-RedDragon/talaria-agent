@@ -32,8 +32,8 @@ async def test_kanban_wake_is_admitted_into_a_local_chat(tmp_path, monkeypatch):
 async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, *extra_events):
     import queue
     from types import SimpleNamespace
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     from hermes_cli.gateway_connection import SessionState
     from hermes_cli.gateway_tools_notify import queue_admitted_turn
     from tests.gateway.test_kanban_wake_scope import _completed_subscription, _one_notifier_tick

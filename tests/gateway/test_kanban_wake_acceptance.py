@@ -6,13 +6,14 @@ import pytest
 from evals.heartbeat_idle_wire import WireAdapter
 from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from hermes_cli import kanban_db as kanban
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 from gateway.wake import admit_internal_event, deliver_wake
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_notify as kbn
 
 
 def setup_route(raft=False):
@@ -113,7 +114,7 @@ async def test_notifier_retries_unaccepted_wake_without_repeating_pings(tmp_path
     failures = {}
 
     async def tick():
-        deliveries = await asyncio.to_thread(_notifier_collect, runner, kb,
+        deliveries = await asyncio.to_thread(_notifier_collect, runner, kanban,
             notifier_profile=None, gc_due=False, gc_retention_days=30)
         for delivery in deliveries:
             await _KanbanNotification(runner, delivery, platform_cls=Platform,
@@ -175,7 +176,7 @@ async def test_suppressed_ping_has_no_sent_receipt_but_wake_executes(tmp_path, m
     adapter.set_message_handler(handler)
     await adapter.connect()
     try:
-        deliveries = await asyncio.to_thread(_notifier_collect, runner, kb,
+        deliveries = await asyncio.to_thread(_notifier_collect, runner, kanban,
             notifier_profile=None, gc_due=False, gc_retention_days=30)
         for delivery in deliveries:
             await _KanbanNotification(runner, delivery, platform_cls=Platform,

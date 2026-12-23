@@ -18,8 +18,8 @@ def worker_board(monkeypatch, tmp_path):
     from pathlib import Path as _Path
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
 
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
@@ -37,8 +37,8 @@ def worker_board(monkeypatch, tmp_path):
 
 
 def _status(tid):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         return kb.get_task(conn, tid).status
@@ -47,8 +47,8 @@ def _status(tid):
 
 
 def _comments(tid):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         return kb.list_comments(conn, tid)
@@ -77,7 +77,7 @@ def test_cron_run_cannot_mutate_inherited_worker_card(worker_board, tool, extra)
 
 def test_cron_run_does_not_borrow_worker_identity(worker_board, monkeypatch):
     from agent.delegation_context import non_dispatcher_owned_context
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     from tools import kanban_tools as kt
 
     worker_tid, _ = worker_board

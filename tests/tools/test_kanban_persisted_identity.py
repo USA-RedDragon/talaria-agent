@@ -27,8 +27,8 @@ def board_env(tmp_path, monkeypatch):
                 "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
         monkeypatch.delenv(var, raising=False)
 
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
@@ -42,8 +42,8 @@ def board_env(tmp_path, monkeypatch):
 
 
 def _last_comment_author(tid: str) -> str:
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         return kb.list_comments(conn, tid)[-1].author
@@ -52,8 +52,8 @@ def _last_comment_author(tid: str) -> str:
 
 
 def _created_by(tid: str) -> str:
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         return kb.get_task(conn, tid).created_by

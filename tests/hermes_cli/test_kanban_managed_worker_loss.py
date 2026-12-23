@@ -21,10 +21,10 @@ from pathlib import Path
 import psutil
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_owner_recovery
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_owner_recovery
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_admission, seed_session
 

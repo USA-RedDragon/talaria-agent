@@ -190,7 +190,7 @@ class TestRoutedForeignHomeScope:
     def test_worker_profile_scope_fails_closed_on_a_scoped_miss_e2e(self, monkeypatch, tmp_path):
         """The kanban spawn-env build binds the assignee's whole scope. The profile_home stamp
         must make scoped misses fail closed, or the dispatcher's env leaks into B's worker env."""
-        from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+        from persistence.sqlite.kanban.kanban_db_dispatch import _worker_profile_scope
 
         foreign = tmp_path / "profiles" / "assignee"
         foreign.mkdir(parents=True)
@@ -226,7 +226,7 @@ class TestScopeSetupRecovery:
         assert ss.current_secret_scope() is None
 
     def test_worker_profile_scope_setup_failure_restores_override(self, monkeypatch, tmp_path):
-        from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+        from persistence.sqlite.kanban.kanban_db_dispatch import _worker_profile_scope
         from hermes_constants import get_hermes_home_override
 
         foreign = tmp_path / "profiles" / "assignee"

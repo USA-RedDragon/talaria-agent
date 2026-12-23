@@ -13,8 +13,8 @@ HOLD_S = 3.0
 
 
 def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban import kanban_db as kb
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import run_task
     from persistence_assembly import profile_scope

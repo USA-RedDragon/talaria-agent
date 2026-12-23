@@ -13,9 +13,10 @@ from pathlib import Path
 
 from gateway.config import GatewayConfig, Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from hermes_cli import kanban_db as kanban
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner
-from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+from persistence.sqlite.kanban import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
 DM = "D_TEST"
 THREAD_TS = "1234567890.123456"
@@ -70,7 +71,7 @@ def dm_thread_subscription(*, task_owner="default", metadata=None):
 
 
 def collect(runner):
-    return _notifier_collect(runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30)
+    return _notifier_collect(runner, kanban, notifier_profile="default", gc_due=False, gc_retention_days=30)
 
 
 def unseen(task):

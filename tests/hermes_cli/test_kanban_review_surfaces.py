@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban as kc
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
 
 
 @pytest.fixture
@@ -402,9 +402,10 @@ def test_cli_and_dashboard_receive_graph_aware_deadlock_diagnostic(
         for item in payload[0]["diagnostics"]
     )
 
+    from hermes_cli.kanban_db_connect import connect_closing
     from plugins.kanban.dashboard.plugin_api import _compute_task_diagnostics
 
-    with kbc.connect() as conn:
-        dashboard = _compute_task_diagnostics(conn, task_ids=[parent_id])
+    with connect_closing() as board:
+        dashboard = _compute_task_diagnostics(board, task_ids=[parent_id])
     assert dashboard[parent_id][0]["kind"] == "review_dependency_deadlock"
     assert dashboard[parent_id][0]["data"]["waiting_child_ids"] == [child_id]

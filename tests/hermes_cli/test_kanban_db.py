@@ -1,4 +1,4 @@
-"""Tests for the Kanban DB layer (hermes_cli.kanban_db)."""
+"""Tests for the Kanban DB layer (persistence.sqlite.kanban.kanban_db)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ from pathlib import Path
 import pytest
 
 import sqlite_support
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_workspace as kbw
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_db_workspace as kbw
 
 
 @pytest.fixture
@@ -216,7 +216,7 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
     (#23025: previous payload only had ``stale_lock`` which gives no
     timing context)."""
     import json
-    import hermes_cli.kanban_db as _kb
+    import persistence.sqlite.kanban.kanban_db as _kb
 
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="x", assignee="a")
@@ -278,7 +278,7 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
 ):
     """The live-worker extend path must NOT increment ``consecutive_failures``
     (#111306): extending a still-alive worker's claim is not a failure."""
-    import hermes_cli.kanban_db as _kb
+    import persistence.sqlite.kanban.kanban_db as _kb
 
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="live worker", assignee="a")
@@ -327,8 +327,8 @@ def test_rate_limit_exit_requeues_without_counting_failure(
     """A rate-limit sentinel exit releases the task to ``ready`` and leaves
     ``consecutive_failures`` untouched — the breaker must never trip on a
     transient throttle, even across many quota-wall hits."""
-    import hermes_cli.kanban_db as _kb
-    from hermes_cli import kanban_db_dispatch as _kbd
+    import persistence.sqlite.kanban.kanban_db as _kb
+    from persistence.sqlite.kanban import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
@@ -390,8 +390,8 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
     gone) parks the card ``blocked`` on the FIRST death — well below ``failure_limit`` and the
     per-task ``max_retries`` — with the provider error as the reason, sticky against
     ``recompute_ready``. Same booking for the implementation and the review lane (#114587)."""
-    import hermes_cli.kanban_db as _kb
-    from hermes_cli import kanban_db_dispatch as _kbd
+    import persistence.sqlite.kanban.kanban_db as _kb
+    from persistence.sqlite.kanban import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
@@ -436,7 +436,7 @@ def test_respawn_guard_defers_rate_limited_within_cooldown(
     """Within the cooldown after a rate-limit requeue, the guard defers the
     respawn; after the cooldown it allows a probe — and crucially does NOT
     fall into ``blocker_auth`` (which would defer forever)."""
-    import hermes_cli.kanban_db as _kb
+    import persistence.sqlite.kanban.kanban_db as _kb
 
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
     now = 5_000_000
@@ -1244,7 +1244,7 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
             *args, factory=_WalBlockingConnection, **kwargs
         )
 
-    with _patch("hermes_cli.kanban_db.sqlite3.connect", side_effect=wal_blocking_connect):
+    with _patch("persistence.sqlite.kanban.kanban_db.sqlite3.connect", side_effect=wal_blocking_connect):
         with caplog.at_level("ERROR", logger="hermes_state"):
             conn = kbc.connect()
 
@@ -1298,7 +1298,7 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
         )
 
     with _patch(
-        "hermes_cli.kanban_db.sqlite3.connect",
+        "persistence.sqlite.kanban.kanban_db.sqlite3.connect",
         side_effect=wal_silent_noop_connect,
     ):
         with caplog.at_level("ERROR", logger="hermes_state"):
@@ -1580,7 +1580,7 @@ def test_resolve_hermes_argv_prefers_module_form_over_path_shim(monkeypatch):
     explicit ``$HERMES_BIN`` overrides it."""
     import shutil
     import sys
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: "/tmp/planted/hermes")
@@ -1602,7 +1602,7 @@ def test_resolve_hermes_argv_module_actually_runs():
     Run it as a real subprocess to catch that regression.
     """
     import subprocess
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
     import shutil
     from unittest import mock
 
@@ -1633,7 +1633,7 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
     import sys
     from pathlib import Path
 
-    from hermes_cli import kanban_db_dispatch as kbd
+    from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
     root = str(Path(kbd.__file__).resolve().parents[1])
     home = tmp_path / ".hermes"
@@ -1975,7 +1975,7 @@ def test_write_txn_check_reads_correct_header_fields(tmp_path):
     way the file must never come back clean.
     """
     import struct
-    from hermes_cli.kanban_db_connect import connect
+    from persistence.sqlite.kanban.kanban_db_connect import connect
     from hermes_cli.sqlite_safe_read import file_length_matches_header
 
     db = tmp_path / "synthetic.db"

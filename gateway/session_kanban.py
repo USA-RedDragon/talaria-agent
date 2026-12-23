@@ -7,9 +7,10 @@ from dataclasses import asdict, replace
 import threading
 import json
 from pathlib import Path
-import sqlite3
 
 from persistence.core.errors import AuthorityRefusal
+from persistence_assembly import kanban_store
+from persistence.kanban.types import KanbanStorageError
 
 
 def build_kanban_policy(connection, params, config):
@@ -27,26 +28,21 @@ def build_kanban_policy(connection, params, config):
     try:
         board = kb._require_slug(params['board'])
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            task = kb.get_task(conn, params['task_id'])
-            run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
-            if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
-                    or task.current_run_id != params['run_id'] or run['task_id'] != task.id
-                    or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
+        with closing(kanban_store().open_board(path, read_only=True)) as store:
+            task = store.claimed_task(params['task_id'], params['run_id'], params['claim_lock'])
+            if task is None:
                 raise AuthorityRefusal('stale_kanban_claim')
             if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise AuthorityRefusal('profile_mismatch')
-            bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-                                 (task.id, task.current_run_id)).fetchone()
-            if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
+            bound = store.owner_admission(task.id, task.current_run_id)
+            if bound is not None and bound['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
-            context = kb.build_worker_context(conn, task.id)
+            context = store.build_worker_context(task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            if store.review_attempt(task.id, task.current_run_id):
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, KanbanStorageError) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     private = {}
@@ -116,33 +112,16 @@ async def run_task(connection, params):
         policy, private = build_kanban_policy(connection, params, _load_gateway_config())
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
     import os
-    import psutil
-    from hermes_cli.process_identity import worker_birth
     context = json.loads(policy.kanban_json)
 
     def admit_claim():
-        # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
-        # check and its marker share one write transaction, off the owner loop.
-        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-            # Either this exact attempt was already admitted to this session (retry after a
-            # crash between session creation and admission), or the claim is still current
-            # now; a reclaimed/closed task never reaches resume/submit.
-            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-                                  (params['task_id'], params['run_id'])).fetchone()
-            if marker:
-                if json.loads(marker[0])['session_id'] != ref.session_id:
-                    raise AuthorityRefusal('stale_kanban_claim')
-            else:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
-                kb._append_event(conn, task.id, 'owner_admitted',
-                    {'db': owner_db, 'session_id': ref.session_id,
-                     'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
-                    run_id=task.current_run_id)
+        # The cross-profile claim check and its marker share an off-loop write.
+        with closing(kanban_store().open_board(Path(context['db']))) as board:
+            if not board.admit_claim(params['task_id'], params['run_id'], params['claim_lock'],
+                                     owner_db=owner_db, session_id=ref.session_id,
+                                     request_id=request_id, pid=os.getpid()):
+                raise AuthorityRefusal('stale_kanban_claim')
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
@@ -189,28 +168,17 @@ def bind_worker_context(frame):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
         if value:
             env[key] = value
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
-    with connect_closing(Path(context['db'])) as conn:
-        with kb.write_txn(conn):
-            task = kb.get_task(conn, context['task_id'])
-            if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
-                    or task.claim_lock != context['claim_lock']):
-                raise AuthorityRefusal('stale_kanban_claim')
-            # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
-            # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
-            # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
-            from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
-            fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
-                             'started_at': fingerprint}, run_id=context['run_id'])
-            claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
-                                   (task.id, context['run_id'])).fetchone()
-    # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
-    # inherited it from the dispatcher's environment); this daemon's own default is not that.
-    expires = json.loads(claimed[0]).get('expires') if claimed else None
-    if isinstance(expires, int) and claimed[1]:
-        env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
+    # Keep the dispatcher's worker as the run's PID; record the interpreter beside it.
+    from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
+    fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
+    with closing(kanban_store().open_board(Path(context['db']))) as board:
+        bound, ttl = board.bind_worker(context['task_id'], context['run_id'], context['claim_lock'],
+                                       pid=os.getpid(), fingerprint=fingerprint)
+    if not bound:
+        raise AuthorityRefusal('stale_kanban_claim')
+    # Heartbeats use the dispatcher's claim TTL, not this daemon's default.
+    if ttl is not None:
+        env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(ttl)
     _watch_submitter(Path(context['db']), context['run_id'])
     os.environ.update(env)
     os.chdir(context['workspace'])
@@ -228,13 +196,13 @@ def _watch_submitter(db, run_id):
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
     def watch():
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(kanban_store().open_board(db.resolve(), read_only=True)) as board:
             while not _TURNS_DONE.wait(1.0):
                 try:
-                    row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
-                except sqlite3.Error:
+                    identity = board.submitter_identity(run_id)
+                except KanbanStorageError:
                     continue
-                if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
+                if identity and identity[0] and identity[0] != os.getpid() and not _worker_alive(*identity):
                     os._exit(1)
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
@@ -321,15 +289,9 @@ def record_start_failure(frame, exc):
 def _record_worker_result(context, code, last_output):
     _TURNS_DONE.set()
     import os
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
-    with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-        if _bound_worker_matches(conn, context):
-            # Closing a run clears its claim/PID and replaces metadata; keep the
-            # result in the immutable attempt event stream instead.
-            kb._append_event(conn, context['task_id'], 'worker_result',
-                {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+    with closing(kanban_store().open_board(Path(context['db']))) as board:
+        board.record_worker_result(context['task_id'], context['run_id'], context['claim_lock'],
+                                   pid=os.getpid(), exit_code=code, last_output=last_output)
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):
@@ -342,53 +304,35 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
         context = json.loads(policy.kanban_json or 'null')
         if not context:
             return
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli import kanban_db as kb
-        run_id = int(context['run_id'])
-        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-            row = conn.execute('SELECT status, current_run_id FROM tasks WHERE id=?',
-                               (context['task_id'],)).fetchone()
-            if row is None or row[0] != 'running' or row[1] != run_id:
-                return
-            kb._append_event(conn, context['task_id'], 'worker_lost',
-                             {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
-                              'run_id': run_id, 'pid': pid, 'bound': bool(bound)},
-                             run_id=run_id)
+        with closing(kanban_store().open_board(Path(context['db']))) as board:
+            board.record_worker_loss(context['task_id'], int(context['run_id']), context['claim_lock'],
+                                     reason=str(reason), pid=pid, bound=bool(bound))
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban worker_lost record failed')
 
-
-def _bound_worker_matches(conn, context):
-    import os
-    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='worker_bound' ORDER BY id DESC LIMIT 1",
-        (context['task_id'], context['run_id'])).fetchone()
-    bound = json.loads(row[0]) if row else {}
-    return (bound.get('pid'), bound.get('claim_lock')) == (os.getpid(), context['claim_lock'])
 
 
 def _bound_claim_is_live(context):
     """Retry proof for a managed worker: the frame's exact run/claim lease is live and unexpired,
     and THIS interpreter is the one ``bind_worker_context`` bound to it. The run's worker_pid is
     the dispatcher's spawned submitter here, so pid identity comes from ``worker_bound`` instead."""
+    import os
     from agent.kanban_turn_recovery import worker_claim_is_live
     if not worker_claim_is_live(task_id=context['task_id'], db_path=context['db'], run_id=str(context['run_id']),
                                 claim_lock=context['claim_lock'], verify_pid=False):
         return False
     try:
-        with closing(sqlite3.connect(Path(context['db']).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-            return _bound_worker_matches(conn, context)
-    except sqlite3.Error:
+        with closing(kanban_store().open_board(Path(context['db']).resolve(), read_only=True)) as board:
+            return board.worker_matches(context['task_id'], context['run_id'], context['claim_lock'], os.getpid())
+    except KanbanStorageError:
         return False
 
 
 def worker_result(path, params):
     """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
-            (params['run_id'], params['task_id'])).fetchone()
-        result = json.loads(row[0]) if row else {}
-        return result if result.get('claim_lock') == params['claim_lock'] else {}
+    with closing(kanban_store().open_board(Path(path).resolve(), read_only=True)) as board:
+        return board.worker_result(params['task_id'], params['run_id'], params['claim_lock'])
 
 
 def worker_exit_code(path, params):

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db_workspace as kbw
+from persistence.sqlite.kanban import kanban_db_workspace as kbw
 
 
 def _nfd(text: str) -> str:

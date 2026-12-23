@@ -1,7 +1,7 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
-from hermes_cli.kanban_db_connect import write_txn
+from persistence.sqlite.kanban.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 
 
@@ -37,7 +37,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
 
 def record_acceptance(conn, task_id, acceptance):
     """Called under complete_task's write_txn, before its terminal UPDATE."""
-    from hermes_cli.kanban_db import _append_event
+    from persistence.sqlite.kanban.kanban_db import _append_event
     snapshot, receipt = acceptance
     if _snapshot(conn, task_id) != snapshot:
         return False

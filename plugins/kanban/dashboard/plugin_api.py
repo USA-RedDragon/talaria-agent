@@ -14,14 +14,13 @@ import importlib
 import json
 import logging
 import re
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
@@ -37,6 +36,9 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+
+if TYPE_CHECKING:
+    from persistence.kanban import KanbanBoard
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +99,7 @@ def _conn(board: Optional[str] = None):
 
 
 @contextmanager
-def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.Connection]]:
+def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], KanbanBoard]]:
     """Resolve the ``board`` query param, open a connection, close it on exit."""
     board = _resolve_board(board)
     with closing(_conn(board=board)) as conn:
@@ -111,7 +113,7 @@ def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:
         return fn()
 
 
-def _require(getter: Callable, conn: sqlite3.Connection, ident, label: str):
+def _require(getter: Callable, conn: KanbanBoard, ident, label: str):
     obj = getter(conn, ident)
     if obj is None:
         raise HTTPException(status_code=404, detail=f"{label} {ident} not found")
@@ -126,11 +128,11 @@ def _run_aux(board: Optional[str], module: str, fn: str, task_id: str, author: O
     return _with_board_pinned(board, _run)
 
 
-def _require_task(conn: sqlite3.Connection, task_id: str) -> kanban_db.Task:
+def _require_task(conn: KanbanBoard, task_id: str) -> kanban_db.Task:
     return _require(kanban_db.get_task, conn, task_id, "task")
 
 
-def _require_run(conn: sqlite3.Connection, run_id: int) -> kanban_db.Run:
+def _require_run(conn: KanbanBoard, run_id: int) -> kanban_db.Run:
     return _require(kanban_db.get_run, conn, run_id, "run")
 
 
@@ -199,43 +201,18 @@ def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
         "size": a.size, "uploaded_by": a.uploaded_by, "stored_path": a.stored_path, "created_at": a.created_at}
 
 
-def _placeholders(ids: list) -> str:
-    return ",".join(["?"] * len(ids))
-
-
-def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[str]] = None) -> dict[str, list[dict]]:
-    """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted) via three aggregate
-    queries (tasks, events, runs) — slurps the board; paginate if profiling shows a hotspot."""
+def _compute_task_diagnostics(conn: KanbanBoard, task_ids: Optional[list[str]] = None) -> dict[str, list[dict]]:
+    """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted)."""
     from hermes_cli.config import load_config
 
     if task_ids is not None and not task_ids:
         return {}
     diag_config = kd.config_from_runtime_config(load_config())
-    if task_ids is not None:
-        rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({_placeholders(task_ids)})", tuple(task_ids)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall()
-    if not rows:
-        return {}
-    row_ids = [r["id"] for r in rows]
-
-    def _rows_by_task(table: str) -> dict[str, list]:
-        by_task: dict[str, list] = {tid: [] for tid in row_ids}
-        for row in conn.execute(
-            f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(row_ids)}) ORDER BY id", tuple(row_ids)):
-            by_task.setdefault(row["task_id"], []).append(row)
-        return by_task
-
-    events_by_task = _rows_by_task("task_events")
-    runs_by_task = _rows_by_task("task_runs")
-    graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
     out: dict[str, list[dict]] = {}
-    for r in rows:
-        tid = r["id"]
-        diags = kd.compute_task_diagnostics(
-            r, events_by_task[tid], runs_by_task[tid], config=diag_config, graph=graph_by_task.get(tid))
+    for task, events, runs, graph in conn.diagnostic_inputs(task_ids):
+        diags = kd.compute_task_diagnostics(task, events, runs, config=diag_config, graph=graph)
         if diags:
-            out[tid] = [d.to_dict() for d in diags]
+            out[task['id']] = [d.to_dict() for d in diags]
     return out
 
 
@@ -264,14 +241,12 @@ def _attach_diagnostics(task_d: dict, diags: Optional[list[dict]]) -> None:
         task_d["warnings"] = _warnings_summary_from_diagnostics(diags)
 
 
-def _links_for(conn: sqlite3.Connection, task_id: str) -> dict[str, list[str]]:
+def _links_for(conn: KanbanBoard, task_id: str) -> dict[str, list[str]]:
     """Return {'parents': [...], 'children': [...]} for a task."""
-    def _ids(col: str, other: str) -> list[str]:
-        return [r[col] for r in conn.execute(f"SELECT {col} FROM task_links WHERE {other} = ? ORDER BY {col}", (task_id,))]
-    return {"parents": _ids("parent_id", "child_id"), "children": _ids("child_id", "parent_id")}
+    return {"parents": conn.parent_ids(task_id), "children": conn.child_ids(task_id)}
 
 
-def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[dict]:
+def _link_tasks(conn: KanbanBoard, links: dict[str, list[str]]) -> list[dict]:
     """One {id, title, status} row per linked task, so UIs can render titles
     instead of raw ids. Dropped/foreign rows are simply absent — callers fall
     back to the id."""
@@ -297,21 +272,9 @@ def get_board(
         tasks = kanban_db.list_tasks(
             conn, tenant=tenant, include_archived=include_archived,
             workflow_template_id=workflow_template_id, current_step_key=current_step_key)
-        # Link / comment / progress rollups are each one aggregate query rather than N per-task lookups.
-        link_counts: dict[str, dict[str, int]] = {}
-        for row in conn.execute("SELECT parent_id, child_id FROM task_links").fetchall():
-            link_counts.setdefault(row["parent_id"], {"parents": 0, "children": 0})["children"] += 1
-            link_counts.setdefault(row["child_id"], {"parents": 0, "children": 0})["parents"] += 1
-        comment_counts: dict[str, int] = {
-            r["task_id"]: r["n"] for r in conn.execute("SELECT task_id, COUNT(*) AS n FROM task_comments GROUP BY task_id")}
-        progress: dict[str, dict[str, int]] = {}  # per parent: children done / total, rendered as "N/M"
-        for row in conn.execute(
-            "SELECT l.parent_id AS pid, t.status AS cstatus FROM task_links l JOIN tasks t ON t.id = l.child_id").fetchall():
-            p = progress.setdefault(row["pid"], {"done": 0, "total": 0})
-            p["total"] += 1
-            p["done"] += row["cstatus"] == "done"
+        link_counts, comment_counts, progress = conn.board_rollups()
         diagnostics_per_task = _compute_task_diagnostics(conn, task_ids=None)
-        latest_event_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"]
+        latest_event_id = conn.event_cursor()
         columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
         if include_archived:
             columns["archived"] = []
@@ -338,7 +301,7 @@ def get_board(
         columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
 
         # Queue columns keep list_tasks' dispatch order (priority DESC, created_at ASC).
-        tenants = [r["tenant"] for r in conn.execute("SELECT DISTINCT tenant FROM tasks WHERE tenant IS NOT NULL ORDER BY tenant")]
+        tenants = conn.tenants()
         # List of known assignees for the lane-by-profile sub-grouping.
         # Uses kanban_db.known_assignees so the lane set unions profiles
         # currently holding non-archived tasks with profiles configured on
@@ -583,7 +546,7 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
         return kanban_db.unblock_task(conn, task_id)
     if current is not None and current.status == "review":
         return kanban_db.reopen_review_task(conn, task_id)
-    return _set_status_direct(conn, task_id, s)
+    return conn.move_task_status(task_id, s)
 
 
 # Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
@@ -666,26 +629,10 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 
 
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
-    """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
-    (field names only — values never leave the DB via this payload)."""
-    with kanban_db.write_txn(conn):
-        sets, vals = [], []
-        if payload.title is not None:
-            if not payload.title.strip():
-                raise HTTPException(status_code=400, detail="title cannot be empty")
-            sets.append("title = ?")
-            vals.append(payload.title.strip())
-        if payload.body is not None:
-            sets.append("body = ?")
-            vals.append(payload.body)
-        vals.append(task_id)
-        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        conn.execute(
-            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
-            (task_id, int(time.time())))
-    kanban_db.notify_task_updated(
-        conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
-
+    title = payload.title.strip() if payload.title is not None else None
+    if title == "":
+        raise HTTPException(status_code=400, detail="title cannot be empty")
+    conn.edit_task_text(task_id, title=title, body=payload.body, board=board)
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
@@ -722,72 +669,14 @@ def delete_task(task_id: str, board: Optional[str] = Query(None)):
         return {"deleted": True, "task_id": task_id}
 
 
-def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
+def _parents_blocking_ready(conn: KanbanBoard, task_id: str) -> list:
     """Parent rows (id, title, status) not ``done`` that block promotion to ``ready``.
 
     Used to enrich the 409 response from :func:`update_task` so the dashboard can show an actionable toast
     (#26744) instead of a silent no-op. Returns ``[]`` when nothing blocks the transition (e.g. no parents,
     or all parents already done).
     """
-    rows = conn.execute(
-        "SELECT t.id, t.title, t.status FROM tasks t "
-        "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ? AND t.status != 'done'",
-        (task_id,)).fetchall()
-    return [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows]
-
-
-def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
-    """Direct status write for drag-drop moves without a structured verb (todo<->ready,
-    running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
-    so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
-    terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
-    effective_status = new_status
-    with kanban_db.write_txn(conn):
-        prev = conn.execute(
-            "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
-            (task_id,)).fetchone()
-        if prev is None:
-            return False
-        if prev["status"] == "running" and new_status == "ready":
-            resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
-            if resume_status == "review":
-                effective_status = "review" if kanban_db._parents_satisfied(conn, task_id) else "todo"
-        # Never promote to 'ready' unless all parents are done/archived — otherwise the
-        # dispatcher spawns a child whose upstream work hasn't completed.
-        if effective_status == "ready" and not kanban_db._parents_satisfied(conn, task_id):
-            return False
-        was_running = prev["status"] == "running"
-        reopening_satisfied_parent = prev["status"] in {"done", "archived"} and effective_status not in {"done", "archived"}
-        cur = conn.execute(
-            "UPDATE tasks SET status = ?, "
-            "  claim_lock = CASE WHEN ? = 'running' THEN claim_lock ELSE NULL END, "
-            "  claim_expires = CASE WHEN ? = 'running' THEN claim_expires ELSE NULL END, "
-            "  worker_pid = CASE WHEN ? = 'running' THEN worker_pid ELSE NULL END "
-            "WHERE id = ?",
-            (effective_status,) * 4 + (task_id,))
-        if cur.rowcount != 1:
-            return False
-        run_id = None
-        if was_running and effective_status != "running" and prev["current_run_id"]:
-            run_id = kanban_db._end_run(
-                conn, task_id, outcome="reclaimed", status="reclaimed",
-                summary=f"status changed to {effective_status} (dashboard/direct)")
-            terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
-        conn.execute(
-            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
-        if reopening_satisfied_parent:
-            # Domain-layer invalidation composes via a savepoint inside our txn and hands
-            # back worker terminations to perform post-commit.
-            result = kanban_db.invalidate_descendants_for_parent_reopen(conn, task_id, author="dashboard")
-            terminations.extend(result["terminations"])
-    for pid, claim_lock, started_at in terminations:
-        kanban_db._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
-    # Re-opening something may have made children stale.
-    if effective_status in {"done", "ready", "review"}:
-        kanban_db.recompute_ready(conn)
-    return True
+    return conn.parents_blocking_ready(task_id)
 
 
 # --- Comments / links -------------------------------------------------------
@@ -893,8 +782,7 @@ def list_diagnostics(
         if not diags_by_task:
             return {"diagnostics": [], "count": 0}
         ids = list(diags_by_task.keys())
-        rows = {r["id"]: r for r in conn.execute(
-            f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({_placeholders(ids)})", tuple(ids)).fetchall()}
+        rows = conn.task_labels(ids)
         out = []
         for tid, dl in diags_by_task.items():
             r = rows.get(tid) or {"title": None, "status": None, "assignee": None}
@@ -920,14 +808,7 @@ def list_active_workers(board: Optional[str] = _BOARD_Q):
     """Every running worker: an open ``task_runs`` row with a ``worker_pid`` whose
     task is ``running``. Returns ``{workers, count, checked_at}``."""
     with _board_conn(board) as (board, conn):
-        rows = conn.execute(
-            "SELECT r.id AS run_id, r.task_id, t.title AS task_title, t.status AS task_status, "
-            "t.assignee AS task_assignee, r.profile, r.worker_pid, r.started_at, r.claim_lock, "
-            "r.claim_expires, r.last_heartbeat_at, r.max_runtime_seconds "
-            "FROM task_runs r JOIN tasks t ON t.id = r.task_id "
-            "WHERE r.ended_at IS NULL AND r.worker_pid IS NOT NULL AND t.status = 'running' "
-            "ORDER BY r.started_at ASC").fetchall()
-        workers = [dict(row) for row in rows]
+        workers = conn.active_workers()
         return {"workers": workers, "count": len(workers), "checked_at": int(time.time())}
 
 
@@ -1370,8 +1251,7 @@ def _board_counts(slug: str) -> dict[str, int]:
         if not kanban_db.kanban_db_path(board=slug).exists():
             return {}
         with closing(kbc.connect(board=slug)) as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-            return {r["status"]: int(r["n"]) for r in rows}
+            return conn.status_counts()
     except Exception:
         return {}
 
@@ -1736,44 +1616,28 @@ def _ws_board_live(normed: Optional[str]) -> Optional[str]:
 
 
 class _EventTail:
-    """Per-socket ``task_events`` tailer. One SQLite connection, used/closed only on a
-    dedicated single-thread executor (connections are thread-affine); reusing it avoids
-    churning WAL/SHM sidecars while an idle dashboard polls."""
+    """Reuse a per-socket board handle on a dedicated executor thread."""
 
     def __init__(self, board: Optional[str]) -> None:
         self._board = board
-        self._conn: Optional[sqlite3.Connection] = None
+        self._handle: Optional[KanbanBoard] = None
         self._executor: Optional[ThreadPoolExecutor] = None
 
+    def _open(self) -> KanbanBoard:
+        if self._handle is None:
+            self._handle = kbc.connect(board=self._board)
+        return self._handle
+
     def _latest(self) -> int:
-        """The board's current tail: the cursor a client without one starts from."""
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()
-        ).fetchall()
-        return int(rows[0]["m"]) if rows else 0
+        return self._open().event_cursor()
 
     def _fetch(self, cursor: int) -> tuple[int, list[dict]]:
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT id, task_id, run_id, kind, payload, created_at "
-            "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
-            (cursor,)).fetchall()
-        out: list[dict] = []
-        for r in rows:
-            try:
-                payload = json.loads(r["payload"]) if r["payload"] else None
-            except Exception:
-                payload = None
-            out.append({**dict(r), "payload": payload})
-        return (rows[-1]["id"] if rows else cursor), out
+        return self._open().events_after(cursor)
 
     def _close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
 
     def _run(self, fn, *args):
         if self._executor is None:

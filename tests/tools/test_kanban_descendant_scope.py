@@ -6,8 +6,8 @@ import shlex
 import subprocess
 import sys
 
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban.kanban_db_connect import connect
 from tools import kanban_tools
 from tools.environments.local import LocalEnvironment
 

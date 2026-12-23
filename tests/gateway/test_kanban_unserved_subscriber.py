@@ -12,7 +12,7 @@ import pytest
 from gateway import kanban_watchers_notifier as notifier
 from gateway.config import Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification
-from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_connect as kbc
 from tests.gateway.test_kanban_routed_transport import RecordingAdapter, collect, completion, setup_runner
 
 

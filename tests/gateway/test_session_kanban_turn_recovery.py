@@ -4,8 +4,8 @@ import os
 
 from agent import kanban_turn_recovery as rec
 from gateway import session_kanban
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect_closing
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban.kanban_db_connect import connect_closing
 
 FAILED = {"failed": True, "failure_retryable": True, "failure_reason": "timeout",
           "error": "stream died", "messages": [{"role": "user", "content": "first"}]}

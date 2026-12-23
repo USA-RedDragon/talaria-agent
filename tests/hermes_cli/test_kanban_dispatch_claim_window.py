@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_default_assignee as kbda
-from hermes_cli import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_default_assignee as kbda
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
 
 @pytest.fixture

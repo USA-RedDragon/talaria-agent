@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from persistence.sqlite.kanban import kanban_db as kb
+from persistence.sqlite.kanban import kanban_db_connect as kbc
+from persistence.sqlite.kanban import kanban_db_dispatch as kbd
 
 
 @pytest.fixture
@@ -128,7 +128,7 @@ def test_present_blank_or_null_allowlist_skips_all_cards(
     (kanban_home / "config.yaml").write_text(
         f"kanban:\n  dispatch_profiles:{rendered}\n", encoding="utf-8",
     )
-    with kbc.connect() as conn, caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+    with kbc.connect() as conn, caplog.at_level("WARNING", logger="persistence.sqlite.kanban.kanban_db"):
         tid = kb.create_task(conn, title="foreign card", assignee="default")
         res = kbd.dispatch_once(conn, dry_run=True)
     assert res.spawned == []
@@ -171,7 +171,7 @@ def test_non_mapping_config_root_does_not_widen_claims(
     (kanban_home / "config.yaml").write_text(root, encoding="utf-8")
     if warm:
         {"effective": load_user_config_effective, "raw": read_raw_config}[warm]()
-    with kbc.connect() as conn, caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+    with kbc.connect() as conn, caplog.at_level("WARNING", logger="persistence.sqlite.kanban.kanban_db"):
         tid = kb.create_task(conn, title="foreign card", assignee="default")
         assert kbd.has_spawnable_ready(conn) is False
         res = kbd.dispatch_once(conn, dry_run=True)
@@ -193,7 +193,7 @@ def test_non_mapping_kanban_section_skips_all_cards(
     not absent: it must fail closed like an unreadable config (#113620) instead of
     widening this home's claim scope to every existing profile (#147532)."""
     (kanban_home / "config.yaml").write_text(section, encoding="utf-8")
-    with kbc.connect() as conn, caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+    with kbc.connect() as conn, caplog.at_level("WARNING", logger="persistence.sqlite.kanban.kanban_db"):
         tid = kb.create_task(conn, title="foreign card", assignee="default")
         assert kbd.has_spawnable_ready(conn) is False
         res = kbd.dispatch_once(conn, dry_run=True)

@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -238,50 +237,14 @@ def worker_claim_is_live(
             "— no exact authority to re-prove, not retrying in place"
         )
         return False
+    from contextlib import closing
+    from persistence_assembly import kanban_store
+
     now = _now()
     try:
-        conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
-        try:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, worker_pid, current_run_id, claim_lock, claim_expires "
-                "FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            if (row["status"] or "") != "running":
-                return False
-            worker_pid = row["worker_pid"]
-            if verify_pid and worker_pid is not None and int(worker_pid) != os.getpid():
-                return False
-            # A running task with no run pointer is not proof of a live run: the
-            # dispatcher writes it on claim and clears it on release/end.
-            current_run_id = row["current_run_id"]
-            if current_run_id is None:
-                return False
-            if str(current_run_id) != run_id_env:
-                return False
-            if (row["claim_lock"] or "") != lock_env:
-                return False
-            if row["claim_expires"] is None or int(row["claim_expires"]) < now:
-                return False
-            run = conn.execute(
-                "SELECT ended_at, worker_pid, claim_expires FROM task_runs WHERE id = ?",
-                (int(current_run_id),),
-            ).fetchone()
-            if run is None:
-                return False
-            if run["ended_at"] is not None:
-                return False
-            run_pid = run["worker_pid"]
-            if verify_pid and run_pid is not None and int(run_pid) != os.getpid():
-                return False
-            if run["claim_expires"] is None or int(run["claim_expires"]) < now:
-                return False
-            return True
-        finally:
-            conn.close()
+        with closing(kanban_store().open_board(Path(db_path), read_only=True)) as board:
+            return board.claim_is_live(task_id, run_id_env, lock_env,
+                                       now=now, expected_pid=os.getpid() if verify_pid else None)
     except Exception:
         logger.warning("kanban claim check failed — not retrying in place", exc_info=True)
         return False
