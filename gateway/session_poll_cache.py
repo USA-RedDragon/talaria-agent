@@ -18,18 +18,32 @@ class PollCache:
             if entry is None or entry[0] != generation:
                 return None
             self.entries.move_to_end(key)
-        return json.loads(entry[1])
+        result = json.loads(entry[1])
+        if entry[2] is not None:
+            from tui_gateway.transport import EncodedFrame
+            result = EncodedFrame(result)
+            result.text = entry[2]
+        return result
 
     def put(self, key, generation, result):
         encoded = json.dumps(result, ensure_ascii=False)
+        clean = None
+        if key[0] in ('transcript', 'stored'):
+            from agent.message_sanitization import _sanitize_surrogates
+            from tui_gateway.frame_encode import CleanText
+            sanitized = _sanitize_surrogates(encoded)
+            clean = CleanText(sanitized)
+            if sanitized is encoded:
+                encoded = clean
+        size = sys.getsizeof(encoded) + (sys.getsizeof(clean) if clean is not encoded else 0)
         with self.lock:
             if old := self.entries.pop(key, None):
-                self.size -= sys.getsizeof(old[1])
-            self.entries[key] = generation, encoded
-            self.size += sys.getsizeof(encoded)
+                self.size -= old[3]
+            self.entries[key] = generation, encoded, clean, size
+            self.size += size
             while len(self.entries) > 128 or self.size > 64 * 1024 * 1024:
-                _, (_, removed) = self.entries.popitem(last=False)
-                self.size -= sys.getsizeof(removed)
+                _, removed = self.entries.popitem(last=False)
+                self.size -= removed[3]
 
 
 def cache_for(authority):

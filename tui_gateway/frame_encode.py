@@ -48,7 +48,7 @@ async def encode_sliced(obj, *, slice_s: float = SLICE_S, clean: bool = False) -
         text = json.dumps(value, ensure_ascii=False)
         if inner:  # a list's children without its brackets
             text = text[1:-1]
-        pieces.append(_sanitize_surrogates(text) if clean else text)
+        pieces.append(_sanitize_surrogates(text) if clean and not text.isascii() else text)
         if comma:
             pieces[-1] = ', ' + pieces[-1]
 
@@ -103,8 +103,13 @@ async def encode_sliced(obj, *, slice_s: float = SLICE_S, clean: bool = False) -
 async def encode_frame_sliced(obj, peer: str, log) -> CleanText:
     """``serialize_frame`` of a big frame with the loop kept free, lone surrogates replaced. A frame
     ``json.dumps`` refuses becomes the JSON-RPC error frame, as there."""
-    from tui_gateway.transport import serialize_frame
+    from tui_gateway.transport import EncodedFrame, serialize_frame
     try:
+        if (type(obj) is dict and tuple(obj) == ('jsonrpc', 'id', 'result') and obj['jsonrpc'] == '2.0'
+                and type(obj['result']) is EncodedFrame and type(obj['result'].text) is CleanText):
+            rid = json.dumps(obj['id'], ensure_ascii=False)
+            return CleanText('{"jsonrpc": "2.0", "id": ' + _sanitize_surrogates(rid)
+                             + ', "result": ' + obj['result'].text + '}')
         return CleanText(await encode_sliced(obj, clean=True))
     except (TypeError, ValueError):
         return CleanText(_sanitize_surrogates(serialize_frame(obj, peer, log)))  # logs it, answers the error frame

@@ -208,3 +208,29 @@ def test_the_gateway_listener_runs_the_protocol_that_deflates_off_the_loop() -> 
     assert config.ws == 'tui_gateway.ws_offloop:OffLoopDeflateProtocol'
     config.load()
     assert config.ws_protocol_class.__name__ == 'OffLoopDeflateProtocol'
+
+
+@pytest.mark.asyncio
+async def test_cached_result_reuses_clean_json_but_never_the_request_id(monkeypatch):
+    from gateway.session_poll_cache import PollCache
+    from tui_gateway import frame_encode
+
+    cache = PollCache()
+    page = {'rows': [{'text': 'snow ☃ and a broken surrogate \ud83d'}] * 300}
+    cache.put(('transcript', 'a'), 1, page)
+    calls = []
+    original = frame_encode._sanitize_surrogates
+
+    def counted(text):
+        calls.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(frame_encode, '_sanitize_surrogates', counted)
+    for rid in (12, 'request ☃', 'bad \ud83d'):
+        result = cache.get(('transcript', 'a'), 1)
+        frame = {'jsonrpc': '2.0', 'id': rid, 'result': result}
+        text = await frame_encode.encode_frame_sliced(frame, 'peer', None)
+        assert text == original(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': page}, ensure_ascii=False))
+        assert isinstance(text, frame_encode.CleanText)
+        assert await frame_encode.encode_sliced(frame) == json.dumps(frame, ensure_ascii=False)
+    assert max(calls, default=0) < 100
