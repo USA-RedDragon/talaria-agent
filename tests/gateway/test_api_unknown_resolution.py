@@ -284,7 +284,7 @@ async def test_http_poll_reports_unknown_head_as_non_terminal_until_resolved(
     unknown (not finished), reads admission_id/execution_generation from that body and
     resolves it. ``interrupted`` is in TERMINAL_STATUSES and documented as terminal, so a
     poller cannot tell a paused head from a finished run if the projection reuses it."""
-    from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+    from persistence.gateway.api_runs import TERMINAL_STATUSES
 
     client, adapters, store, owner, unknown, _follower, executed, tasks = (
         await _restarted_api_runs(tmp_path, monkeypatch)

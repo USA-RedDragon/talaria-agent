@@ -12,9 +12,41 @@ import threading
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from persistence.core.errors import PermanentStoreError
 
 _API_KEY = 'test-key'
 _AUTH = {'Authorization': 'Bearer ' + _API_KEY}
+
+
+@pytest.mark.asyncio
+async def test_get_response_can_read_from_an_injected_repository():
+    from contextlib import contextmanager
+
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter
+
+    class Repository:
+        @contextmanager
+        def serialized(self):
+            yield
+
+        def get(self, response_id):
+            return {'response': {'id': response_id, 'status': 'completed', 'output': []}}
+
+        def close(self):
+            pass
+
+    config = PlatformConfig(enabled=True, extra={'key': _API_KEY})
+    adapter = APIServerAdapter(config, response_repository_factory=lambda **_: Repository())
+    app = web.Application()
+    app.router.add_get('/v1/responses/{response_id}', adapter._handle_get_response)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            fetched = await client.get('/v1/responses/resp_injected', headers=_AUTH)
+            assert fetched.status == 200
+            assert await fetched.json() == {'id': 'resp_injected', 'status': 'completed', 'output': []}
+    finally:
+        await adapter.disconnect()
 
 
 @pytest.mark.asyncio
@@ -91,7 +123,7 @@ async def test_store_false_keeps_no_snapshot_and_no_conversation_pointer(api, ow
 
 
 @pytest.mark.asyncio
-async def test_keyed_admission_and_retry_never_take_the_store_lock_on_the_loop(api, owner):
+async def test_keyed_admission_and_retry_never_take_the_store_lock_on_the_loop(api, owner, monkeypatch):
     """The store lock is held by workers for a whole persistence unit; a loop-side wait on it
     freezes every other session for as long as that write takes."""
     from gateway.session_results import execution_result
@@ -102,21 +134,15 @@ async def test_keyed_admission_and_retry_never_take_the_store_lock_on_the_loop(a
 
     owner.runner._handle_message = handle
     api._api_key = _API_KEY
-    store = api._current_response_store()
+    repository = api._current_response_store()._repository
     lock_threads = []
+    serialized = repository.serialized
 
-    class _SpyLock:
-        def __init__(self, inner):
-            self._inner = inner
+    def _serialized():
+        lock_threads.append(threading.get_ident())
+        return serialized()
 
-        def __enter__(self):
-            lock_threads.append(threading.get_ident())
-            return self._inner.__enter__()
-
-        def __exit__(self, *exc):
-            return self._inner.__exit__(*exc)
-
-    store._lock = _SpyLock(store._lock)
+    monkeypatch.setattr(repository, 'serialized', _serialized)
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
     async with TestClient(TestServer(app)) as client:
@@ -151,5 +177,5 @@ async def test_disconnect_never_waits_on_a_worker_held_store_lock_on_the_loop(ap
         release.set()
         await worker
         await teardown
-    with pytest.raises(Exception):
-        store._conn.execute('SELECT 1')  # the connection was still closed
+    with pytest.raises(PermanentStoreError, match='closed database'):
+        len(store)

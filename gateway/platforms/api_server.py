@@ -24,7 +24,7 @@ import time
 import uuid
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
@@ -120,7 +120,7 @@ from gateway.platforms.api_server_bot_chat import reset_local_title_owner
 from gateway.platforms.base import (
     MEDIA_TAG_CLEANUP_RE, BasePlatformAdapter, SendResult, _terminal_sentinel_start, is_network_accessible,
     validate_media_delivery_path)
-from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 from gateway.platforms.api_server_response_store import ResponseStore
 from agent.i18n import t
 from agent.redact import redact_sensitive_text
@@ -132,6 +132,9 @@ from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_se
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
 from persistence import RetiredSessionError, SessionWriteGuarded
+from persistence_assembly import open_api_response_repository
+from persistence.gateway.api_responses import ResponseRepositoryFactory
+from persistence.gateway.api_runs import RunIdempotencyRepository
 from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
@@ -1070,7 +1073,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     _handle_chat_completions = _admit_api_agent_request(OpenAICompatRoutesMixin._handle_chat_completions)
     _handle_responses = _admit_api_agent_request(OpenAICompatRoutesMixin._handle_responses)
 
-    def __init__(self, config: PlatformConfig):
+    def __init__(self, config: PlatformConfig, *,
+                 response_repository_factory: ResponseRepositoryFactory = open_api_response_repository,
+                 run_repository_factory: Callable[[], RunIdempotencyRepository] = open_run_idempotency_store):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
         self._host, self._port = listen_address(extra)
@@ -1099,11 +1104,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         from hermes_constants import get_hermes_home
-        self._response_store = ResponseStore()  # this home's; a /p/<profile>/ route gets its own
+        self._response_repository_factory = response_repository_factory
+        self._response_store = ResponseStore(repository_factory=self._response_repository_factory)
         self._response_store_home = str(get_hermes_home())
         self._response_stores: dict[str, ResponseStore] = {}
         self._response_store_lock = threading.Lock()
-        _api_runs._initialize_run_state(self, store_factory=RunIdempotencyStore)
+        _api_runs._initialize_run_state(self, store_factory=run_repository_factory)
         self._session_db: Optional[Any] = None  # explicit override (tests/manual wiring)
         self._home_stores: dict[str, Any] = {}  # per-profile-home storage interface handle cache
         self._session_db_cache_lock = threading.Lock()
@@ -1703,7 +1709,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         with self._response_store_lock:
             store = self._response_stores.get(str(home))
             if store is None:
-                store = self._response_stores[str(home)] = ResponseStore(db_path=str(home / "response_store.db"))
+                store = self._response_stores[str(home)] = ResponseStore(
+                    db_path=str(home / "response_store.db"), repository_factory=self._response_repository_factory)
             return store
 
     # -- Session DB -------------------------------------------------------------------
@@ -2373,7 +2380,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         features = {
             "chat_completions": True, "chat_completions_streaming": True,
             "responses_api": True, "responses_streaming": True, "run_submission": True,
-            "runs_idempotency": _api_runs._idempotency_capabilities(self, store_type=RunIdempotencyStore),
+            "runs_idempotency": _api_runs._idempotency_capabilities(self),
             **_STATIC_FEATURE_FLAGS,
             "run_unknown_resolution": getattr(runner, "session_authority", None) is not None,
             "cors": bool(self._cors_origins)}

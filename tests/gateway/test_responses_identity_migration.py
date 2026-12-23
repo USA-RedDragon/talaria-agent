@@ -2,29 +2,26 @@
 import asyncio
 
 import pytest
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from tests.gateway.response_store_fixtures import reopen_response_store, response_db
 from tests.gateway.test_responses_identity_retention import _app
 
 
-def _to_pre_settlement_schema(store):
+def _to_pre_settlement_schema(api):
     """The on-disk layout an older release left behind: no settlement columns, and the
     replay records of finished requests already evicted by its body LRU."""
-    conn = store._conn
-    conn.execute('DROP INDEX response_keys_settled')
-    conn.execute('DROP INDEX response_keys_response')
-    conn.execute('ALTER TABLE response_keys DROP COLUMN settled_at')
-    conn.execute('ALTER TABLE response_keys DROP COLUMN response_id')
-    conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
-    conn.commit()
+    with response_db(api) as conn:
+        conn.execute('DROP INDEX response_keys_settled')
+        conn.execute('DROP INDEX response_keys_response')
+        conn.execute('ALTER TABLE response_keys DROP COLUMN settled_at')
+        conn.execute('ALTER TABLE response_keys DROP COLUMN response_id')
+        conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
 
 
 @pytest.mark.asyncio
 async def test_migrated_terminal_identities_age_out_but_a_live_one_is_kept(api, owner):
-    from gateway.platforms.api_server_response_store import ResponseStore
     calls, gate = [], (asyncio.Event(), asyncio.Event())
-    path = api._response_store._db_path
     async with TestClient(TestServer(_app(api, owner, calls, gate))) as client:
         for index in range(12):
             response = await client.post('/v1/responses', json={'input': f'old {index}'},
@@ -34,16 +31,15 @@ async def test_migrated_terminal_identities_age_out_but_a_live_one_is_kept(api, 
                                                headers={'Idempotency-Key': 'live'}))
         try:
             await asyncio.wait_for(gate[0].wait(), 10)
-            _to_pre_settlement_schema(api._response_store)
-            api._response_store.close()
+            _to_pre_settlement_schema(api)
             # The upgraded release reopens the same file with a small identity bound.
-            api._response_store = ResponseStore(db_path=path, max_size=1, max_identities=3)
+            reopen_response_store(api, max_size=1, max_identities=3)
             for index in range(5):
                 response = await client.post('/v1/responses', json={'input': f'new {index}'},
                                              headers={'Idempotency-Key': f'new-{index}'})
                 assert response.status == 200
-            keys = sorted(row[0].rsplit(':', 1)[1] for row in
-                          api._response_store._conn.execute('SELECT request_key FROM response_keys'))
+            with response_db(api) as conn:
+                keys = sorted(row[0].rsplit(':', 1)[1] for row in conn.execute('SELECT request_key FROM response_keys'))
             # Migrated finished identities age out first; the request still running keeps its identity.
             assert keys == ['live', 'new-2', 'new-3', 'new-4'], keys
         finally:

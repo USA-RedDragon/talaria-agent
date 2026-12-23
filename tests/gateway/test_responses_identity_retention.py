@@ -5,11 +5,14 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from tests.gateway.response_store_fixtures import reopen_response_store, response_db
+
 COMPACT = ('response_keys', 'response_admissions', 'response_output_order')
 
 
-def _compact_rows(store):
-    return [store._conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in COMPACT]
+def _compact_rows(api):
+    with response_db(api) as conn:
+        return [conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in COMPACT]
 
 
 def _app(api, owner, calls, gate=None):
@@ -31,8 +34,7 @@ def _app(api, owner, calls, gate=None):
 @pytest.mark.asyncio
 async def test_unique_keys_and_deletion_keep_compact_identity_bounded(api, owner):
     calls = []
-    store = api._current_response_store()
-    store._max_size, store._max_identities = 1, 3
+    store = reopen_response_store(api, max_size=1, max_identities=3)
     async with TestClient(TestServer(_app(api, owner, calls))) as client:
         originals = []
         for index in range(6):
@@ -42,7 +44,7 @@ async def test_unique_keys_and_deletion_keep_compact_identity_bounded(api, owner
             originals.append(await response.json())
         # Steady unique traffic: one body, and the compact identity stays at its documented bound.
         assert len(store) == 1
-        assert _compact_rows(store) == [3, 3, 3]
+        assert _compact_rows(api) == [3, 3, 3]
         # Inside the window an exact retry still replays after its body was evicted.
         retry = await client.post('/v1/responses', json={'input': 'turn 5'},
                                   headers={'Idempotency-Key': 'unique-5'})
@@ -55,7 +57,7 @@ async def test_unique_keys_and_deletion_keep_compact_identity_bounded(api, owner
         # Public deletion retires the identity in every compact table.
         for value in originals[3:]:
             assert (await client.delete('/v1/responses/' + value['id'])).status == 200
-        assert _compact_rows(store) == [0, 0, 0]
+        assert _compact_rows(api) == [0, 0, 0]
         deleted = await client.post('/v1/responses', json={'input': 'turn 5'},
                                     headers={'Idempotency-Key': 'unique-5'})
         assert deleted.status == 409
@@ -65,8 +67,7 @@ async def test_unique_keys_and_deletion_keep_compact_identity_bounded(api, owner
 @pytest.mark.asyncio
 async def test_pending_identity_survives_identity_pressure(api, owner):
     calls, gate = [], (asyncio.Event(), asyncio.Event())
-    store = api._current_response_store()
-    store._max_size, store._max_identities = 1, 1
+    reopen_response_store(api, max_size=1, max_identities=1)
     slow_headers = {'Idempotency-Key': 'pending-slow'}
     async with TestClient(TestServer(_app(api, owner, calls, gate))) as client:
         slow = asyncio.create_task(client.post('/v1/responses', json={'input': 'slow'}, headers=slow_headers))
@@ -77,7 +78,8 @@ async def test_pending_identity_survives_identity_pressure(api, owner):
                                              headers={'Idempotency-Key': f'fast-{index}'})
                 assert response.status == 200
             # Settled identities aged out around it; the running admission's identity did not.
-            keys = sorted(row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys'))
+            with response_db(api) as conn:
+                keys = sorted(row[0].rsplit(':', 1)[1] for row in conn.execute('SELECT request_key FROM response_keys'))
             assert keys == ['fast-2', 'pending-slow']
         finally:
             gate[1].set()

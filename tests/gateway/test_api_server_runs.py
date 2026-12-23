@@ -1523,10 +1523,10 @@ class TestRunsProviderAuthFailure:
 
 
 def _use_idempotency_db(adapter, path):
-    from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+    from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 
     adapter._run_idempotency_store.close()
-    adapter._run_idempotency_store = RunIdempotencyStore(str(path))
+    adapter._run_idempotency_store = open_run_idempotency_store(str(path))
 
 
 class TestRunIdempotency:
@@ -1678,11 +1678,11 @@ class TestRunIdempotency:
         assert calls == 1
 
     def test_restart_durability_and_terminal_semantics(self, tmp_path):
-        from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+        from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 
         path = tmp_path / "idem.db"
         for terminal in ("completed", "failed", "cancelled"):
-            first = RunIdempotencyStore(str(path))
+            first = open_run_idempotency_store(str(path))
             run_id = f"run_{terminal}"
             assert (
                 first.reserve(
@@ -1695,7 +1695,7 @@ class TestRunIdempotency:
                 == "created"
             )
             first.close()
-            restarted = RunIdempotencyStore(str(path))
+            restarted = open_run_idempotency_store(str(path))
             outcome, record = restarted.reserve(
                 "tenant", terminal, "fp", "run_new", {"status": "queued"}
             )
@@ -1705,9 +1705,9 @@ class TestRunIdempotency:
             restarted.close()
 
     def test_tenant_isolation_and_retention(self, tmp_path):
-        from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+        from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 
-        store = RunIdempotencyStore(str(tmp_path / "idem.db"))
+        store = open_run_idempotency_store(str(tmp_path / "idem.db"))
         assert (
             store.reserve("tenant-a", "key", "fp-a", "run_a", {"status": "queued"})[0]
             == "created"
@@ -1721,9 +1721,10 @@ class TestRunIdempotency:
     def test_retention_never_releases_an_active_idempotency_reservation(
         self, tmp_path
     ):
-        from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+        from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
+        from persistence.gateway.api_runs import RETENTION_SECONDS
 
-        store = RunIdempotencyStore(str(tmp_path / "idem.db"))
+        store = open_run_idempotency_store(str(tmp_path / "idem.db"))
         with patch("gateway.platforms.api_server.time.time", return_value=100):
             assert store.reserve(
                 "tenant",
@@ -1740,7 +1741,7 @@ class TestRunIdempotency:
                 {"status": "completed"},
             )[0] == "created"
 
-        after_retention = 100 + RunIdempotencyStore.RETENTION_SECONDS + 1
+        after_retention = 100 + RETENTION_SECONDS + 1
         with patch(
             "gateway.platforms.api_server.time.time", return_value=after_retention
         ):
@@ -1760,11 +1761,14 @@ class TestRunIdempotency:
     def test_room_terminal_receipt_survives_offline_home_until_grant_horizon(
         self, tmp_path, monkeypatch
     ):
-        from gateway.platforms import api_server_run_idempotency as idempotency
+        import time
+
+        from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
+        from persistence.gateway.api_runs import RETENTION_SECONDS
 
         now = [100.0]
-        monkeypatch.setattr(idempotency.time, "time", lambda: now[0])
-        store = idempotency.RunIdempotencyStore(str(tmp_path / "idem.db"))
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        store = open_run_idempotency_store(str(tmp_path / "idem.db"))
         horizon = now[0] + 30 * 24 * 60 * 60
         assert store.reserve(
             "room-scope",
@@ -1775,7 +1779,7 @@ class TestRunIdempotency:
             retention_until=horizon,
         )[0] == "created"
 
-        now[0] += idempotency.RunIdempotencyStore.RETENTION_SECONDS + 1
+        now[0] += RETENTION_SECONDS + 1
         store.reserve(
             "other-scope",
             "other-key",
@@ -1939,13 +1943,13 @@ class TestRunIdempotency:
     async def test_dead_owner_nonterminal_status_becomes_interrupted(
         self, tmp_path
     ):
-        from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+        from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 
         path = tmp_path / "idem.db"
         scope = hashlib.sha256(
             b"default\0unauthenticated-test-listener"
         ).hexdigest()
-        store = RunIdempotencyStore(str(path))
+        store = open_run_idempotency_store(str(path))
         store.reserve(
             scope,
             "stale-run",

@@ -56,7 +56,7 @@ async def test_pending_retry_pins_named_conversation_target(api, owner):
 @pytest.mark.asyncio
 async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, owner):
     from gateway.session_contract import SessionRef
-    from gateway.platforms.api_server_response_store import ResponseStore
+    from tests.gateway.response_store_fixtures import reopen_response_store, response_db
     started, release = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -84,12 +84,9 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
             owner._pause(SessionRef(owner.profile_id, row['target_session_id']), 'unknown_execution')
             assert (await first).status == 409
             # Crash after the ledger commit but before its response-store pointer was saved.
-            store = api._current_response_store()
-            store._conn.execute('DELETE FROM response_admissions')
-            store._conn.commit()
-            path = store._db_path
-            store.close()
-            api._response_store = ResponseStore(db_path=path)
+            with response_db(api) as conn:
+                conn.execute('DELETE FROM response_admissions')
+            reopen_response_store(api)
             api._response_store.put('different', {'session_id': 'different-target', 'conversation_history': []})
             api._response_store.set_conversation('shared', 'different')
             retry = await client.post('/v1/responses', json=body, headers=headers)
@@ -98,7 +95,8 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
             assert calls == ['uncertain']
             with raw_holder(owner.persistence)._read_ctx() as conn:
                 assert conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 1
-            assert api._response_store._conn.execute('SELECT admission_id FROM response_admissions').fetchone()[0] == row['admission_id']
+            with response_db(api) as conn:
+                assert conn.execute('SELECT admission_id FROM response_admissions').fetchone()[0] == row['admission_id']
         finally:
             release.set()
             await asyncio.gather(first, return_exceptions=True)
@@ -106,6 +104,8 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
 
 @pytest.mark.asyncio
 async def test_validation_refusal_does_not_reserve_retry_key(api, owner):
+    from tests.gateway.response_store_fixtures import response_db
+
     calls = []
     async def handle(event):
         from gateway.session_results import execution_result
@@ -119,7 +119,8 @@ async def test_validation_refusal_does_not_reserve_retry_key(api, owner):
     async with TestClient(TestServer(app)) as client:
         refused = await client.post('/v1/responses', json={'input': 42}, headers=headers)
         assert refused.status == 400
-        assert api._current_response_store()._conn.execute('SELECT COUNT(*) FROM response_keys').fetchone()[0] == 0
+        with response_db(api) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM response_keys').fetchone()[0] == 0
         accepted = await client.post('/v1/responses', json={'input': 'valid'}, headers=headers)
         assert accepted.status == 200
     assert calls == ['valid']

@@ -7,7 +7,7 @@ import pytest
 
 from gateway import hosted_room_driver as driver
 from gateway.hosted_room_peer import MAX_STATUS_GRANT_TTL_SECONDS, room_grant_hard_expiry
-from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 from tests.gateway.test_session_group_peer_discard import (
     _never_admitted_deferred_turn, gateway as gateway_fixture, linked_peer as linked_peer_fixture,
 )
@@ -37,7 +37,7 @@ async def test_closed_key_blocks_delayed_admission_under_older_longer_grant(
     assert driver.get_task(db, identity, placement='profile')['status'] == 'cancelled'
     # Restart the member's store; the original admission has still not arrived.
     gateway.adapter._run_idempotency_store.close()
-    gateway.adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
+    gateway.adapter._run_idempotency_store = open_run_idempotency_store(str(tmp_path / 'runs.db'))
     future = room_grant_hard_expiry(short_grant) + 1
     assert future < room_grant_hard_expiry(route.grant)
     monkeypatch.setattr(time, 'time', lambda: future)
@@ -51,7 +51,7 @@ async def test_closed_key_blocks_delayed_admission_under_older_longer_grant(
 def test_closed_keys_expire_after_the_issuers_maximum_status_lifetime(tmp_path, monkeypatch, close_again):
     now = [100.0]
     monkeypatch.setattr(time, 'time', lambda: now[0])
-    store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
+    store = open_run_idempotency_store(str(tmp_path / 'runs.db'))
     try:
         assert store.find_or_close('member', 'attempt') == ('closed', None)
         now[0] += MAX_STATUS_GRANT_TTL_SECONDS - 1

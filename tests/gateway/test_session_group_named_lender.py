@@ -16,7 +16,7 @@ from aiohttp.test_utils import TestServer, TestClient
 from agent import secret_scope
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 from gateway.session_group_peers import dispatch_target, room_link
 from persistence_assembly import open_persistence, profile_scope
 from tests.waiting import async_wait_until
@@ -55,7 +55,7 @@ def lender(tmp_path, monkeypatch):
     monkeypatch.delenv('ROOMLINK_PROBE_KEY', raising=False)
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={'key': 'lender-gateway-api-key'}))
     adapter._run_idempotency_store.close()
-    adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
+    adapter._run_idempotency_store = open_run_idempotency_store(str(tmp_path / 'runs.db'))
     authorities = _Authorities((root, helper))
     adapter.gateway_runner = SimpleNamespace(
         config=GatewayConfig(multiplex_profiles=True), session_authorities=authorities,

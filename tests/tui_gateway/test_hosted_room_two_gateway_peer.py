@@ -52,9 +52,9 @@ async def _linked_home(tmp_path: Path, **runtime):
         PlatformConfig(enabled=True, extra={"key": "target-peer-key-1234567890"})
     )
     target._run_idempotency_store.close()
-    from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+    from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 
-    target._run_idempotency_store = RunIdempotencyStore(
+    target._run_idempotency_store = open_run_idempotency_store(
         str(tmp_path / "target-runs.db")
     )
     server = TestServer(_target_app(target))

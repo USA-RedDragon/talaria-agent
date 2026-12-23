@@ -938,12 +938,21 @@ class TestCapabilitiesEndpoint:
 
     @pytest.mark.asyncio
     async def test_capabilities_reports_in_memory_idempotency_fallback(self, adapter):
-        adapter._run_idempotency_store._db_path = None
-        app = _create_app(adapter)
-        async with TestClient(TestServer(app)) as cli:
-            response = await cli.get("/v1/capabilities")
-            data = await response.json()
-        assert data["features"]["runs_idempotency"]["durable"] is False
+        class MemoryLedger:
+            durable = False
+
+            def close(self):
+                pass
+
+        injected = APIServerAdapter(adapter.config, run_repository_factory=MemoryLedger)
+        try:
+            async with TestClient(TestServer(_create_app(injected))) as cli:
+                response = await cli.get("/v1/capabilities")
+                assert response.status == 200
+                data = await response.json()
+            assert data["features"]["runs_idempotency"]["durable"] is False
+        finally:
+            await injected.disconnect()
 
 
 # ---------------------------------------------------------------------------

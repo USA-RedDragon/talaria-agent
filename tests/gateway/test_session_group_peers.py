@@ -17,7 +17,7 @@ from gateway import hosted_room_links, hosted_rooms
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms import api_server_room_grants
 from gateway.platforms.api_server import APIServerAdapter
-from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 from gateway.session_controls import AuthorityConnection
 from gateway.session_group_peers import room_link
 from gateway.session_hosted_service import CanonicalHostedRoomService
@@ -37,7 +37,7 @@ def gateway(tmp_path, monkeypatch):
     db = open_persistence(profile_scope(home=home))
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={'key': 'target-gateway-api-key'}))
     adapter._run_idempotency_store.close()
-    adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
+    adapter._run_idempotency_store = open_run_idempotency_store(str(tmp_path / 'runs.db'))
     authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, persistence=db, events={},
                                 sessions={}, epoch=db.runtime.begin_epoch(instance_id='owner'),
                                 runner=SimpleNamespace(adapters={Platform.API_SERVER: adapter}))
@@ -109,7 +109,7 @@ def test_room_link_is_enabled_only_when_this_gateway_can_host_a_member(gateway, 
     assert room_link(authority) == {'enabled': False, 'reason': 'endpoint_required'}
     monkeypatch.setenv('HERMES_ROOM_LINK_URL', 'http://127.0.0.1:9')
     durable = adapter._run_idempotency_store
-    adapter._run_idempotency_store = RunIdempotencyStore(':memory:')
+    adapter._run_idempotency_store = open_run_idempotency_store(':memory:')
     assert room_link(authority) == {'enabled': False, 'reason': 'durable_run_storage_required'}
     adapter._run_idempotency_store.close()
     adapter._run_idempotency_store = durable

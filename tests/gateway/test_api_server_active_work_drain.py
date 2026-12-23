@@ -20,7 +20,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms import api_server_runs as _api_runs
 from gateway.platforms.api_server import APIServerAdapter
-from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_run_idempotency import open_run_idempotency_store
 from gateway.run import _INTERRUPT_REASON_GATEWAY_SHUTDOWN
 from hermes_constants import get_hermes_home
 from tests.fixtures.storage_seed import seed_session
@@ -460,7 +460,7 @@ class TestShutdownInterruptReachesEveryApiTurn:
         runner, _adapter = make_restart_runner()
         api = APIServerAdapter(PlatformConfig(enabled=True))
         api._run_idempotency_store.close()
-        api._run_idempotency_store = RunIdempotencyStore(str(tmp_path / "idem.db"))
+        api._run_idempotency_store = open_run_idempotency_store(str(tmp_path / "idem.db"))
         runner.adapters = {Platform.API_SERVER: api}
         app = _make_admission_app(api)
 
@@ -501,7 +501,7 @@ class TestShutdownInterruptReachesEveryApiTurn:
             api._run_idempotency_store.close()
 
         scope = hashlib.sha256(b"default\0unauthenticated-test-listener").hexdigest()
-        status_store = RunIdempotencyStore(str(tmp_path / "idem.db"))
+        status_store = open_run_idempotency_store(str(tmp_path / "idem.db"))
         try:
             record = status_store.status_for_run(scope, run_id)
         finally:

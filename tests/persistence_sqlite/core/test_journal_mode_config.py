@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -353,13 +354,11 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     finally:
         projects_conn.close()
 
-    response_store = ResponseStore(db_path=str(tmp_path / "response_store.db"))
-    try:
-        observed["response_store"] = response_store._conn.execute(
+    response_path = tmp_path / "response_store.db"
+    with closing(ResponseStore(db_path=str(response_path))), closing(sqlite3.connect(response_path)) as conn:
+        observed["response_store"] = conn.execute(
             "PRAGMA journal_mode"
         ).fetchone()[0].lower()
-    finally:
-        response_store.close()
 
     assert observed == {
         "async_delegation": "delete",

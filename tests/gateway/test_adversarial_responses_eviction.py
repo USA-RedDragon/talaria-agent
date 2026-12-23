@@ -7,6 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.session_ingress_media import native_inputs_root
 from session_retention import after_sessions_removed
+from tests.gateway.response_store_fixtures import reopen_response_store
 
 
 @pytest.mark.asyncio
@@ -40,8 +41,7 @@ async def test_terminal_retry_after_cache_eviction_preserves_result(api, owner):
         live_ids = {frame['item']['id'] for frame in frames if frame['type'] == 'response.output_item.added'}
         assert live_ids <= final_ids
         api._model_name = 'changed-after-acceptance'
-        store = api._current_response_store()
-        store._max_size = 1
+        store = reopen_response_store(api, max_size=1)
         store.put('newer-unrelated-response', {'response': {}, 'conversation_history': []})
         assert store.get(original['id']) is None
         retry = await client.post('/v1/responses', json={**body, 'stream': False}, headers=headers)
@@ -66,8 +66,7 @@ async def test_failed_terminal_retry_after_eviction_keeps_envelope(api, owner):
     async with TestClient(TestServer(app)) as client:
         response = await client.post('/v1/responses', json={'input': 'work'}, headers=headers)
         original = await response.json()
-        store = api._current_response_store()
-        store._max_size = 1
+        store = reopen_response_store(api, max_size=1)
         store.put('unrelated', {'response': {}})
         retry = await client.post('/v1/responses', json={'input': 'work', 'stream': True}, headers=headers)
         frames = [json.loads(line[6:]) for line in (await retry.text()).splitlines() if line.startswith('data: ')]
@@ -98,8 +97,7 @@ async def test_retired_terminal_retry_after_eviction_keeps_compact_outcome(api, 
         after_sessions_removed(owner.persistence, owner.persistence.scope.profile_dir, removed, reason='delete',
                                primary=sid)
         assert removed
-        store = api._current_response_store()
-        store._max_size = 1
+        store = reopen_response_store(api, max_size=1)
         store.put('unrelated', {'response': {}})
         repeated = await client.post('/v1/responses', json={'input': 'work', 'stream': True}, headers=headers)
         assert repeated.status == 200
@@ -131,14 +129,13 @@ async def test_terminal_replay_does_not_roll_named_conversation_back(api, owner)
         later = await client.post('/v1/responses', json={'input': 'later', 'conversation': 'shared'},
                                   headers={'Idempotency-Key': 'later-conversation-turn'})
         latest = await later.json()
-        store = api._current_response_store()
-        store._max_size = 4
+        store = reopen_response_store(api, max_size=4)
         for index in range(3):
             store.get(latest['id'])
             store.put('cache-pressure-' + str(index), {'response': {}})
         assert store.get(original['id']) is None
         assert store.get_conversation('shared') == latest['id']
-        store._max_size = 100
+        store = reopen_response_store(api)
         repeated = await client.post('/v1/responses', json=body, headers=first_headers)
         assert repeated.status == 200
         await repeated.read()

@@ -7,8 +7,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from tests.gateway.test_responses_identity_retention import COMPACT, _compact_rows
 from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.response_store_fixtures import reopen_response_store, response_db
+from tests.gateway.test_responses_identity_retention import _compact_rows
 
 
 def _app(api, owner, calls, release, hold=None):
@@ -66,8 +67,7 @@ def fast_keepalive(monkeypatch):
 @pytest.mark.asyncio
 async def test_disconnected_stream_identity_joins_the_bound_and_never_reruns(api, owner, fast_keepalive):
     calls, release = [], asyncio.Event()
-    store = api._current_response_store()
-    store._max_size, store._max_identities = 1, 2
+    store = reopen_response_store(api, max_size=1, max_identities=2)
     async with TestClient(TestServer(_app(api, owner, calls, release))) as client:
         for index in range(4):
             await _disconnect_mid_stream(client, store, f'gone-{index}')
@@ -77,10 +77,11 @@ async def test_disconnected_stream_identity_joins_the_bound_and_never_reruns(api
             response = await client.post('/v1/responses', json={'input': f'after {index}'},
                                          headers={'Idempotency-Key': f'after-{index}'})
             assert response.status == 200
-        keys = sorted(row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys'))
+        with response_db(api) as conn:
+            keys = sorted(row[0].rsplit(':', 1)[1] for row in conn.execute('SELECT request_key FROM response_keys'))
         # Finished-but-unobserved identities settle and age out; the bound holds.
         assert keys == ['after-1', 'after-2'], keys
-        assert _compact_rows(store)[:2] == [2, 2]
+        assert _compact_rows(api)[:2] == [2, 2]
         expired = await client.post('/v1/responses', json={'input': 'gone-0', 'stream': True},
                                     headers={'Idempotency-Key': 'gone-0'})
         assert expired.status == 409
@@ -91,8 +92,7 @@ async def test_disconnected_stream_identity_joins_the_bound_and_never_reruns(api
 @pytest.mark.asyncio
 async def test_delete_retires_a_disconnected_stream_identity_but_not_a_running_one(api, owner, fast_keepalive):
     calls, release, hold = [], asyncio.Event(), asyncio.Event()
-    store = api._current_response_store()
-    store._max_size = 1
+    store = reopen_response_store(api, max_size=1)
     async with TestClient(TestServer(_app(api, owner, calls, release, hold))) as client:
         # Held until the client has left: a turn that finished first is never 'incomplete'.
         done = await _disconnect_mid_stream(client, store, 'gone-done')
@@ -101,15 +101,16 @@ async def test_delete_retires_a_disconnected_stream_identity_but_not_a_running_o
         busy = await _disconnect_mid_stream(client, store, 'held')
         # The client deletes the response it walked away from: its identity goes everywhere.
         assert (await client.delete('/v1/responses/' + done)).status == 200
-        assert not [row for row in store._conn.execute(
-            "SELECT request_key FROM response_keys WHERE request_key LIKE '%gone-done'")]
+        with response_db(api) as conn:
+            assert not conn.execute("SELECT request_key FROM response_keys WHERE request_key LIKE '%gone-done'").fetchall()
         # A deleted key is still never permission to run again.
         retry = await client.post('/v1/responses', json={'input': 'gone-done', 'stream': True},
                                   headers={'Idempotency-Key': 'gone-done'})
         assert retry.status == 409
         # Running work keeps its identity: delete drops the snapshot, never the running key.
         assert (await client.delete('/v1/responses/' + busy)).status == 200
-        keys = [row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys')]
+        with response_db(api) as conn:
+            keys = [row[0].rsplit(':', 1)[1] for row in conn.execute('SELECT request_key FROM response_keys')]
         assert keys == ['held'], keys
         hold.set()
         await _await_terminal(owner, 2)

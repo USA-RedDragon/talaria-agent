@@ -5,6 +5,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from tests.gateway.response_store_fixtures import response_db
+
 
 @pytest.mark.asyncio
 async def test_concurrent_changed_conversation_cannot_replace_response_key(api, owner):
@@ -74,12 +76,11 @@ async def test_claim_recorded_without_its_answer_refuses_an_exact_retry_without_
     body, headers = {'input': 'work'}, {'Idempotency-Key': 'claimed-before-upgrade'}
     async with TestClient(TestServer(app)) as client:
         assert (await client.post('/v1/responses', json=body, headers=headers)).status == 200
-        store = api._current_response_store()
-        key, data = store._conn.execute("SELECT response_id, data FROM responses WHERE response_id LIKE 'idem:%'").fetchone()
         # An older release left only its claim: the outcome of that attempt is unknown.
-        store._conn.execute('UPDATE responses SET data=? WHERE response_id=?',
-                            (json.dumps({'fingerprint': json.loads(data)['fingerprint']}), key))
-        store._conn.commit()
+        with response_db(api) as conn:
+            key, data = conn.execute("SELECT response_id, data FROM responses WHERE response_id LIKE 'idem:%'").fetchone()
+            conn.execute('UPDATE responses SET data=? WHERE response_id=?',
+                         (json.dumps({'fingerprint': json.loads(data)['fingerprint']}), key))
         retry = await client.post('/v1/responses', json={**body, 'stream': stream}, headers=headers)
         assert retry.status == 409
         assert (await retry.json())['error']['code'] == 'unknown_execution'

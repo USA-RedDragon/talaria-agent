@@ -5,6 +5,7 @@ import json
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.gateway.response_store_fixtures import reopen_response_store, response_db
 from tests.waiting import async_wait_until
 
 
@@ -56,8 +57,7 @@ async def test_output_indices_survive_completion_order_and_eviction(api, owner):
                         if identity:
                             assert final['output'][frame['output_index']]['id'] == identity
             assert all(value == terminal[0] for value in terminal)
-            store = api._current_response_store()
-            store._max_size = 1
+            store = reopen_response_store(api, max_size=1)
             store.put('evict', {'response': {}})
             retry = await client.post('/v1/responses', json={**body, 'stream': False}, headers=headers)
             assert await retry.json() == terminal[0]
@@ -95,9 +95,11 @@ async def test_late_stream_observer_receives_defined_output_indices(api, owner):
             pending.append(asyncio.create_task(client.post('/v1/responses', json=body, headers=headers)))
             await asyncio.wait_for(entered.wait(), 5)
             # Ensure the first stream actually published the tool items before the retry joins.
-            await async_wait_until(
-                lambda: api._current_response_store()._conn.execute('SELECT COUNT(*) FROM response_output_order').fetchone()[0] >= 2,
-                timeout=5, what='the first stream to publish its tool items')
+            def tool_items_published():
+                with response_db(api) as conn:
+                    return conn.execute('SELECT COUNT(*) FROM response_output_order').fetchone()[0] >= 2
+
+            await async_wait_until(tool_items_published, timeout=5, what='the first stream to publish its tool items')
             pending.append(asyncio.create_task(client.post('/v1/responses', json=body, headers=headers)))
             await async_wait_until(lambda: sum(map(len, owner.api_observers.values())) >= 2, timeout=5,
                                    what='both streams to observe the run')

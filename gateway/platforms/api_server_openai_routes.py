@@ -17,6 +17,7 @@ from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
+from persistence.gateway.api_responses import durable_response_id
 
 try:
     from aiohttp import web
@@ -109,7 +110,6 @@ def _responses_fingerprint_keys(body):
 
 async def _response_identity(store, durable_key):
     if durable_key is not None:
-        from gateway.platforms.api_server_response_identity import durable_response_id
         return durable_response_id(durable_key[0]), await store.off_loop(store.request_created_at, durable_key[0])
     return f'resp_{uuid.uuid4().hex[:28]}', int(time.time())
 

@@ -21,12 +21,14 @@ from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Hashable, Iterator, Mapping, Optional
 
-from persistence import ProfileScope, StorageHealth
+from persistence import ProfileScope, StorageHealth, STORE_FAILURES
 from persistence.authority.runtime import TurnCarryReader
 from persistence.conversation.companion import CompanionReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
+from persistence.gateway.api_responses import MAX_STORED_RESPONSES, ResponseRepository
+from persistence.gateway.api_runs import RunIdempotencyRepository
 from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
@@ -40,6 +42,8 @@ __all__ = [
     "close_stores_under",
     "copy_local_database",
     "live_stores",
+    "open_api_response_repository",
+    "open_api_run_idempotency_repository",
     "open_companion_reader",
     "open_discord_recovery_ledger",
     "open_group_activity_reader",
@@ -291,6 +295,49 @@ def open_turn_carry_reader(home: Path) -> TurnCarryReader:
     from persistence.sqlite.authority._runtime import SQLiteTurnCarryReader
 
     return SQLiteTurnCarryReader(Path(home) / "state.db")
+
+
+def _api_store_path(db_path: str | None, name: str) -> str:
+    if db_path is not None:
+        return db_path
+    try:
+        from hermes_cli.config import get_hermes_home
+
+        return str(get_hermes_home() / name)
+    except Exception:
+        return ":memory:"
+
+
+def _terminal_admissions(home: Path, admission_ids: list[str]) -> frozenset[str]:
+    scope = profile_scope(home=home)
+    if not store_exists(scope):
+        return frozenset()
+    try:
+        with open_persistence_reader(scope.profile_dir) as canon:
+            return canon.admissions.terminal_ids(admission_ids)
+    except STORE_FAILURES:
+        logging.getLogger("gateway.platforms.api_server").debug(
+            "Responses identity settlement skipped: the store of %s is unreadable", scope.profile_dir, exc_info=True,
+        )
+        return frozenset()
+
+
+def open_api_response_repository(*, db_path: str | None = None, max_size: int = MAX_STORED_RESPONSES,
+                                 max_identities: int | None = None) -> ResponseRepository:
+    from persistence.sqlite.gateway._api_responses import SQLiteResponseRepository
+
+    path = _api_store_path(db_path, "response_store.db")
+    home = Path(path).parent
+    return SQLiteResponseRepository(path, max_size=max_size, max_identities=max_identities,
+                                    terminal_admissions=lambda ids: _terminal_admissions(home, ids))
+
+
+def open_api_run_idempotency_repository(*, db_path: str | None = None,
+                                        closed_key_retention_seconds: int) -> RunIdempotencyRepository:
+    from persistence.sqlite.gateway._api_runs import SQLiteRunIdempotencyRepository
+
+    return SQLiteRunIdempotencyRepository(_api_store_path(db_path, "runs_idempotency.db"),
+                                          closed_key_retention_seconds=closed_key_retention_seconds)
 
 
 def open_discord_recovery_ledger(home: Path) -> DiscordRecoveryLedger:

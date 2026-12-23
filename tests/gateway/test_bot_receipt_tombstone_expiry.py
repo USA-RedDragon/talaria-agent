@@ -16,6 +16,7 @@ from persistence.authority.runtime import parse_mutation
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
+from tests.gateway.response_store_fixtures import response_db
 from tools.bot_live_delivery import _locked, _read, _write
 
 KEY = "a" * 32
@@ -149,10 +150,9 @@ async def test_a_responses_key_of_a_deleted_session_never_reruns_and_never_503s(
     body, headers = {"input": "once-only"}, {"Idempotency-Key": "aged-key"}
     async with TestClient(TestServer(app)) as client:
         assert (await client.post("/v1/responses", json=body, headers=headers)).status == 200
-        store = api._current_response_store()
         # The replay body was evicted; the compact key -> admission pointer stays.
-        store._conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
-        store._conn.commit()
+        with response_db(api) as conn:
+            conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
         with raw_holder(owner.persistence)._read_ctx() as conn:
             sid = conn.execute("SELECT * FROM session_admissions").fetchone()["target_session_id"]
         at = time.time() - days_ago * 86400

@@ -29,8 +29,8 @@ except ImportError:
 
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
-from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
 from persistence import AuthorityRefusal
+from persistence.gateway.api_runs import RETENTION_SECONDS, TERMINAL_STATUSES, RunIdempotencyRepository
 
 
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -258,7 +258,7 @@ def _uses_room_run_auth(self, request: web.Request) -> bool:
     return request.path.endswith("/v1/runs") and bool(self._room_grant_token(request))
 
 
-def _initialize_run_state(self, *, store_factory) -> None:
+def _initialize_run_state(self, *, store_factory: Callable[[], RunIdempotencyRepository]) -> None:
     """Initialize adapter-owned durable and live ``/v1/runs`` state."""
     self._run_idempotency_store = store_factory()
     self._run_owner_pid = os.getpid()
@@ -294,11 +294,11 @@ def _http_routes(self) -> list[tuple[str, str, Any]]:
         ("POST", "/v1/runs/{run_id}/stop", self._handle_stop_run)]
 
 
-def _idempotency_capabilities(self, *, store_type) -> dict[str, Any]:
+def _idempotency_capabilities(self) -> dict[str, Any]:
     return {
         "supported": True,
         "durable": self._run_idempotency_store.durable,
-        "retention_seconds": store_type.RETENTION_SECONDS}
+        "retention_seconds": RETENTION_SECONDS}
 
 
 def _close_run_state(self) -> None:
