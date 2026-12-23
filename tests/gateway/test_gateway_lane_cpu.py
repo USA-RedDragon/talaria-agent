@@ -372,7 +372,7 @@ async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
     from session_rules.authorship import stamp_missing, typed
     from tui_gateway.ws import WSTransport
 
-    real_cadence = os.environ.get('HERMES_TEST_HUB_REAL_CADENCE') == '1'
+    real_cadence = os.environ.get('HERMES_TEST_HUB_REAL_CADENCE', '1') == '1'
     lane_count = int(os.environ.get('HERMES_TEST_HUB_WAIT_LANES', '18'))
     assert lane_count in (3, 18)
     replay_seconds = _HUB_SECONDS if real_cadence else _HUB_SECONDS / 20
