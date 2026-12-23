@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import threading
 import time
@@ -132,7 +133,7 @@ def main():
     schedule = json.load(sys.stdin)
     home = Path(os.environ['HERMES_HOME'])
     server = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
-    server.command = 'echo LEAF_TOOL_DONE'
+    server.command = 'echo LEAF_TOOL_DONE >> ' + shlex.quote(str(home / 'leaf-results'))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
     os.environ.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, TERMINAL_ENV='local')
@@ -142,6 +143,11 @@ def main():
         'auxiliary:\n  title_generation:\n    enabled: false\n')
     try:
         result = asyncio.run(probe(schedule))
+        # The viewer's tool row shows its arguments even when execution fails.
+        # Count actual leaf writes, not the peer's scripted final response.
+        writes = (home / 'leaf-results').read_text().splitlines()
+        assert writes == ['LEAF_TOOL_DONE'] * result['parents'], writes
+        result['terminal_writes'] = len(writes)
         (home / 'metrics.json').write_text(json.dumps(result))
     finally:
         server.shutdown()
