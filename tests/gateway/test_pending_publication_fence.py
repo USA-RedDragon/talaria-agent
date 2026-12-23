@@ -64,19 +64,20 @@ async def test_claim_rechecks_only_its_token_after_unrelated_late_commits(tmp_pa
             assert threading.get_ident() != owner
             with check(**kwargs) as current:
                 checks.append(kwargs['token'])
-                if len(checks) <= 3:
+                if len(checks) == 1:
                     assert current is not None and current()
-                    repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
-                               session_id=other.session_id, request_id=f'other-{len(checks)}',
-                               payload={'text': 'elsewhere'})
-                    assert not current()
+                    for i in range(3):
+                        repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                                   session_id=other.session_id, request_id=f'other-{i}',
+                                   payload={'text': 'elsewhere'})
+                        assert current()
                 yield current
 
         monkeypatch.setattr(repo, 'publication_token', capture)
         monkeypatch.setattr(repo, 'publication_check', race)
         claimed, _ = await authority._claim_next(ref, live)
         assert claimed['admission_id'] == head.admission_id
-        assert len(checks) == 4
+        assert len(checks) == 1
         assert snapshots == [ref.session_id]
 
 

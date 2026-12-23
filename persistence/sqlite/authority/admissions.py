@@ -212,7 +212,8 @@ class SQLiteAdmissionRepository:
                     a.seq, a.admission_id, a.request_id, a.principal_id, a.intent, a.status,
                     a.outcome, a.owner_epoch, a.generation,
                     CASE WHEN length(CAST(a.payload_json AS BLOB)) <= 16384 THEN a.payload_json END
-                    FROM sessions s LEFT JOIN session_admissions a ON a.target_session_id=s.id
+                    FROM sessions s LEFT JOIN session_admissions a INDEXED BY session_admissions_pending
+                    ON a.target_session_id=s.id
                     AND a.status IN ('queued','started','unknown')
                     WHERE s.id=? AND {not_trashed_sql('s')} LIMIT 2''', (session_id,)).fetchall()
         if len(rows) != 1 or (rows[0]['seq'] is not None and rows[0][-1] is None):
@@ -240,8 +241,21 @@ class SQLiteAdmissionRepository:
 
             def current():
                 try:
-                    return (active and holder is self._store.attached_holder_nowait() and not conn.in_transaction
-                            and version() == before)
+                    if not active or holder is not self._store.attached_holder_nowait() or conn.in_transaction:
+                        return False
+                    if version() == before:
+                        return True
+                    # A commit during the worker-to-loop handoff may belong to another
+                    # session. Linearize at one fresh indexed statement on this exclusive
+                    # zero-timeout WAL reader. No checkout, writer lock or retry here.
+                    # Bound even a replacement row larger than the original payload.
+                    limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, 65536))
+                    try:
+                        return (self._publication_rows(holder, conn, session_id) == token
+                                and holder is self._store.attached_holder_nowait())
+                    finally:
+                        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
                 except sqlite3.Error:
                     return False
             try:
