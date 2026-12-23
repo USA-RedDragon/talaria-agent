@@ -34,6 +34,28 @@ def _td(name: str, description: str = "", properties: dict[str, Any] | None = No
     }
 
 
+def test_schema_listing_does_not_load_search_engines():
+    """A resume builds the listing, not a BM25 index or a hosted connector client."""
+    import subprocess
+
+    # Use a fresh interpreter: other tests really query the catalog.
+    code = """
+import sys
+from tools.tool_search import ToolSearchConfig, assemble_tool_defs, build_catalog, search_catalog
+
+tools = [{'type': 'function', 'function': {'name': 'list_issue', 'description': 'List issues.'}}]
+config = ToolSearchConfig.from_raw({'defer': ['list_issue']})
+listing = assemble_tool_defs(tools, config=config)
+assert listing.activated and listing.listing_form == 'full'
+assert 'list_issue' in listing.tool_defs[0]['function']['description']
+loaded = {'snowballstemmer', 'tools.connectors.gateway.bridge'} & sys.modules.keys()
+assert not loaded, loaded
+assert [hit.name for hit in search_catalog(build_catalog(tools), 'issues')] == ['list_issue']
+assert 'tools.connectors.gateway.bridge' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, check=True, timeout=60)
+
+
 # ---------------------------------------------------------------------------
 # Config parsing
 # ---------------------------------------------------------------------------

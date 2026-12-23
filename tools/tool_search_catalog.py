@@ -11,8 +11,6 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-import snowballstemmer
-
 # Reserved bridge names: a user/plugin/MCP tool may not take them (registry override
 # protection rejects such registrations).
 TOOL_SEARCH_NAME = "tool_search"
@@ -45,6 +43,9 @@ def _stem(token: str) -> str:
     mutable parsing state and bridge dispatch runs on parallel tool-call threads, so the
     stemmer is one-per-thread, created lazily."""
     if getattr(_thread_local, "stemmer", None) is None:
+        # Schema listings never tokenize. Importing Snowball loads every language.
+        import snowballstemmer
+
         _thread_local.stemmer = snowballstemmer.stemmer("english")
     return _thread_local.stemmer.stemWord(token)
 

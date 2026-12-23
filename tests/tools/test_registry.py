@@ -337,7 +337,28 @@ class TestCheckFnExceptionHandling:
 
 
 class TestBuiltinDiscovery:
+    def test_registry_helpers_do_not_need_an_ast(self, tmp_path):
+        from tools.registry import _module_registers_tools
 
+        helper = tmp_path / "helper.py"
+        helper.write_text("from tools.registry import registry\ndef register_helper(): return registry.register_hook()\n")
+        with patch("tools.registry.ast.parse", side_effect=AssertionError("parsed a helper")):
+            assert not _module_registers_tools(helper)
+
+    @pytest.mark.parametrize(("source", "registers"), [
+        ("(registry . register)()", True),
+        ("(registry . register  # note\n)()", True),
+        ("for x in []:\n    registry.register \\\n        (x)", True),
+        ("# register\nregistry.ｒegister()", True),
+        ("def helper(): registry.register()", False),
+        ("registry.register(", False),
+    ])
+    def test_registry_prefilter_preserves_ast_verdict(self, tmp_path, source, registers):
+        from tools.registry import _module_registers_tools
+
+        module = tmp_path / "example.py"
+        module.write_text(source, encoding="utf-8")
+        assert _module_registers_tools(module) is registers
 
     def test_skips_mcp_tool_even_if_it_registers(self, tmp_path):
         tools_dir = tmp_path / "tools"

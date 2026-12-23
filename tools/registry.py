@@ -11,9 +11,11 @@ import importlib
 import inspect
 import json
 import logging
+import re
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -94,10 +96,15 @@ def _is_registry_register_call(node: ast.AST) -> bool:
 def _module_registers_tools(module_path: Path) -> bool:
     """True when the module body (or a module-level ``for``) calls ``registry.register(...)``.
     Only module-body statements count, so helpers registering inside a function are skipped;
-    a text prefilter avoids ``ast.parse`` for files lacking both words."""
+    a text prefilter avoids ``ast.parse`` for files without a possible call."""
     try:
         source = module_path.read_text(encoding="utf-8-sig")
         if "registry" not in source or "register" not in source:
+            return False
+        # Helpers often use register_hook or deregistered. A call needs '(' after
+        # the attribute, possibly with a closing paren, comment or continuation
+        # first. Python normalizes identifiers; only the original AST can opt in.
+        if not re.search(r"register\s*[()#\\]", unicodedata.normalize("NFKC", source)):
             return False
         tree = ast.parse(source, filename=str(module_path))
     except (OSError, SyntaxError):
