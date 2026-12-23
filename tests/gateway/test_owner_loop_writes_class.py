@@ -165,7 +165,7 @@ async def _first_read_adoption(authority, owner, tmp_path, db):
 # the named call runs.
 CASES = [
     ('model-prepare', 'persistence.sqlite.authority._mutation', 'mutate_runtime_session', _model_prepare),
-    ('claim-reopen', 'gateway.session_local_recovery', 'reopen_local_session', _claim_reopen),
+    ('claim-reopen', 'persistence.sqlite.authority._admission_store', 'claim_session_input', _claim_reopen),
     ('acp-idle-after-turn', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_idle_after_turn),
     ('acp-detach', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_detach),
     ('create-title-hidden', 'gateway.session_local_title', 'title_new_session', _create_titled_hidden),

@@ -77,10 +77,11 @@ class SQLiteAdmissionRepository:
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,
               head: str | None | AnyHead = ANY_HEAD,
-              local_binding: SessionBinding | None = None) -> ClaimedAdmission | Literal[False] | None:
+              local_binding: SessionBinding | None = None, reopen_local: bool = False) -> ClaimedAdmission | Literal[False] | None:
         with refused():
             row = store.claim_session_input(self._store.holder(), epoch=epoch, session_id=session_id, gate=gate,
-                                            head=store._ANY_HEAD if head is ANY_HEAD else head, local_binding=local_binding)
+                                            head=store._ANY_HEAD if head is ANY_HEAD else head,
+                                            local_binding=local_binding, reopen_local=reopen_local)
         return row if row is None or row is False else _claimed(row)
 
     def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],

@@ -1,6 +1,6 @@
 """The admission lifecycle writes of the reference after ``admit``: claim, return, settle, cancel, steer, unknown marking, rehoming, recovery and resolution.
 
-Each verb is one ``AuthorityState.transaction``: the authority state and the sibling tables (sessions, messages) are staged together, so the discarded-turn closer and the stored result publish with the terminal write or not at all. :data:`CLAIM_FAILPOINT` sits between the generation bump and the row start; :data:`SETTLE_FAILPOINT` between worker retirement and the terminal writes.
+Claim uses ``AuthorityState.guarded`` to compose session reopen; the other verbs use ``AuthorityState.transaction``: the authority state and the sibling tables (sessions, messages) are staged together, so the discarded-turn closer and the stored result publish with the terminal write or not at all. :data:`CLAIM_FAILPOINT` sits between the generation bump and the row start; :data:`SETTLE_FAILPOINT` between worker retirement and the terminal writes.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import copy
 from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import ANY_HEAD, AdmissionRecord, CapturedResult, AdmissionGate, ClaimedAdmission, TurnBoundary, raise_gate, steer_replayed
+from persistence.authority.bindings import SessionBinding
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
@@ -28,18 +29,19 @@ SETTLE_FAILPOINT = "admissions.between-retire-and-terminal"
 class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
+              local_binding: SessionBinding | None = None, reopen_local: bool = False) -> ClaimedAdmission | Literal[False] | None:
         state = self._state()
-        with state.transaction() as staged:
-            authority = staged.authority
+        with state.guarded():
+            authority = state.snapshot
             state.require_epoch(authority, epoch)
             raise_gate(gate)
-            rows.require_session(staged.scope, session_id)
+            rows.require_session(self._tables(), session_id)
             session_rows = rows.session_rows(authority, session_id)
             blocked = [row for row in session_rows if row["status"] in ("started", "unknown")]
             if any(row["status"] == "unknown" for row in blocked):
                 raise rows.unknown("admission", session_id)
-            workers = self._worker_states(authority, staged.scope, rows._bound_id(session_id))
+            workers = self._worker_states(authority, self._tables(), rows._bound_id(session_id))
             if "unknown" in workers:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
@@ -49,13 +51,29 @@ class AdmissionWritesMixin:
                 return False
             if first is None:
                 return None
+            if reopen_local and local_binding is None:
+                return False
+            if local_binding is not None:
+                bindings = self._backend.bindings
+                try:
+                    if local_binding.session_id != session_id or bindings.receipt(session_id) != local_binding:
+                        return False
+                    target = bindings.validate_lineage(local_binding)
+                except (AuthorityRefusal, AttributeError, KeyError, TypeError, ValueError):
+                    return False
+                row = self._backend.sessions.get(target)
+                if row is None or (row.session_key, row.chat_id, row.user_id) != (
+                        local_binding.route, session_id, local_binding.principal_id):
+                    return False
+                if reopen_local and row.end_reason is not None:
+                    self._backend.sessions.reopen(target)
             entry = session_runtime(authority, rows._bound_id(session_id))
             queued_owner_epoch = first["owner_epoch"]
             entry["generation"] += 1
             state.failpoints.hit(CLAIM_FAILPOINT)
             first.update(status="started", owner_epoch=epoch, generation=entry["generation"])
             resume = authority["meta"].pop(_RESUME_PREFIX + first["admission_id"], None)
-            return rows.claimed(first, rows.max_message_id(staged.scope), queued_owner_epoch,
+            return rows.claimed(first, rows.max_message_id(self._tables()), queued_owner_epoch,
                                 None if resume is None else copy.deepcopy(resume))
 
     def hand_off(self, *, epoch: int, admission_id: str, generation: int, record: Mapping[str, Any],

@@ -584,29 +584,31 @@ def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:
 
 
 def reopen_session(holder: StoreHolder, session_id: str) -> None:
+    holder._execute_write(lambda conn: reopen_session_conn(holder, conn, session_id))
+
+
+def reopen_session_conn(holder: StoreHolder, conn, session_id: str) -> None:
     """Clear ended_at/end_reason so a session can be resumed; first freeze markerless legacy reset
     children, skipping explicit fork/delegate provenance and children that predate the parent itself.
     The guard compares against the parent's started_at, not its current ended_at: a parent that was
     reopened and re-ended later still owns reset children from its earlier boundaries."""
-    def _do(conn):
-        _retire_undrained_queue_rows_conn(holder, conn, session_id)
-        conn.execute(
-            "UPDATE sessions AS child SET model_config = json_set("
-            "COALESCE(child.model_config, '{}'), '$._reset_from', child.parent_session_id) "
-            f"WHERE child.parent_session_id = ? AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
-            f"AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
-            f"AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
-            "AND COALESCE(child.source, '') != 'tool' "
-            "AND child.started_at >= (SELECT p.started_at FROM sessions p WHERE p.id = child.parent_session_id) "
-            f"AND {_legacy_reset_child_sql('child', _session_ids_placeholders(_RESET_END_REASONS))}",
-            (session_id, *_RESET_END_REASONS),
-        )
-        conn.execute(
-            "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?", (session_id,),
-        )
-        # Resuming re-activates the chat: drop the idle sweep's archive (never a manual one).
-        _unarchive_auto_archived_lineage(conn, session_id)
-    holder._execute_write(_do)
+    _retire_undrained_queue_rows_conn(holder, conn, session_id)
+    conn.execute(
+        "UPDATE sessions AS child SET model_config = json_set("
+        "COALESCE(child.model_config, '{}'), '$._reset_from', child.parent_session_id) "
+        f"WHERE child.parent_session_id = ? AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
+        f"AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
+        f"AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
+        "AND COALESCE(child.source, '') != 'tool' "
+        "AND child.started_at >= (SELECT p.started_at FROM sessions p WHERE p.id = child.parent_session_id) "
+        f"AND {_legacy_reset_child_sql('child', _session_ids_placeholders(_RESET_END_REASONS))}",
+        (session_id, *_RESET_END_REASONS),
+    )
+    conn.execute(
+        "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?", (session_id,),
+    )
+    # Resuming re-activates the chat: drop the idle sweep's archive (never a manual one).
+    _unarchive_auto_archived_lineage(conn, session_id)
 
 
 def promote_to_session_reset(holder: StoreHolder, session_id: str, reason: str = "session_reset") -> bool:

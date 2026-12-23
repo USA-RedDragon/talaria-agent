@@ -173,7 +173,7 @@ def automation_session_admission(holder, *, session_id: str, identity: str) -> d
 _ANY_HEAD = object()
 
 
-def _local_claim_current(conn, session_id, expected):
+def _local_claim_current(holder, conn, session_id, expected, reopen):
     """Recheck the resident restore on the claiming writer, never on a second connection."""
     from .._state.trash import not_trashed_sql
     from ..conversation._store.local import POLICY_PREFIX
@@ -190,15 +190,20 @@ def _local_claim_current(conn, session_id, expected):
         # Also rejects an untracked compression past the stored tip. The
         # next preflight can then adopt it through the tracked restore path.
         target = validate_local_lineage(conn, receipt)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AuthorityRefusal, AttributeError, KeyError, TypeError, ValueError):
         return False
-    row = conn.execute(f'SELECT session_key, chat_id, user_id FROM sessions s WHERE s.id=? AND {not_trashed_sql()}',
+    row = conn.execute(f'SELECT session_key, chat_id, user_id, end_reason FROM sessions s WHERE s.id=? AND {not_trashed_sql()}',
                        (target,)).fetchone()
-    return row is not None and tuple(row) == (expected.route, session_id, expected.principal_id)
+    if row is None or tuple(row[:3]) != (expected.route, session_id, expected.principal_id):
+        return False
+    if reopen and row['end_reason'] is not None:
+        from ..conversation._store.sessions import reopen_session_conn
+        reopen_session_conn(holder, conn, target)
+    return True
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        local_binding=None) -> dict | bool | None:
+                        local_binding=None, reopen_local=False) -> dict | bool | None:
     """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
@@ -212,7 +217,15 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         if any(row[0] == 'unknown' for row in blocked):
             raise AuthorityRefusal('unknown_execution')
         from ..workers._runtime_workers import worker_states
-        workers = worker_states(conn, session_id)
+        try:
+            workers = worker_states(conn, session_id)
+        except AuthorityRefusal as exc:
+            # Worker lookup itself validates the lineage. A classic compressor may
+            # have advanced it since preflight; let restore adopt the new tip.
+            if (local_binding is not None and exc.reason == 'storage_unavailable'
+                    and not _local_claim_current(holder, conn, session_id, local_binding, False)):
+                return False
+            raise
         if 'unknown' in workers:
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
@@ -222,7 +235,9 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             return False
         if row is None:
             return None
-        if local_binding is not None and not _local_claim_current(conn, session_id, local_binding):
+        if reopen_local and local_binding is None:
+            return False
+        if local_binding is not None and not _local_claim_current(holder, conn, session_id, local_binding, reopen_local):
             return False
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))

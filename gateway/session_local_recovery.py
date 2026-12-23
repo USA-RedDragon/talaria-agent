@@ -227,7 +227,6 @@ async def restore_for_claim(authority, sid, live):
     from gateway.session_authorities import require_serving
     from gateway.session_events import async_locked
     from gateway.session_history_mount import is_history_mount
-    from gateway.session_local_adoption import _binding
     from gateway.session_local_startup import _adapter, _route_snapshot
 
     def prepare():
@@ -256,12 +255,45 @@ async def restore_for_claim(authority, sid, live):
                     # Same live adapter, source identity and frozen policy checks as
                     # a full restore. Under this lock only the no-op arm can run.
                     publish_local_session(authority, sid, item, route_proof=proof)
-                    return _binding(receipt)
-    await arestore_local_session(authority, sid)
-    return None
+                    return _claim_proof(authority, sid, live, item)
+    _, item = await _restore_with_item(authority, sid)
+    return _claim_proof(authority, sid, live, item)
+
+
+def _claim_proof(authority, sid, live, item):
+    """Pin the exact published route, including after repair. Never read storage from the gate."""
+    from gateway.session_local_adoption import _binding
+    from gateway.session_local_startup import _adapter, _route_snapshot
+    receipt, expected, route, _, policy = item
+    store = authority.runner.session_store
+    adapter = _adapter(authority)
+    source = live.source
+    routed = store._entries.get(route)
+    snapshot = _route_snapshot(store, route)
+    target = receipt['entry']['session_id']
+    identity = expected.to_dict()
+
+    def check():
+        if adapter is None or _adapter(authority) is not adapter or adapter.authority is not authority:
+            raise AuthorityRefusal('runtime_draining')
+        # authorize_source's live membership is stronger here: the specific sid must own this source.
+        registered = adapter.sources.get(adapter._source_key(source))
+        if (authority.sessions.get(sid) is not live or live.source is not source or live.route != route
+                or registered is None or registered[0] is not source or registered[1] != adapter._identity(source)
+                or source.to_dict() != identity or adapter.policies.get(sid) != policy
+                or authority.runner.session_store is not store or store._entries.get(route) is not routed
+                or routed is None or routed.session_id != target or _route_snapshot(store, route) != snapshot):
+            raise AuthorityRefusal('storage_unavailable')
+
+    return _binding(receipt), check
 
 
 async def arestore_local_session(authority, sid):
+    ref, _ = await _restore_with_item(authority, sid)
+    return ref
+
+
+async def _restore_with_item(authority, sid):
     from gateway.session_authorities import require_serving
     from gateway.session_events import async_locked
     from gateway.session_local_adoption import adopt_before_restore
@@ -295,18 +327,17 @@ async def arestore_local_session(authority, sid):
                             raise AuthorityRefusal('not_found')
                         if generation == sessions.read_generation() and _route_snapshot(store, item[2]) == proof[0]:
                             ref = publish_local_session(authority, sid, item, route_proof=proof)
-                            return ref, authority.sessions[sid]
+                            return ref, authority.sessions[sid], item
             except _CatchUpPending:
                 if not await adopt_before_restore(authority, sid):
                     raise
 
     require_serving(authority)
-    ref, live = await shared_read(reads, key, restore)
+    ref, live, item = await shared_read(reads, key, restore)
     require_serving(authority)
     if authority.sessions.get(sid) is not live:
         raise AuthorityRefusal('not_found')
-    return ref
-
+    return ref, item
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):

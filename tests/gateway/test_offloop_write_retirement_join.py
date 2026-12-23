@@ -104,7 +104,7 @@ async def _create_title(authority, owner, tmp_path, db):
 CASES = [
     ('acp-detach', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_detach),
     ('acp-idle-exit', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_idle_exit),
-    ('claim-reopen', 'gateway.session_local_recovery', 'reopen_local_session', _claim_reopen),
+    ('claim-reopen', 'persistence.sqlite.authority._admission_store', 'claim_session_input', _claim_reopen),
     ('create-title', 'gateway.session_local_title', 'title_new_session', _create_title),
 ]
 

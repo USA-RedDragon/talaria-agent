@@ -447,6 +447,7 @@ tests/gateway/test_peer_client_approvals.py
 tests/gateway/test_peer_dm_bot_chat_authority.py
 tests/gateway/test_peer_dm_bot_chat_headless.py
 tests/gateway/test_pending_publication_fence.py
+tests/gateway/test_local_preclaim_restore.py
 tests/gateway/test_pending_steer_drain.py
 tests/gateway/test_planned_stop_watcher.py
 tests/gateway/test_platform_adapter_i18n.py

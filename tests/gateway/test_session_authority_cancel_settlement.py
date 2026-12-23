@@ -107,10 +107,10 @@ async def test_hosted_head_cancelled_during_preclaim_does_not_let_successor_skip
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    async def restore(_authority, _sid):
+    async def restore(_authority, _sid, _live):
         return None
 
-    monkeypatch.setattr(session_local_recovery, 'arestore_local_session', restore)
+    monkeypatch.setattr(session_local_recovery, 'restore_for_claim', restore)
     validated, executed = [], []
     head_checking, release_head = threading.Event(), threading.Event()
 
@@ -159,11 +159,10 @@ async def test_head_cancelled_after_its_last_preclaim_check_does_not_hand_the_cl
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    async def restore(_authority, _sid):
+    async def restore(_authority, _sid, _live):
         return None
 
-    monkeypatch.setattr(session_local_recovery, 'arestore_local_session', restore)
-    monkeypatch.setattr(session_local_recovery, 'reopen_local_session', lambda authority, ref: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_for_claim', restore)
     validated, executed = [], []
     claim_waiting, head_cancelled = threading.Event(), threading.Event()
 

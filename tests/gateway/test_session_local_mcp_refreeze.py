@@ -20,11 +20,10 @@ from tests.waiting import async_wait_until
 def _local_authority(tmp_path, monkeypatch):
     from gateway import session_local_recovery
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    async def restore(_authority, _sid):
+    async def restore(_authority, _sid, _live):
         return None
 
-    monkeypatch.setattr(session_local_recovery, 'arestore_local_session', restore)
-    monkeypatch.setattr(session_local_recovery, 'reopen_local_session', lambda authority, ref: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_for_claim', restore)
     return db, authority
 
 

@@ -29,7 +29,7 @@ async def test_resident_claim_does_not_retry_a_profile_write(tmp_path, monkeypat
         owner = threading.get_ident()
         prepared, allow, locked, release, passed = (threading.Event() for _ in range(5))
         proof = recovery.local_route_proof
-        reopen = recovery.reopen_local_session
+        claim = store.admissions.claim
         attempts = []
 
         def pause(*args):
@@ -45,12 +45,12 @@ async def test_resident_claim_does_not_retry_a_profile_write(tmp_path, monkeypat
                 locked.set()
                 assert release.wait(5)
 
-        def restored(*args):
+        def restored(**kwargs):
             passed.set()
-            return reopen(*args)
+            return claim(**kwargs)
 
         monkeypatch.setattr(recovery, 'local_route_proof', pause)
-        monkeypatch.setattr(recovery, 'reopen_local_session', restored)
+        monkeypatch.setattr(store.admissions, 'claim', restored)
         task = asyncio.create_task(authority._claim_next(ref, authority.sessions[ref.session_id]))
         writer = None
         try:
@@ -111,3 +111,74 @@ async def test_local_proof_must_still_hold_inside_claim(tmp_path, monkeypatch, c
         assert store.admissions.get(admission_id=head.admission_id).status == 'queued'
         assert store.sessions.get(sid).runtime_generation == generation
         assert sid not in authority.executing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('repair', [False, True])
+@pytest.mark.parametrize('race', ['redirect', 'compression', 'route', 'source', 'drain'])
+async def test_stale_local_claim_never_reopens(tmp_path, monkeypatch, race, repair):
+    from tests.gateway.test_local_receipt_untracked_compression import _compact_like_0_22_2
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, target, other):
+        store = authority.persistence
+        head = _queue(connection, authority, ref)
+        sid = ref.session_id
+        live = authority.sessions[sid]
+        entries = authority.runner.session_store._entries
+        if repair:
+            entries.pop(live.route)
+        if race != 'compression':
+            store.sessions.end(target, 'tui_shutdown')
+        store.sessions.end(other, 'tui_shutdown')
+        generation = store.sessions.get(sid).runtime_generation
+        proof = recovery.local_route_proof
+        claim = store.admissions.claim
+        changed = False
+
+        def after_proof(*args):
+            nonlocal changed
+            result = proof(*args)
+            if not repair and not changed:
+                changed = True
+                change_storage()
+            return result
+
+        def change_storage():
+            if race == 'redirect':
+                receipt = json.loads(store.state_meta.get(policy_key(sid)))
+                receipt['entry']['session_id'] = other
+                store.state_meta.set(policy_key(sid), json.dumps(receipt))
+            elif race == 'compression':
+                _compact_like_0_22_2(store, target, 'classic-child')
+
+        def before_write(**kwargs):
+            if repair:
+                change_storage()
+            if race == 'route':
+                entries[live.route].session_id = other
+            elif race == 'source':
+                live.source.user_id = 'changed'
+            elif race == 'drain':
+                authority.runner._draining = True
+            return claim(**kwargs)
+
+        monkeypatch.setattr(recovery, 'local_route_proof', after_proof)
+        monkeypatch.setattr(store.admissions, 'claim', before_write)
+        try:
+            claimed, _ = await authority._claim_next(ref, live)
+            assert claimed is False
+        except AuthorityRefusal as exc:
+            assert exc.reason in ('storage_unavailable', 'runtime_draining', 'admission_conflict')
+        finally:
+            authority.runner._draining = False
+        assert store.sessions.get(target).end_reason == ('compression' if race == 'compression' else 'tui_shutdown')
+        assert store.sessions.get(other).end_reason == 'tui_shutdown'
+        assert store.sessions.get(sid).runtime_generation == generation
+        assert store.admissions.get(admission_id=head.admission_id).status == 'queued'
+        assert sid not in authority.executing
+        if race == 'compression':
+            monkeypatch.setattr(store.admissions, 'claim', claim)
+            claimed, _ = await authority._claim_next(ref, live)
+            assert claimed['admission_id'] == head.admission_id
+            assert store.bindings.receipt(sid).current_target == 'classic-child'
+            assert store.sessions.get(target).end_reason == 'compression'

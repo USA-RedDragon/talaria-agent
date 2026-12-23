@@ -1587,10 +1587,10 @@ class SessionAuthority:
                 from gateway.session_mutation_policy import apply_pending_workspace
                 await apply_pending_workspace(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
-            local_binding = None
+            local_proof = None
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_for_claim
-                local_binding = await restore_for_claim(self, ref.session_id, live)
+                local_proof = await restore_for_claim(self, ref.session_id, live)
                 if first['request_id'].startswith('hosted:'):
                     from gateway.session_hosted_transport import check_remote_hosted_admission
                     if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
@@ -1613,14 +1613,10 @@ class SessionAuthority:
                 # once the head is authorized: a refused head spawns no server and commits no change.
                 from gateway.session_local_mcp import refreeze_editor_mcp
                 await refreeze_editor_mcp(self, ref, live)
-                # The first real turn reopens a finalized row (#85303): mounts are reads, and
-                # SessionStore would route a stamped row as stale onto a FRESH session. A write: off-loop,
-                # tracked so retirement and the shutdown close gate count it.
-                from gateway.session_local_recovery import reopen_local_session
-                from gateway.session_runtime_workers import tracked_write
-                from gateway.session_completion_notes import noted_completion
-                if not noted_completion(first):  # a note leaves a closed row closed (session_completion_notes)
-                    await tracked_write(self, partial(reopen_local_session, self, ref))
+                if local_proof is not None and getattr(self, '_local_editor_mcp', None):
+                    # A refreeze can replace the policy. The new proof needs fresh authorization.
+                    if (await restore_for_claim(self, ref.session_id, live))[0] != local_proof[0]:
+                        return False, first
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
                 target = await asyncio.to_thread(self.physical_target, ref)
@@ -1637,7 +1633,7 @@ class SessionAuthority:
                 from gateway.session_runtime_workers import tracked_write
                 check_api_turn(self, ref, first['payload'])
                 await tracked_write(self, partial(reopen_api_session, self, ref))
-            elif first is not None and live.detached:
+            elif first is not None and local_proof is None and live.detached:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
                 # does. A note leaves it closed, as a local one's does (session_completion_notes).
                 from gateway.session_completion_notes import noted_completion, reopen_for_turn
@@ -1659,12 +1655,12 @@ class SessionAuthority:
                 return False, first
             self._require_admission_open()
             live.rescan = False
-            row = await self._claim_and_stamp(ref, live, first, store, local_binding=local_binding)
+            row = await self._claim_and_stamp(ref, live, first, store, local_proof=local_proof)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
-    async def _claim_and_stamp(self, ref, live, first, store, *, local_binding=None):
+    async def _claim_and_stamp(self, ref, live, first, store, *, local_proof=None):
         from gateway.session_runtime_workers import joined_task, track_mutation
         loop = asyncio.get_running_loop()
         ready, stamped = loop.create_future(), loop.create_future()
@@ -1672,9 +1668,16 @@ class SessionAuthority:
         live.claiming = first
         source, route = live.source, live.route
 
+        local_binding, check = local_proof or (None, None)
+        from gateway.session_completion_notes import noted_completion
+        # A note leaves a finalized row closed. A real turn must reopen only the
+        # validated tip in the same write that wins the FIFO head (#85303).
+        reopen = local_binding is not None and not noted_completion(first)
+
         def claim():
             return store.admissions.claim(epoch=self.epoch, session_id=ref.session_id,
-                                          gate=self.gate_refusal(), head=head, local_binding=local_binding)
+                                          gate=partial(self.gate_refusal, check), head=head,
+                                          local_binding=local_binding, reopen_local=reopen)
 
         async def own_claim():
             try:
@@ -1703,6 +1706,8 @@ class SessionAuthority:
                 self._require_admission_open()
                 if source is not live.source or route != live.route:
                     return False
+                if check is not None:
+                    check()
                 running = getattr(self.runner, '_is_session_running', None)
                 if running is not None and running(route):
                     return 'classic_busy'

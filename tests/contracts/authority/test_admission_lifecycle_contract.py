@@ -43,6 +43,34 @@ def test_claim_raises_the_gate_after_the_epoch_and_before_the_session(backend, s
     assert store.admissions.list(session_id=SESSION)[0].status == "queued"
 
 
+@pytest.mark.parametrize('reopen', [False, True])
+def test_only_a_validated_local_turn_claim_reopens_the_tip(backend, scope_a, reopen):
+    from dataclasses import replace
+    from persistence.authority.bindings import local_session_id
+    from tests.contracts.authority.test_bindings_contract import make_binding
+
+    store = backend.open(scope_a)
+    epoch = store.runtime.begin_epoch(instance_id='local')
+    sid = local_session_id('default', 'user-1', 'req-1')
+    binding = store.bindings.reserve(epoch=epoch, binding=make_binding(sid), owner=None).binding
+    head = _admit(store, epoch, 'first', session_id=sid, principal_id=binding.principal_id)
+    store.sessions.end(sid, 'tui_shutdown')
+    claim = store.admissions.claim
+    args = dict(session_id=sid, local_binding=binding, reopen_local=True)
+    assert claim(epoch=epoch, head='stale', **args) is False
+    with pytest.raises(FenceStale):
+        claim(epoch=epoch + 1, **args)
+    with pytest.raises(AuthorityRefusal):
+        claim(epoch=epoch, gate=GateRefusal('runtime_draining'), **args)
+    wrong = replace(binding, policy={**binding.policy, 'model': 'different'})
+    assert claim(epoch=epoch, session_id=sid, local_binding=wrong, reopen_local=True) is False
+    assert store.sessions.get(sid).end_reason == 'tui_shutdown'
+    assert store.admissions.get(admission_id=head.admission_id).status == 'queued'
+    claimed = claim(epoch=epoch, head=head.admission_id, session_id=sid, local_binding=binding, reopen_local=reopen)
+    assert claimed.admission_id == head.admission_id
+    assert store.sessions.get(sid).end_reason == (None if reopen else 'tui_shutdown')
+
+
 def test_a_gate_refusal_claims_nothing(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)
