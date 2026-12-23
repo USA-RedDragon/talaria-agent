@@ -251,6 +251,8 @@ async def test_restart_resume_burst_stays_under_cpu_budget(tmp_path, monkeypatch
               f'cpu/reopen={used / completed:.6f}s mean wall={sum(elapsed) / completed:.3f}s '
               f'p95={p95:.3f}s max={max(elapsed):.3f}s '
               f'generation checks={len(probes)}')
+        assert used / completed <= .075, 'restart exceeded 75 ms CPU per reopen'
+        assert p95 < 5 and wall < 6, 'restart backlog drained too slowly'
         assert used / wall <= .2
         assert len(probes) <= 10 * len(ids)
     finally:
@@ -384,18 +386,20 @@ def _mixed_gateway(directory, seconds):
     """Repeat the schedule over authenticated WebSockets on a separate real owner.
 
     The process isolates gateway singletons and the scripted loopback provider. Its CPU
-    includes the model peer and viewer; don't count setup or normalize a faster replay.
+    includes startup, cold reopens, the model peer and viewer. Never credit extra
+    time for setup, delayed requests or a compressed replay.
     """
     import json
     from pathlib import Path
     import subprocess
     import sys
-    from tests.gateway.fixtures.local_recovery_probe import child_env
+    from tests.gateway.fixtures.local_recovery_probe import child_env, seed_offline_models_dev
 
     root = Path(__file__).resolve().parents[2]
     home, user = directory / 'state', directory / 'user'
     home.mkdir()
     user.mkdir()
+    seed_offline_models_dev(home)
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
@@ -405,9 +409,13 @@ def _mixed_gateway(directory, seconds):
                             input=json.dumps(schedule), check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     metrics = json.loads((home / 'metrics.json').read_text())
-    busy = metrics['cpu'] / metrics['wall']
+    busy = (metrics['startup_cpu'] + metrics['cpu']) / min(metrics['wall'], seconds)
     throughput = sum(metrics['completed'].values()) / metrics['wall']
     print(f'mixed gateway={busy * 1000:.2f}m scheduled throughput={throughput:.3f}/s {metrics}', flush=True)
+    assert metrics['reopened'] == 40, metrics
+    assert metrics['restart_p95'] < 5 and metrics['restart_wall'] < 6, metrics
+    assert metrics['peak_minute'] <= .200, metrics
+    assert metrics['restart_cpu'] / metrics['reopened'] <= .075, metrics
     assert metrics['completed'] == _HUB_MIX
     assert metrics['parents'] == _HUB_MIX['session.resume']
     assert metrics['inputs'] == metrics['children'] == 2 * metrics['parents']

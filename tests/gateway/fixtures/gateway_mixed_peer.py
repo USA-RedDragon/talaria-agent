@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -19,19 +20,62 @@ from tests.gateway.fixtures.subagent_live_peer import Peer, Viewer
 from tests.waiting import async_wait_until
 
 
+async def seed(owner, store):
+    """Populate the previous owner in its own process, with no hot caches carried over."""
+    from tests.fixtures.legacy_seed import append_message
+
+    ids = []
+    for i in range(40):
+        created = await owner.rpc('session.create', request_id=f'mixed-{i}', source='gui',
+                                  toolsets=['terminal', 'delegation'])
+        sid = created['session_id']
+        append_message(store, sid, 'user', f'{sid} question')
+        append_message(store, sid, 'assistant', f'{sid} answer')
+        ids.append(sid)
+    Path('previous.json').write_text(json.dumps(ids))
+
+
+def minute_rates(samples):
+    """Upper bounds for *every* sliding minute, sampled at existing arrivals and the end.
+
+    A window ending between two samples uses CPU up to the later sample and
+    starts at or before the earlier sample minus 60s. Never give the extra
+    CPU extra time. A shortened diagnostic replay gets only its actual wall.
+    """
+    rates = []
+    left = 0
+    for i, (wall, used) in enumerate(samples):
+        if wall < 60:
+            continue
+        while samples[left + 1][0] <= samples[i - 1][0] - 60:
+            left += 1
+        rates.append((used - samples[left][1]) / 60)
+    if not rates:
+        rates.append(samples[-1][1] / samples[-1][0])
+    return rates[0], max(rates)
+
+
 async def exercise(owner, viewer, schedule):
     completed = Counter()
     inputs, live, children = [], set(), set()
-    parents = []
-    for i in range(sum(method == 'session.resume' for _, method, _ in schedule)):
-        created = await owner.rpc('session.create', request_id=f'mixed-{i}', source='gui',
-                                  toolsets=['terminal', 'delegation'])
-        parents.append(created['session_id'])
+    ids = json.loads(Path('previous.json').read_text())
+    parents = ids[:sum(method == 'session.resume' for _, method, _ in schedule)]
+
+    async def reopen(sid):
+        reply = await owner.rpc('session.resume', session_id=sid)
+        assert reply['session_id'] == sid and reply['subscription_id'], reply
+        assert [row['content'] for row in reply['messages']] == [f'{sid} question', f'{sid} answer']
+        return time.monotonic() - start
+
+    async def restart():
+        elapsed = await asyncio.gather(*(reopen(sid) for sid in ids))
+        return dict(reopened=len(elapsed), restart_wall=time.monotonic() - start,
+                    restart_cpu=time.process_time() - cpu, restart_p95=sorted(elapsed)[37])
 
     async def submit(sid, text):
         before = time.monotonic()
         receipt = await owner.rpc('prompt.submit', session_id=sid, input_id=text, text=text)
-        assert receipt['admission_id']
+        assert receipt.get('admission_id'), receipt
         inputs.append(time.monotonic() - before)
 
     def events(sid, kind):
@@ -88,19 +132,27 @@ async def exercise(owner, viewer, schedule):
         completed[method] += 1
 
     start, cpu = time.monotonic(), time.process_time()
+    # Charge the first minute for the entire fresh process, including cold
+    # imports and gateway startup. The seeding process contributes no time.
+    samples = [(0., 0.)]
     async with asyncio.TaskGroup() as group:
+        burst = group.create_task(restart())
         for offset, method, index in schedule:
             remaining = start + offset - time.monotonic()
             if remaining > 0:
                 await asyncio.sleep(remaining)
+            samples.append((time.monotonic() - start, time.process_time()))
             group.create_task(poll(method, index))
     for sid in parents:
         page = await viewer.rpc('session.transcript', session_id=sid)
         text = [r.get('text') for r in page['rows']]
         assert f'delegate-{sid}' in text and f'follow-{sid}' in text and 'PARENT_DONE' in text, text
     used, wall = time.process_time() - cpu, time.monotonic() - start
+    samples.append((wall, cpu + used))
+    first, peak = minute_rates(samples)
     assert all(deltas[sid] > 0 for sid in parents), deltas
-    return dict(completed=completed, parents=len(parents), inputs=len(inputs), max_submit=max(inputs),
+    return dict(**burst.result(), startup_cpu=cpu, first_minute=first, peak_minute=peak,
+                completed=completed, parents=len(parents), inputs=len(inputs), max_submit=max(inputs),
                 live=len(live), children=len(children), deltas=sum(deltas.values()), cpu=used, wall=wall)
 
 
@@ -124,12 +176,17 @@ async def probe(schedule):
 
     try:
         async with connect('owner') as sender, connect('viewer') as observer:
+            if schedule is None:
+                return await seed(Viewer(sender), runner.session_store.persistence)
             return await exercise(Viewer(sender), Viewer(observer), schedule)
     finally:
         await stop_gateway_api(api)
 
 
 def main():
+    if sys.argv[1:] == ['--seed']:
+        asyncio.run(probe(None))
+        return
     schedule = json.load(sys.stdin)
     home = Path(os.environ['HERMES_HOME'])
     server = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
@@ -142,6 +199,7 @@ def main():
         'streaming:\n  enabled: false\ndelegation:\n  max_spawn_depth: 2\n'
         'auxiliary:\n  title_generation:\n    enabled: false\n')
     try:
+        subprocess.run([sys.executable, __file__, '--seed'], check=True, timeout=90)
         result = asyncio.run(probe(schedule))
         # The viewer's tool row shows its arguments even when execution fails.
         # Count actual leaf writes, not the peer's scripted final response.
