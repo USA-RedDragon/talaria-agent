@@ -2,7 +2,10 @@
 
 import asyncio
 import datetime as dt
+import sqlite3
 import sys
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -11,6 +14,8 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from persistence import StoreUnavailable
+from persistence_assembly import open_discord_recovery_ledger
 
 
 def _ensure_discord_mock():
@@ -112,6 +117,24 @@ def make_bot_message(*, message_id=1, content="please ingest", channel=None, men
     )
     message.author.bot = True
     return message
+
+
+@pytest.mark.asyncio
+async def test_unavailable_recovery_ledger_aborts_before_discord_history(adapter, monkeypatch):
+    class UnavailableLedger:
+        def check_available(self):
+            raise StoreUnavailable("unavailable fixture ledger")
+
+    monkeypatch.setattr(adapter, "_discord_recovery_store", UnavailableLedger())
+    start = MagicMock()
+    history = MagicMock()
+    monkeypatch.setattr(adapter, "_record_recovery_scan_start", start)
+    monkeypatch.setattr(adapter, "_iter_missed_message_backfill_candidates", history)
+
+    await adapter._run_missed_message_backfill()
+
+    start.assert_not_called()
+    history.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -336,36 +359,20 @@ def test_explicit_empty_backfill_channel_list_disables_the_scan(monkeypatch):
     assert "555" in default._missed_message_backfill_channels()
 
 
-def test_recovery_ledger_prunes_expired_rows(adapter):
-    old = (datetime.now(dt.UTC) - dt.timedelta(days=31)).isoformat()
+def test_recovery_ledger_prunes_expired_rows_after_reopen(tmp_path):
+    ledger = open_discord_recovery_ledger(tmp_path)
+    old = time.time() - 31 * 86400
+    ledger.record_response("old-message", completed=True, response_message_id="old-reply", at=old)
+    ledger.record_response("fresh-message", completed=True, response_message_id="fresh-reply", at=time.time())
+    ledger.advance_channel_cursor("old-channel", "old-message", at=old)
+    ledger.start_scan("old-scan", channels={"old-channel"}, window_seconds=3600, limit=10, at=old)
 
-    def insert_old_rows(conn):
-        conn.execute(
-            "INSERT INTO discord_messages "
-            "(message_id, status, updated_at) VALUES ('old-message', 'responded', ?)",
-            (old,),
-        )
-        conn.execute(
-            "INSERT INTO discord_recovery_scans "
-            "(scan_id, started_at, completed_at, status, channels, window_seconds, limit_count) "
-            "VALUES ('old-scan', ?, ?, 'success', '[]', 3600, 10)",
-            (old, old),
-        )
-
-    adapter._with_discord_recovery_db(insert_old_rows)
-    adapter._discord_recovery_store._initialized = False
-    adapter._with_discord_recovery_db(lambda _conn: None)
-
-    def count_old(conn):
-        messages = conn.execute(
-            "SELECT COUNT(*) FROM discord_messages WHERE message_id='old-message'"
-        ).fetchone()[0]
-        scans = conn.execute(
-            "SELECT COUNT(*) FROM discord_recovery_scans WHERE scan_id='old-scan'"
-        ).fetchone()[0]
-        return messages, scans
-
-    assert adapter._with_discord_recovery_db(count_old) == (0, 0)
+    reopened = open_discord_recovery_ledger(tmp_path)
+    assert not reopened.is_complete("old-message")
+    assert reopened.is_complete("fresh-message")
+    assert reopened.get_channel_cursor("old-channel") is None
+    with closing(sqlite3.connect(tmp_path / "gateway" / "discord_message_recovery.db")) as conn:
+        assert conn.execute("SELECT 1 FROM discord_recovery_scans WHERE scan_id='old-scan'").fetchone() is None
 
 
 @pytest.mark.asyncio
@@ -527,15 +534,16 @@ async def test_redispatch_of_one_message_is_bounded(adapter, monkeypatch):
         await adapter._run_missed_message_backfill()
     assert adapter._handle_message.await_count == 1  # active claim survives the scan's 'discovered' write
 
-    # Claim expired (turn died): the lifetime cap still bounds total re-dispatch.
-    def _expire(conn):
-        conn.execute("UPDATE discord_messages SET status='failed' WHERE message_id='95'")
-    adapter._with_discord_recovery_db(_expire)
+    # Claim expired (turn died): discovery must not refresh it, and the lifetime cap still bounds re-dispatch.
+    def expire():
+        adapter._discord_recovery_store.start_processing("95", emoji_ack=False, at=time.time() - 601)
+
+    expire()
     adapter._handle_message = AsyncMock(return_value=True)
     for _ in range(4):
         adapter._dedup.discard("95")
         await adapter._run_missed_message_backfill()
-        adapter._with_discord_recovery_db(_expire)
+        expire()
     assert adapter._handle_message.await_count == 1  # attempts: 1 (above) + 1 == max_attempts
 
 

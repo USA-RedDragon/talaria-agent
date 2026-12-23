@@ -286,8 +286,7 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     from hermes_cli import projects_db
     from hermes_cli import kanban_db_connect as kbc
     from persistence.sqlite._holder import StoreHolder
-    from persistence_assembly import open_persistence_reader
-    from plugins.platforms.discord.recovery import DiscordRecoveryStore
+    from persistence_assembly import open_discord_recovery_ledger, open_persistence_reader
     from tests.fixtures.storage_holder import raw_holder
     from tools import async_delegation
 
@@ -313,10 +312,12 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
     finally:
         cron_conn.close()
 
-    discord = DiscordRecoveryStore(hermes_home=tmp_path)
-    observed["discord_recovery"] = discord.call(
-        lambda conn: conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-    )
+    open_discord_recovery_ledger(tmp_path).check_available()
+    discord_conn = sqlite3.connect(tmp_path / "gateway" / "discord_message_recovery.db")
+    try:
+        observed["discord_recovery"] = discord_conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    finally:
+        discord_conn.close()
 
     session_db = StoreHolder(db_path=tmp_path / "state.db")
     try:
@@ -376,9 +377,11 @@ def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("move", ("delete", "rename"))
 def test_discord_recovery_ledger_skips_a_deleted_or_renamed_profile_home(tmp_path, move):
-    from plugins.platforms.discord.recovery import DiscordRecoveryStore
+    from persistence import StoreUnavailable
+    from persistence_assembly import open_discord_recovery_ledger
     from tests.fixtures.dead_profile_home import dead_named_home
 
     home = dead_named_home(tmp_path, move)
-    assert DiscordRecoveryStore(hermes_home=home).call(lambda conn: "wrote", default="skipped") == "skipped"
+    with pytest.raises(StoreUnavailable):
+        open_discord_recovery_ledger(home).check_available()
     assert not home.exists()

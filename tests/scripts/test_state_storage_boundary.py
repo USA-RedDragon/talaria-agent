@@ -44,8 +44,7 @@ LOCAL = {
     # External database formats and plugin-private databases.
     'hermes_cli/browser_connect.py', 'tools/browser_real_profile_logins.py', 'tools/read_extract.py',
     'optional-skills/mcp/fastmcp/templates/database_server.py', 'plugins/plugin_storage.py',
-    'plugins/memory/retaindb/__init__.py', 'plugins/platforms/discord/adapter.py',
-    'plugins/platforms/discord/recovery.py', 'plugins/platforms/matrix/adapter.py',
+    'plugins/memory/retaindb/__init__.py', 'plugins/platforms/matrix/adapter.py',
     # SQLite file utilities, runtime diagnostics and backup of non-store files.
     'sqlite_support.py', 'hermes_cli/sqlite_safe_read.py', 'hermes_cli/sqlite_util.py',
     'hermes_cli/doctor_platform.py', 'hermes_cli/backup_integrity.py', 'hermes_cli/backup_restore.py',
@@ -108,7 +107,9 @@ def _raw(node, path):
         if name in {'__import__', 'import_module'} and node.args:
             return _driver(str(getattr(node.args[0], 'value', '')), path)
         if name == 'getattr' and len(node.args) > 1:
-            if path == 'acp_adapter/gateway_server.py' and getattr(node.args[0], 'id', '') == 'conn':
+            if (path, getattr(node.args[0], 'id', '')) in {
+                ('acp_adapter/gateway_server.py', 'conn'), ('plugins/platforms/discord/adapter.py', 'socket'),
+            } and getattr(node.args[1], 'value', None) == '_conn':
                 return False
             return getattr(node.args[1], 'value', None) in RAW | {'_conn'}
         if name == 'execute' and node.args:
@@ -154,6 +155,11 @@ def test_boundary_detects_relative_import_of_sqlite_helper():
 def test_file_helper_exception_does_not_allow_driver():
     assert _violations('import sqlite3\nfrom hermes_cli.sqlite_safe_read import offline_file_access',
                        'agent/context_references.py') == {1}
+
+
+def test_discord_transport_exception_does_not_allow_driver():
+    path = 'plugins/platforms/discord/adapter.py'
+    assert _violations('getattr(socket, "_conn", None)\nimport sqlite3\ngetattr(store, "_conn", None)', path) == {2, 3}
 
 
 def test_application_uses_persistence_contracts():

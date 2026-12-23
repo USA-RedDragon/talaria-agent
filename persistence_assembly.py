@@ -27,6 +27,7 @@ from persistence.conversation.companion import CompanionReader
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 from persistence.core.errors import StorageDiagnostics
+from persistence.gateway.discord_recovery import DiscordRecoveryLedger
 from persistence.gateway.group_activity import GroupActivityReader
 from persistence.gateway.hosted_rooms import LegacyHostedRoomRepository
 
@@ -37,6 +38,7 @@ __all__ = [
     "copy_local_database",
     "live_stores",
     "open_companion_reader",
+    "open_discord_recovery_ledger",
     "open_group_activity_reader",
     "open_legacy_hosted_rooms",
     "open_persistence",
@@ -282,6 +284,12 @@ def open_turn_carry_reader(home: Path) -> TurnCarryReader:
     from persistence.sqlite.authority._runtime import SQLiteTurnCarryReader
 
     return SQLiteTurnCarryReader(Path(home) / "state.db")
+
+
+def open_discord_recovery_ledger(home: Path) -> DiscordRecoveryLedger:
+    from persistence.sqlite.gateway.discord_recovery import SQLiteDiscordRecoveryLedger
+
+    return SQLiteDiscordRecoveryLedger(home)
 
 
 def open_group_activity_reader(database: Path) -> GroupActivityReader:

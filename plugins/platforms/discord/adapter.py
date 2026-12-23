@@ -300,6 +300,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
 from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_refusal
+from persistence import PersistenceError
 
 from gateway.platforms.helpers import (
     MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets, is_discord_channel_obfuscated,
@@ -1290,8 +1291,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._last_dispatched_event_monotonic: Optional[float] = None
         self._missed_message_backfill_task: Optional[asyncio.Task] = None
         from hermes_constants import get_hermes_home
-        from plugins.platforms.discord.recovery import DiscordRecoveryStore
-        self._discord_recovery_store = DiscordRecoveryStore(get_hermes_home())
+        from persistence_assembly import open_discord_recovery_ledger
+        self._discord_recovery_store = open_discord_recovery_ledger(get_hermes_home())
         # Dedup cache: Discord RESUME replays events after reconnects.
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
@@ -2464,10 +2465,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if not self._client:
             return
         channels = self._missed_message_backfill_channels()
-        ledger_ok = await self._with_discord_recovery_db_async(
-            lambda conn: conn.execute("SELECT 1").fetchone() is not None, False,
-        )
-        if not ledger_ok:
+        try:
+            await asyncio.to_thread(self._discord_recovery_store.check_available)
+        except PersistenceError as exc:
+            logger.warning("Discord recovery ledger unavailable: %s", exc)
             logger.error(
                 "[%s] Missed-message recovery aborted: durable ledger unavailable", self.name,
             )
@@ -2646,32 +2647,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def _discord_recovery_cursor(self, channel_id: str) -> Optional[str]:
         if not channel_id:
             return None
-
-        def _op(conn):
-            row = conn.execute(
-                "SELECT last_message_id FROM discord_recovery_cursors WHERE channel_id=?",
-                (channel_id,),
-            ).fetchone()
-            return str(row[0]) if row else None
-        return self._with_discord_recovery_db(_op)
+        return self._recovery_call(self._discord_recovery_store.get_channel_cursor, channel_id)
 
     def _advance_discord_recovery_cursor(self, channel_id: str, message_id: str) -> None:
         if not channel_id or not message_id:
             return
-        now = self._utc_now_iso()
-
-        def _op(conn):
-            conn.execute(
-                """
-                INSERT INTO discord_recovery_cursors (channel_id, last_message_id, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(channel_id) DO UPDATE SET
-                    last_message_id=excluded.last_message_id,
-                    updated_at=excluded.updated_at
-                """,
-                (channel_id, message_id, now),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(
+            self._discord_recovery_store.advance_channel_cursor, channel_id, message_id, at=time.time(),
+        )
 
     async def _should_backfill_discord_message(self, message: Any) -> bool:
         """Return True when a recent Discord message still needs Hermes work."""
@@ -2728,16 +2711,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         thread = getattr(message, "thread", None)
         return thread is not None and await _scan_history(thread)
 
-    def _with_discord_recovery_db(self, fn, default=None):
-        return self._discord_recovery_store.call(fn, default)
-
-    async def _with_discord_recovery_db_async(self, fn, default=None):
-        return await asyncio.to_thread(self._discord_recovery_store.call, fn, default)
-
-    @staticmethod
-    def _utc_now_iso() -> str:
-        import datetime as _dt
-        return _dt.datetime.now(_dt.UTC).isoformat()
+    def _recovery_call(self, operation, *args, default=None, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except PersistenceError as exc:
+            logger.warning("Discord recovery ledger unavailable: %s", exc)
+            return default
 
     def _message_channel_ids(self, message: Any) -> tuple[str, Optional[str], Optional[str]]:
         channel = getattr(message, "channel", None)
@@ -2755,35 +2734,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         channel_id, thread_id, parent_id = self._message_channel_ids(message)
         author_id = str(getattr(getattr(message, "author", None), "id", "") or "")
         created_at = getattr(message, "created_at", None)
-        created_text = created_at.isoformat() if hasattr(created_at, "isoformat") else None
-        now = self._utc_now_iso()
-
-        def _op(conn):
-            existing = conn.execute(
-                "SELECT status, updated_at FROM discord_messages WHERE message_id=?", (message_id,),
-            ).fetchone()
-            # "discovered" only says the scan saw the row: it never overwrites a completed row or an
-            # in-flight claim (queued/processing) — the active-claim guard reads that status and its
-            # original updated_at, so a died dispatch still expires after the 10-minute window.
-            keep = bool(existing) and (existing[0] == "responded" or status == "discovered")
-            final_status = existing[0] if keep else status
-            updated_at = (existing[1] or now) if keep else now
-            conn.execute(
-                """
-                INSERT INTO discord_messages (message_id, channel_id, thread_id, parent_channel_id, author_id, created_at, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    channel_id=excluded.channel_id,
-                    thread_id=excluded.thread_id,
-                    parent_channel_id=excluded.parent_channel_id,
-                    author_id=excluded.author_id,
-                    created_at=COALESCE(discord_messages.created_at, excluded.created_at),
-                    status=?,
-                    updated_at=excluded.updated_at
-                """,
-                (message_id, channel_id, thread_id, parent_id, author_id, created_text, final_status, updated_at, final_status),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(
+            self._discord_recovery_store.record_message_seen, message_id, channel_id=channel_id,
+            thread_id=thread_id, parent_channel_id=parent_id, author_id=author_id,
+            created_at=created_at.timestamp() if isinstance(created_at, dt.datetime) else None,
+            status=status, at=time.time(),
+        )
 
     def _record_recovery_attempt(self, message: Any, *, status: str, error: Optional[str] = None) -> None:
         if not self._missed_message_backfill_enabled():
@@ -2792,21 +2748,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(message, "id", "") or "")
         if not message_id:
             return
-        now = self._utc_now_iso()
-        # ``attempts`` counts dispatches (the "queued" transition) so max_attempts is a ceiling on
-        # how many times one message is re-run, not on how many state transitions it saw.
-        dispatched = 1 if status == "queued" else 0
-
-        def _op(conn):
-            conn.execute(
-                """
-                UPDATE discord_messages
-                   SET status=?, attempts=attempts+?, last_attempt_at=?, last_error=?, updated_at=?
-                 WHERE message_id=?
-                """,
-                (status, dispatched, now, error, now, message_id),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(
+            self._discord_recovery_store.record_attempt, message_id, status=status, error=error, at=time.time(),
+        )
 
     def _record_discord_processing_start(self, event: MessageEvent, *, emoji_ack: bool) -> None:
         if not self._missed_message_backfill_enabled():
@@ -2816,14 +2760,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(message, "id", "") or getattr(event, "message_id", "") or "")
         if not message_id:
             return
-        now = self._utc_now_iso()
-
-        def _op(conn):
-            conn.execute(
-                "UPDATE discord_messages SET status='processing', emoji_ack=?, updated_at=? WHERE message_id=?",
-                (1 if emoji_ack else 0, now, message_id),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(self._discord_recovery_store.start_processing, message_id, emoji_ack=emoji_ack, at=time.time())
 
     def _record_discord_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         if not self._missed_message_backfill_enabled():
@@ -2831,29 +2768,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(getattr(event, "raw_message", None), "id", "") or getattr(event, "message_id", "") or "")
         if not message_id:
             return
-        now = self._utc_now_iso()
-        if outcome == ProcessingOutcome.SUCCESS:
-            # SUCCESS means the base delivered the final (or the stream already had). Attribute it
-            # to the inbound id here: streamed/edited finals, fresh-final sends and media-only replies
-            # carry no reply anchor (reply_to_mode "off" never does), so the send-path ledger writer
-            # cannot mark the row and backfill would re-dispatch it on every reconnect (#113631).
-            def _complete(conn):
-                conn.execute(
-                    "UPDATE discord_messages SET status='responded', replied=1, updated_at=? WHERE message_id=?",
-                    (now, message_id),
-                )
-            self._with_discord_recovery_db(_complete)
-            return
-        status = "cancelled" if outcome == ProcessingOutcome.CANCELLED else "failed"
-
-        def _op(conn):
-            conn.execute(
-                "UPDATE discord_messages "
-                "SET status=CASE WHEN status='responded' THEN status ELSE ? END, "
-                "updated_at=? WHERE message_id=?",
-                (status, now, message_id),
-            )
-        self._with_discord_recovery_db(_op)
+        # Streamed/edited finals and unthreaded replies may have no reply anchor (#113631).
+        status = {ProcessingOutcome.SUCCESS: "responded", ProcessingOutcome.CANCELLED: "cancelled"}.get(outcome, "failed")
+        self._recovery_call(self._discord_recovery_store.finish_processing, message_id, status=status, at=time.time())
 
     async def _record_response_async(
         self, reply_to, result: SendResult, content: str, final: bool, metadata: Optional[dict[str, Any]] = None,
@@ -2870,75 +2787,34 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     ) -> None:
         if not self._missed_message_backfill_enabled() or not reply_to:
             return
-        now = self._utc_now_iso()
         completed = bool(final and result.success)
-        status = "responded" if completed else "failed"
-
-        def _op(conn):
-            conn.execute(
-                """
-                INSERT INTO discord_messages (message_id, status, replied, outage_response, response_message_id, updated_at)
-                VALUES (?, ?, ?, 0, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    status=CASE WHEN ? THEN 'responded' ELSE discord_messages.status END,
-                    replied=CASE WHEN ? THEN 1 ELSE discord_messages.replied END,
-                    outage_response=CASE WHEN ? THEN 0 ELSE discord_messages.outage_response END,
-                    response_message_id=COALESCE(?, response_message_id),
-                    updated_at=?
-                """,
-                (
-                    reply_to, status, 1 if completed else 0, result.message_id, now,
-                    1 if completed else 0, 1 if completed else 0, 1 if completed else 0,
-                    result.message_id, now,
-                ),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(
+            self._discord_recovery_store.record_response, reply_to, completed=completed,
+            response_message_id=result.message_id, at=time.time(),
+        )
         if completed:
-            def _channel_for_message(conn):
-                row = conn.execute(
-                    "SELECT COALESCE(thread_id, channel_id) FROM discord_messages "
-                    "WHERE message_id=?",
-                    (reply_to,),
-                ).fetchone()
-                return str(row[0]) if row and row[0] else None
-            channel_id = self._with_discord_recovery_db(_channel_for_message)
+            channel_id = self._recovery_call(self._discord_recovery_store.get_message_channel, reply_to)
             if channel_id:
                 self._advance_discord_recovery_cursor(channel_id, reply_to)
 
     def _discord_message_is_persistently_complete(self, message_id: str) -> bool:
-        if not message_id:
-            return False
-
-        def _op(conn):
-            row = conn.execute("SELECT status, replied, outage_response FROM discord_messages WHERE message_id=?", (message_id,)).fetchone()
-            if not row:
-                return False
-            status, replied, outage = row
-            return status == "responded" and bool(replied) and not bool(outage)
-        return bool(self._with_discord_recovery_db(_op, default=False))
+        return bool(message_id) and self._recovery_call(
+            self._discord_recovery_store.is_complete, message_id, default=False,
+        )
 
     def _discord_message_has_active_claim(self, message_id: str) -> bool:
-        if not message_id:
-            return False
-        cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=10)).isoformat()
-
-        def _op(conn):
-            row = conn.execute(
-                "SELECT status, updated_at FROM discord_messages WHERE message_id=?", (message_id,),
-            ).fetchone()
-            return bool(row and row[0] in {"queued", "processing"} and row[1] >= cutoff)
-        return bool(self._with_discord_recovery_db(_op, default=True))
+        return bool(message_id) and self._recovery_call(
+            self._discord_recovery_store.has_active_claim, message_id, since=time.time() - 600, default=True,
+        )
 
     def _discord_message_attempts_exhausted(self, message_id: str) -> bool:
         """True once a row has been dispatched ``max_attempts`` times (any outcome)."""
         if not message_id:
             return False
         cap = self._missed_message_backfill_max_attempts()
-
-        def _op(conn):
-            row = conn.execute("SELECT attempts FROM discord_messages WHERE message_id=?", (message_id,)).fetchone()
-            return bool(row and int(row[0] or 0) >= cap)
-        exhausted = bool(self._with_discord_recovery_db(_op, default=False))
+        exhausted = self._recovery_call(
+            self._discord_recovery_store.attempts_exhausted, message_id, limit=cap, default=False,
+        )
         if exhausted:
             logger.debug(
                 "[%s] Not re-dispatching Discord message %s: missed_message_backfill.max_attempts (%d) reached",
@@ -2947,26 +2823,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return exhausted
 
     def _record_recovery_scan_start(self, channels: set[str]) -> str:
-        scan_id = f"{int(time.time() * 1000)}-{os.getpid()}"
-        now = self._utc_now_iso()
-
-        def _op(conn):
-            conn.execute(
-                "INSERT OR REPLACE INTO discord_recovery_scans (scan_id, started_at, status, channels, window_seconds, limit_count) VALUES (?, ?, ?, ?, ?, ?)",
-                (scan_id, now, "running", json.dumps(sorted(channels)), self._missed_message_backfill_window_seconds(), self._missed_message_backfill_limit()),
-            )
-        self._with_discord_recovery_db(_op)
+        now = time.time()
+        scan_id = f"{int(now * 1000)}-{os.getpid()}"
+        self._recovery_call(
+            self._discord_recovery_store.start_scan, scan_id, channels=channels,
+            window_seconds=self._missed_message_backfill_window_seconds(), limit=self._missed_message_backfill_limit(), at=now,
+        )
         return scan_id
 
     def _record_recovery_scan_complete(self, scan_id: str, *, status: str, scanned: int, missed: int, dispatched: int, error: Optional[str] = None) -> None:
-        now = self._utc_now_iso()
-
-        def _op(conn):
-            conn.execute(
-                "UPDATE discord_recovery_scans SET completed_at=?, status=?, scanned=?, missed=?, dispatched=?, error=? WHERE scan_id=?",
-                (now, status, scanned, missed, dispatched, error, scan_id),
-            )
-        self._with_discord_recovery_db(_op)
+        self._recovery_call(
+            self._discord_recovery_store.finish_scan, scan_id, status=status, scanned=scanned, missed=missed,
+            dispatched=dispatched, error=error, at=time.time(),
+        )
 
     def _get_discord_command_sync_policy(self) -> str:
         raw = _scoped_gate_env("DISCORD_COMMAND_SYNC_POLICY", "safe").lower()

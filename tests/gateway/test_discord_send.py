@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -73,12 +75,11 @@ async def test_send_rejects_whitespace_and_records_failed_final_reply(
     assert result.error == "Refusing to send empty message"
     get_channel.assert_not_called()
     channel.send.assert_not_awaited()
-    row = adapter._with_discord_recovery_db(
-        lambda conn: conn.execute(
+    with closing(sqlite3.connect(tmp_path / "gateway" / "discord_message_recovery.db")) as conn:
+        row = conn.execute(
             "SELECT status, replied, outage_response, response_message_id "
             "FROM discord_messages WHERE message_id='123'"
         ).fetchone()
-    )
     assert tuple(row) == ("failed", 0, 0, None)
     assert "Dropped empty message to chat=555" in caplog.text
 
