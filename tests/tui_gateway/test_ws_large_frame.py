@@ -82,8 +82,50 @@ async def test_replies_and_events_keep_their_order_around_a_huge_reply() -> None
     big = {'jsonrpc': '2.0', 'id': 1, 'result': {'messages': _rows(20_000)}}
     small = {'jsonrpc': '2.0', 'id': 2, 'result': {'ok': True}}
     event = {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.complete', 'n': 1}}
+    token = {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.delta', 'n': 0}}
+    assert transport.write(token)
     await asyncio.gather(transport.write_async(big), transport.write_async(small), transport.write_async(event))
-    assert [json.loads(line).get('id', 'event') for line in ws.sent] == [1, 2, 'event']
+    assert ws.sent == [json.dumps(frame, ensure_ascii=False) for frame in (token, big, small, event)]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_large_reply_encoding_does_not_send_and_releases_writer(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from tui_gateway import frame_encode, ws as ws_module
+
+    started = asyncio.Event()
+    clock = 0.0
+    finished = False
+
+    def advance() -> float:
+        nonlocal clock
+        started.set()
+        clock += 2 * frame_encode.SLICE_S  # force a yield in the real encoder before it can finish
+        return clock
+
+    async def observe_encoding(*args) -> str:
+        nonlocal finished
+        payload = await frame_encode.encode_frame_sliced(*args)
+        finished = True
+        return payload
+
+    monkeypatch.setattr(frame_encode, 'time', SimpleNamespace(perf_counter=advance))
+    monkeypatch.setattr(ws_module, 'encode_frame_sliced', observe_encoding)
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
+    big = {'jsonrpc': '2.0', 'id': 1, 'result': {'messages': _rows(2000)}}
+    event = {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.complete', 'n': 1}}
+    reply = asyncio.create_task(transport.write_async(big))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    assert not ws.sent
+    assert not reply.done()
+    reply.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reply
+    assert not finished, 'cancelled only after encoding had finished'
+    assert await asyncio.wait_for(transport.write_async(event), timeout=5)
+    assert ws.sent == [json.dumps(event, ensure_ascii=False)]
 
 
 @pytest.mark.asyncio
@@ -211,6 +253,64 @@ def test_the_gateway_listener_runs_the_protocol_that_deflates_off_the_loop() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('compression', [None, 'deflate'])
+async def test_direct_ws_preserves_text_opcode_and_utf8_wire_json(compression):
+    import uvicorn
+    from starlette.websockets import WebSocket
+    from websockets.asyncio.client import connect
+
+    from gateway.session_poll_cache import PollCache
+    from tui_gateway.transport import EncodedFrame
+
+    dirty = 'ünï ☃ 😀 \ud83d/\udc00 \\ud83d "quote" \\ newline\n tab\t nul\0'
+    clean = 'ünï ☃ 😀 \ufffd/\ufffd \\ud83d "quote" \\ newline\n tab\t nul\0'
+    page = {'messages': [{'text': dirty}] * 6000}
+    clean_page = {'messages': [{'text': clean}] * 6000}
+    direct = {'jsonrpc': '2.0', 'id': dirty, 'result': page}
+    cache = PollCache()
+    cache.put(('transcript', 'a'), 1, page)
+    cached = {'jsonrpc': '2.0', 'id': f'cached {dirty}', 'result': cache.get(('transcript', 'a'), 1)}
+    event = {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.complete', 'text': dirty}}
+    # Unlike PollCache's result, this pre-serialized event has not been sanitized yet.
+    preencoded = EncodedFrame(event)
+    preencoded.text = json.dumps(event, ensure_ascii=False)
+    expected = [json.dumps(frame, ensure_ascii=False).encode('utf-8') for frame in (
+        {'jsonrpc': '2.0', 'id': clean, 'result': clean_page},
+        {'jsonrpc': '2.0', 'id': f'cached {clean}', 'result': clean_page},
+        {'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'message.complete', 'text': clean}},
+    )]
+
+    async def app(scope, receive, send):
+        socket = WebSocket(scope, receive=receive, send=send)
+        await socket.accept()
+        transport = WSTransport(socket, asyncio.get_running_loop(), peer='test')
+        await transport.write_async(direct)
+        await transport.write_many_async([cached, preencoded])
+        await socket.close()
+
+    config = uvicorn.Config(app, host='127.0.0.1', port=0, log_level='error', lifespan='off',
+                            ws='tui_gateway.ws_offloop:OffLoopDeflateProtocol')
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(10):
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            async with connect(f'ws://127.0.0.1:{port}/', compression=compression) as connection:
+                assert bool(connection.protocol.extensions) is (compression == 'deflate')
+                for encoded in expected:
+                    text = await connection.recv()
+                    assert type(text) is str  # recv() returns bytes for a binary-opcode message
+                    assert text.encode('utf-8') == encoded
+                await connection.wait_closed()
+                assert connection.close_code == 1000
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
 async def test_cached_result_reuses_clean_json_but_never_the_request_id(monkeypatch):
     from gateway.session_poll_cache import PollCache
     from tui_gateway import frame_encode
@@ -226,11 +326,12 @@ async def test_cached_result_reuses_clean_json_but_never_the_request_id(monkeypa
         return original(text)
 
     monkeypatch.setattr(frame_encode, '_sanitize_surrogates', counted)
+    ws = _Ws()
+    transport = WSTransport(ws, asyncio.get_running_loop(), peer='t')
     for rid in (12, 'request ☃', 'bad \ud83d'):
         result = cache.get(('transcript', 'a'), 1)
         frame = {'jsonrpc': '2.0', 'id': rid, 'result': result}
-        text = await frame_encode.encode_frame_sliced(frame, 'peer', None)
-        assert text == original(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': page}, ensure_ascii=False))
-        assert isinstance(text, frame_encode.CleanText)
+        assert await transport.write_async(frame)
+        assert ws.sent[-1] == original(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': page}, ensure_ascii=False))
         assert await frame_encode.encode_sliced(frame) == json.dumps(frame, ensure_ascii=False)
     assert max(calls, default=0) < 100

@@ -325,10 +325,11 @@ class WSTransport:
                 if is_current is not None and index >= unguarded_prefix and not is_current():
                     return
                 if type(line) is _Deferred:
-                    line = await encode_frame_sliced(line.frame, self._peer, _log)
+                    payload = await encode_frame_sliced(line.frame, self._peer, _log)
                     if self._closed:
                         return
-                payload = line if type(line) is CleanText else _sanitize_ws_text(line)
+                else:
+                    payload = line if type(line) is CleanText else _sanitize_ws_text(line)
                 try:
                     await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
                 except TimeoutError:

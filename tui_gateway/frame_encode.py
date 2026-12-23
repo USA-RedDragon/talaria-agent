@@ -20,7 +20,7 @@ SLICE_S = 0.002
 
 
 class CleanText(str):
-    """A frame text whose lone surrogates were already replaced (``_sanitize_ws_text`` need not scan it again)."""
+    """Marks pre-serialized text whose lone surrogates were already replaced."""
 
     __slots__ = ()
 
@@ -100,16 +100,19 @@ async def encode_sliced(obj, *, slice_s: float = SLICE_S, clean: bool = False) -
     return ''.join(pieces)
 
 
-async def encode_frame_sliced(obj, peer: str, log) -> CleanText:
-    """``serialize_frame`` of a big frame with the loop kept free, lone surrogates replaced. A frame
-    ``json.dumps`` refuses becomes the JSON-RPC error frame, as there."""
+async def encode_frame_sliced(obj, peer: str, log) -> str:
+    """Encode a frame in slices, returning UTF-8-safe text or a JSON-RPC error frame.
+
+    The direct WS caller already knows the result is clean. Wrapping the joined
+    string in the CleanText subtype would copy the entire frame under the GIL.
+    """
     from tui_gateway.transport import EncodedFrame, serialize_frame
     try:
         if (type(obj) is dict and tuple(obj) == ('jsonrpc', 'id', 'result') and obj['jsonrpc'] == '2.0'
                 and type(obj['result']) is EncodedFrame and type(obj['result'].text) is CleanText):
             rid = json.dumps(obj['id'], ensure_ascii=False)
-            return CleanText('{"jsonrpc": "2.0", "id": ' + _sanitize_surrogates(rid)
-                             + ', "result": ' + obj['result'].text + '}')
-        return CleanText(await encode_sliced(obj, clean=True))
+            return ''.join(('{"jsonrpc": "2.0", "id": ', _sanitize_surrogates(rid),
+                            ', "result": ', obj['result'].text, '}'))
+        return await encode_sliced(obj, clean=True)
     except (TypeError, ValueError):
-        return CleanText(_sanitize_surrogates(serialize_frame(obj, peer, log)))  # logs it, answers the error frame
+        return _sanitize_surrogates(serialize_frame(obj, peer, log))  # logs it, answers the error frame
