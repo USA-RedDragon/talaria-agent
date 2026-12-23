@@ -74,6 +74,36 @@ def test_resume_resolves_one_tool_selection_per_policy_refresh(monkeypatch):
     assert calls == [{}, {}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('compacted', [False, True])
+async def test_restart_sizes_live_history_once_only_if_there_is_an_archive(tmp_path, monkeypatch, compacted):
+    from gateway import session_local_recovery as recovery
+    from tests.gateway.test_resume_display_history import _append, _compact
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    sizes = []
+    size = recovery._row_bytes
+
+    def counted(rows):
+        sizes.append(len(rows))
+        return size(rows)
+
+    try:
+        sid = 'chat0000'
+        if compacted:
+            _append(store.persistence, sid, 'TAIL_Q', 'TAIL_A')
+            _compact(store.persistence, sid, 'in_place')
+        monkeypatch.setattr(recovery, '_row_bytes', counted)
+        reply = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': sid}})
+        rows = reply['result']['messages']
+        assert any(row.get('archived') for row in rows) == compacted
+        assert rows[0]['content'] == 'chat0000 question'
+        assert sizes == ([sum(not row.get('archived') for row in rows)] if compacted else [])
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
 def _unrelated_worker():
     # A different RPC consumes CPU while all the admission slots are parked.
     # The old process-wide charge delayed the next admission by ~0.85s.

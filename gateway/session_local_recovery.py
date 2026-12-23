@@ -374,12 +374,12 @@ def display_rows(store, target):
     REST transcript show it: every live row, and the newest compaction-archived rows that fit what the
     live rows leave of ``RESUME_HISTORY_BYTES`` (``truncated`` when older ones were left out). A lineage
     over the resume cap shows only the live rows."""
-    _live_rows_read, ids, kept, truncated = _read_display(store, target)
+    _live_rows_read, ids, kept, truncated, _size = _read_display(store, target)
     return ids, kept, truncated
 
 
 def _read_display(store, target):
-    """``(live rows, live row ids, display rows, truncated)``: ``display_rows`` with the live rows it read."""
+    """``display_rows`` with the live rows it read and their size if the archive needed it."""
     from gateway.rpc_latency import note_count, stage
     from persistence.conversation.messages import ConversationRequest, ResumeTooLarge, TranscriptView
     from storage_limits import resolved_max_resume_messages
@@ -389,7 +389,7 @@ def _read_display(store, target):
     try:
         store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
     except ResumeTooLarge:
-        return live_rows, live, [], False
+        return live_rows, live, [], False, None
     # Only the newest slots that can fit the budget are read (a long chat's whole archive is tens of MB of rows
     # to decode and dedupe, on a worker that holds the GIL against every running turn); the window's margin
     # must fall outside what the budget keeps, else the whole lineage is read as before.
@@ -398,15 +398,15 @@ def _read_display(store, target):
         lineage = [row.as_openai_message() for row in window.messages]
     note_count('window', len(lineage))
     with stage('fit'):
-        kept, truncated = _fit_archive(live_rows, lineage)
+        kept, truncated, live_bytes = _fit_archive(live_rows, lineage)
     if window.exact_from is not None and not _settled(lineage, kept, truncated, window.exact_from, live):
         note_count('wide', 1)
         with stage('lineage'):
             lineage = [row.as_openai_message() for row in store.messages.read_conversation(
                 target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
         with stage('fit'):
-            kept, truncated = _fit_archive(live_rows, lineage)
-    return live_rows, live, kept, truncated
+            kept, truncated, live_bytes = _fit_archive(live_rows, lineage, live_bytes)
+    return live_rows, live, kept, truncated, live_bytes
 
 
 def _settled(window, kept, truncated, exact_from, live):
@@ -426,21 +426,23 @@ def _row_bytes(rows):
 
 
 def _fit_archive(live_rows, display, live_bytes=None):
-    """``(display rows kept, truncated)``: every live row of *display*, and its newest archived rows that fit
+    """``(display rows kept, truncated, live bytes)``: every live row of *display*, and its newest archived rows that fit
     what *live_rows* leave of ``RESUME_HISTORY_BYTES`` (*live_bytes*: their size, when already known). Once one
     does not fit, no older archived row is sized."""
     live = {row['_row_id'] for row in live_rows}
-    kept, used, truncated = [], _row_bytes(live_rows) if live_bytes is None else live_bytes, False
+    kept, used, truncated = [], live_bytes, False
     for row in reversed(display):
         if row['_row_id'] not in live:
             if truncated:
                 continue
+            if used is None:  # No archive: never JSON-encode the live transcript just to size it.
+                used = live_bytes = _row_bytes(live_rows)
             used += len(json.dumps(row, default=str))
             truncated = used > RESUME_HISTORY_BYTES
             if truncated:
                 continue
         kept.append(row)
-    return kept[::-1], truncated
+    return kept[::-1], truncated, live_bytes
 
 
 def tail_window(rows, max_rows=None, max_bytes=None):
@@ -514,8 +516,8 @@ def _read_history(store, target):
     if hit is not None and hit[0] == lineage_revision:
         note_count('cached', 1)
         return hit[1], (hit[2], revision, hit[4])
-    live_rows, live_ids, kept, truncated = _read_display(store, target)
-    rows, live_bytes = (live_ids, kept, truncated), _row_bytes(live_rows)
+    live_rows, live_ids, kept, truncated, live_bytes = _read_display(store, target)
+    rows = live_ids, kept, truncated
     with _history_cache_lock:
         _history_cache.pop(key, None)
         _history_cache[key] = (lineage_revision, rows, live_rows, store, live_bytes)  # the store held: its id stays its own
@@ -689,7 +691,8 @@ def local_history(authority, ref, prepared=None):
         live = _live_rows(store, target)
     elif live_ids - read_live:
         # Rows appended since the prepare count against the archive budget too (no lineage re-read).
-        display, cut = _fit_archive(live, display, None if tail is None else snapshot[2] + _row_bytes(tail))
+        size = None if tail is None or snapshot[2] is None else snapshot[2] + _row_bytes(tail)
+        display, cut, _ = _fit_archive(live, display, size)
         truncated = truncated or cut
     rows = [{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
             for row in _merge_live_in_stored_order(display, live)]
