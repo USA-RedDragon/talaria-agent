@@ -12,7 +12,7 @@ from persistence.conversation.usage import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder, set_token_delta_applier
-from ._read_cache import SessionReadCache
+from ._store.stored_reads import _listing_revisions, _message_reads
 from ._store.sessions import get_recent_session_model_route
 from ._store.usage import (
     auxiliary_usage_by_task, get_prompt_cache_clock, prompt_cache_generation, record_auxiliary_usage,
@@ -59,7 +59,6 @@ class SQLiteUsageRepository:
 
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
-        self._generations = SessionReadCache[int]()
 
     # ── writes ────────────────────────────────────────────────────────────────
 
@@ -129,8 +128,26 @@ class SQLiteUsageRepository:
     def prompt_cache_generation(self, session_id: SessionId) -> int:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            return holder._read_retrying_ioerr(lambda conn: self._generations.read(
-                conn, session_id, lambda: (prompt_cache_generation(conn, session_id), True)))
+            if holder._pinned_read_conn() is not None:
+                return holder._read_retrying_ioerr(lambda conn: prompt_cache_generation(conn, session_id))
+            memo = _message_reads(holder)
+            key = ('prompt-generation', session_id)
+            generation = holder.read_generation()
+            cached = memo.get(key)
+            if cached is not None and cached[0] == generation:
+                return cached[2]
+
+            def read(conn):
+                revisions = _listing_revisions(conn, [session_id])
+                revision = revisions[session_id] if revisions is not None else None
+                if cached is not None and revision is not None and cached[1] == revision:
+                    return revision, cached[2]
+                return revision, prompt_cache_generation(conn, session_id)
+
+            revision, value = holder._read_retrying_ioerr(read)
+            if revision is not None and generation == holder.read_generation():
+                memo.put(key, (generation, revision, value))
+            return value
 
     # ── queue and barrier ─────────────────────────────────────────────────────
 
