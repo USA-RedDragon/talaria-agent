@@ -50,60 +50,6 @@ def _monitor(agent, release):
     return monitor
 
 
-def test_resume_resolves_one_tool_selection_per_policy_refresh(monkeypatch):
-    from gateway import session_policy
-    from gateway.session_policy_refresh import refreshed_policy
-    from tests.gateway.test_restart_reattach_burst import _policy
-
-    calls = []
-    resolve = session_policy._resolve_toolsets
-
-    def counted(*args):
-        calls.append(args[0])
-        return resolve(*args)
-
-    monkeypatch.setattr(session_policy, '_resolve_toolsets', counted)
-    live = {'platform_toolsets': {'cli': ['terminal', 'lab']}, 'mcp_servers': {'lab': {'command': 'lab'}}}
-    policy, _, _ = refreshed_policy(_policy(), live, {})
-    assert {'terminal', 'lab'} <= set(policy.toolsets)
-    assert calls == [{}]
-    live['platform_toolsets']['cli'] = ['file']
-    live['mcp_servers']['lab']['enabled'] = False
-    updated, _, _ = refreshed_policy(policy, live, {})
-    assert 'file' in updated.toolsets and 'lab' not in updated.toolsets
-    assert calls == [{}, {}]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('compacted', [False, True])
-async def test_restart_sizes_live_history_once_only_if_there_is_an_archive(tmp_path, monkeypatch, compacted):
-    from gateway import session_local_recovery as recovery
-    from tests.gateway.test_resume_display_history import _append, _compact
-
-    store, client = await _native(tmp_path, monkeypatch, 1)
-    sizes = []
-    size = recovery._row_bytes
-
-    def counted(rows):
-        sizes.append(len(rows))
-        return size(rows)
-
-    try:
-        sid = 'chat0000'
-        if compacted:
-            _append(store.persistence, sid, 'TAIL_Q', 'TAIL_A')
-            _compact(store.persistence, sid, 'in_place')
-        monkeypatch.setattr(recovery, '_row_bytes', counted)
-        reply = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': sid}})
-        rows = reply['result']['messages']
-        assert any(row.get('archived') for row in rows) == compacted
-        assert rows[0]['content'] == 'chat0000 question'
-        assert sizes == ([sum(not row.get('archived') for row in rows)] if compacted else [])
-    finally:
-        await client.close()
-        store.close_all_db_handles()
-
-
 def _unrelated_worker():
     # A different RPC consumes CPU while all the admission slots are parked.
     # The old process-wide charge delayed the next admission by ~0.85s.
@@ -429,8 +375,43 @@ def _validate_hub_result(method, params, result):
         pytest.fail(f'unexpected method: {method}')
 
 
+def _mixed_gateway(directory, seconds):
+    """Repeat the schedule over authenticated WebSockets on a separate real owner.
+
+    The process isolates gateway singletons and the scripted loopback provider. Its CPU
+    includes the model peer and viewer; don't count setup or normalize a faster replay.
+    """
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+    from tests.gateway.fixtures.local_recovery_probe import child_env
+
+    root = Path(__file__).resolve().parents[2]
+    home, user = directory / 'state', directory / 'user'
+    home.mkdir()
+    user.mkdir()
+    env = child_env()
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
+               PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
+    schedule = [(offset * seconds / _HUB_SECONDS, method, n) for offset, method, n in _hub_schedule()]
+    result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/gateway_mixed_peer.py')],
+                            cwd=directory, env=env, capture_output=True, text=True, timeout=seconds + 120,
+                            input=json.dumps(schedule), check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    metrics = json.loads((home / 'metrics.json').read_text())
+    busy = metrics['cpu'] / metrics['wall']
+    print(f'mixed gateway={busy * 1000:.2f}m {metrics}', flush=True)
+    assert metrics['completed'] == _HUB_MIX
+    assert metrics['parents'] == _HUB_MIX['session.resume']
+    assert metrics['inputs'] == metrics['children'] == 2 * metrics['parents']
+    assert metrics['live'] >= metrics['parents'] and metrics['deltas'] >= metrics['inputs']
+    assert metrics['max_submit'] < 2, metrics
+    return busy
+
+
 @pytest.mark.asyncio
-async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
+async def test_gateway_hub_polling_cpu_budget(tmp_path, tmp_path_factory, monkeypatch):
     import json
     import os
     from collections import Counter
@@ -487,12 +468,12 @@ async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
                 reply = await dispatch(request_id, method, params)
                 assert await transport.write_async(reply)
                 sent.append((request_id, method, params))
-            remaining = start + replay_seconds - time.monotonic()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
         used = time.process_time() - cpu
         wall = time.monotonic() - start
-        busy = (used + background_rate * max(0, _HUB_SECONDS - wall)) / _HUB_SECONDS
+        # Never let a compressed replay divide by time it didn't run, or a late
+        # finish dilute the original budget. Keep the old projection as a floor.
+        projected = (used + background_rate * max(0, _HUB_SECONDS - wall)) / _HUB_SECONDS
+        busy = max(used / wall, projected)
         assert Counter(method for _, method, _ in sent) == _HUB_MIX
         assert sum(params.get('limit') == 20000 for _, _, params in sent) == 3
         for (request_id, method, params), payload in zip(sent, frames, strict=True):
@@ -500,7 +481,7 @@ async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
             assert reply['jsonrpc'] == '2.0' and reply['id'] == request_id and 'error' not in reply
             _validate_hub_result(method, params, reply['result'])
         print(f'hub polling {phase}={busy * 1000:.2f}m cpu={used:.3f}s wall={wall:.3f}s '
-              f'normalized={_HUB_SECONDS}s real_cadence={real_cadence} frames={len(frames)}', flush=True)
+              f'projected={projected * 1000:.2f}m real_cadence={real_cadence} frames={len(frames)}', flush=True)
         return busy
 
     try:
@@ -534,10 +515,15 @@ async def test_gateway_hub_polling_cpu_budget(tmp_path, monkeypatch):
         wait_rate = await quiet_cpu(4)
         assert not any(task.done() for task in tasks)
         print(f'hub gateway waiting without polling={wait_rate * 1000:.2f}m lanes={lane_count}', flush=True)
-        busy = await replay('active', wait_rate, cursors)
+        # Keep the unchanged quiet-roster baseline; also measure an independent owner
+        # serving new rows, real child work and input at the same arrival times.
+        mixed_dir = tmp_path_factory.mktemp('mixed')
+        busy, mixed = await asyncio.gather(replay('parked', wait_rate, cursors),
+                                           asyncio.to_thread(_mixed_gateway, mixed_dir, replay_seconds))
         for task in tasks:
             assert not task.done(), task.exception()
         assert busy <= .200, f'gateway active hub polling CPU {busy * 1000:.2f}m exceeds 200m'
+        assert mixed <= .200, f'gateway mixed hub CPU {mixed * 1000:.2f}m exceeds 200m'
         assert idle <= .010, f'gateway idle hub polling CPU {idle * 1000:.2f}m exceeds 10m'
     finally:
         release.set()
@@ -680,3 +666,57 @@ async def test_eighteen_midturn_lanes(tmp_path, monkeypatch):
             for beat in beats:
                 beat.settled.set()
                 beat.stop()
+
+
+def test_resume_resolves_one_tool_selection_per_policy_refresh(monkeypatch):
+    from gateway import session_policy
+    from gateway.session_policy_refresh import refreshed_policy
+    from tests.gateway.test_restart_reattach_burst import _policy
+
+    calls = []
+    resolve = session_policy._resolve_toolsets
+
+    def counted(*args):
+        calls.append(args[0])
+        return resolve(*args)
+
+    monkeypatch.setattr(session_policy, '_resolve_toolsets', counted)
+    live = {'platform_toolsets': {'cli': ['terminal', 'lab']}, 'mcp_servers': {'lab': {'command': 'lab'}}}
+    policy, _, _ = refreshed_policy(_policy(), live, {})
+    assert {'terminal', 'lab'} <= set(policy.toolsets)
+    assert calls == [{}]
+    live['platform_toolsets']['cli'] = ['file']
+    live['mcp_servers']['lab']['enabled'] = False
+    updated, _, _ = refreshed_policy(policy, live, {})
+    assert 'file' in updated.toolsets and 'lab' not in updated.toolsets
+    assert calls == [{}, {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('compacted', [False, True])
+async def test_restart_sizes_live_history_once_only_if_there_is_an_archive(tmp_path, monkeypatch, compacted):
+    from gateway import session_local_recovery as recovery
+    from tests.gateway.test_resume_display_history import _append, _compact
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    sizes = []
+    size = recovery._row_bytes
+
+    def counted(rows):
+        sizes.append(len(rows))
+        return size(rows)
+
+    try:
+        sid = 'chat0000'
+        if compacted:
+            _append(store.persistence, sid, 'TAIL_Q', 'TAIL_A')
+            _compact(store.persistence, sid, 'in_place')
+        monkeypatch.setattr(recovery, '_row_bytes', counted)
+        reply = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': sid}})
+        rows = reply['result']['messages']
+        assert any(row.get('archived') for row in rows) == compacted
+        assert rows[0]['content'] == 'chat0000 question'
+        assert sizes == ([sum(not row.get('archived') for row in rows)] if compacted else [])
+    finally:
+        await client.close()
+        store.close_all_db_handles()
