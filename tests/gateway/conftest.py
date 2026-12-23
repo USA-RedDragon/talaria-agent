@@ -771,8 +771,18 @@ def hosted_owner(tmp_path, monkeypatch):
     authority = asyncio.run_coroutine_threadsafe(initialize_session_authority(runner, profile_id='owned', instance_id='first'), loop).result()
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     principal = SessionActor('durable-room-owner', 'owned', frozenset({'session:create', 'session:read', 'session:submit', 'session:control', 'session:approve'}), 'room-worker')
-    yield authority, loop, principal, agent
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join()
-    loop.close()
-    close_stores_under(store.persistence.scope.profile_dir)
+    async def drain_mutations():
+        # A claim can return before its reader release finishes. Like runtime
+        # retirement, keep the owner loop and store live through tracked work.
+        from gateway.session_runtime_workers import mutation_tasks
+        while pending := mutation_tasks(authority):
+            await asyncio.gather(*pending)
+
+    try:
+        yield authority, loop, principal, agent
+        asyncio.run_coroutine_threadsafe(drain_mutations(), loop).result(timeout=10)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+        close_stores_under(store.persistence.scope.profile_dir)

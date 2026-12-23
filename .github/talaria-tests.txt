@@ -554,6 +554,7 @@ tests/gateway/test_session_list_live_hidden.py
 tests/gateway/test_session_list_scale.py
 tests/gateway/test_session_live_model_swap_boundaries.py
 tests/gateway/test_session_live_swap_resume_model.py
+tests/gateway/test_session_lock_health.py
 tests/gateway/test_session_mutation_compress.py
 tests/gateway/test_session_mutation_compress_managed.py
 tests/gateway/test_session_mutation_compress_plugin_engine.py
