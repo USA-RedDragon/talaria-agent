@@ -75,6 +75,109 @@ async def test_concurrent_restore_shares_validation_but_rechecks_after_a_commit(
 
 
 @pytest.mark.asyncio
+async def test_cold_resume_survives_unrelated_commits_during_every_read(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    from tests.gateway.test_session_list_deep_limit import _native
+
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    db = store.persistence
+    restores, views = [], []
+    prepare, listing = recovery.prepare_local_session, db.admissions.list
+
+    def churn(attempts):
+        attempts.append(1)
+        if len(attempts) <= 8:
+            db.sessions.update_system_prompt('chat0001', f'write-{len(restores)}-{len(views)}')
+
+    def restoring(*args, **kwargs):
+        item = prepare(*args, **kwargs)
+        churn(restores)
+        return item
+
+    def pending(**kwargs):
+        rows = listing(**kwargs)
+        if kwargs['session_id'] == 'chat0000':
+            churn(views)
+        return rows
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', restoring)
+    monkeypatch.setattr(db.admissions, 'list', pending)
+    try:
+        result = await client.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 'chat0000'}})
+        assert [m['content'] for m in result['result']['messages']] == ['chat0000 question', 'chat0000 answer']
+        assert 1 <= len(restores) <= 3 and 1 <= len(views) <= 2, (len(restores), len(views))
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['append', 'metadata', 'pending', 'ownership', 'retire'])
+async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monkeypatch, change):
+    from contextlib import contextmanager
+    from gateway.session_contract import SessionActor
+    from persistence.core.errors import AuthorityRefusal
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    authority, caps, ref, target = await _local_session(tmp_path, monkeypatch)
+    actor = SessionActor('owner', 'fixture', caps, 'viewer')
+    db = authority.persistence
+    live = authority.sessions[ref.session_id]
+    seed_session(db, 'elsewhere', 'cli')
+    seed_messages(db, target, {'role': 'assistant', 'content': 'original'})
+    listing, check = db.admissions.list, db.admissions.resume_check
+    owner = threading.get_ident()
+    reads, raced = [], []
+
+    def pending(**kwargs):
+        rows = listing(**kwargs)
+        reads.append(1)
+        if len(reads) <= 2:
+            db.sessions.update_system_prompt('elsewhere', str(len(reads)))
+        return rows
+
+    @contextmanager
+    def race(**kwargs):
+        assert threading.get_ident() != owner
+        with check(**kwargs) as proof:
+            if not raced:
+                assert proof is not None and proof.unchanged()
+                raced.append(True)
+                if change == 'append':
+                    seed_messages(db, target, {'role': 'assistant', 'content': 'late'})
+                elif change == 'metadata':
+                    raw_holder(db)._execute_write(lambda conn: conn.execute(
+                        "UPDATE messages SET finish_reason='stop' WHERE session_id=?", (target,)))
+                elif change == 'pending':
+                    db.admissions.admit(epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id,
+                                        request_id='late', payload={'text': 'late'})
+                elif change == 'ownership':
+                    live.source.user_id = 'another'
+                else:
+                    authority.retired = True
+            yield proof
+
+    monkeypatch.setattr(db.admissions, 'list', pending)
+    monkeypatch.setattr(db.admissions, 'resume_check', race)
+    if change in ('ownership', 'retire'):
+        with pytest.raises(AuthorityRefusal) as exc:
+            await authority.attach(actor, ref)
+        assert exc.value.reason == ('permission_denied' if change == 'ownership' else 'runtime_retired')
+        assert not live.subscribers
+    else:
+        snapshot = await authority.attach(actor, ref)
+        if change == 'append':
+            assert [row['content'] for row in snapshot.history] == ['original', 'late']
+        elif change == 'metadata':
+            assert snapshot.history[0].get('finish_reason') == 'stop'
+        else:
+            assert [row.text for row in snapshot.pending] == ['late']
+        assert len(reads) >= 3
+    assert raced
+
+
+@pytest.mark.asyncio
 async def test_resume_only_flushes_for_the_usage_snapshot(tmp_path, monkeypatch):
     from tests.fixtures.storage_holder import raw_holder
     from tests.gateway.test_session_list_deep_limit import _native

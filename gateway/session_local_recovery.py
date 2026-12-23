@@ -288,46 +288,75 @@ def _claim_proof(authority, sid, live, item):
     return _binding(receipt), check
 
 
-async def arestore_local_session(authority, sid):
-    ref, _ = await _restore_with_item(authority, sid)
+async def arestore_local_session(authority, sid, *, viewer=False):
+    ref, _ = await _restore_with_item(authority, sid, viewer=viewer)
     return ref
 
 
-async def _restore_with_item(authority, sid):
+async def _restore_with_item(authority, sid, *, viewer=False):
     from gateway.session_authorities import require_serving
     from gateway.session_events import async_locked
     from gateway.session_local_adoption import adopt_before_restore
     from gateway.session_local_startup import _route_snapshot
-    sessions = authority_persistence(authority).sessions
+    db = authority_persistence(authority)
+    sessions = db.sessions
     store = authority.runner.session_store
 
-    def prepare():
+    def prepare(retry):
         generation = sessions.read_generation()
-        item = prepare_local_session(authority, sid, catch_up=False)
-        return generation, item, local_route_proof(authority, item)
+        token = None
+        if retry and viewer and callable(getattr(db.admissions, 'resume_token', None)):
+            with db.messages.read_snapshot() as consistent:
+                item = prepare_local_session(authority, sid, catch_up=False)
+                token = db.admissions.resume_token(session_id=sid)
+                if not consistent():
+                    return None
+        else:
+            item = prepare_local_session(authority, sid, catch_up=False)
+        proof = local_route_proof(authority, item)
+        # A stray repair depends on other sessions' history, not just this root.
+        if proof[0] is not None and proof[0][0] != sid:
+            token = None
+        return generation, item, proof, token
 
     before = authority.sessions.get(sid)
     reads = authority.__dict__.setdefault('_local_restore_reads', {})
-    key = (asyncio.get_running_loop(), sid, id(before))
+    key = (asyncio.get_running_loop(), sid, id(before), viewer)
     gate = authority.__dict__.setdefault('_local_restore_gate', asyncio.Lock())
 
-    from gateway.session_runtime_workers import generation_retry, shared_read
+    from gateway.session_runtime_workers import generation_retry, joined_task, resume_check, shared_read
 
     async def restore():
         delay = 0
         while True:
+            retry = bool(delay)
             delay = await generation_retry(delay)
             try:
-                async with gate:
+                # Only the original generation check benefits from serialization.
+                # A reader refresh can race further commits: never hold the gate
+                # across those handoffs and stall unrelated sessions behind it.
+                async with gate if not (retry and viewer) else contextlib.nullcontext():
                     require_serving(authority)
-                    generation, item, proof = await asyncio.to_thread(prepare)
-                    async with async_locked(store._lock):
-                        require_serving(authority)
-                        if before is not None and authority.sessions.get(sid) is not before:
-                            raise AuthorityRefusal('not_found')
-                        if generation == sessions.read_generation() and _route_snapshot(store, item[2]) == proof[0]:
-                            ref = publish_local_session(authority, sid, item, route_proof=proof)
-                            return ref, authority.sessions[sid], item
+                    prepared = await asyncio.to_thread(prepare, retry)
+                    if prepared is None:
+                        continue
+                    generation, item, proof, token = prepared
+                    with contextlib.ExitStack() as cleanup:
+                        check = await resume_check(authority, cleanup, db.admissions, sid, token) if token is not None else None
+                        while True:
+                            async with async_locked(store._lock):
+                                require_serving(authority)
+                                if before is not None and authority.sessions.get(sid) is not before:
+                                    raise AuthorityRefusal('not_found')
+                                if _route_snapshot(store, item[2]) != proof[0]:
+                                    break
+                                fresh = (check.unchanged() if check is not None
+                                         else generation == sessions.read_generation())
+                                if fresh:
+                                    ref = publish_local_session(authority, sid, item, route_proof=proof)
+                                    return ref, authority.sessions[sid], item
+                            if check is None or not await joined_task(asyncio.create_task(asyncio.to_thread(check.refresh))):
+                                break
             except _CatchUpPending:
                 if not await adopt_before_restore(authority, sid):
                     raise
@@ -425,7 +454,7 @@ async def atranscript_target(authority, ref):
     """``transcript_target`` with its stored reads off the loop."""
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
-        await arestore_local_session(authority, ref.session_id)
+        await arestore_local_session(authority, ref.session_id, viewer=True)
         return await asyncio.to_thread(transcript_target, authority, ref, restore=False)
     return await asyncio.to_thread(authority.physical_target, ref)
 

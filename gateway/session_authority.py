@@ -258,7 +258,7 @@ class SessionAuthority:
             if sid not in self.sessions:
                 if local:
                     from gateway.session_local_recovery import arestore_local_session
-                    await arestore_local_session(self, sid)
+                    await arestore_local_session(self, sid, viewer=capability == 'session:read')
                 else:
                     self._restore_nonlocal(actor, sid)
         live = self.sessions.get(sid)
@@ -615,7 +615,7 @@ class SessionAuthority:
     async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None, publication=False):
         from gateway.session_authorities import require_serving
         from gateway.session_history_mount import is_history_mount
-        from gateway.session_runtime_workers import generation_retry, joined_task, shared_read, track_mutation
+        from gateway.session_runtime_workers import generation_retry, joined_task, resume_check, shared_read, track_mutation
         sid, store = ref.session_id, authority_persistence(self)
         publication = (publication and callable(getattr(store.admissions, 'publication_token', None))
                        and callable(getattr(store.admissions, 'publication_check', None)))
@@ -632,30 +632,33 @@ class SessionAuthority:
             closing = offload(leases.close)
             track_mutation(self, joined_task(closing))
 
-        def prepare(transfer_ids, leases=None):
+        def prepare(transfer_ids, leases=None, resume=False):
             generation = store.sessions.read_generation()
             with store.messages.read_snapshot() as consistent:
                 row = store.sessions.get(sid, compact=True)
                 admissions = store.admissions.list(session_id=sid)
                 transfers = {aid: store.admissions.get(admission_id=aid) for aid in transfer_ids}
                 extra = read_extra() if row is not None and read_extra is not None else None
-                # Only the two publication paths consume just the handle, pending rows
-                # and (for claim) owner epoch. Never narrow a viewer or access check.
+                # A local viewer needs a different proof: it also reads the binding
+                # and transcript. Never use either token for arbitrary read_extra.
+                view_token = store.admissions.resume_token(session_id=sid) if resume else None
                 token = (store.admissions.publication_token(session_id=sid)
                          if publication and not transfer_ids else None)
                 if not consistent():
                     return None
             check = (leases.enter_context(store.admissions.publication_check(session_id=sid, token=token))
                      if token is not None else None)
-            return generation, (sid, admissions, row, transfers), extra, check
+            return generation, (sid, admissions, row, transfers), extra, check, view_token
 
         def stamp():
             entry = self.steer_transfers.get(sid)
             return (live.source, stream.execution, live.route, tuple(entry[1]) if entry is not None else ())
 
+        from gateway.config import Platform
         stream = live.event_stream
         delay = 0
         while self.sessions.get(sid) is live:
+            retry = bool(delay)
             delay = await generation_retry(delay)
             if self.sessions.get(sid) is not live:
                 break
@@ -664,8 +667,11 @@ class SessionAuthority:
             with contextlib.ExitStack() as cleanup:
                 try:
                     if viewer is not None and not is_history_mount(live):
-                        key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer)
-                        prepared = await shared_read(self._viewer_reads, key, partial(asyncio.to_thread, prepare, before[3]))
+                        resume = (retry and not before[3] and getattr(before[0], 'platform', None) == Platform.LOCAL
+                                  and callable(getattr(store.admissions, 'resume_token', None)))
+                        key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer, resume)
+                        read = partial(asyncio.to_thread, prepare, before[3], None, resume)
+                        prepared = await shared_read(self._viewer_reads, key, read)
                     else:
                         # A publication worker can enter a reader lease. Join it even on
                         # cancellation before the loop unwinds that lease or returns a claim.
@@ -681,7 +687,9 @@ class SessionAuthority:
                     raise
                 if prepared is None:
                     continue
-                generation, projection, extra, check = prepared
+                generation, projection, extra, check, view_token = prepared
+                if view_token is not None:
+                    check = await resume_check(self, cleanup, store.admissions, sid, view_token)
                 while self.sessions.get(sid) is live:
                     async with async_locked(stream.lock):
                         if self.sessions.get(sid) is not live:

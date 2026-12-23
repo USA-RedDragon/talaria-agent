@@ -379,6 +379,15 @@ class AdmissionRepository(Protocol):
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
         ...
 
+    def resume_token(self, *, session_id: str) -> object | None:
+        """Pinned local root receipt, ownership, lineage, transcript, session, pending and runtime epoch.
+        Not for other routes, mounts, transferred admissions, stray repairs or arbitrary extra reads."""
+        ...
+
+    def resume_check(self, *, session_id: str, token: object) -> AbstractContextManager[PublicationCheck | None]:
+        """Lease an off-loop revalidation of resume_token; None requires a global generation check."""
+        ...
+
     def publication_token(self, *, session_id: str) -> object | None:
         """Fence pending rows, session visibility, source, runtime counters and epoch only.
         Capture in the pinned snapshot; recheck against current committed data without waiting.

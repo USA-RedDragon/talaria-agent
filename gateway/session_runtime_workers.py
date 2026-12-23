@@ -116,6 +116,20 @@ def track_mutation(authority, operation):
     return task
 
 
+async def resume_check(authority, cleanup, repo, sid, token):
+    """Each viewer owns a lease, even if it shared the original read. Never close
+    one until its worker has finished, or close it synchronously on the loop."""
+    from contextlib import ExitStack
+    from contextvars import copy_context
+
+    def offload(fn):
+        return asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn)
+
+    leases = ExitStack()
+    cleanup.callback(lambda: track_mutation(authority, joined_task(offload(leases.close))))
+    return await joined_task(offload(lambda: leases.enter_context(repo.resume_check(session_id=sid, token=token))))
+
+
 async def generation_retry(delay):
     """A busy writer makes even two adjacent generation checks disagree. Wait outside both locks."""
     if delay:

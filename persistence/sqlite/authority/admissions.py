@@ -198,6 +198,54 @@ class SQLiteAdmissionRepository:
                                           admission_id=admission_id, principal_id=principal_id, session_id=session_id)
         return [_record(row) for row in rows]
 
+    def resume_token(self, *, session_id: str) -> object | None:
+        holder = self._store.attached_holder_nowait()
+        if holder is None or holder._pinned_read_conn() is None:
+            return None
+        import json
+        try:
+            token = self._resume_rows(holder, holder._pinned_read_conn(), session_id)
+            if token is None:
+                return None
+            # Use the receipt reader's JSON semantics (not SQL's first duplicate
+            # key). The refresh compares the exact stored bytes, not just IDs.
+            receipt = json.loads(token[2][0])
+            if (receipt['session_id'] == session_id and receipt['entry']['session_id'] == session_id
+                    and receipt.get('lineage', [session_id]) == [session_id]):
+                return token
+        except (sqlite3.Error, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    @staticmethod
+    def _resume_rows(holder, conn, session_id):
+        # One statement, at both the pinned read and each subsequent validation.
+        # Only a plain local root can prove both restore and attach this way: no
+        # ancestor history, no compression step, no other physical target. Compare
+        # the *whole* receipt (including policy), legacy identity, session and
+        # pending row, not the smaller claim publication projection. The two
+        # revision counters cover inserts, deletes, moves and in-place rewrites.
+        from ..conversation._store.local import POLICY_PREFIX
+        from ..conversation._store.local_migration import LEGACY_PREFIX
+        rows = conn.execute(f"""SELECT p.value, l.value, e.epoch, e.instance_id, r.revision, s.*, a.*
+            FROM sessions s JOIN state_meta p ON p.key=?
+            LEFT JOIN state_meta l ON l.key=?
+            JOIN runtime_epoch e ON e.singleton=1
+            LEFT JOIN session_listing_revisions r ON r.session_id=s.id
+            LEFT JOIN session_admissions a INDEXED BY session_admissions_pending
+                ON a.target_session_id=s.id AND a.status IN ('queued','started','unknown')
+            WHERE s.id=? AND {not_trashed_sql('s')} AND s.parent_session_id IS NULL
+                AND s.end_reason IS NOT 'compression'
+                AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
+                    'messages_listing_revision_insert','messages_listing_revision_delete',
+                    'messages_listing_revision_update','messages_transcript_revision_update',
+                    'messages_display_revision_update','messages_resume_revision_update'))=6
+            LIMIT 2""", (POLICY_PREFIX + session_id, LEGACY_PREFIX + session_id, session_id)).fetchall()
+        return (holder, session_id, tuple(rows[0])) if len(rows) == 1 else None
+
+    def resume_check(self, *, session_id: str, token: object):
+        return self._leased_check(session_id, token, self._resume_rows)
+
     def publication_token(self, *, session_id: str) -> object | None:
         holder = self._store.attached_holder_nowait()
         if holder is None or holder._pinned_read_conn() is None:
@@ -224,8 +272,11 @@ class SQLiteAdmissionRepository:
             return None
         return holder, session_id, tuple(rows[0])
 
-    @contextmanager
     def publication_check(self, *, session_id: str, token: object):
+        return self._leased_check(session_id, token, self._publication_rows)
+
+    @contextmanager
+    def _leased_check(self, session_id, token, read_rows):
         # The earlier pin has ended. Re-read only this session off-loop, then
         # keep this read-only WAL connection checked out (no open transaction)
         # through publication. data_version is comparable only on that reader.
@@ -265,7 +316,7 @@ class SQLiteAdmissionRepository:
                     limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
                     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, 65536))
                     try:
-                        if self._publication_rows(holder, conn, session_id) != token or not usable():
+                        if read_rows(holder, conn, session_id) != token or not usable():
                             return False
                     finally:
                         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)

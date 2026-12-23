@@ -79,7 +79,7 @@ async def aresolve_local_target(authority, actor, sid):
         await authority.aauthorize(actor, ref, 'session:read')
         if bound and was_live:
             from gateway.session_local_recovery import arestore_local_session
-            return await arestore_local_session(authority, ref.session_id)
+            return await arestore_local_session(authority, ref.session_id, viewer=True)
         return ref
     return adopt_legacy_session(authority, actor, row)
 

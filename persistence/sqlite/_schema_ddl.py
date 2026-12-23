@@ -699,6 +699,15 @@ BEGIN
     WHERE new.session_id IS NOT old.session_id
     ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
 END;
+-- Together with the listing and transcript revisions, cover every other column a resume can
+-- expose, including metadata-only edits. A separate name survives older builds opening this file.
+CREATE TRIGGER IF NOT EXISTS messages_resume_revision_update
+AFTER UPDATE OF id, effect_disposition, token_count, finish_reason, platform_message_id, observed,
+    display_identity, display_order, message_uid, absorbed_message_uids, tool_call_uids, tool_call_uid ON messages
+BEGIN
+    -- Also evict prepared history: a fresh pending read alone cannot repair a stale projection.
+    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
+END;
 -- Bumped by every write of a local receipt, legacy binding or trash mark (any process, any build that has
 -- these triggers): the stored session listing reuses what it read of those keys while it holds still, since
 -- running chats commit every second and these keys change only when a chat is created, reset, moved or
