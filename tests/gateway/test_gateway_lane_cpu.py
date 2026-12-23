@@ -251,9 +251,11 @@ async def test_restart_resume_burst_stays_under_cpu_budget(tmp_path, monkeypatch
               f'cpu/reopen={used / completed:.6f}s mean wall={sum(elapsed) / completed:.3f}s '
               f'p95={p95:.3f}s max={max(elapsed):.3f}s '
               f'generation checks={len(probes)}')
+        # A CPU-bound burst can lower CPU/wall by getting slower. Bound both
+        # costs here; the mixed replay charges cold startup and the same 40
+        # reopens against 200m over every rolling minute and the full run.
         assert used / completed <= .075, 'restart exceeded 75 ms CPU per reopen'
         assert p95 < 5 and wall < 6, 'restart backlog drained too slowly'
-        assert used / wall <= .2
         assert len(probes) <= 10 * len(ids)
     finally:
         await client.close()
