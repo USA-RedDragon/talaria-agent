@@ -175,7 +175,12 @@ def _section(authority, name, key, build):
     if window <= 0 or key is False or (isinstance(key, tuple) and any(part is False for part in key)):
         return build()
     from gateway.session_poll_cache import poll_generation
-    full = (id(authority), getattr(authority, "profile_id", None), name, key, poll_generation(authority))
+    generation = poll_generation(authority)
+    if generation is not None and name in ('availability', 'cli_notices'):
+        from tools.registry import check_fn_cache_epoch, registry
+        key = key, registry.current_scope_key(), registry._generation, check_fn_cache_epoch()
+        window = 60.0
+    full = (id(authority), getattr(authority, "profile_id", None), name, key, generation)
     try:
         hash(full)
     except TypeError:
@@ -297,7 +302,10 @@ async def snapshot_info(authority, ref, *, reuse=True, for_input=False, generati
 
     def build():
         from gateway.session_poll_cache import poll_snapshot
-        with poll_snapshot(authority, generation):
+        fence = generation
+        if fence is None and reuse and getattr(authority, 'persistence', None) is not None:
+            fence = authority.persistence.sessions.read_generation()
+        with poll_snapshot(authority, fence):
             return fields()
 
     def fields():

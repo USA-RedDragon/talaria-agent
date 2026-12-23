@@ -122,6 +122,27 @@ def test_session_info_and_an_old_section_build_anew(builds, snapshot, monkeypatc
     assert len(builds) == 27
 
 
+def test_info_reuses_banner_verdicts_until_registry_or_generation_changes(builds, snapshot, monkeypatch):
+    from tools import registry as tools
+    authority, add = snapshot
+    add('s', _policy())
+    clock = [1000.0]
+    monkeypatch.setattr(inventory.time, 'monotonic', lambda: clock[0])
+    _resume_all(authority, ['s'], generation=1)
+    clock[0] += 35
+    _resume_all(authority, ['s'], generation=1)
+    assert builds.count('availability') == 1
+    assert builds.count('branch') == 2
+    tools.invalidate_check_fn_cache()
+    _resume_all(authority, ['s'], generation=1)
+    assert builds.count('availability') == 2
+    _resume_all(authority, ['s'], generation=2)
+    assert builds.count('availability') == 3
+    clock[0] += 61
+    _resume_all(authority, ['s'], generation=2)
+    assert builds.count('availability') == 4
+
+
 def test_another_profile_never_shares_a_section(builds):
     policy = _policy()
     one, two = SimpleNamespace(profile_id="/p1"), SimpleNamespace(profile_id="/p2")
