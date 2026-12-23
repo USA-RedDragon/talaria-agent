@@ -215,6 +215,7 @@ class AuthorityConnection:
         self.reconnects = set()
         self.handed_back = set()  # sessions this live client detached without closing (the TUI's switcher)
         self._identity, self._operator, self._siblings = identity, operator, {}
+        self._dispatch_handlers = None
         authority.events[self.actor.transport_id] = transport
 
     @property
@@ -419,7 +420,11 @@ class AuthorityConnection:
             # commits in a worker here, so the handler's synchronous restore only reads.
             from gateway.session_local_adoption import adopt_before_restore
             await adopt_before_restore(authority, ref.session_id)
-        handlers = self.handlers()
+        # The built-in table binds methods and partials to this connection. Build it once
+        # on the owner loop, not once per poll. Dynamic plugin lookup stays per request.
+        if self._dispatch_handlers is None:
+            self._dispatch_handlers = self.handlers()
+        handlers = self._dispatch_handlers
         try:
             from gateway.session_group_controls import GROUP_METHODS, dispatch_group_control
             # Every handler reads config/jobs/policy for the OWNING profile: enter its home so
@@ -1156,6 +1161,7 @@ class AuthorityConnection:
             params["prompt_id"], response, kind="clarify")
 
     async def close(self):
+        self._dispatch_handlers = None  # release the bound methods' references to this viewer
         for sibling in self._siblings.values():
             await sibling.close()
         self._siblings.clear()

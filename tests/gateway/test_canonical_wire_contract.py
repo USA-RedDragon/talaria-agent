@@ -33,6 +33,32 @@ def test_every_canonical_verb_has_a_declared_contract(owner):
 
 
 @pytest.mark.asyncio
+async def test_rpc_handlers_are_bound_once_per_viewer(owner, monkeypatch):
+    """An idle viewer polls repeatedly; never reuse another transport's bound handlers."""
+    from gateway import session_ancillary
+
+    viewer, _ = owner
+    denied = AuthorityConnection(viewer.authority, object(), {'user_id': 'guest', 'capabilities': []})
+    built = []
+    bind = session_ancillary.handlers
+
+    def record(connection):
+        built.append(connection.actor.transport_id)
+        return bind(connection)
+
+    monkeypatch.setattr(session_ancillary, 'handlers', record)
+    try:
+        for i in range(3):
+            request = {'id': i, 'method': 'ping', 'params': {}}
+            assert (await viewer.dispatch(request))['result'] == {'pong': True}
+            assert (await denied.dispatch(request))['error']['message'] == 'permission_denied'
+        assert built == [viewer.actor.transport_id, denied.actor.transport_id]
+    finally:
+        await denied.close()
+        await viewer.close()
+
+
+@pytest.mark.asyncio
 async def test_declared_params_gate_canonical_verbs_before_their_handlers(owner):
     """An unknown or missing key is ``4001 invalid_params`` naming the field, including verbs
     whose handlers only ``.get`` their keys; a well-formed call is unaffected."""
