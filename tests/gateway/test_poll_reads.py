@@ -41,6 +41,7 @@ async def test_tail_replays_without_reads_and_follows_append(tmp_path, monkeypat
         await client.close()
         store.close_all_db_handles()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['info', 'stored', 'live'])
 async def test_poll_uses_generation_and_rechecks_title(tmp_path, monkeypatch, kind):

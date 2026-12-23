@@ -221,7 +221,9 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
 
 def _live_stamp(authority):
     sessions = authority.sessions.copy()
-    if authority.retiring or authority.retired or any(live.claiming or live.settling for live in sessions.values()):
+    from gateway.session_authority import LiveSession
+    if authority.retiring or authority.retired or any(
+            not isinstance(live, LiveSession) or live.claiming or live.settling for live in sessions.values()):
         return object()
     return tuple((sid, live.route, live.source and live.source.platform, live.source and live.source.user_id,
                   bool(live.subscribers), live.detached, live.returned_claims) for sid, live in sessions.items())
