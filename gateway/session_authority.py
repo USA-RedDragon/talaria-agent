@@ -612,22 +612,37 @@ class SessionAuthority:
                                 authorship=admission_authorship(row))
 
     @contextlib.asynccontextmanager
-    async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None):
+    async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None, publication=False):
         from gateway.session_authorities import require_serving
         from gateway.session_history_mount import is_history_mount
-        from gateway.session_runtime_workers import generation_retry, joined_task, shared_read
+        from gateway.session_runtime_workers import generation_retry, joined_task, shared_read, track_mutation
         sid, store = ref.session_id, authority_persistence(self)
+        publication = (publication and callable(getattr(store.admissions, 'publication_token', None))
+                       and callable(getattr(store.admissions, 'publication_check', None)))
 
-        def prepare(transfer_ids):
+        def release(leases):
+            # ExitStack releases the stream lock first. The reader may need a
+            # physical close on retirement; never block here, or add a cancellation
+            # point between stamping a claim and handing it back to its drain.
+            closing = asyncio.get_running_loop().run_in_executor(None, leases.close)
+            track_mutation(self, joined_task(closing))
+
+        def prepare(transfer_ids, leases=None):
             generation = store.sessions.read_generation()
             with store.messages.read_snapshot() as consistent:
                 row = store.sessions.get(sid, compact=True)
                 admissions = store.admissions.list(session_id=sid)
                 transfers = {aid: store.admissions.get(admission_id=aid) for aid in transfer_ids}
                 extra = read_extra() if row is not None and read_extra is not None else None
-                if consistent():
-                    return generation, (sid, admissions, row, transfers), extra
-            return None
+                # Only the two publication paths consume just the handle, pending rows
+                # and (for claim) owner epoch. Never narrow a viewer or access check.
+                token = (store.admissions.publication_token(session_id=sid)
+                         if publication and not transfer_ids else None)
+                if not consistent():
+                    return None
+            check = (leases.enter_context(store.admissions.publication_check(session_id=sid, token=token))
+                     if token is not None else None)
+            return generation, (sid, admissions, row, transfers), extra, check
 
         def stamp():
             entry = self.steer_transfers.get(sid)
@@ -641,26 +656,35 @@ class SessionAuthority:
                 break
             require_serving(self)
             before = stamp()
-            try:
-                if viewer is not None and not is_history_mount(live):
-                    key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer)
-                    prepared = await shared_read(self._viewer_reads, key, partial(asyncio.to_thread, prepare, before[3]))
-                else:
-                    read = asyncio.to_thread(prepare, before[3])
-                    prepared = await joined_task(asyncio.create_task(read)) if join_io else await read
-            except KeyError:
-                if self.sessions.get(sid) is not live:
-                    break
-                raise
-            async with async_locked(stream.lock):
+            async with contextlib.AsyncExitStack() as cleanup:
+                try:
+                    if viewer is not None and not is_history_mount(live):
+                        key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer)
+                        prepared = await shared_read(self._viewer_reads, key, partial(asyncio.to_thread, prepare, before[3]))
+                    else:
+                        # A publication worker can enter a reader lease. Join it even on
+                        # cancellation before the loop unwinds that lease or returns a claim.
+                        leases = None
+                        if publication and not before[3]:
+                            leases = contextlib.ExitStack()
+                            cleanup.callback(release, leases)
+                        read = asyncio.to_thread(prepare, before[3], leases)
+                        prepared = await joined_task(asyncio.create_task(read)) if join_io or publication else await read
+                except KeyError:
+                    if self.sessions.get(sid) is not live:
+                        break
+                    raise
+                await cleanup.enter_async_context(async_locked(stream.lock))
                 if self.sessions.get(sid) is not live:
                     break
                 require_serving(self)
                 current = stamp()
                 if (prepared is None or before[0] is not current[0] or before[1] is not current[1]
-                        or before[2:] != current[2:] or prepared[0] != store.sessions.read_generation()):
+                        or before[2:] != current[2:]):
                     continue
-                _, projection, extra = prepared
+                generation, projection, extra, check = prepared
+                if not (check is not None and check()) and generation != store.sessions.read_generation():
+                    continue
                 previous = self._prefetched
                 self._prepared_view.value = projection
                 try:
@@ -673,7 +697,7 @@ class SessionAuthority:
     async def publish_pending(self, ref):
         live = self.sessions.get(ref.session_id)
         if live is not None:
-            async with self._prepared_pending(ref, live) as (current, _):
+            async with self._prepared_pending(ref, live, publication=True) as (current, _):
                 if current:
                     self._publish_pending(ref)
 
@@ -1656,7 +1680,7 @@ class SessionAuthority:
             if not claimed:
                 return claimed
             async with self._prepared_pending(ref, live, read_extra=store.runtime.current_epoch,
-                                              join_io=True) as (current, epoch):
+                                              join_io=True, publication=True) as (current, epoch):
                 if not current or self._session_row(ref.session_id) is None:
                     raise AuthorityRefusal('not_found')
                 self._require_admission_open()

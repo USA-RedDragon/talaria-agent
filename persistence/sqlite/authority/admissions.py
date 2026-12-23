@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import contextmanager
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
@@ -26,6 +28,7 @@ from persistence.authority.admissions import (
 from persistence.core.errors import PermanentStoreError
 
 from .._backend import SQLiteStore, register_repository
+from .._state.trash import not_trashed_sql
 from . import _admission_media as media
 from . import _admission_owner as owner
 from . import _admission_store as store
@@ -190,6 +193,68 @@ class SQLiteAdmissionRepository:
             rows = owner.match_admissions(self._store.holder(), include_retired=include_retired, request_id=request_id,
                                           admission_id=admission_id, principal_id=principal_id, session_id=session_id)
         return [_record(row) for row in rows]
+
+    def publication_token(self, *, session_id: str) -> object | None:
+        holder = self._store.attached_holder_nowait()
+        if holder is None or holder._pinned_read_conn() is None:
+            return None
+        try:
+            return self._publication_rows(holder, holder._pinned_read_conn(), session_id)
+        except sqlite3.Error:
+            return None  # The original generation fence remains mandatory.
+
+    @staticmethod
+    def _publication_rows(holder, conn, session_id):
+        # Compare every visible input in one statement. Keep large inputs and
+        # multiple pending rows on the normal generation fence.
+        rows = conn.execute(f'''SELECT s.source, s.created_source, s.runtime_revision,
+                    s.runtime_generation, (SELECT epoch FROM runtime_epoch WHERE singleton=1),
+                    a.seq, a.admission_id, a.request_id, a.principal_id, a.intent, a.status,
+                    a.outcome, a.owner_epoch, a.generation,
+                    CASE WHEN length(CAST(a.payload_json AS BLOB)) <= 16384 THEN a.payload_json END
+                    FROM sessions s LEFT JOIN session_admissions a ON a.target_session_id=s.id
+                    AND a.status IN ('queued','started','unknown')
+                    WHERE s.id=? AND {not_trashed_sql('s')} LIMIT 2''', (session_id,)).fetchall()
+        if len(rows) != 1 or (rows[0]['seq'] is not None and rows[0][-1] is None):
+            return None
+        return holder, session_id, tuple(rows[0])
+
+    @contextmanager
+    def publication_check(self, *, session_id: str, token: object):
+        # The earlier pin has ended. Re-read only this session off-loop, then
+        # keep this read-only WAL connection checked out (no open transaction)
+        # through publication. data_version is comparable only on that reader.
+        holder = self._store.attached_holder_nowait()
+        if holder is None or holder._pinned_read_conn() is not None or token is None:
+            yield None
+            return
+        with holder._read_ctx(pooled_only=True) as conn:
+            if conn is None or conn.in_transaction:
+                yield None
+                return
+            previous = conn.execute('PRAGMA busy_timeout').fetchone()[0]
+            active = True
+
+            def version():
+                return conn.total_changes, conn.execute('PRAGMA main.data_version').fetchone()[0]
+
+            def current():
+                try:
+                    return (active and holder is self._store.attached_holder_nowait() and not conn.in_transaction
+                            and version() == before)
+                except sqlite3.Error:
+                    return False
+            try:
+                conn.execute('PRAGMA busy_timeout=0')
+                try:
+                    before = version()
+                    valid = self._publication_rows(holder, conn, session_id) == token
+                except sqlite3.Error:
+                    valid = False
+                yield current if valid else None
+            finally:
+                active = False
+                conn.execute(f'PRAGMA busy_timeout={int(previous)}')
 
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
         with refused():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from typing import Any, Mapping, Sequence
 
 from persistence.authority.admissions import AdmissionRecord, AdmissionResult
@@ -64,6 +65,12 @@ class AdmissionReadsMixin:
         if include_retired and request_id is not None:
             found.extend(t for t in self._api_tombstones(authority, request_id) if all(t.get(name) == value for name, value in wanted.items()))
         return [rows.record(r) for r in found]
+
+    def publication_token(self, *, session_id: str) -> object | None:
+        return None  # No pinned WAL reader: the full generation fence applies.
+
+    def publication_check(self, *, session_id: str, token: object):
+        return nullcontext(None)
 
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
         pending = bool(pending_only)

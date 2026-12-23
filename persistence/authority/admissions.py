@@ -8,6 +8,7 @@ Owner-memory checks arrive as data: ``gate`` is the ``GateRefusal`` the caller d
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NewType, Protocol, runtime_checkable
@@ -356,6 +357,16 @@ class AdmissionRepository(Protocol):
 
     def match(self, *, request_id: str | None = None, admission_id: str | None = None, principal_id: str | None = None, session_id: str | None = None, include_retired: bool = False) -> list[AdmissionRecord]:
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
+        ...
+
+    def publication_token(self, *, session_id: str) -> object | None:
+        """Fence pending rows, session visibility, source, runtime counters and epoch only.
+        Capture in the pinned snapshot; recheck against current committed data without waiting.
+        None on either side means the caller must use the full generation fence."""
+        ...
+
+    def publication_check(self, *, session_id: str, token: object) -> AbstractContextManager[Callable[[], bool] | None]:
+        """Revalidate a pinned publication off-loop, leasing a non-waiting freshness check until exit."""
         ...
 
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
