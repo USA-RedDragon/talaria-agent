@@ -51,6 +51,15 @@ LOCAL = {
     'hermes_cli/doctor_platform.py', 'hermes_cli/backup_integrity.py', 'hermes_cli/backup_restore.py',
 }
 DRIVERS = {'sqlite3', '_sqlite3', 'aiosqlite'}
+SQLITE_FILE_HELPERS = {'sqlite_support', 'hermes_cli.sqlite_safe_read', 'hermes_cli.sqlite_util'}
+FILE_HELPER_ONLY = {
+    # Protect user-selected references/downloads from being read while a SQLite file is live.
+    'agent/context_references.py', 'cron/lifecycle_guard.py', 'hermes_cli/web_routers/files.py',
+    # Diagnose and maintain physical SQLite files, not logical session rows.
+    'hermes_cli/backup.py', 'hermes_cli/doctor_state.py', 'hermes_cli/sessions_cmd_journal_mode.py',
+    # Setup records the user consent change in the telemetry spool; notice copy reads text markers only.
+    'hermes_cli/setup.py', 'storage_user_copy.py',
+}
 RAW = {'_read_ctx', '_execute_write', '_read_conn', '_write_conn', '_read_pool', '_raw_connection', 'raw_connection'}
 STORE_SQL = re.compile(r'\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+["`\[]?(?:messages(?:_fts\w*)?|sessions|state_meta|hosted_rooms|session_admissions|worker_executions)\b', re.IGNORECASE)
 
@@ -64,7 +73,7 @@ RPC = {
 
 
 def _driver(name, path):
-    return name.partition('.')[0] in DRIVERS or (
+    return (name in SQLITE_FILE_HELPERS and path not in FILE_HELPER_ONLY) or name.partition('.')[0] in DRIVERS or (
         path != 'persistence_assembly.py' and (name == 'persistence.sqlite' or name.startswith('persistence.sqlite.'))
     )
 
@@ -73,8 +82,11 @@ def _raw(node, path):
     if isinstance(node, ast.Import):
         return any(_driver(name.name, path) for name in node.names)
     if isinstance(node, ast.ImportFrom):
-        return _driver(node.module or '', path) or (
-            path != 'persistence_assembly.py' and node.module == 'persistence' and any(n.name == 'sqlite' for n in node.names)
+        module = node.module or ''
+        if node.level == 1 and Path(path).parent == Path('hermes_cli'):
+            module = f'hermes_cli.{module}' if module else 'hermes_cli'
+        return _driver(module, path) or (
+            module in {'hermes_cli', 'persistence'} and any(_driver(f'{module}.{n.name}', path) for n in node.names)
         )
     if isinstance(node, ast.Attribute):
         if node.attr in RAW:
@@ -128,9 +140,20 @@ def _violations(source, path):
     'holder._execute_write(callback)', 'conn.execute(sql)', 'store.raw_connection()',
     'session_store._conn', 'db._read_ctx()', 'db._holder', 'from persistence.sqlite import SQLiteBackend',
     'from persistence import sqlite', 'import persistence.sqlite._holder',
+    'import sqlite_support', 'from hermes_cli.sqlite_util import open_db',
+    'from hermes_cli import sqlite_safe_read', 'importlib.import_module("hermes_cli.sqlite_util")',
 ])
 def test_boundary_detects_raw_store_access(source):
     assert _violations(source, 'new.py') == {1}
+
+
+def test_boundary_detects_relative_import_of_sqlite_helper():
+    assert _violations('from . import sqlite_util', 'hermes_cli/new.py') == {1}
+
+
+def test_file_helper_exception_does_not_allow_driver():
+    assert _violations('import sqlite3\nfrom hermes_cli.sqlite_safe_read import offline_file_access',
+                       'agent/context_references.py') == {1}
 
 
 def test_application_uses_persistence_contracts():
