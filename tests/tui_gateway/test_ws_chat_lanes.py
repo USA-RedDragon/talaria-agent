@@ -247,3 +247,29 @@ async def test_a_failed_chat_reply_ends_the_link_and_drops_the_chats_unstarted_f
     await asyncio.wait_for(task, 10)
     assert "start:second" not in log
     assert log[-1] == "teardown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, count", [("session.info", 1), ("session.list", 1), ("session.active_list", 1),
+                                           ("session.transcript", 10), ("session.transcript", 11)])
+async def test_picker_congestion_does_not_park_controls_or_heartbeat(rig, method, count):
+    sock, gates, log = rig
+    release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        for n in range(count):
+            gates[n] = release
+            sock.inbound.put_nowait(rpc(n, method, None if method.endswith("list") else f"chat-{n}"))
+        assert await settle(lambda: "start:0" in log)
+        sock.inbound.put_nowait(rpc("submit", "prompt.submit", "input"))
+        sock.inbound.put_nowait(rpc("stop", "session.interrupt", "another"))
+        sock.inbound.put_nowait(rpc("heartbeat", "gateway.ping"))
+        assert await settle(lambda: {"submit", "stop", "heartbeat"} <= {
+            f.get("id") for f in sock.sent if "result" in f}, timeout=1), (sock.received, log)
+        assert "done:0" not in log
+    finally:
+        release.set()
+        assert await settle(lambda: len(sock.sent) == count + 4)
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+    assert {f["id"] for f in sock.sent if "id" in f} == {*range(count), "submit", "stop", "heartbeat"}

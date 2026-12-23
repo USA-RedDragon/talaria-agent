@@ -104,9 +104,12 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # control read behind them into a client timeout.  Keep the exception deliberately narrow: mutating
 # RPCs still retain arrival order, and no more than two expensive reads consume a connection.
 # ``session.account_usage`` waits on a provider's usage API (a plugin hook up to its deadline).
-_WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.transcript", "session.account_usage"})
+_WS_CONCURRENT_READ_METHODS = frozenset({
+    "session.context_breakdown", "session.transcript", "session.account_usage", "session.list", "session.active_list",
+})
 _WS_CONCURRENT_READ_LIMIT = 2
-# Reads admitted beyond the running ones; one more parks the reader (as the serial lane did).
+# Reads beyond this waiting room get a retryable refusal. Waiting for room on the reader would
+# block even gateway.ping, and waiting on the dispatcher would still block prompt/Stop.
 _WS_WAITING_READ_LIMIT = 8
 # A shared socket's frame naming a profile hot-serve is still starting (a chat opened on a profile
 # created a moment ago) waits for that start in a lane of its own: on the serial lane every later
@@ -505,7 +508,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     concurrent_reads: set[asyncio.Task] = set()
     started_reads: set[asyncio.Task] = set()
     concurrent_read_slots = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT)
-    # Running + waiting reads: taken by the reader before a read is queued, so a flood parks it.
+    # Includes reads still in the dispatch queue and reads held for a profile start.
     read_admission = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT + _WS_WAITING_READ_LIMIT)
     # Set when the read lane could not send a reply: ends the reader without cancelling the
     # control handler the serial lane is running (it finishes, then the dispatcher stops).
@@ -597,7 +600,13 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                     held_room.release()
                 frames.clear()
             while frames:
-                await _dispatch_one(frames[0])
+                # Keep this profile's startup ordering without bypassing the socket's read budget.
+                if frames[0].get("method") in _WS_CONCURRENT_READ_METHODS:
+                    async with concurrent_read_slots:
+                        await _dispatch_one(frames[0])
+                    read_admission.release()
+                else:
+                    await _dispatch_one(frames[0])
                 frames.popleft()
                 held_room.release()
         except _SendFailed:
@@ -706,12 +715,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 if key in chat_lanes:
                     promote_resume(chat_lanes[key], req['params'].get('request_id'))
                 continue
+            if await _hold_for_profile_start(req):
+                continue
             if req_method in _WS_CONCURRENT_READ_METHODS:
                 task = asyncio.create_task(_dispatch_concurrent_read(req))
                 concurrent_reads.add(task)
                 task.add_done_callback(_finish_concurrent_read)
-                continue
-            if await _hold_for_profile_start(req):
                 continue
             if (key := _chat_lane_key(req)) is not None:
                 await _queue_on_chat_lane(key, req)
@@ -723,9 +732,14 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             await _dispatch_one(req)
             return
         if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
-            # A read past the waiting cap parks the reader, as the serial lane did; released
-            # when its task ends (a read cancelled before it ran releases it too).
-            await _unless_dispatch_failed(read_admission.acquire())
+            # Single reader: acquire cannot suspend between this check and taking the slot.
+            if read_admission.locked():
+                refusal = _error(-32000, "read_queue_full", req.get("id"))
+                refusal["error"]["data"] = {"reason": "read_queue_full", "retryable": True}
+                await _reply(refusal, "send_failed_after_read_refusal",
+                             "ws read refusal send failed peer=%s id=%s", peer, req.get("id"))
+                return
+            await read_admission.acquire()
         await _unless_dispatch_failed(pending.put(req))
 
     async def _end_reads() -> None:

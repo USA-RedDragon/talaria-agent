@@ -79,7 +79,7 @@ async def settle(predicate, timeout=5.0):
 
 
 @pytest.mark.asyncio
-async def test_waiting_context_reads_keep_reader_backpressure(rig):
+async def test_bounded_read_admission_refuses_excess_ids_and_recovers(rig):
     sock, gates, log = rig
     gates["session.context_breakdown"] = release = asyncio.Event()
     task = asyncio.create_task(ws_mod.handle_ws(sock))
@@ -87,17 +87,24 @@ async def test_waiting_context_reads_keep_reader_backpressure(rig):
     for n in range(burst):
         sock.inbound.put_nowait(rpc(n))
     try:
-        # A bounded reader parks with frames unread; give it every chance to drain them all.
-        assert not await settle(lambda: sock.inbound.empty(), timeout=2.0)
-        bound = ws_mod._WS_DISPATCH_QUEUE_MAX + ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT + 2
-        assert sock.received <= bound, (sock.received, bound)
+        # Backpressure is per read, not per socket. No overflow task owns an unread reply.
+        admitted = ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT
+        assert await settle(lambda: len(sock.sent) == 1 + burst - admitted, timeout=2.0)
+        assert [f["id"] for f in sock.sent[1:]] == list(range(admitted, burst))
+        for reply in sock.sent[1:]:
+            assert reply["error"]["code"] == -32000
+            assert reply["error"]["data"] == {"reason": "read_queue_full", "retryable": True}
         assert sum(entry.startswith("start:") for entry in log) == ws_mod._WS_CONCURRENT_READ_LIMIT
     finally:
         release.set()
-    assert await settle(lambda: sock.inbound.empty())
-    sock.inbound.put_nowait(None)
-    await asyncio.wait_for(task, 30)
-    assert len(sock.sent) == burst + 1  # gateway.ready + one reply per read
+        assert await settle(lambda: len(sock.sent) == burst + 1)
+        sock.inbound.put_nowait(rpc("retry"))
+        assert await settle(lambda: len(sock.sent) == burst + 2)
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+    assert sorted(f["id"] for f in sock.sent[:-1] if "result" in f) == list(range(admitted))
+    assert sock.sent[-1]["id"] == "retry" and "result" in sock.sent[-1]
+    assert [e for e in log if e.startswith("start:")] == [*(f"start:{i}" for i in range(admitted)), "start:retry"]
 
 
 @pytest.mark.asyncio
