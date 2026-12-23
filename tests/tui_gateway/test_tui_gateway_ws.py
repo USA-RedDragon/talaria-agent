@@ -12,6 +12,11 @@ from tui_gateway import ws as ws_mod
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
+@pytest.fixture(autouse=True)
+def _no_process_change_watcher(monkeypatch):
+    # Fake socket tests exercise the live registry, not the process-wide watcher.
+    # Its daemon outlives the socket and would broadcast changes in later test homes.
+    monkeypatch.setattr(server, "_ensure_skin_watcher", lambda: None)
 
 
 def _run_disconnect(monkeypatch, seed):

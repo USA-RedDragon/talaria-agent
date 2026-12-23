@@ -179,24 +179,72 @@ async def test_a_chat_frame_waits_for_the_connection_frames_read_before_it(rig):
 
 
 @pytest.mark.asyncio
-async def test_waiting_chat_frames_keep_reader_backpressure(rig):
+async def test_waiting_chat_frames_keep_reader_backpressure(rig, monkeypatch):
     sock, gates, log = rig
-    gates[0] = release = asyncio.Event()
-    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    gates[0] = dispatch_release = asyncio.Event()
+    send_entered = [asyncio.Event(), asyncio.Event()]
+    send_release = [asyncio.Event(), asyncio.Event()]
+    send_text = sock.send_text
+
+    async def gated_send(line):
+        req_id = json.loads(line).get("id")
+        if req_id in (0, 1):
+            send_entered[req_id].set()
+            await send_release[req_id].wait()
+        await send_text(line)
+
+    monkeypatch.setattr(sock, "send_text", gated_send)
     burst = ws_mod._WS_DISPATCH_QUEUE_MAX * 4
+    # The running head still owns its lane slot. Beyond the two bounded queues,
+    # the dispatcher and reader each hold at most one frame awaiting admission.
+    bound = ws_mod._WS_DISPATCH_QUEUE_MAX + ws_mod._WS_CHAT_LANE_WAITING_MAX + 2
+    loop = asyncio.get_running_loop()
+    full = {n: loop.create_future() for n in (bound - 1, bound)}
+    put = asyncio.Queue.put
+
+    async def observe_put(queue, frame):
+        # Observe the real dispatch queue immediately before its put suspends.
+        if isinstance(frame, dict) and frame.get("method") == "prompt.submit":
+            reached = full.get(frame["id"])
+            if reached is not None:
+                reached.set_result(queue.qsize() if queue.full() else None)
+        await put(queue, frame)
+
+    async def assert_reader_parked(received):
+        assert await asyncio.wait_for(full[received - 1], 5) == ws_mod._WS_DISPATCH_QUEUE_MAX
+        assert sock.received == received and sock.inbound.qsize() == burst - received
+
+    monkeypatch.setattr(asyncio.Queue, "put", observe_put)
     for n in range(burst):
         sock.inbound.put_nowait(rpc(n, "prompt.submit", "a"))
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
     try:
-        assert not await settle(lambda: sock.inbound.empty(), timeout=2.0)
-        bound = ws_mod._WS_DISPATCH_QUEUE_MAX + ws_mod._WS_CHAT_LANE_WAITING_MAX + 2
-        assert sock.received <= bound, (sock.received, bound)
-        assert [e for e in log if e.startswith("start:")] == ["start:0"]
+        await assert_reader_parked(bound)
+        assert log == ["start:0"]
+        (ready,) = sock.sent
+        assert ready["method"] == "event" and ready["params"]["type"] == "gateway.ready"
+
+        dispatch_release.set()
+        await asyncio.wait_for(send_entered[0].wait(), 5)
+        assert sock.received == bound and log == ["start:0", "done:0"]
+        assert sock.sent == [ready]
+
+        send_release[0].set()
+        await asyncio.wait_for(send_entered[1].wait(), 5)
+        await assert_reader_parked(bound + 1)
+        assert log == ["start:0", "done:0", "start:1", "done:1"]
+        assert sock.sent == [ready, {"jsonrpc": "2.0", "id": 0, "result": {}}]
+
+        send_release[1].set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
     finally:
-        release.set()
-    assert await settle(lambda: sock.inbound.empty())
-    sock.inbound.put_nowait(None)
-    await asyncio.wait_for(task, 30)
-    assert len(sock.sent) == burst + 1  # gateway.ready + one reply per frame
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert sock.received == burst
+    assert sock.sent == [ready] + [{"jsonrpc": "2.0", "id": n, "result": {}} for n in range(burst)]
     assert [e for e in log if e.startswith("start:")] == [f"start:{n}" for n in range(burst)]
 
 
