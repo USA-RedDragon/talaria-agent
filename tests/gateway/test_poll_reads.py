@@ -92,6 +92,59 @@ async def test_roster_keeps_only_its_stored_page_and_follows_finishes(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_live_info_does_not_wait_for_a_quiet_database(tmp_path, monkeypatch):
+    """Tool writes on another chat cannot make a live info poll re-read pending input."""
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    try:
+        await rpc(client, 'session.resume')
+        sessions = store.persistence.sessions
+        sessions.set_title('chat0000', 'latest')
+        original = sessions.get
+        writes = []
+
+        def get(sid, *args, **kwargs):
+            row = original(sid, *args, **kwargs)
+            if sid == 'chat0000' and len(writes) < 6:
+                writes.append(sid)
+                append_message(store.persistence, 'chat0001', 'assistant', 'unrelated write')
+            return row
+
+        monkeypatch.setattr(sessions, 'get', get)
+        assert (await rpc(client, 'session.info'))['title'] == 'latest'
+        assert 0 < len(writes) < 6
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_live_info_refuses_delete_between_row_read_and_reply(tmp_path, monkeypatch):
+    from gateway.session_ingress_media import native_inputs_root
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        await rpc(client, 'session.resume')
+        sessions = store.persistence.sessions
+        sessions.set_title('chat0000', 'stale')
+        original = sessions.get
+        removed = []
+
+        def get(sid, *args, **kwargs):
+            row = original(sid, *args, **kwargs)
+            if sid == 'chat0000' and not removed:
+                removed.append(sessions.delete(sid, media_root=str(native_inputs_root())))
+            return row
+
+        monkeypatch.setattr(sessions, 'get', get)
+        reply = await client.dispatch({'id': 1, 'method': 'session.info', 'params': {'session_id': 'chat0000'}})
+        assert removed[0]
+        assert reply['error']['data']['reason'] == 'not_found', reply
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_info_fields_use_one_generation_fence_per_poll(tmp_path, monkeypatch):
     from tests.fixtures.storage_holder import raw_holder
     store, client = await _native(tmp_path, monkeypatch, 1)

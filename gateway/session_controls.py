@@ -670,13 +670,32 @@ class AuthorityConnection:
         authority = self.authority
         live = getattr(authority, 'sessions', {}).get(ref.session_id)
         if live is not None and live.source is not None:
-            generation = authority_persistence(authority).sessions.read_generation()
+            sessions = authority_persistence(authority).sessions
+            generation = sessions.read_generation()
+            source, route = live.source, live.route
+            await authority.aauthorize(self.actor, ref, 'session:read')
             if live.info_generation == generation:
+                return await snapshot_info(authority, ref, generation=generation)
+
+            # Info consumes no SessionHandle. Resolving one would fence the pending
+            # queue against every write in the profile, including unrelated tool
+            # completions. Check the logical row itself; never substitute a rotated
+            # physical target. History mounts still need resolve's access checks.
+            async def check_row():
+                row = await asyncio.to_thread(sessions.get, ref.session_id, compact=True)
+                if (row is None or authority.sessions.get(ref.session_id) is not live
+                        or live.source is not source or live.route != route):
+                    raise AuthorityRefusal('not_found')
                 await authority.aauthorize(self.actor, ref, 'session:read')
+
+            await check_row()
+            info = await snapshot_info(authority, ref, generation=generation)
+            if generation != sessions.read_generation():
+                # A delete may have committed before retirement reaches the loop.
+                await check_row()
             else:
-                await authority.resolve(self.actor, ref)
                 live.info_generation = generation
-            return await snapshot_info(authority, ref, generation=generation)
+            return info
         else:
             await authority.resolve(self.actor, ref)
         return await snapshot_info(authority, ref, reuse=False)
