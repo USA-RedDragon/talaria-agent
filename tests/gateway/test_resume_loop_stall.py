@@ -112,7 +112,7 @@ async def test_cold_resume_survives_unrelated_commits_during_every_read(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['append', 'metadata', 'pending', 'ownership', 'retire'])
+@pytest.mark.parametrize('change', ['append', 'metadata', 'pending', 'ownership', 'stored_owner', 'retire'])
 async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monkeypatch, change):
     from contextlib import contextmanager
     from gateway.session_contract import SessionActor
@@ -154,16 +154,20 @@ async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monk
                                         request_id='late', payload={'text': 'late'})
                 elif change == 'ownership':
                     live.source.user_id = 'another'
+                elif change == 'stored_owner':
+                    raw_holder(db)._execute_write(lambda conn: conn.execute(
+                        "UPDATE sessions SET user_id='another' WHERE id=?", (target,)))
                 else:
                     authority.retired = True
             yield proof
 
     monkeypatch.setattr(db.admissions, 'list', pending)
     monkeypatch.setattr(db.admissions, 'resume_check', race)
-    if change in ('ownership', 'retire'):
+    refusals = {'ownership': 'permission_denied', 'retire': 'runtime_retired', 'stored_owner': 'storage_unavailable'}
+    if change in refusals:
         with pytest.raises(AuthorityRefusal) as exc:
             await authority.attach(actor, ref)
-        assert exc.value.reason == ('permission_denied' if change == 'ownership' else 'runtime_retired')
+        assert exc.value.reason == refusals[change]
         assert not live.subscribers
     else:
         snapshot = await authority.attach(actor, ref)
@@ -175,6 +179,165 @@ async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monk
             assert [row.text for row in snapshot.pending] == ['late']
         assert len(reads) >= 3
     assert raced
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['epoch', 'receipt', 'trash', 'compression', 'pending', 'trigger'])
+async def test_local_resume_proof_rejects_commits_outside_the_handle(tmp_path, monkeypatch, change):
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.test_local_resume_compression_child import _compress
+
+    authority, _, ref, target = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    sid = ref.session_id
+    holder = raw_holder(db)
+    seed_session(db, 'elsewhere', 'cli')
+    if change == 'compression':
+        live = authority.sessions[sid]
+        authority.runner.session_store._record_gateway_session_peer(target, live.route, live.source)
+    if change == 'pending':
+        pending, _ = db.admissions.admit(epoch=authority.epoch, session_id=sid, principal_id='owner',
+                                         request_id='input', payload={'text': 'pending'})
+
+    def probe():
+        with db.messages.read_snapshot() as consistent:
+            token = db.admissions.resume_token(session_id=sid)
+            assert consistent() and token is not None
+        with db.admissions.resume_check(session_id=sid, token=token) as proof:
+            assert proof is not None and proof.unchanged()
+            db.sessions.update_system_prompt('elsewhere', 'another commit')
+            assert not proof.unchanged() and proof.refresh() and proof.unchanged()
+            if change == 'epoch':
+                db.runtime.begin_epoch(instance_id='new-owner')
+            elif change == 'receipt':
+                holder._execute_write(lambda conn: conn.execute(
+                    "UPDATE state_meta SET value=json_set(value,'$.principal_id','another') WHERE key=?",
+                    ('gateway.local_policy.v1:' + sid,)))
+            elif change == 'trash':
+                holder._execute_write(lambda conn: conn.execute(
+                    "INSERT INTO state_meta(key,value) VALUES(?, '1')", ('gateway.trash.v1.' + sid,)))
+            elif change == 'compression':
+                _compress(db, target, 'new-tip', 'local')
+            elif change == 'pending':
+                db.admissions.cancel(epoch=authority.epoch, admission_id=pending.admission_id)
+            else:
+                holder._execute_write(lambda conn: conn.execute('DROP TRIGGER messages_resume_revision_update'))
+            assert not proof.unchanged() and not proof.refresh()
+        if change in ('compression', 'trigger', 'trash'):
+            with db.messages.read_snapshot():
+                assert db.admissions.resume_token(session_id=sid) is None
+
+    await asyncio.to_thread(probe)
+
+
+@pytest.mark.asyncio
+async def test_plain_append_keeps_prepared_history_incremental(tmp_path, monkeypatch):
+    from gateway.session_local_recovery import prepare_history, local_history
+    from tests.fixtures.storage_seed import seed_messages
+
+    authority, _, ref, target = await _local_session(tmp_path, monkeypatch)
+    seed_messages(authority.persistence, target, {'role': 'user', 'content': 'first'})
+    prepared = await prepare_history(authority, ref)
+    seed_messages(authority.persistence, target, {'role': 'assistant', 'content': 'next'})
+    rows = await asyncio.to_thread(local_history, authority, ref, prepared)
+    assert [row['content'] for row in rows] == ['first', 'next']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['restore', 'attach'])
+async def test_viewer_cancel_joins_refresh_and_releases_lease(tmp_path, monkeypatch, operation):
+    from contextlib import contextmanager
+    from gateway import session_local_recovery as recovery
+    from gateway.session_contract import SessionActor
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.fixtures.loop_health import heartbeat_during
+
+    authority, caps, ref, _ = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    live = authority.sessions[ref.session_id]
+    seed_session(db, 'elsewhere', 'cli')
+    actor = SessionActor('owner', 'fixture', caps, 'viewer')
+    loop, owner = asyncio.get_running_loop(), threading.get_ident()
+    entered = asyncio.Event()
+    release, closed = threading.Event(), threading.Event()
+    check, rows = db.admissions.resume_check, db.admissions._resume_rows
+    leases, closers = [], []
+    target, name = ((recovery, 'prepare_local_session') if operation == 'restore' else (db.admissions, 'list'))
+    original = getattr(target, name)
+    writes = []
+
+    def churn(*args, **kwargs):
+        result = original(*args, **kwargs)
+        writes.append(True)
+        db.sessions.update_system_prompt('elsewhere', str(len(writes)))
+        return result
+
+    @contextmanager
+    def late(**kwargs):
+        with check(**kwargs) as proof:
+            assert proof is not None
+            leases.append(proof)
+            db.sessions.update_system_prompt('elsewhere', 'after the worker read')
+            yield proof
+        closers.append(threading.get_ident())
+        closed.set()
+
+    def held(*args):
+        result = rows(*args)
+        if leases:
+            assert threading.get_ident() != owner
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(target, name, churn)
+    monkeypatch.setattr(db.admissions, 'resume_check', late)
+    monkeypatch.setattr(db.admissions, '_resume_rows', held)
+    work = asyncio.create_task(recovery.arestore_local_session(authority, ref.session_id, viewer=True)
+                               if operation == 'restore' else authority.attach(actor, ref))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not authority._local_restore_gate.locked()
+        await heartbeat_during(work)
+        work.cancel()
+        await asyncio.sleep(0)
+        assert not closed.is_set()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(work, 5)
+    assert await asyncio.to_thread(closed.wait, 5)
+    assert owner not in closers and len(closers) == 1
+    assert not live.subscribers and not leases[0].unchanged()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('texts', [('p' * 70000,), ('first', 'second')], ids=['large', 'multiple'])
+async def test_resume_with_pending_inputs_under_unrelated_churn(tmp_path, monkeypatch, texts):
+    from gateway.session_contract import SessionActor
+    from tests.fixtures.storage_seed import seed_session
+
+    authority, caps, ref, _ = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    actor = SessionActor('owner', 'fixture', caps, 'viewer')
+    seed_session(db, 'elsewhere', 'cli')
+    for index, text in enumerate(texts):
+        db.admissions.admit(epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id,
+                            request_id=f'pending-{index}', payload={'text': text})
+    listing, views = db.admissions.list, []
+
+    def pending(**kwargs):
+        rows = listing(**kwargs)
+        views.append(1)
+        if len(views) <= 4:
+            db.sessions.update_system_prompt('elsewhere', str(len(views)))
+        return rows
+
+    monkeypatch.setattr(db.admissions, 'list', pending)
+    snapshot = await authority.attach(actor, ref, history=False)
+    assert tuple(row.text for row in snapshot.pending) == texts
+    assert len(views) <= 2
 
 
 @pytest.mark.asyncio

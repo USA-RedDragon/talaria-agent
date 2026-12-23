@@ -219,7 +219,8 @@ class SQLiteAdmissionRepository:
 
     @staticmethod
     def _resume_rows(holder, conn, session_id):
-        # One statement, at both the pinned read and each subsequent validation.
+        # The original read is pinned. On refresh, version() before either
+        # query and unchanged() after both reject even an intervening commit.
         # Only a plain local root can prove both restore and attach this way: no
         # ancestor history, no compression step, no other physical target. Compare
         # the *whole* receipt (including policy), legacy identity, session and
@@ -227,21 +228,26 @@ class SQLiteAdmissionRepository:
         # revision counters cover inserts, deletes, moves and in-place rewrites.
         from ..conversation._store.local import POLICY_PREFIX
         from ..conversation._store.local_migration import LEGACY_PREFIX
-        rows = conn.execute(f"""SELECT p.value, l.value, e.epoch, e.instance_id, r.revision, s.*, a.*
+        root = conn.execute(f"""SELECT p.value, l.value, e.epoch, e.instance_id, r.revision, s.*
             FROM sessions s JOIN state_meta p ON p.key=?
             LEFT JOIN state_meta l ON l.key=?
             JOIN runtime_epoch e ON e.singleton=1
             LEFT JOIN session_listing_revisions r ON r.session_id=s.id
-            LEFT JOIN session_admissions a INDEXED BY session_admissions_pending
-                ON a.target_session_id=s.id AND a.status IN ('queued','started','unknown')
             WHERE s.id=? AND {not_trashed_sql('s')} AND s.parent_session_id IS NULL
                 AND s.end_reason IS NOT 'compression'
                 AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
                     'messages_listing_revision_insert','messages_listing_revision_delete',
                     'messages_listing_revision_update','messages_transcript_revision_update',
-                    'messages_display_revision_update','messages_resume_revision_update'))=6
-            LIMIT 2""", (POLICY_PREFIX + session_id, LEGACY_PREFIX + session_id, session_id)).fetchall()
-        return (holder, session_id, tuple(rows[0])) if len(rows) == 1 else None
+                    'messages_display_revision_update','messages_resume_revision_update',
+                    'messages_resume_order_update'))=7""",
+            (POLICY_PREFIX + session_id, LEGACY_PREFIX + session_id, session_id)).fetchone()
+        if root is None:
+            return None
+        # Fetch the exact bounded FIFO separately: a join would repeat a large
+        # frozen policy and session for every pending input.
+        pending = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? "
+                               "AND status IN ('queued','started','unknown') ORDER BY seq", (session_id,))
+        return holder, session_id, tuple(root), tuple(map(tuple, pending))
 
     def resume_check(self, *, session_id: str, token: object):
         return self._leased_check(session_id, token, self._resume_rows)
@@ -273,10 +279,10 @@ class SQLiteAdmissionRepository:
         return holder, session_id, tuple(rows[0])
 
     def publication_check(self, *, session_id: str, token: object):
-        return self._leased_check(session_id, token, self._publication_rows)
+        return self._leased_check(session_id, token, self._publication_rows, length_limit=65536)
 
     @contextmanager
-    def _leased_check(self, session_id, token, read_rows):
+    def _leased_check(self, session_id, token, read_rows, *, length_limit=None):
         # The earlier pin has ended. Re-read only this session off-loop, then
         # keep this read-only WAL connection checked out (no open transaction)
         # through publication. data_version is comparable only on that reader.
@@ -313,13 +319,17 @@ class SQLiteAdmissionRepository:
                     # Sample BEFORE the SELECT. A commit during or after the read
                     # must invalidate the result at the next owner-loop check.
                     candidate = version()
-                    limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
-                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, 65536))
+                    # Publication only accepts small shapes. A resume must handle
+                    # the same full records as its original off-loop projection.
+                    if length_limit is not None:
+                        limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+                        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, length_limit))
                     try:
                         if read_rows(holder, conn, session_id) != token or not usable():
                             return False
                     finally:
-                        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+                        if length_limit is not None:
+                            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
                     before = candidate
                     return True
                 except sqlite3.Error:

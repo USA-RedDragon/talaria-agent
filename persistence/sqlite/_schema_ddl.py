@@ -699,13 +699,20 @@ BEGIN
     WHERE new.session_id IS NOT old.session_id
     ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
 END;
--- Together with the listing and transcript revisions, cover every other column a resume can
--- expose, including metadata-only edits. A separate name survives older builds opening this file.
+DROP TRIGGER IF EXISTS messages_resume_revision_update;
 CREATE TRIGGER IF NOT EXISTS messages_resume_revision_update
 AFTER UPDATE OF id, effect_disposition, token_count, finish_reason, platform_message_id, observed,
-    display_identity, display_order, message_uid, absorbed_message_uids, tool_call_uids, tool_call_uid ON messages
+    display_identity, message_uid, absorbed_message_uids, tool_call_uids, tool_call_uid ON messages
 BEGIN
     -- Also evict prepared history: a fresh pending read alone cannot repair a stale projection.
+    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_resume_order_update
+AFTER UPDATE OF display_order ON messages
+WHEN old.display_order IS NOT NULL AND new.display_order IS NOT old.display_order
+BEGIN
+    -- The insert trigger initializes a NULL order for every append; it is already fenced by
+    -- the insert revision and must not turn an incremental tail read into a full re-read.
     UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
 END;
 -- Bumped by every write of a local receipt, legacy binding or trash mark (any process, any build that has

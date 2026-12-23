@@ -482,6 +482,17 @@ class SessionAuthority:
 
             def read_history():
                 self._check_history_access(actor, ref, live)
+                from gateway.config import Platform
+                if live.source is not None and live.source.platform == Platform.LOCAL:
+                    # Restore and this projection are separate snapshots. A changed
+                    # receipt or stored owner must not authorize the old live actor.
+                    from gateway.session_local_recovery import owned_receipt
+                    try:
+                        _, source, route, _ = owned_receipt(self, ref.session_id)
+                    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                        raise AuthorityRefusal('storage_unavailable') from exc
+                    if route != live.route or source.user_id != live.source.user_id:
+                        raise AuthorityRefusal('permission_denied')
                 with stage('lhist'):
                     if prepared_tail is not None:
                         windowed = self.unless_deleted(ref, lambda: tail_history(self, ref, prepared_tail, *tail))
