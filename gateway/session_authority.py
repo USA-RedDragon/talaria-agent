@@ -1583,6 +1583,27 @@ class SessionAuthority:
             return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind,
                                          prune_generation=current)
 
+    async def _authorize_local_head(self, ref, first, store):
+        if first['request_id'].startswith('hosted:'):
+            from gateway.session_hosted_transport import check_remote_hosted_admission
+            if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
+                service = getattr(self, 'hosted_room_service', None)
+                if service is None:
+                    raise AuthorityRefusal('permission_denied')
+                await asyncio.to_thread(service.check_admission, ref, first)
+            # Cancellation may advance the FIFO while the source owner is awaited;
+            # the successor must earn its own reauthorization, not inherit this one.
+            current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+            if current is None or current.status != 'queued':
+                return False
+        if 'local_automation_v1' in first['payload']:
+            from gateway.session_automation import check_local_automation
+            await asyncio.to_thread(check_local_automation, self, ref, first)
+        else:
+            from gateway.session_operator import check_local_input
+            check_local_input(self, ref, first)
+        return True
+
     async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.
         async with live.claim_gate, live.mutation_lock:
@@ -1610,32 +1631,21 @@ class SessionAuthority:
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_for_claim
                 local_proof = await restore_for_claim(self, ref.session_id, live)
-                if first['request_id'].startswith('hosted:'):
-                    from gateway.session_hosted_transport import check_remote_hosted_admission
-                    if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
-                        service = getattr(self, 'hosted_room_service', None)
-                        if service is None:
-                            raise AuthorityRefusal('permission_denied')
-                        await asyncio.to_thread(service.check_admission, ref, first)
-                    # Cancellation may advance the FIFO while the source owner is awaited;
-                    # the successor must earn its own reauthorization, not inherit this one.
-                    current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
-                    if current is None or current.status != 'queued':
-                        return False, first
-                if 'local_automation_v1' in first['payload']:
-                    from gateway.session_automation import check_local_automation
-                    await asyncio.to_thread(check_local_automation, self, ref, first)
-                else:
-                    from gateway.session_operator import check_local_input
-                    check_local_input(self, ref, first)
+                if not await self._authorize_local_head(ref, first, store):
+                    return False, first
                 # Editor MCP schema drift re-freezes here, at this admission's start (a turn boundary),
                 # once the head is authorized: a refused head spawns no server and commits no change.
                 from gateway.session_local_mcp import refreeze_editor_mcp
                 await refreeze_editor_mcp(self, ref, live)
                 if local_proof is not None and getattr(self, '_local_editor_mcp', None):
-                    # A refreeze can replace the policy. The new proof needs fresh authorization.
-                    if (await restore_for_claim(self, ref.session_id, live))[0] != local_proof[0]:
-                        return False, first
+                    # Reauthorize the same head in place: restarting preflight would probe again
+                    # forever if the server changes its schema on every tools/list.
+                    previous = local_proof[0]
+                    local_proof = await restore_for_claim(self, ref.session_id, live)
+                    if local_proof[0] != previous:
+                        current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+                        if admission_row(current) != first or not await self._authorize_local_head(ref, first, store):
+                            return False, first
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
                 target = await asyncio.to_thread(self.physical_target, ref)
