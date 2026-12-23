@@ -50,6 +50,30 @@ def _monitor(agent, release):
     return monitor
 
 
+def test_resume_resolves_one_tool_selection_per_policy_refresh(monkeypatch):
+    from gateway import session_policy
+    from gateway.session_policy_refresh import refreshed_policy
+    from tests.gateway.test_restart_reattach_burst import _policy
+
+    calls = []
+    resolve = session_policy._resolve_toolsets
+
+    def counted(*args):
+        calls.append(args[0])
+        return resolve(*args)
+
+    monkeypatch.setattr(session_policy, '_resolve_toolsets', counted)
+    live = {'platform_toolsets': {'cli': ['terminal', 'lab']}, 'mcp_servers': {'lab': {'command': 'lab'}}}
+    policy, _, _ = refreshed_policy(_policy(), live, {})
+    assert {'terminal', 'lab'} <= set(policy.toolsets)
+    assert calls == [{}]
+    live['platform_toolsets']['cli'] = ['file']
+    live['mcp_servers']['lab']['enabled'] = False
+    updated, _, _ = refreshed_policy(policy, live, {})
+    assert 'file' in updated.toolsets and 'lab' not in updated.toolsets
+    assert calls == [{}, {}]
+
+
 def _unrelated_worker():
     # A different RPC consumes CPU while all the admission slots are parked.
     # The old process-wide charge delayed the next admission by ~0.85s.

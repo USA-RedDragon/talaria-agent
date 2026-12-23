@@ -41,7 +41,7 @@ def refreshed_policy(policy, live, terminal, *, picked=(), mcp_only=False):
         terminal = _terminal(policy, terminal, picked)
         _extract_config_secrets(terminal, secrets, (None,))
         replaced.add(None)
-    toolsets = _mcp_servers(policy, config, live, toolsets, secrets, replaced)
+    toolsets = _mcp_servers(policy, config, live, toolsets, secrets, replaced, mcp_only=mcp_only)
     if (config == old and toolsets == policy.toolsets and terminal == json.loads(policy.terminal_json)
             and not secrets_moved(policy.config_secret_ref, secrets, replaced)):
         return policy, {}, set()
@@ -88,7 +88,7 @@ def _terminal(policy, terminal, picked):
     return terminal
 
 
-def _mcp_servers(policy, config, live, toolsets, secrets, replaced):
+def _mcp_servers(policy, config, live, toolsets, secrets, replaced, *, mcp_only):
     """The profile's MCP servers as this session's own selection takes them now (its explicit pick or platform
     allowlist, ``no_mcp`` and disabled entries respected): their definitions into *config*, private values split
     off as build_policy does (a managed worker binds this config, so it connects exactly these), and their
@@ -110,11 +110,16 @@ def _mcp_servers(policy, config, live, toolsets, secrets, replaced):
         server = partial(_server_name, known)
         picked = {server(name) for name in pick if isinstance(name, str) and server(name) in known}
         pick = [name for name in pick if not isinstance(name, str) or server(name) not in picked - enabled]
-    try:
-        selected = _resolve_toolsets({} if pick is None else {'toolsets': pick},
-                                     json.loads(json.dumps(live)), policy.source, policy.safe_mode, policy.coding_posture)
-    except AuthorityRefusal:
-        return toolsets  # the rest of the launch pick no longer validates against the profile: keep the frozen servers
+    if not mcp_only and 'toolsets' not in request:
+        # _settings already resolved this profile, including its MCP tools. Use the same
+        # selection rather than probing every plugin and provider again on each resume.
+        selected = set(toolsets)
+    else:
+        try:
+            selected = _resolve_toolsets({} if pick is None else {'toolsets': pick},
+                                         json.loads(json.dumps(live)), policy.source, policy.safe_mode, policy.coding_posture)
+        except AuthorityRefusal:
+            return toolsets  # the rest of the launch pick no longer validates: keep the frozen servers
     # A picked server config removed keeps a disabled stub in the stored section, so every later refresh
     # (after an owner restart too) still knows that name as one of the pick's servers, not an unknown toolset.
     stubs = {name: {'enabled': False} for name in picked - set(sections[1])}
