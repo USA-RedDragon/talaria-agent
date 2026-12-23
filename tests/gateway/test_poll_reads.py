@@ -97,6 +97,9 @@ async def test_info_polls_share_profile_builds_after_a_write(tmp_path, monkeypat
         ids = ('chat0000', 'chat0001')
         for sid in ids:
             await rpc(client, 'session.resume', sid)
+        from hermes_cli import config as cli_config
+        probes = []
+        monkeypatch.setattr(cli_config, 'recommended_update_command', lambda: probes.append(1) or 'update')
         calls = []
         original = inventory._policy_tools
 
@@ -111,6 +114,8 @@ async def test_info_polls_share_profile_builds_after_a_write(tmp_path, monkeypat
             assert (await rpc(client, 'session.info', ids[0]))['title'] == title
             assert (await rpc(client, 'session.info', ids[1]))['title'] != title
             assert calls == ['cli']
+            assert probes == [1]
+            probes.clear()
     finally:
         await client.close()
         store.close_all_db_handles()

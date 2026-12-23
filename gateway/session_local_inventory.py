@@ -270,7 +270,7 @@ def session_inventory(authority, policy, agent, cwd):
         _start_update_prefetch()
         # Two assignments, as on main: a failing command lookup still reports update_behind.
         info["update_behind"] = get_update_result(timeout=0.5)
-        info["update_command"] = recommended_update_command()
+        info["update_command"] = _section(authority, "update_command", None, recommended_update_command)
     return info
 
 
