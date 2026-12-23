@@ -42,13 +42,13 @@ def test_lineage_and_config_reads_do_not_drain_pending_usage(db, monkeypatch):
     _compression_parent(db)
     create_session(db, 'child', source='webui', parent_session_id='parent')
     flushes = []
-    monkeypatch.setattr(db, 'flush_for_read', lambda: flushes.append(1))
+    monkeypatch.setattr(db, 'flush_for_read', lambda session_id=None: flushes.append(session_id))
     assert _resume_lineage_ids(db, 'child') == ['parent', 'child']
     assert _lineage_back(db, 'child') == ['child', 'parent']
     assert get_session_model_config_value(db, 'child', 'absent', 'fallback') == 'fallback'
     assert not flushes
     assert get_session(db, 'child')
-    assert len(flushes) == 1
+    assert flushes == ['child']
 
 
 def test_find_live_compression_child_returns_unique_direct_child(db: StoreHolder) -> None:
