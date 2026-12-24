@@ -1,6 +1,7 @@
 """Ordinary local appends skip only the redundant HOME shell, not tracking."""
 
 import shlex
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,8 +17,8 @@ from tools.terminal_tool import _created_probe, _record_created
 pytestmark = pytest.mark.platforms("linux")
 
 
-@pytest.fixture
-def local_append(tmp_path, monkeypatch):
+@contextmanager
+def _local_append_env(tmp_path, monkeypatch):
     home = tmp_path / "shell home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -39,6 +40,12 @@ def local_append(tmp_path, monkeypatch):
         yield home, env, launched
     finally:
         env.cleanup()
+
+
+@pytest.fixture
+def local_append(tmp_path, monkeypatch):
+    with _local_append_env(tmp_path, monkeypatch) as fixture:
+        yield fixture
 
 
 def test_local_absolute_append_uses_one_preflight_shell(local_append):
@@ -188,6 +195,34 @@ def test_local_append_does_not_claim_a_path_after_foreground_failure(local_appen
         _record_created(command, result, probe)
     assert result["returncode"] == 1 and target.read_text() == "text\n"
     assert cp.own_paths(agent) == {}
+
+
+def test_local_append_skips_home_shell_beside_a_bridged_secret_shaped_export(tmp_path, monkeypatch):
+    # The gateway's config bridge always exports this credential-shaped name, often empty, so the
+    # shell hands it off in memory; that must not disable the skip for every gateway terminal.
+    monkeypatch.setenv("TERMINAL_DOCKER_SHARED_CONTAINER_KEY", "")
+    with _local_append_env(tmp_path, monkeypatch) as (home, env, launched):
+        assert "TERMINAL_DOCKER_SHARED_CONTAINER_KEY" in env._secret_handoff.names()
+        target = home / "bridged log"
+        command = f"echo text >> {shlex.quote(str(target))}"
+        with bind_subagent_parent(SimpleNamespace(session_id="synthetic-bridged-key")):
+            probe = _created_probe(command, env, str(home), None)
+        assert probe.home == str(home) and probe.missing == {str(target): str(target)}
+        assert len(launched) == 1
+
+
+def test_local_append_defers_when_home_is_a_handed_off_secret(local_append, tmp_path):
+    home, env, launched = local_append
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / ".env").write_text(f"HOME={shlex.quote(str(home))}\n")
+    assert env.execute(f"export HOME={shlex.quote(str(home))}")["returncode"] == 0
+    assert "HOME" in env._secret_handoff.names()
+    command = f"echo text >> {shlex.quote(str(home / 'secret home log'))}"
+    launched.clear()
+    with bind_subagent_parent(SimpleNamespace(session_id="synthetic-secret-home")):
+        probe = _created_probe(command, env, str(home), None)
+    assert probe.home == str(home) and len(launched) == 2
 
 
 def test_local_append_does_not_observe_home_from_an_unusable_cwd(local_append):

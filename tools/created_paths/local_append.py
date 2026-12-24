@@ -99,8 +99,12 @@ def _plain_local_home(env, cwd: str) -> str:
             or (os.getuid(), os.getgid()) != (os.geteuid(), os.getegid())):
         return ""
     try:
-        # Inherited snapshots and in-memory declarations belong to the shell.
-        if env._secret_handoff.names() or not (home := _snapshot_home(env._shell_state_paths()[0])):
+        # The in-memory secret declarations restore only their own names after the snapshot.
+        # Any credential-shaped export lands there (the gateway's config bridge always exports
+        # an empty TERMINAL_DOCKER_SHARED_CONTAINER_KEY), so only HOME or a startup name defers.
+        if any(name == "HOME" or _changes_startup(name) for name in env._secret_handoff.names()):
+            return ""
+        if not (home := _snapshot_home(env._shell_state_paths()[0])):
             return ""
         # Resolve through the executor. Only the standard Bash, not a custom
         # wrapper or sh fallback, has the startup/snapshot rules below.
