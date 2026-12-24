@@ -13,13 +13,15 @@ from tui_gateway.transport import FanoutTransport
 
 
 @asynccontextmanager
-async def async_locked(lock):
+async def async_locked(lock, *, on_wait=None):
     """Wait off-loop, then take the lock where its non-awaiting critical section runs."""
     def wait_for_holder():
         with lock:
             pass
 
     while not lock.acquire(blocking=False):
+        if on_wait is not None:
+            on_wait()  # release any transient writer reservation before blocking
         await asyncio.to_thread(wait_for_holder)
     try:
         yield

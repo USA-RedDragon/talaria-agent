@@ -701,8 +701,9 @@ class SessionAuthority:
                 generation, projection, extra, check, view_token = prepared
                 if view_token is not None:
                     check = await resume_check(self, cleanup, store.admissions, sid, view_token)
+                on_wait = check.release if view_token is not None and check is not None else None
                 while self.sessions.get(sid) is live:
-                    async with async_locked(stream.lock):
+                    async with async_locked(stream.lock, on_wait=on_wait):
                         if self.sessions.get(sid) is not live:
                             break
                         require_serving(self)
@@ -725,7 +726,10 @@ class SessionAuthority:
                     # but never the stream lock, across the scoped worker check. Join
                     # even on cancellation before releasing the reader. Re-fence both
                     # the live stamp and the version on every return to the loop.
-                    if not await joined_task(offload(check.refresh)):
+                    if view_token is not None:
+                        if not await check.refresh():
+                            break
+                    elif not await joined_task(offload(check.refresh)):
                         break
         yield False, None
 

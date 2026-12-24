@@ -75,6 +75,273 @@ async def test_concurrent_restore_shares_validation_but_rechecks_after_a_commit(
 
 
 @pytest.mark.asyncio
+async def test_refresh_handoff_does_not_strand_the_viewer_queue(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    from gateway import session_local_recovery as recovery
+    from gateway.session_resume_budget import resume_slot
+    from persistence.authority.admissions import PublicationCheck
+    from tests.fixtures.storage_seed import seed_session
+
+    authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
+    db = authority.persistence
+    seed_session(db, 'elsewhere', 'cli')
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    prepare, check = recovery.prepare_local_session, db.admissions.resume_check
+    submit = loop.run_in_executor
+    refreshing = ContextVar('refreshing', default=False)
+    reads, races, admitted = [], [], []
+
+    def churn():
+        races.append(1)
+        db.sessions.update_system_prompt('elsewhere', str(len(races)))
+
+    def initial(*args, **kwargs):
+        item = prepare(*args, **kwargs)
+        if not races:
+            churn()  # enter the scoped retry
+        return item
+
+    @contextmanager
+    def contended(**kwargs):
+        with check(**kwargs) as proof:
+            assert proof is not None
+            churn()  # force a late WAL refresh
+
+            def unchanged():
+                fresh = proof.unchanged()
+                refreshing.set(not fresh)
+                return fresh
+
+            def refresh():
+                reads.append(1)
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+                return proof.refresh()
+
+            yield PublicationCheck(unchanged, refresh)
+
+    def dispatch(*args):
+        future = submit(*args)
+        if refreshing.get() and len(races) < 12:
+            # A commit queued behind the shielded executor result. The reader
+            # can publish in the first available turn; another Task hop loses it.
+            future.add_done_callback(lambda _: loop.call_soon(loop.call_soon, churn))
+        return future
+
+    async def viewer(name):
+        async with resume_slot():
+            admitted.append(name)
+            if name == 'reader':
+                return await recovery.arestore_local_session(authority, ref.session_id, viewer=True)
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', initial)
+    monkeypatch.setattr(db.admissions, 'resume_check', contended)
+    monkeypatch.setattr(loop, 'run_in_executor', dispatch)
+    async with resume_slot(), resume_slot(), asyncio.TaskGroup() as group:
+        reader = group.create_task(viewer('reader'))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            group.create_task(viewer('queued'))
+            await asyncio.sleep(0)
+            async with resume_slot(for_input=True) as priority:
+                assert priority and admitted == ['reader']
+        finally:
+            release.set()
+    assert reader.result() == ref and admitted == ['reader', 'queued']
+    assert len(reads) == 1, (len(reads), len(races))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['restore', 'attach'])
+@pytest.mark.parametrize('external', [False, True])
+async def test_viewer_progress_with_a_commit_at_every_handoff(tmp_path, monkeypatch, operation, external):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from gateway import session_local_recovery as recovery
+    from gateway.session_contract import SessionActor
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_session
+
+    authority, caps, ref, _ = await _local_session(tmp_path, monkeypatch)
+    actor = SessionActor('owner', 'fixture', caps, 'viewer')
+    db = authority.persistence
+    seed_session(db, 'elsewhere', 'cli')
+    texts = ['x' * 70000, 'second']
+    for text in texts:
+        db.admissions.admit(epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id,
+                            request_id=text[:4], payload={'text': text})
+    target, name = ((recovery, 'prepare_local_session') if operation == 'restore' else (db.admissions, 'list'))
+    original, check = getattr(target, name), db.admissions.resume_check
+    commits, reads = [], []
+    owner = threading.get_ident()
+
+    def churn():
+        assert threading.get_ident() != owner
+        commits.append(1)
+        if external:
+            from contextlib import closing
+            import sqlite3
+            with closing(sqlite3.connect(raw_holder(db).db_path)) as conn:
+                conn.execute("UPDATE sessions SET title=? WHERE id='elsewhere'", (str(len(commits)),))
+                conn.commit()
+        else:
+            db.sessions.update_system_prompt('elsewhere', str(len(commits)))
+
+    def initial(*args, **kwargs):
+        result = original(*args, **kwargs)
+        reads.append(1)
+        churn()
+        return result
+
+    @contextmanager
+    def raced(**kwargs):
+        with check(**kwargs) as proof:
+            assert proof is not None
+            churn()
+
+            def refresh():
+                ok = proof.refresh()
+                assert len(commits) < 15, 'viewer still waiting for unrelated writes to stop'
+                churn()
+                return ok
+
+            yield replace(proof, refresh=refresh)
+
+    monkeypatch.setattr(target, name, initial)
+    monkeypatch.setattr(db.admissions, 'resume_check', raced)
+    async with asyncio.timeout(5):
+        if operation == 'restore':
+            assert await recovery.arestore_local_session(authority, ref.session_id, viewer=True) == ref
+        else:
+            result = await authority.attach(actor, ref, history=False)
+            assert [row.text for row in result.pending] == texts
+    assert len(reads) == 2 and 4 <= len(commits) < 15
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['edit', 'delete', 'owner', 'cancel', 'lock', 'slow'])
+async def test_contended_viewer_rechecks_after_reservation(tmp_path, monkeypatch, change):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from gateway.session_contract import SessionActor
+    from persistence.core.errors import AuthorityRefusal
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    authority, caps, ref, target = await _local_session(tmp_path, monkeypatch)
+    actor = SessionActor('owner', 'fixture', caps, 'viewer')
+    db = authority.persistence
+    live = authority.sessions[ref.session_id]
+    seed_session(db, 'elsewhere', 'cli')
+    seed_messages(db, target, {'role': 'assistant', 'content': 'original'})
+    listing, check = db.admissions.list, db.admissions.resume_check
+    if change == 'slow':
+        repo = type(db.admissions)
+        rows = repo._resume_rows
+        calls = []
+
+        def paused(*args):
+            result = rows(*args)
+            calls.append(1)
+            if len(calls) == 5:
+                # The target-specific read itself can outlast the budget. A
+                # different writer must still commit before this read returns.
+                from contextlib import closing
+                import sqlite3
+                with closing(sqlite3.connect(raw_holder(db).db_path, timeout=1)) as other:
+                    other.execute("UPDATE sessions SET title='committed' WHERE id='elsewhere'")
+                    other.commit()
+                raced.append(True)
+            return result
+
+        monkeypatch.setattr(repo, '_resume_rows', staticmethod(paused))
+    loop = asyncio.get_running_loop()
+    entered, release, closed = asyncio.Event(), threading.Event(), threading.Event()
+    raced = []
+
+    def churn():
+        db.sessions.update_system_prompt('elsewhere', str(time.monotonic_ns()))
+
+    def pending(**kwargs):
+        rows = listing(**kwargs)
+        if not raced:
+            churn()
+        return rows
+
+    @contextmanager
+    def contended(**kwargs):
+        with check(**kwargs) as proof:
+            if raced:
+                yield proof
+                return
+            assert proof is not None
+            churn()
+
+            def refresh():
+                result = proof.refresh()
+                churn()
+                return result
+
+            def reserve(offer, released):
+                raced.append(True)
+                if change == 'cancel':
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(5)
+                if change == 'lock':
+                    with live.event_stream.lock:
+                        proof.reserve(offer, released)
+                    return
+
+                def delay(reader):
+                    def late():
+                        # Delay the reader's return until the reservation
+                        # expires and a different transaction commits.
+                        ok = reader()
+                        statement = {
+                            'edit': "UPDATE messages SET content='edited' WHERE session_id=?",
+                            'delete': 'DELETE FROM messages WHERE session_id=?',
+                            'owner': "UPDATE sessions SET user_id='other' WHERE id=?",
+                        }[change]
+                        raw_holder(db)._execute_write(lambda conn: conn.execute(statement, (target,)))
+                        return ok
+                    offer(late)
+
+                proof.reserve(delay, released)
+
+            yield replace(proof, refresh=refresh, reserve=proof.reserve if change == 'slow' else reserve)
+        closed.set()
+
+    monkeypatch.setattr(db.admissions, 'list', pending)
+    monkeypatch.setattr(db.admissions, 'resume_check', contended)
+    work = asyncio.create_task(authority.attach(actor, ref))
+    async with asyncio.timeout(5):
+        if change == 'cancel':
+            try:
+                await entered.wait()
+                work.cancel()
+                await asyncio.sleep(0)
+                assert not closed.is_set() and not work.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+            assert not live.subscribers
+        elif change == 'owner':
+            with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+                await work
+            assert not live.subscribers
+        else:
+            snapshot = await work
+            expected = {'delete': [], 'edit': ['edited'], 'lock': ['original'], 'slow': ['original']}
+            assert [row['content'] for row in snapshot.history] == expected[change]
+        assert await asyncio.to_thread(closed.wait, 2)
+        await asyncio.to_thread(churn)  # rollback released the writer
+        assert len(raced) == 1
+
+
+@pytest.mark.asyncio
 async def test_cold_resume_survives_unrelated_commits_during_every_read(tmp_path, monkeypatch):
     from gateway import session_local_recovery as recovery
     from tests.gateway.test_session_list_deep_limit import _native

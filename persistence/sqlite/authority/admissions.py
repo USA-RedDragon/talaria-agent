@@ -281,6 +281,35 @@ class SQLiteAdmissionRepository:
     def publication_check(self, *, session_id: str, token: object):
         return self._leased_check(session_id, token, self._publication_rows, length_limit=65536)
 
+    @staticmethod
+    def _reserve_viewer(holder, refresh, offer, released):
+        """Buy one short handoff under WAL churn without lending the writer
+        or its mutex to the event loop. The reservation never mutates state.
+        The original reader still validates every byte and fences publication,
+        including when the reservation expires before the owner can run.
+        """
+        from contextlib import closing
+        from time import monotonic
+        from .._state.dbfile import _connect_tracked_db
+
+        path = holder.db_path
+        try:
+            with closing(_connect_tracked_db(path.resolve().as_uri() + '?mode=rw', tracking_path=path,
+                                             uri=True, timeout=.05, isolation_level=None)) as fence:
+                if fence.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
+                    return
+                fence.execute('BEGIN IMMEDIATE')
+                try:
+                    deadline = monotonic() + .05
+                    offer(refresh)
+                    released.wait(max(0., deadline - monotonic()))
+                finally:
+                    fence.rollback()
+        except sqlite3.Error:
+            # Busy, retired or unavailable: drop the lease and retry with
+            # normal generation backoff, never publish on this result alone.
+            return
+
     @contextmanager
     def _leased_check(self, session_id, token, read_rows, *, length_limit=None):
         # The earlier pin has ended. Re-read only this session off-loop, then
@@ -336,7 +365,9 @@ class SQLiteAdmissionRepository:
                     return False
             try:
                 conn.execute('PRAGMA busy_timeout=0')
-                yield PublicationCheck(unchanged, refresh) if refresh() else None
+                from functools import partial
+                reserve = partial(self._reserve_viewer, holder, refresh) if length_limit is None else None
+                yield PublicationCheck(unchanged, refresh, reserve) if refresh() else None
             finally:
                 active = False
                 conn.execute(f'PRAGMA busy_timeout={int(previous)}')

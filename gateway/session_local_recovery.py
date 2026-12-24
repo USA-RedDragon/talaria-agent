@@ -324,7 +324,7 @@ async def _restore_with_item(authority, sid, *, viewer=False):
     key = (asyncio.get_running_loop(), sid, id(before), viewer)
     gate = authority.__dict__.setdefault('_local_restore_gate', asyncio.Lock())
 
-    from gateway.session_runtime_workers import generation_retry, joined_task, resume_check, shared_read
+    from gateway.session_runtime_workers import generation_retry, resume_check, shared_read
 
     async def restore():
         delay = 0
@@ -344,7 +344,7 @@ async def _restore_with_item(authority, sid, *, viewer=False):
                     with contextlib.ExitStack() as cleanup:
                         check = await resume_check(authority, cleanup, db.admissions, sid, token) if token is not None else None
                         while True:
-                            async with async_locked(store._lock):
+                            async with async_locked(store._lock, on_wait=check.release if check else None):
                                 require_serving(authority)
                                 if before is not None and authority.sessions.get(sid) is not before:
                                     raise AuthorityRefusal('not_found')
@@ -355,7 +355,7 @@ async def _restore_with_item(authority, sid, *, viewer=False):
                                 if fresh:
                                     ref = publish_local_session(authority, sid, item, route_proof=proof)
                                     return ref, authority.sessions[sid], item
-                            if check is None or not await joined_task(asyncio.create_task(asyncio.to_thread(check.refresh))):
+                            if check is None or not await check.refresh():
                                 break
             except _CatchUpPending:
                 if not await adopt_before_restore(authority, sid):

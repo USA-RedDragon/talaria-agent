@@ -17,6 +17,7 @@ from ..core.errors import AuthorityRefusal, Conflict
 from .vocabulary import STEERING
 
 if TYPE_CHECKING:
+    import threading
     from ..gateway.hosted_rooms import HostedMemberGuard
     from .bindings import SessionBinding
 
@@ -256,6 +257,9 @@ class PublicationCheck:
 
     unchanged: Callable[[], bool]
     refresh: Callable[[], bool]
+    # Offer the scoped refresh to a separate worker while excluding writes
+    # until release or expiry. The owner must still verify unchanged().
+    reserve: Callable[[Callable[[Callable[[], bool]], None], threading.Event], None] | None = None
 
 
 @runtime_checkable

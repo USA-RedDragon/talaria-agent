@@ -116,18 +116,85 @@ def track_mutation(authority, operation):
     return task
 
 
+def offload_reader(fn):
+    """Submit the leased read directly. A to_thread Task adds a loop turn
+    between worker completion and the owner's WAL freshness check."""
+    from contextvars import copy_context
+    return asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn)
+
+
+class _ViewerCheck:
+    """One reservation at most per projection, after two late WAL races.
+
+    The worker never waits on the loop while holding a holder mutex. Only the
+    original unchanged() check can authorize publication, never a notification.
+    """
+    def __init__(self, authority, proof):
+        self.authority = authority
+        self.proof = proof
+        self.attempts = 0
+        self.released = None
+
+    def release(self):
+        if self.released is not None:
+            self.released.set()
+
+    def unchanged(self):
+        # Keep the reservation through the non-awaiting publication section.
+        # ExitStack releases it on success, stale proof, exception or refusal.
+        return self.proof.unchanged()
+
+    async def refresh(self):
+        self.attempts += 1
+        if self.attempts <= 2:
+            return await joined_task(offload_reader(self.proof.refresh))
+        if self.attempts > 3 or self.proof.reserve is None:
+            return False  # reprepare after generation backoff
+
+        from concurrent.futures import Future
+        import threading
+        ready = Future()
+        self.released = threading.Event()
+
+        def reserve():
+            try:
+                if not self.released.is_set():
+                    self.proof.reserve(ready.set_result, self.released)
+            finally:
+                if not ready.done():
+                    ready.set_result(None)
+
+        def recheck():
+            refresh = ready.result()
+            return refresh is not None and not self.released.is_set() and refresh()
+
+        # Submit the fence first. Its timeout is independent even of slow
+        # full-row reads. The second worker alone touches the lease reader;
+        # join it before cleanup. The tracked fence needs no reader on exit.
+        fence = offload_reader(reserve)
+        track_mutation(self.authority, joined_task(fence))
+        reader = offload_reader(recheck)
+        try:
+            return await asyncio.shield(reader)
+        except asyncio.CancelledError:
+            self.release()
+            await joined_task(reader)
+            raise
+
+
 async def resume_check(authority, cleanup, repo, sid, token):
     """Each viewer owns a lease, even if it shared the original read. Never close
     one until its worker has finished, or close it synchronously on the loop."""
     from contextlib import ExitStack
-    from contextvars import copy_context
-
-    def offload(fn):
-        return asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn)
 
     leases = ExitStack()
-    cleanup.callback(lambda: track_mutation(authority, joined_task(offload(leases.close))))
-    return await joined_task(offload(lambda: leases.enter_context(repo.resume_check(session_id=sid, token=token))))
+    cleanup.callback(lambda: track_mutation(authority, joined_task(offload_reader(leases.close))))
+    proof = await joined_task(offload_reader(lambda: leases.enter_context(repo.resume_check(session_id=sid, token=token))))
+    if proof is None:
+        return None
+    check = _ViewerCheck(authority, proof)
+    cleanup.callback(check.release)
+    return check
 
 
 async def generation_retry(delay):
