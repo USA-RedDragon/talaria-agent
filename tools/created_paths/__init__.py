@@ -168,7 +168,7 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("covered_by", "dirs", "index", "live", "pos")
+    __slots__ = ("clear", "covered_by", "dirs", "index", "live", "pos")
 
     def __init__(self, data: dict):
         self.index = {e.get("path"): e for e in _all_entries(data)}
@@ -179,6 +179,74 @@ class _Index:
         self.dirs: set[str] = set()
         for p in self.live:
             self.dirs.update(_ancestors(p))
+        self.clear: dict = {}
+
+    def root_of(self, p: str) -> Optional[str]:
+        rp = self.covered_by.get(p, p)
+        return rp if rp in self.pos else None
+
+    def replace(self, entries: list, rows: dict, drops: set) -> bool:
+        """Swap changed rows (path -> row) and drop rows (path, time), recompacting only the roots they touch,
+        as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
+        touched: set[str] = set()
+        for p in (*rows, *(p for p, _ in drops)):
+            if not isinstance(p, str) or p not in self.index:
+                return False
+            for q in (p, *_ancestors(p)):
+                rp = self.root_of(q) if q in self.index else None
+                if rp is not None:
+                    touched.add(rp)
+            if p in self.dirs:
+                prefix = p.rstrip("/") + "/"
+                touched.update(r for r in self.pos if isinstance(r, str) and r.startswith(prefix))
+        slots = sorted(self.pos[r] for r in touched)
+        if any(not isinstance(entries[i], dict) or entries[i].get("path") not in touched for i in slots):
+            return False
+        group, origin, covered_by = [], {}, {}
+        for i in slots:
+            root = entries[i]
+            rp = root["path"]
+            for e in (root, *root.get("covered", ())):
+                p = e.get("path")
+                if p in origin:
+                    return False
+                origin[p] = rp
+                if (p, e.get("time")) in drops:
+                    continue
+                if p in self.covered_by:
+                    covered_by[p] = self.covered_by[p]
+                group.append(rows.get(p, e))
+        out = _compact_entries(group, covered_by)
+        placed: dict[str, list] = {}
+        for e in out:
+            placed.setdefault(origin[e.get("path")], []).append(e)
+        for i in slots:
+            root = entries[i]
+            for e in (root, *root.get("covered", ())):
+                p = e.get("path")
+                self.index.pop(p, None)
+                self.covered_by.pop(p, None)
+                self.live.pop(p, None)
+        chosen = set(slots)
+        shifted = any(len(placed.get(entries[i]["path"], ())) != 1 for i in slots)
+        if shifted:
+            entries[:] = [r for i, e in enumerate(entries)
+                          for r in (placed.get(e["path"], ()) if i in chosen else (e,))]
+            self.pos = {e.get("path"): i for i, e in enumerate(entries) if isinstance(e, dict)}
+        else:
+            for i in slots:
+                entries[i] = placed[entries[i]["path"]][0]
+        for e in out:
+            for c in (e, *e.get("covered", ())):
+                p = c.get("path")
+                self.index[p] = c
+                if c is not e:
+                    self.covered_by[p] = e["path"]
+                if c.get("exists", True) and _valid_path(p) and p == posixpath.normpath(p):
+                    self.live[p] = c
+                    self.dirs.update(_ancestors(p))
+        self.clear.clear()
+        return True
 
     def fold_in(self, entries: list, e: dict) -> bool:
         """Add a new row as ``_compact_entries`` of the whole ledger would place it; False when it cannot tell."""
@@ -354,6 +422,15 @@ def _apply(data: dict, ix: Optional[_Index], op: dict) -> Optional[_Index]:
     for k, name in (("tree", "tree"), ("names", "names"), ("omitted", "trace_paths_omitted")):
         if isinstance(op.get(k), dict):
             data[name] = op[k]
+    if isinstance(op.get("set"), dict):
+        data.update({k: v for k, v in op["set"].items() if k not in ("entries", "chat", "log")})
+    rows = {e["path"]: e for e in op.get("rows") or () if isinstance(e, dict) and isinstance(e.get("path"), str)}
+    drops = {(d[0], d[1]) for d in op.get("drop") or () if isinstance(d, list) and len(d) == 2}
+    if rows or drops:
+        if ix is None or not ix.replace(data["entries"], rows, drops):
+            entries = [rows.get(e.get("path"), e) for e in _all_entries(data) if (e.get("path"), e.get("time")) not in drops]
+            data["entries"] = _compact_entries(entries, _covered_by(data))
+            ix = None
     put = [e for e in op.get("put") or () if isinstance(e, dict)]
     if not put:
         return ix
@@ -645,6 +722,83 @@ def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> None:
 _JOURNAL_MIN_BYTES = 64 * 1024
 
 
+class _Edit:
+    """Copy-on-write changes to the published ledger: rows replaced by path, rows dropped, top-level keys set."""
+
+    def __init__(self, ledger: _Ledger):
+        self.ledger = ledger
+        self.data = ledger.data
+        self.rows: dict[str, dict] = {}
+        self.drops: set[tuple] = set()
+        self.set: dict[str, Any] = {}
+
+    def row(self, e: dict) -> dict:
+        p = e.get("path")
+        if p in self.rows:
+            return self.rows[p]
+        self.rows[p] = copy = {k: (dict(v) if type(v) is dict else v) for k, v in e.items() if k != "covered"}
+        return copy
+
+    def get(self, name: str, default=None):
+        return self.set[name] if name in self.set else self.data.get(name, default)
+
+    def __bool__(self) -> bool:
+        return bool(self.rows or self.drops or self.set)
+
+
+def _commit(key: str, edit: _Edit, fd: int) -> None:
+    """Append the edit to the journal and publish it, or fold the ledger when the journal is due."""
+    if not edit:
+        return
+    ledger = edit.ledger
+    stamp = ledger.stamp
+    log_size = stamp[1][1] if stamp is not None else 0
+    op: dict[str, Any] = {"log": ledger.data.get("log")}
+    if edit.rows:
+        op["rows"] = list(edit.rows.values())
+    if edit.drops:
+        op["drop"] = [list(d) for d in edit.drops]
+    if edit.set:
+        op["set"] = edit.set
+    data = {**ledger.data, "entries": list(ledger.data["entries"])}
+    ix = ledger.take_index()
+    published = _apply(data, ix, op)
+    if stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
+        _write_base(key, data, data["entries"], fd)
+        return
+    line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    os.write(fd, line if log_size == ledger.offset else b"\n" + line)
+    st = os.fstat(fd)
+    with _LOADED_LOCK:
+        _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
+
+
+@contextlib.contextmanager
+def _editing(key: str):
+    with _LOCK, _locked(_file(key)) as fd:
+        edit = _Edit(_ledger(key))
+        yield edit
+        _commit(key, edit, fd)
+
+
+def _row_index(ledger: _Ledger) -> dict:
+    ix = ledger.ix
+    return ix.index if ix is not None else {e.get("path"): e for e in _all_entries(ledger.data)}
+
+
+def compact_all() -> int:
+    """Fold every chat's journal into its record file (before a downgrade, on a clean shutdown)."""
+    done = 0
+    for key in chats():
+        try:
+            if _log_stat(_file(key))[1]:
+                compact(key)
+                done += 1
+        except Exception:
+            logger.warning("created paths: could not fold the journal of %s", key, exc_info=True)
+    return done
+
+
 def compact(key: str) -> None:
     """Fold the chat's journal into its record file."""
     if not key:
@@ -790,10 +944,11 @@ def remember_home(key: str, home: str) -> None:
     probe refreshes it, so a chat moved to another device follows."""
     if not key or not isinstance(home, str) or not posixpath.isabs(home):
         return
-    with _LOCK:
-        data = _snapshot(key)
-        if data.get("home") != home:
-            _save(key, {**data, "home": home})
+    if _snapshot(key).get("home") == home:
+        return
+    with _editing(key) as edit:
+        if edit.data.get("home") != home:
+            edit.set["home"] = home
 
 
 def device_home(agent: Any) -> str:
@@ -961,16 +1116,12 @@ def mark_finished(agent: Any) -> None:
     key = chat_key(agent)
     if not key or by == key:
         return
-    with _LOCK:
-        data = load(key)
-        changed = by in (data.get("handed_off") or [])
-        if changed:
-            data["handed_off"] = [h for h in data["handed_off"] if h != by]
-        if by in data["tree"] and by not in data.setdefault("finished", []):
-            data["finished"].append(by)
-            changed = True
-        if changed:
-            _save(key, data)
+    with _editing(key) as edit:
+        data = edit.data
+        if by in (data.get("handed_off") or []):
+            edit.set["handed_off"] = [h for h in data["handed_off"] if h != by]
+        if by in data["tree"] and by not in (data.get("finished") or []):
+            edit.set["finished"] = [*(data.get("finished") or []), by]
 
 
 def mark_handed_off(agent: Any) -> None:
@@ -980,11 +1131,10 @@ def mark_handed_off(agent: Any) -> None:
     key = chat_key(agent)
     if not key or by == key:
         return
-    with _LOCK:
-        data = load(key)
-        if by in data["tree"] and by not in data.setdefault("handed_off", []):
-            data["handed_off"].append(by)
-            _save(key, data)
+    with _editing(key) as edit:
+        data = edit.data
+        if by in data["tree"] and by not in (data.get("handed_off") or []):
+            edit.set["handed_off"] = [*(data.get("handed_off") or []), by]
 
 
 def mark_running(agent: Any) -> None:
@@ -994,12 +1144,11 @@ def mark_running(agent: Any) -> None:
     key = chat_key(agent)
     if not key or by == key:
         return
-    with _LOCK:
-        data = load(key)
+    with _editing(key) as edit:
+        data = edit.data
         if by in (data.get("finished") or []) or by in (data.get("handed_off") or []):
-            data["finished"] = [f for f in (data.get("finished") or []) if f != by]
-            data["handed_off"] = [f for f in (data.get("handed_off") or []) if f != by]
-            _save(key, data)
+            edit.set["finished"] = [f for f in (data.get("finished") or []) if f != by]
+            edit.set["handed_off"] = [f for f in (data.get("handed_off") or []) if f != by]
 
 
 def in_lane(data: dict, e: dict, me: str) -> bool:
@@ -1085,6 +1234,7 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
                   and mine(e) and _valid_path(e.get("path"))]
     if not candidates:
         return data
+    key = chat_key(agent)
     run = run if run is not None else agent_run(agent)
     if run is None:
         return data
@@ -1097,24 +1247,44 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
     home = posixpath.normpath(home)
     cwd = env.pop("PWD", "")
     roots = cache_roots(home, env, cwd)
+    seen = _retire_memo(key, (home, frozenset(env.items()), cwd, frozenset(roots)))
+    roots |= seen["found"]
+    fresh = [e for e in candidates if (e["path"], e.get("time")) not in seen["clean"]]
     frozen = frozenset(roots)
-    dirs = (_cache_probe_dir(e) for e in candidates if not _cached_trace(e, frozen))
-    roots.update(discover_caches(run, dirs, home, roots, set()))
+    dirs = (_cache_probe_dir(e) for e in fresh if not _cached_trace(e, frozen))
+    found = discover_caches(run, dirs, home, roots, seen["checked"])
+    roots.update(found)
+    seen["found"].update(found)
     frozen = frozenset(roots)
-    retired = {(e["path"], e.get("time")) for e in candidates
+    retired = {(e["path"], e.get("time")) for e in (candidates if found else fresh)
                if _cached_trace(e, frozen) or _cached_trace(e, _command_roots(e.get("command") or "", home))}
+    seen["clean"].update((e["path"], e.get("time")) for e in fresh)
+    seen["clean"].difference_update(retired)
     if not retired:
         return data
     def without_retired(record: dict) -> list[dict]:
         entries = [e for e in _all_entries(record) if (e.get("path"), e.get("time")) not in retired]
         return _compact_entries(entries, _covered_by(record))
 
-    key = chat_key(agent)
-    with _LOCK:
-        current = load(key)
-        current["entries"] = without_retired(current)
-        _save(key, current)
+    with _editing(key) as edit:
+        edit.drops.update(d for d in retired if d[0] in _row_index(edit.ledger))
     return {**data, "entries": without_retired(data)}
+
+
+RETIRE_MEMO_TTL_S = 600.0
+_RETIRE_MEMO: dict[str, dict] = {}
+
+
+def _retire_memo(key: str, sig: tuple) -> dict:
+    """Per chat, for one backend environment: the trace rows already found outside every cache root, the
+    folders already probed for cache markers and the cache roots found. Forgotten after ``RETIRE_MEMO_TTL_S``,
+    so a marker made later is found again."""
+    now = time.monotonic()
+    with _LOADED_LOCK:
+        memo = _RETIRE_MEMO.get(key)
+        if memo is None or memo["sig"] != sig or now - memo["at"] >= RETIRE_MEMO_TTL_S:
+            memo = _RETIRE_MEMO[key] = {"sig": sig, "at": now, "clean": set(), "checked": set(), "found": set()}
+        return memo
 
 
 def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = None) -> list[dict]:
@@ -1122,20 +1292,26 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
     undecided ones, ones a finished subagent below it only kept, and keeps a day old. A subagent counts as
     finished only once its final result was given; until then its paths are its own gate's."""
     key = chat_key(agent)
-    data = _retire_caches(agent, data if data is not None else load(key), run)
+    borrowed = data is None
+    data = _retire_caches(agent, _snapshot(key) if borrowed else data, run)
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
+    lanes: dict[str, bool] = {}
     out = []
     for e in data["entries"]:
         if not e.get("exists", True):
             continue
+        by = str(e.get("by") or "")
+        if by not in lanes:
+            chain = lineage(data, by)
+            lanes[by] = me in chain and not running.intersection(chain[:chain.index(me)])
+        if not lanes[by]:
+            continue
         if settled(e) and not _revisit(e, data, me, finished, session):
             continue
-        chain = lineage(data, str(e.get("by") or ""))
-        if me in chain and not running.intersection(chain[:chain.index(me)]):
-            out.append(e)
+        out.append(_clone_json(e) if borrowed else e)
     return out
 
 
@@ -1148,18 +1324,17 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
         return entries
     key = chat_key(agent)
     now = time.time()
-    with _LOCK:
-        data = load(key)
-        selected = {x["path"] for x in entries}
-        for e in _all_entries(data):
-            if e.get("path") in selected:
-                hit = found.get(e["path"])
+    with _editing(key) as edit:
+        index = _row_index(edit.ledger)
+        for p in {x["path"] for x in entries}:
+            if p in index:
+                e = edit.row(index[p])
+                hit = found.get(p)
                 e["exists"], e["checked"] = hit is not None, now
                 if hit is not None:
                     e["size"], e["dir"] = hit["size"], hit["dir"]
-        _save(key, data)
-        fresh = {e["path"]: e for e in _all_entries(data)}
-    return [fresh[e["path"]] for e in entries if e["path"] in found and e["path"] in fresh]
+    fresh = _row_index(_ledger(key))
+    return [_clone_json(fresh[e["path"]]) for e in entries if e["path"] in found and e["path"] in fresh]
 
 
 def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
@@ -1181,15 +1356,14 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     if not missing:
         return []
     now, settled_paths = time.time(), []
-    with _LOCK:
-        data = load(key)
-        for e in _all_entries(data):
+    with _editing(key) as edit:
+        data = edit.data
+        for e in list(_all_entries(data)):
             if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and in_lane(data, e, me):
+                e = edit.row(e)
                 e["exists"], e["checked"] = False, now
                 e.setdefault("deleted_by", me)
                 settled_paths.append(e["path"])
-        if settled_paths:
-            _save(key, data)
     return settled_paths
 
 
@@ -1213,24 +1387,33 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
                 "time": time.time(), "session": str(getattr(agent, "session_id", "") or "")}
     if action == "hand_over":
         decision["handed_over"] = True
-    with _LOCK:
-        data = load(key)
-        for e in _all_entries(data):
-            if not (isinstance(e.get("path"), str) and e.get("exists", True) and in_lane(data, e, me)):
+    with _editing(key) as edit:
+        data = edit.data
+        for e in list(_all_entries(data)):
+            if not (isinstance(e.get("path"), str) and e.get("exists", True)):
                 continue
             path = e["path"]
             matches = directories.intersection(_ancestors(path)) if posixpath.isabs(path) else set()
             if path in wanted:
                 matches.add(path)
-            if matches:
+            if matches and in_lane(data, e, me):
                 matched.update(matches)
-                e["decision"] = decision.copy()
+                edit.row(e)["decision"] = decision.copy()
                 done.append(e["path"])
         unknown = sorted(wanted - matched)
         if done:
-            _remember_lane(agent, data)
-            _save(key, data)
+            _remember_lane_edit(agent, edit)
     return {"ok": bool(done), "decided": done, "unknown": unknown}
+
+
+def _remember_lane_edit(agent: Any, edit: _Edit) -> None:
+    by, key = creator_id(agent), chat_key(agent)
+    tree = edit.get("tree") or {}
+    if by != key and by not in tree:
+        edit.set["tree"] = {**tree, by: _parent_id(agent) or key}
+        name = task_name(agent)
+        if name:
+            edit.set["names"] = {**(edit.get("names") or {}), by: name}
 
 
 def _remember_lane(agent: Any, data: dict) -> None:
@@ -1387,9 +1570,13 @@ def delete(agent: Any, paths: list[str]) -> dict:
     already_gone: list[str] = []
     refused: dict[str, str] = {}
     unknown: list[str] = []
-    changed = False
-    with _LOCK:
-        data = load(key)
+    with _editing(key) as edit:
+        data = edit.data
+        real = {id(r): r for r in _all_entries(data)}
+
+        def mut(e: dict) -> dict:
+            return edit.row(e) if real.get(id(e)) is e else e
+
         finished = set(data.get("finished") or [])
         live = _live_below(agent, data, finished) - {me}
         index = {e.get("path"): e for e in _all_entries(data) if e.get("exists", True)}
@@ -1476,8 +1663,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
             if why:
                 refused[p] = why
                 if not inside and not synthetic:
-                    _keep_refused(e, why, me, data, now=time.time())
-                    changed = True
+                    _keep_refused(mut(e), why, me, data, now=time.time())
                 continue
             if p in bulk:
                 bulk_entries[p] = e
@@ -1492,18 +1678,15 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     code, out, method = _delete_path(run, key, p)
             except Exception as exc:
                 refused[p] = str(exc) if isinstance(exc, DeviceRefused) else f"the delete failed: {exc}"
-                None if inside else _keep_refused(e, refused[p], me, data, now=time.time())
-                changed = True
+                None if inside else _keep_refused(mut(e), refused[p], me, data, now=time.time())
                 continue
             if code != 0 or "GONE" not in out:
                 refused[p] = "it is still there after the delete"
-                None if inside else _keep_refused(e, refused[p], me, data, now=time.time())
-                changed = True
+                None if inside else _keep_refused(mut(e), refused[p], me, data, now=time.time())
                 continue
             if not inside:  # the folder above stays recorded; it may hold more of the lane's work
-                e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
-            _forget_inner(data, p)
-            changed = True
+                mut(e).update(exists=False, checked=time.time(), deleted_by=me)
+            _forget_inner_edit(edit, p)
             deleted.append(p)
             methods[p] = method
         if bulk_entries:
@@ -1513,16 +1696,13 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     refused[p] = ("directory kept: it has remaining contents or could not be safely removed"
                                   if e.get("dir") else "the tracked path could not be safely removed")
                     if p in index:
-                        _keep_refused(e, refused[p], me, data, now=time.time())
-                        changed = True
+                        _keep_refused(mut(e), refused[p], me, data, now=time.time())
                     continue
                 if p in index:
-                    e["exists"], e["checked"], e["deleted_by"] = False, time.time(), me
-                _forget_inner(data, p)
+                    mut(e).update(exists=False, checked=time.time(), deleted_by=me)
+                _forget_inner_edit(edit, p)
                 deleted.append(p)
                 methods[p] = "rmdir" if e.get("dir") else "rm"
-        if deleted or changed:
-            _save(key, data)
     out = {"ok": bool(deleted or already_gone) and not refused and not unknown, "deleted": deleted,
            "methods": methods, "refused": refused, "unknown": unknown}
     if already_gone:
@@ -1611,17 +1791,15 @@ def user_mark(key: str, paths: list[str], *, kept: bool = False, deleted: bool =
     """The user's own choice on the chat's entries for ``paths``: kept, or deleted (the entry is gone)."""
     wanted = {posixpath.normpath(p) for p in paths if isinstance(p, str) and p}
     done: list[str] = []
-    with _LOCK:
-        data = load(key)
-        for e in _all_entries(data):
+    with _editing(key) as edit:
+        for e in list(_all_entries(edit.data)):
             if e.get("path") in wanted and e.get("exists", True):
+                e = edit.row(e)
                 if kept:
                     e["user"] = "keep"
                 if deleted:
                     e["exists"], e["checked"], e["user"] = False, time.time(), "deleted"
                 done.append(e["path"])
-        if done:
-            _save(key, data)
     return done
 
 
@@ -2287,12 +2465,25 @@ def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] 
                              "label": (f"large folder inside {folder}, not recognised as build output: check what it "
                                        "holds first" if big else f"regenerable build output inside {folder}")})
     if changed:
-        with _LOCK:
-            fresh = load(data.get("chat") or chat_key(agent))
-            fresh["inner"] = {**(fresh.get("inner") or {}), **cache}
-            _save(fresh["chat"], fresh)
+        with _editing(data.get("chat") or chat_key(agent)) as edit:
+            edit.set["inner"] = {**(edit.data.get("inner") or {}), **cache}
     rows.sort(key=lambda r: -r["size"])
     return list({r["path"]: r for r in reversed(rows)}.values())[::-1]
+
+
+def _forget_inner_edit(edit: _Edit, path: str) -> None:
+    inner = edit.get("inner") or {}
+    if not isinstance(inner, dict):
+        return
+    out, changed = {}, False
+    for folder, got in inner.items():
+        if isinstance(got, dict) and isinstance(got.get("items"), list):
+            kept = [i for i in got["items"] if not _within(str(i.get("path")), path)]
+            if len(kept) != len(got["items"]):
+                got, changed = {**got, "items": kept}, True
+        out[folder] = got
+    if changed:
+        edit.set["inner"] = out
 
 
 def _forget_inner(data: dict, path: str) -> None:

@@ -2382,6 +2382,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                  for _k, _st in dict(self.__dict__.get("_sessions") or {}).items() if _st.conversation.queued_events},
                 reason="shutdown",
             )
+        with suppress(Exception):
+            from tools.created_paths import compact_all
+            compact_all()
         # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
         self._running_agents.clear()
         self._pending_messages.clear()
