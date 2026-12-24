@@ -1004,7 +1004,6 @@ def _run_sequential_tool_execution_middleware(
     prepared = take_prepared_call(tool_call_id)
     if prepared is not None:
         authorization_gate = prepared.batch.authorization_gate
-        executor = prepared.batch.executor
         worker_tid = prepared.tids
         future = prepared.future
     else:
@@ -1012,7 +1011,7 @@ def _run_sequential_tool_execution_middleware(
     if function_name in _NEVER_PARALLEL_TOOLS:
         return _run_agent_tool_execution_middleware(agent, **kwargs)
 
-    from tools.daemon_pool import DaemonThreadPoolExecutor
+    from agent import sequential_tool_worker
 
     if prepared is None:
         authorization_gate = _ConcurrentToolAuthorizationGate()
@@ -1026,14 +1025,14 @@ def _run_sequential_tool_execution_middleware(
     if ref.trace is None:
         ref.trace = []
     if prepared is None:
-        executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-call")
-        future = executor.submit(propagate_context_to_thread(_run))
+        worker, future = sequential_tool_worker.submit(agent, effective_task_id, _run)
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     started = time.monotonic()
-    abandoned = False
+    reuse = False
     try:
         state, result = _poll_sequential_future(agent, future, function_name, deadline, started, authorization_gate)
         if state == "done":
+            reuse = True
             return result
         if state == "interrupted":
             # interrupt() already fanned out to tracked tids, but this worker may have
@@ -1059,7 +1058,6 @@ def _run_sequential_tool_execution_middleware(
             result_cls, outcome = _ToolTimeoutResult, dict(
                 duration_ms=int(timeout_s * 1000), status="timeout", error_type="tool_timeout", error_message=message,
             )
-        abandoned = True
         if prepared is not None:
             # A timed-out shell may still be unwinding. Never release a later
             # prepared command into overlapping execution.
@@ -1075,9 +1073,9 @@ def _run_sequential_tool_execution_middleware(
             _interrupt_worker_tids(agent, worker_tid)
         return _abandoned_sequential_result(agent, ref, message, result_cls, **outcome)
     finally:
-        # Never join a wedged worker (daemon pool also keeps it out of the atexit join).
+        # Never join or reuse a wedged, interrupted or failed worker.
         if prepared is None:
-            executor.shutdown(wait=not abandoned, cancel_futures=abandoned)
+            sequential_tool_worker.release(worker, reuse=reuse)
 
 
 def _safe_callback(callback, label: str, *args, **kwargs) -> None:

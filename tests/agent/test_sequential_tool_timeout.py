@@ -19,11 +19,11 @@ def _deterministic_worker_start(monkeypatch):
     """Deadline must race the TOOL, not the scheduler or the preamble.
 
     The sequential timeout path computes ``deadline = now + timeout_s``
-    immediately after ``executor.submit()``. Two races made a sub-second
+    immediately after ``sequential_tool_worker.submit()``. Two races made a sub-second
     test deadline flaky on loaded CI workers (three slice-4 reds on
     unrelated PRs, Aug 2026):
 
-    1. Thread-start latency — the pool thread took longer than the whole
+    1. Thread-start latency — the worker thread took longer than the whole
        deadline to START; the future was cancelled before the tool ever
        dispatched. Killed here by blocking submit() until the worker
        callable has begun.
@@ -38,24 +38,22 @@ def _deterministic_worker_start(monkeypatch):
     generous headroom to reach the dispatch — which is the behavior these
     tests mean to pin.
     """
-    from tools import daemon_pool
+    from agent import sequential_tool_worker
 
-    real_executor = daemon_pool.DaemonThreadPoolExecutor
+    submit = sequential_tool_worker.submit
 
-    class _StartSyncedExecutor(real_executor):
-        def submit(self, fn, *args, **kwargs):
-            begun = threading.Event()
+    def start_synced(agent, task_id, fn):
+        begun = threading.Event()
 
-            def _traced(*fa, **fk):
-                begun.set()
-                return fn(*fa, **fk)
+        def traced():
+            begun.set()
+            return fn()
 
-            future = super().submit(_traced, *args, **kwargs)
-            # Bounded: a wedged pool must fail the test loudly, not hang it.
-            assert begun.wait(timeout=10), "tool worker thread never started"
-            return future
+        submitted = submit(agent, task_id, traced)
+        assert begun.wait(timeout=10), "tool worker thread never started"
+        return submitted
 
-    monkeypatch.setattr(daemon_pool, "DaemonThreadPoolExecutor", _StartSyncedExecutor)
+    monkeypatch.setattr(sequential_tool_worker, "submit", start_synced)
     yield
 
 
