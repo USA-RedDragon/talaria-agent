@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from cron import companion, companion_feed, companion_forward as cf
+from cron import companion, companion_feed, companion_forward as cf, companion_interests
 from tools import companion_tool
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
@@ -178,3 +178,38 @@ def test_settings_forward_and_optout(tmp_path):
     companion_chat.update_settings(tmp_path, {"forward": True, "forward_optout_remove": ["relift"]}, now=NOW)
     st = companion_chat.state(tmp_path, now=NOW)["settings"]
     assert st["forward"] is True and st["forward_optout"] == []
+
+RELIFT_INTEREST = {"id": "relift", "status": "active", "folders": ["/home/j/Projects/relift"],
+                   "name": "relift: a libretro-style framework for static recompilation across platforms",
+                   "news": "New static recompilation projects and tools, plus releases on the platforms relift "
+                           "targets: Switch, DS, replay tooling, stack unwinding and gate arrays"}
+
+
+def _with_interest(tmp_path: Path) -> Path:
+    store_dir = tmp_path / "companion"
+    companion_interests.save_interests(store_dir, {"interests": {"relift": RELIFT_INTEREST}})
+    return store_dir
+
+
+def test_stray_abstract_words_do_not_tie_a_paper_to_a_project(tmp_path):
+    store_dir = _with_interest(tmp_path)
+    paper = item(source="arxiv", id_="2612.35213", title="UniRL: A Unified Framework for Generative Reinforcement "
+                 "Learning", text="We train policies with a replay buffer and a stack of diffusion layers.",
+                 topics=["cs.LG"])
+    world = item(source="arxiv", id_="2612.39582", title="Intuit-WAM: An Intuition-First World Action Model",
+                 text="A learned gate decides when to switch between memory and prediction.", topics=["cs.AI"])
+    rows = cf.enrich([paper, world], store_dir)
+    assert [r["matched"] for r in rows] == [[], []]
+    folders = cf.interest_folder_map(store_dir)
+    peers = [cf.Peer("s-karuma", "Karuma de DS", "/home/j/Projects/relift")]
+    assert [cf.route(r, peers, SETTINGS, interest_folders=folders) for r in rows] == [None, None]
+
+
+def test_a_paper_about_the_project_still_matches_its_interest(tmp_path):
+    store_dir = _with_interest(tmp_path)
+    titled = item(source="arxiv", id_="1", title="Static recompilation of Switch games", text="")
+    phrased = item(source="arxiv", id_="2", title="Lifting console binaries to native code",
+                   text="We apply static recompilation to legacy game binaries.")
+    anchored = item(source="agent", id_="3", title="Switch firmware 21.0 released",
+                    text="Homebrew stack updates are expected soon.")
+    assert [r["matched"] for r in cf.enrich([titled, phrased, anchored], store_dir)] == [["relift"]] * 3

@@ -178,19 +178,28 @@ def load_peers(db_path: Path) -> list[Peer]:
     return out
 
 
+def owns(row: dict[str, Any], interest: dict[str, Any]) -> bool:
+    """Whether ``row`` is about ``interest`` firmly enough to send it to that interest's chat: a strong
+    match anchored by a whole phrase of the interest or a word in the item's title, entities or topics.
+    Loose words of a long abstract alone (``replay``, ``stack``, ``switch``) never tie a paper to a project."""
+    from cron import companion_feed
+    head = f"{row.get('title', '')} {' '.join(_entities(row))} {' '.join(row.get('topics') or [])}"
+    strength, hits = companion_feed.match_interest(f"{head} {row.get('text', '')}", interest)
+    head_words = set(companion_feed._words(head.replace("-", " ")))
+    return strength >= companion_feed.STRONG and any(" " in h or h in head_words for h in hits)
+
+
 def enrich(rows: list[dict[str, Any]], store_dir: Path) -> list[dict[str, Any]]:
-    """Add ``matched`` (ids of his active interests the item strongly matches) to stored feed rows, which
-    were saved before ranking."""
-    from cron import companion_feed, companion_interests
+    """Add ``matched`` (ids of his active interests the item belongs to, see ``owns``) to stored feed
+    rows, which were saved before ranking."""
+    from cron import companion_interests
     interests = [i for i in companion_interests.load_interests(store_dir)["interests"].values()
                  if i.get("status") in (None, "active") and i.get("folders")]
     out = []
     for row in rows:
         row = dict(row)
         if not row.get("matched") and interests:
-            text = f"{row.get('title', '')} {row.get('text', '')} {' '.join(row.get('topics') or [])}"
-            row["matched"] = [str(i.get("id")) for i in interests
-                              if companion_feed.match_interest(text, i)[0] >= companion_feed.STRONG]
+            row["matched"] = [str(i.get("id")) for i in interests if owns(row, i)]
         out.append(row)
     return out
 
