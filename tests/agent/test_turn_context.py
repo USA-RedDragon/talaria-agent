@@ -8,6 +8,7 @@ confirm the prologue produces the right ``TurnContext`` and applies the
 
 from __future__ import annotations
 
+import os
 import threading
 import types
 from unittest.mock import MagicMock, patch
@@ -558,6 +559,9 @@ def test_turn_without_author_clears_previous_bot_author():
     assert kwargs["author_is_bot"] is False
 
 
+# Importing and running the real facade bridges terminal defaults into os.environ.
+# Restore them on exit so later local shells do not inherit the Docker sharing key.
+@patch.dict(os.environ)
 def test_turn_author_reaches_the_agent_through_the_real_facade(monkeypatch):
     """``AIAgent.run_conversation(turn_author=...)`` crosses the facade and the loop entry point, not only
     ``build_turn_context``; a kwarg dropped at either hop raised TypeError on every real turn."""
