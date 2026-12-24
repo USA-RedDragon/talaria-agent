@@ -256,8 +256,12 @@ class ReasoningParamsMixin:
         if not isinstance(tool_calls, list):
             return api_msg
         from agent.transports.chat_completions import _model_consumes_thought_signature, RESPONSES_TOOL_CALL_FIELDS
-        keep_signature = _model_consumes_thought_signature(model, base_url, provider)
-        strip = RESPONSES_TOOL_CALL_FIELDS if keep_signature else RESPONSES_TOOL_CALL_FIELDS | {"extra_content"}
+        # Most replay rows have no signature. Avoid resolving the profile and
+        # parsing the endpoint for every prior tool round when it cannot matter.
+        strip = RESPONSES_TOOL_CALL_FIELDS
+        if any(isinstance(tc, dict) and "extra_content" in tc for tc in tool_calls):
+            if not _model_consumes_thought_signature(model, base_url, provider):
+                strip = strip | {"extra_content"}
         api_msg["tool_calls"] = [{k: v for k, v in tc.items() if k not in strip} if isinstance(tc, dict) else tc
                                  for tc in tool_calls]
         return api_msg

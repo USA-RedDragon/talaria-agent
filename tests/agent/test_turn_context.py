@@ -23,6 +23,62 @@ from agent.turn_context import (
 )
 
 
+def test_strict_tool_replay_only_resolves_signature_policy_for_extra_content(monkeypatch):
+    from agent.reasoning_params import ReasoningParamsMixin
+    from agent.transports import chat_completions
+
+    lookups = []
+
+    def signature_policy(model, base_url, provider):
+        lookups.append(provider)
+        return provider == "signed"
+
+    monkeypatch.setattr(chat_completions, "_model_consumes_thought_signature", signature_policy)
+    sanitize = ReasoningParamsMixin._sanitize_tool_calls_for_strict_api
+    call = {"id": "a", "call_id": "local", "response_item_id": "item", "_codex_output_index": 1}
+    assert sanitize({"tool_calls": [call]}, provider="strict")["tool_calls"] == [{"id": "a"}]
+    assert not lookups
+
+    # A later call in a parallel batch may carry the only signature; route switches
+    # must still re-evaluate it without writing through to the input calls.
+    signed = {"id": "b", "extra_content": {"google": {"thought_signature": "proof"}}}
+    for provider in ("signed", "strict"):
+        replay = sanitize({"tool_calls": [call, signed]}, provider=provider)
+        assert replay["tool_calls"] == [{"id": "a"}, signed if provider == "signed" else {"id": "b"}]
+    assert "call_id" in call and "extra_content" in signed
+    assert lookups == ["signed", "strict"]
+
+
+def test_build_api_messages_limits_route_work_to_relevant_rows():
+    from agent.reasoning_params import ReasoningParamsMixin
+    from agent.turn_context import build_api_messages
+
+    class Agent(ReasoningParamsMixin):
+        api_mode = "chat_completions"
+        model, provider, base_url = "test", "deepseek", "https://api.deepseek.com"
+        _current_turn_timestamp, ephemeral_system_prompt = 1.0, ""
+
+    agent = Agent()
+    call = {"id": "a", "call_id": "local", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    history = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "assistant", "content": "done", "reasoning_content": "verified"},
+    ]
+    with (
+        patch.object(agent, "_reasoning_replay_route", wraps=agent._reasoning_replay_route) as route,
+        patch.object(agent, "_should_sanitize_tool_calls", wraps=agent._should_sanitize_tool_calls) as strict,
+    ):
+        wire, _ = build_api_messages(
+            agent, history, current_turn_user_idx=0, ext_prefetch_cache="", plugin_user_context="",
+            moa_config=None, active_system_prompt="",
+        )
+    assert wire[1]["reasoning_content"] == " " and wire[3]["reasoning_content"] == "verified"
+    assert "call_id" not in wire[1]["tool_calls"][0] and "call_id" in call
+    assert (route.call_count, strict.call_count) == (2, 1)
+
+
 class _FakeTodoStore:
     def has_items(self):
         return True

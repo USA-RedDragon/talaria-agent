@@ -1581,7 +1581,8 @@ def build_api_messages(
 
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.
-        agent._copy_reasoning_content_for_api(msg, api_msg)
+        if msg.get("role") == "assistant":
+            agent._copy_reasoning_content_for_api(msg, api_msg)
         # finish_reason is rejected by strict APIs (e.g. Mistral).
         api_msg.pop("finish_reason", None)
         # Fill empty non-final user/assistant wire copies so the pre-call sanitizer
@@ -1594,7 +1595,7 @@ def build_api_messages(
         api_msg.pop("_length_continuation_nudge", None)
         # Strip Codex Responses fields (call_id, response_item_id): strict providers
         # reject unknown fields. New dicts keep the internal list intact for Codex.
-        if agent._should_sanitize_tool_calls():
+        if isinstance(api_msg.get("tool_calls"), list) and agent._should_sanitize_tool_calls():
             agent._sanitize_tool_calls_for_strict_api(
                 api_msg, model=_sanitize_model_for(agent, moa_config),
                 base_url=agent.base_url, provider=agent.provider,
