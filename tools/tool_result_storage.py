@@ -511,8 +511,14 @@ def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str
     if not missing:
         return ""
     home = get_hermes_home()
+    # Ordered by the name without its write stamp: the same archives list in the same order whichever
+    # second each was written in, so the summary does not depend on when the prune ran.
     return "\n\n" + ARCHIVE_LIST_HEADING + "".join(
-        f"\n- {_archive_stub_path(str(home / ref))}" for ref in sorted(missing))
+        f"\n- {_archive_stub_path(str(home / ref))}"
+        for ref in sorted(missing, key=lambda ref: (_ARCHIVE_STAMP_RE.sub("_", ref), ref)))
+
+
+_ARCHIVE_STAMP_RE = re.compile(r"_\d{8}T\d{6}Z_")  # write_pruned_original's <session>_<UTC stamp>_ part
 
 
 def discard_archives(paths: list[str]) -> None:
