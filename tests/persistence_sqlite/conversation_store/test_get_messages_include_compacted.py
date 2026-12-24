@@ -450,7 +450,7 @@ class TestDisplayDedupe:
         sid = "identity-update"
         create_session(db, sid, source="desktop")
         first = append_message(db, sid, role="assistant", content="same", timestamp=100.0)
-        append_message(db, sid, role="assistant", content="same", timestamp=100.0)
+        peer = append_message(db, sid, role="assistant", content="same", timestamp=100.0)
         unaffected = append_message(db, sid, role="assistant", content="other", timestamp=100.0)
         unaffected_before = db._conn.execute(
             "SELECT display_order, display_identity FROM messages WHERE id = ?", (unaffected,)
@@ -458,9 +458,19 @@ class TestDisplayDedupe:
         db._execute_write(lambda conn: conn.execute(
             "UPDATE messages SET content = ? WHERE id = ?", ('"changed"', first)))
 
-        changes = db._conn.total_changes
+        # Count every message UPDATE, including no-op rewrites, without counting
+        # the separate sessions updates made by the resume revision triggers.
+        db._conn.executescript("""
+            CREATE TEMP TABLE backfilled_messages (message_id INTEGER NOT NULL);
+            CREATE TEMP TRIGGER record_message_update AFTER UPDATE ON main.messages
+            BEGIN
+                INSERT INTO backfilled_messages VALUES (new.id);
+            END;
+        """)
         get_messages(db, sid, include_compacted=True)
-        assert db._conn.total_changes - changes == 2
+        assert [row[0] for row in db._conn.execute(
+            "SELECT message_id FROM backfilled_messages ORDER BY message_id"
+        )] == [first, peer]
         assert db._conn.execute(
             "SELECT COUNT(*) FROM messages WHERE session_id = ? "
             "AND (display_order IS NULL OR display_identity IS NULL)",
@@ -483,6 +493,10 @@ class TestDisplayDedupe:
         writer.close()
 
         conn = sqlite3.connect(path)
+        # Only the synthetic downgrade drops these triggers. The legacy schema
+        # predates the display columns and the fences that refer to them.
+        conn.execute("DROP TRIGGER messages_resume_revision_update")
+        conn.execute("DROP TRIGGER messages_resume_order_update")
         conn.execute("DROP TRIGGER IF EXISTS messages_display_order_insert")
         conn.execute("DROP TRIGGER IF EXISTS messages_display_visibility_update")
         conn.execute("DROP TRIGGER IF EXISTS messages_display_identity_update")
@@ -510,12 +524,32 @@ class TestDisplayDedupe:
 
         migrated = StoreHolder(path)
         try:
-            assert len(get_messages(migrated, "legacy", include_compacted=True)) == 1
             columns = {row[1] for row in migrated._conn.execute("PRAGMA table_info(messages)")}
             assert {"display_order", "display_identity"} <= columns
             assert migrated._conn.execute(
                 "SELECT COUNT(*) FROM messages "
+                "WHERE display_order IS NULL AND display_identity IS NULL").fetchone()[0] == 2
+            assert get_messages(migrated, "legacy", include_compacted=True) == legacy_messages
+            assert migrated._conn.execute(
+                "SELECT COUNT(*) FROM messages "
                 "WHERE display_order IS NULL OR display_identity IS NULL").fetchone()[0] == 0
+
+            def revision():
+                return migrated._conn.execute(
+                    "SELECT transcript_revision FROM sessions WHERE id = 'legacy'"
+                ).fetchone()[0]
+
+            # Reopening must install both fences, not just restore the columns.
+            # Exercise each on its own so the other can't mask a missing fence.
+            row_id = legacy_messages[0]["id"]
+            before = revision()
+            migrated._execute_write(lambda conn: conn.execute(
+                "UPDATE messages SET display_order = id + 1 WHERE id = ?", (row_id,)))
+            assert revision() == before + 1
+            before = revision()
+            migrated._execute_write(lambda conn: conn.execute(
+                "UPDATE messages SET display_identity = NULL WHERE id = ?", (row_id,)))
+            assert revision() == before + 1
         finally:
             migrated.close()
 
