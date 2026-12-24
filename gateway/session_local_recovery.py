@@ -302,10 +302,10 @@ async def _restore_with_item(authority, sid, *, viewer=False):
     sessions = db.sessions
     store = authority.runner.session_store
 
-    def prepare(retry):
+    def prepare():
         generation = sessions.read_generation()
         token = None
-        if retry and viewer and callable(getattr(db.admissions, 'resume_token', None)):
+        if viewer and callable(getattr(db.admissions, 'resume_token', None)):
             with db.messages.read_snapshot() as consistent:
                 item = prepare_local_session(authority, sid, catch_up=False)
                 token = db.admissions.resume_token(session_id=sid)
@@ -335,14 +335,16 @@ async def _restore_with_item(authority, sid, *, viewer=False):
                 # Only the original generation check benefits from serialization.
                 # A reader refresh can race further commits: never hold the gate
                 # across those handoffs and stall unrelated sessions behind it.
-                async with gate if not (retry and viewer) else contextlib.nullcontext():
+                async with contextlib.AsyncExitStack() as serialized:
+                    if not (retry and viewer):
+                        await serialized.enter_async_context(gate)
                     require_serving(authority)
-                    prepared = await asyncio.to_thread(prepare, retry)
+                    prepared = await asyncio.to_thread(prepare)
                     if prepared is None:
                         continue
                     generation, item, proof, token = prepared
                     with contextlib.ExitStack() as cleanup:
-                        check = await resume_check(authority, cleanup, db.admissions, sid, token) if token is not None else None
+                        check = None
                         while True:
                             async with async_locked(store._lock, on_wait=check.release if check else None):
                                 require_serving(authority)
@@ -355,6 +357,14 @@ async def _restore_with_item(authority, sid, *, viewer=False):
                                 if fresh:
                                     ref = publish_local_session(authority, sid, item, route_proof=proof)
                                     return ref, authority.sessions[sid], item
+                            # The first snapshot already has the root proof. Only
+                            # lease a reader on a lost global fence, outside both
+                            # locks, then recheck the live mount and route above.
+                            if check is None and token is not None:
+                                await serialized.aclose()
+                                check = await resume_check(authority, cleanup, db.admissions, sid, token)
+                                if check is not None:
+                                    continue
                             if check is None or not await check.refresh():
                                 break
             except _CatchUpPending:

@@ -126,6 +126,82 @@ async def test_input_promotes_only_its_pending_resume_without_reordering(rig, mo
 
 
 @pytest.mark.asyncio
+async def test_input_behind_active_viewer_keeps_first_reads_and_full_inventory(rig, monkeypatch, tmp_path):
+    import threading
+    from gateway import session_local_recovery as recovery
+    from tests.gateway.test_session_list_deep_limit import _native
+
+    sock, _, _ = rig
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    db = store.persistence
+    sid = 'chat0000'
+    prepare, listing = recovery.prepare_local_session, db.admissions.list
+    loop = asyncio.get_running_loop()
+    entered, queued, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    reads, scheduled = [], []
+
+    def restoring(*args, **kwargs):
+        item = prepare(*args, **kwargs)
+        if not kwargs.get('catch_up', True):  # not the initial legacy adoption
+            if not reads:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(10)
+                db.sessions.update_system_prompt('chat0001', 'during restore')
+            reads.append('restore')
+        return item
+
+    def pending(**kwargs):
+        rows = listing(**kwargs)
+        if kwargs['session_id'] == sid and sid not in client.subscriptions:
+            if 'pending' not in reads:
+                db.sessions.update_system_prompt('chat0001', 'during attach')
+            reads.append('pending')
+        return rows
+
+    async def dispatch(authority, req, method, transport):
+        if method == 'ping':  # control lane reached only after both submits were queued
+            queued.set()
+        return await client.dispatch(req)
+
+    monkeypatch.setattr(recovery, 'prepare_local_session', restoring)
+    monkeypatch.setattr(db.admissions, 'list', pending)
+    monkeypatch.setattr(client.authority, '_schedule', scheduled.append)  # stop before the provider
+    monkeypatch.setattr(ws_mod, '_dispatch_request', dispatch)
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        viewer = rpc(1, 'session.resume', sid)
+        viewer['params'].update(tail_rows=1500, tail_bytes=512 << 10)
+        sock.inbound.put_nowait(viewer)
+        await asyncio.wait_for(entered.wait(), 10)
+        for i in (2, 3):
+            prompt = rpc(i, 'prompt.submit', sid)
+            prompt['params'].update(submission_id=f'input-{i}', text=f'input {i}')
+            sock.inbound.put_nowait(prompt)
+        sock.inbound.put_nowait(rpc(4, 'ping'))
+        await asyncio.wait_for(queued.wait(), 5)
+        assert sid not in client.subscriptions and not scheduled
+        release.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 15)
+        replies = [f for f in sock.sent if f.get('id') in (1, 2, 3)]
+        assert [f['id'] for f in replies] == [1, 2, 3]
+        view, first, second = (f['result'] for f in replies)
+        assert [r['content'] for r in view['messages']] == ['chat0000 question', 'chat0000 answer']
+        assert not view['pending'] and 'enabled_toolsets' in view['info']
+        assert [r.session_id for r in scheduled] == [sid, sid]
+        rows = await asyncio.to_thread(listing, session_id=sid)
+        assert [r.request_id for r in rows] == ['input-2', 'input-3']
+        assert [r.admission_id for r in rows] == [first['admission_id'], second['admission_id']]
+        assert reads == ['restore', 'pending']
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_a_chat_waiting_on_its_lock_does_not_hold_other_frames(rig):
     sock, gates, log = rig
     gates["stuck"] = release = asyncio.Event()

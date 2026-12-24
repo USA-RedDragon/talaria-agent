@@ -672,7 +672,6 @@ class SessionAuthority:
         stream = live.event_stream
         delay = 0
         while self.sessions.get(sid) is live:
-            retry = bool(delay)
             delay = await generation_retry(delay)
             if self.sessions.get(sid) is not live:
                 break
@@ -681,7 +680,7 @@ class SessionAuthority:
             with contextlib.ExitStack() as cleanup:
                 try:
                     if viewer is not None and not is_history_mount(live):
-                        resume = (retry and not before[3] and getattr(before[0], 'platform', None) == Platform.LOCAL
+                        resume = (not before[3] and getattr(before[0], 'platform', None) == Platform.LOCAL
                                   and callable(getattr(store.admissions, 'resume_token', None)))
                         key = (sid, id(live), id(before[0]), id(before[1]), before[2:], viewer, resume)
                         read = partial(asyncio.to_thread, prepare, before[3], None, resume)
@@ -702,15 +701,13 @@ class SessionAuthority:
                 if prepared is None:
                     continue
                 generation, projection, extra, check, view_token = prepared
-                if view_token is not None:
-                    check = await resume_check(self, cleanup, store.admissions, sid, view_token)
-                elif check is not None:
+                if check is not None:
                     # A durable claim cannot start until it is stamped. Give it the
                     # same bounded WAL handoff as a viewer; ordinary notifications
                     # keep refreshing without reserving the writer.
                     check = publication_check(self, cleanup, check, reserve=claim)
-                on_wait = check.release if check is not None else None
                 while self.sessions.get(sid) is live:
+                    on_wait = check.release if check is not None else None
                     async with async_locked(stream.lock, on_wait=on_wait):
                         if self.sessions.get(sid) is not live:
                             break
@@ -728,13 +725,14 @@ class SessionAuthority:
                             finally:
                                 self._prepared_view.value = previous
                             return
-                        if check is None:
-                            break
-                    # A late commit may be unrelated. Keep this lease and projection,
-                    # but never the stream lock, across the scoped worker check. Join
-                    # even on cancellation before releasing the reader. Re-fence both
-                    # the live stamp and the version on every return to the loop.
-                    if not await check.refresh():
+                    # A late commit may be unrelated. Lease only on a lost viewer
+                    # fence. Keep the projection but not the stream lock across
+                    # worker checks; re-fence the live stamp and version on return.
+                    if check is None and view_token is not None:
+                        check = await resume_check(self, cleanup, store.admissions, sid, view_token)
+                        if check is not None:
+                            continue
+                    if check is None or not await check.refresh():
                         break
         yield False, None
 

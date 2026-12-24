@@ -217,7 +217,7 @@ async def test_viewer_progress_with_a_commit_at_every_handoff(tmp_path, monkeypa
         else:
             result = await authority.attach(actor, ref, history=False)
             assert [row.text for row in result.pending] == texts
-    assert len(reads) == 2 and 4 <= len(commits) < 15
+    assert len(reads) == 1 and 4 <= len(commits) < 15
 
 
 @pytest.mark.asyncio
@@ -410,7 +410,7 @@ async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monk
         with check(**kwargs) as proof:
             if not raced:
                 assert proof is not None and proof.unchanged()
-                raced.append(True)
+                raced.append(len(reads))
                 if change == 'append':
                     seed_messages(db, target, {'role': 'assistant', 'content': 'late'})
                 elif change == 'metadata':
@@ -444,8 +444,8 @@ async def test_viewer_rechecks_late_changes_after_unrelated_churn(tmp_path, monk
             assert snapshot.history[0].get('finish_reason') == 'stop'
         else:
             assert [row.text for row in snapshot.pending] == ['late']
-        assert len(reads) >= 3
-    assert raced
+        assert len(reads) > raced[0]  # a relevant change still forces a new projection
+    assert raced == [1]  # the unrelated write alone no longer did
 
 
 @pytest.mark.asyncio
@@ -565,6 +565,7 @@ async def test_viewer_cancel_joins_refresh_and_releases_lease(tmp_path, monkeypa
                                if operation == 'restore' else authority.attach(actor, ref))
     try:
         await asyncio.wait_for(entered.wait(), 5)
+        assert len(writes) == 1
         assert not authority._local_restore_gate.locked()
         await heartbeat_during(work)
         work.cancel()
@@ -682,7 +683,7 @@ async def test_pending_projection_does_not_wait_for_token_totals(tmp_path, monke
 @pytest.mark.parametrize('changed', [False, True])
 async def test_concurrent_viewers_share_pending_reads_not_subscriptions(tmp_path, monkeypatch, changed):
     from gateway.session_contract import SessionActor
-    from gateway import session_local_recovery as recovery
+    from gateway import session_local_recovery as recovery, session_runtime_workers as workers
 
     authority, caps, ref, _ = await _local_session(tmp_path, monkeypatch)
     viewers = [SessionActor('owner', 'fixture', caps, f'sock{i}') for i in range(4)]
@@ -692,13 +693,20 @@ async def test_concurrent_viewers_share_pending_reads_not_subscriptions(tmp_path
     entered, release = threading.Event(), threading.Event()
     ready = asyncio.Barrier(len(viewers))
     target = recovery.atranscript_target
-
-    revision = [0]
+    retry = workers.generation_retry
+    retrying = asyncio.Barrier(len(viewers) - 1)
 
     async def together(*args):
         result = await target(*args)
-        if await ready.wait() == len(viewers) - 1:
-            monkeypatch.setattr(authority.persistence.sessions, 'read_generation', lambda: revision[0])
+        await ready.wait()
+        return result
+
+    async def overlap_retries(delay):
+        result = await retry(delay)
+        if delay and release.is_set():
+            # Each viewer owns its own lease. Synchronize the surviving viewers
+            # after validation: only overlapping reads are meant to be shared.
+            await asyncio.wait_for(retrying.wait(), 5)
         return result
 
     def held(**kw):
@@ -709,17 +717,24 @@ async def test_concurrent_viewers_share_pending_reads_not_subscriptions(tmp_path
         return result
 
     monkeypatch.setattr(recovery, 'atranscript_target', together)
+    monkeypatch.setattr(workers, 'generation_retry', overlap_retries)
     monkeypatch.setattr(admissions, 'list', held)
     tasks = [asyncio.create_task(authority.attach(actor, ref, history=False)) for actor in viewers]
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        revision[0] += int(changed)
+        if changed:
+            # An unrelated generation bump is no longer a reason to discard
+            # the shared read. Change the actual FIFO the viewers must see.
+            await asyncio.to_thread(admissions.admit, epoch=authority.epoch, principal_id='owner',
+                                    session_id=ref.session_id, request_id='late', payload={'text': 'late'})
         tasks[0].cancel()
     finally:
         release.set()
     results = await asyncio.gather(*tasks, return_exceptions=True)
     assert isinstance(results[0], asyncio.CancelledError)
     assert len({snapshot.subscription_id for snapshot in results[1:]}) == 3
+    for snapshot in results[1:]:
+        assert [r.text for r in snapshot.pending] == (['late'] if changed else [])
     assert calls == [ref.session_id] * (2 if changed else 1)
 
 
