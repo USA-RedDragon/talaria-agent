@@ -92,7 +92,7 @@ def test_journal_replays_to_the_same_ledger_as_a_full_rewrite(ledger):
     assert _body(_fresh()) == _body(live)
     assert live["tree"]["sa-2"] == "sa-1" and live["trace_paths_omitted"]["sa-2"] == 30
     assert cp.decide(sub, [f"{ledger}/lane-3/n3"], "keep", "the work product")["ok"]
-    assert [e for e in _fresh()["entries"] if e["path"] == f"{ledger}/lane-3/n3"][0]["decision"]["action"] == "keep"
+    assert next(e for e in _fresh()["entries"] if e["path"] == f"{ledger}/lane-3/n3")["decision"]["action"] == "keep"
 
 
 def test_another_process_sees_journal_appends_and_a_torn_line_is_ignored(ledger):
@@ -123,7 +123,7 @@ def test_the_journal_is_folded_into_the_ledger_now_and_then(ledger, monkeypatch)
 
 def test_cache_roots_of_a_command_are_parsed_once(monkeypatch):
     calls = []
-    import tools.created_paths.cache_paths as cache_paths
+    from tools.created_paths import cache_paths
     real = cache_paths.split_words
     monkeypatch.setattr(cache_paths, "split_words", lambda c: calls.append(c) or real(c))
     cp._command_roots.cache_clear()

@@ -168,7 +168,7 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("index", "covered_by", "pos", "live", "dirs")
+    __slots__ = ("covered_by", "dirs", "index", "live", "pos")
 
     def __init__(self, data: dict):
         self.index = {e.get("path"): e for e in _all_entries(data)}
