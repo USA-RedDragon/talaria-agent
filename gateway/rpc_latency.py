@@ -7,6 +7,7 @@ per method for the window. A slow line also names the request's shape (which par
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import contextvars
 import logging
@@ -34,6 +35,60 @@ _stage_sums: dict[str, list] = {}
 # The stages the current request noted: {stage: seconds}. ``asyncio.to_thread`` copies the context, so a
 # worker thread adds to its request's dict.
 _stages: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar("rpc_stages", default=None)
+_method: contextvars.ContextVar[str | None] = contextvars.ContextVar("rpc_method", default=None)
+EXECUTOR_CPU_METHODS = 64
+_cpu_lock = threading.Lock()
+_executor_cpu: dict[str, list[int]] = {}
+
+
+def charge_executor_cpu(method: str, ns: int) -> None:
+    """Add one executor job's thread CPU (*ns*) to *method*; past ``EXECUTOR_CPU_METHODS`` names, to ``other``."""
+    with _cpu_lock:
+        entry = _executor_cpu.get(method)
+        if entry is None:
+            if len(_executor_cpu) >= EXECUTOR_CPU_METHODS:
+                method = "other"
+            entry = _executor_cpu.setdefault(method, [0, 0, 0])
+        entry[0] += 1
+        entry[1] += ns
+        entry[2] = max(entry[2], ns)
+
+
+def drain_executor_cpu() -> dict[str, list[int]]:
+    """The executor CPU charged since the last drain, by method (``[jobs, ns, max ns]``); starts a new table."""
+    global _executor_cpu
+    with _cpu_lock:
+        drained, _executor_cpu = _executor_cpu, {}
+    return drained
+
+
+def _charged(method, fn, args, kwargs):
+    started = time.thread_time_ns()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        charge_executor_cpu(method, time.thread_time_ns() - started)
+
+
+class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
+    """The loop's default executor: a job submitted while a request runs charges its thread CPU to that method,
+    so CPU an RPC handler used on a worker that is idle again still has a name. Two clock reads per job."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        method = _method.get()
+        if method is None:
+            return super().submit(fn, *args, **kwargs)
+        return super().submit(_charged, method, fn, args, kwargs)
+
+
+def install_executor(loop) -> None:
+    """Make *loop*'s default executor (``asyncio.to_thread``, ``run_in_executor(None, ...)``) charge RPC CPU."""
+    old = getattr(loop, "_default_executor", None)
+    if isinstance(old, ChargingExecutor):
+        return
+    loop.set_default_executor(ChargingExecutor(thread_name_prefix="asyncio"))
+    if old is not None:
+        old.shutdown(wait=False)
 
 
 def note_stage(stage: str, seconds: float) -> None:
@@ -204,9 +259,11 @@ def observe(method: object, params: object = None) -> Iterator[None]:
     started = time.monotonic()
     stages: dict[str, float] = {}
     token = _stages.set(stages)
+    method_token = _method.set(name)
     try:
         with stall_watchdog.track_request(name):
             yield
     finally:
+        _method.reset(method_token)
         _stages.reset(token)
         record(name, time.monotonic() - started, params, stages)

@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 
 from persistence.core.context import delegated_work
 
@@ -15,6 +16,24 @@ logger = logging.getLogger("hermes_state")
 _OWNER_LOG_INTERVAL_S = 30.0
 _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
+_writer_dbs: weakref.WeakSet = weakref.WeakSet()
+
+
+def track_writer_db(db) -> None:
+    """List *db* for ``writer_owners`` (once, when it opens)."""
+    _writer_dbs.add(db)
+
+
+def writer_owners() -> list[tuple[str, str, str, float]]:
+    """``(database file, thread, write site, seconds held)`` for each open database whose writer mutex is held."""
+    now = time.monotonic()
+    owners = []
+    for db in list(_writer_dbs):
+        owner = getattr(db, "_writer_owner", None)
+        if owner is not None:
+            name, site, since = owner
+            owners.append((getattr(getattr(db, "db_path", None), "name", "?"), name, describe_site(site), now - since))
+    return owners
 
 
 class WriterMutexTimeout(sqlite3.OperationalError):

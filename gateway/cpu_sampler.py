@@ -12,6 +12,10 @@ the CPU every thread used while it ran (``note_slow_request``): the sampler thre
 with the busiest thread groups and writes their top stacks to ``logs/stalls/cpu-burst-<time>.txt`` (one file per
 ``BURST_GAP_S`` at most). That names what held the GIL against a slow request's worker.
 
+A stack sampled at a wake misses work that finished in between, so the loop's default executor charges each job an
+RPC handed it with the job's thread CPU (``rpc_latency.ChargingExecutor``, method names only). The top methods go on
+the history line and in every burst, which also names each held SQLite writer mutex's thread and how long it is held.
+
 Never ``time.pthread_getcpuclockid(thread.ident)``: a thread can exit between ``threading.enumerate()`` and the
 call, and glibc then reads a released ``pthread_t`` (its stack may be unmapped), which segfaulted the gateway.
 A tid that is gone just makes the ``/proc`` read fail.
@@ -29,6 +33,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
+from gateway import rpc_latency
+
 logger = logging.getLogger(__name__)
 
 SAMPLE_S = 0.5
@@ -41,6 +47,8 @@ RECENT_SAMPLES = 20000
 _STACKS_KEPT = 20000  # distinct stacks the ring shares (one tuple per stack, not one per charge)
 BURST_GAP_S = 30.0
 BURST_FILES = 50
+TOP_RPC_BURST = 20
+_METHOD_UNSAFE = re.compile(r"[^\w.\-\[\]]")
 _NUM = re.compile(r"[-_]\d+(?:_\d+)?(?=$| )")
 
 
@@ -89,6 +97,8 @@ class CpuSampler:
         # (monotonic time, group, stack, seconds) of the last RECENT_S, for a slow request's burst.
         self.recent: deque = deque(maxlen=RECENT_SAMPLES)
         self._stacks: dict[tuple[str, ...], tuple[str, ...]] = {}
+        self.rpc_cpu: dict[str, list[int]] = {}
+        self.recent_rpc: deque = deque(maxlen=RECENT_SAMPLES)
 
     def sample(self) -> None:
         t0 = time.thread_time()
@@ -110,6 +120,7 @@ class CpuSampler:
                 moved[ident] = clock - before
         for ident in [i for i in self._last if i not in seen]:
             del self._last[ident]
+        self._take_rpc_cpu()
         if moved:
             frames = sys._current_frames()
             now = time.monotonic()
@@ -128,6 +139,25 @@ class CpuSampler:
                 self.recent.popleft()
         self.overhead += time.thread_time() - t0
 
+    def _take_rpc_cpu(self) -> None:
+        drained = rpc_latency.drain_executor_cpu()
+        if not drained:
+            return
+        now = time.monotonic()
+        for method, (jobs, ns, peak) in drained.items():
+            _merge(self.rpc_cpu, method, jobs, ns, peak)
+            self.recent_rpc.append((now, method, jobs, ns, peak))
+        while self.recent_rpc and self.recent_rpc[0][0] < now - RECENT_S:
+            self.recent_rpc.popleft()
+
+    def burst_rpc_cpu(self, since: float, until: float) -> dict[str, list[int]]:
+        """Executor CPU by RPC method (``[jobs, ns, max ns]``) drained between *since* and *until*."""
+        out: dict[str, list[int]] = {}
+        for at, method, jobs, ns, peak in list(self.recent_rpc):
+            if since < at <= until + SAMPLE_S:
+                _merge(out, method, jobs, ns, peak)
+        return out
+
     def burst(self, since: float, until: float) -> tuple[Counter, Counter]:
         """``(CPU seconds by thread group, by (group, stack))`` charged between the monotonic times *since* and
         *until*. A charge covers the interval before its sample, so the first one after *until* is counted too."""
@@ -142,11 +172,19 @@ class CpuSampler:
 
     def write_burst(self, directory: Path, method: str, seconds: float, since: float, until: float) -> str:
         """Write a slow request's burst (``burst``) to *directory*; return its one-line summary."""
+        from persistence.sqlite._state import write
         groups, stacks = self.burst(since, until)
+        rpc = self.burst_rpc_cpu(since, until)
         total = sum(groups.values())
         summary = (f"cpu during slow rpc {method} ({seconds:.1f}s): total={total:.2f}s "
-                   + " ".join(f"{g}={u:.2f}s" for g, u in groups.most_common(8)))
-        lines = [f"=== {summary} at {datetime.now(UTC).isoformat()} pid={os.getpid()} ===", ""]
+                   + " ".join(f"{g}={u:.2f}s" for g, u in groups.most_common(8)) + _rpc_cpu_part(rpc, 5))
+        lines = [f"=== {summary} at {datetime.now(UTC).isoformat()} pid={os.getpid()} ===", "",
+                 "rpc executor cpu (method jobs/total/max):"]
+        lines.extend(f"  {_rpc_cpu_entry(name, entry)}" for name, entry in _top_rpc(rpc, TOP_RPC_BURST))
+        lines.append("sqlite writer owners:")
+        lines.extend(f"  {db}: thread {thread!r} in {site} (held {held:.2f}s)"
+                     for db, thread, site, held in write.writer_owners())
+        lines.append("")
         for (group, stack), used in stacks.most_common(TOP_STACKS):
             lines.append(f"{used:7.3f}s  [{group}]")
             lines.extend(f"      {line}" for line in stack)
@@ -161,6 +199,7 @@ class CpuSampler:
         return self.charges.most_common(n)
 
     def reset(self) -> None:
+        self.rpc_cpu = {}
         self.charges.clear()
         self.groups.clear()
         self.overhead = 0.0
@@ -183,7 +222,30 @@ class CpuSampler:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
         return (f"{datetime.now(UTC).isoformat()} total={total / window:.3f} "
-                + " ".join(f"{g}={u / window:.3f}" for g, u in self.groups.most_common(8)))
+                + " ".join(f"{g}={u / window:.3f}" for g, u in self.groups.most_common(8))
+                + _rpc_cpu_part(self.rpc_cpu, 8))
+
+
+def _merge(table: dict[str, list[int]], method: str, jobs: int, ns: int, peak: int) -> None:
+    entry = table.setdefault(method, [0, 0, 0])
+    entry[0] += jobs
+    entry[1] += ns
+    entry[2] = max(entry[2], peak)
+
+
+def _top_rpc(table: dict[str, list[int]], n: int) -> list[tuple[str, list[int]]]:
+    return sorted(table.items(), key=lambda item: item[1][1], reverse=True)[:n]
+
+
+def _rpc_cpu_entry(method: str, entry: list[int]) -> str:
+    return f"{_METHOD_UNSAFE.sub('?', method)[:64]}={entry[0]}/{entry[1] / 1e9:.3f}s/{entry[2] / 1e9:.3f}s"
+
+
+def _rpc_cpu_part(table: dict[str, list[int]], n: int) -> str:
+    if not table:
+        return ""
+    total = sum(entry[1] for entry in table.values()) / 1e9
+    return f" rpc_cpu={total:.3f}s " + " ".join(_rpc_cpu_entry(m, e) for m, e in _top_rpc(table, n))
 
 
 _thread: Optional[threading.Thread] = None
