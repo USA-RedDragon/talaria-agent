@@ -42,6 +42,39 @@ def _make_history(n_messages: int, content_size: int = 100) -> list:
     return history
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchored", [False, True])
+async def test_hygiene_estimate_does_not_block_owner_loop(monkeypatch, anchored):
+    """A cold history or an anchor's delta may wait on provider discovery for each row."""
+    from agent import image_token_cost, model_metadata, usage_anchor
+    from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
+
+    runner = GatewayTurnHygieneMixin()
+    history = _make_history(3)
+    anchor = usage_anchor.capture_usage_anchor(100, 20, history[:1]) if anchored else None
+    runner.persistence = SimpleNamespace(
+        read_only=False, sessions=SimpleNamespace(get_model_config_value=lambda *_: anchor),
+    )
+    hs = SimpleNamespace(model="test", provider=None, base_url=None, api_key=None,
+                         config_context_length=10000, threshold_pct=0.8, hard_msg_limit=5000)
+    entry = SimpleNamespace(session_id="test", last_prompt_tokens=0)
+    loop = asyncio.get_running_loop()
+    heartbeat = threading.Event()
+    seen = []
+
+    def estimate(rows, **kwargs):
+        loop.call_soon_threadsafe(heartbeat.set)
+        seen.append((heartbeat.wait(1), rows, image_token_cost.current_image_token_cost()))
+        return 50
+
+    monkeypatch.setattr(model_metadata, "estimate_messages_tokens_rough", estimate)
+    monkeypatch.setattr(image_token_cost, "learned_image_token_cost", lambda *_: 978)
+    plan = await runner._hmwa_hygiene_plan(hs, history, entry, "test")
+    assert seen == [(True, history[2:] if anchored else history, 978)]
+    assert plan.approx_tokens == (170 if anchored else 50)
+    assert not plan.needs_compress
+
+
 class HygieneCaptureAdapter(BasePlatformAdapter):
     def __init__(self):
         super().__init__(PlatformConfig(enabled=True, token="fake-token"), Platform.TELEGRAM)

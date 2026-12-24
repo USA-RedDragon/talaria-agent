@@ -156,33 +156,32 @@ class GatewayTurnHygieneMixin:
     async def _hmwa_hygiene_plan(self, hs, history, session_entry, session_key):
         """Decide whether hygiene compression fires this turn (token/message thresholds, DB-backed
         failure cooldown, in-flight compression)."""
-        from agent.model_metadata import estimate_messages_tokens_rough, get_model_context_length_async
-        _hyg_context_length = await get_model_context_length_async(
-            hs.model, base_url=hs.base_url or "", api_key=hs.api_key or "",
-            config_context_length=hs.config_context_length, provider=hs.provider or "",
-        )
+        # Reuse the context lookup's worker. Both the anchor delta and a cold history
+        # can wait on provider discovery for every message; neither belongs on the loop.
+        def measure():
+            from agent.image_token_cost import image_cost_context, learned_image_token_cost
+            from agent.model_metadata import estimate_messages_tokens_rough, get_model_context_length
+            from agent.usage_anchor import persisted_anchor_tokens
+
+            context_length = get_model_context_length(
+                hs.model, base_url=hs.base_url or "", api_key=hs.api_key or "",
+                config_context_length=hs.config_context_length, provider=hs.provider or "",
+            )
+            # Prefer real usage, then a persisted anchor plus its delta. The rough
+            # estimate runs high, which only fires hygiene early. Don't scale it.
+            if session_entry.last_prompt_tokens > 0:
+                return context_length, session_entry.last_prompt_tokens, "actual"
+            store = getattr(self, "persistence", None)
+            with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
+                anchored = persisted_anchor_tokens(store, session_entry.session_id, history, persistence=store)
+                if anchored is not None:
+                    return context_length, anchored, "anchored"
+                return context_length, estimate_messages_tokens_rough(history), "estimated"
+
+        _hyg_context_length, _approx_tokens, _token_source = await asyncio.to_thread(measure)
         _compress_token_threshold = int(_hyg_context_length * hs.threshold_pct)
         _warn_token_threshold = int(_hyg_context_length * 0.95)
         _msg_count = len(history)
-
-        # Real usage decides: the API-reported prompt count, else the anchor persisted on the session
-        # row (real count + delta of what was appended since, survives gateway restarts), else the
-        # rough estimate (runs 30-50% high, which only fires hygiene early — safe). Do NOT compensate
-        # with a threshold multiplier.
-        from agent.image_token_cost import image_cost_context, learned_image_token_cost
-        _anchored = None
-        # Images in any local delta/estimate are priced at the cost learned from this model's usage.
-        with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
-            if session_entry.last_prompt_tokens <= 0:
-                from agent.usage_anchor import persisted_anchor_tokens
-                _store = getattr(self, "persistence", None)
-                _anchored = persisted_anchor_tokens(_store, session_entry.session_id, history, persistence=_store)
-            if session_entry.last_prompt_tokens > 0:
-                _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
-            elif _anchored is not None:
-                _approx_tokens, _token_source = _anchored, "anchored"
-            else:
-                _approx_tokens, _token_source = estimate_messages_tokens_rough(history), "estimated"
 
         # Hard safety valve: force compression at an extreme message count regardless of tokens,
         # breaking the disconnect → no token data → no compression spiral. 5000 clears 1M+ sessions.
