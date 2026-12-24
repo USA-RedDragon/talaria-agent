@@ -51,12 +51,23 @@ def get_managed_dir() -> Optional[Path]:
     """
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
-        p = Path(override)
+        name = override
     elif _under_pytest():
         return None
     else:
-        p = _DEFAULT_MANAGED_DIR
-    return p if p.is_dir() else None
+        name = _DEFAULT_MANAGED_NAME
+    if not os.path.isdir(name):
+        return None
+    p = _DIR_PATHS.get(name)
+    if p is None:
+        if len(_DIR_PATHS) >= 64:
+            _DIR_PATHS.clear()
+        p = _DIR_PATHS[name] = Path(name)
+    return p
+
+
+_DEFAULT_MANAGED_NAME = str(_DEFAULT_MANAGED_DIR)
+_DIR_PATHS: dict[str, Path] = {}
 
 
 def invalidate_managed_cache() -> None:
