@@ -532,6 +532,15 @@ def _sudo_ok(path: Any, roots: Iterable[str]) -> bool:
 
 def _ancestors(path: str) -> list[str]:
     out = []
+    if path.startswith("/") and "//" not in path and (path == "/" or not path.endswith("/")):
+        i = path.rfind("/")
+        while i > 0:
+            path = path[:i]
+            out.append(path)
+            i = path.rfind("/")
+        if path != "/":
+            out.append("/")
+        return out
     while True:
         parent = posixpath.dirname(path)
         if parent == path:
