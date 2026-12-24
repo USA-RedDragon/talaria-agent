@@ -1682,10 +1682,38 @@ _FINISHED_TIP_SQL = "s.source = 'subagent' AND COALESCE(s.end_reason, '') <> 'co
 _FINISHED_KEY_SQL = "COALESCE(s.ended_at, s.started_at)"
 
 
+_DELEGATE_SEED_WALK_SQL = """
+WITH RECURSIVE up(id, n) AS (
+  SELECT ?, 0
+  UNION ALL
+  SELECT s.parent_session_id, up.n + 1 FROM up JOIN sessions s ON s.id = up.id
+    WHERE up.n < 99 AND up.id <> '' AND s.parent_session_id IS NOT NULL AND s.parent_session_id <> ''
+)
+SELECT up.id, s.id IS NOT NULL, s.model_config FROM up LEFT JOIN sessions s ON s.id = up.id ORDER BY up.n"""
+
+
+def _delegate_seeds_on(conn: Any, session_id: str) -> list[str]:
+    """``_delegate_seeds`` in one statement: the parent walk and each segment's markers are read together."""
+    seeds: list[str] = []
+    walked: set[str] = set()
+    for sid, found, raw in conn.execute(_DELEGATE_SEED_WALK_SQL, (session_id,)).fetchall():
+        if sid in walked:
+            break
+        walked.add(sid)
+        config = _parse_model_config(raw) if found else {}
+        if config.get("_delegate_from"):
+            break
+        seeds.append(sid)
+        if config.get("_branched_from"):
+            break
+    return seeds
+
+
 def _delegate_tree_seeds(holder: StoreHolder, session_ids: Sequence[str]) -> str:
     seeds: dict[str, None] = {}
-    for session_id in session_ids:
-        seeds.update(dict.fromkeys(_delegate_seeds(holder, session_id)))
+    with holder._read_ctx() as conn:
+        for session_id in dict.fromkeys(session_ids):
+            seeds.update(dict.fromkeys(_delegate_seeds_on(conn, session_id)))
     return json.dumps(list(seeds))
 
 

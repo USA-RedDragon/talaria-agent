@@ -3,6 +3,7 @@ counters, through the compression and message store functions."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Mapping, Optional, Sequence
 
@@ -39,6 +40,7 @@ class SQLiteLineageRepository:
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
         self._resume_targets = SessionReadCache[str]()
+        self._subagent_ids = SessionReadCache[tuple]()
 
     # ── writes ────────────────────────────────────────────────────────────────
 
@@ -185,8 +187,10 @@ class SQLiteLineageRepository:
 
     def delegate_subagent_ids(self, session_ids):
         holder = self._store.holder()
-        with refusals(holder):
-            return tuple(delegate_subagent_ids(holder, [str(sid) for sid in session_ids]))
+        ids = [str(sid) for sid in session_ids]
+        with refusals(holder), holder._read_ctx() as conn:
+            return self._subagent_ids.read(
+                conn, json.dumps(ids), lambda: (tuple(delegate_subagent_ids(holder, ids)), True))
 
     def current_segments(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:
         holder = self._store.holder()
