@@ -775,7 +775,7 @@ def _get_dashboard_plugins(force_rescan: bool = False) -> list:
     if home is not None:
         return profile_dashboard_plugins(home, force_rescan)
     stale = _dashboard_plugins_cache is None or force_rescan or any(
-        not Path(p["_dir"]).is_dir() for p in _dashboard_plugins_cache
+        not os.path.isdir(p["_dir"]) for p in _dashboard_plugins_cache
     )
     if stale:
         _dashboard_plugins_cache = _discover_dashboard_plugins()
