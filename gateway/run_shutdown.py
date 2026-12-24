@@ -42,6 +42,26 @@ from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardo
 logger = logging.getLogger("gateway.run")
 
 
+@contextmanager
+def session_db_worker_read(runner):
+    """Fence a default-executor read against shutdown, even if its waiter is cancelled.
+
+    Register on the worker, under the same lock that closes executor admission.
+    The shutdown drain can then see the read until it actually finishes. Never
+    hold the admission lock over database access or count unrelated estimation.
+    """
+    lock = getattr(runner, "_executor_lock", None) or nullcontext()
+    with lock:
+        if getattr(runner, "_executor_closing", False):
+            raise asyncio.CancelledError
+        runner._session_db_worker_reads = getattr(runner, "_session_db_worker_reads", 0) + 1
+    try:
+        yield
+    finally:
+        with lock:
+            runner._session_db_worker_reads -= 1
+
+
 def _exit_with_failure_verdict(runner) -> bool:
     """True (after logging the reason) when the runner asked for a failure exit."""
     if not runner.should_exit_with_failure:
@@ -329,11 +349,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return 0
 
     def _active_deferred_agent_worker_count(self) -> int:
-        """Executor workers that outlived their gateway turn (e.g. a timed-out hygiene compression)."""
+        """DB readers and deferred workers whose threads can outlive their gateway turn."""
         workers = getattr(self, "_deferred_agent_workers", None)
+        reads = getattr(self, "_session_db_worker_reads", 0)
         if not isinstance(workers, dict):
-            return 0
-        return sum(1 for future in list(workers) if not future.done())
+            return reads
+        return reads + sum(1 for future in list(workers) if not future.done())
 
     def _track_deferred_agent_worker(self, future: asyncio.Future, agent: Any) -> None:
         """Expose an executor worker to drain/interrupt until it really exits."""

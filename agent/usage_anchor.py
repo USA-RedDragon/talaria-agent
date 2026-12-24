@@ -211,15 +211,22 @@ def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[st
 def persisted_anchor_tokens(session_db: Any, session_id: Any, messages: Any, *, persistence: Any = None) -> Optional[int]:
     """Anchored token figure from the session row's persisted anchor, for callers without a live
     agent (gateway hygiene); None when absent, unreadable, or stale against ``messages``."""
+    if not isinstance(messages, list):
+        return None
+    anchor = read_usage_anchor(session_db, session_id, persistence=persistence)
+    return anchored_context_tokens(messages, anchor) if anchor else None
+
+
+def read_usage_anchor(session_db: Any, session_id: Any, *, persistence: Any = None) -> Optional[dict[str, Any]]:
+    """Read just the anchor; fingerprinting and estimation need no live store."""
     from agent.agent_init_session import writer_interface
     store = writer_interface(persistence, session_db)
     getter = (store.sessions.get_model_config_value if store is not None
               else getattr(session_db, "get_session_model_config_value", None))
-    if not session_id or not callable(getter) or not isinstance(messages, list):
+    if not session_id or not callable(getter):
         return None
     try:
-        anchor = _serialize(getter(session_id, USAGE_ANCHOR_MODEL_CONFIG_KEY, None))
+        return _serialize(getter(session_id, USAGE_ANCHOR_MODEL_CONFIG_KEY, None))
     except Exception:
         logger.debug("usage anchor load failed", exc_info=True)
         return None
-    return anchored_context_tokens(messages, anchor) if anchor else None

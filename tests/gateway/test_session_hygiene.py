@@ -91,8 +91,11 @@ async def test_concurrent_hygiene_cold_image_price(monkeypatch, tmp_path):
     entered = asyncio.Event()
     release = threading.Event()
 
+    first_reader = threading.Event()
+
     def hold_first_read():
-        if not entered.is_set():
+        if not first_reader.is_set():
+            first_reader.set()
             loop.call_soon_threadsafe(entered.set)
             assert release.wait(5)
         return read()
@@ -119,6 +122,82 @@ async def test_concurrent_hygiene_cold_image_price(monkeypatch, tmp_path):
         original = await first
     assert original.approx_tokens == other.approx_tokens >= 4100
     assert original.needs_compress and other.needs_compress
+
+
+@pytest.mark.parametrize("phase", [
+    "resolver", "price", "open", "anchor", "estimate", "lookup", "lock", "late_resolver", "late_estimate",
+])
+def test_hygiene_cannot_reopen_shutdown_store(monkeypatch, tmp_path, phase):
+    """Run the real shutdown sweep while a cancelled or not-yet-cancelled worker is held."""
+    from agent import image_token_cost, model_metadata
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionStore
+    from gateway.session_db_recovery import RecoverableHandleCache
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = object.__new__(GatewayRunner)
+    runner._executor_lock = threading.Lock()
+    runner._session_db_handle_cache = RecoverableHandleCache()
+    store = runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    handle = store.persistence
+    wal = tmp_path / "state.db-wal"
+    assert handle is not None and wal.exists()
+    ctx = runner._StopContext(deferred_count=runner._active_deferred_agent_worker_count,
+                              started_at=time.monotonic())
+    runner._lookup_session_id_under_store_lock = lambda *_: "session"
+    target, name = {
+        "resolver": (model_metadata, "get_model_context_length"),
+        "price": (image_token_cost, "learned_image_token_cost"),
+        "open": (store, "_open_persistence_for_active_scope"),
+        "anchor": (type(handle.sessions), "get_model_config_value"),
+        "estimate": (model_metadata, "estimate_messages_tokens_rough"),
+        "lookup": (runner, "_lookup_session_id_under_store_lock"),
+        "lock": (type(handle.coordination), "get_compression_lock_holder"),
+    }[phase.removeprefix("late_")]
+    original = getattr(target, name)
+    owner = threading.get_ident()
+    release = threading.Event()
+    reading = phase in {"open", "anchor", "lookup", "lock"}
+
+    async def cancel_and_close():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+
+        def held(*args, **kwargs):
+            if threading.get_ident() != owner:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, held)
+        hs = SimpleNamespace(model="test", provider=None, base_url=None, api_key=None,
+                             config_context_length=10000, threshold_pct=0.8, hard_msg_limit=1)
+        entry = SimpleNamespace(session_id="session", last_prompt_tokens=0)
+        task = asyncio.create_task(runner._hmwa_hygiene_plan(hs, _make_history(3), entry, "key"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if not phase.startswith("late_"):
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            runner._stop_quiesce_and_close_session_dbs(30.0, ctx)
+            # As for other live DB workers, only an admitted DB read may defer close.
+            assert bool(store._db_handles) == reading
+            assert wal.exists() == reading
+        finally:
+            release.set()
+        if phase.startswith("late_"):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    try:
+        asyncio.run(cancel_and_close())  # joins even a cancelled to_thread's worker
+        assert ctx.deferred_count() == 0
+        assert list(store._db_handles.values()) == ([handle] if reading else [])
+        assert wal.exists() == reading
+    finally:
+        runner._stop_quiesce_and_close_session_dbs(30.0, ctx)
+    assert not store._db_handles and not wal.exists()
 
 
 class HygieneCaptureAdapter(BasePlatformAdapter):

@@ -158,10 +158,13 @@ class GatewayTurnHygieneMixin:
         failure cooldown, in-flight compression)."""
         # Reuse the context lookup's worker. Both the anchor delta and a cold history
         # can wait on provider discovery for every message; neither belongs on the loop.
+        cancelled = threading.Event()
+
         def measure():
             from agent.image_token_cost import image_cost_context, learned_image_token_cost
             from agent.model_metadata import estimate_messages_tokens_rough, get_model_context_length
-            from agent.usage_anchor import persisted_anchor_tokens
+            from agent.usage_anchor import anchored_context_tokens, read_usage_anchor
+            from gateway.run_shutdown import session_db_worker_read
 
             context_length = get_model_context_length(
                 hs.model, base_url=hs.base_url or "", api_key=hs.api_key or "",
@@ -171,14 +174,26 @@ class GatewayTurnHygieneMixin:
             # estimate runs high, which only fires hygiene early. Don't scale it.
             if session_entry.last_prompt_tokens > 0:
                 return context_length, session_entry.last_prompt_tokens, "actual"
-            store = getattr(self, "persistence", None)
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            with session_db_worker_read(self):
+                store = getattr(self, "persistence", None)
+                anchor = read_usage_anchor(store, session_entry.session_id, persistence=store)
+            if cancelled.is_set():
+                raise asyncio.CancelledError
             with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
-                anchored = persisted_anchor_tokens(store, session_entry.session_id, history, persistence=store)
+                anchored = anchored_context_tokens(history, anchor)
                 if anchored is not None:
                     return context_length, anchored, "anchored"
                 return context_length, estimate_messages_tokens_rough(history), "estimated"
 
-        _hyg_context_length, _approx_tokens, _token_source = await asyncio.to_thread(measure)
+        try:
+            _hyg_context_length, _approx_tokens, _token_source = await asyncio.to_thread(measure)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        if getattr(self, "_executor_closing", False):
+            raise asyncio.CancelledError
         _compress_token_threshold = int(_hyg_context_length * hs.threshold_pct)
         _warn_token_threshold = int(_hyg_context_length * 0.95)
         _msg_count = len(history)

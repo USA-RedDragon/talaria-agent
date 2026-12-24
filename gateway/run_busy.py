@@ -485,27 +485,29 @@ class GatewayBusySessionMixin:
             )
             return True
 
-        try:
-            session_id = await asyncio.to_thread(
-                self._lookup_session_id_under_store_lock, session_store, session_key
-            )
-        except (AttributeError, TypeError):
-            return False
-        except Exception:
-            return _assume_active("session", session_key)
-        store = getattr(self, "persistence", None)
-        if not session_id or store is None:
-            return False
-        try:
-            holder = await asyncio.to_thread(store.coordination.get_compression_lock_holder, session_id=str(session_id))
-            # Production returns Optional[str]. Reject non-strings so a MagicMock auto-attr (or any
-            # unexpected truthy) cannot look like a held lock and skip hygiene.
-            # See #96953.
-            return isinstance(holder, str) and bool(holder)
-        except (AttributeError, TypeError):
-            return False
-        except Exception:
-            return _assume_active("lock holder for session", session_id)
+        from gateway.run_shutdown import session_db_worker_read
+
+        @session_db_worker_read(self)
+        def check():
+            try:
+                session_id = self._lookup_session_id_under_store_lock(session_store, session_key)
+            except (AttributeError, TypeError):
+                return False
+            except Exception:
+                return _assume_active("session", session_key)
+            store = getattr(self, "persistence", None)
+            if not session_id or store is None:
+                return False
+            try:
+                holder = store.coordination.get_compression_lock_holder(session_id=str(session_id))
+                # Reject non-string test doubles: a truthy mock is not a held lock (#96953).
+                return isinstance(holder, str) and bool(holder)
+            except (AttributeError, TypeError):
+                return False
+            except Exception:
+                return _assume_active("lock holder for session", session_id)
+
+        return await asyncio.to_thread(check)
 
     @staticmethod
     def _lookup_session_id_under_store_lock(session_store, session_key: str):
