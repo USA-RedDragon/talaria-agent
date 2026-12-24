@@ -1144,11 +1144,62 @@ def mark_running(agent: Any) -> None:
     key = chat_key(agent)
     if not key or by == key:
         return
+    with _LOCK, _locked(_file(key)):
+        flags = _lane_flags(key)
+    if flags is not None and by not in (flags[0] or []) and by not in (flags[1] or []):
+        return
     with _editing(key) as edit:
         data = edit.data
         if by in (data.get("finished") or []) or by in (data.get("handed_off") or []):
             edit.set["finished"] = [f for f in (data.get("finished") or []) if f != by]
             edit.set["handed_off"] = [f for f in (data.get("handed_off") or []) if f != by]
+
+
+_FLAGS: dict[str, tuple] = {}
+
+
+def _lane_flags(key: str) -> Optional[tuple]:
+    """The record's ``finished`` and ``handed_off`` values, read from the record file and its journal without
+    folding the entries; None when unreadable. The caller holds the record's lock."""
+    path = _file(key)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return (None, None)
+    except OSError:
+        return None
+    stamp = ((str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir()), _log_stat(path))
+    with _LOADED_LOCK:
+        hit, memo = _LOADED.get(key), _FLAGS.get(key)
+    if hit is not None and hit.stamp == stamp:
+        return hit.data.get("finished"), hit.data.get("handed_off")
+    if memo is not None and memo[0] == stamp:
+        return memo[1]
+    try:
+        raw = json.loads(path.read_bytes())
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+        return None
+    flags = {"finished": raw.get("finished"), "handed_off": raw.get("handed_off")}
+    token = raw.get("log")
+    try:
+        log = _journal(path).read_bytes() if token else b""
+    except OSError:
+        log = b""
+    for line in log[:log.rfind(b"\n") + 1].splitlines():
+        if b'"set"' not in line:
+            continue
+        try:
+            op = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(op, dict) and op.get("log") == token and isinstance(op.get("set"), dict):
+            flags.update({k: v for k, v in op["set"].items() if k in flags})
+    out = (flags["finished"], flags["handed_off"])
+    with _LOADED_LOCK:
+        _FLAGS[key] = (stamp, out)
+    return out
 
 
 def in_lane(data: dict, e: dict, me: str) -> bool:
