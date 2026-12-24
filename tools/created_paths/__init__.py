@@ -36,18 +36,22 @@ finishes, and a keep that is a day old is asked about again at the next real fin
 
 from __future__ import annotations
 
+import bisect
+import contextlib
+import fcntl
 import functools
 import json
 import logging
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import sys
 import threading
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
@@ -146,10 +150,87 @@ def _freeze(value):
     return value
 
 
+def _journal(path: Path) -> Path:
+    return path.with_name(path.name[:-len(".json")] + ".log")
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_journal(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class _Index:
+    """Lookups over one ledger version that a record extends in place instead of rebuilding."""
+
+    __slots__ = ("index", "covered_by", "pos", "live", "dirs")
+
+    def __init__(self, data: dict):
+        self.index = {e.get("path"): e for e in _all_entries(data)}
+        self.covered_by = _covered_by(data)
+        self.pos = {e.get("path"): i for i, e in enumerate(data["entries"]) if isinstance(e, dict)}
+        self.live = {p: e for e in self.index.values() if isinstance(e, dict) and e.get("exists", True)
+                     and _valid_path(p := e.get("path")) and p == posixpath.normpath(p)}
+        self.dirs: set[str] = set()
+        for p in self.live:
+            self.dirs.update(_ancestors(p))
+
+    def fold_in(self, entries: list, e: dict) -> bool:
+        """Add a new row as ``_compact_entries`` of the whole ledger would place it; False when it cannot tell."""
+        p = e.get("path")
+        if not isinstance(p, str) or p in self.index:
+            return False
+        if not (e.get("exists", True) and _valid_path(p) and p == posixpath.normpath(p)):
+            self.pos[p] = len(entries)
+            entries.append(e)
+            self.index[p] = e
+            return True
+        if p in self.dirs:
+            return False
+        ancestors = _ancestors(p)
+        for q in ancestors:
+            parent = self.live.get(q)
+            if parent is None:
+                continue
+            if _same_scope(parent, e):
+                rp = self.covered_by.get(q, q)
+                i, root = self.pos.get(rp), self.live.get(rp)
+                if i is None or root is None or entries[i] is not root or self.index.get(rp) is not root:
+                    return False
+                covered = list(root.get("covered", ()))
+                at = bisect.bisect_right([len(c["path"]) for c in covered], len(p))
+                covered.insert(at, e)
+                grown = {**root, "covered": covered,
+                         "size": max(int(root.get("size") or 0), int(e.get("size") or 0))}
+                entries[i] = self.live[rp] = self.index[rp] = grown
+                self.covered_by[p] = rp
+                self.live[p] = self.index[p] = e
+                self.dirs.update(ancestors)
+                return True
+            break
+        self.pos[p] = len(entries)
+        entries.append(e)
+        self.live[p] = self.index[p] = e
+        self.dirs.update(ancestors)
+        return True
+
+
 @dataclass
 class _Ledger:
     stamp: Optional[tuple]
     data: dict
+    offset: int = 0
+    ix: Optional[_Index] = field(default=None, repr=False, compare=False)
+
+    def take_index(self) -> _Index:
+        with _LOADED_LOCK:
+            ix, self.ix = self.ix, None
+        return ix if ix is not None else _Index(self.data)
 
     @functools.cached_property
     def listing(self):
@@ -203,6 +284,14 @@ def _ledger(key: str) -> _Ledger:
         return _read_snapshot(key, path, empty)
 
 
+def _log_stat(path: Path) -> tuple:
+    try:
+        st = _journal(path).stat()
+    except OSError:
+        return (None, 0)
+    return (st.st_ino, st.st_size)
+
+
 def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
     try:
         st = path.stat()
@@ -210,18 +299,86 @@ def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
         return _Ledger(None, empty)
     except OSError:
         st = None
-    stamp = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir()) if st is not None else None
-    if stamp is not None:
-        with _LOADED_LOCK:
-            hit = _LOADED.get(key)
-        if hit is not None and hit.stamp == stamp:
-            return hit
-    data = _load_uncached(key, empty)
-    ledger = _Ledger(stamp, data)
-    if stamp is not None and data is not empty:
-        with _LOADED_LOCK:
-            _LOADED[key] = ledger
+    if st is None:
+        return _Ledger(None, _load_uncached(key, empty))
+    base = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir())
+    log = _log_stat(path)
+    with _LOADED_LOCK:
+        hit = _LOADED.get(key)
+    if hit is not None and hit.stamp == (base, log):
+        return hit
+    if (hit is not None and hit.stamp is not None and hit.stamp[0] == base and hit.stamp[1][0] in (log[0], None)
+            and log[1] >= hit.offset):
+        ledger = _replay(key, path, hit.data, hit.take_index, hit.offset, base, log)
+    else:
+        data = _load_uncached(key, empty)
+        if data is empty:
+            return _Ledger(None, empty)
+        ledger = _replay(key, path, data, None, 0, base, log)
+    with _LOADED_LOCK:
+        _LOADED[key] = ledger
     return ledger
+
+
+def _replay(key: str, path: Path, data: dict, take: Optional[Callable[[], _Index]], offset: int, base: tuple,
+            log: tuple) -> _Ledger:
+    """The ledger with the journal lines past ``offset`` that belong to its base applied; a torn last line waits."""
+    token = data.get("log")
+    lines: list[dict] = []
+    try:
+        with open(_journal(path), "rb") as f:
+            f.seek(offset)
+            raw = f.read()
+    except OSError:
+        raw = b""
+    end = raw.rfind(b"\n") + 1
+    for line in raw[:end].splitlines():
+        try:
+            op = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(op, dict) and token and op.get("log") == token:
+            lines.append(op)
+    if not lines:
+        ix = take() if take is not None else None
+        return _Ledger((base, log), data, offset + end, ix)
+    data = {**data, "entries": list(data["entries"])}
+    ix = take() if take is not None else _Index(data)
+    for op in lines:
+        ix = _apply(data, ix, op)
+    return _Ledger((base, log), data, offset + end, ix)
+
+
+def _apply(data: dict, ix: Optional[_Index], op: dict) -> Optional[_Index]:
+    """Apply one journal line to ``data`` (its own entries list), as the full record of today would hold it."""
+    for k, name in (("tree", "tree"), ("names", "names"), ("omitted", "trace_paths_omitted")):
+        if isinstance(op.get(k), dict):
+            data[name] = op[k]
+    put = [e for e in op.get("put") or () if isinstance(e, dict)]
+    if not put:
+        return ix
+    home = data.get("home") or ""
+    roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
+    put = [e for e in put if not _cached_trace(e, roots)]
+    if ix is not None:
+        entries = data["entries"]
+        for n, e in enumerate(put):
+            if not ix.fold_in(entries, e):
+                break
+        else:
+            return ix
+        put = put[n:]
+    index = {e.get("path"): e for e in _all_entries(data)}
+    covered_by = _covered_by(data)
+    for e in put:
+        index[e.get("path")] = e
+    data["entries"] = _compact_entries(list(index.values()), covered_by)
+    return None
+
+
+@functools.lru_cache(maxsize=16)
+def _home_cache_roots(home: str) -> frozenset:
+    return frozenset(cache_roots(home))
 
 
 def _load_uncached(key: str, empty: dict) -> dict:
@@ -240,7 +397,7 @@ def _load_uncached(key: str, empty: dict) -> dict:
     _unpack_covered(data)
     entries, _ = _proven_entries(list(_all_entries(data)))
     home = data.get("home") or ""
-    roots = cache_roots(home) if isinstance(home, str) else set()
+    roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
     entries = [e for e in entries if not _cached_trace(e, roots)]
     for e in entries:
         if isinstance(e.get("decision"), dict) and e["decision"].get("reason") == "the agent finished without deciding":
@@ -363,6 +520,8 @@ def purge_unproven() -> dict:
     counts = {"chats": 0, "changed": 0, "kept": 0, "dropped": 0}
     with _LOCK:
         for f in sorted(store_dir().glob("*.json")) if store_dir().is_dir() else ():
+            if _file(f.stem) == f and _log_stat(f)[1]:
+                compact(f.stem)
             try:
                 raw = json.loads(f.read_text(encoding="utf-8"))
             except Exception:
@@ -468,13 +627,32 @@ def _save(key: str, data: dict) -> None:
 
 
 def _save_compact(key: str, data: dict, entries: list[dict]) -> None:
+    with _locked(_file(key)) as fd:
+        _write_base(key, data, entries, fd)
+
+
+def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> None:
+    """Rewrite the whole record under a new journal id, then empty the journal it now holds."""
     path = _file(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
     compact = [_pack_covered(e) for e in entries]
-    tmp.write_text(json.dumps({**data, "entries": compact}, ensure_ascii=False, separators=(",", ":")),
-                   encoding="utf-8")
+    tmp.write_text(json.dumps({**data, "entries": compact, "log": secrets.token_hex(8)}, ensure_ascii=False,
+                              separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
+    os.ftruncate(fd, 0)
+
+
+_JOURNAL_MIN_BYTES = 64 * 1024
+
+
+def compact(key: str) -> None:
+    """Fold the chat's journal into its record file."""
+    if not key:
+        return
+    with _LOCK, _locked(_file(key)) as fd:
+        ledger = _ledger(key)
+        if ledger.stamp is not None and (ledger.stamp[1][1] or not ledger.data.get("log")):
+            _write_base(key, ledger.data, ledger.data["entries"], fd)
 
 
 def _valid_path(path: Any) -> bool:
@@ -498,10 +676,12 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
     by = creator_id(agent)
     now = time.time()
     added: list[dict] = []
-    with _LOCK:
-        data = _snapshot(key).copy()
-        covered_by = _covered_by(data)
-        index = {e.get("path"): e for e in _all_entries(data)}
+    with _LOCK, _locked(_file(key)) as fd:
+        ledger = _ledger(key)
+        data = ledger.data.copy()
+        ix = ledger.take_index()
+        fresh: dict[str, dict] = {}
+        uncovered: set[str] = set()
         changed = False
         table = _mount_table()
         for item in items:
@@ -512,7 +692,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             if is_pseudo_path(path, table):
                 continue
             gone = isinstance(item, dict) and item.get("gone") is True
-            if gone and path in index:  # made and removed again: a record of the path, live or gone, stands
+            if gone and (path in fresh or path in ix.index):  # made and removed again: a record of it stands
                 continue
             size = item.get("size")
             entry = {
@@ -526,37 +706,54 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 entry["uid"], entry["sudo"] = _trace_uid(item.get("uid")), item.get("sudo") is True
             if gone:
                 entry.update(exists=False, size=0, dir=False, vanished=True, sudo=False)
-                index[path] = entry
+                fresh[path] = entry
                 added.append(entry)
                 continue
-            old = index.get(path)
+            old = fresh[path] if path in fresh else ix.index.get(path)
             if old is not None and old.get("exists", True):
                 updates = {"exact": entry["exact"] or old.get("exact", True),
                            "size": max(int(old.get("size") or 0), entry["size"])}
                 if entry["source"] == "trace":
                     updates.update(source="trace", uid=entry["uid"], sudo=entry["sudo"] or old.get("sudo") is True)
                 if any(old.get(k) != v for k, v in updates.items()):
-                    index[path] = {**old, **updates}
+                    fresh[path] = {**old, **updates}
                     changed = True
-                root = index.get(covered_by.get(path))
+                owner = None if path in uncovered else ix.covered_by.get(path)
+                root = fresh[owner] if owner in fresh else ix.index.get(owner)
                 if root is not None and entry["size"] > int(root.get("size") or 0):
-                    covered_by.pop(path)
+                    uncovered.add(path)
                     changed = True
                 continue
-            index[path] = entry
+            fresh[path] = entry
             added.append(entry)
         if not added and not changed and not trace_paths_omitted:
+            ledger.ix = ix
             return []
+        op: dict[str, Any] = {"log": data.get("log")}
         if by != key and (added or trace_paths_omitted):
-            data["tree"] = {**data["tree"], by: _parent_id(agent) or key}
+            data["tree"] = op["tree"] = {**data["tree"], by: _parent_id(agent) or key}
             name = task_name(agent)
             if name:
-                data["names"] = {**data["names"], by: name}
+                data["names"] = op["names"] = {**data["names"], by: name}
         if trace_paths_omitted:
             omitted = data.get("trace_paths_omitted", {})
-            data["trace_paths_omitted"] = {**omitted, by: omitted.get(by, 0) + trace_paths_omitted}
-        _save_compact(key, data, _compact_entries(list(index.values()), covered_by))
-    return [index[e["path"]] for e in added]
+            data["trace_paths_omitted"] = op["omitted"] = {**omitted, by: omitted.get(by, 0) + trace_paths_omitted}
+        stamp = ledger.stamp
+        log_size = stamp[1][1] if stamp is not None else 0
+        if changed or stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
+            index = {**ix.index, **fresh}
+            covered_by = {k: v for k, v in ix.covered_by.items() if k not in uncovered}
+            _write_base(key, data, _compact_entries(list(index.values()), covered_by), fd)
+        else:
+            op["put"] = list(fresh.values())
+            line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            os.write(fd, line if log_size == ledger.offset else b"\n" + line)
+            st = os.fstat(fd)
+            data["entries"] = list(data["entries"])
+            published = _apply(data, ix, op)
+            with _LOADED_LOCK:
+                _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
+    return [fresh[e["path"]] for e in added]
 
 
 def _trace_uid(uid: Any) -> int:
@@ -846,15 +1043,46 @@ def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> 
         return False
 
 
-def _cached_trace(entry: dict, roots: set[str]) -> bool:
+def _cached_trace(entry: dict, roots: frozenset) -> bool:
     path = entry.get("path")
-    return entry.get("source") == "trace" and isinstance(path, str) and any(_within(path, root) for root in roots)
+    return entry.get("source") == "trace" and isinstance(path, str) and bool(roots) and _inside_any(path, roots)
+
+
+@functools.lru_cache(maxsize=256)
+def _prefixes(roots: frozenset) -> frozenset:
+    return frozenset(r.rstrip("/") + "/" for r in roots)
+
+
+def _inside_any(path: str, roots: frozenset) -> bool:
+    """``any(_within(path, root) for root in roots)``, by the path's own prefixes."""
+    if path in roots:
+        return True
+    prefixes = _prefixes(roots)
+    i = path.find("/")
+    while i >= 0:
+        if path[:i + 1] in prefixes:
+            return True
+        i = path.find("/", i + 1)
+    return False
+
+
+@functools.lru_cache(maxsize=8192)
+def _command_roots(command: str, home: str) -> frozenset:
+    return frozenset(command_cache_roots(command, home))
 
 
 def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
     me = creator_id(agent)
-    candidates = [e for e in _all_entries(data) if in_lane(data, e, me) and e.get("source") == "trace"
-                  and e.get("exists", True) and _valid_path(e.get("path"))]
+    lanes: dict[str, bool] = {}
+
+    def mine(e: dict) -> bool:
+        by = str(e.get("by") or "")
+        if by not in lanes:
+            lanes[by] = in_lane(data, e, me)
+        return lanes[by]
+
+    candidates = [e for e in _all_entries(data) if e.get("source") == "trace" and e.get("exists", True)
+                  and mine(e) and _valid_path(e.get("path"))]
     if not candidates:
         return data
     run = run if run is not None else agent_run(agent)
@@ -869,10 +1097,12 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
     home = posixpath.normpath(home)
     cwd = env.pop("PWD", "")
     roots = cache_roots(home, env, cwd)
-    dirs = (_cache_probe_dir(e) for e in candidates if not _cached_trace(e, roots))
+    frozen = frozenset(roots)
+    dirs = (_cache_probe_dir(e) for e in candidates if not _cached_trace(e, frozen))
     roots.update(discover_caches(run, dirs, home, roots, set()))
+    frozen = frozenset(roots)
     retired = {(e["path"], e.get("time")) for e in candidates
-               if _cached_trace(e, roots) or _cached_trace(e, command_cache_roots(e.get("command") or "", home))}
+               if _cached_trace(e, frozen) or _cached_trace(e, _command_roots(e.get("command") or "", home))}
     if not retired:
         return data
     def without_retired(record: dict) -> list[dict]:

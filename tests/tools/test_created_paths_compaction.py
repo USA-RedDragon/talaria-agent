@@ -116,6 +116,7 @@ def test_compacted_directory_delete_removes_only_individually_tracked_paths(tmp_
     items = [{"path": str(tracked)}, {"path": str(folder), "dir": True}]
     for item in reversed(items) if parent_first else items:
         cp.record(agent(), [item], "write_file")
+    cp.compact(CHAT)
     stored = json.loads(cp._file(CHAT).read_text())["entries"]
     assert [e["path"] for e in stored] == [str(folder)]
     assert stored[0]["exact"] is False

@@ -156,13 +156,13 @@ def test_record_copies_only_changed_rows(monkeypatch, tmp_path):
     old = cp._snapshot("chat")
     agent = SimpleNamespace(session_id="chat", _subagent_id="child", _delegate_goal="build")
     writes = []
-    save = cp._save_compact
+    save = cp._write_base
 
-    def capture(key, data, entries):
+    def capture(key, data, entries, fd):
         writes.append(entries)
-        save(key, data, entries)
+        save(key, data, entries, fd)
 
-    monkeypatch.setattr(cp, "_save_compact", capture)
+    monkeypatch.setattr(cp, "_write_base", capture)
     cp.record(agent, [{"path": f"{tmp_path}/lane-1", "size": 9}, {"path": f"{tmp_path}/new"}],
               "write_file", trace_paths_omitted=1)
     assert writes[0][0] is old["entries"][0]
