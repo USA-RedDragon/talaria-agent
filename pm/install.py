@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import threading
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,7 +90,7 @@ def _heal_exec_bit(binary: Path, *, heal: bool = True) -> bool:
 def _installed_location(package: Package, lockfile: Lockfile, target: str, *,
                         verify: bool = False, allow_outdated: bool = False,
                         roots: tuple[Path, ...] | None = None, heal: bool = True,
-                        root_facts: dict[Path, Facts] | None = None):
+                        root_facts: Mapping[Path, Facts] | None = None):
     """Prefer the current pin. An explicit read may retain a prior PM install. ``heal=False``
     keeps the lookup read-only (scripts/tool_store_pins.py asks it about a store it must not touch).
     ``root_facts`` maps each root to its already-read facts, for a caller looking up many packages."""
@@ -670,11 +671,57 @@ def ensure(
     return Runner(name, env_for(name, base_env=base_env))
 
 
-def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
+class _PathLookup(Mapping[Path, Facts]):
+    """Read-only PM inputs shared by the PATH passes of one terminal command.
+
+    Look up a root's facts lazily, in the same order as the original lookup.
+    Do not reuse across commands or cache installed-location/binary checks.
+    """
+
+    def __init__(self):
+        self._lockfile: Lockfile | None = None
+        self._target: str | None = None
+        self._roots: tuple[Path, ...] = ()
+        self._root_facts: dict[Path, Facts] = {}
+
+    @property
+    def lockfile(self) -> Lockfile:
+        if self._lockfile is None:
+            self._lockfile = _lockfile()
+        return self._lockfile
+
+    @property
+    def target(self) -> str:
+        if self._target is None:
+            self._target = current_target()
+        return self._target
+
+    @property
+    def roots(self) -> tuple[Path, ...]:
+        if not self._roots:
+            self._roots = tuple(dict.fromkeys((paths.store_root(), paths.writable_store_root())))
+        return self._roots
+
+    def __getitem__(self, root: Path) -> Facts:
+        if root not in self.roots:
+            raise KeyError(root)
+        if root not in self._root_facts:
+            self._root_facts[root] = Facts(root / "facts.json")
+        return self._root_facts[root]
+
+    def __iter__(self):
+        return iter(self.roots)
+
+    def __len__(self):
+        return len(self.roots)
+
+
+def env_for(*names: str, base_env: Optional[dict] = None,
+            _lookup: _PathLookup | None = None) -> dict[str, str]:
     """Composed env of already-installed packages only. Never installs,
     never raises on missing packages — they contribute nothing."""
-    lockfile = _lockfile()
-    target = current_target()
+    lockfile = _lockfile() if _lookup is None else _lookup.lockfile
+    target = current_target() if _lookup is None else _lookup.target
     known = []
     for name in names:
         try:
@@ -689,7 +736,8 @@ def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
     for package in walk(known):
         if package.internal:
             continue
-        location = _installed_location(package, lockfile, target)
+        location = (_installed_location(package, lockfile, target) if _lookup is None else
+                    _installed_location(package, lockfile, target, roots=_lookup.roots, root_facts=_lookup))
         if location:
             facts, store = location
             diffs.append(facts.env_for(package.name, store.root))
@@ -1139,7 +1187,7 @@ def _dependents_first(names: list[str]) -> list[str]:
     return order
 
 
-def _store_path_dirs() -> list[str]:
+def _store_path_dirs(_lookup: _PathLookup | None = None) -> list[str]:
     """Composed PATH dirs of all installed (non-internal, on_path) store
     packages, each package ahead of its dependencies (``_dependents_first``),
     deduped. Includes optional packages that are
@@ -1148,14 +1196,17 @@ def _store_path_dirs() -> list[str]:
     not fully installed contributes nothing: store npm over a missing store
     node would run the user's node, a partial toolchain. Never installs."""
 
-    lockfile = _lockfile()
-    target = current_target()
     # Resolved once per call, not once per package: each resolution walks the install stamp and
     # payload manifest from disk and re-reads facts.json, and every terminal command composes this
     # PATH (~11 ms -> <1 ms).
-    primary = paths.store_root()
-    roots = tuple(dict.fromkeys((primary, paths.writable_store_root())))
-    root_facts = {root: _facts() if root == primary else Facts(root / "facts.json") for root in roots}
+    if _lookup is None:
+        lockfile, target = _lockfile(), current_target()
+        primary = paths.store_root()
+        roots = tuple(dict.fromkeys((primary, paths.writable_store_root())))
+        root_facts = {root: _facts() if root == primary else Facts(root / "facts.json") for root in roots}
+    else:
+        lockfile, target, roots = _lookup.lockfile, _lookup.target, _lookup.roots
+        root_facts = {root: _lookup[root] for root in roots}
     locations: dict[str, object] = {}
 
     def located(package):

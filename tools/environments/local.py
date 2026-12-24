@@ -16,6 +16,10 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pm.install import _PathLookup
 
 from hermes_constants import get_process_hermes_home
 from tools.environments.base import BaseEnvironment, _SHELL_ENV_NAME_RE
@@ -685,14 +689,14 @@ def _prepend_missing_path_entries(existing_path: str, dirs: list[str]) -> str:
     return os.pathsep.join([*missing, *entries]) if missing else existing_path
 
 
-def _user_tools_first(existing_path: str) -> str:
+def _user_tools_first(existing_path: str, *, lookup: "_PathLookup | None" = None) -> str:
     """*existing_path* with the user's tools before Hermes's (``pm.user_facing``) and, on
     Windows, Git Bash's dirs first. They go first even when already listed: they are store
     dirs that now sit behind the user's entries, and a non-login ``bash -c`` needs its
     coreutils ahead of System32's lookalikes."""
     from pm.user_facing import user_facing_path
 
-    path = user_facing_path(existing_path)
+    path = user_facing_path(existing_path) if lookup is None else user_facing_path(existing_path, _lookup=lookup)
     bash_dirs = _git_bash_bin_dirs()
     keys = {os.path.normcase(d) for d in bash_dirs}
     rest = [p for p in path.split(os.pathsep) if p and os.path.normcase(p) not in keys]
@@ -777,7 +781,7 @@ def _prepend_hermes_bin_dir(existing_path: str) -> str:
     return _prepend_missing_path_entries(existing_path, [bin_dir] if bin_dir else [])
 
 
-def _managed_runtime_path_entries() -> list[str]:
+def _managed_runtime_path_entries(lookup: "_PathLookup | None" = None) -> list[str]:
     """Return existing Hermes-managed runtime dirs for the terminal subshell PATH.
 
     The terminal tool spawns a subshell whose PATH is the agent process's PATH
@@ -799,7 +803,7 @@ def _managed_runtime_path_entries() -> list[str]:
         import pm
         from hermes_constants import get_hermes_home
 
-        env = pm.env_for("npm", base_env={"PATH": ""})
+        env = pm.env_for("npm", base_env={"PATH": ""}, _lookup=lookup)
         managed = [Path(d) for d in env.get("PATH", "").split(os.pathsep) if d]
         candidates = [*managed, get_hermes_home() / "bin"]
         return [str(d) for d in candidates if d.is_dir()]
@@ -822,7 +826,7 @@ def _user_local_bin_entries() -> list[str]:
         return []
 
 
-def _append_missing_sane_path_entries(existing_path: str) -> str:
+def _append_missing_sane_path_entries(existing_path: str, *, lookup: "_PathLookup | None" = None) -> str:
     """Normalised POSIX PATH with missing sane entries appended: empty entries
     dropped (shells read them as cwd), duplicates collapsed (first wins), then
     missing ``_SANE_PATH`` / managed-runtime / ``~/.local/bin`` dirs appended so
@@ -832,7 +836,8 @@ def _append_missing_sane_path_entries(existing_path: str) -> str:
         return existing_path
     # dict preserves first-occurrence order; empty entries dropped.
     ordered = dict.fromkeys(entry for entry in existing_path.split(":") if entry)
-    ordered.update(dict.fromkeys([*_SANE_PATH.split(":"), *_managed_runtime_path_entries(),
+    managed = _managed_runtime_path_entries() if lookup is None else _managed_runtime_path_entries(lookup)
+    ordered.update(dict.fromkeys([*_SANE_PATH.split(":"), *managed,
                                   *_user_local_bin_entries()]))
     return ":".join(ordered)
 
@@ -892,7 +897,7 @@ def _make_run_env(env: dict) -> dict:
     run_env = _scrubbed_env(
         [(dict(toolchain_environ(base) | env), True)],
         frozenset(),
-        lambda p: _user_tools_first(_append_missing_sane_path_entries(p)),
+        _terminal_run_path,
     )
     # While this profile's Bot Desktop is running, its DISPLAY/XAUTHORITY/DBUS ride along so GUI
     # apps the agent launches from the terminal open on the Bot Screen the user is watching, not
@@ -910,6 +915,16 @@ def _make_run_env(env: dict) -> dict:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
     return run_env
+
+
+def _terminal_run_path(path: str) -> str:
+    # Windows' user-facing PATH may publish writable copies while composing it.
+    if _IS_WINDOWS:
+        return _user_tools_first(path)
+    from pm.install import _PathLookup
+
+    lookup = _PathLookup()
+    return _user_tools_first(_append_missing_sane_path_entries(path, lookup=lookup), lookup=lookup)
 
 
 # --- Hermes venv / repo-root detection (module-level, computed once) ---

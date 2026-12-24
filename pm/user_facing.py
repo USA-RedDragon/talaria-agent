@@ -18,6 +18,10 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pm.install import _PathLookup
 
 LOG = logging.getLogger(__name__)
 
@@ -128,13 +132,14 @@ def _python_stub_dir(directory: str) -> bool:
         return True
 
 
-def _python_dirs() -> list[str]:
+def _python_dirs(lookup: _PathLookup | None = None) -> list[str]:
     from pm.install import env_for
 
-    return [d for d in env_for("python", base_env={"PATH": ""}).get("PATH", "").split(os.pathsep) if d]
+    env = env_for("python", base_env={"PATH": ""}, _lookup=lookup)
+    return [d for d in env.get("PATH", "").split(os.pathsep) if d]
 
 
-def user_facing_path(path: str) -> str:
+def user_facing_path(path: str, *, _lookup: _PathLookup | None = None) -> str:
     """*path* with Hermes's store tool dirs (their writable copies, see :func:`copies`) moved
     behind the user's own entries.
 
@@ -143,13 +148,14 @@ def user_facing_path(path: str) -> str:
     """
     from pm.install import _store_path_dirs
 
-    store = _store_path_dirs()
+    store = _store_path_dirs() if _lookup is None else _store_path_dirs(_lookup)
     if not store:
         return path
     ours = copies(store)
     keys = {os.path.normcase(d) for d in (*store, *ours)}
     kept = [p for p in path.split(os.pathsep) if p and os.path.normcase(p) not in keys]
-    python = {os.path.normcase(d) for d in copies(_python_dirs())}
+    python_dirs = _python_dirs() if _lookup is None else _python_dirs(_lookup)
+    python = {os.path.normcase(d) for d in copies(python_dirs)}
     cut = next((i for i, p in enumerate(kept) if _python_stub_dir(p)), len(kept))
     early = [d for d in ours if os.path.normcase(d) in python]
     late = [d for d in ours if os.path.normcase(d) not in python]
