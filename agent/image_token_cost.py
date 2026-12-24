@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,7 @@ _EMA_ALPHA = 0.5
 _image_cost_var: ContextVar[Optional[int]] = ContextVar("hermes_image_token_cost", default=None)
 _LEARNED: dict[str, int] = {}
 _LOADED = False
+_PUBLISH_LOCK = threading.Lock()
 # Routed profiles (multiplexed gateway) keep their own table, loaded from THEIR cache file: the
 # module slot above is the launch profile's and would otherwise be persisted into every home.
 _LEARNED_BY_HOME: dict[str, dict[str, int]] = {}
@@ -59,13 +61,18 @@ def _table() -> dict[str, int]:
 
     if get_hermes_home_override() is None:
         if not _LOADED:
-            _LOADED = True
-            _LEARNED.update(_read_cache())
+            # Race cold disk reads, not publication: never expose an empty table
+            # mid-load or overwrite a calibration made since another reader won.
+            loaded = _read_cache()
+            with _PUBLISH_LOCK:
+                if not _LOADED:
+                    _LEARNED.update(loaded)
+                    _LOADED = True
         return _LEARNED
     home_key = hermes_home_key()
     table = _LEARNED_BY_HOME.get(home_key)
     if table is None:
-        table = _LEARNED_BY_HOME[home_key] = _read_cache()
+        table = _LEARNED_BY_HOME.setdefault(home_key, _read_cache())
     return table
 
 

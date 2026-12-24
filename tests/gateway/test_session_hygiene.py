@@ -75,6 +75,52 @@ async def test_hygiene_estimate_does_not_block_owner_loop(monkeypatch, anchored)
     assert not plan.needs_compress
 
 
+@pytest.mark.asyncio
+async def test_concurrent_hygiene_cold_image_price(monkeypatch, tmp_path):
+    """A stalled first cache read must not expose the default price to another turn."""
+    from agent import image_token_cost as costs
+    from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
+
+    cache = tmp_path / "image_token_costs.json"
+    cache.write_text('{"vision@vision.invalid": 4100}', encoding="utf-8")
+    monkeypatch.setattr(costs, "_cache_path", lambda: cache)
+    monkeypatch.setattr(costs, "_LEARNED", {})
+    monkeypatch.setattr(costs, "_LOADED", False)
+    read = costs._read_cache
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+
+    def hold_first_read():
+        if not entered.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        return read()
+
+    monkeypatch.setattr(costs, "_read_cache", hold_first_read)
+    runner = GatewayTurnHygieneMixin()
+    runner._session_has_compression_in_flight = AsyncMock(return_value=False)
+    hs = SimpleNamespace(model="vision", provider=None, base_url="https://vision.invalid/v1", api_key=None,
+                         config_context_length=3000, threshold_pct=0.8, hard_msg_limit=5000)
+    history = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]}]
+
+    def plan(sid):
+        entry = SimpleNamespace(session_id=sid, last_prompt_tokens=0)
+        return runner._hmwa_hygiene_plan(hs, history, entry, sid)
+
+    first = asyncio.create_task(plan("first"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        other = await asyncio.wait_for(plan("other"), 2)
+    finally:
+        release.set()
+        original = await first
+    assert original.approx_tokens == other.approx_tokens >= 4100
+    assert original.needs_compress and other.needs_compress
+
+
 class HygieneCaptureAdapter(BasePlatformAdapter):
     def __init__(self):
         super().__init__(PlatformConfig(enabled=True, token="fake-token"), Platform.TELEGRAM)
