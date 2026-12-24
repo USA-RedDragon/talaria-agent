@@ -185,12 +185,17 @@ class _Index:
         rp = self.covered_by.get(p, p)
         return rp if rp in self.pos else None
 
-    def replace(self, entries: list, rows: dict, drops: set) -> bool:
-        """Swap changed rows (path -> row) and drop rows (path, time), recompacting only the roots they touch,
-        as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
+    def replace(self, entries: list, rows: dict, drops: set, added: tuple = ()) -> bool:
+        """Swap changed rows (path -> row), drop rows (path, time) and append new rows, recompacting only the roots
+        they touch, as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
         touched: set[str] = set()
-        for p in (*rows, *(p for p, _ in drops)):
-            if not isinstance(p, str) or p not in self.index:
+        new = [e.get("path") for e in added]
+        if len(set(new)) != len(new) or any(not isinstance(p, str) or p in self.index or p in rows for p in new):
+            return False
+        for p in (*rows, *(p for p, _ in drops), *new):
+            if not isinstance(p, str):
+                return False
+            if p not in self.index and p not in new:
                 return False
             for q in (p, *_ancestors(p)):
                 rp = self.root_of(q) if q in self.index else None
@@ -216,6 +221,9 @@ class _Index:
                 if p in self.covered_by:
                     covered_by[p] = self.covered_by[p]
                 group.append(rows.get(p, e))
+        for e in added:
+            origin[e["path"]] = None
+            group.append(e)
         out = _compact_entries(group, covered_by)
         placed: dict[str, list] = {}
         for e in out:
@@ -228,10 +236,10 @@ class _Index:
                 self.covered_by.pop(p, None)
                 self.live.pop(p, None)
         chosen = set(slots)
-        shifted = any(len(placed.get(entries[i]["path"], ())) != 1 for i in slots)
+        shifted = bool(added) or any(len(placed.get(entries[i]["path"], ())) != 1 for i in slots)
         if shifted:
             entries[:] = [r for i, e in enumerate(entries)
-                          for r in (placed.get(e["path"], ()) if i in chosen else (e,))]
+                          for r in (placed.get(e["path"], ()) if i in chosen else (e,))] + placed.get(None, [])
             self.pos = {e.get("path"): i for i, e in enumerate(entries) if isinstance(e, dict)}
         else:
             for i in slots:
@@ -251,15 +259,17 @@ class _Index:
     def fold_in(self, entries: list, e: dict) -> bool:
         """Add a new row as ``_compact_entries`` of the whole ledger would place it; False when it cannot tell."""
         p = e.get("path")
-        if not isinstance(p, str) or p in self.index:
+        if not isinstance(p, str):
             return False
+        if p in self.index:
+            return not self.index[p].get("exists", True) and self.replace(entries, {p: e}, set())
         if not (e.get("exists", True) and _valid_path(p) and p == posixpath.normpath(p)):
             self.pos[p] = len(entries)
             entries.append(e)
             self.index[p] = e
             return True
         if p in self.dirs:
-            return False
+            return self.replace(entries, {}, set(), (e,))
         ancestors = _ancestors(p)
         for q in ancestors:
             parent = self.live.get(q)
@@ -299,6 +309,11 @@ class _Ledger:
         with _LOADED_LOCK:
             ix, self.ix = self.ix, None
         return ix if ix is not None else _Index(self.data)
+
+    @functools.cached_property
+    def live_roots(self) -> tuple[frozenset, frozenset, list]:
+        paths = [p for e in self.data["entries"] if _valid_path(p := e.get("path")) and e.get("exists", True)]
+        return frozenset(paths), frozenset(p.rstrip("/") for p in paths), sorted(paths)
 
     @functools.cached_property
     def listing(self):
@@ -903,12 +918,25 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             data["trace_paths_omitted"] = op["omitted"] = {**omitted, by: omitted.get(by, 0) + trace_paths_omitted}
         stamp = ledger.stamp
         log_size = stamp[1][1] if stamp is not None else 0
-        if changed or stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
-            index = {**ix.index, **fresh}
+        rescoped = uncovered and any(fresh[p].get(k) != ix.index[p].get(k) for p in fresh if p in ix.index
+                                     for k in ("exact", "uid", "sudo"))
+        if rescoped or stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
+            index = {e.get("path"): e for e in _all_entries(data)}
+            index.update(fresh)
             covered_by = {k: v for k, v in ix.covered_by.items() if k not in uncovered}
             _write_base(key, data, _compact_entries(list(index.values()), covered_by), fd)
         else:
-            op["put"] = list(fresh.values())
+            rows = {p: e for p, e in fresh.items() if ix.index.get(p, {}).get("exists", False)}
+            for p in uncovered:
+                owner = ix.covered_by[p]
+                root = rows.get(owner) or ix.index[owner]
+                child = fresh.get(p) or ix.index[p]
+                rows[owner] = {**root, "size": max(int(root.get("size") or 0), int(child.get("size") or 0))}
+            if rows:
+                op["rows"] = [{k: v for k, v in e.items() if k != "covered"} for e in rows.values()]
+            put = [e for p, e in fresh.items() if p not in rows]
+            if put:
+                op["put"] = put
             line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             os.write(fd, line if log_size == ledger.offset else b"\n" + line)
             st = os.fstat(fd)
@@ -1570,16 +1598,25 @@ def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, h
     return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
 
 
+def _below(keys: list[str], p: str) -> tuple[int, ...]:
+    """Positions in sorted ``keys`` of the paths ``_within`` ``p``."""
+    prefix = p.rstrip("/") + "/"
+    inside = range(bisect.bisect_left(keys, prefix), bisect.bisect_left(keys, prefix[:-1] + "0"))
+    if prefix == p:
+        return tuple(inside)
+    return (*range(bisect.bisect_left(keys, p), bisect.bisect_right(keys, p)), *inside)
+
+
 def _other_chat_paths(key: str, paths: set[str]) -> set[str]:
     foreign = set()
     for other in chats():
         if other == key:
             continue
-        for entry in load(other)["entries"]:
-            path = entry.get("path")
-            if not _valid_path(path) or not entry.get("exists", True):
-                continue
-            foreign.update(p for p in paths if _within(path, p) or _within(p, path))
+        exact, stripped, keys = _ledger(other).live_roots
+        for p in paths - foreign:
+            if (p in exact or any(p[i] == "/" and p[:i] in stripped for i in range(len(p)))
+                    or _below(keys, p)):
+                foreign.add(p)
     return foreign
 
 
@@ -1643,6 +1680,9 @@ def delete(agent: Any, paths: list[str]) -> dict:
         gone = {e.get("path"): e for e in _all_entries(data) if isinstance(e, dict) and e.get("exists", True) is False
                 and in_lane(data, e, me)}
         owned: Optional[dict] = None
+        pairs = sorted(((str(o.get("path")), o) for o in index.values()), key=lambda pair: pair[0])
+        held_keys = [k for k, _ in pairs]
+        held_rows = [o for _, o in pairs]
         planned, bulk = _bulk_plan(wanted, index, data, me, home)
         outside_chat = _other_chat_paths(key, bulk) if bulk else set()
         device_denial = _bulk_device_check(key) if bulk else None
@@ -1694,8 +1734,8 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 why = "it is, or holds, the home folder"
             else:
                 above = [index[q] for q in _ancestors(p) if q in index]
-                held = any(o is not e and o.get("exists", True) and _within(str(o.get("path")), p)
-                           and not in_lane(data, o, me) for o in index.values())
+                held = any(o is not e and o.get("exists", True) and not in_lane(data, o, me)
+                           for o in map(held_rows.__getitem__, _below(held_keys, p)))
                 if held or p in outside_chat:
                     why = "it overlaps a tracked path outside your lane"
                 else:
