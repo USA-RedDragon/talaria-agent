@@ -204,6 +204,102 @@ def test_reused_worker_drops_late_tid_signals_before_registering(monkeypatch, fa
         interrupt.set_interrupt(False, first.ident)
 
 
+@pytest.mark.parametrize("signal", ["yield", "interrupt", "clear"])
+@pytest.mark.parametrize("next_id", ["other", "same"])
+def test_late_signal_cannot_cross_worker_registrations(monkeypatch, fake_agent, signal, next_id):
+    """Pause after selection, immediately before the bit write. Even the call ID can repeat."""
+    from agent import interrupt_control as control
+    from tools import interrupt
+
+    fake_agent._executing_tools = True
+    fake_agent._tool_worker_call_ids = {}
+    selected, resume = threading.Event(), threading.Event()
+    send = control.InterruptControlMixin.request_tool_yield
+    name = "_request_yield" if signal == "yield" else "_set_interrupt"
+    deliver = getattr(control, name)
+    results = []
+
+    def delayed(*args, **kwargs):
+        selected.set()
+        assert resume.wait(5)
+        return deliver(*args, **kwargs)
+
+    def aim():
+        if signal == "yield":
+            results.append(send(fake_agent, "same"))
+        else:
+            results.append(control._ic_signal_tool_workers(fake_agent, signal == "interrupt"))
+
+    sender = threading.Thread(target=aim, daemon=True)
+
+    def dispatch(agent, **kwargs):
+        worker = threading.current_thread()
+        if not selected.is_set():
+            sender.start()
+            assert selected.wait(5)
+            return worker
+        if signal == "clear":
+            interrupt.set_interrupt(True, reason="current")
+        resume.set()
+        sender.join(5)
+        assert not sender.is_alive()
+        assert not interrupt.consume_yield(worker.ident)
+        assert interrupt.is_interrupted() == (signal == "clear")
+        assert interrupt.get_interrupt_reason() == ("current" if signal == "clear" else None)
+        return worker
+
+    monkeypatch.setattr(control, name, delayed)
+    monkeypatch.setattr(tool_executor, "_run_agent_tool_execution_middleware", dispatch)
+    try:
+        first = _run_call(fake_agent, "same", None)
+        assert _run_call(fake_agent, next_id, None) is first
+        assert results == ([0] if signal == "yield" else [None])
+    finally:
+        resume.set()
+        sender.join(5)
+
+
+def test_saved_deadline_target_expires_even_when_the_call_id_repeats(fake_agent):
+    from tools import interrupt
+
+    with tool_executor._registered_tool_worker(fake_agent, "same") as prior:
+        saved = [prior]  # e.g. a prepared terminal slot's tids
+    with tool_executor._registered_tool_worker(fake_agent, "same") as current:
+        tool_executor._interrupt_worker_tids(fake_agent, saved)
+        assert not interrupt.is_interrupted()
+        tool_executor._interrupt_worker_tids(fake_agent, [current], reason="current")
+        assert interrupt.get_interrupt_reason() == "current"
+    assert not interrupt.is_interrupted()
+
+
+def test_current_yield_excludes_child_without_nesting_tracker_locks(fake_agent):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from agent.interrupt_control import InterruptControlMixin
+    from tools import interrupt
+
+    fake_agent._executing_tools = True
+    fake_agent._tool_worker_call_ids = {}
+    fake_agent._active_children_lock = threading.Lock()
+
+    @contextmanager
+    def child_lock():
+        assert not fake_agent._tool_worker_threads_lock.locked()
+        yield
+
+    send = InterruptControlMixin.request_tool_yield
+    with tool_executor._registered_tool_worker(fake_agent, "same") as tid:
+        fake_agent._active_children = [SimpleNamespace(
+            _execution_thread_id=threading.get_ident(), _tool_worker_threads=set(),
+            _tool_worker_threads_lock=child_lock(),
+        )]
+        assert send(fake_agent, "same") == 0
+        assert not interrupt.consume_yield(tid)
+        fake_agent._active_children.clear()
+        assert send(fake_agent, "same") == 1
+        assert interrupt.consume_yield(tid)
+
+
 def test_tool_daemon_exits_with_its_caller(monkeypatch, fake_agent):
     workers = []
     monkeypatch.setattr(tool_executor, "_run_agent_tool_execution_middleware",

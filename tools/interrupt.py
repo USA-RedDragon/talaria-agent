@@ -34,11 +34,28 @@ acting_for_tid: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 )
 
 
+class ToolWorkerId(int):
+    """One registration, not the lifetime of the OS thread or a model call ID.
+
+    Keep numeric tid equality for child exclusion and tool-side polling. Fanout
+    snapshots and deadline lists keep the actual object, whose lifetime is
+    checked under the same lock as the bit write, never by tid equality.
+    """
+
+    _retired = False
+
+    def retire(self) -> None:
+        with _lock:
+            self._retired = True
+
+
 def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | None = None) -> None:
     """Set or clear the interrupt for *thread_id* (default: current thread); ``reason`` is
     an optional user-safe cause. Clearing also drops a pending yield request."""
     tid = thread_id if thread_id is not None else threading.current_thread().ident
     with _lock:
+        if isinstance(tid, ToolWorkerId) and tid._retired:
+            return
         (_interrupted_threads.add if active else _interrupted_threads.discard)(tid)
         if active and reason:
             _interrupt_reasons[tid] = reason
@@ -71,13 +88,17 @@ def is_thread_interrupted(thread_id: int | None) -> bool:
         return thread_id in _interrupted_threads
 
 
-def request_yield(thread_id: int) -> None:
+def request_yield(thread_id: int) -> bool:
     """Ask the tool running on *thread_id* to yield: a foreground terminal command hands
     its live process to the background registry and returns at once, so a user's mid-turn
     message (``redirect()`` during tool execution) is delivered instead of parked behind it.
-    The command itself is never killed; that is what ``set_interrupt`` is for."""
+    The command itself is never killed; that is what ``set_interrupt`` is for.
+    Return False if the selected registration has already finished."""
     with _lock:
+        if isinstance(thread_id, ToolWorkerId) and thread_id._retired:
+            return False
         _yield_threads.add(thread_id)
+        return True
 
 
 def consume_yield(thread_id: int | None) -> bool:

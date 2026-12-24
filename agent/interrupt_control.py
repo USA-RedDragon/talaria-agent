@@ -507,10 +507,10 @@ class InterruptControlMixin:
         # A yield is aimed at this agent's own tools. A subagent that runs on one of these threads (it
         # shares the thread, so its process wait would take the request) is not released by its parent's
         # message; it is steered explicitly instead.
-        worker_tids = [tid for tid in worker_tids if tid not in _ic_child_tids(self)]
-        for tid in worker_tids:
-            _request_yield(tid)
-        return len(worker_tids)
+        if not worker_tids:
+            return 0
+        children = _ic_child_tids(self)
+        return sum(_request_yield(tid) for tid in worker_tids if tid not in children)
 
     def redirect(self, text: str) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that

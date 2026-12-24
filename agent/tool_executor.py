@@ -54,6 +54,7 @@ from agent.tool_dispatch_helpers import (
     _context_pruned_argument_paths, _plan_tool_batch_segments, make_tool_result_message,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
+from tools.interrupt import ToolWorkerId
 from tools.terminal_tool_lifecycle import get_active_env
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
@@ -574,10 +575,8 @@ class _ConcurrentToolAuthorizationGate:
 
 @contextlib.contextmanager
 def _registered_tool_worker(agent, call_id: str | None = None):
-    """Track this worker tid for interrupt fan-out (``AIAgent.interrupt()``) and, with ``call_id``,
-    for a yield aimed at that tool call (``AIAgent.request_tool_yield``); on ANY exit (incl.
-    BaseException) discard it and clear its interrupt bit so a recycled tid starts clean."""
-    tid = threading.current_thread().ident
+    """Publish a revocable interrupt/yield target; only this worker owns the final unscoped clear."""
+    tid = ToolWorkerId(threading.get_ident())
     call_ids = getattr(agent, "_tool_worker_call_ids", None)
     call_ids = call_ids if isinstance(call_ids, dict) else None
     with agent._tool_worker_threads_lock:
@@ -587,12 +586,13 @@ def _registered_tool_worker(agent, call_id: str | None = None):
     try:
         yield tid
     finally:
+        tid.retire()
         with agent._tool_worker_threads_lock:
             agent._tool_worker_threads.discard(tid)
             if call_ids is not None:
                 call_ids.pop(tid, None)
         with contextlib.suppress(Exception):
-            _ra()._set_interrupt(False, tid)
+            _ra()._set_interrupt(False, int(tid))
 
 
 _NO_REASON = object()
