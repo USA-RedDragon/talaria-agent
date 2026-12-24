@@ -56,6 +56,7 @@ from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, command_cache_roots, discover_caches, shell_batches,
 )
 from tools.created_paths.command_text import command_candidates, resolve, split_words
+from tools.created_paths.local_append import Run, env_run as env_run, plain_append_home
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +75,6 @@ _PSEUDO_TYPES = frozenset({
     "rpc_pipefs", "nsfs", "overlay-proc", "fuse.portal", "fuse.gvfsd-fuse"})
 _RAM_TYPES = frozenset({"tmpfs", "ramfs"})
 _PROTECTED = frozenset({"/", "/home", "/root", "/tmp", "/var", "/usr", "/etc", "/opt", "/srv", "/mnt", "/media"})
-
-Run = Callable[[str], tuple[int, str]]
 
 
 # --- identity ---------------------------------------------------------------------------------------------
@@ -1464,13 +1463,6 @@ def file_ops_run(file_ops: Any) -> Run:
     return run
 
 
-def env_run(env: Any, cwd: Optional[str] = None) -> Run:
-    def run(script: str) -> tuple[int, str]:
-        res = env.execute(script, cwd=cwd or "", timeout=60)
-        return int(res.get("returncode", 1) or 0), str(res.get("output", "") or "")
-    return run
-
-
 def agent_run(agent: Any) -> Optional[Run]:
     try:
         from tools.file_tools import _get_file_ops
@@ -1536,21 +1528,23 @@ class CommandProbe:
     def before(self) -> None:
         if not self.active:
             return
-        script = "printf 'H\\t%s\\n' \"$HOME\"; "
-        if self.cands["volumes"]:
-            script += ("for v in " + " ".join(_q(v) for v in self.cands["volumes"]) + "; do "
-                       "docker volume inspect -- \"$v\" >/dev/null 2>&1 || printf 'V\\t%s\\n' \"$v\"; done; ")
-        script += "echo DONE"
-        try:
-            _code, out = self.run(script)
-        except Exception:
-            self.active = False
-            return
-        for line in out.splitlines():
-            if line.startswith("H\t"):
-                self.home = line[2:].strip()
-            elif line.startswith("V\t"):
-                self.volumes.append(line[2:].strip())
+        self.home = plain_append_home(self.run, self.command, self.cands)
+        if not self.home:
+            script = "printf 'H\\t%s\\n' \"$HOME\"; "
+            if self.cands["volumes"]:
+                script += ("for v in " + " ".join(_q(v) for v in self.cands["volumes"]) + "; do "
+                           "docker volume inspect -- \"$v\" >/dev/null 2>&1 || printf 'V\\t%s\\n' \"$v\"; done; ")
+            script += "echo DONE"
+            try:
+                _code, out = self.run(script)
+            except Exception:
+                self.active = False
+                return
+            for line in out.splitlines():
+                if line.startswith("H\t"):
+                    self.home = line[2:].strip()
+                elif line.startswith("V\t"):
+                    self.volumes.append(line[2:].strip())
         parents = {self._full(k, p) for k, p in self.cands["parents"]}
         paths = [self._full(k, p) for k, p in self.cands["paths"]]
         paths = [p for p in paths if p and watched(p, self.home, self.bound)]
