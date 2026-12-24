@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -227,10 +228,53 @@ def _marker_root(cwd: Path) -> Optional[Path]:
     except Exception:
         temp_root = None
     skip = (_home(), temp_root)
+    key = (current, skip)
+    hit = _MARKER_MEMO.get(key)
+    if hit is not None and all(_dir_sig(d) == sig for d, sig in hit[1]):
+        return hit[0]
+    signed: list[tuple[Path, tuple]] = []
+    found = None
+    settled = time.time_ns() - _SETTLED_NS
     for parent in (current, *current.parents)[:7]:
-        if parent not in skip and any((parent / marker).exists() for marker in _PROJECT_MARKERS):
-            return parent
-    return None
+        if parent in skip:
+            continue
+        sig = _dir_sig(parent)
+        if sig is None or sig[1] > settled:
+            signed = None
+        elif signed is not None:
+            signed.append((parent, sig))
+        for marker in _PROJECT_MARKERS:
+            path = parent / marker
+            if path.exists():
+                found = parent
+                if path.is_symlink():
+                    signed = None
+                break
+            if signed is not None and os.path.lexists(path):
+                signed = None
+        if found is not None:
+            break
+    if signed is not None:
+        if len(_MARKER_MEMO) >= _MARKER_MEMO_MAX:
+            _MARKER_MEMO.clear()
+        _MARKER_MEMO[key] = (found, tuple(signed))
+    else:
+        _MARKER_MEMO.pop(key, None)
+    return found
+
+
+_MARKER_MEMO: dict[tuple, tuple] = {}
+_MARKER_MEMO_MAX = 256
+_SETTLED_NS = 2_000_000_000
+
+
+def _dir_sig(path: Path) -> Optional[tuple]:
+    """What a name added to or removed from the directory changes; None when it cannot be read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_dev)
 
 
 def _has_code_files(root: Path) -> bool:
