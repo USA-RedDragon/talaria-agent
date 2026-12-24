@@ -18,8 +18,8 @@ from dataclasses import asdict, dataclass
 from gateway.session_contract import SessionHandle, SessionRef
 from persistence.core.errors import AuthorityRefusal
 
-# Sessions per worker-thread read; each batch is one await, so the loop serves other work between them.
-LISTING_BATCH = 256
+# Keep a few hundred mounts in one worker read; larger registries still yield between bounded batches.
+LISTING_BATCH = 512
 
 _SKIPPED_REASONS = frozenset({'permission_denied', 'profile_mismatch', 'not_found'})
 
@@ -116,3 +116,46 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
             entries.append(LiveEntry(sid, live, handle, row, masked,
                                      closed_idle_unviewed(live, state, row['target_ended_at'])))
     return entries
+
+
+def _page_rows(authority, entries, picker):
+    """Worker: project the chosen entries without touching the loop's session registry."""
+    from gateway.session_picker_fields import live_picker_page
+    sessions = []
+    for entry in entries:
+        row = entry.row
+        sessions.append({'session_id': entry.session_id, 'id': entry.session_id, 'title': row.get('title') or '',
+                         'source': row.get('source'), 'started_at': row.get('started_at'),
+                         'message_count': row.get('message_count', 0), 'model': row.get('model'),
+                         'archived': bool(row.get('archived')), 'hidden': bool(row.get('hidden'))})
+    if picker:
+        sessions = live_picker_page(authority, sessions, len(sessions), picker=True)
+    for session, entry in zip(sessions, entries):
+        # A subagent's approval waits on the session even when its own turn is idle.
+        session['running'] = entry.handle.execution_state == 'running' or entry.live.controls.has_background()
+    return sessions
+
+
+async def live_page(authority, entries, limit, workspace, picker, audience):
+    """Cut an unfiltered page before taking locks; otherwise filter before applying the limit."""
+    from gateway.session_picker_fields import live_picker_page
+    filtered = workspace is not None or audience is not None
+    entries.sort(key=lambda entry: entry.row.get('started_at') or 0, reverse=True)
+    while not authority.retiring and not authority.retired:
+        entries = [e for e in entries if authority.sessions.get(e.session_id) is e.live]
+        candidates = entries if filtered else entries[:limit]
+        page = await asyncio.to_thread(_page_rows, authority, candidates, picker and not filtered)
+        if authority.retiring or authority.retired:
+            break
+        if any(authority.sessions.get(e.session_id) is not e.live for e in candidates):
+            continue  # refill the page from the original authorized entries, never a replacement
+        if filtered:
+            # Recheck ownership and cancellation after potentially blocking control locks,
+            # before passing any ids to a plugin or resolving workspace membership.
+            page = await asyncio.to_thread(live_picker_page, authority, page, limit, workspace, picker, audience)
+            if authority.retiring or authority.retired:
+                break
+            if any(authority.sessions.get(e.session_id) is not e.live for e in candidates):
+                continue
+        return page
+    return []

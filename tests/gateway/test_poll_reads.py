@@ -4,8 +4,11 @@ import threading
 import pytest
 
 from tests.fixtures.legacy_seed import append_message
+from tests.gateway import test_authority_listing_loop_turns as listing_fixture
 from tests.gateway.test_session_list_deep_limit import _native
 from tests.gateway.test_session_list_scale import _statements
+
+listing_owner = listing_fixture.owner
 
 
 def test_banner_only_probes_toolsets_that_can_appear(monkeypatch):
@@ -107,6 +110,102 @@ def _worker_submissions(monkeypatch):
 
     monkeypatch.setattr(loop, 'run_in_executor', counted)
     return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listing_owner', [313], indirect=True)
+async def test_live_page_reads_only_its_controls_in_the_picker_worker(listing_owner, monkeypatch):
+    from gateway.session_pending_controls import PendingControls
+    from tests.fixtures.storage_holder import raw_holder
+
+    newest, waiting = listing_owner.sids[:2]
+    raw_holder(listing_owner.db)._execute_write(lambda conn: conn.execute(
+        'UPDATE sessions SET started_at = 9e9 WHERE id IN (?,?)', (newest, waiting)))
+    checked = []
+    loop = threading.get_ident()
+
+    def background(controls):
+        assert threading.get_ident() != loop
+        checked.append(controls)
+        return controls is listing_owner.authority.sessions[waiting].controls
+
+    monkeypatch.setattr(PendingControls, 'has_background', background)
+    calls = _worker_submissions(monkeypatch)
+    for picker in (False, True):
+        calls.clear()
+        checked.clear()
+        rows = await listing_owner.listing('session.list', limit=2, picker=picker)
+        assert [(row['id'], row['running']) for row in rows] == [(newest, False), (waiting, True)]
+        assert len(calls) == 2  # one fact read for a few hundred mounts, then the page
+        assert checked == [listing_owner.authority.sessions[sid].controls for sid in (newest, waiting)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listing_owner', [2], indirect=True)
+async def test_cancelled_status_read_never_submits_the_audience_to_a_hook(listing_owner, monkeypatch):
+    from gateway import session_listing
+    from gateway.session_pending_controls import PendingControls
+
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    calls = []
+    offload = asyncio.to_thread
+
+    def blocked(controls):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return False
+
+    async def track(fn, *args, **kwargs):
+        def worker():
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                if release.is_set():
+                    loop.call_soon_threadsafe(finished.set)
+        return await offload(worker)
+
+    monkeypatch.setattr(PendingControls, 'has_background', blocked)
+    monkeypatch.setattr(session_listing, 'visible_to', lambda audience, ids: calls.append(ids) or set(ids))
+    monkeypatch.setattr(asyncio, 'to_thread', track)
+    task = asyncio.create_task(listing_owner.listing('session.list', audience='viewer'))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), 3)
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listing_owner', [2], indirect=True)
+async def test_live_page_refills_a_replaced_slot_after_the_picker_read(listing_owner, monkeypatch):
+    from copy import copy
+    from gateway import session_picker_fields
+    from tests.fixtures.storage_holder import raw_holder
+
+    first, second = listing_owner.sids[:2]
+    raw_holder(listing_owner.db)._execute_write(lambda conn: conn.execute(
+        'UPDATE sessions SET started_at = 9e9 WHERE id IN (?,?)', (first, second)))
+    loop = asyncio.get_running_loop()
+    picker = session_picker_fields.live_picker_page
+    sessions = listing_owner.authority.sessions
+    original = sessions[first]
+
+    def replace(*args, **kwargs):
+        page = picker(*args, **kwargs)
+        if page[0]['id'] == first:
+            loop.call_soon_threadsafe(sessions.__setitem__, first, copy(original))
+        return page
+
+    monkeypatch.setattr(session_picker_fields, 'live_picker_page', replace)
+    rows = await listing_owner.listing('session.list', limit=1, picker=True)
+    assert sessions[first] is not original
+    assert [row['id'] for row in rows] == [second]
 
 
 @pytest.mark.asyncio
