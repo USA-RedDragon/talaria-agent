@@ -114,6 +114,8 @@ def _steer_parts(agent) -> list:
 
 def _set_steer_parts(agent, parts: list) -> None:
     agent._pending_steer_parts = [_part(p) for p in parts]
+    if not agent._pending_steer_parts:
+        agent._steer_yield_owed = False
     agent._pending_steer = "\n".join(p[1] for p in agent._pending_steer_parts) or None
 
 
@@ -480,11 +482,23 @@ class InterruptControlMixin:
             info["submission_id"] = submission_id
         with _ic_lock(self, "_pending_steer_lock"):
             _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned, authorship, info)])
+            if yield_tools:
+                self._steer_yield_owed = True
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
         self._turn_user_intervened = True
-        if yield_tools:
-            self.request_tool_yield()
+        if yield_tools and self.request_tool_yield():
+            with _ic_lock(self, "_pending_steer_lock"):
+                self._steer_yield_owed = False
         return True
+
+    def _take_owed_steer_yield(self) -> bool:
+        """True once for a steer that asked its tool to yield before any worker was there to ask."""
+        if not vars(self).get("_steer_yield_owed"):
+            return False
+        with _ic_lock(self, "_pending_steer_lock"):
+            owed = bool(vars(self).get("_steer_yield_owed")) and bool(_steer_parts(self))
+            self._steer_yield_owed = False
+        return owed
 
     def request_tool_yield(self, tool_call_id: Optional[str] = None) -> int:
         """Ask the running tool workers to yield: a foreground terminal command hands its live

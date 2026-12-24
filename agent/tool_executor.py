@@ -579,10 +579,18 @@ def _registered_tool_worker(agent, call_id: str | None = None):
     tid = ToolWorkerId(threading.get_ident())
     call_ids = getattr(agent, "_tool_worker_call_ids", None)
     call_ids = call_ids if isinstance(call_ids, dict) else None
+    from tools.interrupt import consume_yield, request_yield
+
     with agent._tool_worker_threads_lock:
+        nested = tid in agent._tool_worker_threads
         agent._tool_worker_threads.add(tid)
         if call_ids is not None and call_id:
             call_ids[tid] = call_id
+    if not nested:
+        consume_yield(tid)
+    take_owed = getattr(agent, "_take_owed_steer_yield", None)
+    if callable(take_owed) and take_owed():
+        request_yield(tid)
     try:
         yield tid
     finally:
