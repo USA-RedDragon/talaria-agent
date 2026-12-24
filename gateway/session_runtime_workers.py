@@ -123,13 +123,14 @@ def offload_reader(fn):
     return asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn)
 
 
-class _ViewerCheck:
+class _PublicationCheck:
     """One reservation at most per projection, after two late WAL races.
 
     The worker never waits on the loop while holding a holder mutex. Only the
     original unchanged() check can authorize publication, never a notification.
     """
-    def __init__(self, authority, proof):
+    def __init__(self, authority, proof, reserve):
+        self.reserve = reserve
         self.authority = authority
         self.proof = proof
         self.attempts = 0
@@ -146,7 +147,7 @@ class _ViewerCheck:
 
     async def refresh(self):
         self.attempts += 1
-        if self.attempts <= 2:
+        if not self.reserve or self.attempts <= 2:
             return await joined_task(offload_reader(self.proof.refresh))
         if self.attempts > 3 or self.proof.reserve is None:
             return False  # reprepare after generation backoff
@@ -190,9 +191,13 @@ async def resume_check(authority, cleanup, repo, sid, token):
     leases = ExitStack()
     cleanup.callback(lambda: track_mutation(authority, joined_task(offload_reader(leases.close))))
     proof = await joined_task(offload_reader(lambda: leases.enter_context(repo.resume_check(session_id=sid, token=token))))
+    return publication_check(authority, cleanup, proof, reserve=True)
+
+
+def publication_check(authority, cleanup, proof, *, reserve):
     if proof is None:
         return None
-    check = _ViewerCheck(authority, proof)
+    check = _PublicationCheck(authority, proof, reserve)
     cleanup.callback(check.release)
     return check
 

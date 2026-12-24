@@ -83,6 +83,163 @@ async def test_claim_rechecks_only_its_token_after_unrelated_late_commits(tmp_pa
         assert len(checks) == 1
         assert snapshots == [ref.session_id]
 
+@pytest.mark.asyncio
+async def test_claim_progress_with_a_write_after_every_scoped_read(tmp_path, monkeypatch):
+    """Eight late writes used to cost eight trips through the executor and owner loop."""
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+    from tests.fixtures.storage_holder import raw_holder
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, other):
+        store = authority.persistence
+        repo = store.admissions
+        live = authority.sessions[ref.session_id]
+        head, _ = repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                             session_id=ref.session_id, request_id='head', payload={'text': 'mine'})
+        check, rows = repo.publication_check, repo._publication_rows
+        owner = threading.get_ident()
+        versions, verdicts, tokens = [], [], []
+
+        def raced(holder, conn, sid):
+            proof = rows(holder, conn, sid)
+            if not tokens or len(versions) == 8:
+                return proof
+            assert threading.get_ident() != owner
+            assert proof == tokens[0]
+            before = conn.execute('PRAGMA data_version').fetchone()[0]
+            with closing(sqlite3.connect(raw_holder(store).db_path, timeout=0)) as writer:
+                try:
+                    changed = writer.execute('UPDATE sessions SET title=? WHERE id=?', (str(len(versions)), other))
+                    assert changed.rowcount == 1
+                    writer.commit()
+                except sqlite3.OperationalError as exc:
+                    assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    return proof
+            after = conn.execute('PRAGMA data_version').fetchone()[0]
+            assert before != after and rows(holder, conn, sid) == proof
+            versions.append((before, after))
+            return proof
+
+        @contextmanager
+        def observe(**kwargs):
+            tokens.append(kwargs['token'])
+            with check(**kwargs) as proof:
+                assert proof is not None
+
+                def unchanged():
+                    assert threading.get_ident() == owner
+                    verdicts.append(proof.unchanged())
+                    return verdicts[-1]
+
+                yield replace(proof, unchanged=unchanged)
+
+        monkeypatch.setattr(repo, '_publication_rows', raced)
+        monkeypatch.setattr(repo, 'publication_check', observe)
+        cursor = live.event_stream.watermark()
+        claimed, _ = await authority._claim_next(ref, live)
+        assert claimed['admission_id'] == head.admission_id
+        events = live.event_stream.since(*cursor)['events']
+        assert [e['type'] for e in events] == ['message.start', 'session.info']
+        assert [r['admission_id'] for r in events[-1]['payload']['pending']] == [head.admission_id]
+        assert len(tokens) == 1
+        assert verdicts == [False] * len(versions) + [True]
+        assert 0 < len(versions) <= 3, (versions, verdicts)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('race', ['enqueue', 'settle', 'cancel'])
+async def test_claim_rechecks_after_reserved_read(tmp_path, monkeypatch, race):
+    from dataclasses import replace
+    from persistence.core.errors import AuthorityRefusal
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, ref, _, _, other):
+        store = authority.persistence
+        repo, live = store.admissions, authority.sessions[ref.session_id]
+        check = repo.publication_check
+        entered = asyncio.Event()
+        release, closed = threading.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        writes = []
+
+        def admit(key):
+            row, _ = repo.admit(epoch=authority.epoch, principal_id=connection.actor.subject,
+                                session_id=ref.session_id, request_id=key, payload={'text': key})
+            return row.admission_id
+
+        def churn():
+            writes.append(1)
+            assert len(writes) <= 3
+            store.sessions.update_system_prompt(other, str(len(writes)))
+
+        @contextmanager
+        def contended(**kwargs):
+            with check(**kwargs) as proof:
+                if writes:
+                    yield proof
+                    return
+                assert proof is not None
+                churn()
+
+                def refresh():
+                    ok = proof.refresh()
+                    churn()
+                    return ok
+
+                def reserve(offer, released):
+                    def pause(reader):
+                        def held():
+                            assert reader()
+                            loop.call_soon_threadsafe(entered.set)
+                            assert release.wait(5)
+                            return True
+                        offer(held)
+                    proof.reserve(pause, released)
+
+                yield replace(proof, refresh=refresh, reserve=reserve)
+            closed.set()
+
+        head = admit('head')
+        monkeypatch.setattr(repo, 'publication_check', contended)
+        cursor = live.event_stream.watermark()
+        work = asyncio.create_task(authority._claim_next(ref, live))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            started = await asyncio.to_thread(repo.get, admission_id=head)
+            assert started.status == 'started'
+            # Keep the reader paused past expiry: a competing commit must both
+            # complete and invalidate the successful reserved read.
+            if race == 'enqueue':
+                tail = await asyncio.to_thread(admit, 'tail')
+            elif race == 'settle':
+                await asyncio.to_thread(repo.settle, epoch=authority.epoch, admission_id=head,
+                                        generation=started.generation, outcome='completed')
+            else:
+                work.cancel()
+            await heartbeat_during(work)
+            assert not closed.is_set() and not live.event_stream.since(*cursor)['events']
+        finally:
+            release.set()
+        if race == 'enqueue':
+            claimed, _ = await work
+            assert claimed['admission_id'] == head
+            events = live.event_stream.since(*cursor)['events']
+            assert [e['type'] for e in events] == ['message.start', 'session.info']
+            assert [r['admission_id'] for r in events[-1]['payload']['pending']] == [head, tail]
+        else:
+            if race == 'settle':
+                with pytest.raises(AuthorityRefusal, match='stale_generation'):
+                    await work
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+            assert not live.event_stream.since(*cursor)['events'] and live.claiming is None
+            current = repo.get(admission_id=head)
+            if race == 'settle':
+                assert current.status == 'terminal' and current.outcome == 'completed'
+            else:
+                assert current.status == 'queued' and current.generation is None and live.returned_claims == 1
+        assert await asyncio.to_thread(closed.wait, 3)
+
 
 @pytest.mark.asyncio
 async def test_write_after_worker_revalidation_is_seen_before_publication(tmp_path, monkeypatch):

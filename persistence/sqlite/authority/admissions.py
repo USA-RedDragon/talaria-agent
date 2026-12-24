@@ -282,7 +282,7 @@ class SQLiteAdmissionRepository:
         return self._leased_check(session_id, token, self._publication_rows, length_limit=65536)
 
     @staticmethod
-    def _reserve_viewer(holder, refresh, offer, released):
+    def _reserve_publication(holder, refresh, offer, released):
         """Buy one short handoff under WAL churn without lending the writer
         or its mutex to the event loop. The reservation never mutates state.
         The original reader still validates every byte and fences publication,
@@ -366,7 +366,7 @@ class SQLiteAdmissionRepository:
             try:
                 conn.execute('PRAGMA busy_timeout=0')
                 from functools import partial
-                reserve = partial(self._reserve_viewer, holder, refresh) if length_limit is None else None
+                reserve = partial(self._reserve_publication, holder, refresh)
                 yield PublicationCheck(unchanged, refresh, reserve) if refresh() else None
             finally:
                 active = False

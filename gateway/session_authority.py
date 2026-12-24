@@ -623,11 +623,14 @@ class SessionAuthority:
                                 authorship=admission_authorship(row))
 
     @contextlib.asynccontextmanager
-    async def _prepared_pending(self, ref, live, *, read_extra=None, join_io=False, viewer=None, publication=False):
+    async def _prepared_pending(self, ref, live, *, read_extra=None, viewer=None, publication=None):
         from gateway.session_authorities import require_serving
         from gateway.session_history_mount import is_history_mount
-        from gateway.session_runtime_workers import generation_retry, joined_task, resume_check, shared_read, track_mutation
+        from gateway.session_runtime_workers import (
+            generation_retry, joined_task, publication_check, resume_check, shared_read, track_mutation,
+        )
         sid, store = ref.session_id, authority_persistence(self)
+        claim = publication == 'claim'
         publication = (publication and callable(getattr(store.admissions, 'publication_token', None))
                        and callable(getattr(store.admissions, 'publication_check', None)))
 
@@ -691,7 +694,7 @@ class SessionAuthority:
                             leases = contextlib.ExitStack()
                             cleanup.callback(release, leases)
                         read = offload(prepare, before[3], leases)
-                        prepared = await joined_task(read) if join_io or publication else await read
+                        prepared = await joined_task(read) if claim or publication else await read
                 except KeyError:
                     if self.sessions.get(sid) is not live:
                         break
@@ -701,7 +704,12 @@ class SessionAuthority:
                 generation, projection, extra, check, view_token = prepared
                 if view_token is not None:
                     check = await resume_check(self, cleanup, store.admissions, sid, view_token)
-                on_wait = check.release if view_token is not None and check is not None else None
+                elif check is not None:
+                    # A durable claim cannot start until it is stamped. Give it the
+                    # same bounded WAL handoff as a viewer; ordinary notifications
+                    # keep refreshing without reserving the writer.
+                    check = publication_check(self, cleanup, check, reserve=claim)
+                on_wait = check.release if check is not None else None
                 while self.sessions.get(sid) is live:
                     async with async_locked(stream.lock, on_wait=on_wait):
                         if self.sessions.get(sid) is not live:
@@ -726,17 +734,14 @@ class SessionAuthority:
                     # but never the stream lock, across the scoped worker check. Join
                     # even on cancellation before releasing the reader. Re-fence both
                     # the live stamp and the version on every return to the loop.
-                    if view_token is not None:
-                        if not await check.refresh():
-                            break
-                    elif not await joined_task(offload(check.refresh)):
+                    if not await check.refresh():
                         break
         yield False, None
 
     async def publish_pending(self, ref):
         live = self.sessions.get(ref.session_id)
         if live is not None:
-            async with self._prepared_pending(ref, live, publication=True) as (current, _):
+            async with self._prepared_pending(ref, live, publication='pending') as (current, _):
                 if current:
                     self._publish_pending(ref)
 
@@ -1733,7 +1738,7 @@ class SessionAuthority:
             if not claimed:
                 return claimed
             async with self._prepared_pending(ref, live, read_extra=store.runtime.current_epoch,
-                                              join_io=True, publication=True) as (current, epoch):
+                                              publication='claim') as (current, epoch):
                 if not current or self._session_row(ref.session_id) is None:
                     raise AuthorityRefusal('not_found')
                 self._require_admission_open()
