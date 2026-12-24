@@ -300,15 +300,49 @@ def _resolve_carried_row_ids(
     return list(dict.fromkeys(resolved))
 
 
-def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: dict[str, Any]) -> list[int]:
-    """Active row ids whose stored role and content equal *message*. Empty when it was never persisted."""
+def _held_text_key(message: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """Only the held text passes through the loader lens; compare it to the raw stored value."""
     content = message.get("content")
     if not isinstance(content, str):
-        return []
+        return None
     stored = _encode_content(_loaded_view_content(message.get("role", "unknown"), content))
+    return message.get("role"), stored
+
+
+def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: dict[str, Any]) -> list[int]:
+    """Active row ids whose stored role and content equal *message*. Empty when it was never persisted."""
+    key = _held_text_key(message)
+    if key is None:
+        return []
     return [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND role = ? AND content = ?",
-        (session_id, message.get("role"), stored)).fetchall()]
+        (session_id, *key)).fetchall()]
+
+
+def _coverage_text_matches(
+    holder: StoreHolder, conn, session_id: str, held: list[dict[str, Any]],
+) -> list[list[int]]:
+    """Resolve a reload without row ids in one live-row walk under the commit's BEGIN IMMEDIATE.
+
+    There is no content index: querying once per dict holds the shared writer for a quadratic
+    number of reads. Index only requested keys, not the session's potentially large tool results.
+    Two matches suffice to prove ambiguity. Include post-watermark rows just like the single probe:
+    a later duplicate must still disqualify the proof.
+    """
+    if len(held) == 1:  # Let SQLite filter a single probe without returning every payload to Python.
+        return [_matching_active_ids(holder, conn, session_id, held[0])]
+    wanted: dict[tuple[str, str], list[int]] = {}
+    matches = []
+    for message in held:
+        key = _held_text_key(message) if isinstance(message, dict) else None
+        matches.append(wanted.setdefault(key, []) if key is not None else [])
+    if wanted:
+        for row in conn.execute(
+                "SELECT id, role, content FROM messages WHERE session_id = ? AND active = 1", (session_id,)):
+            ids = wanted.get((row["role"], row["content"]))
+            if ids is not None and len(ids) < 2:
+                ids.append(int(row["id"]))
+    return matches
 
 
 def _matching_retired_ids(
@@ -424,7 +458,9 @@ def _proved_coverage(
 
     proved = [int(row_id) for row_id in covered_ids if isinstance(row_id, int) and row_id > 0]
     merged_away: set[int] = set()
-    for message in unresolved_held or ():
+    held = unresolved_held or []
+    text_matches = None
+    for index, message in enumerate(held):
         if not isinstance(message, dict):
             continue
         if message.get(RETIRED_ROW):
@@ -447,7 +483,9 @@ def _proved_coverage(
         run = _merged_user_run(holder, conn, session_id, message, watermark)
         if message.get(MERGED_DURABLE_ROWS) and not run:
             return None
-        matches = [] if run else _matching_active_ids(holder, conn, session_id, message)
+        if not run and text_matches is None:
+            text_matches = _coverage_text_matches(holder, conn, session_id, held)
+        matches = [] if run else text_matches[index]
         if len(matches) > 1 or (
                 message.get(_DB_PERSISTED_MARKER) and len(matches) != 1 and not run):
             return None
