@@ -5,6 +5,8 @@ import os
 import subprocess
 from types import SimpleNamespace
 
+import random
+
 import pytest
 
 import tools.created_paths as cp
@@ -168,3 +170,78 @@ def test_delete_checks_held_paths_without_scanning_the_ledger_per_path(store, mo
     assert sorted(out["deleted"]) == sorted(mine)
     assert out["refused"] == {str(held): "it overlaps a tracked path outside your lane"}
     assert len(calls) < 5000
+
+
+def _old_decided(data, agent, paths):
+    me = cp.creator_id(agent)
+    wanted = {cp.posixpath.normpath(p) for p in paths}
+    directories = {p for p in wanted if cp._valid_path(p)}
+    done, matched = [], set()
+    for e in cp._all_entries(data):
+        if not (isinstance(e.get("path"), str) and e.get("exists", True)):
+            continue
+        path = e["path"]
+        matches = directories.intersection(cp._ancestors(path)) if cp.posixpath.isabs(path) else set()
+        if path in wanted:
+            matches.add(path)
+        if matches and cp.in_lane(data, e, me):
+            matched.update(matches)
+            done.append(path)
+    return {"ok": bool(done), "decided": done, "unknown": sorted(wanted - matched)}
+
+
+class _CountingDict(dict):
+    scans = 0
+
+    def __iter__(self):
+        _CountingDict.scans += 1
+        return super().__iter__()
+
+
+def test_decide_on_a_large_ledger_finds_rows_through_the_index(store, monkeypatch):
+    home = store / "home"
+    _seed(home)
+    for i in (98, 99):
+        cp.decide(_agent("sa-1"), [f"{home}/lane-{i}"], "keep", "the work product")
+    calls = []
+    ancestors = cp._ancestors
+    monkeypatch.setattr(cp, "_ancestors", lambda p: calls.append(1) or ancestors(p))
+    agent = _agent("sa-1")
+    for i in range(6):
+        paths = [f"{home}/lane-{i}", f"{home}/proj-{i}", f"{home}/proj-{i}/src/main.py", f"{home}/nope-{i}"]
+        expected = _old_decided(cp._snapshot(CHAT), agent, paths)
+        ix = cp._ledger(CHAT).ix
+        if ix is not None:
+            ix.pos = _CountingDict(ix.pos)
+        _CountingDict.scans = 0
+        calls.clear()
+        assert cp.decide(agent, paths, "keep", "the work product") == expected
+        assert len(calls) < 500 and _CountingDict.scans == 0, (len(calls), _CountingDict.scans)
+    rows = {e["path"]: e for e in cp._all_entries(cp.load(CHAT))}
+    assert rows[f"{home}/lane-1/inner"]["decision"]["action"] == "keep"
+    assert "decision" not in rows[f"{home}/lane-0"]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_decide_matches_a_full_scan(store, monkeypatch, seed):
+    rng = random.Random(seed)
+    home = "/home/u"
+    subs = {"sa-1": "chat", "sa-2": "sa-1", "sa-3": "chat"}
+    agents = {"chat": _agent(CHAT), **{s: SimpleNamespace(session_id=CHAT, _subagent_id=s, _delegate_goal=s,
+                                                         _parent_subagent_id="" if p == "chat" else p)
+                                       for s, p in subs.items()}}
+    names = [f"{home}/w{a}" + "".join(f"/d{b}" for b in range(rng.randrange(4))) for a in range(10)]
+    names = sorted(set(names + [f"{p}/f{i}" for p in names[:6] for i in range(3)]))
+    odd = [f"{home}/w1//x", f"{home}/w2/", f"{home}/w3/./y", "relative/z", f"{home}/w1x"]
+    for step in range(40):
+        who = rng.choice(list(agents))
+        some = rng.sample(names + odd, rng.randrange(1, 5))
+        if rng.random() < .5:
+            cp.record(agents[who], [{"path": p, "dir": rng.random() < .6, "size": rng.randrange(9)}
+                                    for p in some if p.startswith("/")], "write_file")
+            continue
+        if rng.random() < .3:
+            cp._LOADED.clear()
+        expected = _old_decided(cp._snapshot(CHAT), agents[who], some)
+        action = rng.choice(["keep", "hand_over"])
+        assert cp.decide(agents[who], some, action, "the work product") == expected, step

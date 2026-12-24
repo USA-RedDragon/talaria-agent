@@ -168,10 +168,12 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("clear", "covered_by", "dirs", "index", "live", "pos")
+    __slots__ = ("clear", "covered_by", "dirs", "index", "live", "pos", "sorted", "unique")
 
     def __init__(self, data: dict):
         self.index = {e.get("path"): e for e in _all_entries(data)}
+        self.unique = len(self.index) == sum(1 for _ in _all_entries(data))
+        self.sorted: Optional[list] = None
         self.covered_by = _covered_by(data)
         self.pos = {e.get("path"): i for i, e in enumerate(data["entries"]) if isinstance(e, dict)}
         self.live = {p: e for e in self.index.values() if isinstance(e, dict) and e.get("exists", True)
@@ -180,6 +182,27 @@ class _Index:
         for p in self.live:
             self.dirs.update(_ancestors(p))
         self.clear: dict = {}
+
+    def under(self, p: str) -> list:
+        """Every held absolute path that starts with ``p`` followed by a slash, in sorted order."""
+        if self.sorted is None:
+            self.sorted = sorted(q for q in self.index if isinstance(q, str) and q.startswith("/"))
+        prefix = p.rstrip("/") + "/"
+        lo = bisect.bisect_left(self.sorted, prefix)
+        hi = bisect.bisect_left(self.sorted, prefix[:-1] + "0", lo)
+        return self.sorted[lo:hi]
+
+    def _sort_add(self, p: Any) -> None:
+        if self.sorted is not None and isinstance(p, str) and p.startswith("/"):
+            i = bisect.bisect_left(self.sorted, p)
+            if i == len(self.sorted) or self.sorted[i] != p:
+                self.sorted.insert(i, p)
+
+    def _sort_drop(self, p: Any) -> None:
+        if self.sorted is not None and isinstance(p, str) and p.startswith("/"):
+            i = bisect.bisect_left(self.sorted, p)
+            if i < len(self.sorted) and self.sorted[i] == p:
+                del self.sorted[i]
 
     def root_of(self, p: str) -> Optional[str]:
         rp = self.covered_by.get(p, p)
@@ -202,8 +225,7 @@ class _Index:
                 if rp is not None:
                     touched.add(rp)
             if p in self.dirs:
-                prefix = p.rstrip("/") + "/"
-                touched.update(r for r in self.pos if isinstance(r, str) and r.startswith(prefix))
+                touched.update(r for r in self.under(p) if r in self.pos)
         slots = sorted(self.pos[r] for r in touched)
         if any(not isinstance(entries[i], dict) or entries[i].get("path") not in touched for i in slots):
             return False
@@ -228,6 +250,7 @@ class _Index:
         placed: dict[str, list] = {}
         for e in out:
             placed.setdefault(origin[e.get("path")], []).append(e)
+        gone = set()
         for i in slots:
             root = entries[i]
             for e in (root, *root.get("covered", ())):
@@ -235,6 +258,7 @@ class _Index:
                 self.index.pop(p, None)
                 self.covered_by.pop(p, None)
                 self.live.pop(p, None)
+                gone.add(p)
         chosen = set(slots)
         shifted = bool(added) or any(len(placed.get(entries[i]["path"], ())) != 1 for i in slots)
         if shifted:
@@ -247,12 +271,17 @@ class _Index:
         for e in out:
             for c in (e, *e.get("covered", ())):
                 p = c.get("path")
+                if p not in gone:
+                    self._sort_add(p)
+                gone.discard(p)
                 self.index[p] = c
                 if c is not e:
                     self.covered_by[p] = e["path"]
                 if c.get("exists", True) and _valid_path(p) and p == posixpath.normpath(p):
                     self.live[p] = c
                     self.dirs.update(_ancestors(p))
+        for p in gone:
+            self._sort_drop(p)
         self.clear.clear()
         return True
 
@@ -267,6 +296,7 @@ class _Index:
             self.pos[p] = len(entries)
             entries.append(e)
             self.index[p] = e
+            self._sort_add(p)
             return True
         if p in self.dirs:
             return self.replace(entries, {}, set(), (e,))
@@ -288,12 +318,14 @@ class _Index:
                 entries[i] = self.live[rp] = self.index[rp] = grown
                 self.covered_by[p] = rp
                 self.live[p] = self.index[p] = e
+                self._sort_add(p)
                 self.dirs.update(ancestors)
                 return True
             break
         self.pos[p] = len(entries)
         entries.append(e)
         self.live[p] = self.index[p] = e
+        self._sort_add(p)
         self.dirs.update(ancestors)
         return True
 
@@ -1477,7 +1509,7 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         decision["handed_over"] = True
     with _editing(key) as edit:
         data = edit.data
-        for e in list(_all_entries(data)):
+        for e in _decide_candidates(edit.ledger, wanted, directories):
             if not (isinstance(e.get("path"), str) and e.get("exists", True)):
                 continue
             path = e["path"]
@@ -1492,6 +1524,26 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         if done:
             _remember_lane_edit(agent, edit)
     return {"ok": bool(done), "decided": done, "unknown": unknown}
+
+
+def _decide_candidates(ledger: _Ledger, wanted: set, directories: set) -> list:
+    """The rows ``decide`` may match, in ledger order: those at a wanted path or under a wanted folder."""
+    with _LOADED_LOCK:
+        ix = ledger.ix
+        if ix is None:
+            ix = ledger.ix = _Index(ledger.data)
+    if not ix.unique:
+        return list(_all_entries(ledger.data))
+    paths = {p for p in wanted if p in ix.index}
+    for d in directories:
+        paths.update(ix.under(d))
+    roots = {ix.covered_by.get(p, p) for p in paths}
+    entries = ledger.data["entries"]
+    if any(r not in ix.pos or entries[ix.pos[r]].get("path") != r for r in roots):
+        return list(_all_entries(ledger.data))
+    roots = sorted(roots, key=ix.pos.__getitem__)
+    return [e for r in roots for e in (entries[ix.pos[r]], *entries[ix.pos[r]].get("covered", ()))
+            if e.get("path") in paths]
 
 
 def _remember_lane_edit(agent: Any, edit: _Edit) -> None:
