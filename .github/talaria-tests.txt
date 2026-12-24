@@ -1363,3 +1363,4 @@ tests/gateway/test_session_transcript_snapshot.py
 tests/gateway/test_session_list_carried_verdicts.py
 tests/gateway/test_resume_input_isolation.py
 tests/tui_gateway/test_ws_resume_isolation.py
+tests/tools/test_archive_list_order.py
