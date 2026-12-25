@@ -28,7 +28,7 @@ from ._store.messages import (
 )
 from ._store.sessions import (
     delegate_descendant_ids, delegate_finished_page, delegate_finished_token, delegate_subagent_ids)
-from ._store.stored_reads import session_current_segments, transcript_lineage_ids
+from ._store.stored_reads import session_current_segments, subagent_pane_token, transcript_lineage_ids
 from ._errors import refusals
 from .messages import _message_dict, _stamp
 
@@ -190,6 +190,11 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder):
             return delegate_finished_token(holder, [str(sid) for sid in session_ids])
+
+    def subagent_pane_token(self, owner_id, session_ids):
+        holder = self._store.holder()
+        with refusals(holder):
+            return subagent_pane_token(holder, str(owner_id), [str(sid) for sid in session_ids])
 
     def delegate_subagent_ids(self, session_ids):
         holder = self._store.holder()

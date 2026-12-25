@@ -6,6 +6,7 @@ and the segments a picker reads."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -510,6 +511,25 @@ def session_current_segments(holder: StoreHolder, session_ids: Iterable[str]) ->
 
 
 # -- delegated children ------------------------------------------------------------------------------
+
+def subagent_pane_token(holder: StoreHolder, owner_id: str, session_ids: list[str]) -> tuple:
+    """What a subagent pane's resolution reads, in one statement: the owner's local receipt, each session row's
+    lineage fields and markers, trash marks, the rows continuing any of them, and the subagent row set."""
+    ids = json.dumps(sorted(set(session_ids)))
+    found = holder._read_one(
+        "SELECT (SELECT value FROM state_meta WHERE key = ?),"
+        " (SELECT json_group_array(json_array(j.value, s.parent_session_id, s.end_reason, s.ended_at, s.source,"
+        " s.model_config, t.key IS NOT NULL)) FROM json_each(?) j LEFT JOIN sessions s ON s.id = j.value"
+        " LEFT JOIN state_meta t ON t.key = 'gateway.trash.v1.' || j.value),"
+        " (SELECT json_array(count(*), max(rowid)) FROM sessions WHERE parent_session_id IN"
+        " (SELECT value FROM json_each(?))),"
+        " (SELECT json_array(count(*), max(rowid)) FROM sessions WHERE source = 'subagent'),"
+        " (SELECT id FROM sessions WHERE source = 'subagent' ORDER BY rowid DESC LIMIT 1)",
+        (POLICY_PREFIX + owner_id, ids, ids))
+    receipt = found[0]
+    digest = None if receipt is None else hashlib.blake2b(str(receipt).encode(), digest_size=16).digest()
+    return (digest, *found[1:])
+
 
 def subagent_session_ids(holder: StoreHolder, subagent_id: str, marker_key: str) -> list[str]:
     """Ids of the ``source='subagent'`` sessions whose ``model_config`` carries *subagent_id* under

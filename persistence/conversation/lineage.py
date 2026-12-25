@@ -163,6 +163,10 @@ class LineageRepository(Protocol):
         """A value equal across two reads of an unchanged store that differs once anything a finished roster of the sessions is built from changes: the delegate subagent rows they own (as ``delegate_descendant_ids``) and their fields, the durable subagent record of each, and the first message of a row with no goal stamp."""
         ...
 
+    def subagent_pane_token(self, owner_id: SessionId, session_ids: Sequence[SessionId]) -> Hashable:
+        """A value equal across two reads of an unchanged store that differs once a subagent pane's resolution can: the local receipt of ``owner_id``, the session rows of ``session_ids`` (their parent, end, source and markers), a trash mark on any of them, the sessions continuing any of them, and the set of ``source='subagent'`` rows."""
+        ...
+
     def delegate_subagent_ids(self, session_ids: Sequence[SessionId]) -> tuple[str, ...]:
         """The ``_subagent_id`` of every delegate subagent the sessions own (running or finished), each once, in no defined order."""
         ...

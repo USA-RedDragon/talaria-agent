@@ -81,12 +81,16 @@ async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _cl
             cursors[subagent_id] = page['next_cursor']
         per_poll, cpu = {'idle': [], 'active': []}, {'idle': 0.0, 'active': 0.0}
         scans = 0
+        create_session(db, 'noise000', source='cli')
         with _statements(monkeypatch) as statements:
             for round_ in range(3):
                 for n in range(ACTIVE):
                     append_message(db, f'live{n:03d}', 'assistant', f'round {round_} live{n:03d}')
                 for subagent_id in ids:
                     kind = 'idle' if subagent_id.startswith('sa-idle') else 'active'
+                    if kind == 'idle':
+                        append_message(db, 'noise000', 'user', f'noise {round_} {subagent_id}')
+                        statements.clear()
                     serialized.clear()
                     started = time.process_time()
                     page = await _poll(client, subagent_id, cursors[subagent_id])
@@ -106,12 +110,83 @@ async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _cl
               f" active sql max {max(s for s, _ in per_poll['active'])}"
               f" active rows max {max(r for _, r in per_poll['active'])}")
         assert scans == 0
-        assert max(sql for sql, _ in per_poll['idle']) <= 10
+        assert max(sql for sql, _ in per_poll['idle']) <= 2
+        assert max(sql for sql, _ in per_poll['active']) <= 16
         assert all(rows == 0 for _, rows in per_poll['idle'])
         assert all(rows <= 1 for _, rows in per_poll['active'])
     finally:
         await client.close()
         store.close_all_db_handles()
+
+async def _rows(client, subagent_id):
+    page, rows = await _poll(client, subagent_id, None), []
+    while True:
+        rows += [row['text'] for row in page['rows']]
+        if not page['next_cursor'] or not page['rows']:
+            return page, rows
+        page = await _poll(client, subagent_id, page['next_cursor'])
+
+
+@pytest.mark.asyncio
+async def test_cached_pane_follows_child_add_finish_delete_rename_and_appends(tmp_path, monkeypatch, _clean_registry):
+    from tests.fixtures.storage_holder import raw_holder
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    write = raw_holder(db)._execute_write
+    try:
+        await rpc(client, 'session.resume', 'chat0000')
+        _fleet(db, _clean_registry)
+        page = await _poll(client, 'sa-idle-2', None)
+        assert page['available'] and len(page['rows']) == 30 and page['goal'] == 'goal 2'
+        idle_cursor = page['next_cursor']
+        live_cursor = (await _poll(client, 'sa-5', None))['next_cursor']
+
+        assert not (await _poll(client, 'sa-new', None))['available']
+        create_session(db, 'new000', source='subagent', parent_session_id='chat0000',
+                       model_config={'_subagent_id': 'sa-new', '_delegate_from': 'chat0000', '_delegate_goal': 'NEW'})
+        append_message(db, 'new000', 'user', 'brief for new')
+        end_session(db, 'new000', 'completed')
+        page = await _poll(client, 'sa-new', None)
+        assert page['available'] and page['goal'] == 'NEW' and [r['text'] for r in page['rows']] == ['brief for new']
+
+        append_message(db, 'done002', 'assistant', 'late reply')
+        page = await _poll(client, 'sa-idle-2', idle_cursor)
+        assert [r['text'] for r in page['rows']] == ['late reply']
+        idle_cursor = page['next_cursor']
+        assert (await _poll(client, 'sa-idle-2', idle_cursor))['rows'] == []
+
+        write(lambda conn: conn.execute(
+            "UPDATE sessions SET title = 'renamed', model_config = json_set(model_config, '$._delegate_goal', 'RENAMED')"
+            " WHERE id = 'done002'"))
+        assert (await _poll(client, 'sa-idle-2', idle_cursor))['goal'] == 'RENAMED'
+
+        with _clean_registry._active_subagents_lock:
+            _clean_registry._active_subagents.pop('sa-5')
+        end_session(db, 'live005', 'completed')
+        page = await _poll(client, 'sa-5', live_cursor)
+        assert page['available'] and not page['running'] and page['child_session_id'] == 'live005'
+
+        write(lambda conn: conn.execute(
+            "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'done002' AND id IN"
+            " (SELECT id FROM messages WHERE session_id = 'done002' ORDER BY id LIMIT 5)"))
+        _, compacted = await _rows(client, 'sa-idle-2')
+        _, fresh = await _rows(client, 'sa-idle-2')
+        assert compacted == fresh
+
+        write(lambda conn: conn.execute("DELETE FROM messages WHERE session_id = 'done002'"))
+        page, rows = await _rows(client, 'sa-idle-2')
+        assert rows == []
+
+        write(lambda conn: conn.execute("DELETE FROM sessions WHERE id = 'done002'"))
+        assert not (await _poll(client, 'sa-idle-2', idle_cursor))['available']
+        create_session(db, 'done002b', source='subagent', parent_session_id='chat0000',
+                       model_config={'_subagent_id': 'sa-idle-2', '_delegate_from': 'chat0000', '_delegate_goal': 'AGAIN'})
+        page = await _poll(client, 'sa-idle-2', None)
+        assert page['available'] and page['child_session_id'] == 'done002b' and page['goal'] == 'AGAIN'
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
 
 def _uncached(db, subagent_id):
     from persistence.sqlite._schema_ddl import _sql_json_extract

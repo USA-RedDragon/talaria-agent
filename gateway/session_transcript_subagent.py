@@ -9,8 +9,11 @@ on its row (``tools/delegate_tool_sessions.py``), and only when its ancestry rea
 through delegate-child or compression-continuation hops. Anything else is ``available: false``.
 """
 import asyncio
+import threading
+from collections import OrderedDict
 
 from persistence.core.errors import AuthorityRefusal
+from persistence.core.identity import SessionId
 
 from gateway.session_busy_controls import authorize
 from gateway.session_persistence import authority_persistence
@@ -31,36 +34,132 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
                                    limit, inline_images, tool_details, params.get('cursor'))
 
 
-def _child(authority, live, ref, subagent_id):
-    """``(child session id or None, running, live record or None)``. In a worker thread, like ``subagent.list``: the
-    roster is read under the session's event lock, which every streamed token takes too."""
-    from gateway.session_ancillary import (
-        _compression_lineage, _owner_objects, _require_current_route, locked_projection, physical_target)
-    from tools.delegate_tool_sessions import stored_child_session
+class _Recording:
+    def __init__(self, store):
+        self.sessions, self.read = self, set()
+        self._store = store
+
+    def get(self, session_id, compact=False):
+        self.read.add(session_id)
+        return self._store.sessions.get(session_id, compact=compact)
+
+    def subagent_session_ids(self, subagent_id, marker_key):
+        found = self._store.sessions.subagent_session_ids(subagent_id, marker_key)
+        self.read.update(found)
+        return found
+
+
+class _Panes:
+    ENTRIES = 1024
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+
+    def get(self, key):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is not None:
+                self.entries.move_to_end(key)
+            return entry
+
+    def put(self, key, entry):
+        with self.lock:
+            self.entries[key] = entry
+            self.entries.move_to_end(key)
+            while len(self.entries) > self.ENTRIES:
+                self.entries.popitem(last=False)
+
+
+def _panes_for(authority):
+    return getattr(authority, '_subagent_panes', None) or authority.__dict__.setdefault('_subagent_panes', _Panes())
+
+
+def _roster(authority, live, ref, target, lineage):
+    from gateway.session_ancillary import _owner_objects, _require_current_route, locked_projection
 
     def roster():
-        _require_current_route(authority, ref)
-        return _owner_objects(authority, ref, include_fallback_evicted=True)[1], physical_target(authority, ref)
+        _require_current_route(authority, ref, target)
+        return _owner_objects(authority, ref, include_fallback_evicted=True, target=target, lineage=lineage)[1]
 
-    records, target = locked_projection(authority, live, ref, roster)
-    record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
-    child = getattr(record.get('agent'), 'session_id', None) if record else None
-    if isinstance(child, str) and child:
-        return child, True, record
-    store = authority_persistence(authority)
-    return (stored_child_session(store, subagent_id, _compression_lineage(store, target)),
-            record is not None, record)
+    return locked_projection(authority, live, ref, roster)
 
 
-def _brief(store, child, record):
-    """``(goal, context)`` the child was given, whole: from its live record, else from its stored session."""
+def _resolve(authority, live, ref, subagent_id, store):
+    """The pane's stored resolution and the ids it read: ``{target, lineage, stored, ...}``."""
+    from gateway.session_ancillary import _compression_lineage, physical_target
+    from tools.delegate_tool_sessions import stored_child_brief, stored_child_session
+
+    target = physical_target(authority, ref)
+    lineage = frozenset(_compression_lineage(store, target))
+    recording = _Recording(store)
+    stored = stored_child_session(recording, subagent_id, lineage)
+    pane = {'target': target, 'lineage': lineage, 'stored': stored, 'children': {}}
+    read = set(lineage) | recording.read | {target}
+    if stored is not None:
+        pane['children'][stored] = _child_reads(store, stored, stored_child_brief)
+        read |= set(pane['children'][stored][0])
+    pane['read'] = read
+    return pane
+
+
+def _child_reads(store, child, stored_child_brief):
+    return tuple(str(sid) for sid in store.lineage.delegated_child_lineage_ids(child)), stored_child_brief(store, child)
+
+
+def _pane(authority, live, ref, subagent_id):
+    """``(child session id or None, running, live record or None, child lineage, stored brief)``. The stored half is
+    kept per pane under ``lineage.subagent_pane_token`` of every row it read; the live roster is read each poll, in
+    a worker thread under the session's event lock like ``subagent.list``."""
+    from persistence.core.identity import SessionId
     from tools.delegate_tool_sessions import stored_child_brief
 
+    store = authority_persistence(authority)
+    panes = _panes_for(authority)
+    key = (ref.session_id, subagent_id, live.route, live.source and live.source.platform)
+    pane = panes.get(key)
+    generation = store.sessions.read_generation()
+
+    def token_of(read):
+        return store.lineage.subagent_pane_token(SessionId(ref.session_id), [SessionId(s) for s in read])
+
+    if pane is not None and pane['generation'] != generation:
+        if token_of(pane['read']) == pane['token']:
+            pane = {**pane, 'generation': generation}
+        else:
+            pane = None
+    if pane is None:
+        pane = _resolve(authority, live, ref, subagent_id, store)
+        pane['token'] = token_of(pane['read'])
+        if store.sessions.read_generation() != generation:
+            again = _resolve(authority, live, ref, subagent_id, store)
+            if again != {k: v for k, v in pane.items() if k != 'token'}:
+                again['token'] = object()
+                pane = again
+        pane['generation'] = generation
+    records = _roster(authority, live, ref, pane['target'], pane['lineage'])
+    record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
+    child = getattr(record.get('agent'), 'session_id', None) if record else None
+    running = isinstance(child, str) and bool(child)
+    if not running:
+        child = pane['stored']
+    if child is not None and child not in pane['children']:
+        reads = _child_reads(store, child, stored_child_brief)
+        pane = {**pane, 'children': {**pane['children'], child: reads}, 'read': pane['read'] | set(reads[0])}
+        pane['token'], pane['generation'] = token_of(pane['read']), object()
+    panes.put(key, pane)
+    if child is None:
+        return None, record is not None, record, (), (None, None)
+    lineage, brief = pane['children'][child]
+    return child, running or record is not None, record, lineage, brief
+
+
+def _brief(stored, record):
+    """``(goal, context)`` the child was given, whole: from its live record, else from its stored session."""
     goal, context = (record or {}).get('goal'), (record or {}).get('context')
-    if not (isinstance(goal, str) and goal) or not (isinstance(context, str) and context):
-        stored_goal, stored_context = stored_child_brief(store, child)
-        goal = goal if isinstance(goal, str) and goal else stored_goal
-        context = context if isinstance(context, str) and context else stored_context
+    stored_goal, stored_context = stored
+    goal = goal if isinstance(goal, str) and goal else stored_goal
+    context = context if isinstance(context, str) and context else stored_context
     return goal, context
 
 
@@ -71,28 +170,33 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
 
     subagent_id = binding[1]
     with owner_scope(authority):  # every store read goes through the owning authority's own store
-        child, running, record = _child(authority, live, ref, subagent_id)
+        child, running, record, lineage, stored = _pane(authority, live, ref, subagent_id)
         if child is None:
             return unavailable(ref.session_id, subagent_id, running)
         store = authority_persistence(authority)
         cache = transcript_cache_for(authority)
-        policy = page_policy((ref.session_id, running, (record or {}).get('goal'), (record or {}).get('context')))
+        policy = page_policy((ref.session_id, running, (record or {}).get('goal'), (record or {}).get('context'), stored))
         key = ('subagent', binding, cursor, limit, inline_images, tool_details)
         generation = store.sessions.read_generation()
-        if (cached := cache.get(child, key, policy, generation, store.messages.transcript_token)) is not None:
+        lineage = tuple(SessionId(sid) for sid in lineage)
+        sampled = []
+
+        def token_of(kept):
+            sampled.append((tuple(kept), store.messages.transcript_token(kept)))
+            return sampled[-1][1]
+
+        if (cached := cache.get(child, key, policy, generation, token_of)) is not None:
             return cached
-        lineage = store.lineage.delegated_child_lineage_ids(child)
-        token = store.messages.transcript_token(lineage)
+        token = next((found for kept, found in sampled if kept == lineage), None) or token_of(lineage)
         tail = {}
         page = read_transcript(store, child, lineage, binding, held, limit,
                                profile_home=authority.profile_id, inline_images=inline_images,
                                tool_details=tool_details, tail=tail)
-        goal, context = _brief(store, child, record)
+        goal, context = _brief(stored, record)
         brief = {'subagent_id': subagent_id, 'available': True, 'running': running, 'child_session_id': child,
                  'goal': goal, 'context': context}
         result = {'session_id': ref.session_id, **page, **brief}
-        if (token is not None and (not page['reset'] or held is None)
-                and store.lineage.delegated_child_lineage_ids(child) == lineage):
+        if token is not None and (not page['reset'] or held is None):
             cache.put(child, key, policy, generation, lineage, token, result)
             if (end := tail.get('cursor')) and end != cursor:
                 cache.put(child, key[:2] + (end,) + key[3:], policy, generation, lineage, token,

@@ -517,6 +517,23 @@ def test_finished_delegate_token_moves_when_the_roster_can_change(backend, scope
     assert token([SessionId("lin-ft-root")]) != ended
 
 
+def test_subagent_pane_token_moves_when_a_read_row_or_the_subagent_set_changes(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(_new("lin-pt-root", "desktop"))
+    _agent(store_a, "lin-pt-kid", "lin-pt-root", "sa-pt-kid", end=None)
+    ids = [SessionId("lin-pt-root"), SessionId("lin-pt-kid")]
+    token = store_a.lineage.subagent_pane_token
+    first = token(SessionId("lin-pt-root"), ids)
+    # CONTRACT: equal across reads of an unchanged store.
+    assert token(SessionId("lin-pt-root"), ids) == first
+    # CONTRACT: a read row that ends, and a new subagent row anywhere, each move it.
+    store_a.sessions.end(SessionId("lin-pt-kid"), "agent_close")
+    ended = token(SessionId("lin-pt-root"), ids)
+    assert ended != first
+    _agent(store_a, "lin-pt-other", "lin-pt-root", "sa-pt-other")
+    assert token(SessionId("lin-pt-root"), ids) != ended
+
+
 # ── scope isolation ───────────────────────────────────────────────────────────
 
 

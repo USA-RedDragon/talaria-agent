@@ -535,7 +535,7 @@ def _require_current_route(authority, ref, target=None):
             raise AuthorityRefusal('stale_generation')
 
 
-def _owner_objects(authority, ref, *, include_fallback_evicted=False, target=None):
+def _owner_objects(authority, ref, *, include_fallback_evicted=False, target=None, lineage=None):
     """``(agent, subagent records)`` of this in-process session. Process-local registries cannot
     describe (or stop) another interpreter's live objects: a managed worker is refused rather than
     answered with an empty success."""
@@ -543,8 +543,7 @@ def _owner_objects(authority, ref, *, include_fallback_evicted=False, target=Non
     if managed_policy(authority, ref) is not None:
         raise AuthorityRefusal('unsupported_projection')
     agent = authority.agent(ref)
-    lineage = None
-    if target is not None:
+    if lineage is None and target is not None:
         from gateway.session_poll_cache import stored_value
         lineage = stored_value(authority, ('ancestry', target),
                                lambda: list(_compression_lineage(authority.persistence, target)))
