@@ -33,6 +33,19 @@ from gateway.run_notifications_restart import GatewayRestartNoticeMixin
 logger = logging.getLogger("gateway.run")
 
 
+def _watched_process(session_id: str) -> tuple[Any, bool]:
+    """A watched process's session and whether its notifications surface; reads the registry and config.yaml."""
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import should_surface_notification
+    session = process_registry.get(session_id)
+    if session is None:
+        return None, False
+    return session, should_surface_notification({
+        "owner_task_id": getattr(session, "owner_task_id", ""),
+        "task_id": getattr(session, "task_id", ""),
+    })
+
+
 def _served_notice_target_key(profile: Optional[str], platform_value: str, chat_id, thread_id) -> tuple:
     """Notice-dedupe key for one SERVED profile's home channel.
 
@@ -1895,7 +1908,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         the output tail) / all (running updates + final raw) / result (final raw) / error (final raw
         if exit != 0) / off."""
         from tools.process_registry import process_registry
-        from tools.process_registry_notifications import format_process_notification, should_surface_notification
+        from tools.process_registry_notifications import format_process_notification
         session_id = watcher["session_id"]
         interval = watcher["check_interval"]
         platform_name = watcher.get("platform", "")
@@ -1911,14 +1924,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         retry_interval = interval
         while True:
             await asyncio.sleep(retry_interval)
-            # Off the loop: ``get`` takes the registry lock and may read results from disk.
-            session = await asyncio.to_thread(process_registry.get, session_id)
+            # Off the loop: ``get`` takes the registry lock and may read results from disk, and the policy reads
+            # config.yaml.
+            session, surface = await asyncio.to_thread(_watched_process, session_id)
             if session is None or getattr(session, "_carry_relay", ""):
                 break  # gone, or relayed to the next gateway, which reports it (gateway.restart_turn_handoff_per_turn)
-            surface = should_surface_notification({
-                "owner_task_id": getattr(session, "owner_task_id", ""),
-                "task_id": getattr(session, "task_id", ""),
-            })
             if not surface:
                 # Recheck live ownership next tick: handoff retains notification intent.
                 if session.exited:
