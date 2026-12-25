@@ -69,6 +69,8 @@ MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
 # reported lost only after this long; until then a probe that is not an exit status is retried.
 ENV_UNREACHABLE_LOST_SECONDS = 1800
 ENV_POLL_INTERVAL_SECONDS = 2
+REATTACH_STAGGER_SECONDS = 0.25
+REATTACH_STAGGER_SPAN_SECONDS = 15.0
 # A quiet env process nobody is told about and nobody waits on is polled less often: after
 # ENV_POLL_QUIET_TICKS ticks without output the gap doubles per quiet tick up to this cap, and
 # output, a waiter or a poll/log read puts it back to ENV_POLL_INTERVAL_SECONDS at once.
@@ -1728,6 +1730,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     # ----- One poller per environment -----
 
+    def _reattach_offset(self) -> float:
+        """A process taken over from the last gateway polls first a little after the one before it: every watcher
+        of a takeover polled in the same tick and held the new gateway busy while it came up."""
+        with _ENV_GROUPS_LOCK:
+            count = self.__dict__.get("_reattach_count", 0)
+            self.__dict__["_reattach_count"] = count + 1
+        return (count * REATTACH_STAGGER_SECONDS) % REATTACH_STAGGER_SPAN_SECONDS
+
     @staticmethod
     def _env_group_key(session: ProcessSession, env: Any) -> tuple:
         """Processes of one environment object, spawned for one agent session and sandbox, share a
@@ -1756,6 +1766,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
         key = self._env_group_key(session, env)
         member = _EnvPollMember(session, files, copy_context())
+        if getattr(session, "_reattached", False):
+            member.due_at += self._reattach_offset()
         event = session._completion_event
         if isinstance(event, _CompletionEvent):
             event.kick = session._note_interest
