@@ -114,10 +114,8 @@ def _leftovers_notice(agent) -> Optional[str]:
             logger.info("leftovers: %s still waits on %s; not its finish", created_paths.creator_id(agent),
                         ", ".join(waiting[:5]))
             return None
-        items = created_paths.pending(agent)
-        if not items:
-            return None
-        items = created_paths.refresh(agent, created_paths.agent_run(agent), items)
+        created_paths.refresh_soon(agent)
+        items = created_paths.pending(agent, probe=False)
         if not items:
             return None
         turn = getattr(agent, "_current_turn_id", None)
@@ -135,7 +133,7 @@ def _leftovers_notice(agent) -> Optional[str]:
                            created_paths.creator_id(agent), len(items), count)
         record = created_paths.load(created_paths.chat_key(agent))
         names = record.get("names") or {}
-        inner = created_paths.inner_items(agent, record, items, created_paths.agent_run(agent))
+        inner = created_paths.inner_items(agent, record, items, None)
         return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count, inner=inner,
                                          sudo_roots=[created_paths.device_home(agent)])
     except Exception:

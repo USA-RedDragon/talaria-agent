@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import contextvars
 import fcntl
 import functools
 import json
@@ -1340,7 +1341,7 @@ def _command_roots(command: str, home: str) -> frozenset:
     return frozenset(command_cache_roots(command, home))
 
 
-def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
+def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: bool = True) -> dict:
     me = creator_id(agent)
     lanes: dict[str, bool] = {}
 
@@ -1355,31 +1356,41 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
     if not candidates:
         return data
     key = chat_key(agent)
-    run = run if run is not None else agent_run(agent)
-    if run is None:
-        return data
-    env = backend_cache_env(run)
-    home = env.pop("HOME", "")
-    if not absolute_path(home):
-        home = _home(run) or data.get("home") or ""
+    if probe:
+        run = run if run is not None else agent_run(agent)
+        if run is None:
+            return data
+        env = backend_cache_env(run)
+        home = env.pop("HOME", "")
+        if not absolute_path(home):
+            home = _home(run) or data.get("home") or ""
+    else:
+        env, home = {}, data.get("home") or ""
     if not absolute_path(home):
         return data
     home = posixpath.normpath(home)
     cwd = env.pop("PWD", "")
     roots = cache_roots(home, env, cwd)
-    seen = _retire_memo(key, (home, frozenset(env.items()), cwd, frozenset(roots)))
+    if probe:
+        seen = _retire_memo(key, (home, frozenset(env.items()), cwd, frozenset(roots)))
+        _KNOWN_CACHE_ROOTS[key] = seen
+    else:
+        seen = _KNOWN_CACHE_ROOTS.get(key) or {"clean": set(), "checked": set(), "found": set()}
     roots |= seen["found"]
     fresh = [e for e in candidates if (e["path"], e.get("time")) not in seen["clean"]]
     frozen = frozenset(roots)
-    dirs = (_cache_probe_dir(e) for e in fresh if not _cached_trace(e, frozen))
-    found = discover_caches(run, dirs, home, roots, seen["checked"])
-    roots.update(found)
-    seen["found"].update(found)
+    found: set[str] = set()
+    if probe:
+        dirs = (_cache_probe_dir(e) for e in fresh if not _cached_trace(e, frozen))
+        found = discover_caches(run, dirs, home, roots, seen["checked"], budget=DISCOVER_BUDGET_S)
+        roots.update(found)
+        seen["found"].update(found)
     frozen = frozenset(roots)
     retired = {(e["path"], e.get("time")) for e in (candidates if found else fresh)
                if _cached_trace(e, frozen) or _cached_trace(e, _command_roots(e.get("command") or "", home))}
-    seen["clean"].update((e["path"], e.get("time")) for e in fresh)
-    seen["clean"].difference_update(retired)
+    if probe:
+        seen["clean"].update((e["path"], e.get("time")) for e in fresh)
+        seen["clean"].difference_update(retired)
     if not retired:
         return data
     def without_retired(record: dict) -> list[dict]:
@@ -1392,7 +1403,11 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None) -> dict:
 
 
 RETIRE_MEMO_TTL_S = 600.0
+DISCOVER_BUDGET_S = 20.0
+REFRESH_INTERVAL_S = 60.0
 _RETIRE_MEMO: dict[str, dict] = {}
+_KNOWN_CACHE_ROOTS: dict[str, dict] = {}
+_REFRESHING: dict[str, float] = {}
 
 
 def _retire_memo(key: str, sig: tuple) -> dict:
@@ -1407,13 +1422,14 @@ def _retire_memo(key: str, sig: tuple) -> dict:
         return memo
 
 
-def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = None) -> list[dict]:
+def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = None, probe: bool = True) -> list[dict]:
     """Existing entries that ``agent`` or a finished subagent below it created and that need its decision:
     undecided ones, ones a finished subagent below it only kept, and keeps a day old. A subagent counts as
-    finished only once its final result was given; until then its paths are its own gate's."""
+    finished only once its final result was given; until then its paths are its own gate's. With ``probe``
+    False nothing runs on the backend: cache folders are only those the home and earlier probes already know."""
     key = chat_key(agent)
     borrowed = data is None
-    data = _retire_caches(agent, _snapshot(key) if borrowed else data, run)
+    data = _retire_caches(agent, _snapshot(key) if borrowed else data, run, probe=probe)
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
@@ -1433,6 +1449,38 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
             continue
         out.append(_clone_json(e) if borrowed else e)
     return out
+
+
+def refresh_now(agent: Any) -> list[dict]:
+    """The backend pass the stop gate leaves out: find cache folders, mark gone entries, scan inside folders."""
+    run = agent_run(agent)
+    if run is None:
+        return []
+    items = refresh(agent, run, pending(agent, run=run))
+    if items:
+        inner_items(agent, load(chat_key(agent)), items, run)
+    return items
+
+
+def refresh_soon(agent: Any) -> None:
+    """Run ``refresh_now`` on a thread of its own, at most once per ``REFRESH_INTERVAL_S`` per chat."""
+    key = chat_key(agent)
+    if not key:
+        return
+    now = time.monotonic()
+    with _LOADED_LOCK:
+        if now - _REFRESHING.get(key, -REFRESH_INTERVAL_S) < REFRESH_INTERVAL_S:
+            return
+        _REFRESHING[key] = now
+
+    def work() -> None:
+        try:
+            refresh_now(agent)
+        except Exception:
+            logger.debug("created paths: background refresh failed", exc_info=True)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), name="leftovers-refresh",
+                     daemon=True).start()
 
 
 def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:

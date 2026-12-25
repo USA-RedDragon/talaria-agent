@@ -44,6 +44,20 @@ def _stored_final(loop):
     return [m for m in rows if m.get("role") == "assistant" and not m.get("tool_calls")][-1]["content"]
 
 
+def test_a_blocked_device_shell_never_holds_the_final_reply(real_loop, blocked_device, monkeypatch):
+    from tools import disk_footprint
+    monkeypatch.setattr(disk_footprint, "inject", lambda *_a, **_k: None)
+    monkeypatch.setattr(cp, "refresh_soon", lambda *_a, **_k: None)
+    cp.record(real_loop.agent, [{"path": "/home/u/work/built", "dir": True, "size": 10}], "terminal",
+              "make", source="trace")
+    started = time.monotonic()
+    result = real_loop.run([_response(ANSWER), _response("Kept.")], "build it")
+    assert time.monotonic() - started < 3.0
+    assert blocked_device.calls == []
+    assert result["completed"] is True and result["final_response"] == "Kept."
+    assert _stored_final(real_loop) == "Kept."
+
+
 def _agent():
     return SimpleNamespace(
         session_id="S-1", _inherited_conversation_id="chat-1", _subagent_id=None, _parent_subagent_id=None,
@@ -56,6 +70,48 @@ def _stop(agent, messages):
     return apply_stop_gates(agent, {"role": "assistant", "content": "done"}, final_response="done",
                             messages=messages, conversation_history=[], pending_verification_response=None,
                             pending_verification_response_previewed=False)
+
+
+def test_the_gate_does_no_shell_or_stat_calls(blocked_device, monkeypatch):
+    probes: list[str] = []
+    for name in ("stat_paths", "discover_caches", "backend_cache_env", "_home", "_scan_inner"):
+        monkeypatch.setattr(cp, name, lambda *_a, _n=name, **_k: probes.append(_n))
+    soon: list = []
+    monkeypatch.setattr(cp, "refresh_soon", lambda agent: soon.append(agent))
+    agent = _agent()
+    cp.record(agent, [{"path": "/home/u/work/out", "dir": True, "size": 10}], "terminal", "make", source="trace")
+    cp.record(agent, [{"path": "/home/u/work/notes.txt", "size": 5}], "write_file")
+
+    assert [e["path"] for e in cp.pending(agent, probe=False)] == ["/home/u/work/out", "/home/u/work/notes.txt"]
+    messages: list = []
+    verdict = _stop(agent, messages)
+    assert verdict.continue_turn
+    assert probes == [] and blocked_device.calls == []
+    assert soon == [agent]
+
+
+def test_known_cache_roots_still_drop_traced_rows_without_a_probe(blocked_device, monkeypatch):
+    monkeypatch.setattr(cp, "refresh_soon", lambda *_a, **_k: None)
+    agent = _agent()
+    cp.remember_home("chat-1", "/home/u")
+    cp.record(agent, [{"path": "/home/u/.cache/pip/wheels", "dir": True, "size": 10}], "terminal", "pip",
+              source="trace")
+    assert cp.pending(agent, probe=False) == []
+    assert blocked_device.calls == []
+
+
+def test_notice_text_matches_the_ledger_items(blocked_device, monkeypatch):
+    monkeypatch.setattr(cp, "refresh_soon", lambda *_a, **_k: None)
+    agent = _agent()
+    cp.record(agent, [{"path": "/home/u/work/out", "dir": True, "size": 4096},
+                      {"path": "/home/u/work/notes.txt", "size": 5}], "write_file")
+    items = cp.pending(agent, probe=False)
+    record = cp.load("chat-1")
+    expected = cp.notice_text(items, cp.creator_id(agent), record.get("names") or {}, attempt=1,
+                              inner=cp.inner_items(agent, record, items, None), sudo_roots=[cp.device_home(agent)])
+    messages: list = []
+    _stop(agent, messages)
+    assert messages[-1]["content"] == expected
 
 
 def test_pending_work_is_checked_before_the_ledger(monkeypatch):

@@ -36,6 +36,7 @@ def work(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_LEFTOVERS_ON_STOP", "1")
     monkeypatch.setenv("TERMINAL_ENV", "local")
     monkeypatch.setattr(cp, "_running_subagents", set)
+    monkeypatch.setattr(cp, "refresh_soon", cp.refresh_now)
     root = tmp_path / "home" / ".cache"
     root.mkdir(parents=True)
     cleanup_all_environments()
