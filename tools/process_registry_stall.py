@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -32,6 +33,7 @@ SAMPLE_SECONDS = 5.0      # a job is sampled at most this often
 CPU_WINDOW_SECONDS = 5.0  # CPU use is judged over at least this much wall time (clock ticks are 10 ms)
 TICK_SECONDS = 10.0       # the registry's stall thread
 BUSY_CPU_FRACTION = 0.05  # more than 5% of one core over a window is work, not waiting
+TABLE_SECONDS = 1.0       # the /proc table of every process is read at most this often, shared by every job
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 _FILE_TEST = (r"(?:until|while)\s+(?:!\s*)?(?:\[\[?|test)\s+(?:!\s+)?-[a-z]\s+"
@@ -80,38 +82,94 @@ def _stat_fields(pid: int) -> Optional[list[str]]:
     return raw[raw.rfind(")") + 2:].split()  # fields from state (3) on: comm may hold spaces and parentheses
 
 
+@dataclass
+class _ProcTable:
+    taken_at: float
+    ticks: dict[int, int]
+    children: dict[int, list[int]]
+    groups: dict[str, list[int]]
+
+
+_TABLE_LOCK = threading.Lock()
+_table: Optional[_ProcTable] = None
+
+
+def _scan() -> Optional[_ProcTable]:
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+    ticks: dict[int, int] = {}
+    children: dict[int, list[int]] = {}
+    groups: dict[str, list[int]] = {}
+    for name in names:
+        try:
+            handle = os.open(f"/proc/{name}/stat", os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            raw = os.read(handle, 4096)
+        except OSError:
+            continue
+        finally:
+            os.close(handle)
+        fields = raw[raw.rfind(b")") + 2:].split()
+        if len(fields) < 15:
+            continue
+        pid = int(name)
+        ticks[pid] = int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])  # utime stime cutime cstime
+        children.setdefault(int(fields[1]), []).append(pid)
+        groups.setdefault(fields[2].decode(), []).append(pid)
+    return _ProcTable(time.monotonic(), ticks, children, groups)
+
+
+def _proc_table(pid: int) -> Optional[_ProcTable]:
+    """The table of every process, shared by all callers and read again at most every TABLE_SECONDS, or at once when
+    ``pid`` started after the last read."""
+    global _table
+    table = _table
+    if table is not None and time.monotonic() - table.taken_at < TABLE_SECONDS and pid in table.ticks:
+        return table
+    with _TABLE_LOCK:
+        table = _table
+        if table is None or time.monotonic() - table.taken_at >= TABLE_SECONDS or pid not in table.ticks:
+            table = _table = _scan()
+        return table
+
+
+def _forget_snapshot() -> None:
+    global _table
+    with _TABLE_LOCK:
+        _table = None
+
+
 def tree_cpu_seconds(pid: Optional[int]) -> Optional[float]:
     """CPU time (user + system, reaped children included) of ``pid`` and everything below it or in its process group;
     None when it cannot be read."""
+    read = tree_cpu_read(pid)
+    return None if read is None else read[0]
+
+
+def tree_cpu_read(pid: Optional[int]) -> Optional[tuple[float, float]]:
+    """``tree_cpu_seconds`` and how many seconds ago the shared table it came from was read."""
     if not pid or not os.path.isdir("/proc/self"):
         return None
     root = _stat_fields(pid)
     if root is None:
         return None
-    pgid = root[2]
-    members = {pid: root}
-    parents: dict[int, list[int]] = {}
-    try:
-        names = [n for n in os.listdir("/proc") if n.isdigit()]
-    except OSError:
+    table = _proc_table(pid)
+    if table is None or pid not in table.ticks:
         return None
-    table = {}
-    for name in names:
-        fields = _stat_fields(int(name))
-        if fields is not None:
-            table[int(name)] = fields
-            parents.setdefault(int(fields[1]), []).append(int(name))
+    members = {pid}
     pending = [pid]
     while pending:
-        for child in parents.get(pending.pop(), []):
+        for child in table.children.get(pending.pop(), []):
             if child not in members:
-                members[child] = table[child]
+                members.add(child)
                 pending.append(child)
-    for other, fields in table.items():
-        if fields[2] == pgid and other not in members:
-            members[other] = fields
-    ticks = sum(int(f[11]) + int(f[12]) + int(f[13]) + int(f[14]) for f in members.values())  # utime stime cutime cstime
-    return ticks / _CLK_TCK
+    members.update(table.groups.get(root[2], []))
+    age = max(time.monotonic() - table.taken_at, 0.0)
+    return sum(table.ticks[member] for member in members) / _CLK_TCK, age
 
 
 @dataclass
@@ -156,21 +214,22 @@ def sample(session: Any, now: Optional[float] = None) -> Optional[StallState]:
         if state is not None and now - state.sampled_at < SAMPLE_SECONDS:
             return state
         output = int(session.total_output_chars)
-        cpu = tree_cpu_seconds(session.pid) if local else None
+        read = tree_cpu_read(session.pid) if local else None
+        cpu, cpu_at = (None, now) if read is None else (read[0], now - read[1])
         # A remote job is judged by output alone; a local one only when /proc gave its CPU.
         judged = cpu is not None or not local
         if state is None:
-            session._stall = StallState(now, output, cpu, now, cpu, now, output_at=now, idle_judged=judged)
+            session._stall = StallState(now, output, cpu, cpu_at, cpu, now, output_at=now, idle_judged=judged)
             return session._stall
         state.sampled_at = now
         state.idle_judged = judged
         if output != state.output:
             state.output = output
-            state.progress_at, state.window_at, state.window_cpu, state.output_at = now, now, cpu, now
+            state.progress_at, state.window_at, state.window_cpu, state.output_at = now, cpu_at, cpu, now
             state.quiet_notified = False
-        elif cpu is not None and now - state.window_at >= CPU_WINDOW_SECONDS:
-            busy = cpu - (state.window_cpu or 0.0) > BUSY_CPU_FRACTION * (now - state.window_at)
-            state.window_at, state.window_cpu = now, cpu
+        elif cpu is not None and cpu_at - state.window_at >= CPU_WINDOW_SECONDS:
+            busy = cpu - (state.window_cpu or 0.0) > BUSY_CPU_FRACTION * (cpu_at - state.window_at)
+            state.window_at, state.window_cpu = cpu_at, cpu
             if busy:
                 state.progress_at = now
         if state.progress_at == now:
