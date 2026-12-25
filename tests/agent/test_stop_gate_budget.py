@@ -58,6 +58,26 @@ def test_a_blocked_device_shell_never_holds_the_final_reply(real_loop, blocked_d
     assert _stored_final(real_loop) == "Kept."
 
 
+def test_a_stop_gate_that_hangs_is_skipped_after_the_budget(real_loop, monkeypatch):
+    monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "0")
+    release = threading.Event()
+
+    def hang(_agent):
+        release.wait(30)
+        return "decide your files"
+
+    monkeypatch.setattr(gates, "_leftovers_notice", hang)
+    try:
+        started = time.monotonic()
+        result = real_loop.run([_response(ANSWER)], "build it")
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < gates.STOP_GATE_BUDGET_S + 1.5
+    assert result["completed"] is True and result["final_response"] == ANSWER
+    assert _stored_final(real_loop) == ANSWER
+
+
 def _agent():
     return SimpleNamespace(
         session_id="S-1", _inherited_conversation_id="chat-1", _subagent_id=None, _parent_subagent_id=None,

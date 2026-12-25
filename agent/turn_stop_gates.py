@@ -13,14 +13,51 @@ module level (cycle).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.message_metadata import append_message
 
 logger = logging.getLogger("agent.conversation_loop")
+
+STOP_GATE_BUDGET_S = 3.0
+_TIMED_OUT = object()
+
+
+def _bounded(deadline: float, name: str, fn, *args):
+    """``fn(*args)`` on a thread of its own, given only what is left of the stop-gate budget; on timeout the
+    gate is skipped for this turn and the turn ends without it."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        logger.warning("stop gates: budget spent before %s; skipping it this turn", name)
+        return _TIMED_OUT
+    box: list = []
+    ctx = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            box.append(ctx.run(fn, *args))
+        except Exception:
+            logger.debug("stop gate %s failed", name, exc_info=True)
+            box.append(None)
+
+    worker = threading.Thread(target=work, name=f"stop-gate-{name}", daemon=True)
+    worker.start()
+    worker.join(left)
+    if not box:
+        logger.warning("stop gates: %s took over %.1f s; skipping it this turn", name, STOP_GATE_BUDGET_S)
+        return _TIMED_OUT
+    return box[0]
+
+
+def _gate(deadline: float, name: str, fn, *args):
+    got = _bounded(deadline, name, fn, *args)
+    return None if got is _TIMED_OUT else got
 
 
 @dataclass
@@ -141,7 +178,7 @@ def _leftovers_notice(agent) -> Optional[str]:
         return None
 
 
-def _late_lsp_verdicts(agent) -> Optional[str]:
+def _late_lsp_verdicts(agent, timeout: Optional[float] = None) -> Optional[str]:
     """Language-server verdicts on this turn's edits that no tool result carried yet (the edit was the
     last tool call; a one-shot run has no next turn to carry them): waits briefly for checks still
     running (``agent.lsp.deferred.settle_for_agent``) and returns them as a message for the model."""
@@ -151,7 +188,7 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
     try:
         from agent.lsp.deferred import settle_for_agent
 
-        notes = settle_for_agent(agent)
+        notes = settle_for_agent(agent) if timeout is None else settle_for_agent(agent, timeout=timeout)
     except Exception:
         logger.debug("late LSP verdict check failed", exc_info=True)
         return None
@@ -256,7 +293,9 @@ def apply_stop_gates(
             ),
         )
 
-    _lsp_note = _late_lsp_verdicts(agent)
+    _deadline = time.monotonic() + STOP_GATE_BUDGET_S
+    _lsp_note = _gate(_deadline, "lsp", _late_lsp_verdicts, agent,
+                      max(0.0, min(5.0, _deadline - time.monotonic() - 0.2)))
     if _lsp_note:
         agent._lsp_turn_end_notes = getattr(agent, "_lsp_turn_end_notes", 0) + 1  # int: checked above
         final_msg["finish_reason"] = "verification_required"
@@ -275,7 +314,7 @@ def apply_stop_gates(
             pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
         )
 
-    _verify_nudge = _verify_on_stop_nudge(agent)
+    _verify_nudge = _gate(_deadline, "verify_on_stop", _verify_on_stop_nudge, agent)
     if _verify_nudge:
         agent._verification_stop_nudges = getattr(agent, "_verification_stop_nudges", 0) + 1
         final_msg["finish_reason"] = "verification_required"
@@ -288,7 +327,7 @@ def apply_stop_gates(
         return verdict
 
     _attempt = getattr(agent, "_pre_verify_nudges", 0)
-    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt)
+    _verify_nudge2 = _gate(_deadline, "pre_verify", _pre_verify_nudge, agent, final_response, _attempt)
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"
@@ -299,7 +338,7 @@ def apply_stop_gates(
         logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)
         return verdict
 
-    _kanban_nudge = _kanban_stop_nudge(agent, messages)
+    _kanban_nudge = _gate(_deadline, "kanban", _kanban_stop_nudge, agent, messages)
     if _kanban_nudge:
         agent._kanban_stop_nudges = getattr(agent, "_kanban_stop_nudges", 0) + 1
         final_msg["finish_reason"] = "kanban_terminal_required"
@@ -317,13 +356,13 @@ def apply_stop_gates(
         )
         return verdict
     from tools.delegation_inbox import needs_review
-    if needs_review(agent):
+    if _gate(_deadline, "inbox", needs_review, agent):
         final_msg["finish_reason"] = "verification_required"
         _append_interim_answer(agent, final_msg, messages, conversation_history, "inbox interim flush failed")
         return _continue(
             "Before finishing, review outstanding delegate_task results. Acknowledge only results you have "
             "accounted for. If you cannot, report what remains unresolved.", "_verification_stop_synthetic")
-    _leftovers = _leftovers_notice(agent)
+    _leftovers = _gate(_deadline, "leftovers", _leftovers_notice, agent)
     if _leftovers:
         final_msg["finish_reason"] = "leftovers_required"
         _hold_report(agent, final_response)
