@@ -518,8 +518,8 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
 
 def _start_drain_thread(
         proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None,
-) -> threading.Thread:
-    """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early."""
-    thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop), daemon=True)
-    thread.start()
-    return thread
+):
+    """Run :func:`_drain_stdout` on a reused daemon worker; *stop* ends it early. The handle has
+    ``join(timeout)`` and ``is_alive()``."""
+    from agent.deadline import start_pooled
+    return start_pooled(lambda: _drain_stdout(proc, output, stop), "terminal-drain")

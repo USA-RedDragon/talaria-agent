@@ -22,6 +22,7 @@ from contextlib import contextmanager
 import faulthandler
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -323,6 +324,92 @@ async def run_bounded_async(
 
 # --- Bounded execution — sync flavor -------------------------------------------
 
+_MAX_IDLE_WORKERS = 8
+_IDLE_WORKER_SECONDS = 60.0
+
+
+class _Worker:
+    """A daemon thread that runs one bounded call at a time and parks between calls. A worker
+    whose call is abandoned stays busy until the call returns, so it is never handed a second one."""
+
+    def __init__(self) -> None:
+        self.jobs: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._run, name="deadline-idle", daemon=True)
+
+    def _run(self) -> None:
+        while True:
+            try:
+                job = self.jobs.get(timeout=_IDLE_WORKER_SECONDS)
+            except queue.Empty:
+                with _idle_lock:
+                    if self in _idle_workers:
+                        _idle_workers.remove(self)
+                        return
+                continue
+            job()
+            threading.current_thread().name = "deadline-idle"
+            with _idle_lock:
+                if len(_idle_workers) >= _MAX_IDLE_WORKERS:
+                    return
+                _idle_workers.append(self)
+
+
+_idle_workers: list[_Worker] = []
+_idle_lock = threading.Lock()
+
+
+def _forget_workers_after_fork() -> None:
+    global _idle_lock
+    _idle_lock = threading.Lock()
+    _idle_workers.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_workers_after_fork)
+
+
+def _dispatch(job: Callable[[], None]) -> None:
+    """Run ``job`` on an idle worker, or on a new one when every worker is busy (a caller never
+    waits for a worker, so nested and wedged calls cannot starve each other)."""
+    with _idle_lock:
+        worker = _idle_workers.pop() if _idle_workers else None
+    if worker is None:
+        worker = _Worker()
+        worker.jobs.put(job)
+        worker.thread.start()
+        return
+    worker.jobs.put(job)
+
+
+class PooledCall:
+    """Handle of :func:`start_pooled`: ``join`` / ``is_alive`` like a ``threading.Thread``."""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        self._done.wait(clamp_timeout(timeout))
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+
+def start_pooled(fn: Callable[[], Any], name: str) -> PooledCall:
+    """Run ``fn`` on a reused daemon worker, named ``name`` while it runs; exceptions are logged."""
+    call = PooledCall()
+
+    def _job() -> None:
+        threading.current_thread().name = name
+        try:
+            fn()
+        except BaseException:
+            logger.debug("pooled call %s failed", name, exc_info=True)
+        finally:
+            call._done.set()
+
+    _dispatch(_job)
+    return call
+
 
 def run_bounded_sync(
     fn: Callable[[], Any],
@@ -332,10 +419,11 @@ def run_bounded_sync(
     on_timeout: Optional[Callable[[], None]] = None,
     backend: object | None = None,
 ) -> BoundedResult:
-    """Run ``fn`` in a daemon worker thread under a wall-clock deadline; exceptions re-raise in
-    the caller. On expiry the worker is **abandoned** (every timeout leaks one daemon thread, so
-    do NOT use per-item in hot loops) and ``on_timeout`` runs best-effort in the caller's thread.
+    """Run ``fn`` on a pooled daemon worker thread under a wall-clock deadline; exceptions re-raise
+    in the caller. On expiry the worker is **abandoned** (it is busy until ``fn`` returns, so every
+    wedged call holds one thread) and ``on_timeout`` runs best-effort in the caller's thread.
     The worker runs under ``contextvars.copy_context()`` so secret scope / session id survive.
+    Workers are reused, so thread-local state ``fn`` sets is still there for a later call.
 
     See #94285.
     """
@@ -349,6 +437,7 @@ def run_bounded_sync(
     ctx = contextvars.copy_context()
 
     def _worker() -> None:
+        threading.current_thread().name = f"deadline-{label}"
         try:
             box["value"] = ctx.run(fn)
         except BaseException as exc:  # re-raised in caller; must not vanish
@@ -356,7 +445,7 @@ def run_bounded_sync(
         finally:
             done.set()
 
-    threading.Thread(target=_worker, name=f"deadline-{label}", daemon=True).start()
+    _dispatch(_worker)
     deadline = start + timeout_s
     while not done.is_set():
         remaining = deadline - time.monotonic()

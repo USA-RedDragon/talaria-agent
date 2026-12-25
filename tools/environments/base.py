@@ -820,8 +820,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         output_holder: list = []
 
         def _spawn_and_wait() -> dict:
-            if parent_activity_cb is not None:
-                set_activity_callback(parent_activity_cb)
+            set_activity_callback(parent_activity_cb)
+            try:
+                return _spawn_and_wait_inner()
+            finally:
+                set_activity_callback(None)
+
+        def _spawn_and_wait_inner() -> dict:
             if not _enter_foreground_spawn():
                 return {"output": "[host is exiting: command not started]", "returncode": 130}
             spawned = None
