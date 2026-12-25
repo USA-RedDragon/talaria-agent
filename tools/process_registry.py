@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shlex
 import signal
 import stat
@@ -46,7 +47,12 @@ from tools.process_registry_output_log import ProcessOutputLogMixin, open_output
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
 from tools.process_registry_results import load_completed_results, save_completed_result
-from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
+from tools.process_registry_env_log import (
+    fallback_exit_code,
+    log_batch_command,
+    log_delta_command,
+    parse_log_delta_reply,
+)
 from tools.process_registry_wsl import _is_wsl_launcher_command
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
 
@@ -68,6 +74,7 @@ ENV_POLL_INTERVAL_SECONDS = 2
 # output, a waiter or a poll/log read puts it back to ENV_POLL_INTERVAL_SECONDS at once.
 ENV_POLL_MAX_INTERVAL_SECONDS = 12
 ENV_POLL_QUIET_TICKS = 3
+ENV_POLL_BATCH_READS = 8
 # Tail of the output a completion notification carries. Right for a build log; a spawner whose
 # output IS the payload (a bot DM's reply) asks for more per process (completion_output_chars).
 COMPLETION_OUTPUT_CHARS = 2000
@@ -688,6 +695,8 @@ class ProcessSession:
     _poll_kick: threading.Event = field(default_factory=threading.Event, repr=False)
     _poll_backed_off: bool = field(default=False, repr=False)
     _poll_interest_at: float = field(default=0.0, repr=False)  # monotonic time of the last registry read
+    _poll_quiet_ticks: int = field(default=0, repr=False)      # polls in a row without new output
+    _poll_unreachable_since: Optional[float] = field(default=None, repr=False)
 
     def _note_interest(self) -> None:
         """Someone read this session (poll, log, wait, a watch loop): poll at the base interval for a
@@ -744,6 +753,34 @@ class ProcessSession:
         self.exited, self.exit_code, self.completion_reason = True, exit_code, reason
         self.termination_source = source or self.termination_source
         return True
+
+
+class _EnvPollMember:
+    """One process of an environment poller, with the context it was spawned in."""
+
+    def __init__(self, session: ProcessSession, files: list, ctx: Any) -> None:
+        self.session = session
+        self.files = files
+        self.ctx = ctx
+        self.polled_at = time.monotonic()
+        self.read_at = self.polled_at
+        self.due_at = self.polled_at + ENV_POLL_INTERVAL_SECONDS
+        self.backed_off = False
+
+
+class _EnvPollGroup:
+    """The poller of one environment: a thread and the processes it reads."""
+
+    def __init__(self, env: Any, key: tuple) -> None:
+        self.env = env
+        self.key = key
+        self.wake = threading.Event()
+        self.members: dict[str, _EnvPollMember] = {}
+        self.thread: Optional[threading.Thread] = None
+
+
+_ENV_GROUPS_LOCK = threading.Lock()
+_NOT_READ = object()
 
 
 def _strip_output_markers(session: ProcessSession) -> None:
@@ -1469,8 +1506,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session.pid is None:
             raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: "
                                f"{output or '(no output)'}")
-        self._track_started(
-            session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
+        self._track_env_started(session, env, (log_path, pid_path, exit_path))
         return session
 
     # ----- Reader / Poller Threads -----
@@ -1619,14 +1655,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts.
         Reads from ``session.env_offset``, so a reattached session resumes where the last gateway stopped."""
         q = shlex.quote
-        unreachable_since = None
-        quiet_ticks = 0
         event = session._completion_event
         if isinstance(event, _CompletionEvent):
             # A waiter arriving while the poller sits in a long gap runs the next poll now.
             event.kick = session._note_interest
         while not session.exited and not session.handed_off:
-            delay = self._env_poll_slices(session, quiet_ticks) * ENV_POLL_INTERVAL_SECONDS / 10
+            delay = self._env_poll_slices(session, session._poll_quiet_ticks) * ENV_POLL_INTERVAL_SECONDS / 10
             session._poll_kick.wait(delay)
             session._poll_kick.clear()
             if session.handed_off or session.exited:
@@ -1638,54 +1672,197 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 raw = env.execute(  # absolute paths only: "/" survives the job deleting its cwd
                     log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
                     cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
-                reply = parse_log_delta_reply(raw)
-                if reply is None and self._retries_unreachable(session):
-                    # A handoff backend that did not answer (a device that is reconnecting): not an exit.
-                    unreachable_since = unreachable_since or time.monotonic()
-                    quiet_ticks = 0  # retry a backend that did not answer at the base interval
-                    if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
-                        continue
-                    self._finish_exited(session, -1, reason="lost", source="backend_lost")
-                    return
-                # A reattached session whose log reads shorter than what was handed over is looking in
-                # the wrong place (its device has not reconnected yet), not at a rotated log.
-                if reply is not None and reply.offset < session.env_offset and session._reattached:
-                    unreachable_since = unreachable_since or time.monotonic()
-                    quiet_ticks = 0  # retry a backend that did not answer at the base interval
-                    if time.monotonic() - unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
-                        continue
-                    self._finish_exited(session, -1, reason="lost", source="backend_lost")
-                    return
-                unreachable_since = None
-                delta = reply.delta if reply else ""
-                # A kill that landed after this fetch already published its output snapshot:
-                # leave the output as the kill reported it (as the PTY reader does). A handoff
-                # took the offset: the next gateway reads from there.
-                with session._lock:
-                    if session.exited or session.handed_off:
-                        return
-                    if reply is not None:
-                        if reply.offset < session.env_offset:
-                            # Log rotated/truncated: what we hold no longer lines up. Restart.
-                            session.output_buffer = ""
-                        session.env_offset = reply.size
-                    if delta:
-                        session._append_locked(delta)
-                if delta:
-                    self._check_watch_patterns(session, delta)
-                    self._emit_output(session, delta)
-                quiet_ticks = 0 if delta or reply is None else quiet_ticks + 1
-
-                # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
-                exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
-                if exit_code is not None:
-                    self._finish_exited(session, exit_code)
+                if self._apply_env_poll(session, env, pid_path, exit_path, parse_log_delta_reply(raw)):
                     return
             except Exception:
                 # Environment might be gone (sandbox reaped, etc.). A kill that already
                 # settled the session keeps its result.
                 self._finish_exited(session, -1, reason="lost", source="backend_lost")
                 return
+
+    def _apply_env_poll(self, session: ProcessSession, env: Any, pid_path: str, exit_path: str, reply) -> bool:
+        """Apply one ``log_delta_command`` reply (None: unreadable) to *session*; True once polling it is over."""
+        q = shlex.quote
+        if reply is None and self._retries_unreachable(session):
+            # A handoff backend that did not answer (a device that is reconnecting): not an exit.
+            return self._env_unreachable(session)
+        # A reattached session whose log reads shorter than what was handed over is looking in
+        # the wrong place (its device has not reconnected yet), not at a rotated log.
+        if reply is not None and reply.offset < session.env_offset and session._reattached:
+            return self._env_unreachable(session)
+        session._poll_unreachable_since = None
+        delta = reply.delta if reply else ""
+        # A kill that landed after this fetch already published its output snapshot:
+        # leave the output as the kill reported it (as the PTY reader does). A handoff
+        # took the offset: the next gateway reads from there.
+        with session._lock:
+            if session.exited or session.handed_off:
+                return True
+            if reply is not None:
+                if reply.offset < session.env_offset:
+                    # Log rotated/truncated: what we hold no longer lines up. Restart.
+                    session.output_buffer = ""
+                session.env_offset = reply.size
+            if delta:
+                session._append_locked(delta)
+        if delta:
+            self._check_watch_patterns(session, delta)
+            self._emit_output(session, delta)
+        session._poll_quiet_ticks = 0 if delta or reply is None else session._poll_quiet_ticks + 1
+
+        # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
+        exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
+        if exit_code is not None:
+            self._finish_exited(session, exit_code)
+            return True
+        return False
+
+    def _env_unreachable(self, session: ProcessSession) -> bool:
+        now = time.monotonic()
+        session._poll_unreachable_since = session._poll_unreachable_since or now
+        session._poll_quiet_ticks = 0  # retry a backend that did not answer at the base interval
+        if now - session._poll_unreachable_since < ENV_UNREACHABLE_LOST_SECONDS:
+            return False
+        self._finish_exited(session, -1, reason="lost", source="backend_lost")
+        return True
+
+    # ----- One poller per environment -----
+
+    @staticmethod
+    def _env_group_key(session: ProcessSession, env: Any) -> tuple:
+        """Processes of one environment object, spawned for one agent session and sandbox, share a
+        poller: their reads run in the same place under the same identity, so one exec serves all."""
+        return id(env), session.parent_session_id, session.sandbox_key
+
+    def _track_env_started(self, session: ProcessSession, env: Any, files) -> None:
+        """``_track_started`` for a sandbox process: it joins its environment's poller instead of
+        getting a thread of its own."""
+        with self._lock:
+            pruned = self._prune_if_needed()
+            self._running[session.id] = session
+        self._release_pruned(pruned)
+        del pruned
+        try:
+            self._join_env_group(session, env, list(files))
+        except BaseException:
+            with self._lock:
+                self._running.pop(session.id, None)
+            raise
+        self._ensure_stall_thread()
+        self._write_checkpoint()
+
+    def _join_env_group(self, session: ProcessSession, env: Any, files: list) -> None:
+        from contextvars import copy_context
+
+        key = self._env_group_key(session, env)
+        member = _EnvPollMember(session, files, copy_context())
+        event = session._completion_event
+        if isinstance(event, _CompletionEvent):
+            event.kick = session._note_interest
+        with _ENV_GROUPS_LOCK:
+            groups = self.__dict__.setdefault("_env_poll_groups", {})
+            group = groups.get(key)
+            fresh = group is None
+            if fresh:
+                group = groups[key] = _EnvPollGroup(env, key)
+                group.thread = threading.Thread(target=self._env_group_loop, args=(group,), daemon=True,
+                                                name=f"proc-poller-{session.id}")
+            session._poll_kick = group.wake
+            session._reader_thread = group.thread
+            group.members[session.id] = member
+        if fresh:
+            try:
+                group.thread.start()
+            except BaseException:
+                with _ENV_GROUPS_LOCK:
+                    if groups.get(key) is group:
+                        del groups[key]
+                raise
+        else:
+            group.wake.set()
+
+    def _env_group_loop(self, group: "_EnvPollGroup") -> None:
+        """Poll every process of one environment: one exec per tick reads all that are due."""
+        while True:
+            group.wake.clear()
+            with _ENV_GROUPS_LOCK:
+                for sid in [sid for sid, m in group.members.items() if m.session.exited or m.session.handed_off]:
+                    del group.members[sid]
+                if not group.members:
+                    groups = self.__dict__.get("_env_poll_groups", {})
+                    if groups.get(group.key) is group:
+                        del groups[group.key]
+                    return
+                members = list(group.members.values())
+            now = time.monotonic()
+            due = [m for m in members if m.due_at <= now
+                   or (m.backed_off and m.session._poll_interest_at > m.polled_at)]
+            if not due:
+                group.wake.wait(max(0.0, min(m.due_at for m in members) - now))
+                continue
+            due.sort(key=lambda m: m.read_at)
+            unread = self._poll_env_members(group, due)
+            for m in due:
+                if m in unread:
+                    m.due_at = 0.0
+                    continue
+                m.polled_at = m.read_at = time.monotonic()
+                delay = self._env_poll_slices(m.session, m.session._poll_quiet_ticks) * ENV_POLL_INTERVAL_SECONDS / 10
+                m.backed_off = m.session._poll_backed_off
+                m.due_at = m.polled_at + delay
+
+    def _poll_env_members(self, group: "_EnvPollGroup", due: list) -> list:
+        """Read *due* in one exec and apply the replies; returns the members it could not read."""
+        try:
+            replies = due[0].ctx.run(self._read_env_group, group.env, due)
+        except Exception:
+            # Environment might be gone (sandbox reaped, etc.). A kill that already
+            # settled a session keeps its result.
+            for m in due:
+                m.ctx.run(self._finish_exited, m.session, -1, reason="lost", source="backend_lost")
+            return []
+        unread = []
+        for m, reply in zip(due, replies):
+            if reply is _NOT_READ:
+                unread.append(m)
+                continue
+            try:
+                m.ctx.run(self._apply_env_poll, m.session, group.env, m.files[1], m.files[2], reply)
+            except Exception:
+                m.ctx.run(self._finish_exited, m.session, -1, reason="lost", source="backend_lost")
+        return unread
+
+    @staticmethod
+    def _read_env_group(env: Any, due: list) -> list:
+        """One exec that checks every due process and reads the logs that changed (see
+        ``log_batch_command``). Each reply follows a line with a fresh random tag that log content
+        cannot know, and an end tag proves the output is whole. Output that holds no tag at all is
+        unreadable for every process (None, as for a single read); a process left out (over the
+        read budget, or past a cut) is ``_NOT_READ`` and is read again next tick."""
+        q = shlex.quote
+        if len(due) == 1:
+            m = due[0]
+            read = log_delta_command(q(m.files[0]), m.session.env_offset, q(m.files[1]), q(m.files[2]))
+            raw = env.execute(read, cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
+            return [parse_log_delta_reply(raw)]
+        tag = f"__HERMES_POLL_{uuid.uuid4().hex}"
+        reads = [(q(m.files[0]), m.session.env_offset, q(m.files[1]), q(m.files[2])) for m in due]
+        script = log_batch_command(reads, tag, ENV_POLL_BATCH_READS)
+        raw = env.execute(script, cwd="/", timeout=10 + ENV_POLL_BATCH_READS,
+                          rewrite_compound_background=False).get("output", "")
+        parts = re.split(rf"(?:^|\n){tag}_(\d+|end)__(?:\n|$)", raw)
+        found: dict[int, str] = {}
+        ended = False
+        for label, body in zip(parts[1::2], parts[2::2]):
+            if label == "end":
+                ended = True
+                break
+            found[int(label)] = body
+        if not found and not ended:
+            return [None] * len(due)
+        if not ended and found:
+            found.pop(max(found))
+        return [parse_log_delta_reply(found[i]) if i in found else _NOT_READ for i in range(len(due))]
 
     def _pty_reader_loop(self, session: ProcessSession):
         """Background thread: read output from a PTY process."""

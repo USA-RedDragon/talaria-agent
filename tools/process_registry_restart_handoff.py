@@ -196,7 +196,7 @@ class ProcessHandoffMixin:
         session.env_offset = int(state.get("offset") or 0)
         context = contextvars.Context()
         context.run(_bind_session_context, session.parent_session_id)
-        context.run(self._track_started, session, self._env_poller_loop, f"proc-poller-{session.id}", (env, *files))
+        context.run(self._track_env_started, session, env, files)
         return True
 
     def _reattach_provider_session(self, session, kind, state: dict) -> bool:

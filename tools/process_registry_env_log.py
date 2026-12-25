@@ -66,6 +66,39 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
     )
 
 
+def log_batch_command(reads: list[tuple[str, int, str, str]], tag: str, max_reads: int) -> str:
+    """One shell command that polls several processes of one sandbox cheaply.
+
+    ``reads`` holds ``(quoted_log_path, offset, quoted_pid_path, quoted_exit_path)`` per process.
+    A first pass uses only shell builtins for liveness and one ``wc -c`` for every log size. A
+    process that still runs and whose log is still ``offset`` bytes long gets the header
+    ``"<offset> <offset> run"`` with no delta. Any other (log changed, process gone) gets a full
+    ``log_delta_command`` read, at most ``max_reads`` of them, in order; the rest get no reply and
+    are read on a later call. Each reply follows a line ``<tag>_<index>__``, and ``<tag>_end__``
+    closes the output."""
+    status = "".join(
+        f"P_{i}=; read -r P_{i} <{pid}; if kill -0 \"$P_{i}\"; then T_{i}=run; else E=; read -r E <{exit_path}; "
+        f"case $E in *[!0-9]*) E=;; esac; T_{i}=exit:$E; fi; "
+        for i, (_, _, pid, exit_path) in enumerate(reads))
+    logs = " ".join(log for log, _, _, _ in reads)
+    cases = "".join(f"{log}) S_{i}=$N;; " for i, (log, _, _, _) in enumerate(reads))
+    replies = "".join(
+        f'S=${{S_{i}:-0}}; if [ "$T_{i}" = run ] && [ "$S" = {offset} ]; then '
+        f"printf '\\n{tag}_{i}__\\n{offset} {offset} run\\n'; "
+        f'elif [ "$R" -gt 0 ]; then R=$((R-1)); printf \'\\n{tag}_{i}__\\n\'; '
+        f'if [ "$T_{i}" = run ]; then {{ {log_delta_command(log, offset, pid, exit_path)}; }}; '
+        f'else O={offset}; if [ "$S" -lt "$O" ]; then O=0; fi; echo "$S $O $T_{i}"; '
+        f'if [ "$S" -gt "$O" ]; then tail -c +$((O+1)) {log} 2>/dev/null | head -c $((S-O)); fi; fi; fi; '
+        for i, (log, offset, pid, exit_path) in enumerate(reads))
+    return (
+        f"{{ {status}}} 2>/dev/null; "
+        f"wc -c -- {logs} 2>/dev/null | {{ "
+        f"while read -r N F; do case $F in {cases}esac; done; "
+        f"R={int(max_reads)}; {replies}"
+        f"printf '\\n{tag}_end__\\n'; }}"
+    )
+
+
 def parse_log_delta_reply(raw: str) -> LogDelta | None:
     """Parse a ``log_delta_command`` reply. ``None`` when it has no usable header
     (command failed, shell missing a tool): the caller drops that reply rather
