@@ -149,7 +149,7 @@ class SQLiteUsageRepository:
     def prompt_cache_clock(self, session_id: SessionId) -> Optional[PromptCacheClockRecord]:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            row = get_prompt_cache_clock(holder, session_id)
+            row = get_prompt_cache_clock(holder, session_id, lambda: self.prompt_cache_generation(session_id))
         if not row:
             return None
         return PromptCacheClockRecord(

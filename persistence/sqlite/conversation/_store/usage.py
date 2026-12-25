@@ -4,7 +4,7 @@
 from __future__ import annotations
 import sqlite3
 import time
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.sessions import _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
 
@@ -209,17 +209,24 @@ def _update_token_counts_in_transaction(
         _record_model_usage(holder, conn, session_id, task=task, **usage)
 
 
-def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, Any]:
+def get_prompt_cache_clock(holder: StoreHolder, session_id: str,
+                           generation: Optional[Callable[[], int]] = None) -> dict[str, Any]:
     """``{"clock": <stored JSON or None>, "last_assistant_at": <newest assistant row time or None>,
     "generation": prompt_cache_generation}``. ``last_assistant_at`` is the resume fallback for
     sessions stored before the clock existed, and only for sessions whose counters show the cache
-    was ever read or written."""
+    was ever read or written. *generation*, when given, supplies the generation (a cached read)
+    instead of counting the archived rows in the same statement."""
     holder.flush_for_read(session_id)
+    archived = "0" if generation is not None else f"({_ARCHIVED_ROWS_SQL})"
+    params = (session_id,) if generation is not None else (session_id, session_id)
     row = holder._read_one(
         "SELECT s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
         " THEN (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant'"
-        f" AND m.active = 1) END, ({_ARCHIVED_ROWS_SQL}) FROM sessions s WHERE s.id = ?", (session_id, session_id))
-    return {"clock": row[0], "last_assistant_at": row[1], "generation": int(row[2])} if row else {}
+        f" AND m.active = 1) END, {archived} FROM sessions s WHERE s.id = ?", params)
+    if not row:
+        return {}
+    return {"clock": row[0], "last_assistant_at": row[1],
+            "generation": generation() if generation is not None else int(row[2])}
 
 
 def prompt_cache_generation(conn, session_id: str) -> int:
