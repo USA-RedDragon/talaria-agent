@@ -161,7 +161,8 @@ def _locked(path: Path):
     fd = os.open(_journal(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield fd
+        with _read_gate(path):
+            yield fd
     finally:
         os.close(fd)
 
@@ -169,14 +170,15 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("clear", "covered_by", "dirs", "index", "live", "pos", "sorted", "unique")
+    __slots__ = ("clear", "covered_by", "dirs", "index", "keys", "live", "pos", "sorted", "unique")
 
     def __init__(self, data: dict):
         self.index = {e.get("path"): e for e in _all_entries(data)}
         self.unique = len(self.index) == sum(1 for _ in _all_entries(data))
         self.sorted: Optional[list] = None
         self.covered_by = _covered_by(data)
-        self.pos = {e.get("path"): i for i, e in enumerate(data["entries"]) if isinstance(e, dict)}
+        self.keys = [float(i) for i in range(len(data["entries"]))]
+        self.pos = {e.get("path"): float(i) for i, e in enumerate(data["entries"]) if isinstance(e, dict)}
         self.live = {p: e for e in self.index.values() if isinstance(e, dict) and e.get("exists", True)
                      and _valid_path(p := e.get("path")) and p == posixpath.normpath(p)}
         self.dirs: set[str] = set()
@@ -205,6 +207,50 @@ class _Index:
             if i < len(self.sorted) and self.sorted[i] == p:
                 del self.sorted[i]
 
+    def slot(self, p: Any) -> Optional[int]:
+        """Where the top-level row at ``p`` sits in the entries list, found by its order key."""
+        k = self.pos.get(p)
+        if k is None:
+            return None
+        i = bisect.bisect_left(self.keys, k)
+        return i if i < len(self.keys) and self.keys[i] == k else None
+
+    def _renumber(self, entries: list) -> None:
+        self.keys = [float(i) for i in range(len(entries))]
+        self.pos = {e.get("path"): float(i) for i, e in enumerate(entries) if isinstance(e, dict)}
+
+    def _keys_after(self, i: int, n: int) -> list:
+        lo = self.keys[i]
+        hi = self.keys[i + 1] if i + 1 < len(self.keys) else lo + n + 1
+        step = (hi - lo) / (n + 1)
+        out = [lo + step * (j + 1) for j in range(n)]
+        if all(a < b for a, b in zip((lo, *out), (*out, hi))):
+            return out
+        return []
+
+    def _splice(self, entries: list, i: int, rows: list) -> None:
+        old = entries[i].get("path")
+        if self.pos.get(old) == self.keys[i]:
+            del self.pos[old]
+        if not rows:
+            del entries[i], self.keys[i]
+            return
+        extra = self._keys_after(i, len(rows) - 1) if len(rows) > 1 else []
+        if len(extra) != len(rows) - 1:
+            self._renumber(entries)
+            self.pos.pop(old, None)
+            extra = self._keys_after(i, len(rows) - 1)
+        entries[i:i + 1] = rows
+        self.keys[i + 1:i + 1] = extra
+        for r, k in zip(rows, (self.keys[i], *extra)):
+            self.pos[r.get("path")] = k
+
+    def _append(self, entries: list, e: dict) -> None:
+        k = self.keys[-1] + 1.0 if self.keys else 0.0
+        entries.append(e)
+        self.keys.append(k)
+        self.pos[e.get("path")] = k
+
     def root_of(self, p: str) -> Optional[str]:
         rp = self.covered_by.get(p, p)
         return rp if rp in self.pos else None
@@ -227,7 +273,10 @@ class _Index:
                     touched.add(rp)
             if p in self.dirs:
                 touched.update(r for r in self.under(p) if r in self.pos)
-        slots = sorted(self.pos[r] for r in touched)
+        found = [self.slot(r) for r in touched]
+        if None in found:
+            return False
+        slots = sorted(found)
         if any(not isinstance(entries[i], dict) or entries[i].get("path") not in touched for i in slots):
             return False
         group, origin, covered_by = [], {}, {}
@@ -260,15 +309,10 @@ class _Index:
                 self.covered_by.pop(p, None)
                 self.live.pop(p, None)
                 gone.add(p)
-        chosen = set(slots)
-        shifted = bool(added) or any(len(placed.get(entries[i]["path"], ())) != 1 for i in slots)
-        if shifted:
-            entries[:] = [r for i, e in enumerate(entries)
-                          for r in (placed.get(e["path"], ()) if i in chosen else (e,))] + placed.get(None, [])
-            self.pos = {e.get("path"): i for i, e in enumerate(entries) if isinstance(e, dict)}
-        else:
-            for i in slots:
-                entries[i] = placed[entries[i]["path"]][0]
+        for i in reversed(slots):
+            self._splice(entries, i, placed.get(entries[i]["path"], []))
+        for e in placed.get(None, ()):
+            self._append(entries, e)
         for e in out:
             for c in (e, *e.get("covered", ())):
                 p = c.get("path")
@@ -294,8 +338,7 @@ class _Index:
         if p in self.index:
             return not self.index[p].get("exists", True) and self.replace(entries, {p: e}, set())
         if not (e.get("exists", True) and _valid_path(p) and p == posixpath.normpath(p)):
-            self.pos[p] = len(entries)
-            entries.append(e)
+            self._append(entries, e)
             self.index[p] = e
             self._sort_add(p)
             return True
@@ -308,7 +351,7 @@ class _Index:
                 continue
             if _same_scope(parent, e):
                 rp = self.covered_by.get(q, q)
-                i, root = self.pos.get(rp), self.live.get(rp)
+                i, root = self.slot(rp), self.live.get(rp)
                 if i is None or root is None or entries[i] is not root or self.index.get(rp) is not root:
                     return False
                 covered = list(root.get("covered", ()))
@@ -323,8 +366,7 @@ class _Index:
                 self.dirs.update(ancestors)
                 return True
             break
-        self.pos[p] = len(entries)
-        entries.append(e)
+        self._append(entries, e)
         self.live[p] = self.index[p] = e
         self._sort_add(p)
         self.dirs.update(ancestors)
@@ -413,10 +455,23 @@ def _ledger(key: str) -> _Ledger:
     if not key:
         return _Ledger(None, empty)
     path = _file(key)
-    with _LOADED_LOCK:
-        gate = _READ_LOCKS.setdefault(path, threading.Lock())
-    with gate:
+    gate = _read_gate(path)
+    if not gate.acquire(blocking=False):
+        with _LOADED_LOCK:
+            hit = _LOADED.get(key)
+        if hit is not None and hit.stamp is not None and hit.stamp[0][4] == store_dir():
+            return hit
+        gate.acquire()
+    try:
         return _read_snapshot(key, path, empty)
+    finally:
+        gate.release()
+
+
+def _read_gate(path: Path) -> threading.RLock:
+    """The lock one thread holds while it folds or edits the record at ``path``; others use the loaded ledger."""
+    with _LOADED_LOCK:
+        return _READ_LOCKS.setdefault(path, threading.RLock())
 
 
 def _log_stat(path: Path) -> tuple:
@@ -1675,10 +1730,10 @@ def _decide_candidates(ledger: _Ledger, wanted: set, directories: set) -> list:
         paths.update(ix.under(d))
     roots = {ix.covered_by.get(p, p) for p in paths}
     entries = ledger.data["entries"]
-    if any(r not in ix.pos or entries[ix.pos[r]].get("path") != r for r in roots):
+    slots = {r: ix.slot(r) for r in roots}
+    if any(i is None or entries[i].get("path") != r for r, i in slots.items()):
         return list(_all_entries(ledger.data))
-    roots = sorted(roots, key=ix.pos.__getitem__)
-    return [e for r in roots for e in (entries[ix.pos[r]], *entries[ix.pos[r]].get("covered", ()))
+    return [e for i in sorted(slots.values()) for e in (entries[i], *entries[i].get("covered", ()))
             if e.get("path") in paths]
 
 
