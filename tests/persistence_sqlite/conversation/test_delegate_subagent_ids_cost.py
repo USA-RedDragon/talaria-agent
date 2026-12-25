@@ -1,9 +1,11 @@
 import sqlite3
+from contextlib import contextmanager
 
 from persistence import SessionId
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession, SessionLineageKind
+from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import sessions as store_sessions
 
 
@@ -97,3 +99,63 @@ def test_seed_walk_matches_the_segment_by_segment_walk(backend, scope_a):
     for sid in (tip, "seg2", "root", "branch-tip", "nested-tip", "kid0", "loop-a", "orphan", "blank", "missing", ""):
         with holder._read_ctx() as conn:
             assert store_sessions._delegate_seeds_on(conn, sid) == _old_seeds(holder, sid), sid
+
+
+def test_repeat_poll_after_unrelated_writes_skips_the_tree_scan_with_a_hundred_children(backend, scope_a, monkeypatch):
+    store = backend.open(scope_a)
+    tip = _lineage(store, 3, 100)
+    poll = [SessionId("root"), SessionId(tip)]
+    first = store.lineage.delegate_subagent_ids(poll)
+    for round_ in range(3):
+        store.messages.append(SessionId(tip), NewMessage("user", f"unrelated {round_}"))
+        with sqlite3.connect(store.holder().db_path) as other:
+            other.execute("UPDATE sessions SET title = ? WHERE id = 'kid4'", (f"renamed {round_}",))
+        with _all_traced(monkeypatch) as statements:
+            again = store.lineage.delegate_subagent_ids(poll)
+        assert again == first
+        assert not [s for s in statements if "json_each" in s], statements
+        assert len(statements) <= 5, statements
+
+
+@contextmanager
+def _all_traced(monkeypatch):
+    statements = []
+    borrow = StoreHolder._read_ctx
+
+    @contextmanager
+    def traced(self, *args, **kwargs):
+        with borrow(self, *args, **kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StoreHolder, "_read_ctx", traced)
+        yield statements
+
+def test_cached_subagent_ids_follow_adds_finishes_compressions_and_deletes(backend, scope_a):
+    store = backend.open(scope_a)
+    tip = _lineage(store, 2, 6)
+    poll = [SessionId(tip)]
+
+    def fresh():
+        return set(store_sessions._delegate_subagent_ids_scan(store.holder(), [tip]))
+
+    assert set(store.lineage.delegate_subagent_ids(poll)) == fresh()
+    _kid(store, "late", tip, "sa-late")
+    assert set(store.lineage.delegate_subagent_ids(poll)) == fresh()
+    _kid(store, "nested", "late", "sa-nested")
+    assert "sa-nested" in store.lineage.delegate_subagent_ids(poll)
+    store.sessions.end(SessionId("late"), "agent_close")
+    assert set(store.lineage.delegate_subagent_ids(poll)) == fresh()
+    _rotate(store, "kid0", "kid0-next")
+    assert set(store.lineage.delegate_subagent_ids(poll)) == fresh()
+    holder = store.holder()
+    with sqlite3.connect(holder.db_path) as other:
+        other.execute("DELETE FROM sessions WHERE id = 'nested'")
+    assert "sa-nested" not in store.lineage.delegate_subagent_ids(poll)
+    _kid(store, "nested", "late", "sa-renested")
+    assert "sa-renested" in store.lineage.delegate_subagent_ids(poll)
+    assert set(store.lineage.delegate_subagent_ids(poll)) == fresh()

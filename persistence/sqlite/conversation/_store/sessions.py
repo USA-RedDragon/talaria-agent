@@ -1761,8 +1761,32 @@ def delegate_finished_page(
     return rows, int(total), len(found) > limit
 
 
+_SUBAGENT_MEMBERSHIP_SQL = (
+    "SELECT count(*), max(rowid), (SELECT id FROM sessions WHERE source = 'subagent' ORDER BY rowid DESC LIMIT 1)"
+    " FROM sessions WHERE source = 'subagent'")
+
+
 def delegate_subagent_ids(holder: StoreHolder, session_ids: Sequence[str]) -> list[str]:
+    """The ``_subagent_id`` markers of the delegate tree under ``session_ids``.
+
+    Markers are written when a subagent row is created, so the result changes only when the seeds change or a
+    subagent row is added or removed (a compression
+    continuation is a new row). The last scan per seed set is kept under that
+    membership token; while it holds, a poll reads the seed walk and the token only."""
+    from persistence.sqlite.conversation._store.stored_reads import _SubagentSessionIds
     seeds = _delegate_tree_seeds(holder, session_ids)
+    token = tuple(holder._read_one(_SUBAGENT_MEMBERSHIP_SQL))
+    cache = holder.__dict__.setdefault('_delegate_subagent_ids', _SubagentSessionIds())
+    kept = cache.get(seeds, token)
+    if kept is not None:
+        return list(kept)
+    found = _delegate_subagent_ids_scan(holder, session_ids, seeds)
+    cache.put(seeds, token, tuple(found))
+    return found
+
+
+def _delegate_subagent_ids_scan(holder: StoreHolder, session_ids: Sequence[str], seeds: Optional[str] = None) -> list[str]:
+    seeds = _delegate_tree_seeds(holder, session_ids) if seeds is None else seeds
     with holder._read_ctx() as conn:
         found = conn.execute(
             f"{_DELEGATE_TREE_SQL} SELECT DISTINCT {_SUBAGENT_ID_SQL} FROM tree t CROSS JOIN sessions s ON s.id = t.id "
