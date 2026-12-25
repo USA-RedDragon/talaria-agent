@@ -354,6 +354,13 @@ class _Ledger:
         return frozenset(paths), frozenset(p.rstrip("/") for p in paths), sorted(paths)
 
     @functools.cached_property
+    def open_rows(self) -> tuple[list, list]:
+        """Rows a gate may still ask about (existing, and undecided or with a decision that can be revisited), at
+        the top level and among all rows."""
+        return ([e for e in self.data["entries"] if _may_ask(e)],
+                [e for e in _all_entries(self.data) if _may_ask(e)])
+
+    @functools.cached_property
     def listing(self):
         live = uncovered_entries([e for e in self.data["entries"] if e.get("path")])
         return _freeze({"names": self.data["names"], "entries": [
@@ -382,6 +389,13 @@ def _clone_json(value):
                 result[k] = _clone_json(v)
         return result
     return value
+
+
+def load_names(key: str) -> dict:
+    """The chat's task names and inner-folder cache, without its rows."""
+    data = _snapshot(key)
+    return {"chat": data.get("chat") or key, "names": _clone_json(data.get("names") or {}),
+            "inner": _clone_json(data.get("inner") or {})}
 
 
 def load_listing(key: str):
@@ -770,15 +784,26 @@ def _save_compact(key: str, data: dict, entries: list[dict]) -> None:
         _write_base(key, data, entries, fd)
 
 
-def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> None:
+def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> str:
     """Rewrite the whole record under a new journal id, then empty the journal it now holds."""
     path = _file(key)
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
     compact = [_pack_covered(e) for e in entries]
-    tmp.write_text(json.dumps({**data, "entries": compact, "log": secrets.token_hex(8)}, ensure_ascii=False,
+    token = secrets.token_hex(8)
+    tmp.write_text(json.dumps({**data, "entries": compact, "log": token}, ensure_ascii=False,
                               separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
     os.ftruncate(fd, 0)
+    return token
+
+
+def _publish_base(key: str, data: dict, token: str, fd: int, ix: Optional[_Index]) -> None:
+    """Keep the folded ledger loaded under the new base's stamp, so the next read does not parse it again."""
+    path = _file(key)
+    st, log = path.stat(), os.fstat(fd)
+    base = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir())
+    with _LOADED_LOCK:
+        _LOADED[key] = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix)
 
 
 _JOURNAL_MIN_BYTES = 64 * 1024
@@ -829,7 +854,7 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
         ix = ledger.take_built_index()
     published = _apply(data, ix, op)
     if stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
-        _write_base(key, data, data["entries"], fd)
+        _publish_base(key, data, _write_base(key, data, data["entries"], fd), fd, published)
         return
     line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     os.write(fd, line if log_size == ledger.offset else b"\n" + line)
@@ -871,7 +896,8 @@ def compact(key: str) -> None:
     with _LOCK, _locked(_file(key)) as fd:
         ledger = _ledger(key)
         if ledger.stamp is not None and (ledger.stamp[1][1] or not ledger.data.get("log")):
-            _write_base(key, ledger.data, ledger.data["entries"], fd)
+            ix = ledger.take_built_index()
+            _publish_base(key, ledger.data, _write_base(key, ledger.data, ledger.data["entries"], fd), fd, ix)
 
 
 def _valid_path(path: Any) -> bool:
@@ -1144,6 +1170,13 @@ def _work_product(reason: Any) -> bool:
     return isinstance(reason, str) and bool(_WORK_PRODUCT.search(reason))
 
 
+def _may_ask(e: Any) -> bool:
+    if not isinstance(e, dict) or not e.get("exists", True):
+        return False
+    d = e.get("decision")
+    return not settled(e) or (isinstance(d, dict) and e.get("user") != "keep" and not d.get("handed_over"))
+
+
 def settled(e: dict) -> bool:
     """The agent decided on the entry: deleted it, kept it for good with a reason, or handed it to the user."""
     d = e.get("decision")
@@ -1349,7 +1382,8 @@ def _command_roots(command: str, home: str) -> frozenset:
     return frozenset(command_cache_roots(command, home))
 
 
-def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: bool = True) -> dict:
+def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: bool = True,
+                   rows: Optional[list] = None) -> dict:
     me = creator_id(agent)
     lanes: dict[str, bool] = {}
 
@@ -1359,7 +1393,8 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: 
             lanes[by] = in_lane(data, e, me)
         return lanes[by]
 
-    candidates = [e for e in _all_entries(data) if e.get("source") == "trace" and e.get("exists", True)
+    candidates = [e for e in (_all_entries(data) if rows is None else rows)
+                  if e.get("source") == "trace" and e.get("exists", True)
                   and mine(e) and _valid_path(e.get("path"))]
     if not candidates:
         return data
@@ -1437,14 +1472,22 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
     False nothing runs on the backend: cache folders are only those the home and earlier probes already know."""
     key = chat_key(agent)
     borrowed = data is None
-    data = _retire_caches(agent, _snapshot(key) if borrowed else data, run, probe=probe)
+    rows = every = None
+    if borrowed:
+        ledger = _ledger(key)
+        data = ledger.data
+        if not probe:
+            rows, every = ledger.open_rows
+    kept = _retire_caches(agent, data, run, probe=probe, rows=every)
+    if kept is not data or rows is None:
+        data, rows = kept, kept["entries"]
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
     lanes: dict[str, bool] = {}
     out = []
-    for e in data["entries"]:
+    for e in rows:
         if not e.get("exists", True):
             continue
         by = str(e.get("by") or "")

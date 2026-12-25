@@ -60,6 +60,40 @@ def _gate(deadline: float, name: str, fn, *args):
     return None if got is _TIMED_OUT else got
 
 
+class _Job(threading.Thread):
+    def __init__(self, fn, *args):
+        super().__init__(name="stop-gate-leftovers", daemon=True)
+        self.result = None
+        self._call = (contextvars.copy_context(), fn, args)
+
+    def run(self) -> None:
+        ctx, fn, args = self._call
+        try:
+            self.result = ctx.run(fn, *args)
+        except Exception:
+            logger.debug("stop gate leftovers failed", exc_info=True)
+
+
+def _leftovers_gate(deadline: float, agent) -> Optional[str]:
+    """The leftovers notice, given in this turn when it comes within what is left of the stop-gate budget; a check
+    still running after that goes on alone and its notice is given at the next turn end that does not get a fresh
+    one."""
+    job = getattr(agent, "_leftovers_job", None)
+    if job is not None and job.is_alive():
+        logger.info("stop gates: leftovers of an earlier turn still running; not waiting on it")
+        return None
+    late = job.result if job is not None else None
+    job = _Job(_leftovers_notice, agent)
+    agent._leftovers_job = job
+    job.start()
+    job.join(max(0.0, deadline - time.monotonic()))
+    if job.is_alive():
+        logger.info("stop gates: leftovers still running; its notice comes at the next turn end")
+        return late
+    agent._leftovers_job = None
+    return job.result
+
+
 @dataclass
 class StopGateVerdict:
     """``continue_turn`` True → a nudge was appended; re-enter the turn loop with
@@ -168,7 +202,7 @@ def _leftovers_notice(agent) -> Optional[str]:
         if count > 1:
             logger.warning("leftovers: %s answered without deciding %d item(s); asking again (%d)",
                            created_paths.creator_id(agent), len(items), count)
-        record = created_paths.load(created_paths.chat_key(agent))
+        record = created_paths.load_names(created_paths.chat_key(agent))
         names = record.get("names") or {}
         inner = created_paths.inner_items(agent, record, items, None)
         return created_paths.notice_text(items, created_paths.creator_id(agent), names, attempt=count, inner=inner,
@@ -362,7 +396,7 @@ def apply_stop_gates(
         return _continue(
             "Before finishing, review outstanding delegate_task results. Acknowledge only results you have "
             "accounted for. If you cannot, report what remains unresolved.", "_verification_stop_synthetic")
-    _leftovers = _gate(_deadline, "leftovers", _leftovers_notice, agent)
+    _leftovers = _leftovers_gate(_deadline, agent)
     if _leftovers:
         final_msg["finish_reason"] = "leftovers_required"
         _hold_report(agent, final_response)
