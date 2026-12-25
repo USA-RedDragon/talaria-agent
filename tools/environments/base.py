@@ -25,7 +25,7 @@ from typing import Callable, Iterable
 
 from agent import gc_cleanup
 from hermes_constants import get_hermes_home
-from tools.interrupt import consume_yield, is_interrupted, is_thread_interrupted
+from tools.interrupt import acting_for_tid, add_waker, consume_yield, is_interrupted, is_thread_interrupted
 from tools.environments.base_output import (
     ProcessHandle, _finalize_wait_result, _new_output_collector, _start_drain_thread,
 )
@@ -34,7 +34,7 @@ from tools.environments.base_session_env import (
     _wrap_command_script,
 )
 from tools.environments.base_processes import LongLivedProcessMixin
-from tools.environments.base_wait import _WaitTrace
+from tools.environments.base_wait import _BlockingWait, _WaitTrace
 from tools.terminal_tool_sudo_askpass import fill_timeout_token, sudo_askpass_supported_once
 from utils import atomic_json_write, env_var_enabled, file_signature, read_json_or_empty
 
@@ -50,6 +50,7 @@ _DEBUG_INTERRUPT = env_var_enabled("HERMES_DEBUG_INTERRUPT")
 # The inner poll loop is what returns partial output + returncode 124; this outer bound only exists for when
 # that loop itself never returns (family A of #94285: a blocked wait that silently disables asyncio timers).
 _EXECUTE_WAIT_BOUND_GRACE_S = 2.0
+_BLOCKING_WAIT_SLICE_S = 30.0
 
 if _DEBUG_INTERRUPT:
     # quiet_mode forces the `tools` logger to ERROR on CLI startup, which would
@@ -597,6 +598,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
+        blocking = _BlockingWait.open(proc)
+        if blocking is not None:
+            return self._wait_blocking(
+                blocking, proc, timeout, output, watch_interrupt_tid, yield_handler, yield_after)
         drain_stop = threading.Event() if yield_handler is not None else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
@@ -668,6 +673,84 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # The drain thread exits promptly after bash does (~300ms idle check);
         # a long join here would itself indicate a bug in the drain loop.
         drain_thread.join(timeout=2)
+        return self._finish_natural_exit(proc, output, trace)
+
+    def _wait_blocking(self, wait: "_BlockingWait", proc, timeout, output, watch_interrupt_tid,
+                       yield_handler, yield_after) -> dict:
+        """``_wait_for_process`` for a child with a pidfd and a real stdout fd: one selector blocks on
+        the pipe, the child's exit and a wakeup poked by ``/stop`` or a yield request, so a quiet
+        command costs no wakeups beyond its deadlines (and ``_BLOCKING_WAIT_SLICE_S``)."""
+        start = time.monotonic()
+        deadline = start + timeout
+        activity = {"last_touch": start, "start": start}
+        trace = _WaitTrace(proc, timeout, enabled=_DEBUG_INTERRUPT, logger=logger)
+        trace.enter()
+        remove_waker = add_waker(
+            (threading.current_thread().ident, acting_for_tid.get(), watch_interrupt_tid), wait.wakeup.poke)
+        try:
+            try:
+                while not wait.exited:
+                    trace.iterations += 1
+                    wait.wakeup.consume()
+                    if is_interrupted() or is_thread_interrupted(watch_interrupt_tid):
+                        trace.interrupted()
+                        self._kill_process(proc)
+                        wait.drain_after_exit(proc, output)
+                        return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
+                                "hermes_interrupted": True}
+                    yield_reason, yield_extra = None, {}
+                    if yield_handler is not None:
+                        if consume_yield(watch_interrupt_tid):
+                            yield_reason = "user_message"
+                        elif yield_after is not None and time.monotonic() - start >= yield_after:
+                            yield_reason, yield_after = "auto_background", None
+                            yield_extra = {"yielded_after_s": round(time.monotonic() - start, 1)}
+                    if yield_reason is not None:
+                        wait.flush_decoder(output)
+                        with contextlib.suppress(AttributeError):
+                            proc._hermes_output_markers = tuple(m for m in (self._pipe_marker, self._cwd_marker) if m)
+                        try:
+                            handed = yield_handler(proc, output.render())
+                        except Exception:
+                            logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
+                            handed = None
+                        if handed is not None:
+                            wait.release_stdout()
+                            output.close_spill()
+                            return {**handed, "yield_reason": yield_reason, **yield_extra}
+                        wait.reset_decoder()
+                    now = time.monotonic()
+                    if now > deadline:
+                        trace.timed_out()
+                        self._kill_process(proc)
+                        wait.drain_after_exit(proc, output)
+                        rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
+                        if output.total_chars == 0:
+                            rendered = rendered.lstrip()
+                        return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+                    touch_activity_if_due(activity, "terminal command running")
+                    trace.heartbeat()
+                    due = [deadline - now + 0.001, activity["last_touch"] + activity.get("interval", 10.0) - now,
+                           _BLOCKING_WAIT_SLICE_S]
+                    if yield_handler is not None and yield_after is not None:
+                        due.append(start + yield_after - now)
+                    wait.wait_once(output, max(min(due), 0.0))
+            except (KeyboardInterrupt, SystemExit):
+                trace.exception_exit()
+                try:
+                    self._kill_process(proc)
+                    wait.drain_after_exit(proc, output)
+                except Exception:
+                    pass  # cleanup is best-effort
+                raise
+            wait.drain_after_exit(proc, output)
+            proc.poll()
+        finally:
+            remove_waker()
+            wait.close()
+        return self._finish_natural_exit(proc, output, trace)
+
+    def _finish_natural_exit(self, proc, output, trace) -> dict:
         try:
             proc.stdout.close()
         except Exception:

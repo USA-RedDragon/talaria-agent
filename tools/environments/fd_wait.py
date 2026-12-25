@@ -17,6 +17,7 @@ import os
 import selectors
 import stat
 import sys
+import weakref
 
 
 class FdWaiter:
@@ -35,6 +36,16 @@ class FdWaiter:
         """True as soon as the fd is readable (EOF and hangup included), False when
         *timeout_s* elapses idle."""
         return bool(self._selector.select(max(timeout_s, 0)))
+
+    def add(self, fd: int) -> None:
+        self._selector.register(fd, selectors.EVENT_READ)
+
+    def remove(self, fd: int) -> None:
+        self._selector.unregister(fd)
+
+    def ready(self, timeout_s: float | None) -> set[int]:
+        """The registered fds that are readable, waiting up to *timeout_s* (None: until one is)."""
+        return {key.fd for key, _ in self._selector.select(None if timeout_s is None else max(timeout_s, 0))}
 
     def close(self) -> None:
         self._selector.close()
@@ -56,3 +67,59 @@ def open_fd_waiter(fd: int):
         if sys.platform == "darwin" and stat.S_ISCHR(os.fstat(fd).st_mode):
             raise
     return FdWaiter(fd, selectors.PollSelector)
+
+
+def open_exit_fd(proc) -> int | None:
+    """A pidfd that turns readable when *proc* exits, or None where the platform, the handle or
+    the host cannot give one (callers then poll). Only for a child not yet reaped."""
+    pid = getattr(proc, "pid", None)
+    if not hasattr(os, "pidfd_open") or not isinstance(pid, int) or pid <= 0:
+        return None
+    if getattr(proc, "returncode", None) is not None:
+        return None
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return None
+    if getattr(proc, "returncode", None) is not None:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _close_fds(*fds: int) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class Wakeup:
+    """A self-pipe another thread pokes to end a selector wait early. Its fds close with
+    ``close()`` or, failing that, when it is collected."""
+
+    def __init__(self) -> None:
+        self._read, self._write = os.pipe()
+        os.set_blocking(self._read, False)
+        os.set_blocking(self._write, False)
+        self._finalizer = weakref.finalize(self, _close_fds, self._read, self._write)
+
+    def fileno(self) -> int:
+        return self._read
+
+    def poke(self) -> None:
+        try:
+            os.write(self._write, b"\0")
+        except OSError:
+            pass
+
+    def consume(self) -> None:
+        try:
+            while os.read(self._read, 512):
+                pass
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._finalizer()

@@ -71,7 +71,7 @@ _LOOP_BLOCKED_DUMP_GRACE_S = 5.0
 # thread returns to Python, so the sync wait is sliced to observe /stop or SIGINT promptly.
 # Slice the wait so a /stop or SIGINT during a bounded sync call is observed within this window rather than
 # at the full deadline (#94285, tools/test_local_interrupt_cleanup).
-_BOUNDED_SYNC_WAIT_SLICE_S = 0.2
+_BOUNDED_SYNC_WAIT_SLICE_S = 1.0
 
 
 class DeadlineExpired(TimeoutError):

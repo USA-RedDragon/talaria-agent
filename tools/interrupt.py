@@ -3,6 +3,7 @@ agent session does not kill tools in other sessions (the gateway runs many agent
 process). The agent passes its execution thread id to set_interrupt(); tools call
 is_interrupted(), which checks the CURRENT thread."""
 
+import contextlib
 import contextvars
 import logging
 import threading
@@ -26,6 +27,7 @@ _interrupt_reasons: dict[int, str] = {}
 # instead of killing it, so a mid-turn user message is not parked behind it.
 _yield_threads: set[int] = set()
 _lock = threading.Lock()
+_wakers: dict[int, list[Callable[[], None]]] = {}
 # Tool-worker tid a deadline worker acts for. ``run_bounded_sync`` runs its worker under
 # ``contextvars.copy_context()``, so a guard chain moved onto that worker still honours
 # ``/stop`` aimed at the tool thread that spawned it (``is_interrupted`` checks both).
@@ -64,6 +66,9 @@ def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | N
         if not active:
             _yield_threads.discard(tid)
         _snapshot = set(_interrupted_threads) if _DEBUG_INTERRUPT else None
+        wakers = list(_wakers.get(tid, ())) if active else ()
+    for wake in wakers:
+        wake()
     if _DEBUG_INTERRUPT:
         logger.info(
             "[interrupt-debug] set_interrupt(active=%s, target_tid=%s) "
@@ -98,7 +103,33 @@ def request_yield(thread_id: int) -> bool:
         if isinstance(thread_id, ToolWorkerId) and thread_id._retired:
             return False
         _yield_threads.add(thread_id)
-        return True
+        wakers = list(_wakers.get(thread_id, ()))
+    for wake in wakers:
+        wake()
+    return True
+
+
+def add_waker(thread_ids, wake: Callable[[], None]) -> Callable[[], None]:
+    """Call *wake* (it must not block) whenever an interrupt or a yield is requested for one of
+    *thread_ids* (``None`` entries are skipped), so a blocked wait can return at once instead of
+    polling these bits. Returns the function that removes it."""
+    tids = {tid for tid in thread_ids if tid is not None}
+    with _lock:
+        for tid in tids:
+            _wakers.setdefault(tid, []).append(wake)
+
+    def remove() -> None:
+        with _lock:
+            for tid in tids:
+                entries = _wakers.get(tid)
+                if entries is None:
+                    continue
+                with contextlib.suppress(ValueError):
+                    entries.remove(wake)
+                if not entries:
+                    del _wakers[tid]
+
+    return remove
 
 
 def consume_yield(thread_id: int | None) -> bool:
