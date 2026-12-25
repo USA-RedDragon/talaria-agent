@@ -14,6 +14,7 @@ offset. Other processes are handled by providers that plugins register under a b
 
 import contextvars
 import logging
+import threading
 import time
 from typing import Any, Iterable, Optional
 
@@ -188,7 +189,7 @@ class ProcessHandoffMixin:
         backend = state.get("backend") or ""
         if len(files) != 3 or not backend:
             return False
-        env = _environment_for(backend, session)
+        env = self._reattach_environment(backend, session)
         session.env_ref = env
         session.pid_scope = "sandbox"
         session.backend = backend
@@ -198,6 +199,17 @@ class ProcessHandoffMixin:
         context.run(_bind_session_context, session.parent_session_id)
         context.run(self._track_env_started, session, env, files)
         return True
+
+    def _reattach_environment(self, backend: str, session) -> Any:
+        """One environment per backend, conversation, sandbox, task and cwd for the processes taken over: the poller
+        group is keyed by the environment, so a fresh one per process ran a poller thread per process."""
+        key = (backend, session.parent_session_id, session.sandbox_key, session.task_id or "default", session.cwd)
+        with _REATTACH_ENVS_LOCK:
+            envs = self.__dict__.setdefault("_reattach_envs", {})
+            env = envs.get(key)
+            if env is None:
+                env = envs[key] = _environment_for(backend, session)
+        return env
 
     def _reattach_provider_session(self, session, kind, state: dict) -> bool:
         provider = (self._reattach_providers or {}).get(kind)
@@ -211,6 +223,9 @@ class ProcessHandoffMixin:
         session.backend = kind
         self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
         return True
+
+
+_REATTACH_ENVS_LOCK = threading.Lock()
 
 
 def _bind_session_context(session_id: str) -> None:
