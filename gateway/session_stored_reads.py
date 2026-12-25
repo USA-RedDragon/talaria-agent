@@ -527,20 +527,21 @@ async def transcript(connection, ref, params):
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
                                          tool_details=tool_details)
-    from gateway.session_poll_cache import cache_for
+    from gateway.session_poll_cache import transcript_cache_for
     authority = connection.authority
     store = authority_persistence(authority)
-    cache = cache_for(authority)
+    cache = transcript_cache_for(authority)
     live = authority.sessions.get(ref.session_id)
     key = ('transcript', binding, cursor, limit, inline_images, tool_details)
-    generation = None
+    policy = None
     if live is not None and live.source is not None:
         authorize(connection, ref, params, 'session:read')
         proof = _route_proof(authority, live)
         if proof is not None:
-            generation, cached = await asyncio.to_thread(_cached_page, store, cache, key, proof)
+            policy, cached = await asyncio.to_thread(
+                _cached_page, store, cache, ref.session_id, key, proof)
             if authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live):
-                generation = None
+                policy = None
             elif cached is not None:
                 authorize(connection, ref, params, 'session:read')
                 return cached
@@ -548,14 +549,20 @@ async def transcript(connection, ref, params):
 
     def read():
         tail = {}
+        generation = store.sessions.read_generation()
+        lineage = store.lineage.resume_lineage_ids(target)
+        token = None if policy is None else store.messages.transcript_token(lineage)
         result = {'session_id': ref.session_id, **read_transcript(
-            store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
+            store, target, lineage, binding, held, limit,
             profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details, tail=tail)}
-        if generation is not None and (not result['reset'] or held is None):
-            cache.put(key, generation, result)
+        if (token is not None and (not result['reset'] or held is None)
+                and store.lineage.resume_lineage_ids(target) == lineage):
+            remember = partial(cache.put, ref.session_id, policy=policy, generation=generation, lineage=lineage,
+                               token=token)
+            remember(key=key, result=result)
             if (end := tail.get('cursor')) and end != cursor:
-                cache.put(('transcript', binding, end, limit, inline_images, tool_details), generation,
-                          {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})
+                remember(key=('transcript', binding, end, limit, inline_images, tool_details),
+                         result={'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})
         return result
     return await asyncio.to_thread(read)
 
@@ -575,8 +582,12 @@ def _route_proof(authority, live):
     return live.route, source.to_dict(), entry.session_id, adapter.policies.get(source.chat_id)
 
 
-def _cached_page(store, cache, key, proof):
+def page_policy(proof):
     from agent.redact_phone_policy import chat_keeps_phone_numbers
     from storage_limits import resolved_max_resume_messages
-    generation = store.sessions.read_generation(), proof, resolved_max_resume_messages(), chat_keeps_phone_numbers()
-    return generation, cache.get(key, generation)
+    return proof, resolved_max_resume_messages(), chat_keeps_phone_numbers()
+
+
+def _cached_page(store, cache, session_id, key, proof):
+    policy, generation = page_policy(proof), store.sessions.read_generation()
+    return policy, cache.get(session_id, key, policy, generation, store.messages.transcript_token)

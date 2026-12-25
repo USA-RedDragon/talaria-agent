@@ -1271,3 +1271,7 @@ class MessageRepository(Protocol):
     def transcript_cursor_state(self, session_id: SessionId, through_id: MessageId, lineage_ids: Sequence[SessionId]) -> tuple[int, int, int]:
         """``(live rows, inactive rows, transcript revision)`` over ``lineage_ids``: the session's own live rows with id at most ``through_id`` plus every live row of the other segments, every inactive row, and the summed per-session revision. An append to the session moves none of them; a compaction or rewind moves the second, a deletion of a counted row the first, an in-place rewrite of a displayed row (a reaction, a display kind) the third."""
         ...
+
+    def transcript_token(self, lineage_ids: Sequence[SessionId]) -> Optional[str]:
+        """An opaque token of what a transcript read of ``lineage_ids`` depends on: equal tokens mean no message of those segments was written, rewritten, compacted or deleted, no segment was continued or removed, and no local receipt moved between them; writes to other sessions leave it. None when the store cannot tell."""
+        ...

@@ -174,3 +174,6 @@ class StoredReadsMixin(MessageBase):
         sessions = self._sessions(scope)
         revision = sum(int(sessions[sid].get("transcript_revision", 0)) for sid in dict.fromkeys(ids) if sid in sessions)
         return live, inactive, revision
+
+    def transcript_token(self, lineage_ids: Sequence[SessionId]) -> Optional[str]:
+        return None

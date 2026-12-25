@@ -138,6 +138,34 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     return int(row[0]), int(row[1]), int(row[2])
 
 
+_TRANSCRIPT_TOKEN_TRIGGERS = (
+    'messages_listing_revision_insert', 'messages_listing_revision_delete', 'messages_listing_revision_update',
+    'messages_transcript_revision_update', 'messages_display_revision_update', 'messages_resume_revision_update',
+    'messages_resume_order_update', 'state_meta_listing_version_insert', 'state_meta_listing_version_update',
+    'state_meta_listing_version_delete')
+
+
+def transcript_token(holder: StoreHolder, lineage_ids: list[str]) -> Optional[str]:
+    """An opaque token of what a transcript read of *lineage_ids* depends on, from one statement: each segment's
+    message revisions and session row, the sessions continuing any of them, and the local receipt version. Any
+    message write, rewrite, compaction or deletion there, a rotation, a deletion of a segment, or a receipt move
+    changes it; writes to other sessions do not. None when a trigger it relies on is missing."""
+    ids = json.dumps(sorted(set(lineage_ids)))
+    found = holder._read_one(
+        f"SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN"
+        f" ({_placeholders(_TRANSCRIPT_TOKEN_TRIGGERS)})),"
+        " (SELECT json_group_array(json_array(j.value, COALESCE(r.revision, 0), s.transcript_revision,"
+        " s.parent_session_id, s.end_reason, s.ended_at)) FROM json_each(?) j"
+        " LEFT JOIN session_listing_revisions r ON r.session_id = j.value LEFT JOIN sessions s ON s.id = j.value),"
+        " (SELECT json_array(count(*), max(rowid)) FROM sessions WHERE parent_session_id IN"
+        " (SELECT value FROM json_each(?))),"
+        " (SELECT value FROM state_meta WHERE key = 'gateway.listing_meta_version.v1')",
+        (*_TRANSCRIPT_TOKEN_TRIGGERS, ids, ids))
+    if found is None or found[0] != len(_TRANSCRIPT_TOKEN_TRIGGERS):
+        return None
+    return json.dumps(list(found[1:]))
+
+
 def transcript_display_index_complete(holder: StoreHolder, segment: str) -> bool:
     """Whether every displayed row of *segment* has its display slot (``_ensure_display_order``'s check, read
     only, on the caller's ``transcript_read_snapshot`` when one is open). A store without the display columns

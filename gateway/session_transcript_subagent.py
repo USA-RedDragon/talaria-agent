@@ -28,7 +28,7 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
         raise AuthorityRefusal('not_found')
     authorize(connection, ref, params, 'session:read')
     return await asyncio.to_thread(_read, authority, authority.sessions[ref.session_id], ref, binding, held,
-                                   limit, inline_images, tool_details)
+                                   limit, inline_images, tool_details, params.get('cursor'))
 
 
 def _child(authority, live, ref, subagent_id):
@@ -64,9 +64,10 @@ def _brief(store, child, record):
     return goal, context
 
 
-def _read(authority, live, ref, binding, held, limit, inline_images, tool_details=0):
+def _read(authority, live, ref, binding, held, limit, inline_images, tool_details=0, cursor=None):
     from gateway.session_authorities import owner_scope
-    from gateway.session_stored_reads import read_transcript
+    from gateway.session_poll_cache import transcript_cache_for
+    from gateway.session_stored_reads import page_policy, read_transcript
 
     subagent_id = binding[1]
     with owner_scope(authority):  # every store read goes through the owning authority's own store
@@ -74,9 +75,21 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
         if child is None:
             return unavailable(ref.session_id, subagent_id, running)
         store = authority_persistence(authority)
-        page = read_transcript(store, child, store.lineage.delegated_child_lineage_ids(child), binding, held, limit,
+        cache = transcript_cache_for(authority)
+        policy = page_policy((ref.session_id, running, (record or {}).get('goal'), (record or {}).get('context')))
+        key = ('subagent', binding, cursor, limit, inline_images, tool_details)
+        generation = store.sessions.read_generation()
+        if (cached := cache.get(child, key, policy, generation, store.messages.transcript_token)) is not None:
+            return cached
+        lineage = store.lineage.delegated_child_lineage_ids(child)
+        token = store.messages.transcript_token(lineage)
+        page = read_transcript(store, child, lineage, binding, held, limit,
                                profile_home=authority.profile_id, inline_images=inline_images,
                                tool_details=tool_details)
         goal, context = _brief(store, child, record)
-    return {'session_id': ref.session_id, **page, 'subagent_id': subagent_id, 'available': True,
-            'running': running, 'child_session_id': child, 'goal': goal, 'context': context}
+        result = {'session_id': ref.session_id, **page, 'subagent_id': subagent_id, 'available': True,
+                  'running': running, 'child_session_id': child, 'goal': goal, 'context': context}
+        if (token is not None and (not page['reset'] or held is None)
+                and store.lineage.delegated_child_lineage_ids(child) == lineage):
+            cache.put(child, key, policy, generation, lineage, token, result)
+    return result

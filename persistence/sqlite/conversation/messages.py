@@ -831,5 +831,10 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return stored_reads.transcript_cursor_state(holder, session_id, int(through_id), [str(s) for s in lineage_ids])
 
+    def transcript_token(self, lineage_ids: Sequence[SessionId]) -> Optional[str]:
+        holder = self._store.holder()
+        with _refusals(holder):
+            return stored_reads.transcript_token(holder, [str(s) for s in lineage_ids])
+
 
 register_repository("messages", SQLiteMessageRepository)
