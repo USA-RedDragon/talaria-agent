@@ -115,9 +115,11 @@ async def test_slow_handoff_does_not_block_later_polls(monkeypatch):
     task = asyncio.ensure_future(_watch())
     await asyncio.wait_for(started.wait(), timeout=5)
 
-    # Give the loop real turns to poll while the handoff is stuck.
-    for _ in range(20):
-        await _real_sleep(0)
+    # Give the loop real turns to poll while the handoff is stuck; each tick hops to a thread for its store.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while db.polls < 2 and loop.time() < deadline:
+        await _real_sleep(0.001)
 
     polls_while_stuck = db.polls
     release.set()

@@ -125,3 +125,65 @@ async def test_watcher_wraps_calls_via_asyncio_to_thread(monkeypatch):
     assert "list_pending_handoffs" in wrapped
     assert "claim_handoff" in wrapped
     assert "complete_handoff" in wrapped
+
+
+class _SlowScopeRunner:
+    """A runner whose ``persistence`` resolves its profile scope the way the gateway's does."""
+
+    def __init__(self, store, home):
+        self._store = store
+        self._home = home
+        self._process_handoff = _make_fake_runner(store)._process_handoff
+        states = iter([True, False])
+
+        class _Running:
+            def __bool__(_self):
+                return next(states, False)
+
+        self._running = _Running()
+
+    @property
+    def persistence(self):
+        import persistence_assembly
+        persistence_assembly.profile_scope(home=self._home)
+        return self._store
+
+
+@pytest.mark.asyncio
+async def test_scope_resolution_on_a_slow_filesystem_leaves_the_loop_responsive(monkeypatch, tmp_path):
+    import pathlib
+
+    real_resolve = pathlib.Path.resolve
+
+    def _slow_resolve(self, *args, **kwargs):
+        import time
+        time.sleep(0.3)
+        return real_resolve(self, *args, **kwargs)
+
+    home = tmp_path / "slow-home"
+    home.mkdir()
+    monkeypatch.setattr(pathlib.Path, "resolve", _slow_resolve)
+    coordination = _RecordingCoordination()
+    real_sleep = asyncio.sleep
+    gaps = []
+
+    async def _beat():
+        loop = asyncio.get_running_loop()
+        last = loop.time()
+        while True:
+            await real_sleep(0.005)
+            now = loop.time()
+            gaps.append(now - last)
+            last = now
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="store-executor") as executor:
+        fake = _SlowScopeRunner(_Store(coordination, executor), home)
+        beat = asyncio.ensure_future(_beat())
+        await real_sleep(0.02)
+        try:
+            await _run_one_tick(fake, monkeypatch)
+        finally:
+            beat.cancel()
+
+    assert coordination.ran_on("list_pending_handoffs", "store-executor")
+    assert max(gaps) < 0.05, max(gaps)

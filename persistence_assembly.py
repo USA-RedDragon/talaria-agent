@@ -99,6 +99,30 @@ class Persistence:
         self.close()
 
 
+_CANONICAL_FOLDERS: dict[str, Path] = {}
+
+
+def _canonical_folder(target: Path) -> Path:
+    """``target`` expanded and resolved, remembered per process once it exists on disk: a missing folder is resolved
+    again on each call, since part of it may later turn out to be a symlink."""
+    raw = str(target)
+    cached = _CANONICAL_FOLDERS.get(raw)
+    if cached is not None:
+        return cached
+    expanded = target.expanduser()
+    try:
+        canonical = expanded.resolve(strict=True)
+    except OSError:
+        return expanded.resolve(strict=False)
+    _CANONICAL_FOLDERS[raw] = canonical
+    return canonical
+
+
+def reset_profile_scope_cache() -> None:
+    """Forget every remembered canonical folder (for tests that move a home on disk)."""
+    _CANONICAL_FOLDERS.clear()
+
+
 def profile_scope(profile: Optional[str] = None, *, home: Optional[Path] = None) -> ProfileScope:
     """The scope a target names: an explicit ``home`` first, then a named profile under the default root, then the
     current home. Only a named profile's own home carries its name; any other target is its own root, labelled
@@ -113,7 +137,7 @@ def profile_scope(profile: Optional[str] = None, *, home: Optional[Path] = None)
         target = get_default_hermes_root()
     else:
         target = get_hermes_home()
-    canonical = target.expanduser().resolve(strict=False)
+    canonical = _canonical_folder(target)
     name = profile_name_for_home(canonical)
     if name is not None and name != "default" and (named_profile_home(canonical) or canonical) == canonical:
         return ProfileScope(profile_dir=canonical, name=name)
