@@ -324,7 +324,7 @@ async def run_bounded_async(
 
 # --- Bounded execution — sync flavor -------------------------------------------
 
-_MAX_IDLE_WORKERS = 8
+_MAX_IDLE_WORKERS = 64
 _IDLE_WORKER_SECONDS = 60.0
 
 

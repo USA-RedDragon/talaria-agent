@@ -71,7 +71,16 @@ def open_fd_waiter(fd: int):
 
 def open_exit_fd(proc) -> int | None:
     """A pidfd that turns readable when *proc* exits, or None where the platform, the handle or
-    the host cannot give one (callers then poll). Only for a child not yet reaped."""
+    the host cannot give one (callers then poll). Only for a child not yet reaped. A handle with no
+    host process (a device command) may offer ``exit_fileno()``: a new fd, owned by the caller, that
+    turns readable once ``poll()`` reports the exit."""
+    exit_fileno = getattr(proc, "exit_fileno", None)
+    if callable(exit_fileno):
+        try:
+            fd = exit_fileno()
+        except Exception:
+            return None
+        return fd if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0 else None
     pid = getattr(proc, "pid", None)
     if not hasattr(os, "pidfd_open") or not isinstance(pid, int) or pid <= 0:
         return None
