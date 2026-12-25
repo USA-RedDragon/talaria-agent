@@ -26,7 +26,8 @@ from ._store.messages import (
     _resume_lineage_ids, get_ancestor_display_prefix, get_conversation_root, is_explicit_fork_child,
     resolve_resume_target_on,
 )
-from ._store.sessions import delegate_descendant_ids, delegate_finished_page, delegate_subagent_ids
+from ._store.sessions import (
+    delegate_descendant_ids, delegate_finished_page, delegate_finished_token, delegate_subagent_ids)
 from ._store.stored_reads import session_current_segments, transcript_lineage_ids
 from ._errors import refusals
 from .messages import _message_dict, _stamp
@@ -184,6 +185,11 @@ class SQLiteLineageRepository:
                 exclude_subagent_ids=[str(sid) for sid in exclude_subagent_ids])
         return FinishedDelegatePage(
             rows=tuple(FinishedDelegate(SessionId(sid), key) for sid, key in rows), total=total, more=more)
+
+    def delegate_finished_token(self, session_ids):
+        holder = self._store.holder()
+        with refusals(holder):
+            return delegate_finished_token(holder, [str(sid) for sid in session_ids])
 
     def delegate_subagent_ids(self, session_ids):
         holder = self._store.holder()

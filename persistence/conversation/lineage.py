@@ -6,7 +6,7 @@ Sessions form a tree through ``parent_session_id``. A compression continuation i
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Hashable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..core.identity import JsonValue, MessageId, SessionId
 from .messages import ConversationMessage, NewMessage, RowStamp
@@ -157,6 +157,10 @@ class LineageRepository(Protocol):
 
     def delegate_finished_page(self, session_ids: Sequence[SessionId], *, limit: int, after: Optional[tuple[float, str]] = None, exclude_subagent_ids: Sequence[str] = ()) -> FinishedDelegatePage:
         """The delegate subagents the sessions own (as ``delegate_descendant_ids``) as one keyset page: each subagent once, as its last compression segment, never a segment ended by compression; the ones named in ``exclude_subagent_ids`` (the live roster) left out. Ordered ``(sort_time, session_id)`` descending; ``after`` is the ``(sort_time, session_id)`` of the last row already read and the page holds up to ``limit`` rows strictly below it, so a row that finishes meanwhile never moves or repeats one."""
+        ...
+
+    def delegate_finished_token(self, session_ids: Sequence[SessionId]) -> Hashable:
+        """A value equal across two reads of an unchanged store that differs once anything a finished roster of the sessions is built from changes: the delegate subagent rows they own (as ``delegate_descendant_ids``) and their fields, the durable subagent record of each, and the first message of a row with no goal stamp."""
         ...
 
     def delegate_subagent_ids(self, session_ids: Sequence[SessionId]) -> tuple[str, ...]:

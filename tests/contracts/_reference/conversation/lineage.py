@@ -277,6 +277,9 @@ class InMemoryLineageRepository:
             rows=tuple(FinishedDelegate(SessionId(sid), float(key)) for key, sid in below[:limit]),
             total=len(keyed), more=len(below) > limit)
 
+    def delegate_finished_token(self, session_ids: Sequence[SessionId]) -> str:
+        return repr((self._owned_delegate_rows(session_ids), self._backend.scope_store(self._backend.scope)))
+
     def delegate_subagent_ids(self, session_ids: Sequence[SessionId]) -> tuple[str, ...]:
         ids = (row["model_config"].get("_subagent_id") for _, row in self._owned_delegate_rows(session_ids))
         return tuple(dict.fromkeys(i for i in ids if isinstance(i, str)))

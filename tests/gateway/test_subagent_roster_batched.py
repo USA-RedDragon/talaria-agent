@@ -73,6 +73,27 @@ async def test_repeat_poll_after_an_unrelated_write_reads_in_a_fixed_number_of_s
 
 
 @pytest.mark.asyncio
+async def test_repeat_polls_with_no_child_change_skip_the_page_reads(tmp_path, monkeypatch):
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, mine, _, mine_sid, _other):
+        store = authority_persistence(authority)
+        _bulk(store, mine_sid, COUNT)
+        assert len(await _finished(connection, mine.session_id)) == COUNT
+        holder = store.sessions._store.holder()
+        writes = [lambda index: seed_session(store, f'unrelated-{index}', 'cli'),
+                  lambda index: holder._execute_write(lambda conn: conn.execute(
+                      "UPDATE sessions SET title = ? WHERE id = 'kid-7'", (f'renamed {index}',)))]
+        for index in range(4):
+            writes[index % 2](index)
+            with _traced(monkeypatch) as statements:
+                rows = await _finished(connection, mine.session_id)
+            assert rows == _uncached(store, mine_sid)
+            reads = _reads(statements)
+            assert len(reads) <= 5, reads
+            assert not any('INDEXED BY idx_sessions_subagent_finished' in sql or 'FROM resumable_subagents WHERE' in sql
+                           for sql in reads), reads
+
+
+@pytest.mark.asyncio
 async def test_roster_matches_the_uncached_read_as_children_finish_are_deleted_and_renamed(tmp_path, monkeypatch):
     async with _two_chats(tmp_path, monkeypatch) as (connection, authority, mine, _, mine_sid, _other):
         store = authority_persistence(authority)
@@ -101,6 +122,25 @@ async def test_roster_matches_the_uncached_read_as_children_finish_are_deleted_a
         assert rows == _uncached(store, mine_sid)
         assert {r['child_session_id']: r['model'] for r in rows}['kid-5'] == 'm-9'
 
+        seed_session(store, 'kid-open', 'subagent', parent_session_id=mine_sid, model='m-1',
+                     model_config={'_delegate_from': mine_sid, '_subagent_id': 'sa-0-kid-open'})
+        rows = await _finished(connection, mine.session_id)
+        assert rows == _uncached(store, mine_sid)
+        assert {r['subagent_id']: r['status'] for r in rows}['sa-0-kid-open'] == 'unknown'
+        holder._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET ended_at = started_at + 5, end_reason = 'agent_close', tool_call_count = 3"
+            " WHERE id = 'kid-open'"))
+        rows = await _finished(connection, mine.session_id)
+        assert rows == _uncached(store, mine_sid)
+        assert {r['subagent_id']: (r['status'], r['tool_count']) for r in rows}['sa-0-kid-open'] == ('completed', 3)
+
+        seed_session(store, 'grandkid', 'subagent', parent_session_id='kid-6', model='m-1',
+                     model_config={'_delegate_from': 'kid-6', '_subagent_id': 'sa-0-grandkid',
+                                   '_delegate_goal': 'NESTED'}, end_reason='agent_close')
+        rows = await _finished(connection, mine.session_id)
+        assert rows == _uncached(store, mine_sid)
+        assert {r['subagent_id']: r['parent_id'] for r in rows}['sa-0-grandkid'] == 'sa-0-kid-6'
+
 
 @pytest.mark.asyncio
 async def test_a_ledger_outcome_change_reaches_the_roster(tmp_path, monkeypatch):
@@ -117,6 +157,17 @@ async def test_a_ledger_outcome_change_reaches_the_roster(tmp_path, monkeypatch)
         assert rows == _uncached(store, mine_sid)
         failed = {r['subagent_id']: r for r in rows}['sa-0-kid-1']
         assert (failed['status'], failed['failure_reason']) == ('failed', 'boom')
+        holder._execute_write(lambda conn: conn.execute(
+            "UPDATE resumable_subagents SET stop_cause = 'user', record_json = '{\"outcome\": \"stopped\"}'"
+            " WHERE subagent_id = 'sa-0-kid-1'"))
+        rows = await _finished(connection, mine.session_id)
+        assert rows == _uncached(store, mine_sid)
+        stopped = {r['subagent_id']: r for r in rows}['sa-0-kid-1']
+        assert (stopped['status'], stopped['stop_cause']) == ('stopped', 'user')
+        holder._execute_write(lambda conn: conn.execute("DELETE FROM resumable_subagents"))
+        rows = await _finished(connection, mine.session_id)
+        assert rows == _uncached(store, mine_sid)
+        assert {r['status'] for r in rows} == {'completed'}
 
 
 @pytest.mark.asyncio

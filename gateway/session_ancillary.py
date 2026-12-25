@@ -310,21 +310,24 @@ def _project(authority, ref, params, kind):
 def _finished_roster(authority, target, rows, params):
     from gateway.session_finished_subagents import finished_subagents
     from gateway.session_persistence import authority_persistence
-    from gateway.session_poll_cache import stored_value
+    from gateway.session_poll_cache import cache_for
+    from persistence.core.identity import SessionId
     store = authority_persistence(authority)
     active = frozenset(r.get('subagent_id') for r in rows)
     limit, cursor = params['finished_limit'], params.get('finished_after')
     if cursor is not None and not isinstance(cursor, str):
         raise AuthorityRefusal('invalid_cursor', field='finished_after')
-
-    def load():
+    conversation = tuple(sorted({target, store.lineage.tip(target) or target}))
+    token = store.lineage.delegate_finished_token([SessionId(sid) for sid in conversation])
+    cache, key = cache_for(authority), ('finished', target, conversation, active, limit, cursor)
+    kept = cache.get(key, token)
+    if kept is None:
         # Borrow one WAL reader for the page, its compression chains and their
         # outcomes. Without a pooled reader each read still stands on its own.
         with store.messages.read_snapshot():
-            conversation = {target, store.lineage.tip(target) or target}
-            return finished_subagents(store, sorted(conversation), active, scope=target, limit=limit, after=cursor)
-
-    finished, total, after = stored_value(authority, ('finished', target, active, limit, cursor), load)
+            kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor)
+        cache.put(key, token, kept)
+    finished, total, after = kept
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}
 
 

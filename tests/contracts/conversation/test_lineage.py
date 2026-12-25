@@ -501,6 +501,22 @@ def test_finished_delegates_name_a_subagent_once_by_its_last_segment_and_skip_th
     assert set(store_a.lineage.delegate_subagent_ids([SessionId("lin-fs-root")])) >= {"sa-long", "sa-running", "sa-done"}
 
 
+def test_finished_delegate_token_moves_when_the_roster_can_change(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(_new("lin-ft-root", "desktop"))
+    _agent(store_a, "lin-ft-running", "lin-ft-root", "sa-ft-running", end=None)
+    token = store_a.lineage.delegate_finished_token
+    first = token([SessionId("lin-ft-root")])
+    # CONTRACT: equal across reads of an unchanged store.
+    assert token([SessionId("lin-ft-root")]) == first
+    # CONTRACT: a delegate that ends, and a new one, nested too, each move it.
+    store_a.sessions.end(SessionId("lin-ft-running"), "agent_close")
+    ended = token([SessionId("lin-ft-root")])
+    assert ended != first
+    _agent(store_a, "lin-ft-nested", "lin-ft-running", "sa-ft-nested")
+    assert token([SessionId("lin-ft-root")]) != ended
+
+
 # ── scope isolation ───────────────────────────────────────────────────────────
 
 

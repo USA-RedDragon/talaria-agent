@@ -1761,6 +1761,23 @@ def delegate_finished_page(
     return rows, int(total), len(found) > limit
 
 
+def delegate_finished_token(holder: StoreHolder, session_ids: Sequence[str]) -> tuple:
+    """What a finished roster of ``session_ids`` is built from, in one statement after the seed walk: each delegate
+    subagent row of the tree with the fields a roster row reads, its durable record, and its listing revision while it
+    carries no goal stamp (its title is then its first message)."""
+    seeds = _delegate_tree_seeds(holder, session_ids)
+    goal = _sql_json_extract("s.model_config", "$._delegate_goal")
+    with holder._read_ctx() as conn:
+        rows = conn.execute(
+            f"{_DELEGATE_TREE_SQL} SELECT s.id, s.parent_session_id, s.started_at, s.ended_at, s.end_reason, s.model,"
+            f" s.tool_call_count, s.model_config, CASE WHEN {goal} IS NULL THEN r.revision END,"
+            " a.state, a.stop_cause, a.record_json FROM tree t CROSS JOIN sessions s ON s.id = t.id"
+            " LEFT JOIN session_listing_revisions r ON r.session_id = s.id"
+            f" LEFT JOIN resumable_subagents a ON a.subagent_id = {_SUBAGENT_ID_SQL}"
+            " WHERE s.source = 'subagent' ORDER BY s.id", [seeds]).fetchall()
+    return seeds, tuple(tuple(row) for row in rows)
+
+
 _SUBAGENT_MEMBERSHIP_SQL = (
     "SELECT count(*), max(rowid), (SELECT id FROM sessions WHERE source = 'subagent' ORDER BY rowid DESC LIMIT 1)"
     " FROM sessions WHERE source = 'subagent'")
