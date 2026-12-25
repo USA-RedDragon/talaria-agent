@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Dict, Any, Literal, Optional, List, Tuple, Set
@@ -2028,6 +2029,30 @@ def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]]
     return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
 
 
+LOAD_CONFIG_SIG_TTL_S = 1.0
+_LOAD_CONFIG_SIG_MEMO: dict[tuple[str, str], tuple[float, int, tuple[Any, ...]]] = {}
+
+
+def _recent_load_config_sig(config_path: Path, path_key: str) -> Optional[tuple[Any, ...]]:
+    """``_load_config_cache_sig``'s cache signature, re-taken at most once per
+    ``LOAD_CONFIG_SIG_TTL_S`` per config path. A settled signature (no racy digest) taken within
+    the window, with no config write by this process since, stands in for a fresh stat: an edit
+    from outside the process shows within the window, one from inside it at once."""
+    from hermes_cli.config_backend import write_generation
+    memo_key = (path_key, os.environ.get("HERMES_MANAGED_DIR", ""))
+    now = time.monotonic()
+    generation = write_generation()
+    memo = _LOAD_CONFIG_SIG_MEMO.get(memo_key)
+    if memo is not None and memo[0] > now and memo[1] == generation:
+        return memo[2]
+    user_sig, cache_sig = _load_config_cache_sig(config_path)
+    if user_sig is not None and cache_sig is not None and not any(isinstance(part, str) and part for part in cache_sig):
+        _LOAD_CONFIG_SIG_MEMO[memo_key] = (now + LOAD_CONFIG_SIG_TTL_S, generation, cache_sig)
+    else:
+        _LOAD_CONFIG_SIG_MEMO.pop(memo_key, None)
+    return cache_sig
+
+
 def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: Exception) -> Optional[dict[str, Any]]:
     """Warn about a parse failure and return the last-known-good config, or None (-> defaults).
     A parse failure must not silently replace the effective config with defaults — that drops
@@ -2127,7 +2152,7 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         config_path = get_config_path()
         path_key = str(config_path)
         if path_key in _LOAD_CONFIG_CACHE:
-            _, fast_sig = _load_config_cache_sig(config_path)
+            fast_sig = _recent_load_config_sig(config_path, path_key)
             hit = _load_config_cache_hit(path_key, fast_sig)
             if hit is not None:
                 return copy.deepcopy(hit) if want_deepcopy else hit
