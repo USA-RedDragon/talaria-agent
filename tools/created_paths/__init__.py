@@ -1610,6 +1610,9 @@ def refresh_soon(agent: Any) -> None:
     key = chat_key(agent)
     if not key:
         return
+    from gateway.resume_admission import deferring
+    if deferring():
+        return
     now = time.monotonic()
     with _LOADED_LOCK:
         if now - _REFRESHING.get(key, -REFRESH_INTERVAL_S) < REFRESH_INTERVAL_S:

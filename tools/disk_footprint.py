@@ -158,6 +158,9 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
 
 
 def _kick(agent: Any, now: float) -> None:
+    from gateway.resume_admission import deferring
+    if deferring():
+        return
     key = cp.chat_key(agent)
     run = cp.agent_run(agent)
     with _LOCK:
