@@ -189,15 +189,16 @@ def _session(sid: str) -> Any:
     return process_registry.get(sid)
 
 
-def _listen(waits: list, event: threading.Event) -> set:
-    """Have each watched process's completion set *event*; returns the completion events listened to."""
-    out = set()
+def _listen(waits: list, event: threading.Event, listened: dict) -> None:
+    """Have each watched process's completion set *event*, once per process: a completion that is already set sets
+    *event* when it is added, so adding it again on every pass woke the wait again on every pass."""
     for entry in waits:
+        if entry["session_id"] in listened:
+            continue
         done = getattr(_session(entry["session_id"]), "_completion_event", None)
         if done is not None and hasattr(done, "add_listener"):
+            listened[entry["session_id"]] = done
             done.add_listener(event)
-            out.add(done)
-    return out
 
 
 def _stall_text(session: Any) -> Optional[str]:
@@ -254,7 +255,8 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
     from tools import delegate_tool_subunits as subunits
     waits = waits_of(child)
     event = _wake_event(child)
-    listened = _listen(waits, event)
+    listened: dict = {}
+    _listen(waits, event, listened)
     _set_status(subagent_id, "waiting", [w["command"][:120] for w in waits] + subunits.waiting_on(child))
     shown_units = len(subunits.running(child))
     last_touch = 0.0
@@ -349,7 +351,7 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                         touch("waiting on a background process")
                     except Exception:
                         pass
-            listened |= _listen(waits, event)
+            _listen(waits, event, listened)
             slept = 0.0
             while slept < _POLL_SECONDS and not stopped():
                 if event.wait(_STOP_CHECK_SECONDS):
@@ -357,6 +359,6 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
                     break
                 slept += _STOP_CHECK_SECONDS
     finally:
-        for done in listened:
+        for done in listened.values():
             done.remove_listener(event)
         _set_status(subagent_id, "running", [])
