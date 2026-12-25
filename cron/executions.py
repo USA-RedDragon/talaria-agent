@@ -43,9 +43,32 @@ _STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled'
 FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+_LIST_CACHE_ENTRIES = 256
+_list_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
+_write_generation = 0
 
 
 # --- executions ledger --------------------------------------------------------------------------
+
+def _executions_path() -> Path:
+    return EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
+
+
+def _change_token(path: Path) -> Optional[tuple[Any, ...]]:
+    token: list[Any] = [_write_generation]
+    for part in (path, path.with_name(path.name + "-wal")):
+        try:
+            stat = part.stat()
+        except FileNotFoundError:
+            if part is path:
+                return None
+            token.append(None)
+            continue
+        except OSError:
+            return None
+        token.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(token)
+
 
 def _connect() -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
@@ -54,7 +77,7 @@ def _connect() -> sqlite3.Connection:
     from cron.jobs import _ensure_cron_dir
     from hermes_cli.sqlite_util import open_db
 
-    path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
+    path = _executions_path()
     _ensure_cron_dir(path.parent)
     return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_ensure_schema)
 
@@ -149,8 +172,13 @@ def _widen_status_check(conn: sqlite3.Connection) -> None:
 def _transaction() -> Iterator[sqlite3.Connection]:
     from hermes_cli.sqlite_util import transaction
 
+    global _write_generation
     with _lock, transaction(_connect()) as conn:
-        yield conn
+        try:
+            yield conn
+        finally:
+            if conn.total_changes:
+                _write_generation += 1
 
 
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
@@ -683,6 +711,22 @@ def list_executions(
         params.extend([str(before_claimed_at)] * 2)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, min(int(limit), 500)))
+    with _lock:
+        path = _executions_path()
+        key = (str(path), where, tuple(params))
+        token = _change_token(path)
+        cached = _list_cache.get(key)
+        if token is not None and cached is not None and cached[0] == token:
+            return [dict(row) for row in cached[1]]
+        rows = _query_executions(where, params)
+        if token is not None:
+            if len(_list_cache) >= _LIST_CACHE_ENTRIES:
+                _list_cache.clear()
+            _list_cache[key] = (token, rows)
+    return [dict(row) for row in rows]
+
+
+def _query_executions(where: str, params: list[Any]) -> list[dict[str, Any]]:
     # Stamps carry the local offset, which changes at DST and on a timezone change, so text order
     # is not time order. julianday() compares instants (ms); the text breaks same-ms ties.
     with _transaction() as conn:
