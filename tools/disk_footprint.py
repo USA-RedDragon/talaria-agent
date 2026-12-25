@@ -76,6 +76,7 @@ def settings() -> Settings:
 def reset() -> None:
     with _LOCK:
         _CACHE.clear()
+        _LANES.clear()
         _INFLIGHT.clear()
 
 
@@ -205,6 +206,19 @@ def _save_state(key: str, state: dict) -> None:
 
 # --- the note ---------------------------------------------------------------------------------------------
 
+_LANES: dict[str, tuple] = {}
+
+
+def _lane_sizes_of(key: str, data: dict, me: str, cache: Optional[dict]) -> tuple[list[dict], dict[str, int]]:
+    """``_lane_sizes`` again only when the ledger version, the agent or the measured sizes changed."""
+    hit = _LANES.get(key)
+    if hit is not None and hit[0] is data and hit[1] == me and hit[2] is cache:
+        return hit[3]
+    out = _lane_sizes(data, me, cache)
+    _LANES[key] = (data, me, cache, out)
+    return out
+
+
 def _lane_sizes(data: dict, me: str, cache: Optional[dict]) -> tuple[list[dict], dict[str, int]]:
     lane, totals = [], {}
     for entry in cp.uncovered_entries(data["entries"]):
@@ -277,7 +291,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             state = _load_state(key)
             warned = state.setdefault("warned", {})
             home = (cache or {}).get("home", "")
-            lane, totals = _lane_sizes(data, me, cache)
+            lane, totals = _lane_sizes_of(key, data, me, cache)
             total = totals.get(me, 0)
             parts: list[str] = []
 
