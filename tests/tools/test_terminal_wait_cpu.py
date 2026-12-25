@@ -108,6 +108,23 @@ def test_forty_quiet_commands_cost_almost_no_cpu(tmp_path):
     assert float(cores) < 0.006, cores
 
 
+def test_commands_reuse_threads_and_start_no_unnamed_ones(env, monkeypatch):
+    for i in range(4):
+        env.execute("echo warm", stdin_data="x" if i % 2 else None)
+    started = []
+    original = threading.Thread.start
+
+    def start(thread):
+        started.append(thread.name)
+        return original(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    outputs = [env.execute("cat; echo", stdin_data=f"in{i}" if i % 2 else None) for i in range(20)]
+    assert [r["output"].strip() for r in outputs] == [f"in{i}" if i % 2 else "" for i in range(20)]
+    assert not [name for name in started if name.startswith("Thread-")], started
+    assert len(started) <= 2, started
+
+
 def test_output_and_exit_codes_match(env):
     big = env.execute("seq 1 40000; printf 'tail'; exit 3")
     assert big["returncode"] == 3

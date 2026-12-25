@@ -922,33 +922,58 @@ def _watch_supervisor(proc) -> None:
 # An idle supervisor (nothing registered) exits this long after the set last emptied, unless a new
 # registration arrives first.
 _SUPERVISOR_IDLE_EXIT_S = 30.0
-_idle_release: Optional[threading.Timer] = None
+_idle_release_at: Optional[float] = None
+_idle_release_proc = None
+_idle_release_thread: Optional[threading.Thread] = None
+_idle_release_cond = threading.Condition(_supervisor_lock)
 
 
 def _release_when_idle_locked(proc) -> None:
     """Close ``proc``'s pipe once the set has stayed empty for ``_SUPERVISOR_IDLE_EXIT_S``; the caller
     holds ``_supervisor_lock``. Closing our write end is the same EOF our death sends; with an empty
-    set it exits, and its waiter thread reaps it. The next registration respawns and replays."""
-    global _idle_release
+    set it exits, and its waiter thread reaps it. The next registration respawns and replays. One
+    timer thread serves every command: it stays until it releases, so a command per second does not
+    start a thread each."""
+    global _idle_release_at, _idle_release_proc, _idle_release_thread
     _cancel_idle_release_locked()
     if _SUPERVISOR_IDLE_EXIT_S <= 0:
         _close_idle_supervisor_locked(proc)
         return
-
-    def release() -> None:
-        with _supervisor_lock:
-            _close_idle_supervisor_locked(proc)
-
+    _idle_release_at = time.monotonic() + _SUPERVISOR_IDLE_EXIT_S
+    _idle_release_proc = proc
+    if _idle_release_thread is not None and _idle_release_thread.is_alive():
+        _idle_release_cond.notify()
+        return
     try:
-        _idle_release = threading.Timer(_SUPERVISOR_IDLE_EXIT_S, release)
-        _idle_release.daemon = True
-        _idle_release.start()
+        thread = threading.Thread(target=_idle_release_loop, name="supervisor-idle", daemon=True)
+        thread.start()
+        _idle_release_thread = thread
     except RuntimeError:
         # No thread for the grace (thread limit, interpreter shutdown): release at once, as before the
         # grace existed. Losing the grace must never fail the live child this call is about.
-        _idle_release = None
+        _idle_release_thread = None
+        _cancel_idle_release_locked()
         logger.debug("Could not start the supervisor idle timer; releasing it now", exc_info=True)
         _close_idle_supervisor_locked(proc)
+
+
+def _idle_release_loop() -> None:
+    global _idle_release_thread
+    with _idle_release_cond:
+        while True:
+            if _idle_release_at is None:
+                _idle_release_cond.wait()
+                continue
+            remaining = _idle_release_at - time.monotonic()
+            if remaining > 0:
+                _idle_release_cond.wait(remaining)
+                continue
+            proc = _idle_release_proc
+            _cancel_idle_release_locked()
+            _close_idle_supervisor_locked(proc)
+            if _idle_release_thread is threading.current_thread():
+                _idle_release_thread = None
+            return
 
 
 def _close_idle_supervisor_locked(proc) -> None:
@@ -961,10 +986,10 @@ def _close_idle_supervisor_locked(proc) -> None:
 
 
 def _cancel_idle_release_locked() -> None:
-    global _idle_release
-    if _idle_release is not None:
-        _idle_release.cancel()
-        _idle_release = None
+    global _idle_release_at, _idle_release_proc
+    _idle_release_at = None
+    _idle_release_proc = None
+
 
 
 def _start_supervisor_locked():

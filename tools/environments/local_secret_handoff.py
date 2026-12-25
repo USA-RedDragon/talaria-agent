@@ -140,19 +140,15 @@ class SecretHandoff:
             fd = os.open(os.devnull, os.O_RDONLY)
         return fd, _pipe_with(script.encode("utf-8", "surrogateescape"))
 
-    def start_reader(self, snapshot_path: str, generation: str) -> tuple[int, threading.Thread]:
+    def start_reader(self, snapshot_path: str, generation: str):
         """Open the channel for one spawn: returns the inheritable write fd to hand the child and the
         reader thread (already running) that records what arrives as *generation* of *snapshot_path*.
         The thread must run while the child does, since a pipe holds only ~64 KB before the writer
         blocks."""
         read_fd, write_fd = os.pipe()
         os.set_inheritable(write_fd, True)
-        # health: allow HX012 -- reads one pipe into this object; no secret scope, config or home is read
-        reader = threading.Thread(
-            target=self._collect, args=(read_fd, snapshot_path, generation), name="hermes-secret-handoff",
-            daemon=True)
-        reader.start()
-        return write_fd, reader
+        from agent.deadline import start_pooled
+        return write_fd, start_pooled(lambda: self._collect(read_fd, snapshot_path, generation), "hermes-secret-handoff")
 
     def _collect(self, read_fd: int, snapshot_path: str, generation: str) -> None:
         """Read to the closing empty record or EOF, then keep the set under its generation. Eviction

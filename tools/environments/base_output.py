@@ -282,9 +282,8 @@ def _pipe_stdin(proc: subprocess.Popen, data: str) -> None:
             except Exception:
                 pass
 
-    thread = threading.Thread(target=_write, daemon=True)
-    proc._hermes_stdin_thread = thread
-    thread.start()
+    from agent.deadline import start_pooled
+    proc._hermes_stdin_thread = start_pooled(_write, "terminal-stdin")
 
 
 def _popen_bash(cmd: list[str], stdin_data: str | None = None, **kwargs) -> subprocess.Popen:
