@@ -240,6 +240,10 @@ class SubagentLedger(Protocol):
         """Upsert the row while the stored one equals ``expected`` (None: no row yet); ``created_at`` is kept on update. With ``limits``, :meth:`apply_subagent_limits` runs in the same write (a stopped record's write). False when the row moved, with nothing written."""
         ...
 
+    def put_subagents(self, *, writes: Sequence[tuple[str, SubagentWrite, Optional[SubagentRecord]]], now: Optional[float] = None) -> tuple[bool, ...]:
+        """:meth:`put_subagent` for each ``(subagent_id, write, expected)`` in order, all in one write: either every compare-and-swap that held lands or none does. One flag per entry: False when its row moved, with nothing written for it."""
+        ...
+
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, now: Optional[float] = None) -> AutoStart:
         """An automatic run's start record, in one write that first gives the parent its last word: the row ``claimed`` by ``owner_pid`` with ``auto_claim`` set and its parent not superseded proceeds to :meth:`put_subagent`'s compare-and-swap; superseded, it is noted ``superseded`` (debt cleared, claim dropped) and its attempt refunded; a ``stopped`` or ``superseded`` row has its attempt refunded; the cancel reason is ``"<AUTO_RESUME_CANCELLED>: <note>"`` (the row's ``auto_note``, else ``its parent stopped it``); any other row answers ``"<AUTO_RESUME_CANCELLED>: the record moved (<state or gone>)"`` with nothing written. A refund is ``auto_attempts`` minus one (an unset count read as 1), never below 0."""
         ...

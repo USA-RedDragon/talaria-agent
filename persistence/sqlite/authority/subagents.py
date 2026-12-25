@@ -323,6 +323,18 @@ class SubagentLedgerVerbs:
             return True
         return bool(self._subagent_write(_do, False))
 
+    def put_subagents(self, *, writes: Sequence[tuple[str, SubagentWrite, Optional[SubagentRecord]]],
+                      now: Optional[float] = None) -> tuple[bool, ...]:
+        at = _at(now)
+        def _do(conn):
+            landed = []
+            for subagent_id, write, expected in writes:
+                landed.append(_row(conn, subagent_id) == expected)
+                if landed[-1]:
+                    _upsert(conn, subagent_id, write, at)
+            return tuple(landed)
+        return tuple(self._subagent_write(_do, (False,) * len(writes)))
+
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord,
                                owner_pid: int, now: Optional[float] = None) -> AutoStart:
         """The run-start write of a run the scheduler started gives the parent its last word first: the parent's

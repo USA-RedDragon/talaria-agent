@@ -147,7 +147,9 @@ def test_the_duplicate_guard_is_off_without_auto_resume(tmp_path):
     _enable()
     parent = _parent()
     _sid, _unit = _silent_stop(tmp_path, parent)
+    from hermes_cli import config as config_mod
     (get_hermes_home() / "config.yaml").write_text(json.dumps({"delegation": {"auto_resume": False}}))
+    config_mod._LOAD_CONFIG_SIG_MEMO.clear()
     with patch("run_agent.AIAgent", side_effect=_ScriptedModel()):
         out = json.loads(delegate_task(goal="write the parser", background=True, parent_agent=parent))
     assert out.get("status") == "dispatched", out

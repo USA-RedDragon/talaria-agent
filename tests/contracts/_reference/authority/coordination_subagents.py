@@ -176,6 +176,17 @@ class SubagentRecords:
             self._apply_limits(limits, at)
         return True
 
+    def put_subagents(self, *, writes, now: Optional[float] = None) -> tuple[bool, ...]:
+        at = time.time() if now is None else now
+        for _sid, write, _expected in writes:
+            _stored(write.document)
+        landed = []
+        for subagent_id, write, expected in writes:
+            landed.append(self._unchanged(subagent_id, expected))
+            if landed[-1]:
+                self._upsert(subagent_id, write, at)
+        return tuple(landed)
+
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, now: Optional[float] = None) -> AutoStart:
         at = time.time() if now is None else now
         _stored(write.document)

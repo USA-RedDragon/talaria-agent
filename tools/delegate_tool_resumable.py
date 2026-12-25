@@ -304,34 +304,38 @@ def record_start(run: Any) -> None:
                                "auto": auto}
     _note_repo(durable["baselines"], durable["start_main"], cwd)
 
+    def _build(stored):
+        prev = _as_record(stored) or {}
+        with _active_subagents_lock:
+            owners.update((_recent_subagents.get(sid) or {}).get("ancestor_owner_session_ids") or ())
+        owners.update(prev.get("owners") or ())
+        owners.update(_ancestor_sessions(child))
+        owners.discard("")
+        record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
+                  # The session that spawned it: its todo list hears when this lane ends (todo_lane_ends).
+                  "parent_session_id": prev.get("parent_session_id") or str(
+                      getattr(child, "_parent_session_id", "") or getattr(run.parent_agent, "session_id", "")
+                      or "") or None,
+                  "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
+                  # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
+                  "unit_id": getattr(child, "_delegation_unit_id", None),
+                  "start_cwd": start_cwd, "cwd": durable["cwd"], "worktree": prev.get("worktree")
+                  or run.worktree_info, "outcome": "running", "resume_mode": None,
+                  # Kept across continues: a tree the child made in an earlier run is still its own.
+                  "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
+                  # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
+                  "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
+        record["repo_baselines"] = durable["baselines"]
+        # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
+        # must not hand its tree to the sweep. Bounded by the same TTL.
+        columns: dict[str, Any] = dict(state="running", pinned=True,
+                                       expires_at=time.time() + _settings()[0] * 3600)
+        return record, columns
+
     def _do(ledger):
         for _ in range(_CAS_TRIES):
             stored = ledger.get_subagent(subagent_id=sid)
-            prev = _as_record(stored) or {}
-            with _active_subagents_lock:
-                owners.update((_recent_subagents.get(sid) or {}).get("ancestor_owner_session_ids") or ())
-            owners.update(prev.get("owners") or ())
-            owners.update(_ancestor_sessions(child))
-            owners.discard("")
-            record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
-                      # The session that spawned it: its todo list hears when this lane ends (todo_lane_ends).
-                      "parent_session_id": prev.get("parent_session_id") or str(
-                          getattr(child, "_parent_session_id", "") or getattr(run.parent_agent, "session_id", "")
-                          or "") or None,
-                      "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
-                      # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
-                      "unit_id": getattr(child, "_delegation_unit_id", None),
-                      "start_cwd": start_cwd, "cwd": durable["cwd"], "worktree": prev.get("worktree")
-                      or run.worktree_info, "outcome": "running", "resume_mode": None,
-                      # Kept across continues: a tree the child made in an earlier run is still its own.
-                      "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
-                      # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
-                      "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
-            record["repo_baselines"] = durable["baselines"]
-            # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
-            # must not hand its tree to the sweep. Bounded by the same TTL.
-            columns: dict[str, Any] = dict(state="running", pinned=True,
-                                           expires_at=time.time() + _settings()[0] * 3600)
+            record, columns = _build(stored)
             if origin == "auto":  # the parent's last word: a stop, /stop or replacement since the claim cancels it
                 from tools.delegate_tool_auto_resume import CANCELLED
                 if stored is None:
@@ -346,7 +350,7 @@ def record_start(run: Any) -> None:
                 return True
         return None
 
-    outcome = _write(path, _do)
+    outcome = _write(path, _do) if origin == "auto" else _start_batched(path, sid, _build)
     if isinstance(outcome, str):  # cancelled by the parent before it ran: no run record, the child does not start
         child._delegate_auto_cancelled = outcome
         child._delegate_claim = None  # the row is the parent's now: cleanup must not hand any claim back
@@ -361,6 +365,87 @@ def record_start(run: Any) -> None:
     if outcome and origin != "spawn":  # a continued lane runs again: its parent's items lose their ENDED mark
         from tools.todo_lane_ends import note_running, with_store
         with_store(path, lambda store: note_running(store, sid, owners))
+
+
+_START_GATHER_S = 0.025
+_starts_lock = threading.Condition()
+_starts: dict[str, list[dict[str, Any]]] = {}
+_start_leaders: set[str] = set()
+
+
+def _start_batched(path: Any, sid: str, build) -> Optional[bool]:
+    """``record_start``'s write, group-committed: the starts that queue while another start holds the writer land
+    together in one transaction (a takeover resumes a gate's worth of runs at once). Each row is still written only
+    while it is the row its record was built from; a row that moved is read again and retried in the next batch.
+    True once written, None when it could not be (the caller keeps it pending)."""
+    if path is None:
+        return None
+    key = str(path)
+    entry: dict[str, Any] = {"sid": sid, "build": build, "result": None, "done": False, "lead": False}
+    with _starts_lock:
+        _starts.setdefault(key, []).append(entry)
+        if key in _start_leaders:
+            _starts_lock.notify_all()
+            while not entry["done"] and not entry["lead"]:
+                _starts_lock.wait()
+            if entry["done"]:
+                return entry["result"]
+        _start_leaders.add(key)
+    batch: list[dict[str, Any]] = []
+    try:
+        batch = _gather_starts(key)
+        _commit_starts(path, batch)
+    finally:
+        with _starts_lock:
+            for got in batch:
+                got["done"] = True
+            waiting = _starts.get(key) or []
+            if waiting:
+                waiting[0]["lead"] = True
+            else:
+                _starts.pop(key, None)
+                _start_leaders.discard(key)
+            _starts_lock.notify_all()
+    return entry["result"]
+
+
+def _gather_starts(key: str) -> list[dict[str, Any]]:
+    from gateway import resume_admission
+    with _starts_lock:
+        if resume_admission.delegations.busy():
+            deadline = time.monotonic() + _START_GATHER_S
+            seen = -1
+            while seen != len(_starts.get(key) or ()) and time.monotonic() < deadline:
+                seen = len(_starts.get(key) or ())
+                _starts_lock.wait(max(0.0, min(0.005, deadline - time.monotonic())))
+        return _starts.pop(key, [])
+
+
+def _commit_starts(path: Any, batch: list[dict[str, Any]]) -> None:
+    def _one(ledger):
+        got = batch[0]
+        for _ in range(_CAS_TRIES):
+            stored = ledger.get_subagent(subagent_id=got["sid"])
+            record, columns = got["build"](stored)
+            if _upsert(ledger, got["sid"], record, **columns, expected=stored):
+                got["result"] = True
+                return
+
+    def _do(ledger):
+        pending = list(batch)
+        for _ in range(_CAS_TRIES):
+            if not pending:
+                break
+            stored = ledger.get_subagents(subagent_ids=[got["sid"] for got in pending])
+            writes = []
+            for got in pending:
+                record, columns = got["build"](stored.get(got["sid"]))
+                writes.append((got["sid"], _subagent_write(record, **columns), stored.get(got["sid"])))
+            landed = ledger.put_subagents(writes=writes)
+            for got, ok in zip(pending, landed):
+                got["result"] = True if ok else None
+            pending = [got for got, ok in zip(pending, landed) if not ok]
+    _write(path, _one if len(batch) == 1 else _do)
 
 
 def _flush(durable: dict[str, Any]) -> bool:
