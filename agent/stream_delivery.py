@@ -116,6 +116,7 @@ class StreamDeliveryMixin:
         self._native_reasoning_streamed = False
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
+        self._stream_delta_observers = None
 
         def deliver(tail: str) -> None:
             # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
@@ -402,7 +403,8 @@ class StreamDeliveryMixin:
         if not text:
             return
         delivered = self._deliver_to_stream_callbacks(text)
-        self._enqueue_stream_hook("on_stream_delta", delta=text, kind="text")
+        if self._has_stream_delta_observers():
+            self._enqueue_stream_hook("on_stream_delta", delta=text, kind="text")
         if delivered:
             self._record_streamed_assistant_text(text)
 
@@ -439,8 +441,21 @@ class StreamDeliveryMixin:
                 logger.debug("reasoning on_stream_delta plugin hook enqueue failed", exc_info=True)
                 return
             self._stream_reasoning_hooks_enabled = enabled
-        if enabled:
+        if enabled and self._has_stream_delta_observers():
             self._enqueue_stream_hook("on_stream_delta", label="reasoning on_stream_delta", delta=text, kind="reasoning")
+
+    def _has_stream_delta_observers(self) -> bool:
+        present = getattr(self, "_stream_delta_observers", None)
+        if present is None:
+            try:
+                from agent.plugin_stream_hooks import has_stream_delta_observers
+
+                present = has_stream_delta_observers()
+            except Exception:
+                logger.debug("on_stream_delta observer lookup failed", exc_info=True)
+                return True
+            self._stream_delta_observers = present
+        return present
 
     def _fire_tool_gen_started(self, tool_name: str) -> None:
         """Notify the display layer that the model is generating tool call arguments (spinner for large payloads)."""

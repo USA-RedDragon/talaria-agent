@@ -145,6 +145,10 @@ def enqueue_plugin_stream_hook(hook_name: str, **payload: Any) -> bool:
     return queued
 
 
+def has_stream_delta_observers() -> bool:
+    return bool(_registered_callbacks("on_stream_delta"))
+
+
 def has_stream_observer_hooks() -> bool:
     return any(_registered_callbacks(name) for name in ("on_stream_start", "on_stream_delta", "on_stream_end"))
 
