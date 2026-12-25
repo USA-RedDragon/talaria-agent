@@ -65,6 +65,10 @@ def base_url_host_matches(base_url: str, domain: str) -> bool:
     Safer than ``domain in base_url`` (``evil.com/moonshot.ai`` / ``moonshot.ai.evil`` must not
     match). Accepts bare hosts, full URLs, and URLs with paths.
     """
-    hostname = base_url_hostname(base_url)
+    return hostname_matches(base_url_hostname(base_url), domain)
+
+
+def hostname_matches(hostname: str, domain: str) -> bool:
+    """:func:`base_url_host_matches` for a hostname already taken from :func:`base_url_hostname`."""
     domain = (domain or "").strip().lower().rstrip(".")
     return bool(hostname and domain) and (hostname == domain or hostname.endswith("." + domain))

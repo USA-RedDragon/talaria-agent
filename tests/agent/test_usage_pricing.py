@@ -969,3 +969,16 @@ def test_anthropic_fast_response_without_a_fast_rate_is_unknown():
     result = estimate_usage_cost("claude-sonnet-4-6", _anthropic_usage("fast"), provider="anthropic")
     assert result.amount_usd is None
     assert result.status == "unknown"
+
+
+def test_billing_route_parses_the_base_url_once(monkeypatch):
+    import utils.urls
+
+    real = utils.urls.urlparse
+    parsed = []
+    monkeypatch.setattr(utils.urls, "urlparse", lambda raw: parsed.append(raw) or real(raw))
+    route = resolve_billing_route("claude-opus-5-5", provider="claude-subscription-directsdk-experimental",
+                                  base_url="process://claude-subscription-directsdk-experimental")
+    assert (route.provider, route.model, route.billing_mode) == (
+        "claude-subscription-directsdk-experimental", "claude-opus-5-5", "unknown")
+    assert len(parsed) <= 2

@@ -9,7 +9,8 @@ from typing import Any, Dict, Literal, Optional
 
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
 from agent.reasoning_effort import GPT62_MODEL_IDS
-from utils import base_url_host_matches, base_url_hostname, base_url_origin
+from utils import base_url_hostname, base_url_origin
+from utils.urls import hostname_matches
 
 logger = logging.getLogger(__name__)
 
@@ -463,8 +464,10 @@ def resolve_billing_route(
     # Every other snapshot provider keys on the last path segment as well.
     bare = model.split("/")[-1]
 
+    hostname = base_url_hostname(url)
+
     def host(name: str) -> bool:
-        return base_url_host_matches(url, name)
+        return hostname_matches(hostname, name)
 
     if provider_name == "openai-codex":
         return BillingRoute(provider="openai-codex", model=model, base_url=url, billing_mode="subscription_included")

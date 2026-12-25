@@ -54,3 +54,15 @@ def test_custom_endpoint_pricing_identity(url, expected):
     from hermes_cli.models_pricing import resolve_pricing_provider
 
     assert resolve_pricing_provider("custom:x", base_url=url) == expected
+
+
+def test_one_url_parse_per_lookup_whatever_the_table_size(monkeypatch):
+    import utils.urls
+    from agent.model_metadata import _URL_TO_PROVIDER
+
+    real = utils.urls.urlparse
+    parsed = []
+    monkeypatch.setattr(utils.urls, "urlparse", lambda raw: parsed.append(raw) or real(raw))
+    _infer_provider_from_url("https://unlisted.example.test/v1")
+    assert len(_URL_TO_PROVIDER) > 10
+    assert len(parsed) <= 3

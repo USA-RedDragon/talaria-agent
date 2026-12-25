@@ -26,6 +26,7 @@ from agent.process_transport import is_local_server as _is_local_server
 from agent.model_metadata_memo_keys import endpoint_disk_slot as _endpoint_disk_slot, endpoint_memo_key as _endpoint_memo_key
 
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname
+from utils.urls import hostname_matches
 
 from hermes_constants import OPENROUTER_MODELS_URL, openrouter_variant_base
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, unpriced_replay_fields, without_persistence_fields
@@ -475,8 +476,9 @@ def _infer_provider_from_url(base_url: str) -> Optional[str]:
     from providers import profile_for_host
     if (profile := profile_for_host(base_url, metadata=True)) is not None:  # profile claims beat table rows
         return profile.name
+    matched = base_url_hostname(host)
     for domain, provider in _URL_TO_PROVIDER.items():
-        if base_url_host_matches(host, domain):
+        if hostname_matches(matched, domain):
             return provider
     return "vertex" if host.endswith("-aiplatform.googleapis.com") else None
 
