@@ -298,6 +298,9 @@ def restore_prompts(runner) -> int:
         except Exception:
             logger.warning("Could not read the handed-off turns", exc_info=True)
             continue
+        if records:
+            from gateway.resume_admission import mark_takeover
+            mark_takeover()
         for admission_id, record in records.items():
             _resuming.add(admission_id)
             for prompt in record.get("prompts") or []:

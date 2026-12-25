@@ -1553,6 +1553,18 @@ def _isolate_computer_use_approval_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_resume_admission():
+    """A takeover in one test must not hold back another's carried work or background refreshes."""
+    yield
+    try:
+        from gateway import resume_admission
+
+        resume_admission.reset()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
 def _restore_aux_runtime_main():
     """Restore the auxiliary client's main-runtime binding after every test.
 

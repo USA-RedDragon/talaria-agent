@@ -74,6 +74,7 @@ class LiveSession:
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
     claim_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+    resume_slot: tuple | None = None
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
@@ -1685,6 +1686,9 @@ class SessionAuthority:
                 # gateway.restart_turn_handoff_boundary keeps admission open while running turns reach their
                 # boundaries: a turn handed off here waits queued for the next owner, with the rows behind it.
                 raise AuthorityRefusal('runtime_draining')
+            from gateway.resume_admission import turn_waits
+            if turn_waits(live, first):
+                return 'resume_wait', first
             if self.sessions.get(ref.session_id) is not live:
                 raise AuthorityRefusal('not_found')
             if live.source is not source or live.route != route:
@@ -1904,6 +1908,10 @@ class SessionAuthority:
                 await asyncio.sleep(backoff)
                 continue
             backoff = 0.0
+            if row == 'resume_wait':
+                from gateway.resume_admission import admit_turn
+                await admit_turn(live, first)
+                continue
             if row != 'classic_busy':
                 return row, first
             if self._drain_stopping(ref, live):
@@ -1931,6 +1939,8 @@ class SessionAuthority:
             finally:
                 with live.event_stream.lock:
                     self.executing.pop(ref.session_id, None)
+                from gateway.resume_admission import release_turn
+                release_turn(live)
         except ManagedExecutionUnknown:
             with live.event_stream.lock:
                 live.event_stream.execution = {}

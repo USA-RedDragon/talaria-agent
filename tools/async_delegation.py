@@ -1638,6 +1638,9 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple], only: Opt
         claimed = store.coordination.claim_handed_off_delegations(
             owner=OwnerStamp(pid=os.getpid(), started_at=owner_started_at), now=now,
             delegation_ids=None if only is None else [DelegationId(i) for i in only])
+    if claimed:
+        from gateway.resume_admission import mark_takeover
+        mark_takeover()
     for row in claimed:
         delegation_id, session_key, origin_ui, parent_id = (row.delegation_id, row.origin_session,
                                                              row.origin_ui_session_id, row.parent_session_id)
@@ -1661,6 +1664,8 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple], only: Opt
             "_home": hermes_home_key(get_hermes_home())}
         try:
             runner, interrupt_fn, progress_fn, handoff_fn = make_runner({**record, "kept": dict(kept)})
+            from gateway.resume_admission import gated_unit
+            runner, interrupt_fn, handoff_fn = gated_unit(runner, interrupt_fn, handoff_fn)
         except Exception as exc:
             logger.warning("Async delegation %s: cannot resume after the restart", delegation_id, exc_info=True)
             fallback = _handoff_fallback_result(record, kept, f"Could not be resumed after a gateway restart: {exc}")
