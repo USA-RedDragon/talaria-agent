@@ -83,13 +83,18 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
             return cached
         lineage = store.lineage.delegated_child_lineage_ids(child)
         token = store.messages.transcript_token(lineage)
+        tail = {}
         page = read_transcript(store, child, lineage, binding, held, limit,
                                profile_home=authority.profile_id, inline_images=inline_images,
-                               tool_details=tool_details)
+                               tool_details=tool_details, tail=tail)
         goal, context = _brief(store, child, record)
-        result = {'session_id': ref.session_id, **page, 'subagent_id': subagent_id, 'available': True,
-                  'running': running, 'child_session_id': child, 'goal': goal, 'context': context}
+        brief = {'subagent_id': subagent_id, 'available': True, 'running': running, 'child_session_id': child,
+                 'goal': goal, 'context': context}
+        result = {'session_id': ref.session_id, **page, **brief}
         if (token is not None and (not page['reset'] or held is None)
                 and store.lineage.delegated_child_lineage_ids(child) == lineage):
             cache.put(child, key, policy, generation, lineage, token, result)
+            if (end := tail.get('cursor')) and end != cursor:
+                cache.put(child, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
+                          {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})
     return result
