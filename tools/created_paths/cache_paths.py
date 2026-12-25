@@ -3,6 +3,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 
 from tools.created_paths.command_text import split_words
@@ -165,8 +166,10 @@ done
 '''
 
 
-def discover_caches(run: Run, dirs: Iterable[str], home: str, known: set[str], checked: set[str]) -> set[str]:
-    """Resolve configured directories, and look for cache markers on the candidate ancestors on that backend."""
+def discover_caches(run: Run, dirs: Iterable[str], home: str, known: set[str], checked: set[str],
+                    budget: float | None = None) -> set[str]:
+    """Resolve configured directories, and look for cache markers on the candidate ancestors on that backend.
+    With ``budget``, no batch starts once that many seconds have passed; the rest waits for a later call."""
     ancestors: set[str] = set()
     for directory in dirs:
         while _usable_root(directory, home) and directory not in ancestors:
@@ -177,7 +180,10 @@ def discover_caches(run: Run, dirs: Iterable[str], home: str, known: set[str], c
     newly_found = set()
     queries = [("root", root) for root in sorted(known - checked)]
     queries.extend(("tag", path) for path in sorted(ancestors - checked - known))
+    deadline = None if budget is None else time.monotonic() + budget
     for batch, args in shell_batches(queries):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         try:
             status, output = run(f"(\nset -- {args}\n{_MARKER_PROBE}\n)")
         except Exception:
