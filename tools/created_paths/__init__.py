@@ -1461,6 +1461,8 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
 
 def refresh_now(agent: Any) -> list[dict]:
     """The backend pass the stop gate leaves out: find cache folders, mark gone entries, scan inside folders."""
+    if not any(e.get("exists", True) for e in _all_entries(_snapshot(chat_key(agent)))):
+        return []
     run = agent_run(agent)
     if run is None:
         return []

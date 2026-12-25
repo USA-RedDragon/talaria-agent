@@ -271,3 +271,11 @@ def test_lane_flags_on_a_large_ledger_do_not_scan_its_rows(store, monkeypatch):
     cp._LOADED.clear()
     assert cp.load(CHAT)["finished"] == ["sa-2"]
     assert cp.decide(sub, [f"{home}/lane-2"], "keep", "the work product")["decided"] == [f"{home}/lane-2", f"{home}/lane-2/inner"]
+
+
+def test_refresh_now_builds_no_backend_for_an_empty_ledger(store, monkeypatch):
+    def boom(agent):
+        raise AssertionError("backend built for an empty ledger")
+
+    monkeypatch.setattr(cp, "agent_run", boom)
+    assert cp.refresh_now(_agent("chat")) == []
