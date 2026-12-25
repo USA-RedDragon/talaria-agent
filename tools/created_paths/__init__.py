@@ -890,6 +890,7 @@ def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> str:
                               separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
     os.ftruncate(fd, 0)
+    _note_change(path)
     return token
 
 
@@ -954,6 +955,7 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
         return
     line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     os.write(fd, line if log_size == ledger.offset else b"\n" + line)
+    _note_change(_file(key))
     st = os.fstat(fd)
     with _LOADED_LOCK:
         _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
@@ -1134,6 +1136,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 op["put"] = put
             line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             os.write(fd, line if log_size == ledger.offset else b"\n" + line)
+            _note_change(_file(key))
             st = os.fstat(fd)
             data["entries"] = list(data["entries"])
             published = _apply(data, ix, op)
@@ -1892,17 +1895,138 @@ def _below(keys: list[str], p: str) -> tuple[int, ...]:
     return (*range(bisect.bisect_left(keys, p), bisect.bisect_right(keys, p)), *inside)
 
 
+class _Foreign:
+    """Every chat's live paths, merged and counted per chat, kept current from the store's change log."""
+
+    def __init__(self, ino: Optional[int], offset: int):
+        self.ino, self.offset = ino, offset
+        self.listed: Optional[int] = None
+        self.roots: dict[str, tuple] = {}
+        self.exact: dict[str, dict[str, int]] = {}
+        self.stripped: dict[str, dict[str, int]] = {}
+        self.above: dict[str, dict[str, int]] = {}
+
+    @staticmethod
+    def _count(table: dict, keys: Iterable[str], chat: str, step: int) -> None:
+        for k in keys:
+            owners = table.setdefault(k, {})
+            n = owners.get(chat, 0) + step
+            if n:
+                owners[chat] = n
+            else:
+                owners.pop(chat, None)
+                if not owners:
+                    del table[k]
+
+    def _apply(self, chat: str, roots: tuple, step: int) -> None:
+        exact, stripped, keys = roots
+        self._count(self.exact, exact, chat, step)
+        self._count(self.stripped, stripped, chat, step)
+        self._count(self.above, (p[:i] for p in keys for i in range(len(p)) if p[i] == "/"), chat, step)
+
+    def put(self, chat: str, roots: tuple) -> None:
+        old = self.roots.get(chat)
+        if old is roots or (old is not None and old[0] == roots[0]):
+            return
+        if old is not None:
+            self._apply(chat, old, -1)
+        self.roots[chat] = roots
+        self._apply(chat, roots, 1)
+
+    def drop(self, chat: str) -> None:
+        old = self.roots.pop(chat, None)
+        if old is not None:
+            self._apply(chat, old, -1)
+
+    def held(self, key: str, p: str) -> bool:
+        def other(owners) -> bool:
+            return bool(owners) and (len(owners) > 1 or key not in owners)
+
+        return (other(self.exact.get(p)) or other(self.above.get(p.rstrip("/")))
+                or any(p[i] == "/" and other(self.stripped.get(p[:i])) for i in range(len(p))))
+
+
+_CHANGES = ".changes"
+_CHANGES_ROTATE_BYTES = 1 << 20
+_FOREIGN: dict[Path, _Foreign] = {}
+_FOREIGN_LOCK = threading.Lock()
+
+
+def _note_change(path: Path) -> None:
+    """Append the chat of the record at ``path`` to the store's change log, which other chats' readers in any
+    process follow instead of checking every record."""
+    line = (path.name[:-len(".json")] + "\n").encode("utf-8")
+    changes = path.parent / _CHANGES
+    try:
+        fd = os.open(changes, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            if os.fstat(fd).st_size >= _CHANGES_ROTATE_BYTES:
+                tmp = changes.with_name(f"{_CHANGES}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_bytes(line)
+                os.replace(tmp, changes)
+                return
+            os.write(fd, line)
+            if os.fstat(fd).st_nlink:
+                return
+        finally:
+            os.close(fd)
+        with open(changes, "ab") as f:
+            f.write(line)
+    except OSError:
+        logger.warning("created paths: could not note a change of %s", path.name, exc_info=True)
+
+
+def _settled_roots(chat: str) -> tuple:
+    if not chat:
+        return _ledger(chat).live_roots
+    path = _file(chat)
+    with _read_gate(path):
+        return _read_snapshot(chat, path, {"chat": chat, "entries": [], "tree": {}, "names": {}}).live_roots
+
+
+def _foreign_index() -> _Foreign:
+    store = store_dir()
+    changes = store / _CHANGES
+    try:
+        st = os.stat(changes)
+        ino, size = st.st_ino, st.st_size
+    except OSError:
+        ino, size = None, 0
+    try:
+        listed = os.stat(store).st_mtime_ns
+    except OSError:
+        listed = None
+    memo = _FOREIGN.get(store)
+    if memo is None or memo.ino != ino or size < memo.offset:
+        memo = _FOREIGN[store] = _Foreign(ino, size)
+    if memo.listed != listed:
+        memo.listed = listed
+        present = chats()
+        for chat in set(memo.roots).difference(present):
+            memo.drop(chat)
+        for chat in present:
+            if chat not in memo.roots:
+                memo.put(chat, _settled_roots(chat))
+    if size > memo.offset:
+        try:
+            with open(changes, "rb") as f:
+                f.seek(memo.offset)
+                raw = f.read(size - memo.offset)
+        except OSError:
+            del _FOREIGN[store]
+            return _foreign_index()
+        end = raw.rfind(b"\n") + 1
+        memo.offset += end
+        for chat in dict.fromkeys(raw[:end].decode("utf-8", "replace").split()):
+            memo.put(chat, _settled_roots(chat))
+    return memo
+
+
 def _other_chat_paths(key: str, paths: set[str]) -> set[str]:
-    foreign = set()
-    for other in chats():
-        if other == key:
-            continue
-        exact, stripped, keys = _ledger(other).live_roots
-        for p in paths - foreign:
-            if (p in exact or any(p[i] == "/" and p[:i] in stripped for i in range(len(p)))
-                    or _below(keys, p)):
-                foreign.add(p)
-    return foreign
+    key = _file(key).name[:-len(".json")] if key else key
+    with _FOREIGN_LOCK:
+        memo = _foreign_index()
+        return {p for p in paths if memo.held(key, p)}
 
 
 def _bulk_unlink(run: Run, items: list[tuple[str, str]]) -> set[str]:
