@@ -89,12 +89,14 @@ def _stack(frame, limit: int = MAX_FRAMES) -> tuple[str, ...]:
 class CpuSampler:
     def __init__(self) -> None:
         self._last: dict[int, float] = {}
+        self._primed = False
+        self._at = time.monotonic()
         self.charges: Counter = Counter()
         self.groups: Counter = Counter()
         self.started = time.monotonic()
         self._me = threading.get_ident()
         self.overhead = 0.0
-        # (monotonic time, group, stack, seconds) of the last RECENT_S, for a slow request's burst.
+        # (monotonic time, group, stack, seconds, time of the read before) of the last RECENT_S, for a burst.
         self.recent: deque = deque(maxlen=RECENT_SAMPLES)
         self._stacks: dict[tuple[str, ...], tuple[str, ...]] = {}
         self.rpc_cpu: dict[str, list[int]] = {}
@@ -103,41 +105,48 @@ class CpuSampler:
     def sample(self) -> None:
         t0 = time.thread_time()
         threads = threading.enumerate()
-        names = {t.ident: t.name for t in threads}
+        names = {t.ident: (t.name, t.native_id) for t in threads if t.ident is not None and t.ident != self._me}
+        moved, seen = self._read(names)
+        for ident in [i for i in self._last if i not in seen]:
+            del self._last[ident]
+        self._primed = True
+        self._take_rpc_cpu()
+        self._charge(moved, names)
+        self.overhead += time.thread_time() - t0
+
+    def _read(self, names: dict) -> tuple[dict[int, float], set]:
         moved: dict[int, float] = {}
         seen = set()
-        for thread in threads:
-            ident = thread.ident
-            if ident is None or ident == self._me:
-                continue
-            clock = _thread_clock(thread.native_id)
+        for ident, (_name, native_id) in names.items():
+            clock = _thread_clock(native_id)
             if clock is None:
                 continue
             seen.add(ident)
-            before = self._last.get(ident)
+            before = self._last.get(ident, 0.0 if self._primed else None)
             self._last[ident] = clock
             if before is not None and clock > before:
                 moved[ident] = clock - before
-        for ident in [i for i in self._last if i not in seen]:
-            del self._last[ident]
-        self._take_rpc_cpu()
-        if moved:
-            frames = sys._current_frames()
-            now = time.monotonic()
-            for ident, used in moved.items():
-                group = thread_group(names.get(ident, "?"))
-                self.groups[group] += used
-                frame = frames.get(ident)
-                stack = _stack(frame) if frame is not None else ()
-                if len(self._stacks) > _STACKS_KEPT:
-                    self._stacks.clear()
-                stack = self._stacks.setdefault(stack, stack)
-                if stack:
-                    self.charges[(group, stack)] += used
-                self.recent.append((now, group, stack, used))
-            while self.recent and self.recent[0][0] < now - RECENT_S:
-                self.recent.popleft()
-        self.overhead += time.thread_time() - t0
+        return moved, seen
+
+    def _charge(self, moved: dict[int, float], names: dict) -> None:
+        now = time.monotonic()
+        prev, self._at = self._at, now
+        if not moved:
+            return
+        frames = sys._current_frames()
+        for ident, used in moved.items():
+            group = thread_group(names[ident][0])
+            self.groups[group] += used
+            frame = frames.get(ident)
+            stack = _stack(frame) if frame is not None else ()
+            if len(self._stacks) > _STACKS_KEPT:
+                self._stacks.clear()
+            stack = self._stacks.setdefault(stack, stack)
+            if stack:
+                self.charges[(group, stack)] += used
+            self.recent.append((now, group, stack, used, prev))
+        while self.recent and self.recent[0][0] < now - RECENT_S:
+            self.recent.popleft()
 
     def _take_rpc_cpu(self) -> None:
         drained = rpc_latency.drain_executor_cpu()
@@ -160,11 +169,12 @@ class CpuSampler:
 
     def burst(self, since: float, until: float) -> tuple[Counter, Counter]:
         """``(CPU seconds by thread group, by (group, stack))`` charged between the monotonic times *since* and
-        *until*. A charge covers the interval before its sample, so the first one after *until* is counted too."""
+        *until*. A charge covers the interval since the read before it, so one whose interval overlaps the window
+        counts, however late the sampler woke under the load the burst reports."""
         groups: Counter = Counter()
         stacks: Counter = Counter()
-        for at, group, stack, used in list(self.recent):
-            if since < at <= until + SAMPLE_S:
+        for at, group, stack, used, prev in list(self.recent):
+            if at > since and prev < until:
                 groups[group] += used
                 if stack:
                     stacks[(group, stack)] += used

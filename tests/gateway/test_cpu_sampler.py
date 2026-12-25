@@ -171,3 +171,40 @@ def test_sampling_threads_that_come_and_go_does_not_crash():
     proc = subprocess.run([sys.executable, "-X", "faulthandler", "-c", _CHURN, "4"], cwd=root,
                           capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0 and "ok" in proc.stdout, (proc.returncode, proc.stderr[-2000:])
+
+def _burst_then_park(burn_s, parked):
+    def park_after_the_hot_part():
+        parked.wait()
+
+    def hot_part_of_a_resume():
+        end = time.thread_time() + burn_s
+        while time.thread_time() < end:
+            pass
+        park_after_the_hot_part()
+    t = threading.Thread(target=hot_part_of_a_resume, name="async-delegate_3", daemon=True)
+    t.start()
+    return t
+
+
+def test_a_burst_keeps_the_charges_of_a_sample_that_came_late(tmp_path):
+    """Under the load a burst reports, the sampler's own wake comes late: the charge for the slow request's window
+    lands after ``until + SAMPLE_S`` and was dropped, so production bursts read ``total=0.00s``."""
+    parked = threading.Event()
+    sampler = cpu_sampler.CpuSampler()
+    sampler.sample()
+    since = time.monotonic()
+    thread = _burst_then_park(0.2, parked)
+    try:
+        wait = since + 0.3
+        while time.monotonic() < wait:
+            time.sleep(0.01)
+        until = time.monotonic()
+        time.sleep(cpu_sampler.SAMPLE_S + 0.3)
+        sampler.sample()
+        summary = sampler.write_burst(tmp_path, "session.list", until - since, since, until)
+    finally:
+        parked.set()
+        thread.join(5)
+    assert "async-delegate=" in summary, summary
+    assert "[async-delegate]" in next(tmp_path.glob("cpu-burst-*.txt")).read_text()
+
