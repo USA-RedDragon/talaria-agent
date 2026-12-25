@@ -2,6 +2,7 @@
 import json
 import sys
 import threading
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 
@@ -132,11 +133,22 @@ class PollCache:
         with self.lock:
             if old := self.entries.pop(key, None):
                 self.size -= old[3]
-            self.entries[key] = generation, encoded, clean, size
+            self.entries[key] = generation, encoded, clean, size, time.monotonic()
             self.size += size
             while len(self.entries) > 128 or self.size > 64 * 1024 * 1024:
                 _, removed = self.entries.popitem(last=False)
                 self.size -= removed[3]
+
+
+    def recent(self, key, stamp, max_age):
+        """The page last stored under *key* whatever generation it was read at, while its live stamp is still
+        *stamp* and it is younger than *max_age* seconds; else None."""
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry[0][1] != stamp or time.monotonic() - entry[4] > max_age:
+                return None
+            self.entries.move_to_end(key)
+        return _decode(entry[1], entry[2])
 
 
 def cache_for(authority):

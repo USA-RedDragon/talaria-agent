@@ -215,8 +215,16 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     if audience is not None or session_ids is not None or type(include_hidden) is not bool:
         return read()
     key = ('stored', actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, binding, limit, picker, offset)
+    from gateway import resume_admission
+    if resume_admission.resuming():
+        held = cache.recent(key, _live_stamp(authority), RESUME_STALE_S)
+        if held is not None:
+            return held
     with cache.listing_lock:
         return read(key)
+
+
+RESUME_STALE_S = 10.0
 
 
 def _live_stamp(authority):

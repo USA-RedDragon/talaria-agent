@@ -186,6 +186,11 @@ def deferring() -> bool:
     return any(g.busy() or now - g.last_active < QUIET_S for g in (turns, delegations))
 
 
+def resuming() -> bool:
+    """True while either gate holds or queues carried work."""
+    return turns.busy() or delegations.busy()
+
+
 def turn_priority(row: Any) -> int:
     from gateway.session_unattended_unknown import is_unattended
     try:
