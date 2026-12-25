@@ -209,7 +209,7 @@ class _Index:
         rp = self.covered_by.get(p, p)
         return rp if rp in self.pos else None
 
-    def replace(self, entries: list, rows: dict, drops: set, added: tuple = ()) -> bool:
+    def replace(self, entries: list, rows: dict, drops: set, added: tuple = (), uncover: frozenset = frozenset()) -> bool:
         """Swap changed rows (path -> row), drop rows (path, time) and append new rows, recompacting only the roots
         they touch, as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
         touched: set[str] = set()
@@ -241,7 +241,7 @@ class _Index:
                 origin[p] = rp
                 if (p, e.get("time")) in drops:
                     continue
-                if p in self.covered_by:
+                if p in self.covered_by and p not in uncover:
                     covered_by[p] = self.covered_by[p]
                 group.append(rows.get(p, e))
         for e in added:
@@ -493,10 +493,12 @@ def _apply(data: dict, ix: Optional[_Index], op: dict) -> Optional[_Index]:
         data.update({k: v for k, v in op["set"].items() if k not in ("entries", "chat", "log")})
     rows = {e["path"]: e for e in op.get("rows") or () if isinstance(e, dict) and isinstance(e.get("path"), str)}
     drops = {(d[0], d[1]) for d in op.get("drop") or () if isinstance(d, list) and len(d) == 2}
+    uncover = frozenset(p for p in op.get("uncover") or () if isinstance(p, str))
     if rows or drops:
-        if ix is None or not ix.replace(data["entries"], rows, drops):
+        if ix is None or not ix.replace(data["entries"], rows, drops, uncover=uncover):
             entries = [rows.get(e.get("path"), e) for e in _all_entries(data) if (e.get("path"), e.get("time")) not in drops]
-            data["entries"] = _compact_entries(entries, _covered_by(data))
+            covered_by = {k: v for k, v in _covered_by(data).items() if k not in uncover}
+            data["entries"] = _compact_entries(entries, covered_by)
             ix = None
     put = [e for e in op.get("put") or () if isinstance(e, dict)]
     if not put:
@@ -853,7 +855,7 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
     else:
         ix = ledger.take_built_index()
     published = _apply(data, ix, op)
-    if stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
+    if stamp is None or not op["log"]:
         _publish_base(key, data, _write_base(key, data, data["entries"], fd), fd, published)
         return
     line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -861,6 +863,32 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
     st = os.fstat(fd)
     with _LOADED_LOCK:
         _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
+    _fold_if_due(key, stamp[0][2], st.st_size)
+
+
+FOLD_INTERVAL_S = 30.0
+_FOLDS: dict[str, float] = {}
+
+
+def _fold_if_due(key: str, base_size: int, log_size: int) -> None:
+    """Fold a long journal into the record file on a worker thread, at most once per ``FOLD_INTERVAL_S`` a chat."""
+    if log_size <= max(_JOURNAL_MIN_BYTES, base_size // 8):
+        return
+    now = time.monotonic()
+    with _LOADED_LOCK:
+        last = _FOLDS.get(key)
+        if last is not None and now - last < FOLD_INTERVAL_S:
+            return
+        _FOLDS[key] = now
+    threading.Thread(target=_fold, args=(key, store_dir()), name="created-paths-fold", daemon=True).start()
+
+
+def _fold(key: str, store: Path) -> None:
+    try:
+        if store_dir() == store:
+            compact(key)
+    except Exception:
+        logger.warning("created paths: could not fold the journal of %s", key, exc_info=True)
 
 
 @contextlib.contextmanager
@@ -976,9 +1004,11 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             return []
         op: dict[str, Any] = {"log": data.get("log")}
         if by != key and (added or trace_paths_omitted):
-            data["tree"] = op["tree"] = {**data["tree"], by: _parent_id(agent) or key}
+            parent = _parent_id(agent) or key
+            if data["tree"].get(by) != parent:
+                data["tree"] = op["tree"] = {**data["tree"], by: parent}
             name = task_name(agent)
-            if name:
+            if name and data["names"].get(by) != name:
                 data["names"] = op["names"] = {**data["names"], by: name}
         if trace_paths_omitted:
             omitted = data.get("trace_paths_omitted", {})
@@ -987,14 +1017,18 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
         log_size = stamp[1][1] if stamp is not None else 0
         rescoped = uncovered and any(fresh[p].get(k) != ix.index[p].get(k) for p in fresh if p in ix.index
                                      for k in ("exact", "uid", "sudo"))
-        if rescoped or stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
+        if stamp is None or not op["log"]:
             index = {e.get("path"): e for e in _all_entries(data)}
             index.update(fresh)
             covered_by = {k: v for k, v in ix.covered_by.items() if k not in uncovered}
             _write_base(key, data, _compact_entries(list(index.values()), covered_by), fd)
         else:
             rows = {p: e for p, e in fresh.items() if ix.index.get(p, {}).get("exists", False)}
-            for p in uncovered:
+            if rescoped:
+                op["uncover"] = sorted(uncovered)
+                for p in uncovered:
+                    rows.setdefault(p, ix.index[p])
+            for p in () if rescoped else uncovered:
                 owner = ix.covered_by[p]
                 root = rows.get(owner) or ix.index[owner]
                 child = fresh.get(p) or ix.index[p]
@@ -1011,6 +1045,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             published = _apply(data, ix, op)
             with _LOADED_LOCK:
                 _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
+            _fold_if_due(key, stamp[0][2], st.st_size)
     return [fresh[e["path"]] for e in added]
 
 
