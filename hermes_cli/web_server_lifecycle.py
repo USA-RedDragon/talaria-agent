@@ -572,6 +572,9 @@ def _uvicorn_console_logging() -> None:
     logging.getLogger("uvicorn").setLevel(logging.INFO)
 
 
+LISTENER_KEEP_ALIVE_S = 120
+
+
 def build_listener_server(served_app, host: str, port: int, *, auth_required: bool,
                           ws_ping: Optional[tuple[float, float]] = None,
                           timeout_graceful_shutdown: Optional[float] = 3, lifespan: str = "auto"):
@@ -630,6 +633,7 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
         # mid-turn request orphans the backend past that budget (#76244). 3s
         # leaves room for lifespan shutdown + cron_stop before the kill.
         timeout_graceful_shutdown=timeout_graceful_shutdown,
+        timeout_keep_alive=LISTENER_KEEP_ALIVE_S,
         lifespan=lifespan,
     )
     return config, uvicorn.Server(config)
