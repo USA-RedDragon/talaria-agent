@@ -521,11 +521,12 @@ def waiting_entries(parent_agent: Any) -> list[dict[str, Any]]:
     path = _db_path_for(parent_agent)
     rows = (write(path, lambda ledger: ledger.list_waiting_subagents()) if path is not None else None) or ()
     out = []
+    memo: dict[str, str] = {}
     for row in rows:
         sid, r = row.subagent_id, dict(row.document)
         if r.get("auto_off") or give_up_reason(r):
             continue
-        if not _owns_subagent_record({"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent):
+        if not _owns_subagent_record({"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent, memo):
             continue
         auto = {"at": r.get("next_attempt_at") if r.get("resume_mode") == AUTO_AT else None,
                 "attempt": int(r.get("auto_attempts") or 0) + 1, "gives_up_at": _first_stopped_at(r) + _deadline_s()}

@@ -141,7 +141,8 @@ def _owned_records(parent_agent: Any) -> list[dict[str, Any]]:
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, _owns_subagent_record
     with _active_subagents_lock:
         records = list(_active_subagents.values())
-    return [r for r in records if _owns_subagent_record(r, parent_agent)]
+    memo: dict[str, str] = {}
+    return [r for r in records if _owns_subagent_record(r, parent_agent, memo)]
 
 
 def _int(value: Any, default: int, low: int, high: int) -> Optional[int]:

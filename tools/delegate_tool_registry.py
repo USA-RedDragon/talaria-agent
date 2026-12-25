@@ -320,20 +320,27 @@ def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) ->
 # "spawn" (or omitted) keeps the historical spawn semantics.
 _CONTROL_ACTIONS = frozenset({"list", "steer", "stop", "transcript"})
 
-def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> str:
+def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any,
+                             memo: Optional[dict[str, str]] = None) -> str:
     """Tip of a session id's compression lineage via the parent's storage handle (best-effort; input unchanged when
     unavailable) so a delegation dispatched before a compression rotation still matches the rotated parent."""
     sid = str(session_id or "")
+    if memo is not None and sid in memo:
+        return memo[sid]
     persistence = getattr(parent_agent, "persistence", None)
     if not sid or persistence is None:
         return sid
     try:
         resolved = persistence.lineage.resolve_resume_target(sid)
-        return str(resolved) if resolved else sid
+        tip = str(resolved) if resolved else sid
     except Exception:
-        return sid
+        tip = sid
+    if memo is not None:
+        memo[sid] = tip
+    return tip
 
-def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
+def _owns_subagent_record(record: dict[str, Any], parent_agent: Any,
+                          memo: Optional[dict[str, str]] = None) -> bool:
     """True when *parent_agent*'s conversation owns this live-child record.
 
     Tier 1: identity — the ``_delegate_parent_ref`` weakref chain reaches
@@ -357,8 +364,8 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     if parent_sid in owners:
         return True
     # Compression rotation on either side: compare lineage tips.
-    tips = {parent_sid, _resolve_session_lineage(parent_sid, parent_agent)}
-    return any(_resolve_session_lineage(owner_sid, parent_agent) in tips for owner_sid in owners)
+    tips = {parent_sid, _resolve_session_lineage(parent_sid, parent_agent, memo)}
+    return any(_resolve_session_lineage(owner_sid, parent_agent, memo) in tips for owner_sid in owners)
 
 def _todo_brief(agent: Any) -> Optional[dict[str, Any]]:
     from tools.todo_durable import brief
@@ -368,8 +375,9 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
     with _active_subagents_lock:
         records = list(_active_subagents.values())
     entries = []
+    memo: dict[str, str] = {}
     for r in records:
-        if not _owns_subagent_record(r, parent_agent):
+        if not _owns_subagent_record(r, parent_agent, memo):
             continue
         started = r.get("started_at")
         entries.append({

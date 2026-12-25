@@ -42,12 +42,13 @@ def _visible_subagent_records(session_id, transport, owner):
     with _active_subagents_lock:
         records = [dict(r) for r in _active_subagents.values()]
     agent = owner.get("agent")
+    memo: dict[str, str] = {}
     # Lineage resolution may read the session DB — evaluated outside the registry lock.
     return [r for r in records
             if (r.get("owner_session_id") == session_id
                 and _subagent_transport_matches(r, transport)
                 and r.get("owner_session_record") is owner)
-            or _owns_subagent_record(r, agent)]
+            or _owns_subagent_record(r, agent, memo)]
 
 
 @method("subagent.list")

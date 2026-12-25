@@ -105,8 +105,9 @@ def _descendant_owners(agent) -> tuple[set[str], set[str]]:
         from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, _owns_subagent_record
         with _active_subagents_lock:
             records = list(_active_subagents.values())
+        memo: dict[str, str] = {}
         for record in records:
-            if not _owns_subagent_record(record, agent):
+            if not _owns_subagent_record(record, agent, memo):
                 continue
             sid = record.get("subagent_id")
             if sid:
