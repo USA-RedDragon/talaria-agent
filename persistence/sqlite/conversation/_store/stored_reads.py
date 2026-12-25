@@ -7,6 +7,7 @@ and the segments a picker reads."""
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from collections import OrderedDict
 from typing import Any, Iterable, Optional
@@ -345,43 +346,100 @@ def picker_session_facts(holder: StoreHolder, root_ids: Iterable[str], unlisted_
                          segment_ids: Iterable[str]) -> tuple[dict, dict, dict]:
     """``(roots, unlisted, last replies)`` in one store checkout. *roots*: ``{id: {id, cwd, git_repo_root}}``.
     *unlisted*: ``{id: {id, git_branch, pinned, _preview_raw, last_active}}``. *last replies*: ``{segment: the
-    last reply text or None}`` from each segment's newest assistant rows with text (at most 8)."""
+    last reply text or None}`` from each segment's newest assistant rows with text (at most 8). Each row's
+    columns and revisions come from one statement; what it derives from messages is reused while they hold."""
     from persistence.sqlite.conversation._store.session_list import picker_rows
-    unlisted_ids, segment_ids = list(unlisted_ids), set(segment_ids)
+    root_ids, unlisted_ids, segment_ids = list(root_ids), list(unlisted_ids), set(segment_ids)
     memo = _message_reads(holder)
     with holder._read_ctx() as conn:
-        roots = {row["id"]: row for row in picker_rows(conn,
-            "SELECT id, cwd, git_repo_root FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-            (_ids(root_ids),), ("id", "cwd", "git_repo_root"))}
-        # Read before the messages, on the same connection: a revision vouches only for what it saw.
-        revisions = _listing_revisions(conn, set(unlisted_ids) | segment_ids)
-        unlisted = {row["id"]: row for row in picker_rows(conn,
-            f"SELECT s.id, s.git_branch, s.pinned, {_sql_session_last_active('s')} "
-            "AS last_active FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))",
-            (_ids(unlisted_ids),), ("id", "git_branch", "pinned", "last_active"))} if unlisted_ids else {}
-        previews = {sid: memo.get(('preview', sid, revisions[sid])) if revisions is not None else None
-                    for sid in unlisted}
-        unread = [sid for sid, preview in previews.items() if preview is None]
-        if unread:
-            for row in conn.execute(f"SELECT s.id, {_sql_preview_raw('s.id')} FROM sessions s "
-                                    "WHERE s.id IN (SELECT value FROM json_each(?))", (_ids(unread),)).fetchall():
-                previews[row["id"]] = row["_preview_raw"]
-                if revisions is not None:
-                    memo.put(('preview', row["id"], revisions[row["id"]]), row["_preview_raw"])
-        for sid, row in unlisted.items():
-            row["_preview_raw"] = previews.get(sid) or ""
-        sql = _LAST_REPLIES_SQL.format(visible=DISPLAY_VISIBLE_SQL)
-        last = {}
-        for segment in segment_ids:
-            key = None if revisions is None else ('reply', segment, revisions[segment])
-            found = None if key is None else memo.get(key)
-            if found is None:
-                found = (_last_reply([(_decode_content(content), bool(summary))
-                                      for content, summary in conn.execute(sql, (segment,))]),)
-                if key is not None:
-                    memo.put(key, found)
-            last[segment] = found[0]
-    return roots, unlisted, last
+        state = _picker_state(conn, set(root_ids) | set(unlisted_ids) | segment_ids)
+        if state is None:
+            return _picker_session_facts_read(conn, memo, root_ids, unlisted_ids, segment_ids)
+        held, reuse = state
+        roots = {sid: {"id": sid, "cwd": held[sid][4], "git_repo_root": held[sid][5]}
+                 for sid in sorted(set(root_ids)) if sid in held}
+        revisions = {sid: tuple(held[sid][:2]) if sid in held else (0, None)
+                     for sid in set(unlisted_ids) | segment_ids} if reuse else None
+        listed = [sid for sid in sorted(set(unlisted_ids)) if sid in held]
+        active = {sid: memo.get(('active', sid, tuple(held[sid][:4]))) if reuse else None for sid in listed}
+        stale = [sid for sid, found in active.items() if found is None]
+        if stale:
+            for row in picker_rows(conn, f"SELECT s.id, {_sql_session_last_active('s')} AS last_active FROM sessions s "
+                                         "WHERE s.id IN (SELECT value FROM json_each(?))",
+                                   (_ids(stale),), ("id", "last_active")):
+                active[row["id"]] = (row["last_active"],)
+                if reuse:
+                    memo.put(('active', row["id"], tuple(held[row["id"]][:4])), active[row["id"]])
+        unlisted = {sid: {"id": sid, "git_branch": held[sid][6], "pinned": held[sid][7],
+                          "last_active": active[sid][0]} for sid in listed if sid in active}
+        _picker_messages(conn, memo, revisions, unlisted)
+        return roots, unlisted, _picker_last_replies(conn, memo, revisions, segment_ids)
+
+
+def _picker_session_facts_read(conn, memo, root_ids, unlisted_ids, segment_ids):
+    from persistence.sqlite.conversation._store.session_list import picker_rows
+    roots = {row["id"]: row for row in picker_rows(conn,
+        "SELECT id, cwd, git_repo_root FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+        (_ids(root_ids),), ("id", "cwd", "git_repo_root"))}
+    revisions = _listing_revisions(conn, set(unlisted_ids) | segment_ids)
+    unlisted = {row["id"]: row for row in picker_rows(conn,
+        f"SELECT s.id, s.git_branch, s.pinned, {_sql_session_last_active('s')} "
+        "AS last_active FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))",
+        (_ids(unlisted_ids),), ("id", "git_branch", "pinned", "last_active"))} if unlisted_ids else {}
+    _picker_messages(conn, memo, revisions, unlisted)
+    return roots, unlisted, _picker_last_replies(conn, memo, revisions, segment_ids)
+
+
+def _picker_state(conn, session_ids) -> Optional[tuple[dict, bool]]:
+    """``({id: [listing revision, transcript_revision, last_activity_at, started_at, cwd, git_repo_root, git_branch,
+    pinned]}, revisions hold)`` for the ids with a session row, in one statement read before any message:
+    a revision vouches only for what it saw. None when a cell cannot be carried as JSON."""
+    if not session_ids:
+        return {}, False
+    try:
+        found = conn.execute(
+            "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+            "(SELECT json_group_object(s.id, json_array(COALESCE(r.revision, 0), s.transcript_revision, "
+            "CASE WHEN typeof(s.last_activity_at) = 'real' THEN json(printf('%!0.26g', s.last_activity_at)) "
+            "ELSE s.last_activity_at END, "
+            "CASE WHEN typeof(s.started_at) = 'real' THEN json(printf('%!0.26g', s.started_at)) ELSE s.started_at END, "
+            "s.cwd, s.git_repo_root, s.git_branch, s.pinned)) FROM json_each(?) j JOIN sessions s ON s.id = j.value "
+            "LEFT JOIN session_listing_revisions r ON r.session_id = j.value)",
+            (*_LISTING_REVISION_TRIGGERS, _ids(session_ids))).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "JSON cannot hold BLOB values" not in str(exc):
+            raise
+        return None
+    return json.loads(found[1] or '{}'), found[0] == len(_LISTING_REVISION_TRIGGERS)
+
+
+def _picker_messages(conn, memo, revisions, unlisted):
+    previews = {sid: memo.get(('preview', sid, revisions[sid])) if revisions is not None else None
+                for sid in unlisted}
+    unread = [sid for sid, preview in previews.items() if preview is None]
+    if unread:
+        for row in conn.execute(f"SELECT s.id, {_sql_preview_raw('s.id')} FROM sessions s "
+                                "WHERE s.id IN (SELECT value FROM json_each(?))", (_ids(unread),)).fetchall():
+            previews[row["id"]] = row["_preview_raw"]
+            if revisions is not None:
+                memo.put(('preview', row["id"], revisions[row["id"]]), row["_preview_raw"])
+    for sid, row in unlisted.items():
+        row["_preview_raw"] = previews.get(sid) or ""
+
+
+def _picker_last_replies(conn, memo, revisions, segment_ids):
+    sql = _LAST_REPLIES_SQL.format(visible=DISPLAY_VISIBLE_SQL)
+    last = {}
+    for segment in segment_ids:
+        key = None if revisions is None else ('reply', segment, revisions[segment])
+        found = None if key is None else memo.get(key)
+        if found is None:
+            found = (_last_reply([(_decode_content(content), bool(summary))
+                                  for content, summary in conn.execute(sql, (segment,))]),)
+            if key is not None:
+                memo.put(key, found)
+        last[segment] = found[0]
+    return last
 
 
 _LISTING_REVISION_TRIGGERS = ('messages_listing_revision_insert', 'messages_listing_revision_delete',
