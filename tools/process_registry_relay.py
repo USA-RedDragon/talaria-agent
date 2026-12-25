@@ -10,13 +10,16 @@ background process belongs to the next gateway already and the carrier only rela
   watch match or heartbeat) and kills it when the next gateway asks (``<id>.kill``); the process goes into the
   checkpoint with the reattach kind ``carry``;
 * the next gateway reattaches it from the checkpoint (:meth:`ProcessRelayMixin._reattach_relay_session`), shows its
-  output to its viewers and reports its exit to its owner (a waiting subagent's wake included);
+  output to its viewers and reports its exit to its owner (a waiting subagent's wake included); one reader thread
+  serves every relayed process: it lists each relay directory once a tick, reads an output file only when it grew
+  and checks each carrier lock once a second;
 * when the carrier makes the real handoff it writes the process's handoff state to ``<id>.switch`` once the output
   before it is in ``<id>.out``, and the next gateway goes on reading the process from there itself;
 * a carrier that exits without either file left the process unreported: it is reported lost once.
 """
 
 import codecs
+import contextvars
 import json
 import logging
 import os
@@ -30,6 +33,8 @@ logger = logging.getLogger("tools.process_registry")
 
 RELAY_KIND = "carry"
 RELAY_POLL_SECONDS = 0.1
+# A relayed output file that has not grown is looked at less often, up to this; its first growth resets it.
+RELAY_IDLE_POLL_SECONDS = 0.4
 # How long a kill on the next gateway waits for the carrier to report the relayed process ended.
 RELAY_KILL_WAIT_SECONDS = 15.0
 _TAIL_CHARS = 20_000
@@ -87,6 +92,16 @@ def stale_relay(entry: dict) -> bool:
     return not _paths(state.get("dir") or ".", entry.get("session_id") or "")["out"].exists()
 
 
+class _RelayRead:
+    def __init__(self, paths: dict, context: contextvars.Context):
+        self.paths, self.context = paths, context
+        self.offset = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.holder_gone = False
+        self.every = RELAY_POLL_SECONDS
+        self.due = 0.0
+
+
 class ProcessRelayMixin:
     """Mixed into ``ProcessRegistry``; the registry supplies ``_running``, ``_finished``, ``_lock``,
     ``_track_started``, ``_ingest_output``, ``_finish_exited``, ``_write_checkpoint`` and ``kill_process``."""
@@ -100,6 +115,8 @@ class ProcessRelayMixin:
             self._sync_waits: dict = {}
             # Orders the writes of one relay: output, then the exit or the switch after it.
             self._relay_io = threading.RLock()
+            self._relay_reads: dict = {}
+            self._relay_reader: Optional[threading.Thread] = None
 
     def note_sync_wait(self, session_id: str, delta: int) -> None:
         """``wait()`` blocks a tool call on *session_id*: the process stays here until that call returns."""
@@ -234,48 +251,100 @@ class ProcessRelayMixin:
         directory = state.get("dir") or ""
         if not directory or not _paths(directory, session.id)["out"].exists():
             return False
+        self._relay_init()
         session._relay_in = directory
         session._relay_lock = str(state.get("lock") or "")
         session.backend = session.backend or ""
-        self._track_started(session, self._relay_reader_loop, f"proc-relay-{session.id}")
+        session._relay_read = _RelayRead(_paths(directory, session.id), contextvars.copy_context())
+        with self._lock:
+            pruned = self._prune_if_needed()
+            self._running[session.id] = session
+            self._relay_reads[session.id] = session
+            if self._relay_reader is None:
+                self._relay_reader = threading.Thread(target=self._relay_reader_loop, daemon=True, name="proc-relay")
+                self._relay_reader.start()
+            session._reader_thread = self._relay_reader
+        self._release_pruned(pruned)
+        del pruned
+        self._ensure_stall_thread()
+        self._write_checkpoint()
         return True
 
-    def _relay_reader_loop(self, session) -> None:
-        """Read a relayed process: its output as the carrier writes it, then its exit or its handoff state."""
-        paths = _paths(session._relay_in, session.id)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        offset = 0
-        last_check = 0.0
-        holder_gone = False
-
-        def read_out() -> None:
-            nonlocal offset
-            try:
-                with open(paths["out"], "rb") as fh:
-                    fh.seek(offset)
-                    chunk = fh.read()
-            except OSError:
-                return
-            offset += len(chunk)
-            if text := decoder.decode(chunk):
-                self._ingest_output(session, text, unless_exited=True)
-
-        while not session.exited:
-            # Decided before the read: the carrier writes these only after the output before them.
-            ended = paths["exit"].exists() or paths["switch"].exists() or holder_gone
-            read_out()
-            if ended:
-                break
+    def _relay_reader_loop(self) -> None:
+        """Read every relayed process: its output as the carrier writes it, then its exit or its handoff state."""
+        holders: dict = {}
+        while True:
+            with self._lock:
+                sessions = list(self._relay_reads.values())
+                if not sessions:
+                    self._relay_reader = None
+                    return
+            listed: dict = {}
             now = time.monotonic()
-            if now - last_check >= 1.0:
-                last_check = now
-                holder_gone = not _holder_alive(session._relay_lock)
-                if holder_gone:
-                    continue  # one more read of what it wrote before it exited
+            for session in sessions:
+                try:
+                    done = session._relay_read.context.run(self._relay_read_step, session, listed, holders, now)
+                except Exception:
+                    logger.warning("Reading relayed process %s failed", session.id, exc_info=True)
+                    done = False
+                if done:
+                    with self._lock:
+                        self._relay_reads.pop(session.id, None)
+            for lock in [k for k, (at, _alive) in holders.items() if now - at >= 1.0]:
+                del holders[lock]
             time.sleep(RELAY_POLL_SECONDS)
-        if tail := decoder.decode(b"", final=True):
-            self._ingest_output(session, tail, unless_exited=True)
+
+    def _relay_read_step(self, session, listed: dict, holders: dict, now: float) -> bool:
+        """One look at *session*; True once it is settled."""
+        read = session._relay_read
         if session.exited:  # a kill here settled it
+            self._relay_cleanup(read.paths)
+            return True
+        directory = session._relay_in
+        if directory not in listed:
+            try:
+                listed[directory] = set(os.listdir(directory))
+            except OSError:
+                listed[directory] = set()
+        names = listed[directory]
+        # Decided before the read: the carrier writes these only after the output before them.
+        ended = f"{session.id}.exit" in names or f"{session.id}.switch" in names or read.holder_gone
+        if ended or now >= read.due:
+            grew = self._relay_read_out(session, read)
+            read.every = RELAY_POLL_SECONDS if grew else min(read.every * 2, RELAY_IDLE_POLL_SECONDS)
+            read.due = now + read.every
+        if ended:
+            self._relay_settle(session, read)
+            return True
+        lock = session._relay_lock
+        if lock not in holders:
+            holders[lock] = (now, _holder_alive(lock))
+        read.holder_gone = not holders[lock][1]
+        return False
+
+    def _relay_read_out(self, session, read) -> bool:
+        try:
+            size = os.stat(read.paths["out"]).st_size
+        except OSError:
+            return False
+        if size <= read.offset:
+            return False
+        try:
+            with open(read.paths["out"], "rb") as fh:
+                fh.seek(read.offset)
+                chunk = fh.read()
+        except OSError:
+            return False
+        read.offset += len(chunk)
+        if text := read.decoder.decode(chunk):
+            self._ingest_output(session, text, unless_exited=True)
+        return bool(chunk)
+
+    def _relay_settle(self, session, read) -> None:
+        paths = read.paths
+        if tail := read.decoder.decode(b"", final=True):
+            self._ingest_output(session, tail, unless_exited=True)
+        if session.exited:
             self._relay_cleanup(paths)
             return
         exit_info = _read_json(paths["exit"])
@@ -291,8 +360,16 @@ class ProcessRelayMixin:
             return
         if switch is not None:
             session._relay_in = ""
-            if self._continue_relayed(session, switch):
-                return
+            threading.Thread(target=read.context.copy().run, args=(self._relay_take_over, session, switch), daemon=True,
+                             name=f"proc-relay-switch-{session.id}").start()
+            return
+        self._relay_lost(session)
+
+    def _relay_take_over(self, session, switch: dict) -> None:
+        if not self._continue_relayed(session, switch):
+            self._relay_lost(session)
+
+    def _relay_lost(self, session) -> None:
         logger.info("Relayed process %s was neither ended nor handed over by the carrier; reported lost", session.id)
         self._finish_exited(session, -1, reason="lost", source="handoff_lost")
 
