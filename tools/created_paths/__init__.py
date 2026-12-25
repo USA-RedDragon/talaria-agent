@@ -37,6 +37,7 @@ finishes, and a keep that is a day old is asked about again at the next real fin
 from __future__ import annotations
 
 import bisect
+import collections
 import contextlib
 import contextvars
 import fcntl
@@ -602,7 +603,7 @@ def _load_uncached(key: str, empty: dict) -> dict:
     data.setdefault("names", {})
     data["chat"] = key
     _unpack_covered(data)
-    entries, _ = _proven_entries(list(_all_entries(data)))
+    entries, _ = _proven_entries(list(_all_entries(data)), key)
     home = data.get("home") or ""
     roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
     entries = [e for e in entries if not _cached_trace(e, roots)]
@@ -643,10 +644,15 @@ def is_pseudo_path(path: str, table: Optional[str] = None) -> bool:
     types (this machine's by default); the kernel's own mount points count even when the table is unknown."""
     if not isinstance(path, str) or not posixpath.isabs(path):
         return False
+    return _pseudo_path(path, _pseudo_mounts(_mount_table() if table is None else table))
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _pseudo_path(path: str, mounts: tuple[frozenset[str], tuple[str, ...]]) -> bool:
     path = posixpath.normpath(path)
     if any(_within(path, m) for m in _KERNEL_MOUNTS):
         return True
-    points, prefixes = _pseudo_mounts(_mount_table() if table is None else table)
+    points, prefixes = mounts
     return path in points or path.startswith(prefixes)
 
 
@@ -709,15 +715,36 @@ def _legacy_source(e: dict) -> str:
     return ""
 
 
-def _proven_entries(entries: list) -> tuple[list[dict], int]:
-    """The entries with evidence (each with its ``source``), and how many were dropped."""
+_PROOFS: collections.OrderedDict[str, tuple[frozenset, dict[str, bool]]] = collections.OrderedDict()
+_PROOF_CHATS = 16
+
+
+def _proven_entries(entries: list, key: str = "") -> tuple[list[dict], int]:
+    """The entries with evidence (each with its ``source``), and how many were dropped. With the chat's
+    ``key``, the kernel-mount answers of its last load under the same mount table are reused."""
     out, dropped = [], 0
     table = _mount_table()
+    points = _pseudo_mounts(table)[0]
+    known: dict[str, bool] = {}
+    if key:
+        with _LOADED_LOCK:
+            hit = _PROOFS.get(key)
+        if hit is not None and hit[0] == points:
+            known = hit[1]
+    seen: dict[str, bool] = {}
     for e in entries:
         if not isinstance(e, dict):
             dropped += 1
             continue
-        if is_pseudo_path(e.get("path"), table):  # a kernel mount a sandbox's own root made: never a leftover
+        path = e.get("path")
+        if type(path) is str:
+            pseudo = known.get(path)
+            if pseudo is None:
+                pseudo = is_pseudo_path(path, table)
+            seen[path] = pseudo
+        else:
+            pseudo = is_pseudo_path(path, table)
+        if pseudo:  # a kernel mount a sandbox's own root made: never a leftover
             dropped += 1
             continue
         if e.get("source") not in SOURCES:
@@ -727,6 +754,12 @@ def _proven_entries(entries: list) -> tuple[list[dict], int]:
                 continue
             e["source"] = source
         out.append(e)
+    if key:
+        with _LOADED_LOCK:
+            _PROOFS[key] = (points, seen)
+            _PROOFS.move_to_end(key)
+            while len(_PROOFS) > _PROOF_CHATS:
+                _PROOFS.popitem(last=False)
     return out, dropped
 
 
