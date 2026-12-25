@@ -421,6 +421,12 @@ def load(key: str) -> dict:
     return _clone_json(_snapshot(key))
 
 
+def count_since(key: str, since: float) -> int:
+    """How many of the chat's rows were recorded at or after ``since``, read from the loaded ledger without
+    copying it."""
+    return sum(1 for e in _snapshot(key)["entries"] if isinstance(e, dict) and float(e.get("time") or 0.0) >= since)
+
+
 def _clone_json(value):
     if isinstance(value, list):
         return [_clone_json(v) for v in value]

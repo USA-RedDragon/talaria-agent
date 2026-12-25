@@ -1894,8 +1894,7 @@ def _chat_files_since(session_id: str, since: float) -> int:
             root = _lineage_root(str(session_id), db, persistence=db)
             if root:
                 keys.add(str(root))
-        return sum(1 for key in keys for e in created_paths.load(key)["entries"]
-                   if isinstance(e, dict) and float(e.get("time") or 0.0) >= since)
+        return sum(created_paths.count_since(key, since) for key in keys)
     except Exception as exc:
         logger.debug("goal %s: created paths not read: %s", session_id, exc)
         return 0
