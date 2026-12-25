@@ -86,8 +86,10 @@ def commit_compaction(
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
     become held records; a ``None`` ``covered_ids`` keeps the watermark path."""
+    from agent.prompt_cache_clock import note_generation_bump
     if persistence is None:
         session_db.archive_and_compact(session_id, compacted_messages, **kwargs)
+        note_generation_bump(session_id)
         return
 
     def held(key: str) -> Optional[tuple[HeldMessage, ...]]:
@@ -104,6 +106,7 @@ def commit_compaction(
             covered_ids=tuple(MessageId(int(i)) for i in covered_ids), unresolved=held("unresolved_held") or ()),
         held_for_cas=held("held_for_cas"))
     stamp_live(compacted_messages, result)
+    note_generation_bump(session_id)
 
 
 def held_archive_coverage(

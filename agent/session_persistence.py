@@ -270,6 +270,8 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
     except Exception as exc:  # health: allow BLE001 -- a store failure must not fail the turn; the row keeps its body
         logger.warning("Tool-result rewrite not persisted: %s", exc)
         return 0
+    from agent.prompt_cache_clock import note_generation_bump
+    note_generation_bump(session_id)
     for (msg, _before), (_original, replacement) in zip(changed, rows):
         if isinstance(replacement.get(DB_ROW_SNAPSHOT), str):
             msg[DB_ROW_SNAPSHOT] = replacement[DB_ROW_SNAPSHOT]

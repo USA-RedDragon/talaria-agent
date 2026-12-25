@@ -57,6 +57,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Optional
@@ -408,8 +409,38 @@ def _invalid_reason(event: CacheEvent, *, session_id: str, generation: Optional[
     return None
 
 
+_GENERATION_EPOCHS: dict[str, int] = {}
+_GENERATION_EPOCHS_LOCK = threading.Lock()
+
+
+def note_generation_bump(session_id: Any) -> None:
+    """A writer in this process archived rows of *session_id*: every agent's remembered generation of it is stale."""
+    if not session_id:
+        return
+    with _GENERATION_EPOCHS_LOCK:
+        _GENERATION_EPOCHS[str(session_id)] = _GENERATION_EPOCHS.get(str(session_id), 0) + 1
+
+
+def _generation_epoch(session_id: Any) -> int:
+    with _GENERATION_EPOCHS_LOCK:
+        return _GENERATION_EPOCHS.get(str(session_id), 0)
+
+
 def _agent_generation(agent: Any) -> Optional[int]:
-    return current_generation(_clock_store(agent), getattr(agent, "session_id", None))
+    """The session's durable generation, read from the store once per turn: the answer is remembered on the
+    agent while a turn is in flight and dropped when the turn, the session, the store, this process's rewrite
+    count or the session's bump epoch (:func:`note_generation_bump`) changes."""
+    session_id = getattr(agent, "session_id", None)
+    store = _clock_store(agent)
+    turn = getattr(agent, "_inflight_turn_id", None)
+    key = (str(session_id or ""), turn, _generation_epoch(session_id), _compression_count(agent), store)
+    memo = getattr(agent, "_prompt_cache_generation_memo", None)
+    if turn and memo is not None and memo[0] == key:
+        return memo[1]
+    value = current_generation(store, session_id)
+    if turn and type(value) is int:
+        agent._prompt_cache_generation_memo = (key, value)
+    return value
 
 
 def _agent_invalid_reason(agent: Any, event: CacheEvent, generation: Optional[int]) -> Optional[str]:

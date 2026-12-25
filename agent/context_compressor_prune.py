@@ -301,7 +301,10 @@ class ProactivePruneMixin:
                 changes.append((original, replacement))
         try:
             if persistence is None:
-                return rewrite(session_id, changes, model_config_patch=model_config_patch)
+                written = rewrite(session_id, changes, model_config_patch=model_config_patch)
+                from agent.prompt_cache_clock import note_generation_bump
+                note_generation_bump(session_id)
+                return written
             from agent.conversation_compression_archive import held_message
             from persistence.conversation.messages import NewMessage, PrunedRowChange
             result = persistence.messages.rewrite_pruned_rows(session_id, [
@@ -317,6 +320,8 @@ class ProactivePruneMixin:
         except PruneRowUnresolved as exc:
             logger.info("Proactive prune: in-place rewrite refused (%s); using the full rewrite", exc)
             return None
+        from agent.prompt_cache_clock import note_generation_bump
+        note_generation_bump(session_id)
         for (_, replacement), snapshot in zip(changes, result.snapshots):
             if snapshot is not None:
                 replacement["_db_row_snapshot"] = snapshot
