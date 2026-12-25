@@ -343,6 +343,11 @@ class _Ledger:
             ix, self.ix = self.ix, None
         return ix if ix is not None else _Index(self.data)
 
+    def take_built_index(self) -> Optional[_Index]:
+        with _LOADED_LOCK:
+            ix, self.ix = self.ix, None
+        return ix
+
     @functools.cached_property
     def live_roots(self) -> tuple[frozenset, frozenset, list]:
         paths = [p for e in self.data["entries"] if _valid_path(p := e.get("path")) and e.get("exists", True)]
@@ -425,7 +430,7 @@ def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
         return hit
     if (hit is not None and hit.stamp is not None and hit.stamp[0] == base and hit.stamp[1][0] in (log[0], None)
             and log[1] >= hit.offset):
-        ledger = _replay(key, path, hit.data, hit.take_index, hit.offset, base, log)
+        ledger = _replay(key, path, hit.data, hit, hit.offset, base, log)
     else:
         data = _load_uncached(key, empty)
         if data is empty:
@@ -436,7 +441,7 @@ def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
     return ledger
 
 
-def _replay(key: str, path: Path, data: dict, take: Optional[Callable[[], _Index]], offset: int, base: tuple,
+def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: int, base: tuple,
             log: tuple) -> _Ledger:
     """The ledger with the journal lines past ``offset`` that belong to its base applied; a torn last line waits."""
     token = data.get("log")
@@ -456,10 +461,10 @@ def _replay(key: str, path: Path, data: dict, take: Optional[Callable[[], _Index
         if isinstance(op, dict) and token and op.get("log") == token:
             lines.append(op)
     if not lines:
-        ix = take() if take is not None else None
+        ix = prior.take_built_index() if prior is not None else None
         return _Ledger((base, log), data, offset + end, ix)
     data = {**data, "entries": list(data["entries"])}
-    ix = take() if take is not None else _Index(data)
+    ix = prior.take_index() if prior is not None else _Index(data)
     for op in lines:
         ix = _apply(data, ix, op)
     return _Ledger((base, log), data, offset + end, ix)
@@ -818,7 +823,10 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
     if edit.set:
         op["set"] = edit.set
     data = {**ledger.data, "entries": list(ledger.data["entries"])}
-    ix = ledger.take_index()
+    if edit.rows or edit.drops:
+        ix: Optional[_Index] = ledger.take_index()
+    else:
+        ix = ledger.take_built_index()
     published = _apply(data, ix, op)
     if stamp is None or not op["log"] or log_size > max(_JOURNAL_MIN_BYTES, stamp[0][2] // 8):
         _write_base(key, data, data["entries"], fd)

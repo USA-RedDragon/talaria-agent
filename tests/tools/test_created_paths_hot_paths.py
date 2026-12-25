@@ -245,3 +245,29 @@ def test_decide_matches_a_full_scan(store, monkeypatch, seed):
         expected = _old_decided(cp._snapshot(CHAT), agents[who], some)
         action = rng.choice(["keep", "hand_over"])
         assert cp.decide(agents[who], some, action, "the work product") == expected, step
+
+
+def test_lane_flags_on_a_large_ledger_do_not_scan_its_rows(store, monkeypatch):
+    home = store / "home"
+    _seed(home)
+    cp.compact(CHAT)
+    rows = sum(1 for _ in cp._all_entries(cp._snapshot(CHAT)))
+    assert rows == 20000
+    checks, builds = [], []
+    valid = cp._valid_path
+    init = cp._Index.__init__
+    sub = _agent("sa-2")
+    with monkeypatch.context() as m:
+        m.setattr(cp, "_valid_path", lambda p: checks.append(1) or valid(p))
+        m.setattr(cp._Index, "__init__", lambda self, data: builds.append(1) or init(self, data))
+        for step in (cp.mark_running, cp.mark_finished, cp.mark_handed_off, cp.mark_running, cp.mark_finished):
+            checks.clear()
+            builds.clear()
+            step(sub)
+            assert len(checks) < 50 and builds == [], (step.__name__, len(checks), len(builds))
+    data = cp.load(CHAT)
+    assert data["finished"] == ["sa-2"] and not data.get("handed_off")
+    assert sum(1 for _ in cp._all_entries(data)) == rows
+    cp._LOADED.clear()
+    assert cp.load(CHAT)["finished"] == ["sa-2"]
+    assert cp.decide(sub, [f"{home}/lane-2"], "keep", "the work product")["decided"] == [f"{home}/lane-2", f"{home}/lane-2/inner"]
