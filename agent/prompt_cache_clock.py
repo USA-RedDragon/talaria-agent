@@ -432,7 +432,7 @@ def _agent_generation(agent: Any) -> Optional[int]:
     count or the session's bump epoch (:func:`note_generation_bump`) changes."""
     session_id = getattr(agent, "session_id", None)
     store = _clock_store(agent)
-    turn = getattr(agent, "_inflight_turn_id", None)
+    turn = getattr(agent, "_prompt_cache_turn", None)
     key = (str(session_id or ""), turn, _generation_epoch(session_id), _compression_count(agent), store)
     memo = getattr(agent, "_prompt_cache_generation_memo", None)
     if turn and memo is not None and memo[0] == key:

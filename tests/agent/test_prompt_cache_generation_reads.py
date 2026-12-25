@@ -32,7 +32,7 @@ def _agent(session_id, generation, turn="turn-1"):
     return SimpleNamespace(
         provider=_ROUTE[0], base_url=_ROUTE[1], model=_ROUTE[2], api_mode="chat_completions", session_id=session_id,
         _cache_ttl="1h", _use_prompt_caching=True, _prompt_cache_clock=_event(session_id, generation),
-        _prompt_cache_clock_restored=True, _inflight_turn_id=turn,
+        _prompt_cache_clock_restored=True, _prompt_cache_turn=turn,
         context_compressor=SimpleNamespace(compression_count=0))
 
 
@@ -72,7 +72,7 @@ def test_bump_between_turns_is_observed(usage):
     agent = _agent("s1", 0)
     assert cache_window(agent).reason == "openrouter_honours_ttl"
     usage.generations["s1"] = 2
-    agent._inflight_turn_id = "turn-2"
+    agent._prompt_cache_turn = "turn-2"
     assert cache_window(agent).reason == "compacted"
     assert usage.reads == ["s1", "s1"]
 
@@ -100,3 +100,20 @@ def test_outside_a_turn_every_call_reads(usage):
     cache_window(agent)
     cache_window(agent)
     assert usage.reads == ["s1", "s1"]
+
+
+def test_turn_start_persist_keeps_the_turn_memo(usage):
+    from agent.agent_runtime_helpers import note_turn_persisted
+    from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
+    from agent.turn_context import _bind_turn_identity
+
+    agent = _agent("s1", 0, turn=None)
+    agent._persist_disabled = True
+    _bind_turn_identity(agent, "task", None, None, None, None)
+    note_turn_persisted(agent)
+    _turn_call_sites(agent)
+    assert usage.reads == ["s1"]
+    end_turn_prompt_cache_warming(agent)
+    cache_window(agent)
+    cache_window(agent)
+    assert usage.reads == ["s1", "s1", "s1"]

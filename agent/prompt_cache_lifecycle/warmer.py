@@ -1119,6 +1119,7 @@ def start_in_flight_prompt_cache_warming(agent: Any, api_kwargs: Any) -> None:
 
 def end_turn_prompt_cache_warming(agent: Any) -> None:
     """Every turn exit: a machine session stops warming; a human chat keeps its budget idle."""
+    agent._prompt_cache_turn = None
     warmer = getattr(agent, "_prompt_cache_warmer", None)
     if warmer is not None:
         warmer.end_turn()
