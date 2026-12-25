@@ -521,6 +521,7 @@ class SessionPersistenceMixin:
         """
         from agent.agent_init_session import agent_interface
         from agent.agent_runtime_helpers import note_turn_persisted
+        from agent.usage_anchor import flush_usage_anchor
         with _persist_lock(self):
             # Only the scaffolding goes here. Closing a tool tail this uncovers is the exit
             # owner's job (``_close_transcript_tail``, ``abort_turn_on_interrupt``): only it knows
@@ -528,6 +529,7 @@ class SessionPersistenceMixin:
             self._drop_trailing_empty_response_scaffolding(messages)
             self._session_messages = messages
             self._flush_messages_to_session_db(messages, conversation_history)
+            flush_usage_anchor(self)
             # Drain async token-accounting deltas at every persist point; cheap no-op when nothing queued.
             if (store := agent_interface(self)) is not None:
                 store.usage.flush_usage()

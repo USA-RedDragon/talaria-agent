@@ -175,12 +175,25 @@ def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
         logger.debug("usage anchor persist failed", exc_info=True)
 
 
-def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base: bool = False) -> None:
-    """Install ``anchor`` on the agent (``None`` clears) and mirror it to the session row."""
+def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base: bool = False,
+                     defer: bool = False) -> None:
+    """Install ``anchor`` on the agent (``None`` clears) and mirror it to the session row: now, or with
+    ``defer`` at the session's next persist (:func:`flush_usage_anchor`). A clear is always written now."""
     agent._usage_anchor = anchor
     if turn_base or anchor is None:
         agent._turn_base_usage_anchor = anchor
+    if defer and anchor is not None:
+        agent._usage_anchor_unwritten = True
+        return
+    agent._usage_anchor_unwritten = False
     persist_usage_anchor(agent, anchor)
+
+
+def flush_usage_anchor(agent: Any) -> None:
+    """Write the anchor :func:`set_usage_anchor` deferred, once, if any."""
+    if getattr(agent, "_usage_anchor_unwritten", False):
+        agent._usage_anchor_unwritten = False
+        persist_usage_anchor(agent, agent._usage_anchor)
 
 
 def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[str, Any]]]) -> None:
