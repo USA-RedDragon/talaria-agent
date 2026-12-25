@@ -511,6 +511,10 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
     return anthropic_kwargs
 
 
+_CHUNK_ACTIVITY_DESC = "receiving stream response"
+_CHUNK_ACTIVITY_INTERVAL_S = 0.25
+
+
 def _estimate_chunk_bytes(chunk: Any) -> int:
     """Cheap per-chunk size estimate for the stream diagnostic counters: delta
     string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
@@ -2671,6 +2675,8 @@ class _StreamingCall(StreamingWaitMonitor):
     State shared between the request worker and the poll-loop monitor (heartbeat,
     stale kill, interrupt abort) lives on the instance, mutated from both threads."""
 
+    _chunk_activity_at = float("-inf")
+
     def __init__(self, agent, api_kwargs: dict, on_first_delta):
         self.agent = agent
         self.api_kwargs = api_kwargs
@@ -2822,9 +2828,13 @@ class _StreamingCall(StreamingWaitMonitor):
         return diag
 
     def _count_chunk(self, diag, chunk) -> None:
-        """Stamp liveness for a real chunk; diagnostics are best-effort."""
-        self.last_chunk_time["t"] = time.time()
-        self.agent._touch_activity("receiving stream response")
+        """Stamp liveness for a real chunk (the agent's activity at most every
+        ``_CHUNK_ACTIVITY_INTERVAL_S`` while it still reads as streaming); diagnostics are best-effort."""
+        self.last_chunk_time["t"] = now = time.time()
+        if (now - self._chunk_activity_at >= _CHUNK_ACTIVITY_INTERVAL_S
+                or getattr(self.agent, "_last_activity_desc", None) != _CHUNK_ACTIVITY_DESC):
+            self._chunk_activity_at = now
+            self.agent._touch_activity(_CHUNK_ACTIVITY_DESC)
         with contextlib.suppress(Exception):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
