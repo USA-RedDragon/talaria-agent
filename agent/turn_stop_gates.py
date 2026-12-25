@@ -109,13 +109,13 @@ def _leftovers_notice(agent) -> Optional[str]:
     try:
         from tools import created_paths
 
-        items = created_paths.pending(agent)
-        if not items:
-            return None
         waiting = created_paths.pending_work(agent)
         if waiting:
             logger.info("leftovers: %s still waits on %s; not its finish", created_paths.creator_id(agent),
                         ", ".join(waiting[:5]))
+            return None
+        items = created_paths.pending(agent)
+        if not items:
             return None
         items = created_paths.refresh(agent, created_paths.agent_run(agent), items)
         if not items:
