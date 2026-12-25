@@ -128,6 +128,12 @@ class SQLiteAdmissionRepository:
                                                      generation=generation)
         return _record(row), created
 
+    def steer_batch(self, *, epoch: int, admission_ids, generation: int) -> list[AdmissionRecord]:
+        with refused():
+            rows = store.steer_session_inputs(self._store.holder(), epoch=epoch, admission_ids=list(admission_ids),
+                                              generation=generation)
+        return [_record(row) for row in rows]
+
     def revert_steer(self, *, epoch: int, admission_id: str, generation: int) -> bool:
         with refused():
             return store.revert_steer_input(self._store.holder(), epoch=epoch, admission_id=admission_id,

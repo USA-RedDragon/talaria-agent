@@ -203,6 +203,25 @@ class AdmissionWritesMixin:
             row.update(status="terminal", outcome=STEERING, owner_epoch=epoch, generation=generation)
             return rows.record(row), True
 
+    def steer_batch(self, *, epoch: int, admission_ids, generation: int) -> list[AdmissionRecord]:
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            state.require_epoch(authority, epoch)
+            taken = []
+            for admission_id in list(admission_ids):
+                row = rows.admission(authority, admission_id)
+                if row["status"] != "queued":
+                    break
+                if type(generation) is not int or not any(
+                        other["target_session_id"] == row["target_session_id"] and other["status"] == "started"
+                        and other["owner_epoch"] == epoch and other["generation"] == generation
+                        for other in authority["admissions"].values()):
+                    raise AuthorityRefusal("session_idle")
+                row.update(status="terminal", outcome=STEERING, owner_epoch=epoch, generation=generation)
+                taken.append(rows.record(row))
+            return taken
+
     def revert_steer(self, *, epoch: int, admission_id: str, generation: int) -> bool:
         state = self._state()
         with state.transaction() as staged:

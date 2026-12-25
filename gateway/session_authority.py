@@ -1987,6 +1987,8 @@ class SessionAuthority:
             admission_id = row['admission_id']
             from gateway.run_plugin_injection import admission_turn_scope
             row = await absorb_followers(self, ref, live, row)
+            from gateway.session_message_batch import absorb_queued_messages
+            row = await absorb_queued_messages(self, ref, live, row)
             try:
                 with admission_turn_scope(self, ref, live, row):
                     response, outcome = await self._execute_claimed(ref, live, row)

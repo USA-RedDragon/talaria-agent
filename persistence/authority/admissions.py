@@ -330,6 +330,10 @@ class AdmissionRepository(Protocol):
         """Hand a queued admission to its FIFO's running claim: an already committed transfer replays ``(row, False)``; a row not queued refuses ``admission_started``; no started claim at ``(epoch, generation)`` on its target refuses ``session_idle``; else the row is terminal ``steering`` bound to the claim, ``(row, True)``."""
         ...
 
+    def steer_batch(self, *, epoch: int, admission_ids: Iterable[str], generation: int) -> list[AdmissionRecord]:
+        """Hand several queued admissions to the running claim in one write, in order, stopping at the first that is not ``queued``; each taken row becomes terminal ``steering`` bound to the claim as ``steer`` binds one, and no started claim at ``(epoch, generation)`` refuses ``session_idle``. Returns the rows taken."""
+        ...
+
     def revert_steer(self, *, epoch: int, admission_id: str, generation: int) -> bool:
         """Queue a transfer whose text never reached the claim's agent again at its original ``seq``; False when the claim's settlement already decided it."""
         ...

@@ -260,10 +260,10 @@ async def test_a_queued_admission_survives_an_owner_restart_and_is_steered_by_th
 
         reply = await _call(_connection(after), 'prompt.steer_queued', admission_id=follower.admission_id)
         assert 'error' not in reply, reply
-        assert turn.agent.steers == ['follower']
+        assert turn.agent.steers == []
         turn.release.set()
         await asyncio.wait_for(after.sessions['s'].task, 30)
-    assert turn.ran == ['head']
+    assert turn.ran == ['head\n\nfollower']
     assert _ledger(before.persistence) == [('head', 'terminal', 'completed'), ('follower', 'terminal', 'steered')]
 
 

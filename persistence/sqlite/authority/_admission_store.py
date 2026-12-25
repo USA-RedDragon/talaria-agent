@@ -57,6 +57,7 @@ __all__ = [
     "revert_steer_input",
     "settle_session_input",
     "steer_session_input",
+    "steer_session_inputs",
 ]
 
 
@@ -431,6 +432,29 @@ def steer_session_input(holder, *, epoch: int, admission_id: str, generation: in
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
                      "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
         return _row(_admission(conn, admission_id)), True
+    return holder._execute_write(write)
+
+
+def steer_session_inputs(holder, *, epoch: int, admission_ids, generation: int) -> list[dict]:
+    """Hand several still-queued admissions to the running claim ``generation`` in ONE write, in the given
+    order, stopping at the first that is no longer queued: the rows taken, each queued -> terminal ``steering``
+    exactly as ``steer_session_input`` binds one."""
+    ids = [_text(value) for value in admission_ids]
+    def write(conn):
+        _epoch(conn, epoch)
+        taken = []
+        for admission_id in ids:
+            row = _admission(conn, admission_id)
+            if row['status'] != 'queued':
+                break
+            if type(generation) is not int or conn.execute(
+                    "SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='started' "
+                    "AND owner_epoch=? AND generation=?", (row['target_session_id'], epoch, generation)).fetchone() is None:
+                raise AuthorityRefusal('session_idle')
+            conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
+                         "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
+            taken.append(_row(_admission(conn, admission_id)))
+        return taken
     return holder._execute_write(write)
 
 
