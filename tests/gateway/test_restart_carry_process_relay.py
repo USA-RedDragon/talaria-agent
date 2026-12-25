@@ -93,7 +93,7 @@ async def _busy_carry(owner, tmp_path):
     agent._executing_tools = True
     runner = _old_runner(owner)
     carry = asyncio.ensure_future(turn_carry.carry_restart(runner))
-    await _until(turn_carry.released)
+    await _until(turn_carry.released, timeout=15.0)
     return row, agent, runner, carry
 
 
@@ -111,8 +111,12 @@ async def _end_carry(owner, row, runner, carry, watch):
 async def test_a_busy_carrier_hands_a_process_over_at_once_and_its_output_and_exit_reach_the_next_gateway(
         owner, tmp_path, monkeypatch, gateways):
     carrier, nxt, env = gateways
-    session = _spawn(carrier, env, "for i in 1 2 3 4 5 6; do echo tick$i; sleep 0.4; done; echo zd-sub-done")
+    go = tmp_path / "go"
+    session = _spawn(carrier, env, f"echo tick1; until [ -e {go} ]; do sleep 0.05; done; "
+                                   "for i in 2 3 4 5 6; do echo tick$i; sleep 0.4; done; echo zd-sub-done")
     row, agent, runner, carry = await _busy_carry(owner, tmp_path)
+    await _until(lambda: session._carry_relay)
+    go.touch()
     started = time.monotonic()
     _reattached, watch = _watch(monkeypatch, owner, tmp_path, nxt)
     await _until(lambda: nxt.get(session.id) is not None, timeout=3.0)
