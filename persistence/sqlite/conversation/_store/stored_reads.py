@@ -513,9 +513,51 @@ def session_current_segments(holder: StoreHolder, session_ids: Iterable[str]) ->
 
 def subagent_session_ids(holder: StoreHolder, subagent_id: str, marker_key: str) -> list[str]:
     """Ids of the ``source='subagent'`` sessions whose ``model_config`` carries *subagent_id* under
-    *marker_key*, newest ``started_at`` first (ties: id descending). The caller proves ownership."""
+    *marker_key*, newest ``started_at`` first (ties: id descending). The caller proves ownership.
+
+    The marker is written when the row is created, so the matches change only when a subagent row is
+    inserted or deleted. The last scan's matches are kept with the count, the highest rowid and its id of the
+    ``source='subagent'`` rows (read from ``idx_sessions_source_id``); while those hold, only the kept rows
+    are read again, by id."""
+    marker = _sql_json_extract('model_config', '$.' + marker_key)
+    cache = holder.__dict__.setdefault('_subagent_session_ids', _SubagentSessionIds())
+    token = tuple(holder._read_one(
+        "SELECT count(*), max(rowid), (SELECT id FROM sessions WHERE source = 'subagent' ORDER BY rowid DESC"
+        " LIMIT 1) FROM sessions WHERE source = 'subagent'"))
+    kept = cache.get((subagent_id, marker_key), token)
+    if kept is not None:
+        if not kept:
+            return []
+        rows = holder._read_all(
+            f"SELECT id FROM sessions WHERE id IN ({_placeholders(kept)}) AND source = 'subagent' AND {marker} = ?"
+            " ORDER BY started_at DESC, id DESC", (*kept, subagent_id))
+        return [row["id"] for row in rows]
     rows = holder._read_all(
-        "SELECT id FROM sessions WHERE source = 'subagent' AND "
-        f"{_sql_json_extract('model_config', '$.' + marker_key)} = ? ORDER BY started_at DESC, id DESC",
+        f"SELECT id FROM sessions WHERE source = 'subagent' AND {marker} = ? ORDER BY started_at DESC, id DESC",
         (subagent_id,))
-    return [row["id"] for row in rows]
+    found = [row["id"] for row in rows]
+    cache.put((subagent_id, marker_key), token, tuple(found))
+    return found
+
+
+class _SubagentSessionIds:
+    ENTRIES = 4096
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+
+    def get(self, key, token):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry[0] != token:
+                return None
+            self.entries.move_to_end(key)
+            return entry[1]
+
+    def put(self, key, token, found):
+        with self.lock:
+            self.entries[key] = token, found
+            self.entries.move_to_end(key)
+            while len(self.entries) > self.ENTRIES:
+                self.entries.popitem(last=False)

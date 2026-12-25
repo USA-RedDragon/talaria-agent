@@ -1,0 +1,158 @@
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tests.fixtures.legacy_seed import append_message, create_session, end_session
+from tests.gateway.test_poll_reads import rpc
+from tests.gateway.test_session_list_deep_limit import _native
+from tests.gateway.test_session_list_scale import _statements
+
+ACTIVE = 100
+IDLE = 20
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry():
+    from tools import delegate_tool_registry as registry
+    with registry._active_subagents_lock:
+        saved = dict(registry._active_subagents)
+        registry._active_subagents.clear()
+    yield registry
+    with registry._active_subagents_lock:
+        registry._active_subagents.clear()
+        registry._active_subagents.update(saved)
+
+
+def _fleet(db, registry):
+    for n in range(ACTIVE):
+        sid = f'live{n:03d}'
+        create_session(db, sid, source='subagent', parent_session_id='chat0000',
+                       model_config={'_subagent_id': f'sa-{n}', '_delegate_from': 'chat0000'})
+        for step in range(30):
+            append_message(db, sid, 'user' if step % 2 else 'assistant', f'{sid} step {step} ' + 'x' * 200)
+        registry._active_subagents[f'sa-{n}'] = {
+            'subagent_id': f'sa-{n}', 'parent_id': None, 'depth': 0, 'goal': f'goal {n}', 'context': f'context {n}',
+            'status': 'running', 'owner_agent_session_id': 'chat0000',
+            'agent': SimpleNamespace(session_id=sid, _session_db=db)}
+    for n in range(IDLE):
+        sid = f'done{n:03d}'
+        create_session(db, sid, source='subagent', parent_session_id='chat0000',
+                       model_config={'_subagent_id': f'sa-idle-{n}', '_delegate_from': 'chat0000',
+                                     '_delegate_goal': f'goal {n}', '_delegate_context': f'context {n}'})
+        for step in range(30):
+            append_message(db, sid, 'user' if step % 2 else 'assistant', f'{sid} step {step} ' + 'x' * 200)
+        end_session(db, sid, 'completed')
+    return [f'sa-{n}' for n in range(ACTIVE)] + [f'sa-idle-{n}' for n in range(IDLE)]
+
+
+async def _poll(client, subagent_id, cursor):
+    options = {'subagent_id': subagent_id, 'limit': 200, 'order': 'oldest', 'tool_details': 8192}
+    if cursor:
+        options['cursor'] = cursor
+    return await rpc(client, 'session.transcript', 'chat0000', **options)
+
+
+@pytest.fixture
+def serialized(monkeypatch):
+    import gateway.session_controls as controls
+    rows = []
+    original = controls.display_projection
+
+    def counted(messages, *args, **kwargs):
+        projected = original(messages, *args, **kwargs)
+        rows.append(len(projected))
+        return projected
+    monkeypatch.setattr(controls, 'display_projection', counted)
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _clean_registry, serialized):
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    try:
+        await rpc(client, 'session.resume', 'chat0000')
+        ids = _fleet(db, _clean_registry)
+        cursors = {}
+        for subagent_id in ids:
+            page = await _poll(client, subagent_id, None)
+            assert len(page['rows']) == 30 and page['available'], subagent_id
+            cursors[subagent_id] = page['next_cursor']
+        per_poll, cpu = {'idle': [], 'active': []}, {'idle': 0.0, 'active': 0.0}
+        scans = 0
+        with _statements(monkeypatch) as statements:
+            for round_ in range(3):
+                for n in range(ACTIVE):
+                    append_message(db, f'live{n:03d}', 'assistant', f'round {round_} live{n:03d}')
+                for subagent_id in ids:
+                    kind = 'idle' if subagent_id.startswith('sa-idle') else 'active'
+                    serialized.clear()
+                    started = time.process_time()
+                    page = await _poll(client, subagent_id, cursors[subagent_id])
+                    cpu[kind] += time.process_time() - started
+                    cursors[subagent_id] = page['next_cursor']
+                    sql = len(statements)
+                    scans += sum("WHERE source = 'subagent' AND json_extract" in sql for sql in statements)
+                    statements.clear()
+                    per_poll[kind].append((sql, sum(serialized)))
+                    assert not page['reset']
+                    assert [row['text'] for row in page['rows']] == (
+                        [] if kind == 'idle' else [f'round {round_} live{int(subagent_id[3:]):03d}'])
+        polls = {kind: len(values) for kind, values in per_poll.items()}
+        print(f"fleet poll: idle {cpu['idle'] / polls['idle'] * 1000:.2f} ms/poll"
+              f" active {cpu['active'] / polls['active'] * 1000:.2f} ms/poll"
+              f" idle sql max {max(s for s, _ in per_poll['idle'])}"
+              f" active sql max {max(s for s, _ in per_poll['active'])}"
+              f" active rows max {max(r for _, r in per_poll['active'])}")
+        assert scans == 0
+        assert max(sql for sql, _ in per_poll['idle']) <= 10
+        assert all(rows == 0 for _, rows in per_poll['idle'])
+        assert all(rows <= 1 for _, rows in per_poll['active'])
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+def _uncached(db, subagent_id):
+    from persistence.sqlite._schema_ddl import _sql_json_extract
+    from tests.fixtures.storage_holder import raw_holder
+    rows = raw_holder(db)._read_all(
+        "SELECT id FROM sessions WHERE source = 'subagent' AND "
+        f"{_sql_json_extract('model_config', '$._subagent_id')} = ? ORDER BY started_at DESC, id DESC", (subagent_id,))
+    return tuple(row['id'] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_subagent_session_ids_match_an_uncached_scan_across_changes(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    try:
+        def child(sid, subagent_id, parent='chat0000'):
+            create_session(db, sid, source='subagent', parent_session_id=parent,
+                           model_config={'_subagent_id': subagent_id, '_delegate_from': 'chat0000'})
+
+        def check(*subagent_ids):
+            for subagent_id in subagent_ids:
+                assert db.sessions.subagent_session_ids(subagent_id, '_subagent_id') == _uncached(db, subagent_id)
+
+        for n in range(5):
+            child(f'c{n}', f'sa-{n}')
+        check('sa-0', 'sa-3', 'sa-missing')
+        child('c0b', 'sa-0', parent='c0')
+        check('sa-0', 'sa-missing')
+        child('cm', 'sa-missing')
+        check('sa-missing', 'sa-0')
+        delete = raw_holder(db)._execute_write
+        delete(lambda conn: conn.execute("DELETE FROM sessions WHERE id = 'cm'"))
+        check('sa-missing')
+        child('cn', 'sa-missing')
+        check('sa-missing')
+        delete(lambda conn: conn.execute("DELETE FROM sessions WHERE id = 'c3'"))
+        check('sa-3', 'sa-0')
+        delete(lambda conn: conn.execute("DELETE FROM sessions WHERE id = 'cn'"))
+        child('cr', 'sa-3')
+        check('sa-3', 'sa-missing')
+    finally:
+        await client.close()
+        store.close_all_db_handles()
