@@ -239,10 +239,10 @@ def _tool_outcome_metadata_enabled() -> bool:
     """sessions.tool_outcome_metadata (bool, default False): each stored tool result carries how long its
     call ran and whether it failed, as ``display_metadata.tool_outcome``. Unreadable config: off."""
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config_readonly
         from utils import is_truthy_value
 
-        cfg = load_config() or {}
+        cfg = load_config_readonly() or {}
         sessions = cfg.get("sessions") if isinstance(cfg, dict) else None
         return is_truthy_value(sessions.get("tool_outcome_metadata", False)) if isinstance(sessions, dict) else False
     except Exception:

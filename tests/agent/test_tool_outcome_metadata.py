@@ -51,12 +51,12 @@ def test_the_key_defaults_off_and_reads_the_config(monkeypatch):
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
     assert DEFAULT_CONFIG["sessions"]["tool_outcome_metadata"] is False
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"sessions": {"tool_outcome_metadata": True}})
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"sessions": {"tool_outcome_metadata": True}})
     assert tool_executor._tool_outcome_metadata_enabled() is True
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"sessions": {}})
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"sessions": {}})
     assert tool_executor._tool_outcome_metadata_enabled() is False
 
     def broken():
         raise OSError("unreadable")
-    monkeypatch.setattr("hermes_cli.config.load_config", broken)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", broken)
     assert tool_executor._tool_outcome_metadata_enabled() is False

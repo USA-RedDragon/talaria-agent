@@ -381,10 +381,10 @@ def _entries_for_route(
 
     None *custom_providers* → ``get_compatible_custom_providers(config)`` (failure → none).
     """
-    from hermes_cli.config import get_compatible_custom_providers
+    from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
     if custom_providers is None:
         try:
-            custom_providers = get_compatible_custom_providers(config)
+            custom_providers = get_compatible_custom_providers(load_config_readonly() if config is None else config)
         except Exception:
             custom_providers = []
     if not base_url or not isinstance(custom_providers, list):
