@@ -93,6 +93,9 @@ class SubagentRecords:
         row = self._row(subagent_id)
         return None if row is None else _record(row)
 
+    def get_subagents(self, *, subagent_ids) -> dict[str, SubagentRecord]:
+        return {sid: _record(row) for sid in dict.fromkeys(subagent_ids) if (row := self._row(sid)) is not None}
+
     def _listed(self, keep: Any, *, order: str = "updated_at", reverse: bool = False) -> list[dict[str, Any]]:
         rows = [row for row in self._subagents().values() if keep(row)]
         rows.sort(key=lambda row: row[order], reverse=reverse)

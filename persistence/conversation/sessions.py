@@ -1186,6 +1186,10 @@ class SessionRepository(Protocol):
         """The row, after queued usage is flushed (``compact``: the listing's read, with no prompt text resolved and no usage flush unless ``fresh_usage``; the record carries the unresolved prompt and tool-pin hashes); on a thread running an asyncio event loop the read does not wait for the usage writer and sees the committed totals."""
         ...
 
+    def get_compact_many(self, session_ids: Sequence[SessionId], *, with_parents: bool = False) -> Mapping[SessionId, SessionRecord]:
+        """``{id: record}`` of the ids with a row, each as ``get(id, compact=True)`` reads it, in one read; ``with_parents`` adds the rows of their parents."""
+        ...
+
     def owns_session(self, session_id: SessionId) -> bool:
         """Whether the row exists and its owner is unset or the scope's profile."""
         ...

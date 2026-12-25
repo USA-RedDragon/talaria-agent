@@ -52,7 +52,7 @@ from ._store.sessions import (
     backfill_acp_session_cwd, backfill_null_session_profiles, backfill_repo_roots,
     clear_session_activity_labels, count_empty_sessions, create_session, declared_scope_identity, delete_empty_sessions,
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
-    get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
+    get_compact_sessions, get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
     list_sessions_rich, patch_session_model_config, promote_to_session_reset, publish_session_git_metadata,
     reopen_session, resolve_session_id, retire_undrained_queue_rows,
     claim_requeued_prompts, drop_cancelled_queue_rows, has_requeued_prompt, search_sessions, session_count,
@@ -804,6 +804,12 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             row = get_session(holder, session_id, compact=compact, fresh_usage=fresh_usage)
         return session_record(row) if row else None
+
+    def get_compact_many(self, session_ids: Sequence[SessionId], *, with_parents: bool = False) -> Mapping[SessionId, SessionRecord]:
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = get_compact_sessions(holder, [str(sid) for sid in session_ids], with_parents=with_parents)
+        return {SessionId(row["id"]): session_record(row) for row in rows}
 
     def owns_session(self, session_id: SessionId) -> bool:
         holder = self._store.holder()

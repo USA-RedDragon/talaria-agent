@@ -39,11 +39,11 @@ def _outcome(row, record):
     return status, cause if isinstance(cause, str) and cause else None, reason if isinstance(reason, str) and reason else None
 
 
-def _ledger_record(store, subagent_id):
+def _ledger_records(store, subagent_ids):
     try:
-        return store.coordination.get_subagent(subagent_id=subagent_id)
+        return store.coordination.get_subagents(subagent_ids=subagent_ids)
     except Exception:
-        return None
+        return {}
 
 
 DEFAULT_PAGE = 50
@@ -91,14 +91,21 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     key = decode_cursor(after, 'subagent', scope)
     page = store.lineage.delegate_finished_page(
         [SessionId(c) for c in conversation_ids], limit=limit, after=key, exclude_subagent_ids=sorted(live_ids))
-    sessions = {}
+    tips = [found.session_id for found in page.rows]
+    sessions = dict(store.sessions.get_compact_many(tips, with_parents=True)) if tips else {}
+    sessions.update({r.parent_session_id: None for r in list(sessions.values())
+                     if r.parent_session_id and r.parent_session_id not in sessions})
 
     def get_session(sid):
         if sid not in sessions:
             sessions[sid] = store.sessions.get(sid, compact=True)
         return sessions[sid]
 
-    out = [_row(store, str(found.session_id), get_session) for found in page.rows]
+    chains = {str(tip): _chain(store, tip, sessions) for tip in tips}
+    segments = {str(tip): _segments(chain, get_session) for tip, chain in chains.items()}
+    ids = [sid for rows in segments.values() if (sid := _subagent_id(rows)) is not None]
+    records = _ledger_records(store, ids) if ids else {}
+    out = [_row(store, segments[str(tip)], records, get_session) for tip in tips]
     out = [row for row in out if row is not None]
     last = page.rows[-1] if page.rows else None
     next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
@@ -120,19 +127,35 @@ def _first_line_of_brief(store, session_id):
     return ''
 
 
-def _row(store, tip_id, get_session):
-    """The roster row of the subagent whose last stored segment is *tip_id*, with its goal and how it ended."""
-    rows = [get_session(sid) for sid in store.lineage.chain(SessionId(tip_id))]
-    rows = sorted((r for r in rows if r is not None and r.source == 'subagent'),
+def _chain(store, tip, sessions):
+    """The compression chain from *tip*: a page tip that did not end by compression continues into nothing, so only
+    a tip that did is walked."""
+    found = sessions.get(tip)
+    if found is not None and found.end_reason != 'compression':
+        return (tip,)
+    return store.lineage.chain(SessionId(tip))
+
+
+def _segments(chain, get_session):
+    rows = [get_session(sid) for sid in chain]
+    return sorted((r for r in rows if r is not None and r.source == 'subagent'),
                   key=lambda r: (r.started_at, str(r.session_id)))
+
+
+def _subagent_id(rows):
+    return next((r.model_config.get(SUBAGENT_ID_KEY) for r in reversed(rows)
+                 if isinstance(r.model_config.get(SUBAGENT_ID_KEY), str) and r.model_config[SUBAGENT_ID_KEY]), None)
+
+
+def _row(store, rows, records, get_session):
+    """The roster row of the subagent whose stored segments are *rows*, with its goal and how it ended."""
     if not rows:
         return None
     first, tip = rows[0], rows[-1]
-    subagent_id = next((r.model_config.get(SUBAGENT_ID_KEY) for r in reversed(rows)
-                        if isinstance(r.model_config.get(SUBAGENT_ID_KEY), str) and r.model_config[SUBAGENT_ID_KEY]), None)
+    subagent_id = _subagent_id(rows)
     if subagent_id is None:
         return None
-    status, cause, reason = _outcome(tip, _ledger_record(store, subagent_id))
+    status, cause, reason = _outcome(tip, records.get(subagent_id))
     goal = first.model_config.get(BRIEF_GOAL_KEY)
     if not isinstance(goal, str) or not goal.strip():
         goal = _first_line_of_brief(store, first.session_id)

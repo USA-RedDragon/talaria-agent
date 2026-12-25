@@ -937,6 +937,20 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
     return _session_row_dict(row) if row else None
 
 
+def get_compact_sessions(holder: StoreHolder, session_ids: Sequence[str], *,
+                         with_parents: bool = False) -> list[dict[str, Any]]:
+    """``get_session(compact=True)`` rows of *session_ids* (and, ``with_parents``, of their parents) in one read."""
+    if not session_ids:
+        return []
+    ids = json.dumps(list(dict.fromkeys(session_ids)))
+    parents = (" OR s.id IN (SELECT p.parent_session_id FROM sessions p WHERE p.id IN (SELECT value FROM json_each(?)))"
+               if with_parents else "")
+    rows = holder._read_all(
+        f"SELECT s.* FROM sessions s WHERE (s.id IN (SELECT value FROM json_each(?)){parents}) AND {not_trashed_sql('s')}",
+        (ids, ids) if with_parents else (ids,))
+    return [_session_row_dict(row) for row in rows]
+
+
 def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(

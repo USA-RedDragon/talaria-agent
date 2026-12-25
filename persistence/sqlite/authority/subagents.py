@@ -227,6 +227,14 @@ class SubagentLedgerVerbs:
     def get_subagent(self, *, subagent_id: str) -> Optional[SubagentRecord]:
         return self._subagent_read(lambda conn: _row(conn, subagent_id))
 
+    def get_subagents(self, *, subagent_ids: Sequence[str]) -> Mapping[str, SubagentRecord]:
+        if not subagent_ids:
+            return {}
+        ids = json.dumps(list(dict.fromkeys(subagent_ids)))
+        return {record.subagent_id: record for record in self._subagent_read(lambda conn: _rows(
+            conn, f"SELECT {_COLUMNS} FROM resumable_subagents WHERE subagent_id IN (SELECT value FROM json_each(?))",
+            (ids,)), ())}
+
     def list_inflight_subagents(self) -> tuple[SubagentRecord, ...]:
         return self._subagent_read(lambda conn: _rows(
             conn, f"SELECT {_COLUMNS} FROM resumable_subagents WHERE state IN ('running','claimed')"), ())

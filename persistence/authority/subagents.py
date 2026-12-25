@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, Optional, Protocol
+from typing import Literal, Mapping, Optional, Protocol, Sequence
 
 from ..core.identity import DelegationId, JsonValue, SessionId
 
@@ -196,6 +196,10 @@ class SubagentLedger(Protocol):
 
     def get_subagent(self, *, subagent_id: str) -> Optional[SubagentRecord]:
         """The row, or None."""
+        ...
+
+    def get_subagents(self, *, subagent_ids: Sequence[str]) -> Mapping[str, SubagentRecord]:
+        """``{id: row}`` of the ids with a row, in one read."""
         ...
 
     def list_inflight_subagents(self) -> tuple[SubagentRecord, ...]:

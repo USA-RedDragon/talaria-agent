@@ -678,6 +678,15 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         row = self._table(scope).get(session_id)
         return None if row is None else self._record(scope, row)
 
+    def get_compact_many(self, session_ids, *, with_parents: bool = False) -> Mapping[SessionId, SessionRecord]:
+        found = {SessionId(sid): record for sid in dict.fromkeys(session_ids) if (record := self.get(sid)) is not None}
+        if with_parents:
+            for record in list(found.values()):
+                parent = record.parent_session_id
+                if parent and SessionId(parent) not in found and (row := self.get(parent)) is not None:
+                    found[SessionId(parent)] = row
+        return found
+
     def records_created_surface(self) -> bool:
         return True
 

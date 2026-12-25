@@ -66,18 +66,23 @@ async def test_finished_page_reads_each_session_once_without_prompts(tmp_path, m
     async with _two_chats(tmp_path, monkeypatch) as (_, authority, _, _, mine_sid, _):
         store = authority_persistence(authority)
         _bulk(store, mine_sid, 5)
-        reads = []
-        get = store.sessions.get
+        reads, batches = [], []
+        get, many = store.sessions.get, store.sessions.get_compact_many
 
         def counted(sid, *, compact=False):
             reads.append((sid, compact))
             return get(sid, compact=compact)
 
+        def batched(ids, *, with_parents=False):
+            found = many(ids, with_parents=with_parents)
+            batches.append(set(found))
+            return found
+
         monkeypatch.setattr(store.sessions, 'get', counted)
+        monkeypatch.setattr(store.sessions, 'get_compact_many', batched)
         rows, total, _ = finished_subagents(store, [mine_sid], set(), scope=mine_sid)
         assert len(rows) == total == 5
-        assert len(reads) == len(set(reads)) == 6
-        assert all(compact for _, compact in reads)
+        assert reads == [] and len(batches) == 1 and len(batches[0]) == 6
 
 
 @pytest.mark.asyncio
