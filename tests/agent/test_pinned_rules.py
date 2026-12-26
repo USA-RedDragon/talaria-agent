@@ -179,3 +179,73 @@ def test_a_fresh_agent_builds_the_block_from_its_transcript(tmp_path):
     off = _agent(_pinned_user_rules=None, context_compressor=SimpleNamespace(pin_user_rules_chars=0))
     pr.prime(off, out)
     assert off._pinned_user_rules == ""
+
+
+def _quadratic_render(ledger, max_chars):
+    entries = pr.pinned_entries(ledger)
+    rules = [e for e in entries if e.fields.get("keep") == "rule"]
+    others = [e for e in entries if e.fields.get("keep") != "rule"]
+
+    def text():
+        lines = [pr.OPEN, pr.HEADING, pr._INTRO]
+        if rules:
+            lines += ["Rules:", *(pr._line(e) for e in rules)]
+        if others:
+            lines += ["Facts, corrections and approvals:", *(pr._line(e) for e in others)]
+        return "\n".join(lines + [pr.CLOSE])
+
+    while (rules or others) and len(text()) > max_chars:
+        (others or rules).pop(0)
+    return pr._guarded(text()) if rules or others else ""
+
+
+def _long_ledger(n, size, seed=5):
+    import random
+
+    rnd = random.Random(seed)
+    words = ["rule", "über", "日本語", "\"quoted\"", "line\nbreak", "tab\t", "back\\slash", "plain"]
+    ledger = dl.Ledger()
+    for i in range(n):
+        text = " ".join(rnd.choice(words) for _ in range(rnd.randint(1, size)))
+        keep = rnd.choice(["rule", "fact", "approval", "correction"])
+        ledger.add(dl.Entry(f"L{i:06x}", "USER", text, rnd.choice(["", "open", "closed"]),
+                            {"keep": keep, "at": "2026-12-01", "msg": str(i) if i % 3 else ""}))
+    return ledger
+
+
+def test_render_trims_exactly_like_the_rebuild_per_drop():
+    for seed in range(12):
+        ledger = _long_ledger(40, 30, seed)
+        for cap in (1, 300, 700, 1500, 3000, 8000, 10 ** 6):
+            assert pr.render(ledger, cap) == _quadratic_render(ledger, cap), (seed, cap)
+
+
+def test_render_of_a_long_ledger_neither_takes_seconds_nor_stalls_the_loop():
+    import asyncio
+    import threading
+    import time
+
+    from gateway.loop_lag import LoopLagMonitor
+
+    ledger = _long_ledger(600, 300)
+    took = []
+
+    async def run():
+        mon = LoopLagMonitor(window_s=1e9)
+        mon.begin(asyncio.get_running_loop())
+
+        def work():
+            start = time.monotonic()
+            pr.render(ledger)
+            took.append(time.monotonic() - start)
+
+        th = threading.Thread(target=work)
+        th.start()
+        while th.is_alive():
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.15)
+        mon.stop()
+        return max(mon.lates or [0.0])
+
+    lag = asyncio.run(run())
+    assert took[0] < 0.25 and lag < 0.25, (took, lag)

@@ -59,20 +59,29 @@ def render(ledger: dl.Ledger, max_chars: int = MAX_CHARS) -> str:
     if max_chars <= 0:
         return ""
     entries = pinned_entries(ledger)
-    rules = [e for e in entries if e.fields.get("keep") == "rule"]
-    others = [e for e in entries if e.fields.get("keep") != "rule"]
+    groups = [["Rules:", [_line(e) for e in entries if e.fields.get("keep") == "rule"]],
+              ["Facts, corrections and approvals:", [_line(e) for e in entries if e.fields.get("keep") != "rule"]]]
+    sizes = [sum(len(line) + 1 for line in lines) for _, lines in groups]
+    starts = [0, 0]
+    fixed = len(OPEN) + len(HEADING) + len(_INTRO) + len(CLOSE) + 3
 
-    def text() -> str:
-        lines = [OPEN, HEADING, _INTRO]
-        if rules:
-            lines += ["Rules:", *(_line(e) for e in rules)]
-        if others:
-            lines += ["Facts, corrections and approvals:", *(_line(e) for e in others)]
-        return "\n".join(lines + [CLOSE])
+    def left(i: int) -> bool:
+        return starts[i] < len(groups[i][1])
 
-    while (rules or others) and len(text()) > max_chars:
-        (others or rules).pop(0)
-    return _guarded(text()) if rules or others else ""
+    def size() -> int:
+        return fixed + sum(len(groups[i][0]) + 1 + sizes[i] for i in (0, 1) if left(i))
+
+    while (left(0) or left(1)) and size() > max_chars:
+        i = 1 if left(1) else 0
+        sizes[i] -= len(groups[i][1][starts[i]]) + 1
+        starts[i] += 1
+    if not (left(0) or left(1)):
+        return ""
+    lines = [OPEN, HEADING, _INTRO]
+    for i in (0, 1):
+        if left(i):
+            lines += [groups[i][0], *groups[i][1][starts[i]:]]
+    return _guarded("\n".join(lines + [CLOSE]))
 
 
 def block_for(messages: list[dict[str, Any]], max_chars: int = MAX_CHARS,
