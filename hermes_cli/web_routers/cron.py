@@ -138,7 +138,7 @@ def _job_owner_profile(job_id: str, profile: Optional[str]) -> Optional[str]:
     e.g. a copied jobs.json) keep reading the named profile.
     """
     if profile:
-        jobs = _call_cron_for_profile(profile, "list_jobs", True)
+        jobs = _call_cron_for_profile(profile, "list_jobs", True, include_execution_state=False)
         if any(j.get("id") == job_id or j.get("name") == job_id for j in jobs):
             return profile
     return _find_cron_job_profile(job_id)

@@ -694,6 +694,7 @@ tests/hermes_cli/test_container_boot_foreground_gateway.py
 tests/hermes_cli/test_credential_lifecycle.py
 tests/hermes_cli/test_cron.py
 tests/hermes_cli/test_cron_parser_builder.py
+tests/hermes_cli/test_cron_run_list_cost.py
 tests/hermes_cli/test_dashboard_admin_endpoints.py
 tests/hermes_cli/test_dashboard_apply_to_live_chats.py
 tests/hermes_cli/test_dashboard_managed_read_only.py

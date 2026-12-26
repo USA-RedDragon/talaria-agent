@@ -18,7 +18,8 @@ from persistence.sqlite.conversation._store.rules import (
 )
 
 
-def _rich_select(select_cols: str, where: str, tail: str = "", prompt_select: Optional[str] = "") -> str:
+def _rich_select(select_cols: str, where: str, tail: str = "", prompt_select: Optional[str] = "",
+                 *, from_sql: str = "sessions s") -> str:
     """``list_sessions_rich``-shaped SELECT: resolved prompt (``prompt_select`` fragment;
     None omits prompt columns AND the join), preview, last_active. Whitespace matches
     the historical inline queries (SQL text is pinned)."""
@@ -27,7 +28,7 @@ def _rich_select(select_cols: str, where: str, tail: str = "", prompt_select: Op
             SELECT {select_cols}{prompt_select or ""},
                 {_sql_preview_raw()},
                 {_sql_session_last_active("s")} AS last_active
-            FROM sessions s
+            FROM {from_sql}
             {prompt_join}
             WHERE {where}{tail}
         """
@@ -58,6 +59,13 @@ _CRON_RUN_IDS_SQL = (
 _CRON_EXECUTION_SQL = (
     "(SELECT substr(request_id, length(:request_lo) + 1) FROM session_admissions"
     f" WHERE target_session_id = s.id AND {_CRON_ADMISSION_SQL} LIMIT 1)")
+
+
+_CRON_RUN_PAGE_SQL = f"""
+    SELECT id, started_at FROM sessions
+    WHERE source = 'cron' AND id IN ({_CRON_RUN_IDS_SQL})
+    ORDER BY started_at DESC, id DESC LIMIT :limit OFFSET :offset
+"""
 
 
 def _compact_session_cols(home) -> str:
@@ -110,7 +118,7 @@ def list_cron_job_runs(holder: StoreHolder, job_id: str, limit: int = 20, offset
     must not change (exact-retry recovery re-derives it), but the scheduler principal admitted
     each under ``cron:<job>:<execution>``: a range of ``idx_session_admissions_cron_request``.
     Both scans scale with this job's runs, never with total cron history or with every local
-    session's policy receipt, and skip ``list_sessions_rich``'s compression-chain CTE.
+    session's policy receipt. Only the selected page looks up previews, activity and prompts.
 
     Limitation (legacy runs had it too): only a run's FIRST session is listed. A run that
     compressed continues in a child session this does not return, and the row's liveness
@@ -118,9 +126,10 @@ def list_cron_job_runs(holder: StoreHolder, job_id: str, limit: int = 20, offset
     prefix, prefix_hi = prefix_range(f"cron_{job_id}_")
     request_lo, request_hi = cron_request_range(job_id)
     query = _rich_select(
-        f"s.*, {_CRON_EXECUTION_SQL} AS cron_execution_id", f"s.source = 'cron' AND s.id IN ({_CRON_RUN_IDS_SQL})",
-        "\n            ORDER BY s.started_at DESC, s.id DESC\n            LIMIT :limit OFFSET :offset",
+        f"s.*, {_CRON_EXECUTION_SQL} AS cron_execution_id", "s.id = page.id",
+        "\n            ORDER BY page.started_at DESC, page.id DESC",
         prompt_select=f",\n                {_PROMPT_RESOLVED_SQL}",
+        from_sql=f"({_CRON_RUN_PAGE_SQL}) page CROSS JOIN sessions s",
     )
     rows = _read_rows(holder, query, {"prefix": prefix, "prefix_hi": prefix_hi, "request_lo": request_lo,
                                    "request_hi": request_hi, "job_id": job_id, "limit": limit, "offset": offset})

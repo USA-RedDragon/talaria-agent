@@ -2010,11 +2010,13 @@ def resolve_job_ref(ref: str) -> Optional[dict[str, Any]]:
     return _normalize_job_record(name_matches[0])
 
 
-def list_jobs(include_disabled: bool = False) -> list[dict[str, Any]]:
-    """List all jobs, optionally including disabled ones."""
+def list_jobs(include_disabled: bool = False, *, include_execution_state: bool = True) -> list[dict[str, Any]]:
+    """List normalized jobs, with an optional latest/live execution projection."""
     jobs = [_normalize_job_record(j) for j in load_jobs()]
     if not include_disabled:
         jobs = [j for j in jobs if j.get("enabled", True)]
+    if not include_execution_state:
+        return jobs
     try:
         from cron.executions import latest_executions, live_executions
 
