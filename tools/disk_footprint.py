@@ -76,7 +76,7 @@ def settings() -> Settings:
 def reset() -> None:
     with _LOCK:
         _CACHE.clear()
-        _LANES.clear()
+        _SUMMARY.clear()
         _INFLIGHT.clear()
 
 
@@ -209,29 +209,101 @@ def _save_state(key: str, state: dict) -> None:
 
 # --- the note ---------------------------------------------------------------------------------------------
 
-_LANES: dict[str, tuple] = {}
+LANE_REBUILD_S = 60.0
+SYNC_ROWS = 2000
 
 
-def _lane_sizes_of(key: str, data: dict, me: str, cache: Optional[dict]) -> tuple[list[dict], dict[str, int]]:
-    """``_lane_sizes`` again only when the ledger version, the agent or the measured sizes changed."""
-    hit = _LANES.get(key)
-    if hit is not None and hit[0] is data and hit[1] == me and hit[2] is cache:
-        return hit[3]
-    out = _lane_sizes(data, me, cache)
-    _LANES[key] = (data, me, cache, out)
-    return out
+@dataclass(frozen=True)
+class _Lanes:
+    """Every lane of one chat for one ledger version and one set of measured sizes: the uncovered rows, the rows
+    of each creator's lane and its total."""
+    data: dict
+    cache: Optional[dict]
+    at: float
+    entries: tuple
+    members: dict
+    sums: dict
+
+    def lane(self, me: str) -> list[dict]:
+        return [self.entries[i] for i in self.members.get(me, ())]
+
+    def total(self, owner: str) -> int:
+        return self.sums.get(owner, 0)
 
 
-def _lane_sizes(data: dict, me: str, cache: Optional[dict]) -> tuple[list[dict], dict[str, int]]:
-    lane, totals = [], {}
-    for entry in cp.uncovered_entries(data["entries"]):
-        chain = cp._chain(data, entry, me)
-        if me in chain:
-            lane.append(entry)
+_SUMMARY: dict[str, _Lanes] = {}
+_BUILDS: dict[str, threading.Thread] = {}
+
+
+def _build(data: dict, cache: Optional[dict], at: float) -> _Lanes:
+    chat = str(data.get("chat") or "")
+    entries = tuple(cp.uncovered_entries(data["entries"]))
+    members: dict[str, list] = {}
+    sums: dict[str, int] = {}
+    for i, entry in enumerate(entries):
         size = _size(entry, cache)
-        for owner in chain:
-            totals[owner] = totals.get(owner, 0) + size
-    return lane, totals
+        for owner in cp._chain(data, entry, chat):
+            members.setdefault(owner, []).append(i)
+            sums[owner] = sums.get(owner, 0) + size
+    return _Lanes(data, cache, at, entries, members, sums)
+
+
+def _due(hit: Optional[_Lanes], data: dict, cache: Optional[dict], now: float) -> bool:
+    if hit is None or hit.cache is not cache:
+        return True
+    return hit.data is not data and now - hit.at >= LANE_REBUILD_S
+
+
+def _rebuild(key: str, data: dict, cache: Optional[dict], now: float) -> None:
+    with _LOCK:
+        if key in _BUILDS or not _due(_SUMMARY.get(key), data, cache, now):
+            return
+
+        def work() -> None:
+            try:
+                built = _build(data, cache, now)
+                with _LOCK:
+                    _SUMMARY[key] = built
+            except Exception:
+                logger.debug("disk footprint: lane sizes not built", exc_info=True)
+            finally:
+                with _LOCK:
+                    _BUILDS.pop(key, None)
+
+        thread = _BUILDS[key] = threading.Thread(target=work, name="disk-footprint-lanes", daemon=True)
+    thread.start()
+
+
+def join_lanes(timeout: float) -> None:
+    """Wait for the lane builds in flight."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with _LOCK:
+            pending = list(_BUILDS.values())
+        if not pending:
+            return
+        for thread in pending:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            return
+
+
+def _lanes_of(key: str, data: dict, cache: Optional[dict], now: float) -> Optional[_Lanes]:
+    """The chat's latest lane summary, rebuilt on a worker thread when the measured sizes changed or the ledger
+    changed and the last build is ``LANE_REBUILD_S`` old; None until the first build is in. A small ledger is
+    summed in the step itself, for every new version."""
+    if len(data["entries"]) <= SYNC_ROWS:
+        with _LOCK:
+            hit = _SUMMARY.get(key)
+        if hit is not None and hit.data is data and hit.cache is cache:
+            return hit
+        built = _build(data, cache, now)
+        with _LOCK:
+            _SUMMARY[key] = built
+        return built
+    _rebuild(key, data, cache, now)
+    with _LOCK:
+        return _SUMMARY.get(key)
 
 
 def _size(e: dict, cache: Optional[dict]) -> int:
@@ -291,11 +363,17 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
         me = cp.creator_id(agent)
         with _LOCK:
             cache = _CACHE.get(key)
+        lanes = _lanes_of(key, data, cache, now)
+        if lanes is None:
+            return None
+        data, cache = lanes.data, lanes.cache
+        with _LOCK:
             state = _load_state(key)
+            before = json.dumps(state, sort_keys=True)
             warned = state.setdefault("warned", {})
             home = (cache or {}).get("home", "")
-            lane, totals = _lane_sizes_of(key, data, me, cache)
-            total = totals.get(me, 0)
+            lane = lanes.lane(me)
+            total = lanes.total(me)
             parts: list[str] = []
 
             idx = int(total // s.step_bytes) if s.step_bytes > 0 else 0
@@ -313,7 +391,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             for child, parent in sorted((data.get("tree") or {}).items()):
                 if parent != me or child == me:
                     continue
-                ctotal = totals.get(child, 0)
+                ctotal = lanes.total(child)
                 cidx = int(ctotal // s.step_bytes) if s.step_bytes > 0 else 0
                 ck = f"child:{child}"
                 if cidx > warned.get(ck, 0):
@@ -338,7 +416,8 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             if fs_parts:
                 parts.append("; ".join(fs_parts))
 
-            _save_state(key, state)
+            if json.dumps(state, sort_keys=True) != before:
+                _save_state(key, state)
         if not parts:
             return None
         return ("[Harness note, not from the user] " + "; ".join(parts) + ". Delete build output and scratch you no "
