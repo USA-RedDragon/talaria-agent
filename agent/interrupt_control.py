@@ -250,11 +250,11 @@ _waiters_lock = threading.Lock()
 
 
 @contextlib.contextmanager
-def interrupt_wakeup(agent):
+def interrupt_wakeup(agent, wake=None):
     if not isinstance(agent, InterruptControlMixin):
         yield None
         return
-    wake = threading.Event()
+    wake = threading.Event() if wake is None else wake
     with _waiters_lock:
         waiters = vars(agent).setdefault('_interrupt_waiters', set())
         waiters.add(wake)

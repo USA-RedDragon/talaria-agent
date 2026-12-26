@@ -42,6 +42,8 @@ def request(agent: Any, *, tool_round: bool = True) -> None:
 def mark_restarting_child(agent: Any) -> None:
     if getattr(agent, "_delegate_restart_handoff", False) is not True:
         agent._delegate_restart_handoff = True
+        from agent.interrupt_control import wake_interrupt_waiters
+        wake_interrupt_waiters(agent)
         _notify_carry(agent)
 
 

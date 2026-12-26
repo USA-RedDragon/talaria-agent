@@ -33,7 +33,8 @@ MAX_WAITS = 8
 # A watched process's completion and a message both wake the wait at once (``_listen``); this pass only checks the
 # wait limits and stall notices, which are minutes apart.
 _POLL_SECONDS = 5.0
-# A stop is a flag read, checked this often between passes.
+# A stop, redirect or restart mark of an agent with interrupt waiters wakes the wait at once; any other child's stop
+# flag is read this often between passes.
 _STOP_CHECK_SECONDS = 0.5
 # Events that come together (a job's exit and a message about it) are taken in one wake.
 _COALESCE_SECONDS = 0.25
@@ -251,6 +252,12 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
     that resumes the subagent, or None when the subagent was stopped first. A steer or agent message wakes it at once
     with that text (and a note that its jobs still run); the watches stay armed. The subagent shows as ``waiting``
     meanwhile and its activity clock keeps ticking so the stale monitor does not take it for wedged."""
+    from agent.interrupt_control import interrupt_wakeup
+    with interrupt_wakeup(child, _wake_event(child)) as notified:
+        return _await_exit(child, subagent_id, stopped, _POLL_SECONDS if notified else _STOP_CHECK_SECONDS)
+
+
+def _await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], bool], stop_check: float) -> Optional[str]:
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
     from tools import delegate_tool_subunits as subunits
     waits = waits_of(child)
@@ -354,10 +361,10 @@ def await_exit(child: Any, subagent_id: Optional[str], stopped: Callable[[], boo
             _listen(waits, event, listened)
             slept = 0.0
             while slept < _POLL_SECONDS and not stopped():
-                if event.wait(_STOP_CHECK_SECONDS):
+                if event.wait(stop_check):
                     time.sleep(_COALESCE_SECONDS)
                     break
-                slept += _STOP_CHECK_SECONDS
+                slept += stop_check
     finally:
         for done in listened.values():
             done.remove_listener(event)
