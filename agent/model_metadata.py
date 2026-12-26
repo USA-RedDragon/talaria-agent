@@ -2532,20 +2532,13 @@ def _strip_stale_thinking_for_estimate(messages: list[dict[str, Any]]) -> list[d
     ]
 
 
-# Per-message token-estimate memo keyed by an exact value fingerprint: strings by ``id()`` AND
-# pinned (strong ref in the entry, so the id can't be reused and immutability makes id-equality
-# value-equality); numbers/bools/None by value; dicts/lists structurally in key order (``str(shadow)``
-# depends on it); any other type aborts the memo. api_messages shallow-copies dicts but shares the strings.
-# ``estimate_messages_tokens_rough`` is called on the full history every loop iteration (conversation_loop
-# preflight), repeatedly during compaction telemetry, and inside an O(n^2) shrink loop in moa_loop. The
-# per-message helpers are pure functions of the message's value, so a memo keyed on a fingerprint that
-# uniquely determines the value is exactly equivalent. Fingerprint design (soundness argument): While the
-# entry lives, that id cannot be reused by another object, so id-equality implies object-equality — strings
-# are immutable, so value-equality too (no #50372-style aliasing). Equal fingerprints therefore imply
-# deep-equal messages built from identical immutable leaves ⇒ identical ``str(shadow)`` bytes ⇒ identical
-# estimate. Because the api_messages build shallow-copies history dicts each iteration, the copies share the
-# same content strings — so unchanged history messages hit the memo even though the outer dicts are fresh
-# objects every turn. Storage, LRU + retained-bytes bounds and release live in ``model_metadata_token_memo``.
+# Per-message token-estimate memo keyed by an exact value fingerprint: strings by value (and pinned for the
+# byte budget and ``forget_message_token_memo``), numbers/bools/None by value, dicts/lists structurally in key
+# order (``str(shadow)`` depends on it); any other type aborts the memo. ``estimate_messages_tokens_rough`` runs on
+# the full history every loop iteration (conversation_loop preflight), during compaction telemetry and in an O(n^2)
+# shrink loop in moa_loop, and the gateway reloads transcripts from storage as new string objects, so the key must
+# not depend on object identity. Equal fingerprints imply deep-equal messages, identical ``str(shadow)`` and an
+# identical estimate. Storage, LRU + retained-bytes bounds and release live in ``model_metadata_token_memo``.
 
 
 def _msg_fingerprint(value: Any, pins: list) -> Any:
@@ -2554,7 +2547,7 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
     t = type(value)
     if t is str:
         pins.append(value)
-        return ("s", id(value))
+        return ("s", value)
     if t is int or t is float:
         return ("n", t.__name__, value)
     if t is dict:

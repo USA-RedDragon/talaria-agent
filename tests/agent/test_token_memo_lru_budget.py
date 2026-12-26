@@ -127,3 +127,58 @@ def test_idle_entries_never_outnumber_the_memo_main_always_had(monkeypatch):
         now[0] += 61  # each message's session is idle before the next one arrives
         mm.estimate_messages_tokens_rough([{"role": "tool", "content": f"closed-{i} " + "q" * 300}])
     assert len(mm._MSG_TOKENS_CACHE) <= 4096
+
+
+def _reloaded(history: list[dict]) -> list[dict]:
+    return [{k: (v.encode().decode() if isinstance(v, str) else v) for k, v in m.items()} for m in history]
+
+
+def test_a_transcript_reloaded_from_storage_hits_the_memo_with_the_same_estimates(monkeypatch):
+    mm._MSG_TOKENS_CACHE.clear()
+    computed = _count_computes(monkeypatch)
+    history = _history("über-日本語", 400, 2000)
+    expected = [mm.estimate_messages_tokens_rough([m]) for m in history]
+    computed[0] = 0
+    reloaded = _reloaded(history)
+    assert all(a is not b for a, b in zip(history, reloaded))
+    assert [mm.estimate_messages_tokens_rough([m]) for m in reloaded] == expected
+    assert computed[0] == 0
+    changed = _reloaded(history)
+    changed[7]["content"] += " edited"
+    assert mm.estimate_messages_tokens_rough([changed[7]]) == mm.estimate_tokens_rough(str(changed[7]))
+    assert computed[0] == 1
+
+
+def test_reestimating_a_reloaded_long_context_does_not_stall_the_loop():
+    import asyncio
+    import threading
+    import time
+
+    from gateway.loop_lag import LoopLagMonitor
+
+    mm._MSG_TOKENS_CACHE.clear()
+    history = _history("über-日本語", 900, 1300)
+    mm.estimate_messages_tokens_rough(history)
+    copies = [_reloaded(history) for _ in range(8)]
+    took = []
+
+    async def run():
+        mon = LoopLagMonitor(window_s=1e9)
+        mon.begin(asyncio.get_running_loop())
+
+        def work():
+            start = time.monotonic()
+            for copy in copies:
+                mm.estimate_messages_tokens_rough(copy)
+            took.append(time.monotonic() - start)
+
+        th = threading.Thread(target=work)
+        th.start()
+        while th.is_alive():
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.15)
+        mon.stop()
+        return max(mon.lates or [0.0])
+
+    lag = asyncio.run(run())
+    assert took[0] < 0.25 and lag < 0.25, (took, lag)
