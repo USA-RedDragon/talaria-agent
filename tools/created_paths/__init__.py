@@ -380,6 +380,7 @@ class _Ledger:
     data: dict
     offset: int = 0
     ix: Optional[_Index] = field(default=None, repr=False, compare=False)
+    retire_memo: dict = field(default_factory=dict, repr=False, compare=False)
 
     def take_index(self) -> _Index:
         with _LOADED_LOCK:
@@ -402,6 +403,30 @@ class _Ledger:
         the top level and among all rows."""
         return ([e for e in self.data["entries"] if _may_ask(e)],
                 [e for e in _all_entries(self.data) if _may_ask(e)])
+
+    @functools.cached_property
+    def open_by(self) -> dict[str, list]:
+        """``open_rows`` by creator: the top-level rows as (position, row), and the live trace rows among all."""
+        top: dict[str, list] = {}
+        for i, e in enumerate(self.open_rows[0]):
+            by = e.get("by")
+            if type(by) is not str:
+                by = str(by or "")
+            group = top.get(by)
+            if group is None:
+                group = top[by] = []
+            group.append((i, e))
+        traces: dict[str, list] = {}
+        for e in self.open_rows[1]:
+            if e.get("source") == "trace":
+                by = e.get("by")
+                if type(by) is not str:
+                    by = str(by or "")
+                group = traces.get(by)
+                if group is None:
+                    group = traces[by] = []
+                group.append(e)
+        return {"top": top, "traces": traces}
 
     @functools.cached_property
     def listing(self):
@@ -1566,15 +1591,55 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: 
     if probe:
         seen["clean"].update((e["path"], e.get("time")) for e in fresh)
         seen["clean"].difference_update(retired)
+    return _drop_retired(key, data, retired)
+
+
+def _drop_retired(key: str, data: dict, retired: set) -> dict:
     if not retired:
         return data
-    def without_retired(record: dict) -> list[dict]:
-        entries = [e for e in _all_entries(record) if (e.get("path"), e.get("time")) not in retired]
-        return _compact_entries(entries, _covered_by(record))
-
     with _editing(key) as edit:
         edit.drops.update(d for d in retired if d[0] in _row_index(edit.ledger))
-    return {**data, "entries": without_retired(data)}
+    entries = [e for e in _all_entries(data) if (e.get("path"), e.get("time")) not in retired]
+    return {**data, "entries": _compact_entries(entries, _covered_by(data))}
+
+
+def _retire_known(agent: Any, ledger: _Ledger) -> dict:
+    """``_retire_caches`` with ``probe`` False on the loaded ledger: each trace row is checked against the known
+    cache folders once, while they stay the same, and a ledger already checked for a lane is not checked again."""
+    data = ledger.data
+    me = creator_id(agent)
+    bys = frozenset(by for by, group in ledger.open_by["traces"].items() if in_lane(data, group[0], me))
+    home = data.get("home") or ""
+    if not bys or not absolute_path(home):
+        return data
+    home = posixpath.normpath(home)
+    key = chat_key(agent)
+    seen = _KNOWN_CACHE_ROOTS.get(key) or {"clean": set(), "checked": set(), "found": set()}
+    roots = frozenset(cache_roots(home, {}, "") | seen["found"])
+    with _LOADED_LOCK:
+        memo = _CACHED_ROWS.get(key)
+        if memo is None or memo["sig"] != (home, roots) or len(memo["rows"]) > memo["limit"]:
+            memo = _CACHED_ROWS[key] = {"sig": (home, roots), "rows": {}, "limit": 0}
+        memo["limit"] = 2 * sum(map(len, ledger.open_by["traces"].values())) + 4096
+        lanes = ledger.retire_memo.setdefault((home, roots), {})
+        hit = lanes.get(bys)
+    if hit is None:
+        verdicts = memo["rows"]
+        found = set()
+        for by in bys:
+            for e in ledger.open_by["traces"][by]:
+                row = (e.get("path"), e.get("time"), e.get("command") or "")
+                try:
+                    cached = verdicts.get(row)
+                except TypeError:
+                    continue
+                if cached is None:
+                    cached = verdicts[row] = _valid_path(row[0]) and (
+                        _cached_trace(e, roots) or _cached_trace(e, _command_roots(row[2], home)))
+                if cached:
+                    found.add(row[:2])
+        hit = lanes[bys] = frozenset(found)
+    return _drop_retired(key, data, hit - seen["clean"])
 
 
 RETIRE_MEMO_TTL_S = 600.0
@@ -1582,6 +1647,7 @@ DISCOVER_BUDGET_S = 20.0
 REFRESH_INTERVAL_S = 60.0
 _RETIRE_MEMO: dict[str, dict] = {}
 _KNOWN_CACHE_ROOTS: dict[str, dict] = {}
+_CACHED_ROWS: dict[str, dict] = {}
 _REFRESHING: dict[str, float] = {}
 
 
@@ -1604,19 +1670,31 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
     False nothing runs on the backend: cache folders are only those the home and earlier probes already know."""
     key = chat_key(agent)
     borrowed = data is None
-    rows = every = None
-    if borrowed:
+    grouped = None
+    if borrowed and not probe:
         ledger = _ledger(key)
         data = ledger.data
-        if not probe:
-            rows, every = ledger.open_rows
-    kept = _retire_caches(agent, data, run, probe=probe, rows=every)
-    if kept is not data or rows is None:
-        data, rows = kept, kept["entries"]
+        kept = _retire_known(agent, ledger)
+        if kept is data:
+            grouped = ledger.open_by["top"]
+    else:
+        if borrowed:
+            data = _ledger(key).data
+        kept = _retire_caches(agent, data, run, probe=probe)
+    data, rows = kept, kept["entries"]
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
     running = (_running_subagents() | (set(data.get("tree") or {}) - finished)) - {me}
+
+    def lane(by: str) -> bool:
+        chain = lineage(data, by)
+        return me in chain and not running.intersection(chain[:chain.index(me)])
+
+    if grouped is not None:
+        picked = sorted((i, e) for by, group in grouped.items() if lane(by) for i, e in group
+                        if not settled(e) or _revisit(e, data, me, finished, session))
+        return [_clone_json(e) for _, e in picked]
     lanes: dict[str, bool] = {}
     out = []
     for e in rows:
@@ -1624,8 +1702,7 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
             continue
         by = str(e.get("by") or "")
         if by not in lanes:
-            chain = lineage(data, by)
-            lanes[by] = me in chain and not running.intersection(chain[:chain.index(me)])
+            lanes[by] = lane(by)
         if not lanes[by]:
             continue
         if settled(e) and not _revisit(e, data, me, finished, session):
@@ -1918,25 +1995,27 @@ class _Foreign:
                 if not owners:
                     del table[k]
 
-    def _apply(self, chat: str, roots: tuple, step: int) -> None:
-        exact, stripped, keys = roots
+    def _apply(self, chat: str, exact: Iterable[str], stripped: Iterable[str], step: int) -> None:
+        exact = tuple(exact)
         self._count(self.exact, exact, chat, step)
         self._count(self.stripped, stripped, chat, step)
-        self._count(self.above, (p[:i] for p in keys for i in range(len(p)) if p[i] == "/"), chat, step)
+        self._count(self.above, (p[:i] for p in exact for i in range(len(p)) if p[i] == "/"), chat, step)
 
     def put(self, chat: str, roots: tuple) -> None:
         old = self.roots.get(chat)
         if old is roots or (old is not None and old[0] == roots[0]):
             return
-        if old is not None:
-            self._apply(chat, old, -1)
         self.roots[chat] = roots
-        self._apply(chat, roots, 1)
+        if old is None:
+            self._apply(chat, roots[0], roots[1], 1)
+            return
+        self._apply(chat, old[0] - roots[0], old[1] - roots[1], -1)
+        self._apply(chat, roots[0] - old[0], roots[1] - old[1], 1)
 
     def drop(self, chat: str) -> None:
         old = self.roots.pop(chat, None)
         if old is not None:
-            self._apply(chat, old, -1)
+            self._apply(chat, old[0], old[1], -1)
 
     def held(self, key: str, p: str) -> bool:
         def other(owners) -> bool:
