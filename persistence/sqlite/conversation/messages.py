@@ -34,8 +34,9 @@ from ._store.compression import (
 from ._store.detached_results import append_completion_note, append_delegation_delivery, append_display_only
 from ._store.display_window import read_display_window, read_live_after, read_live_tail
 from ._store.identity import _restore_row_identity
+from ._store.transcript_group import execute_grouped_transcript_write
 from ._store.messages import (
-    _append_messages_in_transaction, _ensure_display_order, _execute_transcript_write,
+    _append_messages_in_transaction, _ensure_display_order,
     _row_to_message_dict, _stamp_tool_call_uids, append_message, append_messages_batch, archive_and_compact, assert_resume_safe,
     clear_messages, conversation_revision, deactivate_message, deactivate_messages_by_display_kind, display_message_count,
     find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
@@ -250,7 +251,7 @@ def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dic
                 msg.update({"_row_id": int(row["id"]), "timestamp": row["timestamp"], DB_ROW_SNAPSHOT: transcript_row_snapshot(row)})
                 _restore_row_identity(row, msg)
         return inserted
-    return _execute_transcript_write(holder, _do, messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    return execute_grouped_transcript_write(holder, _do, messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
 
 def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOutcome, ...]:

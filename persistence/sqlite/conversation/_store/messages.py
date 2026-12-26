@@ -400,11 +400,8 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
 
 
-def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, Any]], **kwargs):
-    """``_execute_write(fn)`` for callbacks that stamp row state onto the caller's *messages* (every
-    :meth:`_insert_message_rows` caller that passes caller-owned dicts; rewind and import insert fresh copies). Each attempt, and a final failure, restores the caller's
-    ``_row_id`` / digest / timestamp: a rolled-back insert's id is reused by SQLite, so a stale stamp
-    would make a later flush adopt another writer's row and drop this message."""
+def row_state_restorer(messages: list[dict[str, Any]]):
+    """A callable that puts back the row state the caller's *messages* carry now."""
     _absent = object()
     pre_state = [tuple(m.get(k, _absent) for k in _ROW_STATE_KEYS) for m in messages]
 
@@ -416,6 +413,15 @@ def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, 
                     msg.pop(key, None)
                 else:
                     msg[key] = value
+    return _restore
+
+
+def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, Any]], **kwargs):
+    """``_execute_write(fn)`` for callbacks that stamp row state onto the caller's *messages* (every
+    :meth:`_insert_message_rows` caller that passes caller-owned dicts; rewind and import insert fresh copies). Each attempt, and a final failure, restores the caller's
+    ``_row_id`` / digest / timestamp: a rolled-back insert's id is reused by SQLite, so a stale stamp
+    would make a later flush adopt another writer's row and drop this message."""
+    _restore = row_state_restorer(messages)
 
     def _attempt(conn):
         _restore()
