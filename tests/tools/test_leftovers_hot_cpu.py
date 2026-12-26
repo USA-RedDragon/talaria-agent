@@ -1,0 +1,169 @@
+import itertools
+import json
+import random
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import tools.created_paths as cp
+
+CHAT = "chat"
+HOME = "/home/u"
+LANES = 60
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    tick = itertools.count(10_000)
+    monkeypatch.setattr(cp.time, "time", lambda: next(tick))
+    monkeypatch.setattr(cp, "_running_subagents", set)
+    for memo in (cp._LOADED, cp._FOLDS, cp._RETIRE_MEMO, cp._KNOWN_CACHE_ROOTS, cp._CACHED_ROWS, cp._FOREIGN):
+        memo.clear()
+    yield tmp_path
+    for memo in (cp._LOADED, cp._FOLDS, cp._RETIRE_MEMO, cp._KNOWN_CACHE_ROOTS, cp._CACHED_ROWS, cp._FOREIGN):
+        memo.clear()
+
+
+def _lanes(rng, n=LANES):
+    ids = [f"sa-{i}" for i in range(n)]
+    tree = {}
+    for i, sid in enumerate(ids):
+        tree[sid] = CHAT if i < 6 else ids[rng.randrange(i)]
+    tree.pop(ids[7], None)
+    return ids, tree
+
+
+def _seed(rng, n=20_000, chat=CHAT):
+    ids, tree = _lanes(rng)
+    owners = [CHAT, *ids, "ghost"]
+    entries, i = [], 0
+    while len(entries) < n:
+        by = rng.choice(owners)
+        kind = rng.random()
+        base = {"by": by, "uid": 1000, "sudo": False, "exact": True, "exists": True, "time": i, "checked": i,
+                "tool": "terminal", "source": "trace", "command": f"make -C {HOME}/w/{i} all && echo {i}"}
+        if kind < 0.25:
+            root = f"{HOME}/w/{by}/d{i}"
+            entries.append({**base, "path": root, "dir": True, "size": 10})
+            for j in range(rng.randrange(1, 4)):
+                entries.append({**base, "path": f"{root}/f{j}", "dir": False, "size": j, "time": i + j / 10})
+        elif kind < 0.35:
+            entries.append({**base, "path": f"{HOME}/gc{i % 7}/obj{i}", "size": 2,
+                            "command": f"GOCACHE={HOME}/gc{i % 7} go build ./... # {i}"})
+        elif kind < 0.45:
+            entries.append({**base, "path": f"{HOME}/gone/{i}", "size": 0, "exists": False, "deleted_by": by})
+        elif kind < 0.55:
+            entries.append({**base, "path": f"{HOME}/w/{by}/kept{i}", "size": 4, "source": "file_tool",
+                            "tool": "write_file", "command": "",
+                            "decision": {"action": "keep", "reason": "the work product", "by": by, "time": i}})
+        else:
+            entries.append({**base, "path": f"{HOME}/w/{by}/x{i}/out.bin", "size": 3,
+                            "source": rng.choice(("trace", "file_tool", "command"))})
+        i += 1
+    data = {"chat": chat, "entries": entries, "tree": tree, "names": {s: f"lane {s}" for s in ids}, "home": HOME}
+    path = cp._file(chat)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return ids, tree
+
+
+def _agent(by, tree=None):
+    return SimpleNamespace(session_id=CHAT, _subagent_id=None if by == CHAT else by, _delegate_goal=by,
+                           _parent_subagent_id=(tree or {}).get(by) if by != CHAT else None, _current_task_id=None)
+
+
+class _Backend:
+    def __init__(self, missing=()):
+        self.missing = set(missing)
+        self.stats = 0
+
+    def stat(self, run, paths):
+        self.stats += 1
+        return {p: {"dir": False, "size": 1} for p in dict.fromkeys(paths) if cp._valid_path(p) and p not in self.missing}
+
+    def run(self, script):
+        if script.startswith('printf %s "$HOME"'):
+            return 0, HOME
+        return 0, "GONE\n"
+
+
+@pytest.fixture
+def backend(monkeypatch):
+    b = _Backend()
+    monkeypatch.setattr(cp, "agent_run", lambda agent: b.run)
+    monkeypatch.setattr(cp, "stat_paths", b.stat)
+    monkeypatch.setattr(cp, "backend_cache_env", lambda run: {"HOME": HOME})
+    monkeypatch.setattr(cp, "discover_caches", lambda *a, **k: set())
+    monkeypatch.setattr(cp, "_scan_inner", lambda run, folder: None)
+    monkeypatch.setattr(cp, "_owned_roots", lambda agent, home: {})
+    monkeypatch.setattr(cp, "_bulk_device_check", lambda session: None)
+    monkeypatch.setattr(cp, "_delete_path", lambda run, session, path: (0, "GONE", "rm -rf"))
+    monkeypatch.setattr(cp, "_bulk_unlink", lambda run, items: {p for p, _ in items})
+    return b
+
+
+def _count(monkeypatch, module, name):
+    seen = []
+    real = getattr(module, name)
+    here = threading.get_ident()
+
+    def wrapped(*a, **kw):
+        if threading.get_ident() == here:
+            seen.append(a)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(module, name, wrapped)
+    return seen
+
+
+def _cpu(fn):
+    start = time.thread_time()
+    out = fn()
+    return out, time.thread_time() - start
+
+
+def _naive_lane(data, e, me):
+    chain, seen, by = [], set(), str(e.get("by") or "")
+    tree = data.get("tree") or {}
+    while by and by not in seen:
+        chain.append(by)
+        seen.add(by)
+        by = tree.get(by, "")
+    if chain and me == str(data.get("chat") or "") and me not in chain:
+        chain.append(me)
+    return me in chain
+
+
+def test_settle_gone_walks_each_creator_once_per_ledger(store, backend, monkeypatch):
+    rng = random.Random(1)
+    _seed(rng)
+    data = cp._snapshot(CHAT)
+    live = [e["path"] for e in cp._all_entries(data) if e.get("exists", True)]
+    backend.missing = set(rng.sample(live, 300))
+    walks = _count(monkeypatch, cp, "lineage")
+    clones = _count(monkeypatch, cp, "_clone_json")
+    _, spent = _cpu(lambda: cp.settle_gone(_agent(CHAT)))
+    assert len(walks) <= 2 * (LANES + 2)
+    assert len(clones) <= 10
+    walks.clear()
+    cp.settle_gone(_agent(CHAT))
+    assert len(walks) <= LANES + 2
+    assert spent < 1.0
+
+
+def test_settle_gone_matches_a_per_row_lane_walk(store, backend):
+    rng = random.Random(2)
+    ids, tree = _seed(rng, n=4000)
+    for me in (CHAT, *rng.sample(ids, 6)):
+        data = cp._snapshot(CHAT)
+        mine = [e for e in cp._all_entries(data) if e.get("exists", True) and cp._valid_path(e.get("path"))
+                and _naive_lane(data, e, me)]
+        backend.missing = {e["path"] for e in rng.sample(mine, min(40, len(mine)))} | {f"{HOME}/never"}
+        expect = sorted(e["path"] for e in cp._all_entries(data) if e.get("path") in backend.missing
+                        and e.get("exists", True) and _naive_lane(data, e, me))
+        assert sorted(cp.settle_gone(_agent(me, tree))) == expect
+        after = cp._snapshot(CHAT)
+        assert all(not e.get("exists", True) for e in cp._all_entries(after) if e.get("path") in set(expect))

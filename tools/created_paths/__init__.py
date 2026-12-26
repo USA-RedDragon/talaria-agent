@@ -381,6 +381,8 @@ class _Ledger:
     offset: int = 0
     ix: Optional[_Index] = field(default=None, repr=False, compare=False)
     retire_memo: dict = field(default_factory=dict, repr=False, compare=False)
+    lane_memo: dict = field(default_factory=dict, repr=False, compare=False)
+    lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
 
     def take_index(self) -> _Index:
         with _LOADED_LOCK:
@@ -1491,10 +1493,31 @@ def _chain(data: dict, e: dict, me: str) -> list[str]:
     return chain
 
 
+def _lane_test(data: dict, me: str, memo: Optional[dict] = None) -> Callable[[dict], bool]:
+    """``in_lane(data, e, me)`` with one lineage walk per creator: the answer depends only on the row's ``by``."""
+    memo = {} if memo is None else memo
+
+    def mine(e: dict) -> bool:
+        by = e.get("by")
+        by = by if type(by) is str and by else str(by or "")
+        hit = memo.get(by)
+        if hit is None:
+            hit = memo[by] = in_lane(data, e, me)
+        return hit
+
+    return mine
+
+
+def _ledger_lane_test(ledger: _Ledger, me: str) -> Callable[[dict], bool]:
+    with _LOADED_LOCK:
+        memo = ledger.lane_memo.setdefault(me, {})
+    return _lane_test(ledger.data, me, memo)
+
+
 def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
     data = data if data is not None else load(chat_key(agent))
-    me = creator_id(agent)
-    return [e for e in data["entries"] if isinstance(e, dict) and in_lane(data, e, me)]
+    mine = _lane_test(data, creator_id(agent))
+    return [e for e in data["entries"] if isinstance(e, dict) and mine(e)]
 
 
 def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> bool:
@@ -1776,6 +1799,20 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
     return [_clone_json(fresh[e["path"]]) for e in entries if e["path"] in found and e["path"] in fresh]
 
 
+def _settle_candidates(ledger: _Ledger, me: str) -> tuple:
+    """The existing valid paths of ``me``'s lane in this ledger version, in row order, each once."""
+    with _LOADED_LOCK:
+        hit = ledger.lane_rows.get(("settle", me))
+    if hit is not None:
+        return hit
+    mine = _ledger_lane_test(ledger, me)
+    paths = tuple(dict.fromkeys(p for e in _all_entries(ledger.data)
+                                if e.get("exists", True) and _valid_path(p := e.get("path")) and mine(e)))
+    with _LOADED_LOCK:
+        ledger.lane_rows[("settle", me)] = paths
+    return paths
+
+
 def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     """Record as gone every existing entry of the agent's lane whose path the backend says is absent. Only an
     answered probe settles anything: no backend, a failed or unfinished probe (device offline) changes nothing."""
@@ -1783,22 +1820,21 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     if run is None:
         return []
     key, me = chat_key(agent), creator_id(agent)
-    data = load(key)
-    entries = [e for e in _all_entries(data) if in_lane(data, e, me) and e.get("exists", True)
-               and _valid_path(e.get("path"))]
-    if not entries:
+    paths = _settle_candidates(_ledger(key), me)
+    if not paths:
         return []
-    found = stat_paths(run, [e["path"] for e in entries])
+    found = stat_paths(run, list(paths))
     if found is None:
         return []
-    missing = {e["path"] for e in entries if e["path"] not in found}
+    missing = {p for p in paths if p not in found}
     if not missing:
         return []
     now, settled_paths = time.time(), []
     with _editing(key) as edit:
         data = edit.data
+        mine = _ledger_lane_test(edit.ledger, me)
         for e in list(_all_entries(data)):
-            if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and in_lane(data, e, me):
+            if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and mine(e):
                 e = edit.row(e)
                 e["exists"], e["checked"] = False, now
                 e.setdefault("deleted_by", me)
@@ -2172,9 +2208,19 @@ def delete(agent: Any, paths: list[str]) -> dict:
 
         finished = set(data.get("finished") or [])
         live = _live_below(agent, data, finished) - {me}
+        mine = _ledger_lane_test(edit.ledger, me)
+        chains: dict[str, list] = {}
+
+        def chain_of(e: dict) -> list:
+            by = str(e.get("by") or "")
+            hit = chains.get(by)
+            if hit is None:
+                hit = chains[by] = _chain(data, e, me)
+            return hit
+
         index = {e.get("path"): e for e in _all_entries(data) if e.get("exists", True)}
         gone = {e.get("path"): e for e in _all_entries(data) if isinstance(e, dict) and e.get("exists", True) is False
-                and in_lane(data, e, me)}
+                and mine(e)}
         owned: Optional[dict] = None
         pairs = sorted(((str(o.get("path")), o) for o in index.values()), key=lambda pair: pair[0])
         held_keys = [k for k, _ in pairs]
@@ -2196,7 +2242,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
             if e is None and _valid_path(p):
                 parent = next((index[q] for q in _ancestors(p) if q in index), None)
                 if parent is not None:
-                    if parent.get("dir") is True and in_lane(data, parent, me):
+                    if parent.get("dir") is True and mine(parent):
                         e, inside = parent, True
                 else:
                     if owned is None:
@@ -2206,11 +2252,11 @@ def delete(agent: Any, paths: list[str]) -> dict:
                         hit = owned_root_of(p, owned)
                         if hit:
                             e, inside = {"path": hit[0], "by": me, "exists": True, "owned_by_user": hit[1]}, True
-            if e is None or not (inside and e.get("owned_by_user")) and not in_lane(data, e, me):
+            if e is None or not (inside and e.get("owned_by_user")) and not mine(e):
                 unknown.append(p)
                 refused[p] = NOT_PROVEN
                 continue
-            chain = _chain(data, e, me)
+            chain = chain_of(e)
             why = ""
             if e.get("user") == "keep":
                 why = "the user kept it on the Leftovers page"
@@ -2230,13 +2276,13 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 why = "it is, or holds, the home folder"
             else:
                 above = [index[q] for q in _ancestors(p) if q in index]
-                held = any(o is not e and o.get("exists", True) and not in_lane(data, o, me)
+                held = any(o is not e and o.get("exists", True) and not mine(o)
                            for o in map(held_rows.__getitem__, _below(held_keys, p)))
                 if held or p in outside_chat:
                     why = "it overlaps a tracked path outside your lane"
                 else:
                     for parent in above:
-                        parent_chain = _chain(data, parent, me)
+                        parent_chain = chain_of(parent)
                         if me not in parent_chain:
                             why = "it is inside a tracked path outside your lane"
                             break
