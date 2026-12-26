@@ -1,5 +1,6 @@
 import itertools
 import json
+import posixpath
 import random
 import threading
 import time
@@ -167,3 +168,61 @@ def test_settle_gone_matches_a_per_row_lane_walk(store, backend):
         assert sorted(cp.settle_gone(_agent(me, tree))) == expect
         after = cp._snapshot(CHAT)
         assert all(not e.get("exists", True) for e in cp._all_entries(after) if e.get("path") in set(expect))
+
+
+def _old_bulk_plan(wanted, index, data, me, home):
+    table = cp._mount_table()
+    eligible = {root for root in wanted
+                if home and not cp._within(home, root) and cp._valid_path(root) and not cp.is_pseudo_path(root, table)}
+    bulk = set()
+    for e in cp._all_entries(data):
+        path = e.get("path")
+        if not cp._valid_path(path):
+            continue
+        ancestors = eligible.intersection(cp._ancestors(path))
+        if not ancestors:
+            continue
+        if path in index and _naive_lane(data, e, me):
+            bulk.update(ancestors)
+            bulk.add(path)
+        else:
+            bulk.update(p for p in ancestors if p in index)
+    return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
+
+
+def test_bulk_plan_matches_the_per_row_plan(store):
+    rng = random.Random(6)
+    ids, _ = _seed(rng, n=5000)
+    data = cp._snapshot(CHAT)
+    index = {e.get("path"): e for e in cp._all_entries(data) if e.get("exists", True)}
+    paths = [e["path"] for e in cp._all_entries(data)]
+    odd = [f"{HOME}//w/x", f"{HOME}/w/sa-1/", "relative/p", f"{HOME}/w/./sa-2", "/", HOME, f"{HOME}/w"]
+    for _ in range(25):
+        me = rng.choice((CHAT, *ids))
+        wanted = list(dict.fromkeys(rng.sample(paths, 40) + [posixpath.dirname(p) for p in rng.sample(paths, 40)]
+                                    + rng.sample(odd, 3)))
+        assert cp._bulk_plan(wanted, index, data, me, HOME) == _old_bulk_plan(wanted, index, data, me, HOME)
+
+
+def test_bulk_plan_skips_rows_outside_the_requested_folders(store, monkeypatch):
+    rng = random.Random(7)
+    _seed(rng)
+    data = cp._snapshot(CHAT)
+    index = {e.get("path"): e for e in cp._all_entries(data) if e.get("exists", True)}
+    wanted = [f"{HOME}/w/sa-3"]
+    calls = _count(monkeypatch, cp, "_ancestors")
+    cp._bulk_plan(wanted, index, data, CHAT, HOME)
+    under = sum(1 for e in cp._all_entries(data) if str(e.get("path")).startswith(f"{HOME}/w/sa-3/"))
+    assert len(calls) <= under + 5
+
+
+def test_a_5000_path_delete_stays_cheap(store, backend, monkeypatch):
+    rng = random.Random(8)
+    _seed(rng)
+    data = cp._snapshot(CHAT)
+    paths = [e["path"] for e in data["entries"] if e.get("exists", True) and e.get("by") != "ghost"][:5000]
+    walks = _count(monkeypatch, cp, "lineage")
+    out, spent = _cpu(lambda: cp.delete(_agent(CHAT), paths))
+    assert len(out["deleted"]) + len(out["refused"]) + len(out["unknown"]) >= 4000
+    assert len(walks) <= 5 * (LANES + 2)
+    assert spent < 4.0

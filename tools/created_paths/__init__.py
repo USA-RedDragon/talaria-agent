@@ -1987,24 +1987,44 @@ done
 '''
 
 
-def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str) -> tuple[list[str], set[str]]:
+def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str,
+               mine: Optional[Callable[[dict], bool]] = None) -> tuple[list[str], set[str]]:
     table = _mount_table()
     eligible = {root for root in wanted
                 if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root, table)}
-    bulk = set()
+    bulk: set[str] = set()
+    if not eligible:
+        return list(wanted), bulk
+    mine = mine if mine is not None else _lane_test(data, me)
     for e in _all_entries(data):
         path = e.get("path")
-        if not _valid_path(path):
+        if not isinstance(path, str):
             continue
-        ancestors = eligible.intersection(_ancestors(path))
-        if not ancestors:
+        ancestors = _eligible_above(path, eligible)
+        if not ancestors or not _valid_path(path):
             continue
-        if path in index and in_lane(data, e, me):
+        if path in index and mine(e):
             bulk.update(ancestors)
             bulk.add(path)
         else:
             bulk.update(p for p in ancestors if p in index)
     return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
+
+
+def _eligible_above(path: str, eligible: set) -> set:
+    """``eligible.intersection(_ancestors(path))``, read off the path's own slashes when it is in plain form."""
+    if not (path.startswith("/") and "//" not in path and (path == "/" or not path.endswith("/"))):
+        return eligible.intersection(_ancestors(path))
+    out = set()
+    if path != "/" and "/" in eligible:
+        out.add("/")
+    i = path.find("/", 1)
+    while i > 0:
+        q = path[:i]
+        if q in eligible:
+            out.add(q)
+        i = path.find("/", i + 1)
+    return out
 
 
 def _below(keys: list[str], p: str) -> tuple[int, ...]:
@@ -2225,7 +2245,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
         pairs = sorted(((str(o.get("path")), o) for o in index.values()), key=lambda pair: pair[0])
         held_keys = [k for k, _ in pairs]
         held_rows = [o for _, o in pairs]
-        planned, bulk = _bulk_plan(wanted, index, data, me, home)
+        planned, bulk = _bulk_plan(wanted, index, data, me, home, mine)
         outside_chat = _other_chat_paths(key, bulk) if bulk else set()
         device_denial = _bulk_device_check(key) if bulk else None
         bulk_entries = {}
