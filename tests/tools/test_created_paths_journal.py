@@ -127,10 +127,13 @@ def test_cache_roots_of_a_command_are_parsed_once(monkeypatch):
     real = cache_paths.split_words
     monkeypatch.setattr(cache_paths, "split_words", lambda c: calls.append(c) or real(c))
     cp._command_roots.cache_clear()
+    cache_paths._command_plan.cache_clear()
     expected = frozenset(cache_paths.command_cache_roots("GOCACHE=/w/go make", "/home/u"))
     for _ in range(5):
         assert cp._command_roots("GOCACHE=/w/go make", "/home/u") == expected
-    assert len(calls) == 2
+        assert cp._command_roots("GOCACHE=/w/go make", "/home/v") == frozenset(
+            cache_paths.command_cache_roots("GOCACHE=/w/go make", "/home/v"))
+    assert len(calls) == 1
 
 _WRITER = """
 import sys

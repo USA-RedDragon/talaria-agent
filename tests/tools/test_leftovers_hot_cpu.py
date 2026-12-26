@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import tools.created_paths as cp
+from tools.created_paths import cache_paths, command_text
 
 CHAT = "chat"
 HOME = "/home/u"
@@ -271,3 +272,49 @@ def test_a_5000_path_delete_stays_cheap(store, backend, monkeypatch):
     assert len(out["deleted"]) + len(out["refused"]) + len(out["unknown"]) >= 4000
     assert len(walks) <= 5 * (LANES + 2)
     assert spent < 4.0
+
+
+def test_command_cache_roots_reads_each_command_once(monkeypatch):
+    commands = [f"cd /w/{i} && GOCACHE=/c/gc{i % 5} go build ./... && echo {i}" for i in range(20_000)]
+    splits = _count(monkeypatch, cache_paths, "split_words")
+    first = [cache_paths.command_cache_roots(c, "/home/a") for c in commands]
+    second = [cache_paths.command_cache_roots(c, "/home/b") for c in commands]
+    assert len(splits) <= len(commands)
+    assert first[3] == _old_command_cache_roots(commands[3], "/home/a")
+    assert second[3] == _old_command_cache_roots(commands[3], "/home/b")
+
+
+def _old_command_cache_roots(command, home, cwd=""):
+    roots = set()
+    for words in command_text.split_words(command) or ():
+        if words[0] == "cd" and len(words) == 2:
+            cwd = cache_paths._path(words[1], home, cwd)
+            continue
+        env = {}
+        for word in words[1:] if words[0] in ("env", "export") else words:
+            match = cache_paths._ASSIGNMENT.fullmatch(word)
+            if match is None:
+                break
+            key, value = match.groups()
+            if key in cache_paths._ENV_DIRS:
+                env[key] = value
+        if env:
+            roots.update(cache_paths.cache_roots(home, env, cwd))
+    return roots
+
+
+def test_command_cache_roots_match_the_uncached_reading():
+    rng = random.Random(9)
+    keys = sorted(cache_paths._ENV_DIRS)
+    words = ["cd", "~/x", "/abs", "rel/dir", "&&", ";", "|", "env", "export", "go", "build", "'q w'", "\"$HOME/y\"",
+             "../up", "(", ")", "'"]
+    for _ in range(3000):
+        parts = []
+        for _ in range(rng.randrange(1, 9)):
+            if rng.random() < 0.3:
+                parts.append(f"{rng.choice(keys)}={rng.choice(['~/c', '/c', 'c', '$HOME/c', '.c', '/home'])}")
+            else:
+                parts.append(rng.choice(words))
+        command = " ".join(parts)
+        for home, cwd in (("/home/a", ""), ("/home/b", "/w"), ("", ""), ("/home/a", "rel")):
+            assert cache_paths.command_cache_roots(command, home, cwd) == _old_command_cache_roots(command, home, cwd)

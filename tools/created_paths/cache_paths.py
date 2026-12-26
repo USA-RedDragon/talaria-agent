@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import posixpath
 import re
 import shlex
@@ -71,9 +72,23 @@ def cache_roots(home: str, env: Mapping[str, str] | None = None, cwd: str = "") 
 def command_cache_roots(command: str, home: str, cwd: str = "") -> set[str]:
     """Resolve only literal shell assignments; never execute or expand arbitrary command text."""
     roots: set[str] = set()
+    for cd, env in _command_plan(command):
+        if cd is not None:
+            cwd = _path(cd, home, cwd)
+        else:
+            roots.update(cache_roots(home, dict(env), cwd))
+    return roots
+
+
+@functools.lru_cache(maxsize=1 << 15)
+def _command_plan(command: str) -> tuple:
+    """The ``cd`` targets and cache assignments of ``command`` in order, read once per command text; empty when it
+    assigns no cache folder."""
+    plan: list[tuple] = []
+    assigns = False
     for words in split_words(command) or ():
         if words[0] == "cd" and len(words) == 2:
-            cwd = _path(words[1], home, cwd)
+            plan.append((words[1], None))
             continue
         env = {}
         for word in words[1:] if words[0] in ("env", "export") else words:
@@ -84,8 +99,9 @@ def command_cache_roots(command: str, home: str, cwd: str = "") -> set[str]:
             if key in _ENV_DIRS:
                 env[key] = value
         if env:
-            roots.update(cache_roots(home, env, cwd))
-    return roots
+            plan.append((None, tuple(env.items())))
+            assigns = True
+    return tuple(plan) if assigns else ()
 
 
 _PROBE_ENV = "\n".join(f'''printf 'CACHE\\t%s\\t%s\\n' {key} "${{{key}-}}"''' for key in (*_ENV_DIRS, "HOME", "PWD"))
