@@ -63,3 +63,35 @@ def test_roster_resolves_a_background_process_route_key_to_its_stored_conversati
     monkeypatch.setattr(process_registry, "get", lambda pid: proc if pid == proc.id else None)
 
     assert call() == {"local-abc123": {"session_id": "local-abc123", "subagents": 0, "background": 1}}
+
+def test_roster_with_sixty_children_reads_each_owner_once_without_prompts(roster, monkeypatch):
+    """A sidebar poll while 60 children of a few conversations run, in a store of 1,800 sessions: one row read per
+    owning conversation, never the prompt join or a usage drain."""
+    from tests.fixtures.storage_seed import seed_session
+    from tui_gateway import server
+    import time
+
+    active, call = roster
+    db = server._get_db()
+    for i in range(1800):
+        seed_session(db, f"s-{i:04d}", "tui", system_prompt="You are a careful agent. " * 2000)
+    for i in range(60):
+        active[f"c{i}"] = {"subagent_id": f"c{i}", "depth": 0, "owner_agent_session_id": f"s-{i % 3:04d}"}
+    active["gone"] = {"subagent_id": "gone", "depth": 0, "owner_agent_session_id": "deleted-sid"}
+    holder = db._bound_store().holder()
+    reads, flushes = [], []
+    read_one, flush = holder._read_one, holder.flush_for_read
+    monkeypatch.setattr(holder, "_read_one", lambda sql, params=(): reads.append(sql) or read_one(sql, params))
+    monkeypatch.setattr(holder, "flush_for_read", lambda *a, **k: flushes.append(a) or flush(*a, **k))
+    expected = {f"s-{i:04d}": {"session_id": f"s-{i:04d}", "subagents": 20, "background": 0} for i in range(3)}
+    assert call() == expected
+    session_reads = [sql for sql in reads if "FROM sessions" in sql]
+    assert len(session_reads) == 4, len(session_reads)
+    assert not any("system_prompts" in sql for sql in session_reads)
+    assert not flushes
+    cpu = time.process_time()
+    for _ in range(60):
+        assert call() == expected
+    per_poll = (time.process_time() - cpu) / 60
+    print(f"roster cpu/poll={per_poll * 1e3:.2f}ms cpu/min at 1 poll/s={per_poll * 60:.3f}s")
+    assert per_poll <= 0.005, per_poll

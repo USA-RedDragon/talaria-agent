@@ -103,7 +103,7 @@ def _route_namespaces(profile_home):
     return {own, "main"} if sole else {own}
 
 
-def _stored_owner(db, owner_ids, namespaces):
+def _stored_owner(db, owner_ids, namespaces, known=None):
     """The conversation in ``db`` (the storage handle on the requested profile's state.db) that owns a piece of
     work; "" when none
     is ours. A stored id (child lineage, process ``parent_session_id``) is authoritative: present here or
@@ -112,7 +112,10 @@ def _stored_owner(db, owner_ids, namespaces):
     profile's store."""
     stored_id, route = owner_ids
     if stored_id:
-        return stored_id if db.sessions.get(stored_id) is not None else ""
+        known = {} if known is None else known
+        if stored_id not in known:
+            known[stored_id] = db.sessions.get(stored_id, compact=True) is not None
+        return stored_id if known[stored_id] else ""
     parts = route.split(":")
     if len(parts) < 3 or parts[0] != "agent" or parts[1] not in namespaces:
         return ""
@@ -141,8 +144,9 @@ def _(rid, params):
     with _profile_db(scope) as db:
         if db is None:
             return _ok(rid, {"sessions": []})
+        known: dict = {}
         for kind, owner_ids in owners:
-            if sid := _stored_owner(db, owner_ids, namespaces):
+            if sid := _stored_owner(db, owner_ids, namespaces, known):
                 counts.setdefault(sid, {"subagents": 0, "background": 0})[kind] += 1
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 

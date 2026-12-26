@@ -34,6 +34,7 @@ from ._store.compression import (
 from ._store.detached_results import append_completion_note, append_delegation_delivery, append_display_only
 from ._store.display_window import read_display_window, read_live_after, read_live_tail
 from ._store.identity import _restore_row_identity
+from ._store.conversation_cache import cached_conversation
 from ._store.transcript_group import execute_grouped_transcript_write
 from ._store.messages import (
     _append_messages_in_transaction, _ensure_display_order,
@@ -544,13 +545,14 @@ class SQLiteMessageRepository:
         if request.after_id is not None:
             with _refusals(holder, session_id):
                 return _conversation(read_live_after(holder, session_id, int(request.after_id), request.include_row_ids))
-        with _refusals(holder, session_id):
-            messages = get_messages_as_conversation(holder,
+        def read() -> tuple[ConversationMessage, ...]:
+            return _conversation(get_messages_as_conversation(holder,
                 session_id, include_ancestors=request.include_lineage,
                 include_inactive=request.view is TranscriptView.ALL, repair_alternation=request.repair_alternation,
                 include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY,
-                keep_turn_tail=request.keep_turn_tail)
-        return _conversation(messages)
+                keep_turn_tail=request.keep_turn_tail))
+        with _refusals(holder, session_id):
+            return cached_conversation(holder, session_id, request, request.include_lineage, read)
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         holder = self._store.holder()
