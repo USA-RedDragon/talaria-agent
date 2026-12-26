@@ -921,13 +921,15 @@ def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> str:
     return token
 
 
-def _publish_base(key: str, data: dict, token: str, fd: int, ix: Optional[_Index]) -> None:
+def _publish_base(key: str, data: dict, token: str, fd: int, ix: Optional[_Index]) -> _Ledger:
     """Keep the folded ledger loaded under the new base's stamp, so the next read does not parse it again."""
     path = _file(key)
     st, log = path.stat(), os.fstat(fd)
     base = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir())
+    ledger = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix)
     with _LOADED_LOCK:
-        _LOADED[key] = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix)
+        _LOADED[key] = ledger
+    return ledger
 
 
 _JOURNAL_MIN_BYTES = 64 * 1024
@@ -942,6 +944,7 @@ class _Edit:
         self.rows: dict[str, dict] = {}
         self.drops: set[tuple] = set()
         self.set: dict[str, Any] = {}
+        self.published: Optional[_Ledger] = None
 
     def row(self, e: dict) -> dict:
         p = e.get("path")
@@ -978,14 +981,14 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
         ix = ledger.take_built_index()
     published = _apply(data, ix, op)
     if stamp is None or not op["log"]:
-        _publish_base(key, data, _write_base(key, data, data["entries"], fd), fd, published)
+        edit.published = _publish_base(key, data, _write_base(key, data, data["entries"], fd), fd, published)
         return
     line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     os.write(fd, line if log_size == ledger.offset else b"\n" + line)
     _note_change(_file(key))
     st = os.fstat(fd)
     with _LOADED_LOCK:
-        _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
+        _LOADED[key] = edit.published = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
     _fold_if_due(key, stamp[0][2], st.st_size)
 
 
@@ -1052,8 +1055,11 @@ def compact(key: str) -> None:
 
 
 def _valid_path(path: Any) -> bool:
-    return (isinstance(path, str) and posixpath.isabs(path) and not any(c in path for c in "\n\t\x00")
-            and posixpath.normpath(path) not in _PROTECTED)
+    if not isinstance(path, str) or not path.startswith("/") or "\n" in path or "\t" in path or "\x00" in path:
+        return False
+    if "/." in path or "//" in path or path.endswith("/"):
+        return posixpath.normpath(path) not in _PROTECTED
+    return path not in _PROTECTED
 
 
 _FILE_TOOLS = ("write_file", "patch")
@@ -1570,21 +1576,17 @@ def _command_roots(command: str, home: str) -> frozenset:
 
 def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: bool = True,
                    rows: Optional[list] = None) -> dict:
-    me = creator_id(agent)
-    lanes: dict[str, bool] = {}
-
-    def mine(e: dict) -> bool:
-        by = str(e.get("by") or "")
-        if by not in lanes:
-            lanes[by] = in_lane(data, e, me)
-        return lanes[by]
-
-    candidates = [e for e in (_all_entries(data) if rows is None else rows)
-                  if e.get("source") == "trace" and e.get("exists", True)
-                  and mine(e) and _valid_path(e.get("path"))]
+    me, key = creator_id(agent), chat_key(agent)
+    ledger = _published(key, data) if rows is None else None
+    if ledger is not None:
+        candidates = _lane_traces(ledger, me)
+    else:
+        mine = _lane_test(data, me)
+        candidates = [e for e in (_all_entries(data) if rows is None else rows)
+                      if e.get("source") == "trace" and e.get("exists", True)
+                      and mine(e) and _valid_path(e.get("path"))]
     if not candidates:
         return data
-    key = chat_key(agent)
     if probe:
         run = run if run is not None else agent_run(agent)
         if run is None:
@@ -1627,9 +1629,34 @@ def _drop_retired(key: str, data: dict, retired: set) -> dict:
     if not retired:
         return data
     with _editing(key) as edit:
-        edit.drops.update(d for d in retired if d[0] in _row_index(edit.ledger))
+        index = _row_index(edit.ledger)
+        edit.drops.update(d for d in retired if d[0] in index)
+        whole = edit.ledger.data is data and all(d[0] in index for d in retired)
+    if whole and edit.published is not None:
+        return edit.published.data
     entries = [e for e in _all_entries(data) if (e.get("path"), e.get("time")) not in retired]
     return {**data, "entries": _compact_entries(entries, _covered_by(data))}
+
+
+def _published(key: str, data: dict) -> Optional[_Ledger]:
+    """The loaded ledger whose data ``data`` is, when the caller borrowed it."""
+    with _LOADED_LOCK:
+        hit = _LOADED.get(key)
+    return hit if hit is not None and hit.data is data else None
+
+
+def _lane_traces(ledger: _Ledger, me: str) -> tuple:
+    """The existing trace rows of ``me``'s lane with a valid path in this ledger version, in row order."""
+    with _LOADED_LOCK:
+        hit = ledger.lane_rows.get(("trace", me))
+    if hit is not None:
+        return hit
+    mine = _ledger_lane_test(ledger, me)
+    rows = tuple(e for e in _all_entries(ledger.data) if e.get("source") == "trace" and e.get("exists", True)
+                 and mine(e) and _valid_path(e.get("path")))
+    with _LOADED_LOCK:
+        ledger.lane_rows[("trace", me)] = rows
+    return rows
 
 
 def _retire_known(agent: Any, ledger: _Ledger) -> dict:

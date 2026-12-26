@@ -183,6 +183,38 @@ def test_listing_borrows_the_ledger_instead_of_copying_it(store, backend, monkey
     assert spent < 1.0
 
 
+def test_retiring_cache_rows_recompacts_only_what_they_touch(store, backend, monkeypatch):
+    rng = random.Random(4)
+    _seed(rng)
+    data = cp._snapshot(CHAT)
+    full = sum(1 for _ in cp._all_entries(data))
+    sizes = []
+    real = cp._compact_entries
+    monkeypatch.setattr(cp, "_compact_entries", lambda entries, covered: sizes.append(len(entries)) or real(entries, covered))
+    out = json.loads(cp.leftovers_tool("list", agent=_agent(CHAT)))
+    assert out["ok"]
+    assert not any(e["path"].startswith(f"{HOME}/gc") for e in out["entries"])
+    assert sum(sizes) < full // 4
+
+
+def test_retired_ledger_equals_a_full_recompaction(store, backend):
+    rng = random.Random(5)
+    ids, tree = _seed(rng, n=6000)
+    for me in (CHAT, *rng.sample(ids, 4)):
+        data = cp._snapshot(CHAT)
+        agent = _agent(me, tree)
+        roots = {f"{HOME}/gc{k}" for k in range(7)}
+        gone = {(e["path"], e.get("time")) for e in cp._all_entries(data) if e.get("source") == "trace"
+                and e.get("exists", True) and _naive_lane(data, e, me) and cp._valid_path(e["path"])
+                and any(cp._within(e["path"], r) for r in roots)}
+        expect = cp._compact_entries([e for e in cp._all_entries(data) if (e.get("path"), e.get("time")) not in gone],
+                                     cp._covered_by(data))
+        got = cp._retire_caches(agent, data)
+        assert json.dumps(got["entries"], sort_keys=True) == json.dumps(expect, sort_keys=True)
+        cp._LOADED.clear()
+        assert json.dumps(cp._snapshot(CHAT)["entries"], sort_keys=True) == json.dumps(expect, sort_keys=True)
+
+
 def _old_bulk_plan(wanted, index, data, me, home):
     table = cp._mount_table()
     eligible = {root for root in wanted
