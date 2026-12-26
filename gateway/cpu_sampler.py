@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
-from gateway import rpc_latency
+from gateway import loop_lag, rpc_latency
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ _STACKS_KEPT = 20000  # distinct stacks the ring shares (one tuple per stack, no
 BURST_GAP_S = 30.0
 BURST_FILES = 50
 TOP_RPC_BURST = 20
+TOP_LOOP_STACKS = 10
 _METHOD_UNSAFE = re.compile(r"[^\w.\-\[\]]")
 _NUM = re.compile(r"[-_]\d+(?:_\d+)?(?=$| )")
 
@@ -180,13 +181,16 @@ class CpuSampler:
                     stacks[(group, stack)] += used
         return groups, stacks
 
-    def write_burst(self, directory: Path, method: str, seconds: float, since: float, until: float) -> str:
-        """Write a slow request's burst (``burst``) to *directory*; return its one-line summary."""
+    def write_burst(self, directory: Path, method: str, seconds: float, since: float, until: float,
+                    loop_stacks: Optional[Counter] = None) -> str:
+        """Write a slow request's burst (``burst``) to *directory*; return its one-line summary. For a stalled
+        event loop (*loop_stacks*: loop-thread stack -> times seen) those stacks head the file."""
         from persistence.sqlite._state import write
         groups, stacks = self.burst(since, until)
         rpc = self.burst_rpc_cpu(since, until)
         total = sum(groups.values())
-        summary = (f"cpu during slow rpc {method} ({seconds:.1f}s): total={total:.2f}s "
+        what = f"event loop stall ({seconds:.1f}s)" if loop_stacks is not None else f"slow rpc {method} ({seconds:.1f}s)"
+        summary = (f"cpu during {what}: total={total:.2f}s "
                    + " ".join(f"{g}={u:.2f}s" for g, u in groups.most_common(8)) + _rpc_cpu_part(rpc, 5))
         lines = [f"=== {summary} at {datetime.now(UTC).isoformat()} pid={os.getpid()} ===", "",
                  "rpc executor cpu (method jobs/total/max):"]
@@ -195,6 +199,12 @@ class CpuSampler:
         lines.extend(f"  {db}: thread {thread!r} in {site} (held {held:.2f}s)"
                      for db, thread, site, held in write.writer_owners())
         lines.append("")
+        if loop_stacks is not None:
+            lines.append("event loop thread stacks seen while it was late (times seen):")
+            for stack, seen in loop_stacks.most_common(TOP_LOOP_STACKS):
+                lines.append(f"{seen:7d}x")
+                lines.extend(f"      {line}" for line in stack)
+            lines.append("")
         for (group, stack), used in stacks.most_common(TOP_STACKS):
             lines.append(f"{used:7.3f}s  [{group}]")
             lines.extend(f"      {line}" for line in stack)
@@ -270,6 +280,28 @@ def note_slow_request(method: str, seconds: float) -> None:
         _bursts.append((method, seconds, now - seconds, now))
 
 
+_stoppers: deque = deque(maxlen=1)
+
+
+def stop() -> None:
+    """Stop the sampler thread (tests; the gateway lets it die with the process)."""
+    global _thread
+    while _stoppers:
+        _stoppers.pop().set()
+    if _thread is not None:
+        _thread.join(timeout=5)
+    _thread = None
+
+
+_stalls: deque = deque(maxlen=16)  # (seconds, since, until) of event-loop stalls over loop_lag.LONG_S
+
+
+def note_loop_stall(seconds: float, since: float, until: float) -> None:
+    """The event loop just woke *seconds* late: have the sampler thread dump what ran meanwhile."""
+    if _thread is not None and _thread.is_alive():
+        _stalls.append((seconds, since, until))
+
+
 def _append_history(path: Path, line: str) -> None:
     try:
         old = path.read_text(encoding="utf-8").splitlines()[-(HISTORY_LINES - 1):] if path.exists() else []
@@ -288,15 +320,25 @@ def start(logs_dir: Path, *, sample_s: float = SAMPLE_S, report_s: float = REPOR
     if _thread_clock(threading.get_native_id()) is None:
         return False
     logs_dir = Path(logs_dir)
+    stopping = threading.Event()
+    _stoppers.append(stopping)
 
     def run() -> None:
         sampler = CpuSampler()
         next_report = time.monotonic() + report_s
         last_burst = 0.0
-        while True:
-            time.sleep(sample_s)
+        last_stall = 0.0
+        while not stopping.wait(sample_s):
             try:
+                loop_lag.sampler_wake(logs_dir)
                 sampler.sample()
+                while _stalls and _stalls[0][2] + sample_s <= time.monotonic():
+                    seconds, since, until = _stalls.popleft()
+                    if until - last_stall >= BURST_GAP_S:
+                        last_stall = until
+                        mon = loop_lag.monitor
+                        seen = mon.stacks_between(since, until) if mon is not None else Counter()
+                        logger.info("%s", sampler.write_burst(logs_dir / "stalls", "", seconds, since, until, seen))
                 while _bursts and _bursts[0][3] + sample_s <= time.monotonic():
                     method, seconds, since, until = _bursts.popleft()
                     if until - last_burst >= BURST_GAP_S:

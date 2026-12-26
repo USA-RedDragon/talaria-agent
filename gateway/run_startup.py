@@ -933,6 +933,8 @@ class GatewayStartupMixin:
                     from gateway.run import get_hermes_home
                     rpc_latency.install_executor(self._gateway_loop)
                     cpu_sampler.start(get_hermes_home() / "logs")
+                    from gateway import loop_lag
+                    loop_lag.start(self._gateway_loop)
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):
