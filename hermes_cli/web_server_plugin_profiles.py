@@ -59,6 +59,44 @@ _UNKNOWN_PLUGIN_RESCAN_SECS = 10.0
 _unknown_plugins: dict[tuple[str, str], float] = {}
 # ``(home key, plugin)`` pairs already logged for a dropped ``Set-Cookie``: one warning each.
 _cookie_droppers: set[tuple[str, str]] = set()
+# A cached plugin list read on the event loop is served as is; its directories are checked on a
+# worker thread, at most once per list per interval.
+_DIR_CHECK_INTERVAL_S = 2.0
+_dir_checks: dict[str, float] = {}
+_dir_checks_lock = threading.Lock()
+
+
+def deferred_dir_check(key: str, check: Callable[[], Any]) -> bool:
+    """True when called on a running event loop: the caller serves its cached list and ``check`` (which
+    re-reads it, checking directories inline) runs on a worker thread in this context, unless one ran for
+    ``key`` within the interval or is still running. False off the loop: the caller checks inline."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    now = time.monotonic()
+    with _dir_checks_lock:
+        if _dir_checks.get(key, 0.0) > now:
+            return True
+        _dir_checks[key] = float("inf")
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            context.run(check)
+        except Exception:
+            _log.debug("Dashboard plugin dir check failed for %s", key, exc_info=True)
+        finally:
+            with _dir_checks_lock:
+                _dir_checks[key] = time.monotonic() + _DIR_CHECK_INTERVAL_S
+
+    try:
+        loop.run_in_executor(None, run)
+    except RuntimeError:
+        with _dir_checks_lock:
+            _dir_checks[key] = 0.0
+        return False
+    return True
 
 
 def secondary_profile_home() -> Optional[Path]:
@@ -106,6 +144,8 @@ def profile_dashboard_plugins(home: Path, force_rescan: bool = False) -> list:
     # A list scanned through a name that now leads elsewhere (the profile renamed, its old name reused) holds
     # another directory's plugin paths under this key.
     cached = entry[1] if entry is not None and home_moved_refusal(entry[0]) is None else None
+    if cached is not None and not force_rescan and deferred_dir_check(key, lambda: profile_dashboard_plugins(home)):
+        return cached
     if cached is None or force_rescan or any(not Path(p["_dir"]).is_dir() for p in cached):
         cached = _published(key, rescans, home, _scan_profile_plugins(home))
     return cached

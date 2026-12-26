@@ -770,15 +770,19 @@ _dashboard_plugins_cache: Optional[list] = None
 def _get_dashboard_plugins(force_rescan: bool = False) -> list:
     """The active scope's dashboard plugins: a secondary profile's are its own (PLG-3)."""
     global _dashboard_plugins_cache
-    from hermes_cli.web_server_plugin_profiles import profile_dashboard_plugins, secondary_profile_home
+    from hermes_cli.web_server_plugin_profiles import (
+        deferred_dir_check, profile_dashboard_plugins, secondary_profile_home,
+    )
     home = secondary_profile_home()
     if home is not None:
         return profile_dashboard_plugins(home, force_rescan)
-    stale = _dashboard_plugins_cache is None or force_rescan or any(
-        not os.path.isdir(p["_dir"]) for p in _dashboard_plugins_cache
-    )
-    if stale:
-        _dashboard_plugins_cache = _discover_dashboard_plugins()
+    cached = _dashboard_plugins_cache
+    if cached is not None and not force_rescan:
+        if deferred_dir_check("", _get_dashboard_plugins):
+            return cached
+        if all(os.path.isdir(p["_dir"]) for p in cached):
+            return cached
+    _dashboard_plugins_cache = _discover_dashboard_plugins()
     return _dashboard_plugins_cache
 
 
