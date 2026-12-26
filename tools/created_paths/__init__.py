@@ -3217,9 +3217,9 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         return json.dumps({"ok": False, "error": "no chat to read"})
     action = (action or "list").strip().lower()
     if action == "list":
-        data = _retire_caches(agent, load(key))
+        data = _retire_caches(agent, _snapshot(key))
         if settle_gone(agent):
-            data = load(key)
+            data = _snapshot(key)
         me, names = creator_id(agent), data.get("names") or {}
         entries = lane_entries(agent, data)
         total_size = sum(int(e.get("size") or 0) for e in uncovered_entries(entries))
@@ -3237,8 +3237,8 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
                 row["sudo"] = True
             rows.append(row)
         listed = {r["path"] for r in rows}
-        for i in inner_items(agent, data, [e for e in lane_entries(agent, data) if e.get("exists", True)],
-                             agent_run(agent)):
+        scratch = {**data, "inner": dict(data.get("inner") or {})}
+        for i in inner_items(agent, scratch, [e for e in entries if e.get("exists", True)], agent_run(agent)):
             if i["path"] in listed:
                 continue
             rows.append({"path": i["path"], "by": i["by"], "size": i["size"], "dir": True, "exists": True,
@@ -3246,7 +3246,8 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
                          "creator": "this chat" if i["by"] == key else i["by"],
                          "note": f"{i['label']}: delete it to free space; the folder, its source and commits stay"})
         rows.sort(key=lambda r: -(r.get("size") or 0))
-        omitted = sum(n for by, n in (data.get("trace_paths_omitted") or {}).items() if in_lane(data, {"by": by}, me))
+        mine = _lane_test(data, me)
+        omitted = sum(n for by, n in (data.get("trace_paths_omitted") or {}).items() if mine({"by": by}))
         result = {"ok": True, "chat": key, "count": len(rows), "total_size": total_size, "entries": rows[:200]}
         if omitted:
             result["trace_paths_omitted"] = omitted

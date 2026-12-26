@@ -170,6 +170,19 @@ def test_settle_gone_matches_a_per_row_lane_walk(store, backend):
         assert all(not e.get("exists", True) for e in cp._all_entries(after) if e.get("path") in set(expect))
 
 
+def test_listing_borrows_the_ledger_instead_of_copying_it(store, backend, monkeypatch):
+    rng = random.Random(3)
+    _seed(rng)
+    cp.leftovers_tool("list", agent=_agent(CHAT))
+    clones = _count(monkeypatch, cp, "_clone_json")
+    before = json.dumps(cp._snapshot(CHAT), sort_keys=True)
+    out, spent = _cpu(lambda: json.loads(cp.leftovers_tool("list", agent=_agent(CHAT))))
+    assert out["ok"] and out["count"] > 0
+    assert len(clones) <= 10
+    assert json.dumps(cp._snapshot(CHAT), sort_keys=True) == before
+    assert spent < 1.0
+
+
 def _old_bulk_plan(wanted, index, data, me, home):
     table = cp._mount_table()
     eligible = {root for root in wanted
