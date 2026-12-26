@@ -10,6 +10,7 @@ first, so a long or waiting item never holds back the rest and every carried ite
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import itertools
 import threading
@@ -224,9 +225,10 @@ def release_turn(live: Any) -> None:
         held[1].release()
 
 
-def gated_unit(runner: Callable[[], Any], interrupt_fn: Optional[Callable], handoff_fn: Optional[Callable]):
+def gated_unit(runner: Callable[[], Any], interrupt_fn: Optional[Callable], handoff_fn: Optional[Callable],
+               waiting: Any = None):
     """*runner* of an adopted unit run once it is admitted; a stop or a handoff while it waits runs it at once,
-    which then ends or hands off without starting its children."""
+    which then ends or hands off without starting its children. *waiting*, a context manager, is held while it waits."""
     stop = threading.Event()
     wakers: list = []
 
@@ -236,7 +238,8 @@ def gated_unit(runner: Callable[[], Any], interrupt_fn: Optional[Callable], hand
             each()
 
     def run() -> Any:
-        slot = delegations.acquire(stopped=stop.is_set, waker=wakers)
+        with waiting if waiting is not None else contextlib.nullcontext():
+            slot = delegations.acquire(stopped=stop.is_set, waker=wakers)
         try:
             return runner()
         finally:

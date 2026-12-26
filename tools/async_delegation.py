@@ -102,6 +102,29 @@ _STALE_IDLE_SECONDS = 450.0
 _STALE_IN_TOOL_SECONDS = 1200.0
 _STALL_GRACE_SECONDS = 120.0
 
+
+class StallHold:
+    """Held while an adopted unit waits to run on this gateway (for its admission slot or its children's rebuild):
+    the stall clock stands still while any hold is open and starts again when the last one closes."""
+
+    def __init__(self, record: dict[str, Any]):
+        self._record, self._open = record, 0
+
+    def held(self) -> bool:
+        return self._open > 0
+
+    def __enter__(self) -> StallHold:
+        with _records_lock:
+            self._open += 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with _records_lock:
+            self._open -= 1
+            if not self._open:
+                self._record["_progress_ts"] = time.time()
+
+
 _monitor_lock = threading.Lock()
 _monitor_thread: Optional[threading.Thread] = None
 _monitor_stop = threading.Event()
@@ -1662,10 +1685,12 @@ def adopt_handed_off_delegations(make_runner: Callable[[dict], tuple], only: Opt
             "_adopted": True, "_finished_children": dict(kept), "_context": contextvars.copy_context(),
             "_progress_token": None, "_progress_ts": now, "_interrupted_at": None,
             "_home": hermes_home_key(get_hermes_home())}
+        hold = record["_stall_hold"] = StallHold(record)
         try:
-            runner, interrupt_fn, progress_fn, handoff_fn = make_runner({**record, "kept": dict(kept)})
+            runner, interrupt_fn, progress_fn, handoff_fn = make_runner(
+                {**record, "kept": dict(kept), "stall_hold": hold})
             from gateway.resume_admission import gated_unit
-            runner, interrupt_fn, handoff_fn = gated_unit(runner, interrupt_fn, handoff_fn)
+            runner, interrupt_fn, handoff_fn = gated_unit(runner, interrupt_fn, handoff_fn, waiting=hold)
         except Exception as exc:
             logger.warning("Async delegation %s: cannot resume after the restart", delegation_id, exc_info=True)
             fallback = _handoff_fallback_result(record, kept, f"Could not be resumed after a gateway restart: {exc}")
@@ -1732,6 +1757,8 @@ def _sweep_stale_locked(now: float):
         any_monitorable = True
         if not record.get("_started"):
             continue  # queued behind a full pool: not stalled, but keep the monitor alive for when it starts
+        if (hold := record.get("_stall_hold")) is not None and hold.held():
+            continue
         try:
             token, in_tool = progress_fn()
         except Exception:

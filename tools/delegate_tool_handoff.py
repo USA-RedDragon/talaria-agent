@@ -16,6 +16,7 @@ before the child continues.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -486,6 +487,15 @@ def resume_build_slot():
     return _resume_builds
 
 
+@contextlib.contextmanager
+def _build_slot(waiting: Any = None):
+    """The rebuild slot, taken while *waiting* (a context manager) is held: waiting for it is not running."""
+    with contextlib.ExitStack() as stack:
+        with waiting if waiting is not None else contextlib.nullcontext():
+            stack.enter_context(resume_build_slot())
+        yield
+
+
 def resume_handed_off_delegations(only=None) -> int:
     """Gateway start: run every unit the previous gateway handed off (only those of ``only`` when given). With
     ``delegation.restart_handoff`` now off, each unit is delivered at once with its unfinished children interrupted,
@@ -588,7 +598,7 @@ class _ResumedUnit:
         with open_persistence(profile_scope()) as db:
             parent = _ResumeParent(self.spec.get("parent") or {}, db)
             built = []
-            with resume_build_slot():  # the rebuilds only: the children run outside it
+            with _build_slot(self.unit.get("stall_hold")):  # the rebuilds only: the children run outside it
                 pacer = _resume_pacer()
                 for i in (i for i in indexes if i not in results):
                     if self._stopped:
