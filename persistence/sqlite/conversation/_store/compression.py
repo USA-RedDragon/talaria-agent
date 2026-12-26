@@ -2,6 +2,7 @@
 
 
 from __future__ import annotations
+import functools
 import json
 import logging
 import sqlite3
@@ -702,10 +703,25 @@ def get_compression_chain(holder: StoreHolder, session_id: str) -> list[str]:
     written, while a stale websocket later creates a sibling that passes it). Instead exclude
     branch/delegate/tool children and prefer children that continue the chain or are still live over
     stale closed siblings such as ``ws_orphan_reap``."""
-    def step(current: str):
-        with holder._read_ctx() as conn:
-            return conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
-    return _walk_compression_chain(session_id, step)
+    if not session_id:
+        return []
+    with holder._read_ctx() as conn:
+        return [row[0] for row in conn.execute(_chain_walk_sql(_CHAIN_CAP), (session_id,))]
+
+
+@functools.lru_cache(maxsize=4)
+def _chain_walk_sql(cap: int) -> str:
+    """``_walk_compression_chain`` in one statement: ``UNION`` drops a repeated id, as the walk's ``seen`` does, and
+    the limit stops it after ``cap`` steps."""
+    return f"""
+        WITH RECURSIVE walk(id) AS (
+            SELECT ?
+            UNION
+            SELECT nxt.id FROM walk JOIN sessions nxt ON nxt.id = ({_chain_step_sql('walk.id')})
+            LIMIT {int(cap) + 1}
+        )
+        SELECT id FROM walk
+    """
 
 
 def get_compression_tip(holder: StoreHolder, session_id: str) -> Optional[str]:
