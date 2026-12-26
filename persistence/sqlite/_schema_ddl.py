@@ -808,7 +808,169 @@ def _session_projection_revision_sql() -> str:
             f"CREATE TRIGGER IF NOT EXISTS {delete} AFTER DELETE ON sessions\nBEGIN\n{bump}{stamp('old')}END;\n")
 
 
-DEFERRED_INDEX_SQL += _session_projection_revision_sql()
+def _finished_roster_revision_sql() -> str:
+    from persistence.sqlite._state.trash import TRASH_PREFIX
+
+    def marker(row, key):
+        return _sql_json_extract(f"{row}.model_config", f"$._{key}")
+
+    def safe_config(column):
+        return f"CASE WHEN json_valid({column}) THEN {column} ELSE json_object() END"
+
+    def last_text(row, key):
+        return (f"(SELECT CASE WHEN type = 'text' THEN value END FROM json_each({safe_config(f'{row}.model_config')}) "
+                f"WHERE key = '_{key}' ORDER BY id DESC LIMIT 1)")
+
+    def legacy_config(column):
+        return f"({column} IS NOT NULL AND NOT json_valid({column}))"
+
+    def noncanonical_agent(column):
+        duplicate = f"json_type(json_remove({safe_config(column)}, '$._subagent_id'), '$._subagent_id') IS NOT NULL"
+        return f"({legacy_config(column)} OR {duplicate})"
+
+    def changed(*expressions):
+        return " OR ".join(f"{expr('old')} IS NOT {expr('new')}" for expr in expressions)
+
+    def columns(*names):
+        return " OR ".join(f"old.{name} IS NOT new.{name}" for name in names)
+
+    def relevant(row):
+        return f"{row}.source = 'subagent' OR {marker(row, 'delegate_from')} IS NOT NULL OR {row}.end_reason = 'compression'"
+
+    def children(parent):
+        return (f"SELECT id FROM sessions INDEXED BY idx_sessions_parent "
+                f"WHERE parent_session_id = {parent} AND source = 'subagent'")
+
+    def session_conflicts(exclude_old):
+        remaining = " AND s.id IS NOT old.id" if exclude_old else ""
+        same_id = f"SELECT s.id, s.source FROM sessions s WHERE s.id = new.id AND ({relevant('s')}){remaining}"
+        same_title = (f"SELECT s.id, s.source FROM sessions s WHERE new.title IS NOT NULL AND s.title = new.title "
+                      f"AND ({relevant('s')}){remaining}")
+        same_rowid = f"SELECT s.id, s.source FROM sessions s WHERE s.rowid = new.rowid AND ({relevant('s')}){remaining}"
+        conflicts = f"({same_id} UNION {same_title} UNION {same_rowid})"
+        return (f"SELECT id FROM {conflicts}",
+                f"SELECT c.id FROM {conflicts} s JOIN sessions c INDEXED BY idx_sessions_parent "
+                "ON c.parent_session_id = s.id WHERE s.source = 'subagent' AND c.source = 'subagent'")
+
+    def add(name, operation, table, when, *dirty):
+        seeds = " UNION ".join(dirty)
+        triggers.append(f"""CREATE TRIGGER IF NOT EXISTS finished_roster_{name}
+{operation} ON {table} WHEN {when}
+BEGIN
+    INSERT INTO finished_roster_revisions(session_id, revision)
+    SELECT id, 1 FROM (
+        WITH RECURSIVE affected(id) AS (
+            {seeds}
+            UNION
+            SELECT {delegate} FROM affected a JOIN sessions s ON s.id = a.id
+            WHERE {delegate} IS NOT NULL
+            UNION
+            SELECT s.parent_session_id FROM affected a JOIN sessions s ON s.id = a.id
+            LEFT JOIN sessions p ON p.id = s.parent_session_id
+            WHERE s.parent_session_id IS NOT NULL
+              AND ({delegate} IS NOT NULL OR (p.end_reason = 'compression' AND s.source = 'subagent'))
+        ) SELECT id FROM affected
+    ) WHERE id IS NOT NULL
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
+""")
+
+    def ledger(agent_id):
+        return f"""SELECT s.id FROM sessions s WHERE s.source = 'subagent' AND {subagent} = {agent_id}
+          UNION
+          SELECT s.id FROM sessions s INDEXED BY idx_finished_roster_noncanonical_agent
+          WHERE s.source = 'subagent' AND {noncanonical_agent('s.model_config')}
+            AND ({legacy_config('s.model_config')} OR {last_text('s', 'subagent_id')} = {agent_id})"""
+
+    def ledger_conflict():
+        return ("SELECT subagent_id FROM resumable_subagents WHERE rowid = new.rowid "
+                "AND subagent_id IS NOT new.subagent_id")
+
+    def brief(row, source):
+        return f"""SELECT s.id FROM {source} WHERE s.id = {row}.session_id AND s.source = 'subagent'
+          AND {row}.active = 1 AND NOT EXISTS (
+              SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.active = 1 AND m.id < {row}.id
+          ) AND COALESCE(trim({last_text('s', 'delegate_goal')}, {whitespace}), '') = ''"""
+
+    def message_conflict():
+        return brief('replaced', 'messages replaced CROSS JOIN sessions s') + ' AND replaced.id = new.id'
+
+    def trash(key):
+        sid = f"substr({key}, {len(TRASH_PREFIX) + 1})"
+        return (f"SELECT id FROM sessions WHERE id = {sid} AND source = 'subagent' UNION {children(sid)}")
+
+    def trash_conflict():
+        return f"SELECT key FROM state_meta WHERE rowid = new.rowid AND key IS NOT new.key AND key GLOB '{TRASH_PREFIX}*'"
+
+    def is_compressed(row):
+        return f"({row}.end_reason IS 'compression')"
+
+    delegate = marker('s', 'delegate_from')
+    subagent = marker('s', 'subagent_id')
+    spaces = (*range(33), 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
+    whitespace = 'char(' + ','.join(str(i) for i in spaces if chr(i).isspace()) + ')'
+    triggers = []
+    updates = ('UPDATE OF id, source, parent_session_id, model_config, end_reason, ended_at, '
+               'started_at, model, tool_call_count')
+    topology = ' OR '.join((columns('id', 'parent_session_id', 'source'), changed(lambda row: marker(row, 'delegate_from')),
+                            changed(is_compressed)))
+    row_changed = columns('ended_at', 'started_at', 'end_reason', 'model', 'tool_call_count', 'model_config')
+    projected_parent = (f"{columns('id', 'source')} OR (old.model_config IS NOT new.model_config AND "
+                        f"({legacy_config('old.model_config')} OR {legacy_config('new.model_config')} OR "
+                        f"{changed(lambda row: last_text(row, 'subagent_id'))}))")
+    rowid_columns = "rowid, _rowid_, oid"
+    insert_conflicts, insert_children = session_conflicts(exclude_old=False)
+    add('session_replace_insert', 'BEFORE INSERT', 'sessions', f"EXISTS ({insert_conflicts})",
+        insert_conflicts, insert_children)
+    update_conflicts, update_children = session_conflicts(exclude_old=True)
+    add('session_replace_update', f'BEFORE UPDATE OF id, title, {rowid_columns}', 'sessions',
+        f"({columns('id', 'title', 'rowid')}) AND EXISTS ({update_conflicts})", update_conflicts, update_children)
+    add('session_insert', 'AFTER INSERT', 'sessions', relevant('new'),
+        'SELECT new.id', children('new.id') + " AND new.source = 'subagent'")
+    add('session_delete', 'BEFORE DELETE', 'sessions', relevant('old'),
+        'SELECT old.id', children('old.id') + " AND old.source = 'subagent'")
+    add('session_before_update', f'BEFORE {updates}', 'sessions', f"({relevant('old')}) AND ({topology})",
+        'SELECT old.id', children('old.id') + " AND old.source = 'subagent' AND old.id IS NOT new.id")
+    add('session_update', f'AFTER {updates}', 'sessions',
+        f"(({relevant('old')}) OR ({relevant('new')})) AND (({topology}) OR "
+        f"((old.source = 'subagent' OR new.source = 'subagent') AND ({row_changed})))",
+        'SELECT new.id', f"{children('new.id')} AND ({projected_parent})")
+    for operation in ('INSERT', f'UPDATE OF {rowid_columns}'):
+        suffix = operation.split()[0].lower()
+        add(f'ledger_replace_{suffix}', f'BEFORE {operation}', 'resumable_subagents',
+            f"EXISTS ({ledger_conflict()})", ledger(f'({ledger_conflict()})'))
+        add(f'trash_replace_{suffix}', f'BEFORE {operation}', 'state_meta',
+            f"EXISTS ({trash_conflict()})", trash(f'({trash_conflict()})'))
+    add('ledger_insert', 'AFTER INSERT', 'resumable_subagents', '1', ledger('new.subagent_id'))
+    add('ledger_delete', 'AFTER DELETE', 'resumable_subagents', '1', ledger('old.subagent_id'))
+    add('ledger_update', 'AFTER UPDATE OF subagent_id, state, stop_cause, record_json', 'resumable_subagents',
+        columns('subagent_id', 'state', 'stop_cause', 'record_json'), ledger('old.subagent_id'), ledger('new.subagent_id'))
+    add('message_replace_insert', 'BEFORE INSERT', 'messages', f"EXISTS ({message_conflict()})", message_conflict())
+    add('message_replace_update', f'BEFORE UPDATE OF id, {rowid_columns}', 'messages',
+        f"old.id IS NOT new.id AND EXISTS ({message_conflict()})", message_conflict())
+    add('message_insert', 'AFTER INSERT', 'messages', 'new.active = 1', brief('new', 'sessions s'))
+    add('message_delete', 'AFTER DELETE', 'messages', 'old.active = 1', brief('old', 'sessions s'))
+    add('message_update', f'AFTER UPDATE OF id, session_id, role, content, active, {rowid_columns}', 'messages',
+        columns('id', 'session_id', 'role', 'content', 'active'), brief('old', 'sessions s'), brief('new', 'sessions s'))
+    old_trash = f"old.key GLOB '{TRASH_PREFIX}*'"
+    new_trash = f"new.key GLOB '{TRASH_PREFIX}*'"
+    add('trash_insert', 'AFTER INSERT', 'state_meta', new_trash, trash('new.key'))
+    add('trash_delete', 'AFTER DELETE', 'state_meta', old_trash, trash('old.key'))
+    add('trash_update', 'AFTER UPDATE OF key', 'state_meta', f"old.key IS NOT new.key AND ({old_trash} OR {new_trash})",
+        f"SELECT id FROM ({trash('old.key')}) WHERE {old_trash}", f"SELECT id FROM ({trash('new.key')}) WHERE {new_trash}")
+    return f"""
+CREATE TABLE IF NOT EXISTS finished_roster_revisions (
+    session_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_finished_roster_subagent_id
+    ON sessions({_sql_json_extract('model_config', '$._subagent_id')}) WHERE source = 'subagent';
+CREATE INDEX IF NOT EXISTS idx_finished_roster_noncanonical_agent
+    ON sessions(id) WHERE source = 'subagent' AND {noncanonical_agent('model_config')};
+""" + ''.join(triggers)
+
+
+DEFERRED_INDEX_SQL += _session_projection_revision_sql() + _finished_roster_revision_sql()
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

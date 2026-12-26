@@ -39,10 +39,12 @@ def _outcome(row, record):
     return status, cause if isinstance(cause, str) and cause else None, reason if isinstance(reason, str) and reason else None
 
 
-def _ledger_records(store, subagent_ids):
+def _ledger_records(store, subagent_ids, on_read_error):
     try:
         return store.coordination.get_subagents(subagent_ids=subagent_ids)
-    except Exception:
+    except Exception as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         return {}
 
 
@@ -84,7 +86,7 @@ def decode_cursor(cursor, kind, scope):
     return float(key), row_id
 
 
-def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAULT_PAGE, after=None):
+def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAULT_PAGE, after=None, on_read_error=None):
     """``(rows, total, next_cursor)``: one page of the children of *conversation_ids* (the chat's stored segments)
     that no longer run, newest first, then how many the chat has in all and the cursor of the page after this one
     (None on the last page). *live_ids* are the subagents the live roster already names; *after* is a cursor."""
@@ -104,20 +106,22 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     chains = {str(tip): _chain(store, tip, sessions) for tip in tips}
     segments = {str(tip): _segments(chain, get_session) for tip, chain in chains.items()}
     ids = [sid for rows in segments.values() if (sid := _subagent_id(rows)) is not None]
-    records = _ledger_records(store, ids) if ids else {}
-    out = [_row(store, segments[str(tip)], records, get_session) for tip in tips]
+    records = _ledger_records(store, ids, on_read_error) if ids else {}
+    out = [_row(store, segments[str(tip)], records, get_session, on_read_error) for tip in tips]
     out = [row for row in out if row is not None]
     last = page.rows[-1] if page.rows else None
     next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
     return out, page.total, next_cursor
 
 
-def _first_line_of_brief(store, session_id):
+def _first_line_of_brief(store, session_id, on_read_error):
     """A short title for a child stored with no goal stamp: the first line of its first message (what it was asked),
     cut to :data:`TITLE_CHARS`; '' when it has none."""
     try:
         rows = store.messages.read_transcript(session_id, TranscriptRead(limit=1))
-    except Exception:
+    except Exception as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         return ''
     text = rows[0].content if rows and rows[0].role == 'user' else ''
     for line in (text if isinstance(text, str) else '').splitlines():
@@ -147,7 +151,7 @@ def _subagent_id(rows):
                  if isinstance(r.model_config.get(SUBAGENT_ID_KEY), str) and r.model_config[SUBAGENT_ID_KEY]), None)
 
 
-def _row(store, rows, records, get_session):
+def _row(store, rows, records, get_session, on_read_error):
     """The roster row of the subagent whose stored segments are *rows*, with its goal and how it ended."""
     if not rows:
         return None
@@ -158,7 +162,7 @@ def _row(store, rows, records, get_session):
     status, cause, reason = _outcome(tip, records.get(subagent_id))
     goal = first.model_config.get(BRIEF_GOAL_KEY)
     if not isinstance(goal, str) or not goal.strip():
-        goal = _first_line_of_brief(store, first.session_id)
+        goal = _first_line_of_brief(store, first.session_id, on_read_error)
     parent = get_session(first.parent_session_id) if first.parent_session_id else None
     parent_id = parent.model_config.get(SUBAGENT_ID_KEY) if parent is not None and parent.source == 'subagent' else None
     return {

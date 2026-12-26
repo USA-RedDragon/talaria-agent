@@ -1719,30 +1719,46 @@ _FINISHED_KEY_SQL = "COALESCE(s.ended_at, s.started_at)"
 
 
 _DELEGATE_SEED_WALK_SQL = """
-WITH RECURSIVE up(id, n) AS (
-  SELECT ?, 0
+WITH RECURSIVE up(seed, id, n) AS (
+  {origins}
   UNION ALL
-  SELECT s.parent_session_id, up.n + 1 FROM up JOIN sessions s ON s.id = up.id
+  SELECT up.seed, s.parent_session_id, up.n + 1 FROM up JOIN sessions s ON s.id = up.id
     WHERE up.n < 99 AND up.id <> '' AND s.parent_session_id IS NOT NULL AND s.parent_session_id <> ''
 )
-SELECT up.id, s.id IS NOT NULL, s.model_config FROM up LEFT JOIN sessions s ON s.id = up.id ORDER BY up.n"""
+"""
+_DELEGATE_SEED_ROWS_SQL = "FROM up LEFT JOIN sessions s ON s.id = up.id"
+_DELEGATE_SEED_ORDER_SQL = " ORDER BY up.seed, up.n"
+
+
+def _delegate_seed_values(rows):
+    """Apply the same branch, delegate and cycle stops to both page seeds and token seeds."""
+    current, stopped, walked = None, False, set()
+    values = {}
+    for seed, sid, raw, value in rows:
+        if seed != current:
+            current, stopped = seed, False
+            walked.clear()
+        if stopped or sid in walked:
+            stopped = True
+            continue
+        walked.add(sid)
+        config = _parse_model_config(raw)
+        if config.get("_delegate_from"):
+            stopped = True
+            continue
+        values[sid] = value
+        stopped = bool(config.get("_branched_from"))
+    return values
+
+
+_DELEGATE_SEED_IDS_SQL = (_DELEGATE_SEED_WALK_SQL.format(origins="SELECT 0, ?, 0")
+                          + "SELECT up.seed, up.id, s.model_config, NULL "
+                          + _DELEGATE_SEED_ROWS_SQL + _DELEGATE_SEED_ORDER_SQL)
 
 
 def _delegate_seeds_on(conn: Any, session_id: str) -> list[str]:
-    """``_delegate_seeds`` in one statement: the parent walk and each segment's markers are read together."""
-    seeds: list[str] = []
-    walked: set[str] = set()
-    for sid, found, raw in conn.execute(_DELEGATE_SEED_WALK_SQL, (session_id,)).fetchall():
-        if sid in walked:
-            break
-        walked.add(sid)
-        config = _parse_model_config(raw) if found else {}
-        if config.get("_delegate_from"):
-            break
-        seeds.append(sid)
-        if config.get("_branched_from"):
-            break
-    return seeds
+    rows = conn.execute(_DELEGATE_SEED_IDS_SQL, (session_id,))
+    return list(_delegate_seed_values(rows))
 
 
 def _delegate_tree_seeds(holder: StoreHolder, session_ids: Sequence[str]) -> str:
@@ -1783,21 +1799,23 @@ def delegate_finished_page(
     return rows, int(total), len(found) > limit
 
 
+_FINISHED_ROSTER_REVISIONS_SQL = (
+    _DELEGATE_SEED_WALK_SQL.format(origins="SELECT key, value, 0 FROM json_each(?)")
+    + "SELECT up.seed, up.id, s.model_config, COALESCE(r.revision, 0) "
+    + _DELEGATE_SEED_ROWS_SQL + " LEFT JOIN finished_roster_revisions r ON r.session_id = up.id"
+    + _DELEGATE_SEED_ORDER_SQL
+)
+
+
 def delegate_finished_token(holder: StoreHolder, session_ids: Sequence[str]) -> tuple:
-    """What a finished roster of ``session_ids`` is built from, in one statement after the seed walk: each delegate
-    subagent row of the tree with the fields a roster row reads, its durable record, and its listing revision while it
-    carries no goal stamp (its title is then its first message)."""
-    seeds = _delegate_tree_seeds(holder, session_ids)
-    goal = _sql_json_extract("s.model_config", "$._delegate_goal")
+    """Read the committed version of each seed, without opening its descendant tree."""
+    if holder.read_only:
+        return (holder.read_generation(),)
     with holder._read_ctx() as conn:
-        rows = conn.execute(
-            f"{_DELEGATE_TREE_SQL} SELECT s.id, s.parent_session_id, s.started_at, s.ended_at, s.end_reason, s.model,"
-            f" s.tool_call_count, s.model_config, CASE WHEN {goal} IS NULL THEN r.revision END,"
-            " a.state, a.stop_cause, a.record_json FROM tree t CROSS JOIN sessions s ON s.id = t.id"
-            " LEFT JOIN session_listing_revisions r ON r.session_id = s.id"
-            f" LEFT JOIN resumable_subagents a ON a.subagent_id = {_SUBAGENT_ID_SQL}"
-            " WHERE s.source = 'subagent' ORDER BY s.id", [seeds]).fetchall()
-    return seeds, tuple(tuple(row) for row in rows)
+        rows = conn.execute(_FINISHED_ROSTER_REVISIONS_SQL, (json.dumps(list(dict.fromkeys(session_ids))),))
+        versions = _delegate_seed_values(rows)
+    instance = holder.__dict__.setdefault('_finished_roster_instance', object())
+    return instance, tuple(versions.items())
 
 
 _SUBAGENT_MEMBERSHIP_SQL = (

@@ -317,16 +317,18 @@ def _finished_roster(authority, target, rows, params):
     limit, cursor = params['finished_limit'], params.get('finished_after')
     if cursor is not None and not isinstance(cursor, str):
         raise AuthorityRefusal('invalid_cursor', field='finished_after')
-    conversation = tuple(sorted({target, store.lineage.tip(target) or target}))
-    token = store.lineage.delegate_finished_token([SessionId(sid) for sid in conversation])
-    cache, key = cache_for(authority), ('finished', target, conversation, active, limit, cursor)
-    kept = cache.get(key, token)
-    if kept is None:
-        # Borrow one WAL reader for the page, its compression chains and their
-        # outcomes. Without a pooled reader each read still stands on its own.
-        with store.messages.read_snapshot():
-            kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor)
-        cache.put(key, token, kept)
+    cache = cache_for(authority)
+    with store.messages.read_snapshot() as consistent:
+        conversation = tuple(sorted({target, store.lineage.tip(target) or target}))
+        token = store.lineage.delegate_finished_token([SessionId(sid) for sid in conversation])
+        key = ('finished', target, conversation, active, limit, cursor)
+        kept = cache.get(key, token)
+        if kept is None:
+            read_errors = []
+            kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor,
+                                      on_read_error=read_errors.append)
+            if not read_errors and consistent():
+                cache.put(key, token, kept)
     finished, total, after = kept
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}
 
