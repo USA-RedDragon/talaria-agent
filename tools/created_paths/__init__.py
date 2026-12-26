@@ -1341,8 +1341,14 @@ def settled(e: dict) -> bool:
         return False
     if d.get("handed_over"):
         return True  # a hand-over is final, whatever its reason says
-    return not (d.get("action") == "keep" and temporary_reason(d.get("reason"))
-                and not _work_product(d.get("reason")))
+    reason = d.get("reason")
+    return not (d.get("action") == "keep" and isinstance(reason, str) and _deferred(reason))
+
+
+@functools.lru_cache(maxsize=4096)
+def _deferred(reason: str) -> bool:
+    """A keep *reason* that only defers the cleanup and does not name the work product."""
+    return temporary_reason(reason) and not _work_product(reason)
 
 
 def uncovered_entries(entries: list[dict]) -> list[dict]:
