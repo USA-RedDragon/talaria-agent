@@ -2014,44 +2014,99 @@ done
 '''
 
 
+def _sorted_path_rows(rows: Iterable[dict], prefixes: list[str]) -> tuple[list[str], list[dict]]:
+    outer: list[str] = []
+    for prefix in prefixes:
+        if not outer or not prefix.startswith(outer[-1]):
+            outer.append(prefix)
+    if len(outer) == 1:
+        pairs = [(path, row) for row in rows if isinstance(path := row.get("path"), str) and path.startswith(outer[0])]
+    else:
+        pairs = []
+        for row in rows:
+            path = row.get("path")
+            if isinstance(path, str):
+                i = bisect.bisect_right(outer, path) - 1
+                if i >= 0 and path.startswith(outer[i]):
+                    pairs.append((path, row))
+    pairs.sort(key=lambda pair: pair[0])
+    return [path for path, _ in pairs], [row for _, row in pairs]
+
+
 def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str,
-               mine: Optional[Callable[[dict], bool]] = None) -> tuple[list[str], set[str]]:
+               mine: Optional[Callable[[dict], bool]] = None,
+               row_index: Optional[_Index] = None,
+               live_view: Optional[tuple[list[str], list[dict], list[dict]]] = None) -> tuple[list[str], set[str]]:
     table = _mount_table()
     eligible = {root for root in wanted
                 if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root, table)}
+    prefixes = sorted(root + "/" for root in eligible if not root.endswith("/"))
+    double_slash = "//" in eligible
     bulk: set[str] = set()
-    if not eligible:
+    if not prefixes and not double_slash:
         return list(wanted), bulk
     mine = mine if mine is not None else _lane_test(data, me)
-    for e in _all_entries(data):
-        path = e.get("path")
-        if not isinstance(path, str):
-            continue
-        ancestors = _eligible_above(path, eligible)
-        if not ancestors or not _valid_path(path):
-            continue
-        if path in index and mine(e):
-            bulk.update(ancestors)
-            bulk.add(path)
+    if row_index is not None and row_index.unique and row_index.sorted is not None:
+        keys = row_index.sorted
+        _bulk_matches(keys, lambda i: row_index.index[keys[i]], prefixes, double_slash, index, mine, bulk)
+    else:
+        if live_view is None:
+            unindexed = _all_entries(data)
         else:
-            bulk.update(p for p in ancestors if p in index)
+            keys, rows, unindexed = live_view
+            _bulk_matches(keys, rows.__getitem__, prefixes, double_slash, index, mine, bulk)
+        scan_prefixes = sorted(["//", *prefixes]) if double_slash else prefixes
+        keys, rows = _sorted_path_rows(unindexed, scan_prefixes)
+        if keys:
+            _bulk_matches(keys, rows.__getitem__, prefixes, double_slash, index, mine, bulk)
     return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
 
 
-def _eligible_above(path: str, eligible: set) -> set:
-    """``eligible.intersection(_ancestors(path))``, read off the path's own slashes when it is in plain form."""
-    if not (path.startswith("/") and "//" not in path and (path == "/" or not path.endswith("/"))):
-        return eligible.intersection(_ancestors(path))
-    out = set()
-    if path != "/" and "/" in eligible:
-        out.add("/")
-    i = path.find("/", 1)
-    while i > 0:
-        q = path[:i]
-        if q in eligible:
-            out.add(q)
-        i = path.find("/", i + 1)
-    return out
+def _bulk_matches(keys: list[str], row_at: Callable[[int], dict], prefixes: list[str], double_slash: bool,
+                  index: dict[str, dict], mine: Callable[[dict], bool], bulk: set[str]) -> None:
+    ranges = {}
+    spans: list[tuple[int, int]] = []
+    for prefix in prefixes:
+        lo = bisect.bisect_left(keys, prefix)
+        hi = bisect.bisect_left(keys, prefix[:-1] + "0", lo)
+        if lo == hi:
+            continue
+        ranges[prefix[:-1]] = (lo, hi)
+        if spans and lo <= spans[-1][1]:
+            start, end = spans[-1]
+            spans[-1] = (start, max(end, hi))
+        else:
+            spans.append((lo, hi))
+    valid, owned = [], []
+    for lo, hi in spans:
+        for i in range(lo, hi):
+            row = row_at(i)
+            path = row["path"]
+            if _valid_path(path):
+                valid.append(i)
+                if path in index and mine(row):
+                    bulk.add(path)
+                    owned.append(i)
+    for root, (lo, hi) in ranges.items():
+        matches = valid if root in index else owned
+        j = bisect.bisect_left(matches, lo)
+        if j < len(matches) and matches[j] < hi:
+            bulk.add(root)
+    if double_slash:
+        lo = bisect.bisect_right(keys, "//")
+        hi = bisect.bisect_left(keys, "/0", lo)
+        for i in range(lo, hi):
+            row = row_at(i)
+            path = row["path"]
+            if _valid_path(path) and _eligible_above(path, {"//"}):
+                if path in index and mine(row):
+                    bulk.update((path, "//"))
+                elif "//" in index:
+                    bulk.add("//")
+
+
+def _eligible_above(path: str, eligible: set[str]) -> set[str]:
+    return eligible.intersection(_ancestors(path))
 
 
 def _below(keys: list[str], p: str) -> tuple[int, ...]:
@@ -2265,14 +2320,24 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 hit = chains[by] = _chain(data, e, me)
             return hit
 
-        index = {e.get("path"): e for e in _all_entries(data) if e.get("exists", True)}
-        gone = {e.get("path"): e for e in _all_entries(data) if isinstance(e, dict) and e.get("exists", True) is False
-                and mine(e)}
+        index, gone, unindexed = {}, {}, []
+        for e in _all_entries(data):
+            p = e.get("path")
+            exists = e.get("exists", True)
+            if exists:
+                if p in index:
+                    unindexed.append(index[p])
+                index[p] = e
+            else:
+                unindexed.append(e)
+                if exists is False and mine(e):
+                    gone[p] = e
         owned: Optional[dict] = None
         pairs = sorted(((str(o.get("path")), o) for o in index.values()), key=lambda pair: pair[0])
         held_keys = [k for k, _ in pairs]
         held_rows = [o for _, o in pairs]
-        planned, bulk = _bulk_plan(wanted, index, data, me, home, mine)
+        planned, bulk = _bulk_plan(wanted, index, data, me, home, mine, edit.ledger.ix,
+                                   (held_keys, held_rows, unindexed))
         outside_chat = _other_chat_paths(key, bulk) if bulk else set()
         device_denial = _bulk_device_check(key) if bulk else None
         bulk_entries = {}

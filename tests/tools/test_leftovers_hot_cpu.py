@@ -250,16 +250,18 @@ def test_bulk_plan_matches_the_per_row_plan(store):
         assert cp._bulk_plan(wanted, index, data, me, HOME) == _old_bulk_plan(wanted, index, data, me, HOME)
 
 
-def test_bulk_plan_skips_rows_outside_the_requested_folders(store, monkeypatch):
-    rng = random.Random(7)
-    _seed(rng)
+def test_bulk_plan_uses_the_sorted_ledger_index_without_scanning_unrelated_rows(store, monkeypatch):
+    _seed(random.Random(7))
     data = cp._snapshot(CHAT)
-    index = {e.get("path"): e for e in cp._all_entries(data) if e.get("exists", True)}
-    wanted = [f"{HOME}/w/sa-3"]
-    calls = _count(monkeypatch, cp, "_ancestors")
-    cp._bulk_plan(wanted, index, data, CHAT, HOME)
-    under = sum(1 for e in cp._all_entries(data) if str(e.get("path")).startswith(f"{HOME}/w/sa-3/"))
-    assert len(calls) <= under + 5
+    rows = cp._Index(data)
+    rows.under("/")
+    assert rows.unique
+    index = {p: e for p, e in rows.index.items() if e.get("exists", True)}
+    wanted = [f"{HOME}/w/sa-3", f"{HOME}/w", f"{HOME}/unknown"]
+    expected = _old_bulk_plan(wanted, index, data, CHAT, HOME)
+    scans = _count(monkeypatch, cp, "_all_entries")
+    assert cp._bulk_plan(wanted, index, data, CHAT, HOME, row_index=rows) == expected
+    assert not scans
 
 
 def test_a_5000_path_delete_stays_cheap(store, backend, monkeypatch):
@@ -272,6 +274,55 @@ def test_a_5000_path_delete_stays_cheap(store, backend, monkeypatch):
     assert len(out["deleted"]) + len(out["refused"]) + len(out["unknown"]) >= 4000
     assert len(walks) <= 5 * (LANES + 2)
     assert spent < 4.0
+
+
+def test_delete_with_no_eligible_roots_skips_the_bulk_row_sort(store, backend, monkeypatch):
+    rng = random.Random(22)
+    _seed(rng)
+    path = cp._file(CHAT)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for row in data["entries"][200:]:
+        row["exists"] = False
+    path.write_text(json.dumps(data), encoding="utf-8")
+    sorts = _count(monkeypatch, cp, "_sorted_path_rows")
+    out = cp.delete(_agent(CHAT), [HOME])
+    assert out["deleted"] == []
+    assert not sorts
+
+
+@pytest.mark.parametrize("size", [100, 1000, 5000])
+def test_bulk_delete_does_not_walk_each_ledger_paths_ancestors(size, store, backend, monkeypatch, record_property):
+    rng = random.Random(21)
+    lanes, _ = _seed(rng)
+    for i in range(399):
+        chat = f"other-{i}"
+        rows = [{"path": f"{HOME}/other/{i}/{j}", "by": chat, "time": 1} for j in range(25)]
+        cp._file(chat).write_text(json.dumps({"entries": rows}), encoding="utf-8")
+    data = cp._snapshot(CHAT)
+    monkeypatch.setattr(cp, "_running_subagents", lambda: set(lanes[27:]))
+    monkeypatch.setattr(cp, "_fold_if_due", lambda *args: None)
+    files = [e["path"] for e in cp._all_entries(data) if e.get("exists", True) and not e.get("dir")
+             and e["by"] in (CHAT, *lanes[:27])]
+    paths = [f"{HOME}/w/sa-0", *rng.sample(files, size - 1)]
+    assert not cp._other_chat_paths(CHAT, set(paths))
+    calls = _count(monkeypatch, cp, "_eligible_above")
+    plan_cpu = []
+    plan = cp._bulk_plan
+
+    def timed_plan(*args):
+        result, elapsed = _cpu(lambda: plan(*args))
+        plan_cpu.append(elapsed)
+        return result
+
+    monkeypatch.setattr(cp, "_bulk_plan", timed_plan)
+    out, spent = _cpu(lambda: cp.delete(_agent(CHAT), paths))
+    record_property("delete_cpu_s", spent)
+    record_property("plan_cpu_s", plan_cpu[0])
+    record_property("eligible_above_calls", len(calls))
+    assert len(out["deleted"]) >= size
+    assert len(calls) <= 5, (len(calls), plan_cpu[0], spent)
+    assert plan_cpu[0] < 0.075
+    assert spent < 2
 
 
 def test_command_cache_roots_reads_each_command_once(monkeypatch):

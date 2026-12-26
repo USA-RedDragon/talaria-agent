@@ -79,6 +79,28 @@ def test_bulk_plan_of_5000_paths_in_a_20k_ledger_is_fast_and_keeps_the_loop_runn
     assert max(lags) < 0.05
 
 
+def test_cold_bulk_plan_only_sorts_unindexed_descendants_of_disjoint_roots(monkeypatch):
+    me = "chat"
+    wanted = ["/srv/work/a0", "/opt/work/b0"]
+    index = {p: _row(p, me, 0, dir=True) for p in wanted}
+    unindexed = [_row(f"{root}{i}/out", me, i, exists=False)
+                 for i in range(10_000) for root in ("/srv/work/a", "/opt/work/b")]
+    live_keys = sorted(index)
+    live_view = live_keys, [index[p] for p in live_keys], unindexed
+    data = {"chat": me, "entries": [*index.values(), *unindexed], "tree": {}}
+    sorted_sizes = []
+    sort_rows = cp._sorted_path_rows
+
+    def observe_sort(*args):
+        keys, rows = sort_rows(*args)
+        sorted_sizes.append(len(keys))
+        return keys, rows
+
+    monkeypatch.setattr(cp, "_sorted_path_rows", observe_sort)
+    assert cp._bulk_plan(wanted, index, data, me, HOME, live_view=live_view) == _reference(wanted, index, data, me, HOME)
+    assert sorted_sizes == [2]
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_bulk_plan_matches_the_reference(seed, monkeypatch):
     rnd = random.Random(seed)
@@ -86,15 +108,12 @@ def test_bulk_plan_matches_the_reference(seed, monkeypatch):
     monkeypatch.setattr(cp, "_mount_table", lambda: table)
     lanes = ["chat", "sa-1", "sa-2", "sa-3", "sa-4"]
     tree = {"sa-1": "chat", "sa-2": "sa-1", "sa-3": "chat", "sa-4": "sa-3"}
-    names = ["a", "b", "c", "x y", "d.o"]
+    names = ["a", "b", "c", "x y", "d.o", "0", "!"]
     roots = [HOME, "/srv", "/run/user/1000", "/proc/1", "/opt"]
 
     def path():
         depth = rnd.randint(0, 4)
-        return posix(rnd.choice(roots), [rnd.choice(names) for _ in range(depth)])
-
-    def posix(root, parts):
-        return "/".join([root, *parts]) if parts else root
+        return "/".join([rnd.choice(roots), *(rnd.choice(names) for _ in range(depth))])
 
     entries = []
     for i in range(rnd.randint(1, 120)):
@@ -105,13 +124,32 @@ def test_bulk_plan_matches_the_reference(seed, monkeypatch):
             e["covered"] = [_row(path(), rnd.choice(lanes), i, exists=rnd.random() < 0.8)
                             for _ in range(rnd.randint(1, 3))]
         entries.append(e)
+    edges = [
+        _row("/srv/a", "sa-1", 1, dir=True),
+        _row("/srv/a/b", "sa-2", 2, dir=True),
+        _row("/srv/a/b/c", "sa-3", 3, exists=False),
+        _row("/srv/a/b/c", "sa-4", 4),
+        _row("/srv/a/b//legacy/", "sa-1", 5),
+        _row("/srv/a/b/./raw", "sa-3", 6),
+        _row("/srv/a/bad", "chat", 7),
+        _row("/srv/a0/neighbor", "chat", 8),
+        _row("/srv/a/b/invalid\n", "chat", 9),
+        _row("//host/file", "sa-1", 10),
+        _row("///host/file", "chat", 11),
+    ]
+    entries.extend(rnd.sample(edges, len(edges)))
     entries.append({"path": "relative/x", "by": "chat"})
     entries.append({"by": "chat"})
     data = {"chat": "chat", "entries": entries, "tree": tree, "names": {}}
     index = _index(data)
     known = [e.get("path") for e in cp._all_entries(data) if isinstance(e.get("path"), str)]
     pool = known + [path() for _ in range(20)] + ["/", "relative/x", "/etc", HOME + "/a"]
-    wanted = list(dict.fromkeys(rnd.sample(pool, rnd.randint(1, len(pool)))))
+    wanted = list(dict.fromkeys(["//", "/srv/a", "/srv/a/b", *rnd.sample(pool, rnd.randint(1, len(pool)))]))
+    live_paths = sorted(index, key=str)
+    live_view = ([str(p) for p in live_paths], [index[p] for p in live_paths],
+                 [e for e in cp._all_entries(data) if index.get(e.get("path")) is not e])
     for me in lanes:
-        for home in (HOME, ""):
-            assert cp._bulk_plan(wanted, index, data, me, home) == _reference(wanted, index, data, me, home)
+        for home in (HOME, "", "relative-home"):
+            expected = _reference(wanted, index, data, me, home)
+            assert cp._bulk_plan(wanted, index, data, me, home) == expected
+            assert cp._bulk_plan(wanted, index, data, me, home, live_view=live_view) == expected
