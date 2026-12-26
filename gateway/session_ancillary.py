@@ -308,7 +308,7 @@ def _project(authority, ref, params, kind):
 
 
 def _finished_roster(authority, target, rows, params):
-    from gateway.session_finished_subagents import finished_subagents
+    from gateway.session_finished_subagents import finished_rows_cache_for, finished_subagents
     from gateway.session_persistence import authority_persistence
     from gateway.session_poll_cache import cache_for
     from persistence.core.identity import SessionId
@@ -325,9 +325,15 @@ def _finished_roster(authority, target, rows, params):
         kept = cache.get(key, token)
         if kept is None:
             read_errors = []
+
+            def cacheable():
+                return not read_errors and consistent()
+
+            read_rows = (partial(finished_rows_cache_for(authority).read, (target, conversation, token), cacheable)
+                         if consistent.pinned else None)
             kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor,
-                                      on_read_error=read_errors.append)
-            if not read_errors and consistent():
+                                      on_read_error=read_errors.append, cached_rows=read_rows)
+            if cacheable():
                 cache.put(key, token, kept)
     finished, total, after = kept
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}

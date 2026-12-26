@@ -15,6 +15,9 @@ cursor never shifts when rows finish between fetches and one from elsewhere is r
 import base64
 import binascii
 import json
+import sys
+from collections import OrderedDict
+from threading import Lock
 
 from persistence.conversation.messages import TranscriptRead
 from persistence.core.errors import AuthorityRefusal
@@ -86,7 +89,61 @@ def decode_cursor(cursor, kind, scope):
     return float(key), row_id
 
 
-def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAULT_PAGE, after=None, on_read_error=None):
+def _revision_size(value):
+    return sys.getsizeof(value) + (sum(map(_revision_size, value)) if isinstance(value, tuple) else 0)
+
+
+class FinishedRowsCache:
+    MAX_BYTES = 16 * 1024 * 1024
+
+    def __init__(self):
+        self.lock = Lock()
+        self.entries = OrderedDict()
+        self.size = 0
+
+    def read(self, revision, cacheable, tips, load):
+        if not cacheable():
+            return load(tips)
+        rows, missing = {}, []
+        with self.lock:
+            for tip in tips:
+                key = revision, tip
+                entry = self.entries.get(key)
+                if entry is None:
+                    missing.append(tip)
+                else:
+                    self.entries.move_to_end(key)
+                    rows[tip] = entry[0]
+        if missing:
+            found = load(missing)
+            if not cacheable():
+                return load(tips) if rows else found
+            rows.update(found)
+            revision_size = _revision_size(revision)
+            additions = [((revision, tip), row, revision_size + sys.getsizeof(tip) + sys.getsizeof(row)
+                          + sum(map(sys.getsizeof, row.values()) if row is not None else ()))
+                         for tip, row in found.items()]
+            with self.lock:
+                for key, row, size in additions:
+                    if size > self.MAX_BYTES:
+                        continue
+                    if old := self.entries.pop(key, None):
+                        self.size -= old[1]
+                    self.entries[key] = row, size
+                    self.size += size
+                while len(self.entries) > 4096 or self.size > self.MAX_BYTES:
+                    _, (_, size) = self.entries.popitem(last=False)
+                    self.size -= size
+        return {tip: None if row is None else dict(row) for tip, row in rows.items()}
+
+
+def finished_rows_cache_for(authority):
+    return (getattr(authority, '_finished_rows_cache', None)
+            or authority.__dict__.setdefault('_finished_rows_cache', FinishedRowsCache()))
+
+
+def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAULT_PAGE, after=None,
+                       on_read_error=None, cached_rows=None):
     """``(rows, total, next_cursor)``: one page of the children of *conversation_ids* (the chat's stored segments)
     that no longer run, newest first, then how many the chat has in all and the cursor of the page after this one
     (None on the last page). *live_ids* are the subagents the live roster already names; *after* is a cursor."""
@@ -94,9 +151,21 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     page = store.lineage.delegate_finished_page(
         [SessionId(c) for c in conversation_ids], limit=limit, after=key, exclude_subagent_ids=sorted(live_ids))
     tips = [found.session_id for found in page.rows]
+
+    def load(missing):
+        return _finished_rows(store, missing, on_read_error)
+
+    rows = cached_rows(tips, load) if cached_rows is not None else load(tips)
+    last = page.rows[-1] if page.rows else None
+    next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
+    return [rows[tip] for tip in tips if rows[tip] is not None], page.total, next_cursor
+
+
+def _finished_rows(store, tips, on_read_error):
     sessions = dict(store.sessions.get_compact_many(tips, with_parents=True)) if tips else {}
-    sessions.update({r.parent_session_id: None for r in list(sessions.values())
-                     if r.parent_session_id and r.parent_session_id not in sessions})
+    parents = {sessions[tip].parent_session_id for tip in tips if tip in sessions and sessions[tip].parent_session_id}
+    for sid in parents.union(tips):
+        sessions.setdefault(sid, None)
 
     def get_session(sid):
         if sid not in sessions:
@@ -107,11 +176,7 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     segments = {str(tip): _segments(chain, get_session) for tip, chain in chains.items()}
     ids = [sid for rows in segments.values() if (sid := _subagent_id(rows)) is not None]
     records = _ledger_records(store, ids, on_read_error) if ids else {}
-    out = [_row(store, segments[str(tip)], records, get_session, on_read_error) for tip in tips]
-    out = [row for row in out if row is not None]
-    last = page.rows[-1] if page.rows else None
-    next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
-    return out, page.total, next_cursor
+    return {tip: _row(store, segments[str(tip)], records, get_session, on_read_error) for tip in tips}
 
 
 def _first_line_of_brief(store, session_id, on_read_error):

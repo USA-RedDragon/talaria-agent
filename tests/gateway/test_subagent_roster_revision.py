@@ -65,6 +65,101 @@ def test_finished_roster_reuses_per_parent_revision_without_walking_children(ros
     assert samples['roster'][0] <= 2 and samples['roster'][1] < 220, samples
 
 
+def test_finished_roster_reuses_compact_reads_across_page_shapes(roster_store, monkeypatch):
+    store, authority = roster_store
+    workload = []
+    ledger = []
+    for index in range(60):
+        parent = f'parent-{index}'
+        seed_session(store, parent, 'cli')
+        active = f'{parent}-active'
+        _child(store, parent, active, ended=False)
+        for item in range(28):
+            child = f'{parent}-child-{item}'
+            _child(store, parent, child)
+            ledger.append((f'sa-{child}', 'expired', 0, '{"outcome":"completed"}', 1, 1))
+        rows = [{'subagent_id': f'sa-{active}', 'status': 'running'}]
+        workload.append((parent, rows))
+    ledger.extend((f'sa-unrelated-{index}', 'expired', 0, '{"outcome":"completed"}', 1, 1)
+                  for index in range(20_000 - len(ledger)))
+    raw_holder(store)._execute_write(lambda conn: conn.executemany(
+        'INSERT INTO resumable_subagents (subagent_id, state, pinned, record_json, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)', ledger))
+
+    cases = []
+    for parent, rows in workload:
+        active = {rows[0]['subagent_id']}
+        warm = {'finished_limit': 28}
+        assert _finished_roster(authority, parent, rows, warm)['finished_total'] == 28
+        _, _, cursor = finished_subagents(store, [parent], active, scope=parent, limit=2)
+        for limit, after in ((18, None), (24, None), (24, cursor)):
+            expected = finished_subagents(store, [parent], active, scope=parent, limit=limit, after=after)
+            cases.append((parent, rows, {'finished_limit': limit, 'finished_after': after}, expected))
+
+    count = 3 * len(cases)
+    with _traced(monkeypatch) as statements:
+        started = time.thread_time_ns()
+        actual = [_finished_roster(authority, parent, rows, params)
+                  for _ in range(3) for parent, rows, params, _ in cases]
+        cpu_us = (time.thread_time_ns() - started) / count / 1000
+    reads = _reads(statements)
+    compact_reads = sum('SELECT s.* FROM sessions s WHERE' in sql for sql in reads)
+    print(f'varied roster pages: {len(reads) / count:.2f} SQL statements/poll, '
+          f'{compact_reads / count:.2f} compact reads/poll, {cpu_us:.1f} us thread CPU/poll')
+    assert [(result['finished'], result['finished_total'], result['finished_next']) for result in actual] == [
+        expected for _, _, _, expected in cases] * 3
+    assert [result['subagents'] for result in actual] == [rows for _, rows, _, _ in cases] * 3
+    assert compact_reads == 0 and cpu_us < 1400, (compact_reads, cpu_us)
+
+    parent, rows = workload[0]
+    _finished_roster(authority, parent, rows, {'finished_limit': 28})['finished'][0]['model'] = 'local edit'
+    assert _finished_roster(authority, parent, rows, {'finished_limit': 27})['finished'][0]['model'] == 'stub'
+    child = actual[0]['finished'][0]['child_session_id']
+    with sqlite3.connect(raw_holder(store).db_path) as writer:
+        writer.execute('UPDATE sessions SET model = ? WHERE id = ?', ('updated model', child))
+    updated = _finished_roster(authority, parent, rows, {'finished_limit': 26})
+    assert updated['finished'][0]['model'] == 'updated model'
+    assert (updated['finished'], updated['finished_total'], updated['finished_next']) == finished_subagents(
+        store, [parent], {rows[0]['subagent_id']}, scope=parent, limit=26)
+
+
+def test_finished_roster_does_not_mix_generations_without_a_reader(roster_store, monkeypatch):
+    store, authority = roster_store
+    seed_session(store, 'parent', 'cli')
+    for child in ('child-1', 'child-2'):
+        _child(store, 'parent', child)
+    assert len(_finished_roster(authority, 'parent', [], {'finished_limit': 1})['finished']) == 1
+
+    holder = raw_holder(store)
+    monkeypatch.setattr(holder, '_checkout_read_conn', lambda: None)
+    compact = type(store.sessions).get_compact_many
+
+    def write_then_read(repo, ids, **kwargs):
+        with sqlite3.connect(holder.db_path) as writer:
+            writer.execute("UPDATE sessions SET model = 'updated' WHERE source = 'subagent'")
+        return compact(repo, ids, **kwargs)
+
+    monkeypatch.setattr(type(store.sessions), 'get_compact_many', write_then_read)
+    rows = _finished_roster(authority, 'parent', [], {'finished_limit': 2})['finished']
+    assert [row['model'] for row in rows] == ['updated', 'updated']
+
+
+def test_finished_rows_cache_byte_limit_includes_ancestor_ids():
+    from gateway.session_finished_subagents import FinishedRowsCache
+
+    revision = ('parent', ('parent',), (object(), (('ancestor-' + 'x' * (16 * 1024 * 1024), 1),)))
+    cache = FinishedRowsCache()
+    loads = []
+
+    def load(tips):
+        loads.append(tips)
+        return dict.fromkeys(tips)
+
+    assert cache.read(revision, lambda: True, ['child'], load) == {'child': None}
+    assert cache.read(revision, lambda: True, ['child'], load) == {'child': None}
+    assert loads == [['child'], ['child']]
+
+
 def test_finished_revision_and_page_follow_child_mutations(roster_store):
     store, authority = roster_store
     parent, other, child = map(SessionId, ('parent', 'other', 'child'))
