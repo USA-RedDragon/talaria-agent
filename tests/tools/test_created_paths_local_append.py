@@ -111,7 +111,7 @@ def test_local_append_observes_home_exported_in_selected_shell_state(local_appen
             probe = _created_probe(command, env, str(home), None)
             assert probe.home == str(other)
             assert probe.missing == {str(target): str(target)}
-            assert len(launched) == 2  # Inherited/changed HOME stays on the shell path.
+            assert len(launched) == 1  # Inherited/changed HOME stays on the shell path, with the path probe.
             result = env.execute(command, cwd=str(home))
             _record_created(command, result, probe)
         assert cp.device_home(agent) == str(other)
@@ -132,7 +132,7 @@ def test_local_append_startup_can_override_a_plain_home_snapshot(local_append, m
         probe = _created_probe(command, env, str(home), None)
         assert probe.home == str(other)
         assert probe.missing == {str(target): str(target)}
-        assert len(launched) == 2
+        assert len(launched) == 1
         result = env.execute(command, cwd=str(home))
         _record_created(command, result, probe)
     assert cp.device_home(agent) == str(other)
@@ -149,7 +149,7 @@ def test_local_append_does_not_interpret_opaque_shell_snapshot(local_append):
     command = f"echo text >> {shlex.quote(str(other / 'log'))}"
     with bind_subagent_parent(SimpleNamespace(session_id="synthetic-opaque-snapshot")):
         probe = _created_probe(command, env, str(home), None)
-    assert probe.home == str(other) and len(launched) == 2
+    assert probe.home == str(other) and len(launched) == 1
 
 
 def test_local_append_keeps_home_evidence_in_its_profile(local_append, monkeypatch):
@@ -222,7 +222,7 @@ def test_local_append_defers_when_home_is_a_handed_off_secret(local_append, tmp_
     launched.clear()
     with bind_subagent_parent(SimpleNamespace(session_id="synthetic-secret-home")):
         probe = _created_probe(command, env, str(home), None)
-    assert probe.home == str(home) and len(launched) == 2
+    assert probe.home == str(home) and len(launched) == 1
 
 
 def test_local_append_does_not_observe_home_from_an_unusable_cwd(local_append):

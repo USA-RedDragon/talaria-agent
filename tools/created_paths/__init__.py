@@ -2318,23 +2318,20 @@ def _q(s: str) -> str:
     return shlex.quote(s)
 
 
-def missing_tops(run: Run, paths: list[str]) -> Optional[dict[str, str]]:
-    """Path -> its top-most ancestor (or itself) that does not exist yet, for each of ``paths`` that does not
-    exist. ``None`` when the probe failed."""
-    paths = [p for p in dict.fromkeys(paths) if _valid_path(p)]
-    if not paths:
-        return {}
-    script = ("for p in " + " ".join(_q(p) for p in paths) + "; do "
-              "if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then q=$p; "
-              "while d=$(dirname -- \"$q\"); [ \"$d\" != \"$q\" ] && [ ! -e \"$d\" ]; do q=$d; done; "
-              "printf 'N\\t%s\\t%s\\n' \"$p\" \"$q\"; fi; done; echo DONE")
-    try:
-        code, out = run(script)
-    except Exception:
-        logger.debug("created paths: probe failed", exc_info=True)
-        return None
-    if code != 0 or "DONE" not in out:
-        return None
+_MISSING_LOOP = ("if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then q=$p; "
+                 "while d=$(dirname -- \"$q\"); [ \"$d\" != \"$q\" ] && [ ! -e \"$d\" ]; do q=$d; done; "
+                 "printf 'N\\t%s\\t%s\\n' \"$p\" \"$q\"; fi; ")
+_STAT_ONE = ("if [ -d \"$p\" ] && [ ! -L \"$p\" ]; then "
+             "s=$(timeout 20 du -sk -- \"$p\" 2>/dev/null | cut -f1); printf 'd\\t%s\\t%s\\n' \"${s:-0}\" \"$p\"; "
+             "elif [ -e \"$p\" ] || [ -L \"$p\" ]; then "
+             "s=$(wc -c < \"$p\" 2>/dev/null | tr -d ' '); printf 'f\\t%s\\t%s\\n' \"${s:-0}\" \"$p\"; fi; ")
+
+
+def _missing_script(paths: list[str]) -> str:
+    return "for p in " + " ".join(_q(p) for p in paths) + "; do " + _MISSING_LOOP + "done; "
+
+
+def _parse_missing(out: str, paths: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     for line in out.splitlines():
         parts = line.split("\t")
@@ -2343,24 +2340,24 @@ def missing_tops(run: Run, paths: list[str]) -> Optional[dict[str, str]]:
     return found
 
 
-def stat_paths(run: Run, paths: list[str]) -> Optional[dict[str, dict]]:
-    """Path -> ``{"dir", "size"}`` for each of ``paths`` that exists; ``None`` when the probe failed."""
+def missing_tops(run: Run, paths: list[str]) -> Optional[dict[str, str]]:
+    """Path -> its top-most ancestor (or itself) that does not exist yet, for each of ``paths`` that does not
+    exist. ``None`` when the probe failed."""
     paths = [p for p in dict.fromkeys(paths) if _valid_path(p)]
     if not paths:
         return {}
-    script = ("for p in " + " ".join(_q(p) for p in paths) + "; do "
-              "if [ -d \"$p\" ] && [ ! -L \"$p\" ]; then "
-              "s=$(timeout 20 du -sk -- \"$p\" 2>/dev/null | cut -f1); printf 'd\\t%s\\t%s\\n' \"${s:-0}\" \"$p\"; "
-              "elif [ -e \"$p\" ] || [ -L \"$p\" ]; then "
-              "s=$(wc -c < \"$p\" 2>/dev/null | tr -d ' '); printf 'f\\t%s\\t%s\\n' \"${s:-0}\" \"$p\"; fi; "
-              "done; echo DONE")
     try:
-        code, out = run(script)
+        code, out = run(_missing_script(paths) + "echo DONE")
     except Exception:
-        logger.debug("created paths: stat failed", exc_info=True)
+        logger.debug("created paths: probe failed", exc_info=True)
         return None
     if code != 0 or "DONE" not in out:
         return None
+    return _parse_missing(out, paths)
+
+
+def _parse_stats(out: str, paths: Iterable[str]) -> dict[str, dict]:
+    paths = set(paths)
     found: dict[str, dict] = {}
     for line in out.splitlines():
         parts = line.split("\t", 2)
@@ -2371,6 +2368,22 @@ def stat_paths(run: Run, paths: list[str]) -> Optional[dict[str, dict]]:
                 size = 0
             found[parts[2]] = {"dir": parts[0] == "d", "size": size * 1024 if parts[0] == "d" else size}
     return found
+
+
+def stat_paths(run: Run, paths: list[str]) -> Optional[dict[str, dict]]:
+    """Path -> ``{"dir", "size"}`` for each of ``paths`` that exists; ``None`` when the probe failed."""
+    paths = [p for p in dict.fromkeys(paths) if _valid_path(p)]
+    if not paths:
+        return {}
+    script = "for p in " + " ".join(_q(p) for p in paths) + "; do " + _STAT_ONE + "done; echo DONE"
+    try:
+        code, out = run(script)
+    except Exception:
+        logger.debug("created paths: stat failed", exc_info=True)
+        return None
+    if code != 0 or "DONE" not in out:
+        return None
+    return _parse_stats(out, paths)
 
 
 def file_ops_run(file_ops: Any) -> Run:
@@ -2443,17 +2456,29 @@ class CommandProbe:
         return p if kind == "abs" else (posixpath.join(self.home, p) if self.home else "")
 
     def before(self) -> None:
+        """The home folder, the docker volumes that do not exist yet and the candidate paths that do not exist
+        yet, in one exec."""
         if not self.active:
             return
         self.home = plain_append_home(self.run, self.command, self.cands)
+        found: Optional[dict[str, str]] = None
         if not self.home:
             script = "printf 'H\\t%s\\n' \"$HOME\"; "
             if self.cands["volumes"]:
                 script += ("for v in " + " ".join(_q(v) for v in self.cands["volumes"]) + "; do "
                            "docker volume inspect -- \"$v\" >/dev/null 2>&1 || printf 'V\\t%s\\n' \"$v\"; done; ")
+            absolute = [p for k, p in self.cands["paths"] if k == "abs" and _valid_path(p)]
+            relative = [p for k, p in self.cands["paths"] if k == "home"]
+            if absolute or relative:
+                script += "echo HOME_DONE; "
+                if absolute:
+                    script += _missing_script(list(dict.fromkeys(absolute)))
+                if relative:
+                    script += ("case $HOME in /*) for r in " + " ".join(_q(r) for r in dict.fromkeys(relative))
+                               + "; do p=${HOME%/}/$r; " + _MISSING_LOOP + "done ;; esac; ")
             script += "echo DONE"
             try:
-                _code, out = self.run(script)
+                code, out = self.run(script)
             except Exception:
                 self.active = False
                 return
@@ -2462,44 +2487,68 @@ class CommandProbe:
                     self.home = line[2:].strip()
                 elif line.startswith("V\t"):
                     self.volumes.append(line[2:].strip())
+            if absolute or relative:
+                full = [self._full(k, p) for k, p in self.cands["paths"]]
+                found = (_parse_missing(out, [p for p in full if p])
+                         if code == 0 and "DONE" in out.split("HOME_DONE", 1)[-1] else {})
         parents = {self._full(k, p) for k, p in self.cands["parents"]}
         paths = [self._full(k, p) for k, p in self.cands["paths"]]
         paths = [p for p in paths if p and watched(p, self.home, self.bound)]
-        found = missing_tops(self.run, paths) if paths else {}
-        for p, top in (found or {}).items():
+        if found is None:
+            found = (missing_tops(self.run, paths) or {}) if paths else {}
+        for p in paths:
+            top = found.get(p)
+            if top is None:
+                continue
             if p in parents and watched(top, self.home, self.bound):
                 self.missing[p] = top
             else:
                 self.missing[p] = p
 
-    def _only_the_way(self, path: str, top: str) -> bool:
-        """``top`` holds nothing but the folders on the way to ``path``: nobody else put anything in it."""
-        rel = posixpath.relpath(path, top).split("/")
-        checks, cur = [], top
-        for part in rel:
-            checks.append(f"[ \"$(ls -A -- {_q(cur)} 2>/dev/null)\" = {_q(part)} ] || echo NO; ")
-            cur = posixpath.join(cur, part)
-        try:
-            code, out = self.run("".join(checks) + "echo DONE")
-        except Exception:
-            return False
-        return code == 0 and "DONE" in out and "NO" not in out
+    def _after_script(self, pairs: list[tuple[str, str]], plain: list[str]) -> str:
+        """One exec for :meth:`after`: for each new path and its new top, whether the top holds nothing but the
+        way to the path (``W``), then the size of whichever of the two is kept; and the size of each plain path."""
+        out = []
+        for i, (path, top) in enumerate(pairs):
+            checks, cur = [], top
+            for part in posixpath.relpath(path, top).split("/"):
+                checks.append(f"[ \"$(ls -A -- {_q(cur)} 2>/dev/null)\" = {_q(part)} ] || w=0; ")
+                cur = posixpath.join(cur, part)
+            out.append(f"w=1; {''.join(checks)}printf 'W\\t{i}\\t%s\\n' \"$w\"; "
+                       f"if [ \"$w\" = 1 ]; then p={_q(top)}; else p={_q(path)}; fi; " + _STAT_ONE)
+        if plain:
+            out.append("for p in " + " ".join(_q(p) for p in plain) + "; do " + _STAT_ONE + "done; ")
+        return "".join(out) + "echo DONE"
 
     def after(self, result: dict) -> list[dict]:
         """The entries this command proved it created (``result`` is the backend's result dict)."""
         if not self.active or result.get("returncode", result.get("exit_code")) != 0:
             return []
-        tops = []
-        for p, top in self.missing.items():
-            tops.append(top if top == p or self._only_the_way(p, top) else p)
+        pairs = [(p, top) for p, top in self.missing.items() if top != p]
+        ordered = [p if top == p else None for p, top in self.missing.items()]
         if self.cands["mktemp"]:
             lines = [ln.strip() for ln in str(result.get("output") or "").splitlines() if ln.strip()]
             if len(lines) == 1 and watched(lines[0], self.home, self.bound):
-                tops.append(lines[0])
-        tops = list(dict.fromkeys(tops))
+                ordered.append(lines[0])
         items = []
-        if tops:
-            found = stat_paths(self.run, tops) or {}
+        plain = [p for p in dict.fromkeys(p for p in ordered if p is not None) if _valid_path(p)]
+        if pairs or plain:
+            found: dict[str, dict] = {}
+            tops: list[str] = []
+            try:
+                code, out = self.run(self._after_script(pairs, plain))
+            except Exception:
+                logger.debug("created paths: after probe failed", exc_info=True)
+                code, out = 1, ""
+            if code == 0 and "DONE" in out:
+                kept = {}
+                for line in out.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) == 3 and parts[0] == "W" and parts[1].isdecimal() and int(parts[1]) < len(pairs):
+                        kept[int(parts[1])] = parts[2] == "1"
+                chosen = iter(top if kept.get(i) else path for i, (path, top) in enumerate(pairs))
+                tops = list(dict.fromkeys(next(chosen) if p is None else p for p in ordered))
+                found = _parse_stats(out, [t for t in tops if _valid_path(t)])
             parents = {p for p, entry in found.items() if entry.get("dir")}
             items = [{"path": p, **found[p], "exact": True} for p in tops
                      if p in found and parents.isdisjoint(_ancestors(p))]
