@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
@@ -90,6 +90,48 @@ _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
 # into "database is locked" (dashboard 503s, `hermes sessions list` crashes) under a busy gateway.
 _READ_BUSY_TIMEOUT_S = 5.0
+
+_SchemaFileRevision = tuple[int, int, int, int, int]
+_READ_SCHEMA_CACHE_LIMIT = 128
+_read_schema_cache: OrderedDict[Path, tuple[_SchemaFileRevision, int]] = OrderedDict()
+_read_schema_cache_lock = threading.Lock()
+
+
+def _schema_file_revision(path: Path) -> Optional[_SchemaFileRevision]:
+    """Fence replacements and in-place restores using POSIX ctime, not SQLite's schema cookie alone."""
+    if os.name != "posix":
+        return None
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if not info.st_dev or not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def _checked_read_schema(conn: sqlite3.Connection, path: Path, before_open: Optional[_SchemaFileRevision]) -> Optional[str]:
+    """Reuse a proof only for the actual filename, file revision and SQLite schema snapshot."""
+    if before_open is None or conn.execute("PRAGMA database_list").fetchone()[2] != os.fspath(path):
+        return declared_schema_drift(conn, path.parent)
+    conn.execute("BEGIN")
+    with conn:
+        cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+        revision = before_open, cookie
+        stable_file = _schema_file_revision(path) == before_open
+        if stable_file:
+            with _read_schema_cache_lock:
+                if _read_schema_cache.get(path) == revision:
+                    _read_schema_cache.move_to_end(path)
+                    return None
+        drift = declared_schema_drift(conn, path.parent)
+    if drift is None and stable_file and _schema_file_revision(path) == before_open:
+        with _read_schema_cache_lock:
+            _read_schema_cache[path] = revision
+            _read_schema_cache.move_to_end(path)
+            if len(_read_schema_cache) > _READ_SCHEMA_CACHE_LIMIT:
+                _read_schema_cache.popitem(last=False)
+    return drift
 
 
 # Live-DB guard knobs live HERE (not in ``_state.guard``): the hermetic conftest monkeypatches
@@ -474,10 +516,11 @@ class StoreHolder:
         leaked tracked connection cannot block the forensic backup the writable heal takes next."""
         for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
             try:
+                schema_revision = _schema_file_revision(self.db_path) if self._check_drift else None
                 self._conn = conn = self._connect_read_only(timeout=self._read_busy_timeout_s)
                 try:
                     apply_database_pragmas(conn, db_label="state.db")
-                    if self._check_drift and (drift := declared_schema_drift(conn, self.db_path.parent)):
+                    if self._check_drift and (drift := _checked_read_schema(conn, self.db_path, schema_revision)):
                         raise DeclarativeDrift(drift)
                     cursor = conn.cursor()
                     self._fts_enabled = _fts_table_probe(self, cursor, "messages_fts") is True
