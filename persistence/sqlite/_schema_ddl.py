@@ -494,6 +494,36 @@ BEGIN
 END;
 """
 
+# The message ids whose content changed in place or that were inserted at or below the highest id ever
+# assigned, the newest MESSAGES_CONTENT_CHANGE_ROWS kept: a reader's derived content index catches up from
+# it and rebuilds when the rows it needs were trimmed. The triggers fire for every writer of the file.
+MESSAGES_CONTENT_CHANGE_ROWS = 4096
+MESSAGES_CONTENT_CHANGE_TRIGGERS = ("messages_media_content_update", "messages_media_content_insert")
+MESSAGES_CONTENT_CHANGES_SQL = f"""
+CREATE TABLE IF NOT EXISTS messages_content_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL
+);
+DROP TRIGGER IF EXISTS {MESSAGES_CONTENT_CHANGE_TRIGGERS[0]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGES_CONTENT_CHANGE_TRIGGERS[0]}
+AFTER UPDATE OF id, content ON messages
+WHEN new.content IS NOT old.content OR new.id IS NOT old.id
+BEGIN
+    INSERT INTO messages_content_changes (message_id) VALUES (new.id);
+    DELETE FROM messages_content_changes
+    WHERE seq <= (SELECT max(seq) FROM messages_content_changes) - {MESSAGES_CONTENT_CHANGE_ROWS};
+END;
+DROP TRIGGER IF EXISTS {MESSAGES_CONTENT_CHANGE_TRIGGERS[1]};
+CREATE TRIGGER IF NOT EXISTS {MESSAGES_CONTENT_CHANGE_TRIGGERS[1]}
+AFTER INSERT ON messages
+WHEN new.id <= COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)
+BEGIN
+    INSERT INTO messages_content_changes (message_id) VALUES (new.id);
+    DELETE FROM messages_content_changes
+    WHERE seq <= (SELECT max(seq) FROM messages_content_changes) - {MESSAGES_CONTENT_CHANGE_ROWS};
+END;
+"""
+
 # Optional access paths, never required by INDEXED BY. Each missing index scans
 # all messages under SQLite's only writer: build on an empty store or during
 # exclusive maintenance, not when a rolling successor opens a populated store.

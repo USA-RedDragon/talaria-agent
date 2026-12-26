@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import threading
+import weakref
 from pathlib import Path
 
+from persistence.sqlite._schema_ddl import MESSAGES_CONTENT_CHANGE_TRIGGERS
 from persistence.sqlite._state.keys import prefix_range
 from session_rules.media import hosted_document_references
 
@@ -51,30 +55,147 @@ def _history_mentions(conn, references, after_id=0):
     # Matched by the content-addressed tail ``<sha256>/<name>`` with either separator, so every
     # spelling a note can carry (the host path, a sandbox backend's ``to_agent_visible_cache_path``)
     # counts as a mention.
-    needles = {}
-    for reference in references:
-        raw = reference['path']
-        for tail in (reference['sha256'] + sep + Path(raw).name for sep in ('/', '\\')):
-            needles[tail] = needles[json.dumps(tail)[1:-1]] = raw
     prefixes = sorted({reference['sha256'] for reference in references})
     # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
     # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
     query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
              'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+    return _mentions_in(conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))), references)
+
+
+def _mentions_in(rows, references):
+    needles = {}
+    for reference in references:
+        raw = reference['path']
+        for tail in (reference['sha256'] + sep + Path(raw).name for sep in ('/', '\\')):
+            needles[tail] = needles[json.dumps(tail)[1:-1]] = raw
     mentioned = set()
-    for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
+    for (content,) in rows:
+        if content is None:
+            continue
         text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
         mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
 
 
+_MAX_POSTINGS = 250_000
+_DIGEST = re.compile(r'[0-9A-Fa-f]{64}')
+_HEX_RUN = re.compile(r'[0-9A-Fa-f]{64,}')
+
+
+class _MentionIndex:
+    """Digest -> ids of the rows whose content names it right before a ``/`` or ``\\`` (every needle of
+    ``_history_mentions`` does), for one store file. Covers every row up to ``last_id`` and every content change
+    logged up to ``change_seq``; postings of rows since rewritten or deleted stay, as each candidate is tested again."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset(None)
+
+    def reset(self, key):
+        self.key, self.postings, self.size, self.full = key, {}, 0, False
+        self.last_id = self.change_seq = 0
+        self.change_mark = None
+
+    def add(self, rows):
+        for row_id, content in rows:
+            if content is None or self.full:
+                continue
+            text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
+            for match in _HEX_RUN.finditer(text):
+                if text[match.end():match.end() + 1] not in ('/', '\\'):
+                    continue
+                ids = self.postings.setdefault(match.group()[-64:], set())
+                if row_id not in ids:
+                    ids.add(row_id)
+                    self.size += 1
+            if self.size > _MAX_POSTINGS:
+                self.postings, self.full = {}, True
+
+
+_indexes = weakref.WeakKeyDictionary()
+_indexes_lock = threading.Lock()
+
+
+def _index_for(holder):
+    with _indexes_lock:
+        index = _indexes.get(holder)
+        if index is None:
+            index = _indexes[holder] = _MentionIndex()
+        return index
+
+
+def _change_log_state(conn):
+    """``(key, high, low)`` of the store's content change log, None when a trigger or the AUTOINCREMENT ids
+    it relies on is missing. Any trigger drop or table rebuild moves the schema cookie in the key."""
+    try:
+        triggers, autoincrement, instance, high, low = conn.execute(
+            "SELECT (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (?,?)),"
+            " (SELECT instr(upper(sql), 'AUTOINCREMENT') FROM sqlite_master WHERE type='table' AND name='messages'),"
+            " (SELECT value FROM state_meta WHERE key='store_instance_id'),"
+            " (SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name='messages_content_changes'),"
+            " (SELECT min(seq) FROM messages_content_changes)", MESSAGES_CONTENT_CHANGE_TRIGGERS).fetchone()
+        schema = conn.execute('PRAGMA schema_version').fetchone()[0]
+    except sqlite3.OperationalError:
+        return None
+    if triggers != len(MESSAGES_CONTENT_CHANGE_TRIGGERS) or not autoincrement:
+        return None
+    return (schema, instance), high, low
+
+
+def _change_mark(conn, seq):
+    row = conn.execute('SELECT message_id FROM messages_content_changes WHERE seq=?', (seq,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _indexed_mentions(index, conn, references, last_id):
+    """``_history_mentions`` on the caller's snapshot, reading only the rows the index names; None when the index
+    cannot answer exactly. The caller holds ``index.lock`` from before its snapshot began, so snapshots reach the
+    index in commit order."""
+    if not all(_DIGEST.fullmatch(str(reference['sha256'])) for reference in references):
+        return None
+    state = _change_log_state(conn)
+    if state is None:
+        return None
+    key, high, low = state
+    if (index.key == key and high >= index.change_seq
+            and (low is not None and low <= index.change_seq + 1 or high == index.change_seq)
+            and (index.change_seq == 0 or _change_mark(conn, index.change_seq) == index.change_mark)):
+        if high > index.change_seq:
+            index.add(conn.execute('SELECT id, content FROM messages WHERE id IN (SELECT message_id FROM '
+                                   'messages_content_changes WHERE seq>? AND seq<=?) AND id<=?',
+                                   (index.change_seq, high, index.last_id)))
+    else:
+        index.reset(key)
+    index.change_seq, index.change_mark = high, _change_mark(conn, high)
+    if last_id > index.last_id:
+        index.add(conn.execute('SELECT id, content FROM messages WHERE id>? AND id<=?', (index.last_id, last_id)))
+        index.last_id = last_id
+    if index.full:
+        return None
+    candidates = sorted({row_id for reference in references for row_id in index.postings.get(reference['sha256'], ())})
+    if not candidates:
+        return set()
+    return _mentions_in(conn.execute('SELECT content FROM messages WHERE id IN (SELECT value FROM json_each(?))',
+                                     (json.dumps(candidates),)), references)
+
+
 def history_mentions(holder, references):
-    """``(watermark, mentioned)``: the highest ``messages.id`` and the mentioned paths, from one read snapshot."""
-    with holder._read_ctx() as conn:
+    """``(watermark, mentioned)``: the highest ``messages.id`` and the mentioned paths, from one read snapshot.
+    The holder's digest index answers when the store's content change log keeps it exact; otherwise every row is
+    scanned."""
+    index = _index_for(holder)
+    with holder._read_ctx() as conn, index.lock:
         conn.execute('BEGIN')  # one snapshot: the id watermark and the scan agree
         try:
             last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
-            seen = _history_mentions(conn, references)
+            try:
+                seen = _indexed_mentions(index, conn, references, last_id)
+            except BaseException:
+                index.reset(None)
+                raise
+            if seen is None:
+                seen = _history_mentions(conn, references)
         finally:
             if conn.in_transaction:
                 conn.execute('ROLLBACK')

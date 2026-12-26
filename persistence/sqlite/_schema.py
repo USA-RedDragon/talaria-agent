@@ -34,7 +34,7 @@ from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
     DELEGATION_RESULT_ELIGIBLE_SQL, DELEGATION_RESULT_INSERT_SQL, DELEGATION_RESULT_TRIGGERS_SQL,
-    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, TRANSCRIPT_INDEX_SQL, TRANSCRIPT_INDEXES,
+    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, MESSAGES_CONTENT_CHANGES_SQL, TRANSCRIPT_INDEX_SQL, TRANSCRIPT_INDEXES,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
     _ephemeral_child_sql, _sql_json_extract, base_index_recognised, base_source_view_is_stale,
@@ -1164,6 +1164,7 @@ def _init_schema(holder: StoreHolder):
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
+    _execute_ddl_skipping_settled_triggers(cursor, MESSAGES_CONTENT_CHANGES_SQL)
     _ensure_empty_transcript_indexes(cursor)
 
     # Heal NULL ``active`` rows on every startup: older reconciler builds added ``active``
