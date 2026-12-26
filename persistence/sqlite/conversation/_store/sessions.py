@@ -709,6 +709,12 @@ def backfill_repo_roots(holder: StoreHolder, cwd_to_root: dict[str, str]) -> Non
         )
 
 
+_URGENT_PROVENANCES = frozenset({
+    ActivityProvenance.AGENT_COMPRESSION_TIMEOUT.value, ActivityProvenance.AGENT_COMPRESSION_COOLDOWN.value,
+    ActivityProvenance.AGENT_COMPRESSION_TURNHOLD.value,
+})
+
+
 def touch_session_activity(
     holder: StoreHolder, session_id: str, ts: Optional[float] = None, *, description: Optional[str] = None,
     provenance: Optional[ActivityProvenance] = None,
@@ -719,18 +725,23 @@ def touch_session_activity(
     Called (rate-limited) from ``AIAgent._touch_activity`` so gateway/CLI surfaces and stall consumers
     observe API/tool/compaction activity even when no new message row has been written yet (#72016 /
     #72039).
+    The stamp is recorded in memory and written by the holder's activity writer (latest stamp per session,
+    one batched transaction per flush interval), so the caller never waits on the writer mutex. A
+    terminal compression stamp is flushed at once instead of after the interval. Exact session reads
+    overlay a pending stamp; a closed holder writes synchronously.
     """
     if not session_id:
         return
     when = float(ts if ts is not None else time.time())
+    stamp = (when, bound_activity_description(description), normalize_activity_provenance(provenance).value)
+    stamps = getattr(holder, "_activity_stamps", None)
+    if stamps is not None and stamps.record(session_id, stamp, urgent=stamp[2] in _URGENT_PROVENANCES):
+        return
     holder._write_sql(
         "UPDATE sessions SET last_activity_at = ?, "
         "last_activity_description = ?, last_activity_provenance = ? "
         "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
-        (
-            when, bound_activity_description(description),
-            normalize_activity_provenance(provenance).value, session_id, when,
-        ),
+        (*stamp, session_id, when),
         patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
     )
 
@@ -748,6 +759,9 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str, *, throu
     """
     if not session_id:
         return
+    stamps = getattr(holder, "_activity_stamps", None)
+    if stamps is not None:
+        stamps.clear_labels(session_id, through, holder._ACTIVITY_WRITE_PATIENCE_S)
     try:
         row = holder._read_one(
             "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
@@ -915,6 +929,14 @@ def session_yolo_enabled(session_meta: Optional[dict[str, Any]]) -> bool:
     return bool(_parse_model_config((session_meta or {}).get("model_config")).get("yolo_mode"))
 
 
+def _with_pending_activity(holder: StoreHolder, row: dict[str, Any]) -> dict[str, Any]:
+    stamps = getattr(holder, "_activity_stamps", None)
+    pending = stamps.pending(row["id"]) if stamps is not None else None
+    if pending is not None and (row.get("last_activity_at") is None or pending[0] > row["last_activity_at"]):
+        row["last_activity_at"], row["last_activity_description"], row["last_activity_provenance"] = pending
+    return row
+
+
 def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
                 fresh_usage: bool = False) -> Optional[dict[str, Any]]:
     """Get a session by ID (drains queued token deltas first so cost readers see exact totals).
@@ -925,7 +947,7 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
             holder.flush_for_read(session_id)
         row = holder._read_one(
             f"SELECT s.* FROM sessions s WHERE s.id = ? AND {not_trashed_sql('s')}", (session_id,))
-        return _session_row_dict(row) if row else None
+        return _with_pending_activity(holder, _session_row_dict(row)) if row else None
     holder.flush_for_read(session_id)
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
@@ -934,7 +956,7 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
         f"LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ? AND {not_trashed_sql('s')}",
         (session_id,),
     )
-    return _session_row_dict(row) if row else None
+    return _with_pending_activity(holder, _session_row_dict(row)) if row else None
 
 
 def get_compact_sessions(holder: StoreHolder, session_ids: Sequence[str], *,
@@ -948,7 +970,7 @@ def get_compact_sessions(holder: StoreHolder, session_ids: Sequence[str], *,
     rows = holder._read_all(
         f"SELECT s.* FROM sessions s WHERE (s.id IN (SELECT value FROM json_each(?)){parents}) AND {not_trashed_sql('s')}",
         (ids, ids) if with_parents else (ids,))
-    return [_session_row_dict(row) for row in rows]
+    return [_with_pending_activity(holder, _session_row_dict(row)) for row in rows]
 
 
 def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:

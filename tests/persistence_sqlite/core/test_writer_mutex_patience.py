@@ -4,7 +4,7 @@ A write that cannot take ``StoreHolder._lock`` within its patience is refused be
 :class:`WriterMutexTimeout`, which callers already treat as lock contention (retry or defer, never
 damage). The cases pin it end to end:
 
-* best-effort activity and lease-shaped writes give up inside their patience while the mutex is held;
+* lease-shaped writes give up inside their patience while the mutex is held; activity stamps never wait;
 * the refusal is classified as in-process contention, not a foreign SQLite writer;
 * the refusal names the in-process holder (thread, call site, held-for) without SQL or values;
 * queued token accounting that hits the refusal keeps the delta and applies it once the mutex frees.
@@ -85,6 +85,9 @@ def test_write_patience_bounds_local_mutex_wait(db, operation):
         worker.join(5)
     assert not worker.is_alive(), "test writer did not settle after releasing the mutex"
     assert completed_while_mutex_held, "observation/lease write ignored its patience while the Python mutex stayed held"
+    if operation == "activity":
+        assert not errors, "a coalesced activity stamp must not refuse the caller"
+        return
     assert len(errors) == 1 and isinstance(errors[0], sqlite3.OperationalError)
     assert "locked" in str(errors[0]).lower()
 

@@ -48,6 +48,7 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
+from persistence.sqlite._state.activity import ActivityStamps
 from persistence.sqlite._state.write import WriterMutexTimeout, track_writer_db, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
@@ -267,6 +268,8 @@ class StoreHolder:
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
     # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
     _TOKEN_WRITER_IDLE_SECONDS = 30.0
+    # Activity stamps coalesce in memory: at most one batched write per interval, off the caller's thread.
+    _ACTIVITY_FLUSH_INTERVAL_S, _ACTIVITY_FLUSH_PATIENCE_S = 2.0, 2.0
     # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
     _reopen_notice = False
     # Set by the registry's ``close_all`` (gateway shutdown) on every holder it closes.
@@ -375,6 +378,7 @@ class StoreHolder:
         self._token_issued = self._token_done = 0
         self._token_tail: dict[str, int] = {}
         self._token_atexit_hook: Optional[Callable[[], None]] = None
+        self._activity_stamps = ActivityStamps(self)
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
         # registry (not individual callers) controls the connection lifecycle (#90837).
@@ -678,6 +682,7 @@ class StoreHolder:
         if pinned is not None:
             yield pinned
             return
+        self._activity_stamps.flush_own()
         self._log_reopen_notice("read")
         conn = self._checkout_read_conn()
         if conn is None and not pooled_only:
@@ -1413,6 +1418,7 @@ class StoreHolder:
             from persistence.sqlite._registry import release
             release(self)
             return
+        self._activity_stamps.close()
         self._stop_token_writer()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:

@@ -76,12 +76,12 @@ def test_owned_child_close_settles_contended_activity(store, db, child, blocked)
             with db._delegated_writer:
                 child._touch_activity('starting turn')
             child._reset_activity_labels_after_turn()
-            assert store.sessions.get('child').last_activity_at is None
+            assert store.sessions.get('child').last_activity_at == child._last_activity_ts
         else:
             child._touch_activity('starting turn')
             with db._delegated_writer:
                 child._reset_activity_labels_after_turn()
-            assert store.sessions.get('child').last_activity_description == 'starting turn'
+            assert store.sessions.get('child').last_activity_description == ''
         before = db._write_count
         AIAgent._finalize_owned_session_row(child)
         assert db._write_count == before + 1
