@@ -1129,6 +1129,7 @@ tests/tools/test_finite_delegation_outcomes.py
 tests/tools/test_hub_stop_notice.py
 tests/tools/test_human_input_hooks.py
 tests/tools/test_interrupted_command_cwd.py
+tests/tools/test_leftovers_bulk_plan.py
 tests/tools/test_leftovers_manage.py
 tests/tools/test_leftovers_more_patterns.py
 tests/tools/test_login_grant_post_hosts.py

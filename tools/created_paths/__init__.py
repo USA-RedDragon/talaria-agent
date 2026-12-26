@@ -1952,7 +1952,9 @@ done
 
 
 def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, home: str) -> tuple[list[str], set[str]]:
-    eligible = {root for root in wanted if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root)}
+    table = _mount_table()
+    eligible = {root for root in wanted
+                if home and not _within(home, root) and _valid_path(root) and not is_pseudo_path(root, table)}
     bulk = set()
     for e in _all_entries(data):
         path = e.get("path")
@@ -1965,7 +1967,7 @@ def _bulk_plan(wanted: list[str], index: dict[str, dict], data: dict, me: str, h
             bulk.update(ancestors)
             bulk.add(path)
         else:
-            bulk.update(ancestors.intersection(index))
+            bulk.update(p for p in ancestors if p in index)
     return [p for p in wanted if p not in bulk] + sorted(bulk, key=lambda p: (-p.count("/"), p)), bulk
 
 
