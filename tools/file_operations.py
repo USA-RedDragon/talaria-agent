@@ -213,6 +213,28 @@ def _refuse_introduced_json_constant(path: str, content: str,
         "string instead and retry."))
 
 
+_WRITE_HASH_SENTINEL = "__HERMES_WRITTEN_SHA256__"
+_WRITE_HASH = re.compile(re.escape(_WRITE_HASH_SENTINEL) + r"([0-9a-f]{64})?\n")
+
+
+_WRITE_TOP_SENTINEL = "__HERMES_WRITE_NEW_TOP__"
+_WRITE_TOP = re.compile(re.escape(_WRITE_TOP_SENTINEL) + r"([^\n]*)\n")
+
+
+def _carried_new_top(reply: str) -> Optional[str]:
+    """The top-most folder (or the file itself) an atomic write found missing before it wrote: None when the
+    reply carries no such line, "" when the target already existed."""
+    found = _WRITE_TOP.findall(reply or "")
+    return found[-1] if found else None
+
+
+def _carried_write_hash(reply: str) -> Optional[str]:
+    """The sha256 an atomic write reported for the file it wrote: None when the reply carries no hash line,
+    "" when sha256sum could not take it."""
+    found = _WRITE_HASH.findall(reply or "")
+    return found[-1] if found else None
+
+
 class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     """File operations over any terminal backend exposing ``execute(command, cwd)``
     returning ``{"output": str, "returncode": int}``.
@@ -626,7 +648,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             # (pre-fix behavior) if an exotic chmod rejects it. - `trap ... EXIT` guarantees the temp is
             # removed on every error path (cat failure, mv failure, signal) but NOT after a successful mv
             # (the temp no longer exists by then). - we `cat >` the temp, then `mv -f` it over the target.
-            f"d={q_parent}; t={q_path}; "
+            f"d={q_parent}; t={q_path}; __hermes_top=; "
+            'if [ ! -e "$t" ] && [ ! -L "$t" ]; then __hermes_top=$t; '
+            'while __hermes_up=$(dirname -- "$__hermes_top"); [ "$__hermes_up" != "$__hermes_top" ] '
+            '&& [ ! -e "$__hermes_up" ]; do __hermes_top=$__hermes_up; done; fi; '
             'if [ -L "$t" ]; then '
             'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
             '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
@@ -646,7 +671,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             # write-masking umask can't EACCES the stream; quoted "=rw" so zsh doesn't =word-expand it.
             'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
             'mv -f "$tmp" "$t"; '
-            "trap - EXIT")
+            "trap - EXIT"
+            "; __hermes_wh=$(sha256sum \"$t\" 2>/dev/null) || true; "
+            f"printf '\\n%s%s\\n%s%s\\n' {_WRITE_HASH_SENTINEL} \"${{__hermes_wh%% *}}\" "
+            f"{_WRITE_TOP_SENTINEL} \"$__hermes_top\"")
         return self._exec(script, stdin_data=content)
 
     def _file_has_bom(self, path: str, pre_content: Optional[str] = None) -> bool:
@@ -1506,12 +1534,19 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             ending = _detect_line_ending(head.stdout) if head.exit_code == 0 and head.stdout else None
         return self._file_has_bom(path, pre_content), pre_content, ending
 
-    def _verify_written_hash(self, path: str, content_bytes: bytes) -> tuple[Optional[bool], Optional[WriteResult]]:
+    def _verify_written_hash(self, path: str, content_bytes: bytes, reply: str = "",
+                             ) -> tuple[Optional[bool], Optional[WriteResult]]:
         """Compare the on-disk sha256 to the intended bytes: ``(verified, error)``.
         The explicit flag saves the model a confirming re-read; a mismatch is a hard
-        error. ``verified`` is None when the hash could not be taken."""
+        error. ``verified`` is None when the hash could not be taken. ``reply`` is the
+        atomic write's output: the hash it carries spares a separate ``sha256sum``."""
         try:
             disk_sha = _native_io.sha256_of(self._native_path(path)) if self._native_read_enabled() else None
+            carried = _carried_write_hash(reply) if not disk_sha else None
+            if carried is not None:
+                disk_sha = carried or None
+                if not disk_sha:
+                    return None, None
             hash_result = None if disk_sha else self._exec(f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null")
             if hash_result is not None and hash_result.exit_code == 0 and hash_result.stdout.strip():
                 disk_sha = hash_result.stdout.strip().split()[0]
@@ -1528,6 +1563,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return None, None
 
     def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+        return self._write_file(path, content, pre_content)
+
+    def reports_new_top(self) -> bool:
+        """Whether :meth:`write_file` reports what it created (``WriteResult._new_top``): the shell write does,
+        from the same shell that writes; the in-process write does not."""
+        return not self._native_read_enabled()
+
+    def _write_file(self, path: str, content: str, pre_content: Optional[str] = None,
+                    probed: Optional[tuple[bool, Optional[str], Optional[str]]] = None) -> WriteResult:
         """Write content atomically, creating parent directories as needed.
 
         Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
@@ -1555,7 +1599,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # Pre-content is read only for extensions in the UNION of in-process lint and
         # LSP coverage (keeps the hot path fast for binaries).
         want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)
-        has_bom, pre_content, original_ending = self._probe_write_target(path, pre_content, want_pre)
+        has_bom, pre_content, original_ending = probed or self._probe_write_target(path, pre_content, want_pre)
         if ext == ".json":
             refused = _refuse_introduced_json_constant(path, content, pre_content)
             if refused is not None:
@@ -1576,7 +1620,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         write_result = self._atomic_write(path, content)
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")
-        content_verified, verify_error = self._verify_written_hash(path, content_bytes)
+        content_verified, verify_error = self._verify_written_hash(path, content_bytes, write_result.stdout or "")
         if verify_error is not None:
             return verify_error
 
@@ -1590,6 +1634,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return WriteResult(
             bytes_written=len(content_bytes), dirs_created=dirs_created, verified=content_verified,
             _content_sha256=hashlib.sha256(content_bytes).hexdigest(),
+            _written=content_bytes if content_verified else None,
+            _new_top=_carried_new_top(write_result.stdout or ""),
             lint=lint_result.to_dict() if lint_result else None, lsp_diagnostics=lsp_diagnostics)
 
     # --- PATCH (replace mode) -----------------------------------------------
@@ -1615,13 +1661,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             pass
         return PatchResult(error=err_msg)
 
-    def _verify_patch_persisted(self, path: str, new_content: str) -> Optional[PatchResult]:
+    def _verify_patch_persisted(self, path: str, new_content: str,
+                                written: Optional[bytes] = None) -> Optional[PatchResult]:
         """Re-read ``path`` and confirm the intended bytes landed; error result or None.
         Catches silent persistence failures (FS oddities, races, truncated pipe).
         Line endings are normalized first (Windows text-mode ``open()`` writes LF as
         CRLF) and the re-read's BOM stripped (``new_content`` is the BOM-less
-        string we matched against)."""
-        data, _failed = self._read_exact_bytes(path)
+        string we matched against). ``written`` is the bytes whose sha256 the write
+        already matched on disk: they stand in for the re-read."""
+        data, _failed = (written, None) if written is not None else self._read_exact_bytes(path)
         if data is None:
             return PatchResult(error=f"Post-write verification failed: could not re-read {path}")
         bomless, _ = _strip_bom(data.decode("utf-8", "surrogateescape"))
@@ -1665,10 +1713,13 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         file_ending = _detect_line_ending(content)
         if file_ending:
             new_content = _normalize_line_endings(new_content, file_ending)
-        write_result = self.write_file(path, new_content, pre_content=raw_content)
+        # The exact bytes just read answer the write probe (BOM and line ending) without another read.
+        probed = (data.startswith(_UTF8_BOM.encode("utf-8")), raw_content,
+                  _detect_line_ending(raw_content) if raw_content else None)
+        write_result = self._write_file(path, new_content, pre_content=raw_content, probed=probed)
         if write_result.error:
             return PatchResult(error=f"Failed to write changes: {write_result.error}")
-        verify_error = self._verify_patch_persisted(path, new_content)
+        verify_error = self._verify_patch_persisted(path, new_content, write_result._written)
         if verify_error is not None:
             return verify_error
         # write_file already ran the lint delta on these bytes (pre = the raw read).

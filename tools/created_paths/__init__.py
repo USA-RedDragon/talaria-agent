@@ -2750,6 +2750,13 @@ def before_write(file_ops: Any, paths: list[str]) -> dict[str, str]:
         return {}
 
 
+def reported_tops(path: str, top: Optional[str]) -> dict[str, str]:
+    """``before_write``'s answer for ``path`` from what the write itself found missing before it wrote."""
+    if current_agent() is None or not top or not _valid_path(path):
+        return {}
+    return {path: top}
+
+
 def after_write(tool: str, tops: dict[str, str], sizes: Optional[dict[str, int]] = None) -> None:
     agent = current_agent()
     if agent is None or not tops:

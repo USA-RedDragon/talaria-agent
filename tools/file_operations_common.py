@@ -52,6 +52,11 @@ class WriteResult:
     # backend couldn't verify (no sha256sum). A mismatch is a hard error, never a flag.
     verified: Optional[bool] = None
     _content_sha256: Optional[str] = None
+    # The bytes whose sha256 matched the file on disk (only when ``verified``).
+    _written: Optional[bytes] = field(default=None, repr=False)
+    # What the write found missing before it wrote (the file or its top-most new folder); "" when the
+    # target existed, None when the backend did not say.
+    _new_top: Optional[str] = None
     lint: Optional[dict[str, Any]] = None
     # LSP semantic diagnostics, kept separate from ``lint`` (syntax) so the model
     # reads the two as independent signals. None when LSP is off/inapplicable.

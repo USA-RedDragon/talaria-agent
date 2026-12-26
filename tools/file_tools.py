@@ -955,9 +955,12 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
             file_ops = _get_file_ops(task_id)
-            new_tops = created_paths.before_write(file_ops, [_resolved or path])
+            reported = getattr(file_ops, "reports_new_top", lambda: False)()
+            new_tops = {} if reported else created_paths.before_write(file_ops, [_resolved or path])
             result = file_ops.write_file(_resolved or path, content)
             result_dict = result.to_dict()
+            if reported:
+                new_tops = created_paths.reported_tops(_resolved or path, getattr(result, "_new_top", None))
             if not result_dict.get("error"):
                 created_paths.after_write("write_file", new_tops, {_resolved or path: result_dict.get("bytes_written")})
             if warnings:
