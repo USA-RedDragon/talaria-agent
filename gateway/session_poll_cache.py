@@ -47,19 +47,54 @@ def _decode(encoded, clean):
     return result
 
 
+def _json_weight(value):
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(sys.getsizeof(key) + _json_weight(child) for key, child in value.items())
+    if isinstance(value, (list, tuple)):
+        return size + sum(_json_weight(child) for child in value)
+    return size
+
+
+def uses_live_redaction(row):
+    """These fields depend on display settings and exact-value redaction registries, not just the transcript."""
+    return isinstance(row, dict) and ('reasoning' in row or 'reasoning_content' in row or 'codex_message_items' in row)
+
+
 class TranscriptCache:
-    """Transcript pages per stored session, each session's under the token of what its read depends on
-    (``messages.transcript_token`` of its lineage) and the store generation sampled before it. A page is served
-    while the generation is unchanged, or while the session's token holds after other sessions wrote."""
+    """Transcript pages and normalized rotated lineages, scoped to a caller and their read policy."""
 
     SESSIONS = 512
     PAGES = 16
     BYTES = 64 * 1024 * 1024
+    LINEAGE_BYTES = 24 * 1024 * 1024
+    LINEAGE_ROWS = 4000
 
     def __init__(self):
         self.lock = threading.Lock()
         self.sessions = OrderedDict()
         self.size = 0
+        self.lineages = OrderedDict()
+        self.lineage_size = 0
+
+    def lineage(self, session_id, proof, load, valid):
+        with self.lock:
+            entry = self.lineages.get(session_id)
+            if entry is not None and entry[0] == proof:
+                self.lineages.move_to_end(session_id)
+                return entry[1]
+        rows = load()
+        if len(rows[0]) <= self.LINEAGE_ROWS and valid():
+            size = _json_weight(rows)
+            if size <= self.LINEAGE_BYTES:
+                with self.lock:
+                    if old := self.lineages.pop(session_id, None):
+                        self.lineage_size -= old[2]
+                    self.lineages[session_id] = proof, rows, size
+                    self.lineage_size += size
+                    while self.lineage_size > self.LINEAGE_BYTES:
+                        self.lineage_size -= self.lineages.popitem(last=False)[1][2]
+        return rows
 
     def _drop(self, session_id):
         entry = self.sessions.pop(session_id, None)
@@ -73,19 +108,22 @@ class TranscriptCache:
                 return None
             if entry['generation'] == generation:
                 self.sessions.move_to_end(session_id)
-                return _decode(*entry['pages'][key][:2])
-            lineage, token = entry['lineage'], entry['token']
-        current = token_of(lineage)
+                page = entry['pages'][key]
+            else:
+                page = None
+        if page is not None:
+            return _decode(*page[:2])
+        current = token_of(entry['lineage'])
         with self.lock:
-            entry = self.sessions.get(session_id)
-            if entry is None or entry['token'] != token or key not in entry['pages']:
+            if self.sessions.get(session_id) is not entry or key not in entry['pages']:
                 return None
-            if current is None or current != token:
+            if current is None or current != entry['token']:
                 self._drop(session_id)
                 return None
             entry['generation'] = generation
             self.sessions.move_to_end(session_id)
-            return _decode(*entry['pages'][key][:2])
+            page = entry['pages'][key]
+        return _decode(*page[:2])
 
     def put(self, session_id, key, policy, generation, lineage, token, result):
         encoded, clean, size = _encode(result, True)

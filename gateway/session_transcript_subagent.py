@@ -29,9 +29,17 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
     # Cold adoption belongs to session.resume, never a child poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
+    from gateway.session_stored_reads import transcript_scope
+
     authorize(connection, ref, params, 'session:read')
-    return await asyncio.to_thread(_read, authority, authority.sessions[ref.session_id], ref, binding, held,
-                                   limit, inline_images, tool_details, params.get('cursor'))
+    live = authority.sessions[ref.session_id]
+    scope = transcript_scope(connection)
+    result = await asyncio.to_thread(_read, authority, live, ref, binding, held, limit, inline_images,
+                                     tool_details, params.get('cursor'), scope)
+    if authority.sessions.get(ref.session_id) is not live:
+        raise AuthorityRefusal('not_found')
+    authorize(connection, ref, params, 'session:read')
+    return result
 
 
 class _Recording:
@@ -75,14 +83,14 @@ def _panes_for(authority):
     return getattr(authority, '_subagent_panes', None) or authority.__dict__.setdefault('_subagent_panes', _Panes())
 
 
-def _roster(authority, live, ref, target, lineage):
-    from gateway.session_ancillary import _owner_objects, _require_current_route, locked_projection
+def _record(authority, live, ref, target, lineage, subagent_id):
+    from gateway.session_ancillary import _require_current_route, locked_projection, subagent_record
 
-    def roster():
+    def resolve():
         _require_current_route(authority, ref, target)
-        return _owner_objects(authority, ref, include_fallback_evicted=True, target=target, lineage=lineage)[1]
+        return subagent_record(authority, ref, target, lineage, subagent_id)
 
-    return locked_projection(authority, live, ref, roster)
+    return locked_projection(authority, live, ref, resolve)
 
 
 def _resolve(authority, live, ref, subagent_id, store):
@@ -107,7 +115,7 @@ def _child_reads(store, child, stored_child_brief):
     return tuple(str(sid) for sid in store.lineage.delegated_child_lineage_ids(child)), stored_child_brief(store, child)
 
 
-def _pane(authority, live, ref, subagent_id):
+def _pane(authority, live, ref, subagent_id, scope, generation):
     """``(child session id or None, running, live record or None, child lineage, stored brief)``. The stored half is
     kept per pane under ``lineage.subagent_pane_token`` of every row it read; the live roster is read each poll, in
     a worker thread under the session's event lock like ``subagent.list``."""
@@ -116,9 +124,8 @@ def _pane(authority, live, ref, subagent_id):
 
     store = authority_persistence(authority)
     panes = _panes_for(authority)
-    key = (ref.session_id, subagent_id, live.route, live.source and live.source.platform)
+    key = (scope, ref.session_id, subagent_id, live.route, live.source and live.source.platform)
     pane = panes.get(key)
-    generation = store.sessions.read_generation()
 
     def token_of(read):
         return store.lineage.subagent_pane_token(SessionId(ref.session_id), [SessionId(s) for s in read])
@@ -128,17 +135,13 @@ def _pane(authority, live, ref, subagent_id):
             pane = {**pane, 'generation': generation}
         else:
             pane = None
+    keep = True
     if pane is None:
         pane = _resolve(authority, live, ref, subagent_id, store)
         pane['token'] = token_of(pane['read'])
-        if store.sessions.read_generation() != generation:
-            again = _resolve(authority, live, ref, subagent_id, store)
-            if again != {k: v for k, v in pane.items() if k != 'token'}:
-                again['token'] = object()
-                pane = again
         pane['generation'] = generation
-    records = _roster(authority, live, ref, pane['target'], pane['lineage'])
-    record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
+        keep = store.sessions.read_generation() == generation
+    record = _record(authority, live, ref, pane['target'], pane['lineage'], subagent_id)
     child = getattr(record.get('agent'), 'session_id', None) if record else None
     running = isinstance(child, str) and bool(child)
     if not running:
@@ -146,8 +149,11 @@ def _pane(authority, live, ref, subagent_id):
     if child is not None and child not in pane['children']:
         reads = _child_reads(store, child, stored_child_brief)
         pane = {**pane, 'children': {**pane['children'], child: reads}, 'read': pane['read'] | set(reads[0])}
-        pane['token'], pane['generation'] = token_of(pane['read']), object()
-    panes.put(key, pane)
+        pane['token'] = token_of(pane['read'])
+        pane['generation'] = generation
+        keep = keep and store.sessions.read_generation() == generation
+    if keep:
+        panes.put(key, pane)
     if child is None:
         return None, record is not None, record, (), (None, None)
     lineage, brief = pane['children'][child]
@@ -163,42 +169,63 @@ def _brief(stored, record):
     return goal, context
 
 
-def _read(authority, live, ref, binding, held, limit, inline_images, tool_details=0, cursor=None):
-    from gateway.session_authorities import owner_scope
+def _pane_view(pane):
+    child, running, record, lineage, stored = pane
+    return child, running, lineage, _brief(stored, record)
+
+
+def _read(authority, live, ref, binding, held, limit, inline_images, tool_details, cursor, scope):
+    store = authority_persistence(authority)
+    subagent_id = binding[1]
+    generation = store.sessions.read_generation()
+    pane = _pane_view(_pane(authority, live, ref, subagent_id, scope, generation))
+    for _ in range(3):
+        result = _read_child_page(authority, store, generation, ref, binding, held, limit,
+                                  inline_images, tool_details, cursor, scope, pane)
+        observed = store.sessions.read_generation()
+        if observed == generation:
+            return result
+        current = _pane_view(_pane(authority, live, ref, subagent_id, scope, observed))
+        if current == pane:
+            return result
+        generation, pane = observed, current
+    raise AuthorityRefusal('storage_unavailable', detail='the child transcript lineage kept changing')
+
+
+def _read_child_page(authority, store, generation, ref, binding, held, limit, inline_images, tool_details, cursor,
+                     scope, pane):
     from gateway.session_poll_cache import transcript_cache_for
     from gateway.session_stored_reads import page_policy, read_transcript
 
+    child, running, lineage, (goal, context) = pane
     subagent_id = binding[1]
-    with owner_scope(authority):  # every store read goes through the owning authority's own store
-        child, running, record, lineage, stored = _pane(authority, live, ref, subagent_id)
-        if child is None:
-            return unavailable(ref.session_id, subagent_id, running)
-        store = authority_persistence(authority)
-        cache = transcript_cache_for(authority)
-        policy = page_policy((ref.session_id, running, (record or {}).get('goal'), (record or {}).get('context'), stored))
-        key = ('subagent', binding, cursor, limit, inline_images, tool_details)
-        generation = store.sessions.read_generation()
-        lineage = tuple(SessionId(sid) for sid in lineage)
-        sampled = []
+    if child is None:
+        return unavailable(ref.session_id, subagent_id, running)
+    lineage = tuple(SessionId(sid) for sid in lineage)
+    cache = transcript_cache_for(authority)
+    policy = page_policy((ref.session_id, lineage, running, goal, context))
+    cache_id = (child, scope)
+    key = ('subagent', binding, cursor, limit, inline_images, tool_details)
+    sampled = []
 
-        def token_of(kept):
-            sampled.append((tuple(kept), store.messages.transcript_token(kept)))
-            return sampled[-1][1]
+    def token_of(kept):
+        sampled.append((tuple(kept), store.messages.transcript_token(kept)))
+        return sampled[-1][1]
 
-        if (cached := cache.get(child, key, policy, generation, token_of)) is not None:
-            return cached
-        token = next((found for kept, found in sampled if kept == lineage), None) or token_of(lineage)
-        tail = {}
-        page = read_transcript(store, child, lineage, binding, held, limit,
-                               profile_home=authority.profile_id, inline_images=inline_images,
-                               tool_details=tool_details, tail=tail)
-        goal, context = _brief(stored, record)
-        brief = {'subagent_id': subagent_id, 'available': True, 'running': running, 'child_session_id': child,
-                 'goal': goal, 'context': context}
-        result = {'session_id': ref.session_id, **page, **brief}
-        if token is not None and (not page['reset'] or held is None):
-            cache.put(child, key, policy, generation, lineage, token, result)
-            if (end := tail.get('cursor')) and end != cursor:
-                cache.put(child, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
-                          {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})
+    if (cached := cache.get(cache_id, key, policy, generation, token_of)) is not None:
+        return cached
+    token = next((found for kept, found in sampled if kept == lineage), None) or token_of(lineage)
+    tail = {}
+    page = read_transcript(store, child, lineage, binding, held, limit,
+                           profile_home=authority.profile_id, inline_images=inline_images,
+                           tool_details=tool_details, tail=tail, lineage_cache=(cache, cache_id, policy))
+    brief = {'subagent_id': subagent_id, 'available': True, 'running': running, 'child_session_id': child,
+             'goal': goal, 'context': context}
+    result = {'session_id': ref.session_id, **page, **brief}
+    if token is not None and tail.get('proven', True):
+        if not tail.get('live_redaction'):
+            cache.put(cache_id, key, policy, generation, lineage, token, result)
+        if (end := tail.get('cursor')) and end != cursor:
+            cache.put(cache_id, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
+                      {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})
     return result

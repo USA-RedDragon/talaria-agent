@@ -800,6 +800,18 @@ class SQLiteMessageRepository:
         return tuple(PagedMessage(message=ConversationMessage.from_openai_message(message), position=int(durable),
                                   durable_id=MessageId(int(durable))) for message, durable in found)
 
+    def transcript_lineage_suffix(self, session_id: SessionId, lineage_ids: Sequence[SessionId],
+                                  after_id: MessageId) -> Optional[tuple[PagedMessage, ...]]:
+        from ._store.transcript_suffix import transcript_lineage_suffix
+
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            found = transcript_lineage_suffix(holder, session_id, [str(sid) for sid in lineage_ids], int(after_id))
+        if found is None:
+            return None
+        return tuple(PagedMessage(message=ConversationMessage.from_openai_message(message), position=message['_row_id'],
+                                  durable_id=MessageId(message['_row_id'])) for message in found)
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int,
                                 inclusive: bool = False) -> SegmentPage:
         holder = self._store.holder()

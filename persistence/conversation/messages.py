@@ -1252,6 +1252,10 @@ class MessageRepository(Protocol):
         """The display set of the lineage ``lineage_ids`` (root first) for ``session_id``, its tip: the deduped display read across every segment (each logical message once, a message whose newest copy was removed not at all), as a resume shows it, row ids included, the stored rows and the removed rows' identities read as one generation; ``position`` is each message's ``durable_id``."""
         ...
 
+    def transcript_lineage_suffix(self, session_id: SessionId, lineage_ids: Sequence[SessionId], after_id: MessageId) -> Optional[tuple[PagedMessage, ...]]:
+        """An exact short suffix after a whole lineage cursor, or None if the full display set must be read."""
+        ...
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int, inclusive: bool = False) -> SegmentPage:
         """One keyset page of the segment's display index in one read transaction. ``after``: ``(position, durable_id)`` of the cursor's message; the page starts at that message's current slot (its newest shown copy, else the live summary carrier that wraps it, else the row itself while shown), else at ``position`` when it was rewound or deleted, and holds ``count`` slots past it in reading order (newest first when ``latest``), from it when ``inclusive``."""
         ...

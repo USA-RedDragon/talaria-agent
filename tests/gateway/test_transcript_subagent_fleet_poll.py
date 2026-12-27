@@ -69,6 +69,16 @@ def serialized(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _clean_registry, serialized):
+    from gateway import session_ancillary
+
+    checked = []
+    original = session_ancillary._owned_by_lineage
+
+    def counted(*args):
+        checked.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(session_ancillary, '_owned_by_lineage', counted)
     store, client = await _native(tmp_path, monkeypatch, 1)
     db = store.persistence
     try:
@@ -79,6 +89,7 @@ async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _cl
             page = await _poll(client, subagent_id, None)
             assert len(page['rows']) == 30 and page['available'], subagent_id
             cursors[subagent_id] = page['next_cursor']
+        checked.clear()
         per_poll, cpu = {'idle': [], 'active': []}, {'idle': 0.0, 'active': 0.0}
         scans = 0
         create_session(db, 'noise000', source='cli')
@@ -109,6 +120,7 @@ async def test_hub_fleet_poll_reads_only_what_changed(tmp_path, monkeypatch, _cl
               f" idle sql max {max(s for s, _ in per_poll['idle'])}"
               f" active sql max {max(s for s, _ in per_poll['active'])}"
               f" active rows max {max(r for _, r in per_poll['active'])}")
+        assert len(checked) <= polls['active']
         assert scans == 0
         assert max(sql for sql, _ in per_poll['idle']) <= 2
         assert max(sql for sql, _ in per_poll['active']) <= 16
@@ -125,6 +137,53 @@ async def _rows(client, subagent_id):
         if not page['next_cursor'] or not page['rows']:
             return page, rows
         page = await _poll(client, subagent_id, page['next_cursor'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('race_site', ['pane', 'child_reads'])
+async def test_a_pane_never_publishes_a_parent_removed_from_its_child_lineage(tmp_path, monkeypatch, _clean_registry,
+                                                                           race_site):
+    from gateway import session_transcript_subagent as subagent
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_holder import raw_holder
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    try:
+        await rpc(client, 'session.resume')
+        config = {'_subagent_id': 'moving', '_delegate_from': 'chat0000'}
+        create_session(db, 'child-root', source='subagent', parent_session_id='chat0000', model_config=config)
+        append_message(db, 'child-root', 'assistant', 'old lineage')
+        db.lineage.publish_compression_child('child-root', CompressionChild(
+            session_id='child-tip', source='subagent', model_config=(
+                config if race_site == 'pane' else {'_delegate_from': 'chat0000'})),
+            [NewMessage(role='assistant', content='tip only')], require_compression_lease=False)
+        _clean_registry._active_subagents['moving'] = {
+            'subagent_id': 'moving', 'owner_agent_session_id': 'chat0000',
+            'agent': SimpleNamespace(session_id='child-tip', _session_db=db)}
+        method = '_pane' if race_site == 'pane' else '_child_reads'
+        original = getattr(subagent, method)
+        changed = []
+
+        def race(*args):
+            got = original(*args)
+            lineage = got[3] if race_site == 'pane' else got[0]
+            if not changed and 'child-tip' in lineage:
+                assert 'child-root' in lineage
+                raw_holder(db)._execute_write(lambda conn: conn.execute(
+                    "UPDATE sessions SET model_config = NULL WHERE id = 'child-tip'"))
+                changed.append(True)
+            return got
+
+        monkeypatch.setattr(subagent, method, race)
+        for _ in range(2):
+            page = await _poll(client, 'moving', None)
+            assert [row['text'] for row in page['rows']] == ['tip only']
+        assert changed == [True]
+    finally:
+        await client.close()
+        store.close_all_db_handles()
 
 
 @pytest.mark.asyncio

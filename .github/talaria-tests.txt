@@ -587,6 +587,9 @@ tests/gateway/test_session_subagent_transcript.py
 tests/gateway/test_session_subagent_transcript_scope.py
 tests/gateway/test_session_transcript_poll.py
 tests/gateway/test_session_transcript_tool_details.py
+tests/gateway/test_transcript_poll_policy.py
+tests/gateway/test_transcript_poll_scale.py
+tests/gateway/test_transcript_subagent_fleet_poll.py
 tests/gateway/test_session_trash_delete.py
 tests/gateway/test_session_viewer_automation.py
 tests/gateway/test_session_ws_upgrade_failure_logged.py

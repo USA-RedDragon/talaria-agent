@@ -101,6 +101,9 @@ class StoredReadsMixin(MessageBase):
             return shown[max(r.id for r in carriers)]
         return shown.get(row.id)
 
+    def transcript_lineage_suffix(self, session_id, lineage_ids, after_id):
+        return None
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int,
                                 inclusive: bool = False) -> SegmentPage:
         pairs = rows_of(self._backend, self._backend.scope, [str(session_id)])

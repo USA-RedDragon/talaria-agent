@@ -142,6 +142,7 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
 
 _TRANSCRIPT_TOKEN_TRIGGERS = (
     'messages_listing_revision_insert', 'messages_listing_revision_delete', 'messages_listing_revision_update',
+    'messages_listing_revision_replace_insert', 'messages_listing_revision_replace_update',
     'messages_transcript_revision_update', 'messages_display_revision_update', 'messages_resume_revision_update',
     'messages_resume_order_update', 'state_meta_listing_version_insert', 'state_meta_listing_version_update',
     'state_meta_listing_version_delete')
@@ -157,10 +158,18 @@ def transcript_token(holder: StoreHolder, lineage_ids: list[str]) -> Optional[st
         f"SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN"
         f" ({_placeholders(_TRANSCRIPT_TOKEN_TRIGGERS)})),"
         " (SELECT json_group_array(json_array(j.value, COALESCE(r.revision, 0), s.transcript_revision,"
-        " s.parent_session_id, s.end_reason, s.ended_at)) FROM json_each(?) j"
-        " LEFT JOIN session_listing_revisions r ON r.session_id = j.value LEFT JOIN sessions s ON s.id = j.value),"
-        " (SELECT json_array(count(*), max(rowid)) FROM sessions WHERE parent_session_id IN"
-        " (SELECT value FROM json_each(?))),"
+        " s.parent_session_id, s.end_reason, s.ended_at, s.source, s.model_config, predecessor.end_reason)) FROM json_each(?) j"
+        " LEFT JOIN session_listing_revisions r ON r.session_id = j.value LEFT JOIN sessions s ON s.id = j.value"
+        " LEFT JOIN sessions predecessor ON predecessor.id = s.parent_session_id),"
+        " (SELECT json_group_array(json_array(s.id, s.parent_session_id, s.source,"
+        f" s.end_reason, s.ended_at, s.started_at, {_sql_session_last_active('s')},"
+        f" {_sql_json_extract('s.model_config', '$._branched_from')},"
+        f" {_sql_json_extract('s.model_config', '$._delegate_from')},"
+        f" {_sql_json_extract('s.model_config', '$._reset_from')}))"
+        " FROM (SELECT c.id, c.parent_session_id, c.source, c.end_reason, c.ended_at, c.started_at,"
+        " c.last_activity_at, c.model_config FROM json_each(?) j"
+        " JOIN sessions p ON p.id = j.value AND p.end_reason = 'compression'"
+        " JOIN sessions c ON c.parent_session_id = p.id ORDER BY c.rowid) s),"
         " (SELECT value FROM state_meta WHERE key = 'gateway.listing_meta_version.v1')",
         (*_TRANSCRIPT_TOKEN_TRIGGERS, ids, ids))
     if found is None or found[0] != len(_TRANSCRIPT_TOKEN_TRIGGERS):
@@ -522,7 +531,8 @@ def subagent_pane_token(holder: StoreHolder, owner_id: str, session_ids: list[st
     found = holder._read_one(
         "SELECT (SELECT value FROM state_meta WHERE key = ?),"
         " (SELECT json_group_array(json_array(j.value, s.parent_session_id, s.end_reason, s.ended_at, s.source,"
-        " s.model_config, t.key IS NOT NULL)) FROM json_each(?) j LEFT JOIN sessions s ON s.id = j.value"
+        " s.model_config, t.key IS NOT NULL, predecessor.end_reason)) FROM json_each(?) j"
+        " LEFT JOIN sessions s ON s.id = j.value LEFT JOIN sessions predecessor ON predecessor.id = s.parent_session_id"
         " LEFT JOIN state_meta t ON t.key = 'gateway.trash.v1.' || j.value),"
         " (SELECT json_array(count(*), max(rowid)) FROM sessions WHERE parent_session_id IN"
         " (SELECT value FROM json_each(?))),"

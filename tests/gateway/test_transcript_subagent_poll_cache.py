@@ -41,7 +41,7 @@ def counted(monkeypatch):
 
     monkeypatch.setattr(stored_reads, 'read_page', counted_read_page)
     monkeypatch.setattr(poll_cache, '_encode', counted_encode)
-    monkeypatch.setattr(subagent, '_pane', lambda authority, live, ref, subagent_id: (
+    monkeypatch.setattr(subagent, '_pane', lambda authority, live, ref, subagent_id, scope, generation: (
         CHILD, True, BRIEF, (CHILD,), (None, None)))
     return counts
 

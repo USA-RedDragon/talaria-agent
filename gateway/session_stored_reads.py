@@ -30,6 +30,7 @@ import asyncio
 import base64
 import binascii
 import json
+from copy import deepcopy
 from functools import partial
 
 from persistence.core.errors import AuthorityRefusal
@@ -138,12 +139,12 @@ def _decode_cursor(cursor, binding):
 # cursor key with a third part (``sent``) reads from that row again, inclusive.
 
 
-def _lineage_window(store, target, latest, after, count, lineage):
+def _lineage_window(store, target, latest, after, count, lineage, load_lineage=None):
     """A rotated lineage: the one display dedupe over every segment (``messages.display_generations``, as a
     resume shows it), keyed by first durable id. The page starts next to the row the cursor names,
     wherever a compaction since moved it. The last part is the rows before the window."""
-    generations = store.messages.display_generations(target, lineage)
-    durable = [int(paged.durable_id) for paged in generations]
+    projected, durable, uids = (load_lineage() if load_lineage is not None
+                                else _normalized_lineage(store, target, lineage))
     exact = None if after is None else next((index for index, key in enumerate(durable) if key == after[1]), None)
     inclusive = int(after is not None and len(after) > 2)
     if exact is not None:
@@ -156,18 +157,26 @@ def _lineage_window(store, target, latest, after, count, lineage):
         start = 0 if after is None else exact + 1 if exact is not None else next(
             (index for index, key in enumerate(durable) if key > after[1]), len(durable))
         end = start + count
-    rows = [paged.message.as_openai_message() for paged in generations[start:end]]
+    rows = projected[start:end]
+    if load_lineage is not None:
+        rows = deepcopy(rows)
     window = [(key, key) for key in durable[start:end]]
     edge = window[0 if latest else -1] if window else None
-    return rows, window, start > 0 if latest else end < len(durable), edge, generations[:start]
+    return rows, window, start > 0 if latest else end < len(durable), edge, uids[:start]
+
+
+def _normalized_lineage(store, target, lineage):
+    messages = store.messages.display_generations(target, lineage)
+    return (tuple(row.message.as_openai_message() for row in messages),
+            tuple(int(row.durable_id) for row in messages),
+            tuple((row.message.message_uid, row.message.row_id) for row in messages))
 
 
 def _earlier_occurrences(store, prior, lineage, candidates):
     # A handoff is held only by its own row or by a later copy with the same uid. For a legacy
     # uid-less occurrence, check every uid-less row (the occurrence key then uses content alone).
     uids = {message.get('message_uid') or None for message in candidates}
-    ids = [paged.message.row_id for paged in prior if (paged.message.message_uid or None) in uids
-           and type(paged.message.row_id) is int]
+    ids = [row_id for uid, row_id in prior if (uid or None) in uids and type(row_id) is int]
     return shown_occurrences(message for messages in handoff_rows(store, ids, lineage).values() for message in messages)
 
 
@@ -191,7 +200,7 @@ def _segment_window(store, segment, latest, after, count):
     return rows, keys, page.full, page.edge, page.start
 
 
-def _scope(store, target, lineage):
+def _scope(store, target, lineage, *, max_messages=None):
     """What a read of *lineage* shows, judged on the caller's reads (inside ``_poll``'s snapshot, the
     page's generation): True, the whole lineage (``_lineage_window``: rotated, and under the resume's
     guard); False, only *target*, paged on its display index; None, only *target*, whose display index
@@ -201,7 +210,9 @@ def _scope(store, target, lineage):
     from storage_limits import resolved_max_resume_messages
     if len(lineage) > 1:
         try:
-            store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
+            if max_messages is None:
+                max_messages = resolved_max_resume_messages()
+            store.messages.assert_resume_safe(target, max_messages=max_messages)
         except ResumeTooLarge:
             pass  # past the resume's guard: the current segment only
         else:
@@ -209,16 +220,16 @@ def _scope(store, target, lineage):
     return False if store.messages.display_index_complete(target) else None
 
 
-def _whole_lineage(store, target, lineage):
+def _whole_lineage(store, target, lineage, *, max_messages=None):
     """Whether *lineage* is read whole (``_scope``), with *target*'s display index backfilled when it lacks
     a slot."""
-    whole = _scope(store, target, lineage)
+    whole = _scope(store, target, lineage, max_messages=max_messages)
     if whole is None and not store.messages.ensure_display_index(target):
         raise AuthorityRefusal('storage_unavailable', detail='the transcript has no display index')
     return bool(whole)
 
 
-def _window(store, target, latest, after, count, lineage, whole=None):
+def _window(store, target, latest, after, count, lineage, whole=None, load_lineage=None):
     """``(rows, keys, more beyond, edge key, segments read, earlier)``: up to *count* display rows past *after* (from
     it when the key has a third part) in reading order, in display order (see ``_segment_window`` for the
     edge key). *lineage*: the segments the transcript displays (a conversation's resume lineage, a
@@ -228,7 +239,13 @@ def _window(store, target, latest, after, count, lineage, whole=None):
     if whole is None:
         whole = _whole_lineage(store, target, lineage)
     if whole:
-        *window, prior = _lineage_window(store, target, latest, after, count, lineage)
+        if not latest and after is not None and len(after) == 2 and after[0] == after[1]:
+            suffix = store.messages.transcript_lineage_suffix(target, lineage, after[1])
+            if suffix is not None:
+                rows = [paged.message.as_openai_message() for paged in suffix]
+                keys = [(paged.position, int(paged.durable_id)) for paged in suffix]
+                return rows, keys, False, keys[-1] if keys else None, lineage, lambda _: set()
+        *window, prior = _lineage_window(store, target, latest, after, count, lineage, load_lineage)
         return (*window, lineage, lambda candidates: _earlier_occurrences(store, prior, lineage, candidates))
     *window, start = _segment_window(store, target, latest, after, count)
     return (*window, [target], lambda candidates: set() if start is None else shown_occurrences(
@@ -377,7 +394,7 @@ def _entries(rows, handoffs, chosen):
 
 
 def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None,
-              tool_details=0, tail=None):
+              tool_details=0, tail=None, load_lineage=None):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -389,7 +406,7 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
     lineage = lineage or store.lineage.resume_lineage_ids(target)
     through = 0
     while True:
-        rows, keys, beyond, edge, segments, earlier = _window(store, target, latest, after, count, lineage, whole)
+        rows, keys, beyond, edge, segments, earlier = _window(store, target, latest, after, count, lineage, whole, load_lineage)
         handoffs = page_handoffs(store, rows, segments, earlier)
         items = _items(rows, keys, handoffs, latest, after)
         roles = [rows[index].get('role') if slot == len(handoffs[index]) else ROW_KIND_COMPACTION
@@ -398,9 +415,13 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
         def project(taken):
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
-            return project_entries(entries, lambda marked: display_projection(
+            projected = project_entries(entries, lambda marked: display_projection(
                 _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images,
                 tool_details=tool_details))
+            if tail is not None and not tail.get('live_redaction'):
+                from gateway.session_poll_cache import uses_live_redaction
+                tail['live_redaction'] = any(uses_live_redaction(row) for row in projected)
+            return projected
         from agent.redact_phone_policy import redaction_batch
         with redaction_batch():
             projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
@@ -443,7 +464,7 @@ def _read(store, target, lineage, order, held, limit, whole, page):
     return rows, key if key is not None else after, (target, through, state), not holds, whole
 
 
-def _poll(store, target, lineage, order, held, limit, **page):
+def _poll(store, target, lineage, order, held, limit, *, lineage_cache=None, **page):
     """``(rows, next key, poll state, reset, whole)``. Latest order pages back from the cursor's message
     wherever a compaction moved it (in the lineage read whole; a current segment's cursor resets once a
     rotation replaces that segment). Oldest order continues after the cursor only while its segment and
@@ -454,20 +475,36 @@ def _poll(store, target, lineage, order, held, limit, **page):
     there (a rewrite since the backfill) is backfilled outside it and read again. Without a pooled reader
     the reads are kept only when no write landed between them; after one retry, ``_unproven``, as when
     the index never stays whole."""
-    _whole_lineage(store, target, lineage)  # may backfill a legacy display index: before the snapshot
+    if len(lineage) == 1:
+        _whole_lineage(store, target, lineage)
+    max_messages = lineage_cache[2][1] if lineage_cache is not None else None
     missing = False
     for attempt in range(_STABLE_READS):
         with store.messages.read_snapshot() as consistent:
-            whole = _scope(store, target, lineage)
+            whole = _scope(store, target, lineage, max_messages=max_messages)
             missing = whole is None
             if not missing:
-                result = _read(store, target, lineage, order, held, limit, whole, page)
+                options = page
+                if whole and lineage_cache is not None:
+                    cache, cache_id, policy = lineage_cache
+
+                    def load_lineage():
+                        load = partial(_normalized_lineage, store, target, lineage)
+                        token = store.messages.transcript_token(lineage)
+                        if token is None:
+                            return load()
+                        proof = (policy, target, tuple(lineage), token)
+                        return cache.lineage(cache_id, proof, load, consistent)
+
+                    options = {**page, 'load_lineage': load_lineage}
+                result = _read(store, target, lineage, order, held, limit, whole, options)
                 if consistent():
                     return result
                 if not consistent.pinned and attempt:
                     return _unproven(store, target, lineage, order, limit, result, whole, page)
         if missing:
-            whole = _whole_lineage(store, target, lineage)  # outside the snapshot; then read again
+            whole = (_whole_lineage(store, target, lineage) if max_messages is None or len(lineage) == 1
+                     else _whole_lineage(store, target, lineage, max_messages=max_messages))
     if missing:  # the last attempt still found a slot missing: the backfilled index, unproven
         result = _read(store, target, lineage, order, held, limit, whole, page) if order == 'latest' else None
         return _unproven(store, target, lineage, order, limit, result, whole, page)
@@ -490,16 +527,19 @@ def _unproven(store, target, lineage, order, limit, result, whole, page):
 
 
 def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images, tool_details=0,
-                    tail=None):
+                    tail=None, lineage_cache=None):
     """The reply fields ``rows``, ``next_cursor`` and ``reset`` of one page of physical *target*."""
     page = {'tool_details': tool_details} if tool_details else {}
     if tail is not None:
         page['tail'] = tail
     rows, key, poll, reset, whole = _poll(store, target, lineage, binding[2], held, limit,
-                                          profile_home=profile_home, inline_images=inline_images, **page)
+                                          profile_home=profile_home, inline_images=inline_images,
+                                          lineage_cache=lineage_cache, **page)
     next_cursor = _encode_cursor(binding, key, poll, whole) if key is not None or binding[2] == 'oldest' else None
-    if tail is not None and binding[2] == 'oldest' and poll[2] != _UNPROVEN_STATE and tail.get('at_end'):
-        tail['cursor'] = next_cursor
+    if tail is not None and binding[2] == 'oldest':
+        tail['proven'] = poll[2] != _UNPROVEN_STATE
+        if tail['proven'] and tail.get('at_end'):
+            tail['cursor'] = next_cursor
     return {'rows': rows, 'next_cursor': next_cursor, 'reset': reset}
 
 
@@ -531,6 +571,8 @@ async def transcript(connection, ref, params):
     authority = connection.authority
     store = authority_persistence(authority)
     cache = transcript_cache_for(authority)
+    scope = transcript_scope(connection)
+    cache_id = (ref.session_id, scope)
     live = authority.sessions.get(ref.session_id)
     key = ('transcript', binding, cursor, limit, inline_images, tool_details)
     policy = None
@@ -539,32 +581,50 @@ async def transcript(connection, ref, params):
         proof = _route_proof(authority, live)
         if proof is not None:
             policy, cached = await asyncio.to_thread(
-                _cached_page, store, cache, ref.session_id, key, proof)
+                _cached_page, store, cache, cache_id, key, proof)
             if authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live):
                 policy = None
             elif cached is not None:
                 authorize(connection, ref, params, 'session:read')
                 return cached
     target = _readable_target(connection, ref, params)
+    live = authority.sessions.get(ref.session_id)
+    read_only = live is None or live.source is None
 
     def read():
-        tail = {}
+        kept_policy = policy
         generation = store.sessions.read_generation()
+        if read_only:
+            kept_policy = page_policy(('read-only', target, live and live.route))
+            cached = cache.get(cache_id, key, kept_policy, generation, store.messages.transcript_token)
+            if cached is not None:
+                return cached
+        tail = {}
         lineage = store.lineage.resume_lineage_ids(target)
-        token = None if policy is None else store.messages.transcript_token(lineage)
+        token = None if kept_policy is None else store.messages.transcript_token(lineage)
         result = {'session_id': ref.session_id, **read_transcript(
             store, target, lineage, binding, held, limit,
-            profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details, tail=tail)}
-        if (token is not None and (not result['reset'] or held is None)
-                and store.lineage.resume_lineage_ids(target) == lineage):
-            remember = partial(cache.put, ref.session_id, policy=policy, generation=generation, lineage=lineage,
+            profile_home=authority.profile_id, inline_images=inline_images, tool_details=tool_details, tail=tail,
+            lineage_cache=(cache, cache_id, kept_policy) if kept_policy is not None else None)}
+        if (token is not None and tail.get('proven', True)
+                and (store.sessions.read_generation() == generation
+                     or (store.lineage.resume_lineage_ids(target) == lineage
+                         and store.messages.transcript_token(lineage) == token))):
+            remember = partial(cache.put, cache_id, policy=kept_policy, generation=generation, lineage=lineage,
                                token=token)
-            remember(key=key, result=result)
+            if not tail.get('live_redaction'):
+                remember(key=key, result=result)
             if (end := tail.get('cursor')) and end != cursor:
                 remember(key=('transcript', binding, end, limit, inline_images, tool_details),
                          result={'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})
         return result
     return await asyncio.to_thread(read)
+
+
+def transcript_scope(connection):
+    actor = connection.actor
+    native = getattr(connection.authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor
+    return actor.subject, actor.profile_id, actor.capabilities, native
 
 
 def _route_proof(authority, live):
@@ -583,9 +643,8 @@ def _route_proof(authority, live):
 
 
 def page_policy(proof):
-    from agent.redact_phone_policy import chat_keeps_phone_numbers
     from storage_limits import resolved_max_resume_messages
-    return proof, resolved_max_resume_messages(), chat_keeps_phone_numbers()
+    return proof, resolved_max_resume_messages()
 
 
 def _cached_page(store, cache, session_id, key, proof):

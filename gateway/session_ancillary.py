@@ -653,11 +653,43 @@ def subagent_records(parent, session_id=None, *, session_db=None, route=None, li
     with registry._active_subagents_lock:
         records = list(registry._active_subagents.values())
         owned = {id(record): record for record in records
-                 if (parent is not None and registry._is_descendant_of(record.get('agent'), parent))
-                 or _has_fallback_evicted_ancestor(record.get('agent'), target_sids, expected_db, effective_route, registry)
-                 or _owned_by_lineage(record, target_sids, expected_db)}
+                 if _directly_owned(record, parent, target_sids, expected_db, effective_route, registry)}
         return [dict(record) for record in records
                 if id(record) in owned or _below_owned(record, owned.values(), expected_db, registry)]
+
+
+def _directly_owned(record, parent, target_sids, expected_db, route, registry):
+    agent = record.get('agent')
+    return ((parent is not None and registry._is_descendant_of(agent, parent))
+            or _has_fallback_evicted_ancestor(agent, target_sids, expected_db, route, registry)
+            or _owned_by_lineage(record, target_sids, expected_db))
+
+
+def subagent_record(authority, ref, target, lineage, subagent_id):
+    from gateway.session_managed_worker import managed_policy
+
+    if managed_policy(authority, ref) is not None:
+        raise AuthorityRefusal('unsupported_projection')
+    registry = sys.modules.get('tools.delegate_tool_registry')
+    if registry is None:
+        return None
+    parent = authority.agent(ref)
+    route = authority.sessions[ref.session_id].route
+    expected_db = authority.persistence
+    target_sids = lineage if lineage is not None else _compression_lineage(expected_db, target)
+
+    def directly_owned(record):
+        return _directly_owned(record, parent, target_sids, expected_db, route, registry)
+
+    with registry._active_subagents_lock:
+        record = registry._active_subagents.get(subagent_id)
+        if record is None:
+            return None
+        if directly_owned(record):
+            return dict(record)
+        owned = (other for other in registry._active_subagents.values()
+                 if other is not record and directly_owned(other))
+        return dict(record) if _below_owned(record, owned, expected_db, registry) else None
 
 
 def _below_owned(record, owned, expected_db, registry):
