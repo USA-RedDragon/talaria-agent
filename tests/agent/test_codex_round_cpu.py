@@ -478,3 +478,32 @@ def test_sdk_scalar_overrides_keep_prefix(replay, monkeypatch):
     assert bodies[-1] == bodies[-2]
     if openai.__version__ == "2.54.0":
         assert not serialized
+
+
+def test_prompt_marker_reuses_only_exact_tool_revision(replay, monkeypatch):
+    agent, _, _ = replay
+    rows = history()[:15]
+    rendered = []
+    dumps = json.dumps
+
+    def count(value, **kwargs):
+        if (
+            kwargs.get("sort_keys")
+            and isinstance(value, list)
+            and len(value) == len(agent.tools)
+        ):
+            rendered.append(len(value))
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", count)
+    original = request(agent, rows)[0]["prompt_cache_key"]
+    rows.extend(tool_round(23))
+    assert request(agent, rows)[0]["prompt_cache_key"] == original
+    assert len(rendered) == 1
+    properties = agent.tools[1]["function"]["parameters"]["properties"]
+    properties["file1"]["description"] = "revised"
+    changed = request(agent, rows)[0]["prompt_cache_key"]
+    assert changed != original
+    assert len(rendered) == 2
+    agent._codex_round_cache = None
+    assert request(agent, rows)[0]["prompt_cache_key"] == changed

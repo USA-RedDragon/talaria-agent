@@ -432,7 +432,27 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
         kwargs["include"] = [item for item in include if "logprob" not in str(item).lower()]
 
 
-def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]], scope_id: str = "") -> Optional[str]:
+def _render_marker_tools(tools, marker):
+    from agent.codex_round import matches, snapshot
+
+    if marker is not None:
+        previous, rendered = marker.get("tools", (None, None))
+        if previous is not None and matches(previous, tools):
+            return rendered
+        marker.pop("tools", None)
+        try:
+            tools = snapshot(tools)
+        except (TypeError, RecursionError):
+            marker = None
+    ordered = sorted((t for t in tools if isinstance(t, dict)), key=lambda t: str(t.get("name") or t.get("type") or ""))
+    rendered = json.dumps(ordered, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if marker is not None and len(rendered) <= 256 * 1024:
+        marker["tools"] = tools, rendered
+    return rendered
+
+
+def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]], scope_id: str = "", *,
+                       marker: Optional[dict] = None) -> Optional[str]:
     """``pck_<sha256[:24]>`` of (scope_id, instructions, name-sorted tools), or None if nothing static.
 
     Routing hint only; ``scope_id`` keeps unrelated sessions off one bucket.
@@ -445,12 +465,7 @@ def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]],
     """
     if not instructions and not tools:
         return None
-    tools_part = ""
-    if tools:
-        sorted_tools = sorted(
-            (t for t in tools if isinstance(t, dict)), key=lambda t: str(t.get("name") or t.get("type") or ""),
-        )
-        tools_part = json.dumps(sorted_tools, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    tools_part = _render_marker_tools(tools, marker) if tools else ""
     # \x00 separators so a boundary can't be forged by content containing the same bytes.
     content = f"{scope_id}\x00{instructions or ''}\x00{tools_part}"
     return "pck_" + hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:24]
@@ -807,7 +822,8 @@ class ResponsesApiTransport(ProviderTransport):
         # Content-addressed (instructions + tools) within a logical scope that survives
         # compression rotation; session_id itself stays untouched for transcript isolation.
         _cache_scope = _cache_scope_from_session_id(params.get("cache_scope_id") or session_id)
-        cache_key = _content_cache_key(instructions, response_tools, _cache_scope) or _cache_scope
+        cache_key = _content_cache_key(instructions, response_tools, _cache_scope,
+                                       marker=params.get("prompt_marker")) or _cache_scope
         # xAI takes prompt_cache_key in extra_body (below); endpoints declaring
         # ``responses_prompt_cache_key=False`` opt out entirely.
         if endpoint.prompt_cache_key and not is_xai_responses and cache_key:
