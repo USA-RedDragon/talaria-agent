@@ -35,6 +35,7 @@ from functools import partial
 
 from persistence.core.errors import AuthorityRefusal
 
+from gateway.rpc_latency import note_page_hit
 from gateway.session_busy_controls import authorize
 from gateway.session_persistence import authority_persistence
 from gateway.session_transcript_rows import (
@@ -373,7 +374,7 @@ def _call_context(store, page, segments):
     return [{'role': 'assistant', 'content': '', 'tool_calls': list(calls.values())}] if calls else []
 
 
-def _fit(project, roles, latest, taken):
+def _fit(project, roles, latest, taken, tail=None):
     """``(projected rows, taken)``: halve the page from its far edge (``_cut``) until its JSON fits
     ``PAGE_BYTES``; a single item still over it is ``_bounded``. ``project(taken)`` projects the first
     *taken* items."""
@@ -381,6 +382,8 @@ def _fit(project, roles, latest, taken):
         projected = project(taken)
         if _size(projected) <= PAGE_BYTES:
             return projected, taken
+        if tail is not None and tail.pop('projection', None):
+            tail['refit'] = True
         if taken == 1:
             budget = PAGE_BYTES // max(1, len(projected)) - 2
             return [_bounded(message, budget) for message in projected], taken
@@ -405,6 +408,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
     count = limit + _TOOL_RUN
     lineage = lineage or store.lineage.resume_lineage_ids(target)
     through = 0
+    if tail is not None:
+        tail.clear()
     while True:
         rows, keys, beyond, edge, segments, earlier = _window(store, target, latest, after, count, lineage, whole, load_lineage)
         handoffs = page_handoffs(store, rows, segments, earlier)
@@ -412,19 +417,22 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
         roles = [rows[index].get('role') if slot == len(handoffs[index]) else ROW_KIND_COMPACTION
                  for index, slot in items]
 
+        def capture(messages):
+            from gateway.session_poll_cache import uses_live_redaction
+            inputs = [(index, {k: v for k, v in row.items() if k not in ('reasoning_details', 'codex_reasoning_items')})
+                      for index, row in enumerate(messages) if row.get('role') == 'assistant' and uses_live_redaction(row)]
+            if inputs and not tail.get('refit'):
+                tail['projection'] = profile_home, inputs
+
         def project(taken):
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
-            projected = project_entries(entries, lambda marked: display_projection(
+            return project_entries(entries, lambda marked: display_projection(
                 _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images,
-                tool_details=tool_details))
-            if tail is not None and not tail.get('live_redaction'):
-                from gateway.session_poll_cache import uses_live_redaction
-                tail['live_redaction'] = any(uses_live_redaction(row) for row in projected)
-            return projected
+                tool_details=tool_details, before_projection=capture if tail is not None else None))
         from agent.redact_phone_policy import redaction_batch
         with redaction_batch():
-            projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
+            projected, taken = _fit(project, roles, latest, _take(roles, latest, limit), tail)
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])
         if taken < len(items):
@@ -563,6 +571,7 @@ async def transcript(connection, ref, params):
     limit, order, inline_images, subagent_id, cursor, tool_details = _transcript_params(params)
     binding = (ref.session_id, subagent_id, order)
     held = None if cursor is None else _decode_cursor(cursor, binding)
+    note_page_hit(False)
     if subagent_id is not None:
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
@@ -586,6 +595,7 @@ async def transcript(connection, ref, params):
                 policy = None
             elif cached is not None:
                 authorize(connection, ref, params, 'session:read')
+                note_page_hit(True)
                 return cached
     target = _readable_target(connection, ref, params)
     live = authority.sessions.get(ref.session_id)
@@ -598,6 +608,7 @@ async def transcript(connection, ref, params):
             kept_policy = page_policy(('read-only', target, live and live.route))
             cached = cache.get(cache_id, key, kept_policy, generation, store.messages.transcript_token)
             if cached is not None:
+                note_page_hit(True)
                 return cached
         tail = {}
         lineage = store.lineage.resume_lineage_ids(target)
@@ -612,8 +623,7 @@ async def transcript(connection, ref, params):
                          and store.messages.transcript_token(lineage) == token))):
             remember = partial(cache.put, cache_id, policy=kept_policy, generation=generation, lineage=lineage,
                                token=token)
-            if not tail.get('live_redaction'):
-                remember(key=key, result=result)
+            remember(key=key, result=result, tail=tail)
             if (end := tail.get('cursor')) and end != cursor:
                 remember(key=('transcript', binding, end, limit, inline_images, tool_details),
                          result={'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})

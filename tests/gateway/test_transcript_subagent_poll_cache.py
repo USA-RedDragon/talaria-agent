@@ -97,3 +97,32 @@ async def test_hub_subagent_sync_timing(tmp_path, monkeypatch, counted):
     finally:
         await client.close()
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_subagent_detail_pages_refresh_sidecars_on_cache_hit(tmp_path, monkeypatch, counted):
+    from agent.redact_vault_values import clear_vault_redaction_values, register_vault_redaction_value
+    from persistence.conversation.messages import NewMessage
+
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    marker = 'fixture commentary marker'
+    try:
+        await rpc(client, 'session.resume')
+        items = [{'role': 'assistant', 'type': 'message', 'phase': 'commentary',
+                  'content': [{'type': 'output_text', 'text': marker}]}]
+        store.persistence.messages.append_batch(CHILD, [NewMessage(
+            role='assistant', content='reply', reasoning=marker, codex_message_items=items,
+            reasoning_details=[{'private': 'never-project'}])])
+        params = {'subagent_id': 'sa-0-live', 'order': 'oldest', 'limit': 200, 'tool_details': 8192}
+        first = await rpc(client, 'session.transcript', **params)
+        assert marker in str(first) and 'never-project' not in str(first)
+        register_vault_redaction_value(marker)
+        second = await rpc(client, 'session.transcript', **params)
+        assert counted['read_page'] == 1
+        assert marker not in str(second) and 'never-project' not in str(second)
+        client.authority.__dict__.pop('_transcript_cache', None)
+        assert await rpc(client, 'session.transcript', **params) == second
+    finally:
+        clear_vault_redaction_values()
+        await client.close()
+        store.close_all_db_handles()

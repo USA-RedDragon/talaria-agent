@@ -137,3 +137,18 @@ def test_summary_window_gives_each_shapes_mean_stages(monkeypatch, caplog):
         rpc_latency.record("prompt.submit", 0.001)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("rpc stages")]
     assert lines == [f"rpc stages (last 301s, switch {sys.getswitchinterval() * 1000:g}ms): session.list[picker,scope=stored,limit=200] n=2 run:20,cpu:10,rows:800"], lines
+
+
+def test_transcript_summary_separates_bounded_poll_shapes(monkeypatch, caplog):
+    clock = _fresh(monkeypatch, 1000.0)
+    with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):
+        for params in [{'order': 'latest', 'limit': 500},
+                       {'order': 'oldest', 'limit': 200, 'cursor': 'opaque', 'subagent_id': 'private-id', 'tool_details': 8192},
+                       {'order': 'private-order', 'limit': 'private-limit', 'scope': 'private-scope'}]:
+            rpc_latency.record('session.transcript', 0.01, params)
+        clock[0] += rpc_latency.SUMMARY_EVERY_S + 1
+        rpc_latency.record('prompt.submit', 0.001)
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith('rpc latency'))
+    assert 'session.transcript[latest,limit=500] n=1' in line
+    assert 'session.transcript[oldest,child,cursor,details,limit=200] n=1' in line
+    assert 'opaque' not in line and 'private' not in line

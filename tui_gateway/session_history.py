@@ -329,7 +329,7 @@ def _tool_call_details(tool_calls: list, limit: int) -> list[dict]:
 
 
 def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True,
-                         tool_details: int = 0) -> list[dict]:
+                         tool_details: int = 0, before_projection=None) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment.
 
@@ -429,6 +429,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if m.get("display_metadata"):
             msg["display_metadata"] = m["display_metadata"]
         messages.append(msg)
+    if before_projection is not None:
+        before_projection(messages)
     return project_history_commentary(messages, home=profile_home)
 
 

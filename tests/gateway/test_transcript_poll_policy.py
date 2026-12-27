@@ -42,6 +42,8 @@ async def test_page_fitting_keeps_live_redaction_current(tmp_path, monkeypatch):
         refreshed = await rpc(client, 'session.transcript', order='latest', limit=1)
         assert refreshed['rows'][0]['reasoning'] == '«redacted-vault-secret»'
         assert not refreshed['rows'][0].get('truncated')
+        clear_vault_redaction_values()
+        assert await rpc(client, 'session.transcript', order='latest', limit=1) == first
     finally:
         clear_vault_redaction_values()
         await client.close()
@@ -121,4 +123,47 @@ async def test_authorized_callers_do_not_share_rendered_pages(tmp_path, monkeypa
     finally:
         await peer.close()
         await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_read_marker_reuses_sensitive_pages_but_reprojects_on_reconnect(tmp_path, monkeypatch):
+    from gateway import rpc_latency, session_stored_reads
+    from gateway.session_controls import AuthorityConnection
+    from persistence.conversation.messages import NewMessage
+
+    store, client = await _native(tmp_path, monkeypatch, 2)
+    identity = {'provider': 'local', 'user_id': 'native', 'profile_id': str(tmp_path), 'instance_id': 'owner'}
+    peer = AuthorityConnection(client.authority, object(), identity)
+    marker = 'fixture redaction on a resumed page'
+    try:
+        await rpc(client, 'session.resume')
+        db = store.persistence
+        db.messages.append_batch('chat0000', [NewMessage(role='assistant', content=str(i), reasoning=marker,
+            display_kind='hidden' if i == 12 else None) for i in range(503)])
+        params = {'limit': 500, 'order': 'latest'}
+        first = await rpc(client, 'session.transcript', **params)
+        assert len(first['rows']) == 499 and first['next_cursor']
+        params2 = {**params, 'cursor': first['next_cursor']}
+        older = await rpc(client, 'session.transcript', **params2)
+        assert [row['text'] for row in older['rows'][-3:]] == ['0', '1', '2']
+        append_message(db, 'chat0001', 'assistant', 'unrelated')
+        register_vault_redaction_value(marker)
+        with monkeypatch.context() as mp:
+            mp.setattr(session_stored_reads, 'read_page', lambda *a, **kw: pytest.fail('page reloaded'))
+            for options, original in [(params, first), (params2, older)]:
+                with rpc_latency.observe('session.transcript', options):
+                    page = await rpc(peer, 'session.transcript', **options)
+                    assert rpc_latency.current_stages()['page_hit_pct'] == 100
+                assert page['rows'][-1]['reasoning'] == '«redacted-vault-secret»'
+                assert marker not in str(page) and marker not in getattr(page, 'text', '')
+                assert page['next_cursor'] == original['next_cursor']
+        clear_vault_redaction_values()
+        assert await rpc(peer, 'session.transcript', **params) == first
+        append_message(db, 'chat0000', 'assistant', 'appended')
+        assert (await rpc(peer, 'session.transcript', **params))['rows'][-1]['text'] == 'appended'
+    finally:
+        clear_vault_redaction_values()
+        await peer.close()
+        await client.close()
         store.close_all_db_handles()

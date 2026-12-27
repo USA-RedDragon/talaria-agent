@@ -122,17 +122,17 @@ _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info',
                                'approval.respond', 'clarify.respond'})
 
 
-def display_projection(history, profile_home, image_urls=True, tool_details=0):
+def display_projection(history, profile_home, image_urls=True, tool_details=0, before_projection=None):
     """Main's TUI display rows for a snapshot's stored rows: the sidecar's own
     ``_history_to_messages`` (compaction handoffs stripped, ``/steer`` unwrapped, tool rows
     labelled from the paired assistant ``tool_calls``), never a re-implementation. ``image_urls=False``:
     image parts read ``[image]``. ``tool_details``: ``session.transcript``'s option of that name (0 = off)."""
     from tui_gateway import server
     rows = [{**row, '_row_id': row['row_id']} if 'row_id' in row else row for row in history]
-    if tool_details:
-        return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls,
-                                           tool_details=tool_details)
-    return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls)
+    options = {'tool_details': tool_details} if tool_details else {}
+    if before_projection is not None:
+        options['before_projection'] = before_projection
+    return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls, **options)
 
 
 def model_only(row):

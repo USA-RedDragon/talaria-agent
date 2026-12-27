@@ -15,6 +15,7 @@ from collections import OrderedDict
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
 
+from gateway.rpc_latency import note_page_hit
 from gateway.session_busy_controls import authorize
 from gateway.session_persistence import authority_persistence
 
@@ -180,6 +181,7 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
     generation = store.sessions.read_generation()
     pane = _pane_view(_pane(authority, live, ref, subagent_id, scope, generation))
     for _ in range(3):
+        note_page_hit(False)
         result = _read_child_page(authority, store, generation, ref, binding, held, limit,
                                   inline_images, tool_details, cursor, scope, pane)
         observed = store.sessions.read_generation()
@@ -213,6 +215,7 @@ def _read_child_page(authority, store, generation, ref, binding, held, limit, in
         return sampled[-1][1]
 
     if (cached := cache.get(cache_id, key, policy, generation, token_of)) is not None:
+        note_page_hit(True)
         return cached
     token = next((found for kept, found in sampled if kept == lineage), None) or token_of(lineage)
     tail = {}
@@ -223,8 +226,7 @@ def _read_child_page(authority, store, generation, ref, binding, held, limit, in
              'goal': goal, 'context': context}
     result = {'session_id': ref.session_id, **page, **brief}
     if token is not None and tail.get('proven', True):
-        if not tail.get('live_redaction'):
-            cache.put(cache_id, key, policy, generation, lineage, token, result)
+        cache.put(cache_id, key, policy, generation, lineage, token, result, tail=tail)
         if (end := tail.get('cursor')) and end != cursor:
             cache.put(cache_id, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
                       {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})

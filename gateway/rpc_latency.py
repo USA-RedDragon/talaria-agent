@@ -24,7 +24,7 @@ SLOW_S = 1.0
 STAGES_S = 0.25
 SUMMARY_EVERY_S = 300.0
 # Methods whose summary also counts each request shape apart (the hub's stored picker vs the live feeds).
-_SPLIT_BY_SHAPE = frozenset({"session.list", "session.resume"})
+_SPLIT_BY_SHAPE = frozenset({"session.list", "session.resume", "session.transcript"})
 _MAX_PER_WINDOW = 20000  # per method; a window past it keeps its first samples
 
 _lock = threading.Lock()
@@ -116,6 +116,12 @@ def note_count(name: str, count: int) -> None:
         stages[name] = int(stages.get(name, 0)) + int(count)
 
 
+def note_page_hit(hit: bool) -> None:
+    stages = _stages.get()
+    if stages is not None:
+        stages['page_hit_pct'] = 100 if hit else 0
+
+
 def _shown(value: float) -> int:
     """A stage's value on a log line: a count as is, seconds as milliseconds."""
     return value if isinstance(value, int) else int(value * 1000)
@@ -165,6 +171,19 @@ def shape(params: object) -> str:
     return ",".join(parts)
 
 
+def _transcript_shape(params: object) -> str:
+    if not isinstance(params, dict):
+        return 'other'
+    order = params.get('order', 'oldest')
+    parts = [order if order in ('oldest', 'latest') else 'other']
+    for name, flag in (('subagent_id', 'child'), ('cursor', 'cursor'), ('tool_details', 'details')):
+        if params.get(name):
+            parts.append(flag)
+    limit = params.get('limit', 100)
+    parts.append(f'limit={limit}' if type(limit) is int and limit in (100, 200, 500) else 'limit=other')
+    return ','.join(parts)
+
+
 def _summary_shape(params: object) -> str:
     """``shape`` without the id count, so the summary keeps one entry per kind of request."""
     return ",".join("ids" if part.startswith("ids=") else part for part in shape(params).split(",") if part)
@@ -197,7 +216,8 @@ def record(method: str, seconds: float, params: object = None, stages: dict[str,
             _window_start = now
         keys = [method]
         if method in _SPLIT_BY_SHAPE:
-            keys.append(f"{method}[{_summary_shape(params)}]")
+            label = _transcript_shape(params) if method == "session.transcript" else _summary_shape(params)
+            keys.append(f"{method}[{label}]")
             if stages:
                 held = _stage_sums.setdefault(keys[-1], [0, {}])
                 held[0] += 1
@@ -214,7 +234,7 @@ def record(method: str, seconds: float, params: object = None, stages: dict[str,
         logger.info("rpc stages (last %.0fs, switch %gms): %s", elapsed, sys.getswitchinterval() * 1000,
                     _stage_summary(stage_sums))
     if seconds >= SLOW_S or (stages and seconds >= STAGES_S):
-        detail = shape(params)
+        detail = _transcript_shape(params) if method == "session.transcript" else shape(params)
         noted = ",".join(f"{stage}:{_shown(spent)}" for stage, spent in (stages or {}).items())
         logger.info("slow rpc method=%s ms=%d%s%s", method, int(seconds * 1000), f" shape={detail}" if detail else "",
                     f" stages={noted}" if noted else "")

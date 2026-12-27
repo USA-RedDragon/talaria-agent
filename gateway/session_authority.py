@@ -274,7 +274,14 @@ class SessionAuthority:
         return live
 
     def authorize(self, actor, ref, capability):
+        from gateway.session_retirement import LISTING_READ
         self._authorize_request(actor, ref, capability)
+        if LISTING_READ.get():
+            live = self.sessions.get(ref.session_id)
+            if live is None:
+                raise AuthorityRefusal('not_found')
+            self._authorize_live(actor, ref, live, capability)
+            return
         if ref.session_id not in self.sessions:
             if self._has_local_binding(ref.session_id):
                 from gateway.session_local_recovery import restore_local_session

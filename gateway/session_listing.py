@@ -15,7 +15,7 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import client_history_row, validate_legacy_row
 
 from gateway.owner_identity import same_owner
-from gateway.rpc_latency import note_stage
+from gateway.rpc_latency import note_page_hit, note_stage
 from gateway.session_persistence import authority_persistence, owner_rule
 from gateway.session_route_recovery import _messaging_platform, mountable
 
@@ -203,6 +203,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     store = authority_persistence(authority)
     own_profile = _own_profile(store)
     route_scope = _route_scope(authority)
+    note_page_hit(False)
     cache = _page_cache(authority)
 
     def read(key=None):
@@ -211,7 +212,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         if key is not None:
             cached = cache.get(key, generation, live)
             if cached is not None and _page_visible(authority, actor, cached):
-                return cached.result()
+                if not cached.mounted or store.sessions.read_generation() == generation:
+                    return cached.result()
         revision = None
         with store.messages.read_snapshot() as check, snapshot_lineage_index():
             incarnation = generation[0] if (isinstance(generation, tuple) and check.pinned
@@ -221,7 +223,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
                 token = reads.ranking_revision(_listing_query(include_hidden, workspace, query, drops))
                 revision = (incarnation, token) if token is not None else None
                 if revision is not None and (cached := cache.get(key, generation, live, revision)) is not None:
-                    if _page_visible(authority, actor, cached):
+                    if cached.jobs_match(store) and _page_visible(authority, actor, cached) and check():
                         cached.generation = generation
                         return cached.result()
             page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
@@ -232,20 +234,30 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             reads.keep()
         if (revision is not None and reads.page_safe and not (authority.retiring or authority.retired)
                 and not reads.examined.intersection(authority.sessions.copy()) and _native_reader(authority, actor)):
-            cache.put(key, generation, revision, reads.examined, page)
+            cache.put(key, generation, revision, reads.examined, reads.mounted, page)
         return page
 
     if (audience is not None or session_ids is not None or type(include_hidden) is not bool
             or workspace is not None and len(workspace) > 4096):
         return read()
-    key = ('stored', actor, rule, binding, limit, picker, offset, own_profile, route_scope)
+    reader = (actor.profile_id, actor.subject, actor.capabilities)
+    key = ('stored', reader, rule, binding, limit, picker, offset, own_profile, route_scope)
     with cache.listing_lock:
         return read(key)
 
 
 def _page_visible(authority, actor, cached):
+    owners = {sid: authority.sessions.get(sid) for sid in cached.mounted}
+    if cached.mounted:
+        facts = _live_facts(authority, authority_persistence(authority), cached.mounted)
+        for sid, offered in cached.mounted.items():
+            live = owners[sid]
+            if live is None or _live_closed(authority, actor, sid, live, facts) != offered:
+                return False
+    current = authority.sessions.copy()
     return (not (authority.retiring or authority.retired) and _native_reader(authority, actor)
-            and not cached.examined.intersection(authority.sessions.copy()))
+            and not cached.examined.intersection(current)
+            and all(current.get(sid) is owners[sid] for sid in cached.mounted))
 
 
 def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,
@@ -392,7 +404,7 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             store.page_safe = False
             return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
     if local and judge is not None:
-        closed = _judged_closed(authority, actor, store, row, judge)
+        closed = _judged_closed(authority, actor, store, row, judge, live_facts)
         if closed is not _SLOW:
             # *row* is its own tip and owner: the closed branch below, from the batch's reads.
             if closed:
@@ -471,17 +483,26 @@ class _Page:
     generation: object
     revision: tuple
     examined: frozenset
+    mounted: dict
+    cron: dict
     encoded: str
     clean: str
     size: int
 
+    def jobs_match(self, store):
+        if not self.cron:
+            return True
+        jobs = store.sessions.cron_run_jobs(list(self.cron))
+        return all(jobs.get(sid) == job for sid, job in self.cron.items())
+
     def result(self):
         from gateway.session_poll_cache import _decode
+        note_page_hit(True)
         return _decode(self.encoded, self.clean)
 
 
 class _PageCache:
-    """Encoded stored pages whose verdicts never read a live route or a dynamic audience.
+    """Encoded stored pages with revalidated live verdicts and no dynamic audience.
 
     ``listing_lock`` covers lookup, SQL validation and publication; a generation sampled before the page's
     first SQLite read cannot match a later request if that read overlapped a commit.
@@ -494,21 +515,27 @@ class _PageCache:
 
     def get(self, key, generation, live, revision=None):
         page = self._held.get(key)
-        if page is None or (page.generation != generation and (revision is None or page.revision != revision)):
+        if page is None or page.examined.intersection(live):
             return None
-        if page.examined.intersection(live):
+        if revision is None and page.generation != generation:
+            return None
+        if revision is not None and page.revision != revision:
             return None
         self._held.move_to_end(key)
         return page
 
-    def put(self, key, generation, revision, examined, page):
+    def put(self, key, generation, revision, examined, mounted, page):
         from gateway.session_poll_cache import _encode
         encoded, clean, size = _encode(page, True)
         examined = frozenset(examined)
         size += sys.getsizeof(examined) + sum(sys.getsizeof(sid) for sid in examined)
+        size += sys.getsizeof(mounted) + sum(sys.getsizeof(sid) for sid in mounted)
+        cron = {row['session_id']: row.get('cron_job_id') for row in page['sessions']
+                if row['source'] == 'cron' and 'preview' in row}
+        size += sys.getsizeof(cron) + sum(sys.getsizeof(sid) + sys.getsizeof(job) for sid, job in cron.items())
         if old := self._held.pop(key, None):
             self._size -= old.size
-        self._held[key] = _Page(generation, revision, examined, encoded, clean, size)
+        self._held[key] = _Page(generation, revision, examined, mounted, cron, encoded, clean, size)
         self._size += size
         while len(self._held) > 128 or self._size > 16 * 1024 * 1024:
             _, old = self._held.popitem(last=False)
@@ -567,6 +594,7 @@ class _CachedReads:
         self.initial_live = live
         self.route_scope = route_scope
         self.examined = set()
+        self.mounted = {}
         self.page_safe = live is not None
         self.sessions = _CachedRepo(self, store.sessions, ('list_sessions', 'picker_session_facts'))
         self.bindings = _CachedRepo(self, store.bindings, ('listing_marks',))
@@ -751,21 +779,27 @@ def _import_carried(memo, profile_id) -> int:
     return count
 
 
-def _judged_closed(authority, actor, store, row, judge):
+def _judged_closed(authority, actor, store, row, judge, live_facts):
     """Whether ``_stored_closed`` offers *row*'s chat, or ``_SLOW`` when the batch's reads cannot say.
 
-    Judged here only for a chat that is its own tip and owner (no compression step, not trashed, not live): its
-    verdict then reads only its receipt and legacy binding, this row's route columns and its pending admissions,
+    Mounted chats are rechecked on each read. For an unmounted chat that is its own tip and owner and not trashed,
+    the verdict reads only its receipt and legacy binding, this row's route columns and its pending admissions,
     which the batch read at once (``bindings.listing_marks``). A verdict is kept under all of them and the asker,
     once ``_stored_closed`` judged it in the page's read generation; any change to one is a new key."""
     marks, memo, check, rule = judge
     sid = row.session_id
-    if (row.chat_id != sid or sid in marks.stepped or sid in marks.trashed
-            or authority.sessions.get(sid) is not None):
+    if row.chat_id != sid or sid in marks.stepped or sid in marks.trashed:
         return _SLOW
+    live = authority.sessions.get(sid)
+    if live is not None:
+        if not store.page_safe or row.end_reason == 'compression':
+            return _SLOW
+        offered = _closed_local_session(authority, actor, row, row, live_facts) is not None
+        store.mounted[sid] = offered
+        return offered
     if store.page_safe:
         store.examined.add(sid)
-        if sid in store.initial_live or row.source == 'cron' or row.end_reason == 'compression':
+        if sid in store.initial_live or row.end_reason == 'compression':
             store.page_safe = False
     route_scope = getattr(store, 'route_scope', None)
     key = (actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, sid, row.session_key, row.user_id,
@@ -796,25 +830,28 @@ def _judged_by_its_marks(store, sid, has_receipt):
     return (receipt.entry or {}).get('session_id') == sid and tuple(receipt.lineage) == (sid,)
 
 
+def _live_closed(authority, actor, owner, live, live_facts):
+    from gateway.session_live_listing import _execution_state, _masked_pending, _readable
+    from gateway.session_local_close import closed_idle_unviewed
+    rows, pending = live_facts
+    if owner not in rows:
+        rows, pending = _live_facts(authority, authority_persistence(authority), [owner])
+    if owner not in rows or not _readable(authority, actor, owner) or authority.sessions.get(owner) is not live:
+        return False
+    state = _execution_state(_masked_pending(live, pending.get(owner, [])))
+    return closed_idle_unviewed(live, state, rows[owner]['target_ended_at'])
+
+
 def _closed_local_session(authority, actor, row, tip, live_facts):
     """A canonical local session (created here, or adopted from main) its last viewer closed: main's
     picker listed it as resumable. None for anything else, including a session another principal owns."""
-    from gateway.session_live_listing import _execution_state, _masked_pending, _readable
-    from gateway.session_local_close import closed_idle_unviewed
     owner = tip.chat_id
     live = authority.sessions.get(owner) if owner else None
     if live is None:
         if not owner or not _stored_closed(authority, actor, owner):
             return None
-    else:
-        rows, pending = live_facts
-        if owner not in rows:
-            rows, pending = _live_facts(authority, authority_persistence(authority), [owner])
-        if owner not in rows or not _readable(authority, actor, owner) or authority.sessions.get(owner) is not live:
-            return None
-        state = _execution_state(_masked_pending(live, pending.get(owner, [])))
-        if not closed_idle_unviewed(live, state, rows[owner]['target_ended_at']):
-            return None
+    elif not _live_closed(authority, actor, owner, live, live_facts):
+        return None
     return {'id': owner, 'session_id': owner, 'resolved_id': owner, 'title': tip.title or row.title or '',
             'source': tip.source, 'started_at': row.started_at,
             'message_count': row.message_count, 'model': tip.model, 'running': False}

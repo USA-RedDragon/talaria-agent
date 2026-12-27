@@ -417,3 +417,139 @@ def test_stored_poll_snapshot_keeps_an_external_commit_out_of_a_partly_cached_pa
     assert not worker.is_alive() and committed.is_set()
     after = _poll(owner, actor, limit=1)['sessions'][0]
     assert (after['id'], after['title'], after['last_reply']) == (first, 'old first', 'new reply')
+
+
+@pytest.mark.parametrize('limit', [200, 20000])
+def test_hub_picker_rechecks_mounted_chats_without_rebuilding(poll_store, monkeypatch, limit):
+    owner, actor = poll_store
+    cold = _chat(owner, actor, 'cold')
+    sid = create_local_session(owner, actor, {'request_id': 'open', 'source': 'gui', 'model': 'fixture',
+                                              'toolsets': []}).session_id
+    live = owner.sessions[sid]
+    seed_session(owner.persistence, 'writer', 'subagent', parent_session_id=sid, model_config={'_delegate_from': sid})
+    expected = _poll(owner, actor, limit=limit)
+    assert [row['id'] for row in expected['sessions']] == [cold]
+    with closing(sqlite3.connect(raw_holder(owner.persistence).db_path)) as writer, writer:
+        writer.execute("UPDATE sessions SET message_count=message_count+1 WHERE id='writer'")
+    from gateway import rpc_latency
+    with monkeypatch.context() as mp, rpc_latency.observe('session.list', {'scope': 'stored'}):
+        mp.setattr(session_listing, '_stored_page', lambda *a, **kw: pytest.fail('stored page rebuilt'))
+        assert _poll(owner, actor, limit=limit) == expected
+        assert rpc_latency.current_stages()['page_hit_pct'] == 100
+    owner.persistence.sessions.end(sid, 'tui_close')
+    assert [row['id'] for row in _poll(owner, actor, limit=limit)['sessions']] == [sid, cold]
+    live.subscribers['viewer'] = actor
+    assert _poll(owner, actor, limit=limit) == expected
+    live.subscribers.clear()
+    assert _poll(owner, actor, limit=limit) == _direct(owner, actor, limit=limit)
+    live.settling['started'] = {'status': 'started', 'admission_id': 'started', 'seq': 1}
+    assert _poll(owner, actor, limit=limit) == expected
+    owner.sessions.pop(sid)
+    assert _poll(owner, actor, limit=limit) == _direct(owner, actor, limit=limit)
+
+
+def test_stored_page_rechecks_cron_identity_after_unrelated_writes(poll_store, monkeypatch):
+    owner, actor = poll_store
+    sid = _chat(owner, actor, 'scheduled')
+    holder = raw_holder(owner.persistence)
+    holder._execute_write(lambda conn: conn.execute("UPDATE sessions SET source='cron' WHERE id=?", (sid,)))
+    first = _poll(owner, actor)
+    assert [row['id'] for row in first['sessions']] == [sid]
+    assert 'cron_job_id' not in first['sessions'][0]
+    with monkeypatch.context() as mp:
+        mp.setattr(session_listing, '_stored_page', lambda *a, **kw: pytest.fail('stored page rebuilt'))
+        seed_session(owner.persistence, 'child', 'subagent', parent_session_id=sid, model_config={'_delegate_from': sid})
+        assert _poll(owner, actor) == first
+    monkeypatch.setattr(type(owner.persistence.sessions), 'cron_run_jobs', lambda self, ids: {sid: 'later-job'})
+    holder._execute_write(lambda conn: conn.execute("UPDATE sessions SET title='noise' WHERE id='child'"))
+    assert _poll(owner, actor)['sessions'][0]['cron_job_id'] == 'later-job'
+
+
+def test_mounted_recheck_does_not_reuse_generation_after_a_commit(poll_store, monkeypatch):
+    owner, actor = poll_store
+    sid = _chat(owner, actor, 'cold', title='old')
+    create_local_session(owner, actor, {'request_id': 'mounted', 'source': 'gui', 'model': 'fixture', 'toolsets': []})
+    assert _poll(owner, actor)['sessions'][0]['title'] == 'old'
+    visible = session_listing._page_visible
+
+    def commit(*args):
+        monkeypatch.setattr(session_listing, '_page_visible', visible)
+        owner.persistence.sessions.set_title(sid, 'new')
+        return visible(*args)
+
+    monkeypatch.setattr(session_listing, '_page_visible', commit)
+    assert _poll(owner, actor)['sessions'][0]['title'] == 'new'
+
+
+def test_picker_reconnect_rechecks_native_transport_before_reuse(poll_store, monkeypatch):
+    from dataclasses import replace
+
+    owner, actor = poll_store
+    sid = _chat(owner, actor, 'owner')
+    expected = _poll(owner, actor)
+    assert [row['id'] for row in expected['sessions']] == [sid]
+    peer = replace(actor, transport_id='peer')
+    assert not _poll(owner, peer)['sessions']
+    owner._native_legacy_transports[peer.transport_id] = peer
+    with monkeypatch.context() as mp:
+        mp.setattr(session_listing, '_stored_page', lambda *a, **kw: pytest.fail('stored page rebuilt'))
+        assert _poll(owner, peer) == expected
+    foreign = replace(actor, subject='other', transport_id='other')
+    owner._native_legacy_transports[foreign.transport_id] = foreign
+    assert not _poll(owner, foreign)['sessions']
+    owner._native_legacy_transports.pop(peer.transport_id)
+    assert not _poll(owner, peer)['sessions']
+
+
+@pytest.mark.parametrize('after_lookup', [False, True], ids=['before-lookup', 'after-lookup'])
+def test_mounted_stored_cache_hit_does_not_restore_retired_session(poll_store, monkeypatch, after_lookup):
+    from gateway import rpc_latency
+    from gateway.session_retirement import LISTING_READ, retire_idle
+
+    owner, actor = poll_store
+    sid = create_local_session(owner, actor, {'request_id': 'mounted', 'source': 'gui', 'model': 'fixture',
+                                              'toolsets': []}).session_id
+    live = owner.sessions[sid]
+    owner.persistence.sessions.end(sid, 'tui_close')
+    expected = _poll(owner, actor)
+    assert [row['id'] for row in expected['sessions']] == [sid]
+    with rpc_latency.observe('session.list', {'scope': 'stored'}):
+        assert _poll(owner, actor) == expected
+        assert rpc_latency.current_stages()['page_hit_pct'] == 100
+
+    retired = False
+
+    def retire():
+        nonlocal retired
+        if not retired:
+            retired = True
+            assert retire_idle(owner, sid, live, sid)
+
+    if after_lookup:
+        class RetiringSessions(dict):
+            def __contains__(self, key):
+                present = super().__contains__(key)
+                if present and key == sid and LISTING_READ.get():
+                    retire()
+                return present
+
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if value is live and key == sid and LISTING_READ.get():
+                    retire()
+                return value
+
+        monkeypatch.setattr(owner, 'sessions', RetiringSessions(owner.sessions))
+    else:
+        authorize_request = owner._authorize_request
+
+        def authorize_and_retire(actor, ref, capability):
+            authorize_request(actor, ref, capability)
+            if ref.session_id == sid and LISTING_READ.get():
+                retire()
+
+        monkeypatch.setattr(owner, '_authorize_request', authorize_and_retire)
+
+    assert _poll(owner, actor) == expected
+    assert retired
+    assert sid not in owner.sessions
