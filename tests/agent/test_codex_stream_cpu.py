@@ -132,3 +132,96 @@ def test_unusual_frame_values_and_exceptions_match_sdk(body, strict):
     with _client(body, strict=strict) as client:
         stock = observe(client, lambda stream: stream)
         assert observe(client, codex_runtime._codex_delta_stream) == stock
+
+@pytest.mark.parametrize('kind,platform,gap,batch', [
+    ('function_call_arguments', 'subagent', 0.025, True),
+    ('function_call_arguments', 'subagent', 0.0, False),
+    ('function_call_arguments', 'subagent', 0.5, False),
+    ('function_call_arguments', 'gui', 0.025, False),
+    ('output_text', 'subagent', 0.025, False),
+])
+def test_delegated_argument_stream_batches_blocking_reads(monkeypatch, kind, platform, gap, batch):
+    from agent.interrupt_control import InterruptControlMixin
+
+    class Agent(InterruptControlMixin):
+        provider = 'openai-codex'
+        _interrupt_requested = False
+
+        def _touch_activity(self, message):
+            activity.append(now[0])
+
+        def _client_log_context(self):
+            return 'test'
+
+    agent = Agent()
+    agent.platform = platform
+    now, activity, output, waits, blocked = [0.0], [], [], [], []
+    agent._fire_stream_delta = output.append
+    agent._fire_reasoning_delta = output.append
+    original_wait = codex_runtime.threading.Event.wait
+
+    def wait(event, timeout=None):
+        if event in getattr(agent, '_interrupt_waiters', ()):
+            waits.append((len(activity), timeout))
+            now[0] += timeout
+            return False
+        return original_wait(event, timeout)
+
+    def records():
+        for n in range(80):
+            due = (n + 1) * gap
+            if due > now[0]:
+                blocked.append(n)
+                now[0] = due
+            yield dict(type=f'response.{kind}.delta', delta='a', output_index=0, item_id='item')
+        yield dict(type='response.completed', response=dict(id='r', status='completed', output=[]))
+
+    monkeypatch.setattr(codex_runtime, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setattr(codex_runtime.threading.Event, 'wait', wait)
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kw: records()))
+    result = codex_runtime.run_codex_stream(agent, {'model': 'fixture'}, client=client)
+    assert result.status == 'completed' and len(activity) == 81
+    assert not getattr(agent, '_interrupt_waiters', None)
+    if batch:
+        assert len(blocked) < 40
+        assert waits[0][0] >= 3 and all(0 < timeout <= .125 for _, timeout in waits)
+        assert activity[0] == gap and now[0] <= 80 * gap + .125
+    else:
+        assert not waits
+    if kind == 'output_text':
+        assert output == ['a'] * 80
+
+
+@pytest.mark.parametrize('retired', [True, False])
+def test_argument_window_stops_before_another_pull(monkeypatch, retired):
+    from agent.interrupt_control import InterruptControlMixin, wake_interrupt_waiters
+
+    agent = InterruptControlMixin()
+    agent._interrupt_requested = False
+    now, entered = [0.0], []
+
+    def source():
+        for i in range(3):
+            now[0] += .020
+            yield dict(type='response.function_call_arguments.delta', delta=str(i))
+        pytest.fail('pulled again after cancellation')
+
+    def stop(wake, timeout):
+        assert wake in agent._interrupt_waiters
+        entered.append(timeout)
+        agent._interrupt_requested = True
+        wake_interrupt_waiters(agent)
+        return wake.is_set()
+
+    def check():
+        if retired and agent._interrupt_requested:
+            raise TimeoutError('retired')
+        return agent._interrupt_requested
+
+    monkeypatch.setattr(codex_runtime, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(codex_runtime.threading.Event, 'wait', stop)
+    reader = codex_runtime._argument_read_windows(agent, source(), check)
+    assert ''.join(next(reader)['delta'] for _ in range(3)) == '012'
+    with pytest.raises(TimeoutError if retired else StopIteration):
+        next(reader)
+    assert len(entered) == 1 and not agent._interrupt_waiters

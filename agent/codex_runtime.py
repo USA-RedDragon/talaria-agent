@@ -1196,6 +1196,29 @@ class _CodexResponseAssembler:
             error=self.terminal_error, service_tier=self.terminal_service_tier)
 
 
+def _argument_read_windows(agent, events, interrupted):
+    from agent.interrupt_control import interrupt_wakeup
+
+    blocked = 0
+    started = time.monotonic()
+    for event in events:
+        elapsed = time.monotonic() - started
+        yield event
+        if _event_field(event, 'type') != 'response.function_call_arguments.delta' or elapsed > .060:
+            blocked = 0
+        elif elapsed >= .002:
+            blocked += 1
+            if blocked >= 3:
+                with interrupt_wakeup(agent) as wake:
+                    if wake is not None:
+                        if interrupted():
+                            return
+                        wake.wait(.120)
+                        if interrupted():
+                            return
+        started = time.monotonic()
+
+
 def _consume_codex_event_stream(
     event_iter: Any, *, model: str, on_text_delta=None, on_reasoning_delta=None, on_commentary_message=None,
     on_first_delta=None, on_event=None, interrupt_check=None, on_commentary_delta=None,
@@ -1546,8 +1569,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 )
                 from agent.commentary_stream import CommentaryStream
                 commentary = CommentaryStream(agent) if wants_commentary else None
+                incoming = event_stream
+                if getattr(agent, "platform", None) == "subagent" and getattr(agent, "provider", None) == "openai-codex":
+                    incoming = _argument_read_windows(agent, event_stream, _interrupt_or_superseded)
                 final = _consume_codex_event_stream(
-                    event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
+                    incoming, model=model, on_text_delta=_fenced(_on_text_delta),
                     on_commentary_delta=_live(commentary.feed) if commentary else None,
                     on_reasoning_delta=_live(agent._fire_reasoning_delta),
                     on_commentary_message=_live(commentary.finish) if commentary else None,
