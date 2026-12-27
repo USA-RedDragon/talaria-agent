@@ -1974,6 +1974,13 @@ def create_job(
     return job
 
 
+def has_job_ref(ref: str) -> bool:
+    """Match dashboard ownership by exact id or normalized display name, including disabled jobs."""
+    jobs = load_jobs()
+    return (any(_coerce_job_text(job.get("id"), "unknown") == ref for job in jobs)
+            or any(_normalize_job_record(job)["name"] == ref for job in jobs))
+
+
 def get_job(job_id: str) -> Optional[dict[str, Any]]:
     """Get a job by ID."""
     job = next((j for j in load_jobs() if j["id"] == job_id), None)

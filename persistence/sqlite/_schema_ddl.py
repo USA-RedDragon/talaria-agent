@@ -5,7 +5,7 @@ import re
 import sqlite3
 from typing import Sequence
 
-from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
+from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -1022,7 +1022,88 @@ CREATE INDEX IF NOT EXISTS idx_finished_roster_noncanonical_agent
 """ + ''.join(triggers)
 
 
-DEFERRED_INDEX_SQL += _session_projection_revision_sql() + _finished_roster_revision_sql()
+def _cron_history_revision_sql() -> tuple[str, dict[str, str]]:
+    """Fence each job's rich pages, including implicit REPLACE deletes with recursive triggers off.
+
+    Ambiguous admissions share a bucket up to the first colon. A random generation also fences
+    rollback, restore, and divergent copies of a database that started at the same revision.
+    The NULL bucket identifies the store even on upgrades without store_instance_id. Seed it at
+    table creation so a settled open doesn't take a write lock.
+    """
+    principal = _sql_literal(CRON_PRINCIPAL_ID)
+    policy = 'gateway.local_policy.v1:'
+    request = f'substr(request_id, {len(CRON_REQUEST_PREFIX) + 1})'
+    legacy_job = f"substr(sid, {len('cron_') + 1}, length(sid) - {len('cron__YYYYmmdd_HHMMSS')})"
+    triggers = {}
+
+    def add(table, operation, sources, *, columns='', when='1'):
+        name = f'cron_history_{table}_{operation.lower()}'
+        affected = ' UNION ALL '.join(sources)
+        if table == 'session_admissions':
+            jobs = f'SELECT {request} AS job FROM ({affected}) WHERE principal_id = {principal}'
+        else:
+            jobs = f"""WITH affected(sid) AS ({affected})
+                SELECT {legacy_job} AS job FROM affected WHERE sid GLOB 'cron_*'
+                UNION ALL
+                SELECT {request} FROM affected CROSS JOIN session_admissions
+                WHERE principal_id = {principal} AND target_session_id = sid"""
+        triggers[name] = f"""CREATE TRIGGER IF NOT EXISTS {name}
+BEFORE {operation}{columns} ON {table} WHEN {when}
+BEGIN
+    INSERT INTO cron_history_revisions(bucket, revision)
+    SELECT substr(job, 1, instr(job || ':', ':') - 1), randomblob(16)
+    FROM ({jobs}) WHERE job IS NOT NULL
+    ON CONFLICT(bucket) DO UPDATE SET revision = excluded.revision;
+END;
+"""
+
+    def cron_session(sid):
+        return f"SELECT id FROM sessions WHERE id = {sid} AND source = 'cron'"
+
+    for op, rows in [('INSERT', ('new',)), ('DELETE', ('old',)), ('UPDATE', ('old', 'new'))]:
+        sessions = [f"SELECT {row}.id WHERE {row}.source = 'cron'" for row in rows]
+        messages = [cron_session(f'{row}.session_id') for row in rows]
+        admissions = [f'SELECT {row}.principal_id AS principal_id, {row}.request_id AS request_id' for row in rows]
+        policies = [cron_session(f'substr({row}.key, {len(policy) + 1})') + f" AND {row}.key GLOB '{policy}*'"
+                    for row in rows]
+        prompts = [f"SELECT id FROM sessions WHERE source = 'cron' AND system_prompt_hash = {row}.hash"
+                   for row in rows]
+        if 'new' in rows:
+            sessions.extend([cron_session('new.id'),
+                             "SELECT id FROM sessions WHERE source = 'cron' AND title = new.title",
+                             "SELECT id FROM sessions WHERE source = 'cron' AND rowid = new.rowid"])
+            messages.append(cron_session('(SELECT session_id FROM messages WHERE id = new.id)'))
+            admissions.append('SELECT principal_id, request_id FROM session_admissions '
+                              'WHERE seq = new.seq OR admission_id = new.admission_id')
+            policies.append(cron_session(f'(SELECT substr(key, {len(policy) + 1}) FROM state_meta '
+                                         f"WHERE rowid = new.rowid AND key GLOB '{policy}*')"))
+            prompts.append("SELECT id FROM sessions WHERE source = 'cron' AND system_prompt_hash = "
+                           "(SELECT hash FROM system_prompts WHERE rowid = new.rowid)")
+        rowids = ', rowid, _rowid_, oid'
+        session_guard = ("old.source = 'cron' OR new.source = 'cron' OR new.id IS NOT old.id OR "
+                         "new.title IS NOT old.title OR new.rowid IS NOT old.rowid")
+        add('sessions', op, sessions, when=session_guard if op == 'UPDATE' else '1')
+        add('messages', op, messages, when="EXISTS (" + " UNION ALL ".join(messages) + ")",
+            columns=' OF id, session_id, role, content, display_kind, timestamp' + rowids if op == 'UPDATE' else '')
+        add('session_admissions', op, admissions,
+            columns=' OF seq, admission_id, principal_id, request_id, target_session_id' + rowids if op == 'UPDATE' else '')
+        policy_guard = [f"{row}.key GLOB '{policy}*'" for row in rows]
+        if op == 'INSERT':
+            policy_guard.append(f"EXISTS (SELECT 1 FROM state_meta WHERE rowid = new.rowid AND key GLOB '{policy}*')")
+        elif op == 'UPDATE':
+            policy_guard.append('new.rowid IS NOT old.rowid')
+        add('state_meta', op, policies, when=' OR '.join(policy_guard))
+        add('system_prompts', op, prompts)
+    definitions = {name: sql.replace('IF NOT EXISTS ', '', 1).rstrip(';\n') for name, sql in triggers.items()}
+    return """
+CREATE TABLE IF NOT EXISTS cron_history_revisions AS SELECT NULL AS bucket, randomblob(16) AS revision;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_history_bucket ON cron_history_revisions(bucket);
+CREATE INDEX IF NOT EXISTS idx_cron_history_prompt ON sessions(system_prompt_hash) WHERE source = 'cron';
+""" + ''.join(f'DROP TRIGGER IF EXISTS {name};\n{sql}' for name, sql in triggers.items()), definitions
+
+
+_CRON_HISTORY_SQL, CRON_HISTORY_TRIGGERS = _cron_history_revision_sql()
+DEFERRED_INDEX_SQL += _session_projection_revision_sql() + _finished_roster_revision_sql() + _CRON_HISTORY_SQL
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

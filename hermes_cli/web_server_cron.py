@@ -287,8 +287,7 @@ def _find_cron_job_profile(job_id: str) -> Optional[str]:
         name = str(profile.get("name") or "")
         if not name:
             continue
-        jobs = _call_cron_for_profile(name, "list_jobs", True, include_execution_state=False)
-        if any(j.get("id") == job_id or j.get("name") == job_id for j in jobs):
+        if _call_cron_for_profile(name, "has_job_ref", job_id):
             return name
     return None
 

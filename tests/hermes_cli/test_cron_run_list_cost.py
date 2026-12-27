@@ -1,16 +1,22 @@
+import json
+import os
+import random
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
 from cron import executions, jobs
 from hermes_cli import profiles
+from hermes_cli.web_routers import cron as routes
 from hermes_cli.web_routers.cron import _list_cron_job_runs_sync
 from hermes_cli.web_server_cron import _cron_store_scope
 from persistence.conversation.sessions import SessionWindow
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store import portability
 from persistence_assembly import open_persistence_reader
 
 _START = 1_798_329_600
@@ -90,21 +96,22 @@ def test_repeated_run_list_bounds_sql_work_on_a_busy_history(history, monkeypatc
         return _list_cron_job_runs_sync(history[1], 'reporting', 20)
 
     expected_ids = [_sid(i) for i in range(_AGENT_RUNS - 1, _AGENT_RUNS - 21, -1)]
-    expected = poll()
-    assert [row['id'] for row in expected['runs']] == expected_ids
-    start = time.thread_time_ns()
-    repeated = [poll() for _ in range(8)]
-    cpu_ms = (time.thread_time_ns() - start) / 8_000_000
-    assert repeated == [expected] * 8
-
     original = StoreHolder._read_ctx
+    rich_row = portability._rich_row
+    shaped = []
+
+    def record_shape(row):
+        shaped.append(row['id'])
+        return rich_row(row)
+
+    monkeypatch.setattr(portability, '_rich_row', record_shape)
     statements = []
     checkouts = []
     vm_steps = 0
 
     def progress():
         nonlocal vm_steps
-        vm_steps += 1000
+        vm_steps += 1
         return 0
 
     @contextmanager
@@ -112,7 +119,7 @@ def test_repeated_run_list_bounds_sql_work_on_a_busy_history(history, monkeypatc
         with original(holder, **kwargs) as conn:
             checkouts.append(holder.db_path)
             conn.set_trace_callback(statements.append)
-            conn.set_progress_handler(progress, 1000)
+            conn.set_progress_handler(progress, 1)
             try:
                 yield conn
             finally:
@@ -120,13 +127,43 @@ def test_repeated_run_list_bounds_sql_work_on_a_busy_history(history, monkeypatc
                 conn.set_trace_callback(None)
 
     monkeypatch.setattr(StoreHolder, '_read_ctx', observe)
+    expected = poll()
+    assert [row['id'] for row in expected['runs']] == expected_ids
+    assert sum('AS cron_execution_id' in sql for sql in statements) == 1
+    assert shaped == expected_ids
+    shaped.clear()
+    assert 0 < vm_steps < 100_000
+    print(f'cold cron runs: {len(statements)} SQL; {vm_steps} VM steps')
+    checkouts.clear()
+    statements.clear()
+    vm_steps = 0
+    owner, _ = history
+    with closing(sqlite3.connect(owner / 'state.db')) as writer, writer:
+        writer.execute('INSERT INTO sessions(id, source, started_at) VALUES (?, ?, ?)',
+                       ('cron_other_20261227_120000', 'cron', _timestamp(1850)))
+        writer.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                       ('cron_other_20261227_120000', 'Other report', _timestamp(1850)))
+        writer.execute('UPDATE sessions SET title=? WHERE id=?', ('Chat update', _sid(1700)))
+        writer.execute('UPDATE messages SET content=? WHERE session_id=?', ('New text', _sid(1700)))
+        writer.execute('UPDATE session_admissions SET request_id=? WHERE target_session_id=?',
+                       ('another-chat', _sid(1700)))
+        writer.execute('INSERT INTO state_meta(key, value) VALUES (?, ?)',
+                       (f'gateway.local_policy.v1:{_sid(1700)}', '{}'))
     assert poll() == expected
-    print(f'cron runs: {cpu_ms:.3f} CPU ms/poll; {len(statements)} SQL; {vm_steps} VM steps (rounded down)')
+    print(f'warm cron runs: {len(statements)} SQL; {vm_steps} VM steps')
     assert checkouts == [history[0] / 'state.db'] * 2
-    probe, query = statements
-    assert probe == 'PRAGMA application_id'
-    assert 'AS cron_execution_id' in query
-    assert vm_steps < 100_000
+    assert statements[0] == 'PRAGMA application_id'
+    assert sum('cron_history_revisions' in sql for sql in statements) == 1
+    assert not any('AS cron_execution_id' in sql for sql in statements)
+    assert shaped == []
+    assert vm_steps < 1_000
+    monkeypatch.setattr(StoreHolder, '_read_ctx', original)
+    monkeypatch.setattr(portability, '_rich_row', rich_row)
+    start = time.thread_time_ns()
+    repeated = [poll() for _ in range(8)]
+    cpu_ms = (time.thread_time_ns() - start) / 8_000_000
+    assert repeated == [expected] * 8
+    print(f'warm cron runs: {cpu_ms:.3f} CPU ms/poll')
     assert cpu_ms < 30
 
 
@@ -137,6 +174,14 @@ def test_resolving_run_list_owner_does_not_load_other_jobs_execution_state(histo
 
     original = executions._transaction
     statements = []
+    loads = []
+    load_jobs = jobs.load_jobs
+
+    def record_load():
+        loads.append(jobs._current_cron_store().jobs_file)
+        return load_jobs()
+
+    monkeypatch.setattr(jobs, 'load_jobs', record_load)
 
     @contextmanager
     def observe():
@@ -148,7 +193,8 @@ def test_resolving_run_list_owner_does_not_load_other_jobs_execution_state(histo
                 conn.set_trace_callback(None)
 
     monkeypatch.setattr(executions, '_transaction', observe)
-    assert _list_cron_job_runs_sync(job, 'default', 20) == expected
+    assert _list_cron_job_runs_sync(job, limit=20) == expected
+    assert loads.count(history[0] / 'cron' / 'jobs.json') == 1
     selects = [sql.strip() for sql in statements if sql.lstrip().startswith('SELECT')]
     assert len(selects) == 1
     [ownership_query] = selects
@@ -205,3 +251,158 @@ def test_run_list_matches_window_and_reads_fresh_session_and_ledger_rows(history
         assert updated[0] == {**dashboard[0], 'ended_at': after[0]['ended_at'], 'last_active': after[0]['last_active'],
                               'preview': after[0]['preview'], 'title': 'CANCELLED · test cancellation',
                               'is_active': False, 'transcript_revision': after[0]['transcript_revision']}
+
+
+@pytest.mark.asyncio
+async def test_cached_page_rechecks_live_owner_clock_and_output_documents(history, monkeypatch):
+    owner, job = history
+    newest = _AGENT_RUNS - 1
+    now = _timestamp(newest) + 10
+    monkeypatch.setattr(routes, 'time', SimpleNamespace(time=lambda: now))
+
+    async def poll():
+        return (await routes.list_cron_job_runs(job, limit=5))['runs']
+
+    first = (await poll())[0]
+    assert first['id'] == _sid(newest) and first['profile'] == 'reporting'
+    assert first['is_active'] and not first['scheduler_owned']
+    first['title'] = 'mutated'
+    now += 300
+    with closing(sqlite3.connect(owner / 'cron' / 'executions.db')) as writer, writer:
+        writer.execute("UPDATE executions SET status='running', pid=?, finished_at=NULL WHERE id=?",
+                       (os.getpid(), _fire(newest)))
+    live = (await poll())[0]
+    assert not live['is_active'] and live['scheduler_owned']
+    assert live['title'] == f'Session {newest}'
+    doc = owner / 'cron' / 'output' / job / '2030-01-01_12-00-00.md'
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text('new script output', encoding='utf-8')
+    assert (await poll())[0]['preview'] == 'new script output'
+    doc.unlink()
+    assert (await poll())[0] == live
+
+
+def test_cron_owner_hints_and_name_collisions_keep_the_original_lookup(history):
+    owner, job = history
+    default = owner.parent.parent
+    with _cron_store_scope(owner):
+        original = jobs.get_job(job)
+    with _cron_store_scope(default):
+        jobs.save_jobs([{**original, 'enabled': False},
+                        {**original, 'id': 'shadow', 'name': ' other-0 '},
+                        {**original, 'id': 'duplicate', 'name': original['name']}])
+    with StoreHolder(default / 'state.db') as holder:
+        holder._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO sessions(id, source, started_at) VALUES (?, 'cron', ?)",
+            ((f'cron_{ref}_20261226_120000', _timestamp(i))
+             for i, ref in enumerate([job, 'other-0', original['name']]))))
+    for ref, hint, expected in [
+        (job, 'reporting', 'reporting'), (job, 'default', 'default'), (job, None, 'default'),
+        ('other-0', None, 'default'), ('other-0', 'reporting', 'reporting'),
+        (original['name'], None, 'default'), ('other-1', 'default', 'reporting'),
+    ]:
+        assert routes._job_owner_profile(ref, hint) == expected
+        rows = _list_cron_job_runs_sync(ref, hint, 1)['runs']
+        if expected == 'default':
+            assert [(row['id'], row['profile']) for row in rows] == [(f'cron_{ref}_20261226_120000', expected)]
+        elif ref == job:
+            assert [(row['id'], row['profile']) for row in rows] == [(_sid(_AGENT_RUNS - 1), expected)]
+        else:
+            assert rows[0]['source'] == 'cron_output'
+    with _cron_store_scope(default):
+        jobs.save_jobs([], replace=True)
+    assert _list_cron_job_runs_sync(job, limit=1)['runs'][0]['profile'] == 'reporting'
+
+
+def test_unmigrated_cron_history_reads_through_until_writer_installs_the_fence(tmp_path):
+    from persistence.sqlite._schema_ddl import CRON_HISTORY_TRIGGERS
+
+    path = tmp_path / 'state.db'
+    with StoreHolder(path):
+        pass
+    with closing(sqlite3.connect(path)) as writer, writer:
+        for name in CRON_HISTORY_TRIGGERS:
+            writer.execute(f'DROP TRIGGER {name}')
+        writer.execute('DROP TABLE cron_history_revisions')
+        writer.execute("DELETE FROM state_meta WHERE key='store_instance_id'")
+
+    def reads():
+        statements = []
+        for _ in range(2):
+            with StoreHolder(path, read_only=True) as reader:
+                reader._conn.set_trace_callback(statements.append)
+                assert portability.list_cron_job_runs(reader, 'missing') == []
+        return sum('AS cron_execution_id' in sql for sql in statements)
+
+    assert reads() == 2
+    with StoreHolder(path):
+        pass
+    assert reads() == 1
+
+
+def test_cron_page_parity_across_independent_writes(tmp_path):
+    rng = random.Random(292)
+    path = tmp_path / 'state.db'
+    job_ids = ['a', 'b:extra', 'b']
+    sessions = [_sid(i) for i in range(8)]
+    legacy = 'cron_b:extra_20270105_000000'
+    with StoreHolder(path):
+        pass
+    with closing(sqlite3.connect(path)) as writer, open_persistence_reader(path) as store:
+        def check_pages():
+            for job in job_ids:
+                def page(limit, offset=0):
+                    return [row.as_cron_row() for row in store.sessions.list_cron_job_runs(
+                        job, SessionWindow(limit, offset))]
+
+                whole = page(None)
+                assert page(10) == whole
+                assert page(2, 1) == whole[1:3]
+
+        check_pages()
+        with writer:
+            writer.execute("INSERT INTO system_prompts VALUES ('hash', 'before')")
+            writer.executemany("INSERT INTO sessions(id, source, started_at, system_prompt_hash) "
+                               "VALUES (?, 'cron', ?, 'hash')",
+                               ((sid, _timestamp(i)) for i, sid in enumerate([*sessions, legacy])))
+            writer.executemany("INSERT INTO session_admissions(admission_id, request_id, principal_id, "
+                               "target_session_id, lineage_json, payload_json, payload_digest, intent, status) "
+                               "VALUES (?, ?, 'cron-owner', ?, '{}', '{}', 'test', 'queue', 'terminal')",
+                               ((sid, f'cron:{job_ids[i % 2]}:{i}', sid) for i, sid in enumerate(sessions)))
+            writer.executemany("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                               ((sid, f'preview {i}', _timestamp(i)) for i, sid in enumerate([*sessions, legacy])))
+        check_pages()
+        for i in range(64):
+            sid = rng.choice(sessions)
+            job = rng.choice(job_ids)
+            policy = json.dumps({'policy': {'request_json': json.dumps({'cron_job': {'id': job}})}})
+            sql, params = rng.choice([
+                ('UPDATE sessions SET started_at=?, input_tokens=? WHERE id=?', (_timestamp(i), i, sid)),
+                ('UPDATE sessions SET source=? WHERE id=?', (rng.choice(['gui', 'cron']), sid)),
+                ('UPDATE messages SET content=?, timestamp=? WHERE session_id=?', (f'edit {i}', _timestamp(i), sid)),
+                ('UPDATE messages SET display_kind=? WHERE session_id=?', (rng.choice(['hidden', None]), sid)),
+                ('UPDATE session_admissions SET request_id=? WHERE admission_id=?', (f'cron:{job}:{i}', sid)),
+                ('UPDATE session_admissions SET target_session_id=? WHERE admission_id=?', (rng.choice(sessions), sid)),
+                ('INSERT OR REPLACE INTO state_meta VALUES (?, ?)', (f'gateway.local_policy.v1:{sid}', policy)),
+                ('UPDATE system_prompts SET prompt=?', (f'prompt {i}',)),
+                ('UPDATE sessions SET title=? WHERE id=?', (f'title {i}', legacy)),
+            ])
+            with writer:
+                writer.execute(sql, params)
+            check_pages()
+        with writer:
+            writer.execute("INSERT OR REPLACE INTO sessions(id, source, title, started_at) "
+                           "SELECT 'replacement', 'gui', title, started_at FROM sessions WHERE id=?", (legacy,))
+        check_pages()
+        with writer:
+            writer.execute('DROP TRIGGER cron_history_sessions_update')
+        check_pages()
+        with writer:
+            writer.execute("UPDATE sessions SET output_tokens=42 WHERE source='cron'")
+        check_pages()
+        with writer:
+            writer.execute('CREATE TRIGGER cron_history_sessions_update AFTER UPDATE ON sessions BEGIN SELECT 1; END')
+        check_pages()
+        with writer:
+            writer.execute("UPDATE sessions SET output_tokens=43 WHERE source='cron'")
+        check_pages()

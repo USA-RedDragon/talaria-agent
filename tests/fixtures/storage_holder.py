@@ -315,6 +315,13 @@ def schema_sql():
     return SCHEMA_SQL
 
 
+def drop_admission_triggers(conn):
+    from persistence.sqlite._schema_ddl import CRON_HISTORY_TRIGGERS
+    conn.execute("DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard")
+    for name in CRON_HISTORY_TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+
 def schema_version():
     """The schema version the store stamps on a store it creates or upgrades."""
     from persistence.sqlite._schema_ddl import SCHEMA_VERSION

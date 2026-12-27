@@ -1,6 +1,10 @@
 """Rich session rows, cron runs, skill-scaffolded sessions and working directories."""
 
 
+import sqlite3
+import sys
+import threading
+from collections import OrderedDict
 from typing import Any, Optional
 from persistence.sqlite._state.keys import (
     CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX, cron_request_range, cron_run_from_request, legacy_cron_run_job,
@@ -9,7 +13,7 @@ from persistence.sqlite._state.keys import (
 from persistence.sqlite._state.common import _shape_preview
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import _parse_schema_columns
-from persistence.sqlite._schema_ddl import SCHEMA_SQL
+from persistence.sqlite._schema_ddl import CRON_HISTORY_TRIGGERS, SCHEMA_SQL
 from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.sql_common import _sql_preview_raw, _sql_session_last_active
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
@@ -109,6 +113,56 @@ def distinct_session_cwds(holder: StoreHolder, include_archived: bool = False) -
             for r in rows]
 
 
+_CRON_PAGE_LIMIT = 128
+_CRON_CACHE_BYTES = 16 * 1024 * 1024
+_cron_pages: OrderedDict[tuple, tuple[list[dict[str, Any]], int]] = OrderedDict()
+_cron_pages_lock = threading.Lock()
+
+
+def _cron_stamp(conn: sqlite3.Connection, job: str) -> Optional[tuple]:
+    try:
+        row = conn.execute(
+            "SELECT revision, (SELECT schema_version FROM pragma_schema_version), "
+            "(SELECT revision FROM cron_history_revisions WHERE bucket = ?) "
+            "FROM cron_history_revisions WHERE bucket IS NULL", (job.partition(':')[0],)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if 'no such table: cron_history_revisions' not in str(exc):
+            raise
+        return None
+    return tuple(row) if row and row[0] else None
+
+
+def _cron_page_rows(holder: StoreHolder, sql: str, params: dict) -> list[dict[str, Any]]:
+    """Keep immutable SQLite values across short-lived dashboard readers, not owner or clock projections."""
+    job = params['job_id']
+    if not holder.read_only or not holder._db_file_identity or not 0 < params['limit'] <= 100 or '\0' in job:
+        return [_rich_row(row) for row in _read_rows(holder, sql, params)]
+    with holder._read_ctx() as conn:
+        stamp = None if conn.in_transaction else _cron_stamp(conn, job)
+        if stamp is None:
+            return [_rich_row(row) for row in conn.execute(sql, params)]
+        key = (holder.db_path, holder._db_file_identity, stamp, job, params['limit'], params['offset'])
+        with _cron_pages_lock:
+            if key in _cron_pages:
+                _cron_pages.move_to_end(key)
+                return _cron_pages[key][0]
+        rows = conn.execute(sql, params).fetchall()
+        present = dict(conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'cron_history_*'"))
+        stable = present == CRON_HISTORY_TRIGGERS and _cron_stamp(conn, job) == stamp
+    rows = [_rich_row(row) for row in rows]
+    if not stable:
+        return rows
+    size = sys.getsizeof(job) + sum(sys.getsizeof(row) + sum(map(sys.getsizeof, row.values())) for row in rows)
+    if size <= _CRON_CACHE_BYTES:
+        with _cron_pages_lock:
+            _cron_pages[key] = rows, size
+            total = sum(entry[1] for entry in _cron_pages.values())
+            while len(_cron_pages) > _CRON_PAGE_LIMIT or total > _CRON_CACHE_BYTES:
+                total -= _cron_pages.popitem(last=False)[1][1]
+    return rows
+
+
 def list_cron_job_runs(holder: StoreHolder, job_id: str, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
     """Run sessions of one cron job, newest first, in the ``list_sessions_rich`` row shape,
     stamped with ``cron_job_id`` and ``cron_execution_id`` (None for a pre-unified run).
@@ -131,9 +185,11 @@ def list_cron_job_runs(holder: StoreHolder, job_id: str, limit: int = 20, offset
         prompt_select=f",\n                {_PROMPT_RESOLVED_SQL}",
         from_sql=f"({_CRON_RUN_PAGE_SQL}) page CROSS JOIN sessions s",
     )
-    rows = _read_rows(holder, query, {"prefix": prefix, "prefix_hi": prefix_hi, "request_lo": request_lo,
-                                   "request_hi": request_hi, "job_id": job_id, "limit": limit, "offset": offset})
-    return [{**_rich_row(row), "cron_job_id": job_id} for row in rows]
+    rows = _cron_page_rows(holder, query, {
+        "prefix": prefix, "prefix_hi": prefix_hi, "request_lo": request_lo, "request_hi": request_hi,
+        "job_id": job_id, "limit": limit, "offset": offset,
+    })
+    return [{**row, "cron_job_id": job_id} for row in rows]
 
 
 def cron_run_identity(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:

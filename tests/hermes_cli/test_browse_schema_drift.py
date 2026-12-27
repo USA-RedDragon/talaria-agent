@@ -21,6 +21,7 @@ from persistence_assembly import open_persistence, open_store_admin, profile_sco
 from tests.fixtures.storage_holder import (
     browse_budgets,
     browse_integrity_scan,
+    drop_admission_triggers,
     forget_slow_scans,
     raw_holder,
     schema_version,
@@ -39,7 +40,7 @@ def _pre_merge_store(path, *, version=31):
         seed_session(store, "kept", "cli")
         seed_messages(store, "kept", {"role": "user", "content": "history survives"})
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard")
+        drop_admission_triggers(conn)
         for table in reversed(_ADDED_TABLES):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_local_created_started")

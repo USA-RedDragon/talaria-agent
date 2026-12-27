@@ -137,10 +137,8 @@ def _job_owner_profile(job_id: str, profile: Optional[str]) -> Optional[str]:
     wins, so deliberately scoped lookups (the same job id in two profiles,
     e.g. a copied jobs.json) keep reading the named profile.
     """
-    if profile:
-        jobs = _call_cron_for_profile(profile, "list_jobs", True, include_execution_state=False)
-        if any(j.get("id") == job_id or j.get("name") == job_id for j in jobs):
-            return profile
+    if profile and _call_cron_for_profile(profile, "has_job_ref", job_id):
+        return profile
     return _find_cron_job_profile(job_id)
 
 
@@ -403,7 +401,6 @@ def _execution_status_title(status: str, error: str, fallback: str) -> str:
 
 
 def _list_cron_output_runs(
-    job: Optional[dict[str, Any]],
     canonical_job_id: str,
     profile: Optional[str],
     limit: int,
@@ -453,6 +450,7 @@ def _list_cron_output_runs(
     # No output docs survived (pruned or never written) but the job HAS run:
     # surface one metadata-only row from last_run_at/last_status instead of the
     # bare "No runs" the issue reports.
+    job = _call_cron_for_profile(profile, "get_job", canonical_job_id) if profile else None
     latest_ts = _cron_job_last_run_timestamp(job)
     if latest_ts is None:
         return [], attempts
@@ -551,13 +549,6 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
     cross-profile.
     """
     selected = _job_owner_profile(job_id, profile)
-    # job_id may be a human name; resolve to the canonical id used in run-session ids.
-    canonical = job_id
-    job = None
-    if selected:
-        job = _call_cron_for_profile(selected, "get_job", job_id)
-        if job and job.get("id"):
-            canonical = str(job["id"])
 
     try:
         limit_n = max(1, min(int(limit), 100))
@@ -568,12 +559,12 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
         store = _open_session_db_for_profile(selected, read_only=True)
         try:
             session_runs = [run.as_cron_row() for run in
-                            store.sessions.list_cron_job_runs(canonical, SessionWindow(limit=limit_n))]
+                            store.sessions.list_cron_job_runs(job_id, SessionWindow(limit=limit_n))]
         finally:
             store.close()
 
         now = time.time()
-        inflight = _live_inflight_execution(canonical)
+        inflight = _live_inflight_execution(job_id)
         for s in session_runs:
             s["is_active"] = s.get("ended_at") is None and (now - s.get("last_active", s.get("started_at", 0))) < 300
             s["scheduler_owned"] = _run_owned_by(s, inflight)
@@ -581,9 +572,9 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
             if selected:
                 s["profile"] = selected
 
-        docs, attempts = _list_cron_output_runs(job, canonical, selected, limit_n)
+        docs, attempts = _list_cron_output_runs(job_id, selected, limit_n)
 
-    return {"runs": _reconcile_cron_runs(session_runs, docs, attempts, canonical, limit_n), "limit": limit_n}
+    return {"runs": _reconcile_cron_runs(session_runs, docs, attempts, job_id, limit_n), "limit": limit_n}
 
 
 # A doc within this of a session's span can be that session's run's doc (see _doc_matches_session).

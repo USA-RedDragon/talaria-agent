@@ -11,6 +11,7 @@ import pytest
 from persistence import PermanentStoreError, ProfileScope
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite.admin import SQLiteStoreAdmin
+from tests.fixtures.storage_holder import drop_admission_triggers
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 _ADDED_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
@@ -42,7 +43,7 @@ def _store_lagging(path: Path) -> Path:
 def _drop_added_schema(path: Path) -> Path:
     """Remove the four declared tables and three declared columns again."""
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard")
+        drop_admission_triggers(conn)
         for table in reversed(_ADDED_TABLES):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_local_created_started")
