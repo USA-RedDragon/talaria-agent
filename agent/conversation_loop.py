@@ -1802,6 +1802,7 @@ def run_conversation(
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     with interrupt_scope_of_turn(agent), native_turn_images(user_message):
+        agent._codex_round_cache = {}
         try:
             result = _run_conversation_turn(
                 agent,
@@ -1822,6 +1823,7 @@ def run_conversation(
                 user_authorship=user_authorship,
             )
         finally:
+            agent._codex_round_cache = None
             end_voice_turn_route(agent)
             agent._resume_turn_rows = None  # a resume is this turn's only (a cached agent runs the next one)
             # Every turn exit (early returns included): a machine session stops warming; a chat a

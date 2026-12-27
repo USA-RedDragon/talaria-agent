@@ -37,6 +37,10 @@ def _is_plain_json_data(value: Any) -> bool:
     return False
 
 
+def sdk_transform_enabled() -> bool:
+    return os.environ.get(ESCAPE_HATCH_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def bypass_sdk_request_transform(
     request_kwargs: dict,
     fields: tuple[str, ...] = RESPONSES_BYPASS_FIELDS,
@@ -51,7 +55,7 @@ def bypass_sdk_request_transform(
     (``messages`` on chat.completions) and keeps the field's position in the JSON
     body, so the bytes — and therefore any byte-keyed prompt cache — are unchanged.
     """
-    if os.environ.get(ESCAPE_HATCH_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+    if sdk_transform_enabled():
         return request_kwargs
     moved = {f: request_kwargs[f] for f in fields
              if isinstance(request_kwargs.get(f), (dict, list)) and _is_plain_json_data(request_kwargs[f])}

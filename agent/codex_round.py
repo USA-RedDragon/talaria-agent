@@ -1,0 +1,132 @@
+"""Turn-local Responses request fragments, after all hooks and the SDK scalar transform."""
+
+from __future__ import annotations
+
+from agent.sdk_transform_bypass import (
+    bypass_sdk_request_transform,
+    sdk_transform_enabled,
+)
+
+_MAX_BYTES = 2 * 1024 * 1024
+_MAX_ITEMS = 4096
+
+
+def snapshot(value):
+    """Detach every container; only exact JSON primitives can be shared with hooks."""
+    kind = type(value)
+    if kind is str or value is None or kind is bool or kind is int or kind is float:
+        return value
+    if kind is dict:
+        result = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("not a plain JSON key")
+            result[key] = snapshot(item)
+        return result
+    if kind is list:
+        return list(map(snapshot, value))
+    raise TypeError("not plain JSON")
+
+
+def matches(saved, value):
+    """Unlike ==, preserve key order, signed zero and integer vs boolean vs float."""
+    if saved is value:
+        return True
+    kind = type(saved)
+    if kind is not type(value):
+        return False
+    if kind is dict:
+        if len(saved) != len(value):
+            return False
+        for (k, v), (key, item) in zip(saved.items(), value.items()):
+            if (
+                type(key) is not str
+                or k != key
+                or (v is not item and not matches(v, item))
+            ):
+                return False
+        return True
+    if kind is list:
+        return len(saved) == len(value) and all(map(matches, saved, value))
+    if kind is float:
+        return saved.hex() == value.hex()
+    return saved == value
+
+
+def _array(cache, field, rows, dumps):
+    previous, encoded = cache.get(field, ([], b"[]"))
+    count = len(previous)
+    if not count or count > len(rows) or not all(map(matches, previous, rows)):
+        saved = snapshot(rows)
+        encoded = dumps(saved)
+    elif count < len(rows):
+        tail = snapshot(rows[count:])
+        saved = previous + tail
+        encoded = b"".join((memoryview(encoded)[:-1], b",", dumps(tail)[1:]))
+    else:
+        return encoded
+    if len(encoded) <= _MAX_BYTES and len(rows) <= _MAX_ITEMS:
+        cache[field] = saved, encoded
+    else:
+        cache.pop(field, None)
+    return encoded
+
+
+def create_stream(agent, client, kwargs):
+    """Use a request-private resource, never edit the client's shared methods or stream.
+
+    The pinned synchronous SDK merges the two bypassed fields last, in order.
+    Keep its original transform for every other field and for unknown shapes.
+    """
+    import openai
+
+    def standard():
+        return client.responses.create(**bypass_sdk_request_transform(kwargs))
+
+    cache = getattr(agent, "_codex_round_cache", None)
+    if (
+        type(cache) is not dict
+        or getattr(agent, "provider", None) != "openai-codex"
+        or getattr(openai, "__version__", None) != "2.54.0"
+        or type(client) is not openai.OpenAI
+        or kwargs.get("extra_body") is not None
+        and (type(kwargs["extra_body"]) is not dict or kwargs["extra_body"])
+        or type(kwargs.get("input")) is not list
+        or len(kwargs["input"]) < 8
+        or ("tools" in kwargs and type(kwargs["tools"]) is not list)
+        or sdk_transform_enabled()
+    ):
+        return standard()
+    from openai._base_client import _merge_mappings, openapi_dumps
+    from openai._utils import strip_not_given
+    from openai.resources.responses import Responses
+
+    if type(client.responses) is not Responses or "create" in vars(client.responses):
+        return standard()
+    request = dict(kwargs)
+    request.pop("extra_body", None)
+    try:
+        fragments = [
+            b',"input":',
+            _array(cache, "input", request.pop("input"), openapi_dumps),
+        ]
+        if "tools" in request:
+            fragments.extend(
+                (
+                    b',"tools":',
+                    _array(cache, "tools", request.pop("tools"), openapi_dumps),
+                )
+            )
+    except (TypeError, RecursionError):
+        return standard()
+
+    def post(path, *, body, options, **params):
+        scalars = _merge_mappings(strip_not_given(body), {})
+        if not scalars or "input" in scalars or "tools" in scalars:
+            return standard()
+        content = b"".join((openapi_dumps(scalars)[:-1], *fragments, b"}"))
+        return client.post(path, content=content, options=options, **params)
+
+    resource = Responses(client)
+    resource._post = post
+    return resource.create(**request)
