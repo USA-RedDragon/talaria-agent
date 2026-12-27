@@ -781,6 +781,47 @@ SESSION_PROJECTION_REVISION_TRIGGERS = (
     "sessions_projection_revision_insert", "sessions_projection_revision_update", "sessions_projection_revision_delete")
 
 
+def _session_row_revision_sql() -> tuple[str, frozenset[str]]:
+    required = {'session_row_revisions'}
+    sql = """CREATE TABLE IF NOT EXISTS session_row_revisions (
+    session_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    compact_revision INTEGER NOT NULL
+) WITHOUT ROWID;
+"""
+
+    def bump(name, operation, rows, *, compact):
+        required.add(f'session_row_revision_{name}')
+        return f"""CREATE TRIGGER IF NOT EXISTS session_row_revision_{name} {operation}
+BEGIN
+    INSERT INTO session_row_revisions(session_id, revision, compact_revision)
+    SELECT id, 1, {int(compact)} FROM ({rows}) WHERE id IS NOT NULL
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1,
+        compact_revision = compact_revision + excluded.compact_revision;
+END;
+"""
+
+    for op in ('INSERT', 'UPDATE'):
+        sql += bump(op.lower(), f'AFTER {op} ON sessions', 'SELECT new.id AS id', compact=True)
+    for name, op, hashes in (
+        ('insert', 'AFTER INSERT', ('new.hash',)),
+        ('update', 'AFTER UPDATE', ('old.hash', 'new.hash')),
+        ('delete', 'AFTER DELETE', ('old.hash',)),
+        ('replace_insert', 'BEFORE INSERT', ('(SELECT hash FROM system_prompts WHERE rowid = new.rowid)',)),
+        ('replace_update', 'BEFORE UPDATE OF rowid, _rowid_, oid',
+         ('(SELECT hash FROM system_prompts WHERE rowid = new.rowid)',)),
+    ):
+        keys = ', '.join(hashes)
+        sql += bump(f'prompt_{name}', f'{op} ON system_prompts',
+                    f'SELECT id FROM sessions WHERE system_prompt_hash IN ({keys}) OR tool_names IN ({keys})',
+                    compact=False)
+    return sql, frozenset(required)
+
+
+_SESSION_ROW_SQL, SESSION_ROW_OBJECTS = _session_row_revision_sql()
+DEFERRED_INDEX_SQL += _SESSION_ROW_SQL
+
+
 def _session_projection_revision_sql() -> str:
     from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
 

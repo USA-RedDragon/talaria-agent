@@ -145,10 +145,10 @@ def test_pending_touch_is_flushed_on_close(tmp_path, monkeypatch):
     monkeypatch.setattr(StoreHolder, "_ACTIVITY_FLUSH_INTERVAL_S", 60.0, raising=False)
     handle = StoreHolder(tmp_path / "state.db")
     create_session(handle, "owned", "test")
-    touch_session_activity(handle, "owned", 321.0, description="executing tool", provenance="agent.compression_timeout")
+    touch_session_activity(handle, "owned", 321.0, description="executing tool", provenance="agent.compression")
     assert _stored(handle.db_path, "owned")[0] is None
     handle.close()
-    assert _stored(tmp_path / "state.db", "owned") == (321.0, "executing tool", "agent.compression_timeout")
+    assert _stored(tmp_path / "state.db", "owned") == (321.0, "executing tool", "agent.compression")
 
 
 def test_pending_touch_retries_until_the_mutex_frees(db):

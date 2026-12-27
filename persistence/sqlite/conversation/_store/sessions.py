@@ -28,6 +28,7 @@ from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
+from persistence.sqlite.conversation._store.session_rows import SessionRows
 
 
 logger = logging.getLogger("hermes_state")
@@ -942,21 +943,35 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
     """Get a session by ID (drains queued token deltas first so cost readers see exact totals).
     ``compact``: the listing's read: no usage flush and no prompt join, so the row carries the prompt and
     tool-pin hashes, not their text (a stored system prompt is tens of KB, and the join decoded it twice)."""
-    if compact:
-        if fresh_usage:
-            holder.flush_for_read(session_id)
-        row = holder._read_one(
-            f"SELECT s.* FROM sessions s WHERE s.id = ? AND {not_trashed_sql('s')}", (session_id,))
-        return _with_pending_activity(holder, _session_row_dict(row)) if row else None
-    holder.flush_for_read(session_id)
-    row = holder._read_one(
-        "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
-        "COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved "
-        "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-        f"LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ? AND {not_trashed_sql('s')}",
-        (session_id,),
-    )
-    return _with_pending_activity(holder, _session_row_dict(row)) if row else None
+    if not compact or fresh_usage:
+        holder.flush_for_read(session_id)
+    cache = SessionRows.for_holder(holder)
+    key = (session_id, compact)
+    projection = 's.*'
+    source = 'sessions s'
+    where = f"s.id = ? AND {not_trashed_sql('s')}"
+    if cache is not None:
+        source += ' LEFT JOIN session_row_revisions r ON r.session_id = s.id'
+        stamp = 'COALESCE(r.compact_revision, 0)' if compact else 'r.revision'
+        if (entry := cache.get(key)) is not None:
+            revision = holder._read_one(f'SELECT {stamp} FROM {source} WHERE {where}', (session_id,))
+            if revision is None:
+                return None
+            if entry[0] == revision[0]:
+                return _with_pending_activity(holder, entry[1].copy())
+        projection += f', {stamp} AS _row_revision'
+    if not compact:
+        projection += (', COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, '
+                       'COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved')
+        source += (' LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash '
+                   'LEFT JOIN system_prompts tp ON tp.hash = s.tool_names')
+    row = holder._read_one(f'SELECT {projection} FROM {source} WHERE {where}', (session_id,))
+    if row is None:
+        return None
+    data = _session_row_dict(row)
+    if cache is not None:
+        cache.put(key, data.pop('_row_revision'), data)
+    return _with_pending_activity(holder, data)
 
 
 def get_compact_sessions(holder: StoreHolder, session_ids: Sequence[str], *,
