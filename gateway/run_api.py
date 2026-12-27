@@ -623,7 +623,8 @@ def socket_close_delay(runner) -> float:
 
 async def await_successor_ready(target, deadline: float) -> bool:
     """Until *deadline* (loop time): ask the successor at *target* for ``/api/health`` until it answers
-    200. A starting gateway holds the request until it is ready (``listener_start_hold_seconds``)."""
+    200 from the dashboard, not the standby relay temporary health response."""
+    from gateway.standby_relay import PROBE_HEADER
     loop = asyncio.get_running_loop()
     host, port = target
     while loop.time() < deadline:
@@ -634,7 +635,8 @@ async def await_successor_ready(target, deadline: float) -> bool:
             # The address dialed as the Host: a loopback listener refuses any other name (400), and the
             # carrier's same-namespace probe (gateway.restart_turn_handoff_per_turn) dials one.
             authority = f'[{host}]:{port}' if ':' in str(host) else f'{host}:{port}'
-            writer.write(f'GET /api/health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n'.encode())
+            writer.write(f'GET /api/health HTTP/1.1\r\nHost: {authority}\r\n'.encode()
+                         + PROBE_HEADER + b': 1\r\nConnection: close\r\n\r\n')
             await writer.drain()
             status = await asyncio.wait_for(reader.readline(), max(0.01, deadline - loop.time()))
             if status.split(b' ')[1:2] == [b'200']:
@@ -656,6 +658,26 @@ def _start_hold_health(runner, scope) -> bool:
     hold = float(getattr(getattr(runner, 'config', None), 'listener_start_hold_seconds', 0) or 0)
     return (hold > 0 and scope['type'] == 'http' and scope.get('method') in ('GET', 'HEAD')
             and scope.get('path') in _HEALTH_PATHS and not getattr(runner, '_draining', False))
+
+
+def _start_carry_device_request(runner, scope) -> bool:
+    from gateway.turn_carry import configured
+    if (not configured(runner) or getattr(runner, '_draining', False)
+            or 'device' not in (getattr(runner.config, 'restart_wait_plugin_sockets', None) or ())):
+        return False
+    path = scope.get('path')
+    if scope['type'] == 'websocket':
+        return path == '/api/plugins/device/ws'
+    if scope.get('method') == 'GET':
+        return path == '/api/plugins/device/info'
+    if scope.get('method') != 'POST':
+        return False
+    if path == '/auth/password-login':
+        return True
+    from urllib.parse import parse_qs
+    from hermes_cli.web_session_sockets import GATEWAY_SOCKET
+    return (path == '/api/webapp/socket-ticket'
+            and parse_qs(scope.get('query_string', b'').decode('latin-1')).get('socket') == [GATEWAY_SOCKET])
 
 
 async def _hold_while_starting(runner, descriptor) -> None:
@@ -1023,6 +1045,9 @@ class GatewayRuntimeAPI:
             if _start_hold_health(self.runner, scope):
                 # A held start can take seconds (the subagents and processes a predecessor handed over): health
                 # answers now, or the readiness probe fails and the pod leaves the Service meanwhile.
+                return await self.app(scope, receive, send)
+            if _start_carry_device_request(self.runner, scope):
+                scope['hermes.gateway_socket_peer'] = scope.get('client')
                 return await self.app(scope, receive, send)
             await _hold_while_starting(self.runner, descriptor)
         draining_socket = (descriptor['state'] in {'ready', 'draining'}

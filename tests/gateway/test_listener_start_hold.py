@@ -82,6 +82,34 @@ def _no_activity_note(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_carry_successor_serves_exec_and_ticket_through_dashboard_before_general_readiness():
+    import httpx
+
+    runner = _starting_runner(0.05)
+    runner.config.restart_turn_handoff = True
+    runner.config.restart_turn_handoff_boundary = True
+    runner.config.restart_turn_handoff_per_turn = True
+    runner.config.restart_wait_plugin_sockets = ['device']
+    api, reached = _api(runner)
+    assert await _get(api) == 200
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url='http://localhost') as client:
+        ticket = await client.post('/api/webapp/socket-ticket?socket=gateway')
+        info = await client.get('/api/plugins/device/info')
+        login = await client.post('/auth/password-login')
+        leg = await _upgrade(api)
+        assert (ticket.status_code, info.status_code, login.status_code, leg) == (
+            200, 200, 200, [{'type': 'websocket.accept'}])
+        assert (await client.post('/api/webapp/socket-ticket?socket=host-terminal')).status_code == 503
+        assert (await client.get('/api/plugins/device/devices')).status_code == 503
+        assert await _upgrade(api, '/api/plugins/other/ws') == [{'type': 'websocket.close', 'code': 1013}]
+        assert runner.session_runtime_descriptor['state'] == 'starting'
+        runner._draining = True
+        assert await _upgrade(api) == [{'type': 'websocket.close', 'code': 1013}]
+    assert reached == ['/api/health', '/api/webapp/socket-ticket', '/api/plugins/device/info',
+                       '/auth/password-login', '/api/plugins/device/ws']
+
+
+@pytest.mark.asyncio
 async def test_without_the_hold_a_starting_gateway_answers_503_at_once():
     api, reached = _api(_starting_runner(0))
     started = time.monotonic()

@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from gateway.run_api import GatewayDashboardMount
+from gateway.run_api import GatewayDashboardMount, GatewayRuntimeAPI
 from gateway.webapp_listener import WebappMount
 
 WEBAPP = "http://hermes.lan:9120"
@@ -75,6 +75,20 @@ def test_a_wildcard_webapp_takes_cookie_writes_only_from_its_own_page(tmp_path, 
             transport = httpx.ASGITransport(app=mount)
             async with httpx.AsyncClient(transport=transport, base_url=WEBAPP) as browser:
                 await browser.get("/auth/login?provider=stub", follow_redirects=True)
+                from tests.gateway.test_listener_start_hold import _starting_runner
+                runner = _starting_runner(0.05)
+                runner.config.restart_turn_handoff = True
+                runner.config.restart_turn_handoff_boundary = True
+                runner.config.restart_turn_handoff_per_turn = True
+                runner.config.restart_wait_plugin_sockets = ['device']
+                starting = GatewayRuntimeAPI(mount, runner, mount)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=starting), base_url=WEBAPP) as client:
+                    path = "/api/webapp/socket-ticket?socket=gateway"
+                    assert (await client.post(path, headers=OWN_PAGE)).status_code == 401
+                    client.cookies.update(browser.cookies)
+                    assert (await client.post(path, headers=FOREIGN_PAGES[0])).status_code == 403
+                    ticket = await client.post(path, headers=OWN_PAGE)
+                    assert ticket.status_code == 200 and ticket.json()["ticket"]
                 for page in FOREIGN_PAGES:
                     assert await _write_statuses(browser, page) == (403, 403, 403), page
                 assert read_raw_config().get("display", {}).get("skin") != "mono"

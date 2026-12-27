@@ -147,6 +147,46 @@ async def test_failed_release_does_not_leave_writers_mirroring_into_a_closed_rel
     assert live.event_stream.mirror is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_ready", [True, False])
+async def test_idle_carry_keeps_device_legs_until_all_replacements_open(owner, tmp_path, monkeypatch, all_ready):
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    ready = set()
+    if not all_ready:
+        monkeypatch.setattr(turn_carry, 'REPLACEMENT_GRACE_S', 0.5)
+    device = _Provider()
+    device.replacements_ready = lambda: len(ready) == 3
+    _providers(monkeypatch, device=device)
+    ownership = _reserve_profile(tmp_path)
+    runner = _old_runner(owner, restart_wait_plugin_sockets=['device'])
+    monkeypatch.setattr(turn_carry, '_successor_listener', lambda runner: ('127.0.0.1', 9120))
+    cuts = []
+
+    async def prepare(_runner):
+        cuts.append((ownership.owns(tmp_path), len(ready)))
+
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(prepare))
+    task = asyncio.create_task(turn_carry.carry_restart(runner))
+    try:
+        await _until(lambda: device.targets)
+        ready.update([1, 2])
+        assert not cuts, f'device legs closed before successor accepted them: {cuts}'
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), 0.25)
+        assert not cuts
+        if all_ready:
+            ready.add(3)
+        assert await asyncio.wait_for(task, 2)
+        assert cuts == [(False, 3 if all_ready else 2)]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        ownership.release(tmp_path)
+        if runner._turn_carry and runner._turn_carry.lock_fd is not None:
+            os.close(runner._turn_carry.lock_fd)
+
+
 class _Provider:
     def __init__(self, released=None):
         self.targets = []

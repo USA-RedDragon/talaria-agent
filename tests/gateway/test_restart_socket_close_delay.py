@@ -2,6 +2,7 @@
 frame, once the gateway that took over is ready, instead of one at the stop and one at the relay's end."""
 import asyncio
 import socket
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -193,6 +194,25 @@ async def test_without_the_key_the_stop_closes_the_socket_as_before(monkeypatch)
     await asyncio.wait_for(s.task, 2)
     assert s.got[-1] == {"type": "websocket.disconnect", "code": 1013}
     assert s.from_app.get_nowait() == {"type": "websocket.close", "code": 1000}
+
+
+@pytest.mark.asyncio
+async def test_standby_health_does_not_trigger_successor_hint():
+    from gateway.standby_relay import StandbyRelay, PROBE_HEADER
+
+    async def standby(reader, writer):
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            if PROBE_HEADER in request.lower():
+                await StandbyRelay._answer_standby(writer)
+            else:
+                await StandbyRelay._answer_taking_over(SimpleNamespace(_released_at=time.monotonic()), writer)
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(standby, '127.0.0.1', 0) as server:
+        target = server.sockets[0].getsockname()
+        assert not await await_successor_ready(target, asyncio.get_running_loop().time() + 0.25)
 
 
 @pytest.mark.asyncio

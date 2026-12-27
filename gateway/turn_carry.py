@@ -225,6 +225,8 @@ class _Carry:
         # the carried turns' foreground commands use stay open here.
         self.processes_handed = asyncio.Event()
         self.processes_deferred = False
+        self.replacement_checks = []
+        self.replacement_deadline = 0.0
         # Processes relayed to the next gateway before the real handoff (tools/process_registry_relay.py), and
         # whether the next gateway was told to reattach them.
         self.relayed: set[str] = set()
@@ -365,6 +367,7 @@ async def carry_restart(runner) -> bool:
         await _stop_cron(runner)
         await _disconnect_messaging(runner)
         _mirror(carry)
+        carry.replacement_checks = _replacement_checks(runner)
         await _hand_off_processes_when_idle(carry)
         await _release(carry)
         await _carry_turns(carry)
@@ -464,6 +467,33 @@ def _announce_relay(carry) -> None:
         _write_frame(carry, {"type": PROCESSES_HANDED, "session_id": ""})
 
 
+REPLACEMENT_GRACE_S = 15.0
+
+
+def _replacement_checks(runner):
+    names = getattr(getattr(runner, "config", None), "restart_wait_plugin_sockets", None) or ()
+    if not names:
+        return []
+    from tools.process_registry import process_registry
+    providers = getattr(process_registry, "_reattach_providers", None) or {}
+    return [check for name in names if callable(check := getattr(providers.get(name), "replacements_ready", None))]
+
+
+def _waiting_for_replacements(carry) -> bool:
+    if not carry.replacement_checks:
+        return False
+    if not _released:
+        return True
+    if time.monotonic() >= carry.replacement_deadline:
+        return False
+    try:
+        return not all(check() for check in carry.replacement_checks)
+    except Exception:
+        logger.warning("Could not check replacement device connections", exc_info=True)
+        carry.replacement_checks.clear()
+        return False
+
+
 async def _hand_off_processes_when_idle(carry) -> bool:
     """Hand the background processes (``terminal.process_handoff_backends``) to the next gateway, unless a carried
     turn is in a tool round: its foreground command may run on a device whose one connection the handoff closes.
@@ -477,6 +507,8 @@ async def _hand_off_processes_when_idle(carry) -> bool:
             logger.info("Restart: background processes are relayed to the next gateway and handed over once the "
                         "carried turns' tool calls end (gateway.restart_turn_handoff_per_turn)")
         await _relay_processes(carry)
+        return False
+    if _waiting_for_replacements(carry):
         return False
     from gateway.run_shutdown import GatewayShutdownMixin
     try:
@@ -673,6 +705,8 @@ async def _release(carry) -> None:
         logger.debug("Host gateway role release failed", exc_info=True)
     logger.info("Restart: profile released to the next gateway; carrying %d running turn(s) to their step "
                 "boundaries (gateway.restart_turn_handoff_per_turn)", len(carry.turns))
+    if successor is not None:
+        carry.replacement_deadline = min(carry.started + ceiling_seconds(runner), time.monotonic() + REPLACEMENT_GRACE_S)
     _announce_successor(successor)
     from gateway.run_shutdown import GatewayShutdownMixin
     GatewayShutdownMixin._begin_listener_handover(runner)
@@ -970,7 +1004,7 @@ async def _carry_turns(carry) -> None:
         await _apply_controls(carry)
         await _announce_handed_units(carry)
         _publish_subagents(carry)
-        await _hand_off_processes_when_idle(carry)
+        handed_processes = await _hand_off_processes_when_idle(carry)
         # Admission is sealed. No need to walk the entire session registry
         # while only background handoffs remain.
         remaining = carry.turns.keys() - carry.done
@@ -1000,6 +1034,9 @@ async def _carry_turns(carry) -> None:
         now = time.monotonic()
         foreground = bool(left or api or cron or outside)
         if not foreground and not subagents:
+            if handed_processes is False and now < deadline:
+                await asyncio.sleep(POLL_S)
+                continue
             break
         if now >= deadline or now - last_log >= 30.0:
             from tools.async_delegation import pending_handoff_count
