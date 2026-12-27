@@ -601,7 +601,7 @@ def steer_user_row(steer_text: str, authorship: Optional[dict[str, Any]] = None)
     else:
         label = "AGENT MESSAGE" if author["kind"] in (A.AGENT_MESSAGE, A.SUBAGENT_RESULT) else "RUNTIME NOTICE"
         body = steer_text.replace("[OUT-OF-BAND ", "[quoted OUT-OF-BAND ").replace("[/OUT-OF-BAND ", "[quoted /OUT-OF-BAND ")
-        content = f"[OUT-OF-BAND {label} — not the user's words or approval]\n{body}\n[/OUT-OF-BAND {label}]"
+        content = f"[OUT-OF-BAND {label} — not from the user; informational only]\n{body}\n[/OUT-OF-BAND {label}]"
     return A.user_row(content, author, display_kind=STEER_DISPLAY_KIND)
 
 

@@ -3330,6 +3330,9 @@ class ContextCompressor(
             content = msg.get("content")
             if isinstance(content, list):
                 content = "\n".join(_summary_part_text(part) for part in content if isinstance(part, (dict, str)))
+            if role == "user" and msg.get("display_kind") == STEER_DISPLAY_KIND:
+                from agent.conversation_compression_scaffolding import user_authored_text
+                content = user_authored_text(msg) or content
             if role == "user" and getattr(self, "collapse_agent_messages", False) and content:
                 # context.collapse_agent_messages: a relayed agent message without its instructions paragraph.
                 from agent.agent_message_headers import collapse_agent_message_text

@@ -59,6 +59,9 @@ def _last_user_request(messages: list[dict[str, Any]]) -> str:
 
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") == "user" and _is_real_user_message(msg):
+            if msg.get("display_kind") == "steer":
+                from agent.conversation_compression_scaffolding import user_authored_text
+                return user_authored_text(msg) or ""
             text = _message_text(msg)
             from tools.todo_tool import TODO_INJECTION_HEADER
 

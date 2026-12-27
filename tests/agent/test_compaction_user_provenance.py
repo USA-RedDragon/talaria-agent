@@ -59,6 +59,31 @@ def test_pending_agent_message_keeps_its_source_across_compaction():
     assert user_authored_text(_user(row["content"])) is None
 
 
+def test_compaction_does_not_restate_a_mixed_steer_as_user_authority():
+    from agent import authorship as A, compaction_structured, compaction_workstate
+    from agent.prompt_builder import combined_steer_text, steer_parts_metadata, steer_user_row
+
+    parts = [(None, "use port 8891", A.typed(), {}), (None, AGENT_MSG, A.injected(A.AGENT_MESSAGE), {})]
+    mixed = steer_user_row(combined_steer_text(parts), A.typed("use port 8891"))
+    mixed["display_metadata"]["steer_parts"] = steer_parts_metadata(parts)
+    compressor = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=64_000)
+    assert compaction_workstate._last_user_request([mixed]) == "use port 8891"
+    assert compressor._serialize_for_summary([mixed]) == "[USER]: use port 8891"
+    assert not compaction_structured.claims_section("", [mixed])
+    assert "use port 8891" in compaction_structured.user_messages_section("", [mixed])
+
+
+def test_peer_frame_itself_creates_no_approval_claim():
+    from agent import authorship as A, compaction_structured
+    from agent.prompt_builder import steer_user_row
+
+    row = steer_user_row("still working", A.injected(A.AGENT_MESSAGE))
+    assert not compaction_structured.claims_section("", [row])
+    assert not ContextCompressor._is_real_user_turn(row)
+    from session_rules.turns import user_originated_turn_view
+    assert user_originated_turn_view(row) is None
+
+
 def test_runtime_rows_hold_no_user_words():
     for content in (AGENT_MSG, DELEGATION, NOTIFICATION, RESTART_RESUME, "Cronjob Response: nightly\nok"):
         assert user_authored_text(_user(content)) is None, content[:30]
