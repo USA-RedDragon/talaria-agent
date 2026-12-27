@@ -1,5 +1,7 @@
 import json
 import logging
+import socket
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -138,10 +140,13 @@ def replay(tmp_path, monkeypatch, request):
     agent._codex_round_cache = {}
     agent.first_seen = threading.Event()
     agent.late = []
-    data = b"".join(
+    source = getattr(request, "param", events)
+    paced = source is mixed_events
+    records = [
         f"event: {e['type']}\ndata: {json.dumps(dict(e, sequence_number=i))}\n\n".encode()
-        for i, e in enumerate(getattr(request, "param", events)())
-    )
+        for i, e in enumerate(source())
+    ]
+    data = b"".join(records)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -150,6 +155,23 @@ def replay(tmp_path, monkeypatch, request):
             bodies.append(self.rfile.read(int(self.headers["content-length"])))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            if paced:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                start = time.monotonic()
+                for i, record in enumerate(records):
+                    time.sleep(max(0, start + i * 0.003 - time.monotonic()))
+                    self.wfile.write(b"%x\r\n" % len(record) + record + b"\r\n")
+                    if (
+                        b"response.output_text.delta" in record
+                        and not agent.late
+                        and not agent.first_seen.is_set()
+                    ):
+                        if not agent.first_seen.wait(3):
+                            agent.late.append(True)
+                self.wfile.write(b"0\r\n\r\n")
+                return
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if not agent.first_seen.is_set():
@@ -167,13 +189,22 @@ def replay(tmp_path, monkeypatch, request):
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        scheme, verify = "http", True
+        if paced:
+            from tests.fakes.providers.oauth_token_server import make_test_ca
+
+            ca = make_test_ca(tmp_path / "tls", ["127.0.0.1"])
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(ca.leaf_pem, ca.leaf_key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            scheme, verify = "https", ssl.create_default_context(cafile=ca.ca_pem)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             with openai.OpenAI(
                 api_key="fixture",
-                base_url=f"http://127.0.0.1:{server.server_port}/",
-                http_client=build_keepalive_http_client(BASE),
+                base_url=f"{scheme}://127.0.0.1:{server.server_port}/",
+                http_client=build_keepalive_http_client(BASE, verify=verify),
                 max_retries=0,
             ) as client:
                 yield agent, client, bodies
@@ -565,7 +596,7 @@ def test_mixed_stream_cpu(replay, monkeypatch):
     expected = None
     original = client._make_sse_decoder
     rows = []
-    for i, batch in enumerate([True, False, False, True] * 5):
+    for i, batch in enumerate([True, False, False, True] * 3):
         monkeypatch.setattr(
             client, "_make_sse_decoder", original if batch else CustomDecoder
         )

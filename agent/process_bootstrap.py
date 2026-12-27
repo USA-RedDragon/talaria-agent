@@ -52,7 +52,7 @@ class _HappyEyeballsSyncBackend:
     def connect_tcp(self, host: str, port: int, timeout: Optional[float] = None, local_address: Optional[str] = None,
                     socket_options=None):
         from httpcore import ConnectError, ConnectTimeout
-        from httpcore._backends.sync import SyncStream
+        from agent.codex_stream_batch import CodexSyncStream
         source_address = None if local_address is None else (local_address, 0)
         try:
             sock = _happy_eyeballs_create_connection((host, port), timeout, source_address=source_address,
@@ -61,7 +61,7 @@ class _HappyEyeballsSyncBackend:
             raise ConnectTimeout(str(exc)) from exc
         except OSError as exc:
             raise ConnectError(str(exc)) from exc
-        return SyncStream(sock)
+        return CodexSyncStream(sock)
 
     def connect_unix_socket(self, *args, **kwargs):
         return self._default_backend().connect_unix_socket(*args, **kwargs)

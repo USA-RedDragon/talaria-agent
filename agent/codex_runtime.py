@@ -1214,7 +1214,7 @@ def _consume_codex_event_stream(
                                         on_commentary_message=on_commentary_message, on_first_delta=on_first_delta,
                                         on_commentary_delta=on_commentary_delta)
 
-    def consume(event):
+    def consume(event, *, buffered=False):
         if on_event is not None:
             try:
                 on_event(event)
@@ -1222,7 +1222,11 @@ def _consume_codex_event_stream(
                 raise  # watchdog / cancellation control flow must propagate
             except Exception:
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
-        return (interrupt_check is not None and interrupt_check()) or assembler.feed(event)
+        if interrupt_check is not None and interrupt_check():
+            if buffered:
+                assembler.feed(event)
+            return True
+        return assembler.feed(event)
 
     if batch is not None:
         batch.consume = consume
@@ -1321,7 +1325,7 @@ def _codex_delta_stream(stream):
     return stream
 
 
-def _batch_codex_stream(agent, events):
+def _batch_codex_stream(agent, events, interrupted):
     """Relay interceptors must still see every typed provider event."""
     from agent.relay_llm import ManagedLlmStream
 
@@ -1337,7 +1341,7 @@ def _batch_codex_stream(agent, events):
     if (type(raw) is not openai.Stream or raw._cast_to is not raw._codex_delta_builder
             or type(raw._decoder) is not SSEDecoder or getattr(raw._options, "synthesize_event_and_data", False)):
         return None
-    raw._decoder = DeltaBatch(raw._decoder)
+    raw._decoder = DeltaBatch(raw._decoder, agent, interrupted, raw.response)
     return raw._decoder
 
 
@@ -1584,7 +1588,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     on_commentary_message=_live(commentary.finish) if commentary else None,
                     on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                     on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
-                    batch=_batch_codex_stream(agent, event_stream),
+                    batch=_batch_codex_stream(agent, event_stream, _interrupt_or_superseded),
                 )
             except transport_errors as exc:
                 if attempt >= max_stream_retries:

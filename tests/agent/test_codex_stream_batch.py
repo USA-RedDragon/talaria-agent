@@ -1,9 +1,12 @@
 import json
 import random
+import ssl
+import threading
 from types import SimpleNamespace
 
 import httpx
 import openai
+import pytest
 from openai._streaming import SSEDecoder
 
 from agent import codex_runtime
@@ -159,6 +162,24 @@ def test_fragmented_batches_match_sdk(monkeypatch):
             assert actual == expected, (i, size, stop)
 
 
+def test_carry_does_not_rearm_a_read_pause(monkeypatch):
+    from agent.codex_stream_batch import DeltaBatch
+    from agent.interrupt_control import InterruptControlMixin
+    from agent.turn_boundary_handoff import mark_restarting_child, request
+
+    agent = InterruptControlMixin()
+    batch = DeltaBatch(SSEDecoder(), agent, lambda: False)
+    mark_restarting_child(agent)
+    request(agent, tool_round=False)
+    waits = []
+    monkeypatch.setattr(
+        threading.Event, "wait", lambda self, timeout: waits.append(timeout)
+    )
+    batch.pause()
+    assert not waits
+    assert not agent._interrupt_waiters
+
+
 def test_drain_keeps_sdk_events_after_terminal():
     from agent.codex_stream_batch import DeltaBatch
 
@@ -169,3 +190,154 @@ def test_drain_keeps_sdk_events_after_terminal():
     assert next(stream).json()["type"] == "response.completed"
     decoder.consume = None
     assert [item.json() for item in stream] == [events[1]]
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        "complete",
+        "cancel",
+        "retire",
+        "error",
+        "slow",
+        "burst",
+        "buffered",
+        "disconnect",
+    ],
+)
+def test_tls_read_windows(monkeypatch, end):
+    from agent import codex_stream_batch, process_bootstrap
+    from agent.interrupt_control import InterruptControlMixin, wake_interrupt_waiters
+
+    agent = InterruptControlMixin()
+    agent.provider = "openai-codex"
+    agent._interrupt_requested = False
+    agent._active_codex_stream_request_token = object()
+    now, reads, output, waits, blocked = [0.0], [], [], [], []
+    agent._fire_stream_delta = lambda text: output.append((now[0], text))
+    agent._fire_reasoning_delta = lambda text: pytest.fail(text)
+    agent._touch_activity = lambda _: None
+    agent._client_log_context = lambda: "fixture"
+    gap = {"slow": 0.300, "burst": 0.0}.get(end, 0.012)
+    delta = dict(
+        type="response.output_text.delta",
+        output_index=0,
+        item_id="msg",
+        content_index=0,
+        logprobs=[],
+    )
+    payloads = [wire(dict(delta, delta=str(i), sequence_number=i)) for i in range(80)]
+    terminal = wire(
+        dict(
+            type="response.completed",
+            response=dict(id="r", status="completed", output=[]),
+        )
+    )
+    payloads.append(
+        b'data: {"error":{"message":"oops"}}\n\n' if end == "error" else terminal
+    )
+
+    class Socket:
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def recv(self, size):
+            if agent._interrupt_requested:
+                pytest.fail("read after cancellation")
+            due = (len(reads) + 1) * gap
+            if due > now[0]:
+                if self.timeout == 0:
+                    raise ssl.SSLWantReadError()
+                blocked.append(len(reads))
+                now[0] = due
+            data = payloads[len(reads)]
+            reads.append(now[0])
+            return data
+
+    sock = Socket()
+    monkeypatch.setattr(
+        process_bootstrap, "_happy_eyeballs_create_connection", lambda *a, **k: sock
+    )
+    network = process_bootstrap._HappyEyeballsSyncBackend().connect_tcp("fixture", 443)
+    network = network.start_tls(SimpleNamespace(wrap_socket=lambda *a, **k: sock))
+
+    def source():
+        while len(reads) < len(payloads):
+            if len(reads) == 2:
+                if end == "buffered":
+                    agent._interrupt_requested = True
+                elif end == "disconnect":
+                    raise openai.APIError(
+                        "disconnect",
+                        httpx.Request("POST", "https://127.0.0.1/"),
+                        body=None,
+                    )
+            yield network.read(65536, timeout=30)
+
+    original = threading.Event.wait
+
+    def wait(event, timeout=None):
+        if event not in getattr(agent, "_interrupt_waiters", ()):
+            return original(event, timeout)
+        waits.append(timeout)
+        if end in ("cancel", "retire"):
+            agent._interrupt_requested = True
+            if end == "retire":
+                agent._active_codex_stream_request_token = None
+            wake_interrupt_waiters(agent)
+            return event.is_set()
+        now[0] += timeout
+        return False
+
+    def reply(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=Chunks(source()),
+            extensions={"http_version": b"HTTP/1.1", "network_stream": network},
+        )
+
+    monkeypatch.setattr(threading.Event, "wait", wait)
+    monkeypatch.setattr(
+        codex_stream_batch, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    with openai.OpenAI(
+        api_key="fixture",
+        base_url="https://127.0.0.1/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(reply)),
+    ) as client:
+
+        def run():
+            return codex_runtime.run_codex_stream(
+                agent, dict(model="fixture", input="fixture"), client
+            )
+
+        if end in ("error", "disconnect"):
+            with pytest.raises(openai.APIError, match="oops|disconnect"):
+                run()
+        elif end == "retire":
+            with pytest.raises(TimeoutError, match="retired"):
+                run()
+        else:
+            result = run()
+            assert result.output_text == "".join(t for _, t in output)
+    assert output[0] == (gap, "0")
+    assert not getattr(agent, "_interrupt_waiters", None)
+    assert "".join(t for _, t in output) == "".join(
+        map(str, range(min(len(reads), 80)))
+    )
+    if end in ("buffered", "disconnect"):
+        assert len(reads) == 2 and sock.timeout == 30
+        return
+    if end in ("slow", "burst"):
+        assert not waits
+    else:
+        assert waits and all(0 < delay <= 0.100 for delay in waits)
+        assert len(blocked) < 30 and len(output) < 30
+        assert now[0] <= len(reads) * gap + 0.100
+    if end in ("cancel", "retire"):
+        assert len(waits) == 1 and len(reads) < 80
+    else:
+        assert len(reads) == 81
+    assert sock.timeout == 30

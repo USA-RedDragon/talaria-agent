@@ -1,8 +1,13 @@
 """Fold ordinary Responses deltas without looking ahead into a blocking read."""
 
 import json
+import ssl
+import threading
 import time
 from itertools import chain
+
+from httpcore import ReadError
+from httpcore._backends.sync import SyncStream
 
 
 _KINDS = {
@@ -48,6 +53,66 @@ def _delta(frame):
     return data
 
 
+class CodexSyncStream(SyncStream):
+    def start_tls(self, *args, **kwargs):
+        stream = super().start_tls(*args, **kwargs)
+        if type(stream) is SyncStream:
+            return _TLSStream(stream.get_extra_info("socket"))
+        return stream
+
+
+class _StopRead(Exception):
+    pass
+
+
+class _TLSStream(SyncStream):
+    """Notify only the current response reader before it would block.
+
+    HTTP chunk boundaries need not line up with socket reads. A readable
+    descriptor can hold an incomplete TLS record, so only a successful
+    nonblocking recv lets us defer a pending callback across another pull.
+    """
+
+    def __init__(self, sock):
+        super().__init__(sock)
+        self.reader = threading.local()
+
+    def read(self, max_bytes, timeout=None):
+        batch = getattr(self.reader, "batch", None)
+        if batch is None or batch.consume is None:
+            return super().read(max_bytes, timeout)
+        if batch.interrupted():
+            batch.flush()
+            raise _StopRead
+        if batch.pending is not None and time.monotonic() >= batch.deadline:
+            if batch.flush() or batch.interrupted():
+                raise _StopRead
+        if batch.pending is not None:
+            try:
+                return super().read(max_bytes, 0.0)
+            except ReadError as exc:
+                if not isinstance(
+                    exc.__cause__, (ssl.SSLWantReadError, ssl.SSLWantWriteError)
+                ):
+                    raise
+            finally:
+                self._sock.settimeout(timeout)
+            if batch.flush():
+                raise _StopRead
+            if batch.blocked >= 3:
+                batch.pause()
+            if batch.interrupted():
+                raise _StopRead
+        start = time.monotonic()
+        data = super().read(max_bytes, timeout)
+        elapsed = time.monotonic() - start
+        if elapsed > 0.060:
+            batch.blocked = 0
+        elif elapsed >= 0.0005:
+            batch.blocked += 1
+        return data
+
+
 class DeltaBatch:
     """A request-local SDK decoder for the unmanaged, synchronous stream only.
 
@@ -57,12 +122,36 @@ class DeltaBatch:
     to the SDK. Persistent SSE ids and non-LF framing hand back the whole tail.
     """
 
-    def __init__(self, decoder):
+    def __init__(self, decoder, agent=None, interrupted=None, response=None):
+        self.agent = agent
+        self.interrupted = interrupted
+        extensions = getattr(response, "extensions", {})
+        network = extensions.get("network_stream")
+        self.network = (
+            network
+            if type(network) is _TLSStream
+            and extensions.get("http_version") == b"HTTP/1.1"
+            else None
+        )
+        self.blocked = 0
         self.decoder = decoder
         self.consume = None
         self.pending = None
         self.key = None
         self.parts = []
+
+    def pause(self):
+        from agent.interrupt_control import interrupt_wakeup
+
+        from agent.turn_boundary_handoff import carrying_child
+
+        with interrupt_wakeup(self.agent) as wake:
+            if (
+                wake is not None
+                and not self.interrupted()
+                and not carrying_child(self.agent)
+            ):
+                wake.wait(0.075)
 
     def flush(self):
         if self.pending is None:
@@ -70,9 +159,12 @@ class DeltaBatch:
         event, self.pending = self.pending, None
         event["delta"] = "".join(self.parts)
         self.parts.clear()
-        return self.consume(event)
+        return self.consume(event, buffered=True)
 
     def add(self, event):
+        if self.interrupted is not None and self.interrupted():
+            self.flush()
+            return True
         key = (
             event["type"],
             event["item_id"],
@@ -96,9 +188,32 @@ class DeltaBatch:
 
     def iter_bytes(self, iterator):
         tail = b""
-        for chunk in iterator:
+        while True:
+            if (
+                self.consume is not None
+                and self.interrupted is not None
+                and self.interrupted()
+            ):
+                self.flush()
+                return
+            if self.network is not None:
+                self.network.reader.batch = self
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                break
+            except _StopRead:
+                return
+            except Exception:
+                self.flush()
+                raise
+            finally:
+                if self.network is not None:
+                    del self.network.reader.batch
             chunk = tail + chunk
-            if b"\r" in chunk or self.consume is None:
+            if b"\r" in chunk or self.consume is None or len(chunk) > 262144:
+                if self.flush():
+                    return
                 yield from self.decoder.iter_bytes(chain((chunk,), iterator))
                 return
             frames = chunk.split(b"\n\n")
@@ -111,6 +226,8 @@ class DeltaBatch:
                     continue
                 if self.flush():
                     return
+                self.blocked = 0
+                self.key = None
                 if (
                     frame.startswith(b"id:")
                     or b"\nid:" in frame
@@ -120,7 +237,9 @@ class DeltaBatch:
                     yield from self.decoder.iter_bytes(chain((rest,), iterator))
                     return
                 yield from self.decoder.iter_bytes(iter((frame + b"\n\n",)))
-            if self.flush():
+            if self.network is None and self.flush():
                 return
+        if self.flush():
+            return
         if tail:
             yield from self.decoder.iter_bytes(iter((tail,)))
