@@ -176,9 +176,10 @@ def user_authored_parts(message: Any) -> list[str]:
         meta = _display_metadata(message)
         steered = meta.get("steer_parts")
         if isinstance(steered, list) and steered:
+            from agent.authorship import normalize
             return [t.strip() for p in steered if isinstance(p, dict)
-                    and (p.get("authorship") or {}).get("by") == "user" and isinstance(t := p.get("text"), str)
-                    and t.strip()]
+                    and (source := normalize(p.get("authorship"))) and source["by"] == "user"
+                    and isinstance(t := source.get("typed_text", p.get("text")), str) and t.strip()]
         typed = author.get("typed_text")
         if isinstance(typed, str):
             return [typed.strip()] if typed.strip() else []

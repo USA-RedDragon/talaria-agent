@@ -61,13 +61,32 @@ def test_capture_by_rule():
     page = entries[("PAGE", "> 2. Yes, but tonight")]
     assert page.fields["page"] == "Rename the namespace?" and page.fields["answering"] == "Rename the namespace now?"
     assert ("USER", "Build the installer. Never push to live.") in entries
-    assert entries[("STEER", "use port 8891")].kind == "STEER"
+    assert entries[("USER", "use port 8891")].kind == "USER"
     assert entries[("CLARIFY", "yes")].fields["answering"] == "Default to HTTPS?"
     dispatch = entries[("DISPATCH", "Build the auth page")]
     assert dispatch.status == "done" and "auth-modes" in dispatch.fields["result"]
     release = entries[("RELEASE", "git tag v0.9.1 && git push origin v0.9.1")]
     assert release.fields["result"] == "pushed tag v0.9.1 (abc1234)"
     assert entries[("ASK", "Should local accounts be the default sign-in?")].status == "open"
+
+
+def test_steers_are_user_entries_live_and_after_compaction():
+    from agent import authorship as A
+    from agent.prompt_builder import steer_user_rows
+    from tests.agent.test_steer import _bare_agent
+
+    agent = _bare_agent()
+    words = ["small jobs only", "no long builds"]
+    for text in words:
+        A.call_steer(agent.steer, "[client note] " + text, A.typed(text))
+    A.call_steer(agent.steer, PEER, A.injected(A.AGENT_MESSAGE))
+    rows = steer_user_rows(agent, agent._drain_pending_steer())
+    live = json.loads(ledger_tool(action="list", messages=rows))["ledger_text"]
+    handoff = dl.attach("summary", rows, 0, len(rows), 6000)
+    for block in (live, handoff):
+        assert [(entry.kind, entry.text) for entry in dl.parse(block).entries] == [("USER", text) for text in words]
+        assert "Only USER lines" not in block
+        assert "dark-only" not in block
 
 
 def test_a_peer_claiming_an_approval_is_never_the_users():
