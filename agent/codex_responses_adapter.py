@@ -181,6 +181,7 @@ def _leaked_tool_call_text(text: str) -> bool:
 
 # The Codex backend rejects literal Harmony wire tokens (``invalid_prompt: Request
 # blocked.``). Fullwidth bars survive format-character stripping and stay legible.
+_POSSIBLE_HARMONY_START = re.compile(r"<(?=\||[^\x00-\x7f])")
 _HARMONY_CONTROL_TOKEN_RE = re.compile(r"<\|(start|end|channel|message|constrain|return|call)\|>")
 _FULLWIDTH_PIPE = "\uff5c"
 
@@ -260,6 +261,8 @@ def _coerce_arguments(arguments: Any) -> str:
 def _neutralize_harmony_tokens(text: str) -> str:
     """Keep Harmony source readable without emitting reserved wire tokens."""
     if not text or "<" not in text or "|" not in text:
+        return text
+    if not text.isascii() and not _POSSIBLE_HARMONY_START.search(text):
         return text
     # No ASCII code point is a Unicode format control (Cf): str.isascii() is an O(1) flag
     # check, and other text only needs each distinct non-ASCII character categorised once.

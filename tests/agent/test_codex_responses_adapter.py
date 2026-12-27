@@ -1082,3 +1082,19 @@ def test_preflight_accepts_developer_role_and_omitted_instructions():
             "input": [{"role": "system", "content": "bad"}],
             "store": False,
         })
+
+
+def test_harmony_does_not_walk_unicode_on_ordinary_source(monkeypatch):
+    from agent import codex_responses_adapter as adapter
+    from types import SimpleNamespace
+    import unicodedata
+
+    calls = []
+    def category(char):
+        calls.append(char)
+        return unicodedata.category(char)
+    monkeypatch.setattr(adapter, "unicodedata", SimpleNamespace(category=category))
+    data = '1| if value < limit: print("✓")\n' * 512
+    assert _neutralize_harmony_tokens(data) == data
+    assert not calls
+    assert _neutralize_harmony_tokens(data + "<\u200b|start|>") == data + "<｜start｜>"
