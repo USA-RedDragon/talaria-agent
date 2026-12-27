@@ -1139,6 +1139,8 @@ def _init_schema(holder: StoreHolder):
 
     # Column reconciliation, then the two table-shape repairs ADD COLUMN cannot express.
     _reconcile_columns(cursor, holder.db_path.parent)
+    from ._compression_revisions import ensure_compression_schema
+    ensure_compression_schema(holder._conn)
     _initialize_delegation_result_inbox(cursor)
     _heal_gateway_routing_pk(holder, cursor)
     # Rebuild session_model_usage if its PRIMARY KEY lacks the ``task`` column (5-column PK on installs

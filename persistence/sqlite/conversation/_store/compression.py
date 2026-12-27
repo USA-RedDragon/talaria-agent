@@ -9,7 +9,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_compression, is_automatic_end_reason
-from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
+from persistence.sqlite._schema_ddl import compression_continuation_sql
 from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _clone_message_rows, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark
 from persistence.sqlite.conversation._store.sql_common import (
@@ -33,10 +33,7 @@ def _chain_step_sql(parent_id_sql: str) -> str:
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.id = {parent_id_sql}
                       AND parent.end_reason = 'compression'
-                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
-                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
-                      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
-                      AND COALESCE(child.source, '') != 'tool'
+                      AND {compression_continuation_sql('child')}
                     ORDER BY
                       CASE
                         WHEN child.end_reason = 'compression' THEN 0
@@ -727,8 +724,10 @@ def _chain_walk_sql(cap: int) -> str:
 def get_compression_tip(holder: StoreHolder, session_id: str) -> Optional[str]:
     """Live tip of a compression chain (``get_compression_chain`` semantics); the input
     id when no continuation exists."""
-    chain = get_compression_chain(holder, session_id)
-    return chain[-1] if chain else session_id
+    if not session_id:
+        return session_id
+    from persistence.sqlite.conversation._store.compression_tips import tip
+    return tip(holder, session_id)
 
 
 def _compression_tip_on(holder: StoreHolder, conn, session_id: str) -> str:

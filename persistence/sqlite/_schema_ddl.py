@@ -59,6 +59,13 @@ _RESET_CHILD_SQL = (f"{_sql_json_extract('{a}.model_config', '$._reset_from')} I
     " OR " + _legacy_reset_child_sql("{a}", _RESET_END_REASONS_SQL))
 
 
+def compression_continuation_sql(alias: str) -> str:
+    return " AND ".join(
+        f"{_sql_json_extract(f'{alias}.model_config', '$.' + marker)} IS NULL"
+        for marker in ("_branched_from", "_delegate_from", "_reset_from")
+    ) + f" AND COALESCE({alias}.source, '') != 'tool'"
+
+
 def _ephemeral_child_sql(alias: str = "s") -> str:
     """Subagent runs, not branch, reset, or compression children."""
     return (f"({alias}.parent_session_id IS NOT NULL AND NOT ({_BRANCH_CHILD_SQL.format(a=alias)})"

@@ -217,6 +217,12 @@ def _drop_session_column(path, column):
         # SQLite refuses DROP COLUMN while an index references it; a pre-column store has neither.
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
         conn.execute("DROP TRIGGER IF EXISTS sessions_projection_revision_update")
+        if column == "last_activity_at":
+            from persistence.sqlite._compression_revisions import schema_objects
+
+            for name, ddl in schema_objects().items():
+                if ddl.startswith("CREATE TRIGGER "):
+                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
         conn.execute(f"ALTER TABLE sessions DROP COLUMN {column}")
         conn.commit()
 

@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from persistence.sqlite._compression_revisions import schema_objects
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session, list_recent_sessions_bounded
@@ -34,6 +35,9 @@ def test_writable_startup_reconciles_legacy_activity_column_before_index(tmp_pat
     conn = sqlite3.connect(path)
     try:
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        for name, ddl in schema_objects().items():
+            if ddl.startswith('CREATE TRIGGER '):
+                conn.execute(f'DROP TRIGGER IF EXISTS {name}')
         conn.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
         conn.commit()
     finally:

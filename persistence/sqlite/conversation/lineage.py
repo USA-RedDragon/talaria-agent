@@ -124,6 +124,12 @@ class SQLiteLineageRepository:
         with refusals(holder, session_id):
             return SessionId(get_compression_tip(holder, session_id) or session_id)
 
+    def tip_titles(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, tuple[SessionId, str]]:
+        from ._store.compression_tips import tip_titles
+        holder = self._store.holder()
+        with refusals(holder):
+            return tip_titles(holder, session_ids)
+
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder, session_id):
