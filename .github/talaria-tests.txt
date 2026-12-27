@@ -112,6 +112,7 @@ tests/agent/test_cross_process_turn_lease.py
 tests/agent/test_curator.py
 tests/agent/test_custom_provider_extra_headers_client.py
 tests/agent/test_decision_ledger.py
+tests/agent/test_decision_ledger_cache.py
 tests/agent/test_display_todo_progress.py
 tests/agent/test_empty_response_recovery_persistence.py
 tests/agent/test_endpoint_blackhole.py

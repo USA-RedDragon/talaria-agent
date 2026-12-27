@@ -29,10 +29,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from threading import Lock
+from typing import Any, Iterable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -291,16 +295,30 @@ def entry_id(*parts: str) -> str:
 
 
 # ------------------------------------------------------------------ parse and render
-def parse(text: str) -> Optional[Ledger]:
-    """The ledger in the newest ``## Decision Ledger`` block of *text*, or ``None`` when there is none."""
-    blocks = list(_BLOCK_RE.finditer(text or ""))
-    if not blocks:
-        return None
-    ledger = Ledger()
+class _EntrySnapshot(NamedTuple):
+    id: str
+    kind: str
+    text: str
+    status: str
+    fields: tuple[tuple[str, str], ...]
+
+    def copy(self) -> Entry:
+        return Entry(self.id, self.kind, self.text, self.status, dict(self.fields))
+
+
+class _LedgerSnapshot(NamedTuple):
+    entries: tuple[_EntrySnapshot, ...]
+    archived: int
+    archive_path: str
+
+
+def _parse_body(
+    body: str, entries: dict[str, _EntrySnapshot], archived: int = 0, archive_path: str = "",
+) -> _LedgerSnapshot:
     decoder = json.JSONDecoder()
-    for line in blocks[-1].group("body").splitlines():
+    for line in body.splitlines():
         if (m := _ARCHIVE_RE.match(line)) is not None:
-            ledger.archived, ledger.archive_path = int(m.group("n")), m.group("path")
+            archived, archive_path = int(m.group("n")), m.group("path")
             continue
         m = _LINE_RE.match(line)
         if m is None:
@@ -316,8 +334,28 @@ def parse(text: str) -> Optional[Ledger]:
                 fields[name] = str(fvalue)
         except ValueError:
             continue
-        ledger.add(Entry(m.group("id"), m.group("kind"), str(value), m.group("status") or "", fields))
-    return ledger
+        ident = m.group("id")
+        entries.setdefault(ident, _EntrySnapshot(ident, m.group("kind"), str(value), m.group("status") or "",
+                                                 tuple(fields.items())))
+    return _LedgerSnapshot(tuple(entries.values()), archived, archive_path)
+
+
+def _parse_snapshot(text: str) -> Optional[_LedgerSnapshot]:
+    blocks = list(_BLOCK_RE.finditer(text))
+    return _parse_body(blocks[-1].group("body"), {}) if blocks else None
+
+
+_cached_summary = lru_cache(maxsize=64)(_parse_snapshot)
+
+
+def parse(text: str) -> Optional[Ledger]:
+    """The ledger in the newest ``## Decision Ledger`` block of *text*, or ``None`` when there is none."""
+    text = text or ""
+    read = _cached_summary if len(text) <= 256 * 1024 else _parse_snapshot
+    snapshot = read(text)
+    if snapshot is None:
+        return None
+    return Ledger([entry.copy() for entry in snapshot.entries], snapshot.archived, snapshot.archive_path)
 
 
 def render(ledger: Ledger) -> str:
@@ -767,18 +805,110 @@ def strip_recommended_mark(text: str) -> str:
     return re.sub(r"\s*\(Recommended\)\s*$", "", text or "")
 
 
+class _ArchiveRevision(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, stat: os.stat_result) -> _ArchiveRevision:
+        return cls(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+class _ArchiveSnapshot(NamedTuple):
+    revision: _ArchiveRevision
+    data: bytes
+    appendable: bool
+    entries: tuple[_EntrySnapshot, ...]
+    users: tuple[tuple[str, _EntrySnapshot], ...]
+
+    @property
+    def cache_weight(self) -> int:
+        return 3 * self.revision.size + 384 * len(self.entries)
+
+
+_archive_cache: OrderedDict[Path, _ArchiveSnapshot] = OrderedDict()
+_archive_cache_lock = Lock()
+_archive_cache_weight = 0
+_ARCHIVE_CACHE_WEIGHT_LIMIT = 192 * 1024 * 1024
+_ARCHIVE_CACHE_PATHS = 32
+
+
+def _flat_archive(data: bytes) -> bool:
+    return b"\r" not in data and not data.startswith(b"## ") and b"\n## " not in data
+
+
+def _read_archive(path: Path, before: Optional[_ArchiveSnapshot]) -> tuple[_ArchiveSnapshot, bool]:
+    with path.open("rb") as fh:
+        revision = _ArchiveRevision.from_stat(os.fstat(fh.fileno()))
+        data = fh.read()
+        stable = len(data) == revision.size and revision == _ArchiveRevision.from_stat(os.fstat(fh.fileno()))
+    return _archive_snapshot(data, revision, before if stable else None), stable
+
+
+def _archive_snapshot(
+    data: bytes, revision: _ArchiveRevision, before: Optional[_ArchiveSnapshot],
+) -> _ArchiveSnapshot:
+    if (
+        before is not None and before.appendable
+        and revision.device == before.revision.device and revision.inode == before.revision.inode
+        and revision.size > before.revision.size and data.startswith(before.data)
+        and _flat_archive(suffix := data[before.revision.size:])
+    ):
+        entries = _parse_body(suffix.decode("utf-8"), {entry.id: entry for entry in before.entries}).entries
+        added = entries[len(before.entries):]
+        users = before.users
+        flat = True
+    else:
+        flat = _flat_archive(data)
+        text = data.decode("utf-8")
+        if flat:
+            snapshot = _parse_body(text, {})
+        else:
+            snapshot = _parse_snapshot(LEDGER_HEADING + "\n" + text.replace("\r\n", "\n").replace("\r", "\n"))
+        entries = added = snapshot.entries if snapshot is not None else ()
+        users = ()
+    users += tuple((entry.copy().render(), entry) for entry in added if entry.kind in USER_KINDS)
+    return _ArchiveSnapshot(revision, data, flat and (not data or data.endswith(b"\n")), entries, users)
+
+
+def _archive_users(path: Path) -> tuple[tuple[str, _EntrySnapshot], ...]:
+    global _archive_cache_weight
+    try:
+        revision = _ArchiveRevision.from_stat(path.stat())
+        with _archive_cache_lock:
+            before = _archive_cache.get(path)
+            if before is not None and before.revision == revision:
+                _archive_cache.move_to_end(path)
+                return before.users
+        snapshot, stable = _read_archive(path, before)
+    except OSError:
+        return ()
+    if not stable:
+        return snapshot.users
+    with _archive_cache_lock:
+        if _archive_cache.get(path) is before:
+            if before is not None:
+                _archive_cache.pop(path)
+                _archive_cache_weight -= before.cache_weight
+            if snapshot.cache_weight <= _ARCHIVE_CACHE_WEIGHT_LIMIT:
+                _archive_cache[path] = snapshot
+                _archive_cache_weight += snapshot.cache_weight
+                while len(_archive_cache) > _ARCHIVE_CACHE_PATHS or _archive_cache_weight > _ARCHIVE_CACHE_WEIGHT_LIMIT:
+                    _, evicted = _archive_cache.popitem(last=False)
+                    _archive_cache_weight -= evicted.cache_weight
+    return snapshot.users
+
+
 def _user_entries(messages: list[dict[str, Any]]) -> list[Entry]:
     """The user entries of the live ledger and of its archive file."""
     ledger = current(list(messages or []))
-    entries = [e for e in ledger.entries if e.section == "user"]
+    entries = {entry.render(): entry for entry in ledger.entries if entry.section == "user"}
     if ledger.archive_path:
-        try:
-            archived = parse(LEDGER_HEADING + "\n" + Path(ledger.archive_path).read_text(encoding="utf-8"))
-        except OSError:
-            archived = None
-        if archived is not None:
-            entries += [e for e in archived.entries if e.section == "user"]
-    return list({e.render(): e for e in entries}.values())
+        entries.update((line, entry.copy()) for line, entry in _archive_users(Path(ledger.archive_path)))
+    return list(entries.values())
 
 
 def prior_answers(messages: list[dict[str, Any]], question: str, limit: int = 5) -> tuple[list[str], list[str]]:
