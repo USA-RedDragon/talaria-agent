@@ -26,12 +26,12 @@ from tests.agent.test_turn_boundary_handoff import _agent as _bare_agent
 from tests.agent.test_turn_boundary_handoff import _response
 from tests.gateway.test_restart_carry_subagent_command import _idle, _restart
 from tests.gateway.test_restart_turn_carry import _old_runner, _reserve_profile
-from tests.tools.test_delegate_child_wait import (  # the seams fixture
-    PARENT, _Parent, _call, _completions, seams,
-)
+from tests.tools import test_delegate_child_wait as child_wait
+from tests.tools.test_delegate_child_wait import PARENT, _Parent, _call, _completions
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_session
 
+seams = child_wait.seams
 SID = "sa-0-c0de"
 CHILD = "child-carry"
 
@@ -435,6 +435,103 @@ def _rows():
     with sqlite3.connect(get_hermes_home() / "state.db") as conn:
         return {r[0]: (r[1], json.loads(r[2] or "{}")) for r in
                 conn.execute("SELECT delegation_id, state, task_json FROM async_delegations")}
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["fallback-first", "finalize-first", "no-fallback"])
+async def test_writer_timeout_carries_a_waiting_subagent(owner, tmp_path, seams, monkeypatch, order):
+    from shlex import quote
+
+    from persistence import StoreContention
+    from persistence.sqlite import _holder
+    from tests.fixtures.storage_seed import seed_messages
+
+    fifo = tmp_path / "job"
+    os.mkfifo(fifo)
+    child = child_wait._waiting_child(f"timeout 40 cat {quote(str(fifo))}")
+    child._execution_thread_id = None
+    seams(child)
+    seed_session(owner.persistence, "child-0", "subagent")
+    seed_messages(owner.persistence, "child-0", {"role": "user", "content": "run"},
+                  {"role": "assistant", "content": "waiting"})
+    run_id = _call(_Parent(), "run")["delegation_id"]
+
+    def waiting():
+        with _active_subagents_lock:
+            return any(r.get("status") == "waiting" for r in _active_subagents.values())
+
+    await asyncio.to_thread(wait_until, waiting, what="waiting for the job")
+    failed, release, handed = threading.Event(), threading.Event(), threading.Event()
+    local = threading.local()
+    mutex = _holder.writer_mutex_until
+    persist = ad._persist_handoff
+    unsettled = ad._hand_off_unsettled
+
+    def timeout(lock, deadline, *, db, site):
+        if getattr(local, "fail", False) and "record_delegation_handoff" in site[1].co_qualname:
+            raise _holder.WriterMutexTimeout("database is locked (in-process state.db writer mutex exceeded write patience)")
+        return mutex(lock, deadline, db=db, site=site)
+
+    def record(*args, **kwargs):
+        if getattr(local, "fallback", False):
+            if order == "finalize-first":
+                release.set()
+                wait_until(lambda: not ad.active_count(), what="the finalizer returned")
+                assert run_id not in ad.handed_off_units()
+            written = persist(*args, **kwargs)
+            if written:
+                handed.set()
+            release.set()
+            return written
+        local.fail = order != "no-fallback" or not failed.is_set()
+        try:
+            return persist(*args, **kwargs)
+        except StoreContention:
+            failed.set()
+            if order != "no-fallback":
+                assert release.wait(10)
+            raise
+        finally:
+            local.fail = False
+
+    def fallback(ids):
+        assert failed.wait(10)
+        local.fallback = True
+        unsettled(ids)
+
+    monkeypatch.setattr(_holder, "writer_mutex_until", timeout)
+    monkeypatch.setattr(ad, "_persist_handoff", record)
+    monkeypatch.setattr(ad, "_hand_off_unsettled", fallback)
+    if order != "no-fallback":
+        monkeypatch.setattr(ad, "UNIT_SETTLE_SECONDS", 0.0)
+    _reserve_profile(tmp_path)
+    runner = _idle(_old_runner(owner, restart_turn_carry_ceiling_seconds=120.0))
+    fd = os.open(fifo, os.O_RDWR)
+    try:
+        await _restart_and_close(runner)
+        await asyncio.to_thread(wait_until, lambda: not ad.active_count(), what="the carrier settled")
+        assert failed.is_set()
+        assert _rows()[run_id][0] == "handed_off"
+        assert run_id in ad.handed_off_units()
+        assert handed.is_set() == (order != "no-fallback")
+        assert _completions(run_id) == []
+        ad._reset_for_tests()
+        with _active_subagents_lock:
+            _active_subagents.clear()
+        resumed = child_wait._fake_child()
+        seams(resumed)
+        assert ad.adopt_handed_off_delegations(handoff._resume_unit) == 1
+        await asyncio.to_thread(wait_until, waiting, what="the adopted child waiting on the same job")
+        assert _rows()[run_id][0] == "running"
+        assert not resumed.conversations
+    finally:
+        os.write(fd, b"carried-job-done\n")
+        os.close(fd)
+    events = await asyncio.to_thread(wait_until, lambda: _completions(run_id), what="the successor result")
+    assert [event["status"] for event in events] == ["completed"]
+    assert _rows()[run_id][0] == "completed"
+    assert len(resumed.conversations) == 1 and "carried-job-done" in resumed.conversations[0]["user_message"]
 
 
 @pytest.mark.live_system_guard_bypass

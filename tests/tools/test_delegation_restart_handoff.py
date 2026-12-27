@@ -202,6 +202,23 @@ def test_unit_that_finished_during_the_handoff_is_delivered_as_usual():
     assert _row(delegation_id)["state"] == "completed"
 
 
+def test_failed_child_during_a_restart_is_delivered_only_by_the_successor():
+    stop = threading.Event()
+
+    def runner():
+        assert stop.wait(10)
+        return {"results": [_entry(0, "error")]}
+
+    delegation_id = _dispatch(runner, lambda deadline, state: stop.set(), n=1)
+    assert ad.hand_off_for_restart(1.0, 5.0) == 1
+    assert _row(delegation_id)["state"] == "handed_off"
+    assert _completions(delegation_id) == []
+    ad._reset_for_tests()
+    assert ad.adopt_handed_off_delegations(handoff._resume_unit) == 1
+    event = wait_until(lambda: _completions(delegation_id), what="the successor reporting the failure")[0]
+    assert event["results"] == [_entry(0, "error")]
+
+
 def test_process_killed_during_the_handoff_is_still_resumed():
     wedged = threading.Event()
 

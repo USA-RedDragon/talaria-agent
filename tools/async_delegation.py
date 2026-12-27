@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
+from persistence import StoreContention
 from persistence.core.context import delegated_work
 from persistence.authority.coordination import (
     DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORPHAN_STALE_SECONDS,
@@ -1262,10 +1263,11 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     if lease is not None:
         lease.release()
     final = _keep_finished_children(snapshot, result(snapshot) if callable(result) else result, status)
-    if snapshot.get("_handoff") and _hand_off_unit(snapshot, final):
-        status = "handed_off"
-    else:
+    handoff_status = _hand_off_unit(snapshot, final) if snapshot.get("_handoff") else None
+    if handoff_status is None:
         _push_completion_event(snapshot, final, status)
+    else:
+        status = handoff_status
     with _records_lock:
         if delegation_id in _records:
             _records[delegation_id]["status"] = status
@@ -1403,25 +1405,20 @@ _CHILD_STOP_KEYS = ("waits", "units", "waiting", "prompts")
 
 def hand_off_for_restart(grace_seconds: float, timeout_seconds: float, *, boundary_seconds: Optional[float] = None,
                          marked: Optional[threading.Event] = None) -> int:
-    """Restart only: hand every running unit dispatched with a ``handoff`` to the next gateway; returns how many.
-
-    Each unit's row turns ``handed_off`` first, so a process killed from here on is still resumed. Its
-    ``handoff_fn(deadline, state)`` then stops each child at a clean point: out of its tool call, or at
-    ``grace_seconds`` at the latest. When the unit finalizes, children that finished keep their entries and the
-    others are left for the next gateway (``adopt_handed_off_delegations``). Waits up to ``timeout_seconds``.
-
-    ``boundary_seconds`` (the per-turn carry): each child in a turn first runs on to its next step boundary, for up
-    to that long (``delegate_tool_handoff._handoff_fn``), and the unit is handed off even when every child finished
-    meanwhile, so the next gateway, which owns the chats by then, delivers it. ``marked`` is set once every unit is
-    recorded as handed off, before any child stops."""
+    """Mark running units handed off before stopping children, so a crash still permits adoption.
+    Signal ``marked`` after the ledger write. Give children ``grace_seconds`` to finish tools and
+    wait up to ``timeout_seconds`` for their checkpoints. With ``boundary_seconds``, carry to step
+    boundaries first and leave even successful results to the successor that now owns the chats.
+    Return the number handed over."""
     require_ledger_owner()
     boundary = boundary_seconds is not None
+    retry_until = time.monotonic() + max(grace_seconds, timeout_seconds) + max(0.0, boundary_seconds or 0.0)
     with _records_lock:
         # A unit already being handed off (the per-turn carry's, at the stop that follows it) is not stopped twice.
         targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES and callable(r.get("handoff_fn"))
                    and not r.get("_handoff")]
         for record in targets:
-            record.update(_handoff=True, _handoff_state={}, _handoff_boundary=boundary,
+            record.update(_handoff=True, _handoff_state={}, _handoff_boundary=boundary, _handoff_retry_until=retry_until,
                           _handoff_finished=frozenset(record.get("_finished_children") or ()))
         # Queued units never started: handed off whole, and the next gateway queues them again.
         queued = [r for r in _records.values() if r.get("status") == "queued" and callable(r.get("handoff_fn"))
@@ -1487,10 +1484,8 @@ UNIT_SETTLE_SECONDS = 10.0
 
 
 def _hand_off_unsettled(ids: list[str]) -> None:
-    """Record each unit whose children all stopped for the carry but whose runner has not settled since as handed
-    off now, with the state its handoff kept (``_handoff_state``) and the children that had finished, so the next
-    gateway resumes it with the others. Its own finalize later updates the record while this process still owns
-    it, and is a no-op once the next gateway adopted it (``_persist_handoff``)."""
+    """Checkpoint stopped children even if their runner is stuck. A late finalizer can refresh
+    this checkpoint only while it still owns the unit."""
     for delegation_id in ids:
         with _records_lock:
             record = _records.get(delegation_id)
@@ -1552,30 +1547,35 @@ def _call_handoff(record: dict[str, Any], deadline: float, boundary_until: Optio
                        exc_info=True)
 
 
-def _hand_off_unit(record: dict[str, Any], result: dict[str, Any]) -> bool:
-    """Persist a unit stopped by ``hand_off_for_restart`` as ``handed_off``. False when nothing is left to resume
-    (every child finished) or the write fails: the unit is then delivered as usual."""
+def _hand_off_unit(record: dict[str, Any], result: dict[str, Any]) -> Optional[str]:
+    """Only a fully finished non-boundary unit may deliver here. A failed update must leave the
+    initial handoff mark (or the unsettled unit's later checkpoint) for the successor."""
     indexes = list(record.get("task_indexes") or range(len(record.get("goals") or [])))
     entries = {r["task_index"]: r for r in result.get("results") or []
                if isinstance(r, dict) and isinstance(r.get("task_index"), int)}
     finished = record.get("_handoff_finished") or frozenset()
     resume = [i for i in indexes
               if i not in finished and (entries.get(i) or {}).get("status", "interrupted") in _RESUMABLE_STATUSES]
-    if not resume and not record.get("_handoff_boundary"):
-        return False
+    if not record.get("_handoff_boundary") and all(
+            (entries.get(i) or {}).get("status") == "completed" for i in indexes):
+        return None
     kept = [redact_child_result(entries[i]) for i in indexes if i in entries and i not in resume]
-    try:
-        if not _persist_handoff(record["delegation_id"], kept, resume, record.get("_handoff_state") or {}):
-            logger.warning("Async delegation %s: another gateway owns it now; not delivered here",
-                           record.get("delegation_id"))
-            return True
-    except Exception:
-        logger.error("Async delegation %s: could not record the restart handoff; delivering it as interrupted",
-                     record.get("delegation_id"), exc_info=True)
-        return False
-    logger.info("Async delegation %s: %d child(ren) handed to the next gateway, %d finished",
-                record.get("delegation_id"), len(resume), len(kept))
-    return True
+    delegation_id = record["delegation_id"]
+    for attempt in range(2):
+        try:
+            written = _persist_handoff(delegation_id, kept, resume, record.get("_handoff_state") or {})
+            break
+        except Exception as exc:
+            if not attempt and isinstance(exc, StoreContention) and time.monotonic() < record["_handoff_retry_until"]:
+                continue
+            logger.exception("Async delegation %s: leaving the existing restart handoff for the next gateway", delegation_id)
+            return "handoff_marked"
+    if written:
+        logger.info("Async delegation %s: %d child(ren) handed to the next gateway, %d finished",
+                    delegation_id, len(resume), len(kept))
+    else:
+        logger.warning("Async delegation %s: another gateway owns it now; not delivered here", delegation_id)
+    return "handed_off"
 
 
 def _persist_handoff(delegation_id: str, kept: list, resume: list, state: dict, *, queued: bool = False,
