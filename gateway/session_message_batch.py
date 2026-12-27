@@ -32,7 +32,8 @@ def plain_message(row):
     if (str(row.get('principal_id', '')).startswith('automation:')
             or str(row.get('request_id', '')).startswith(('hosted:', 'bot:'))):
         return False
-    if (payload.get('display_v1') or {}).get('kind') == 'hidden' or text.lstrip().startswith('/'):
+    display = payload.get('display_v1') or {}
+    if display.get('injected') or display.get('kind') == 'hidden' or text.lstrip().startswith('/'):
         return False
     return bool(text.strip() or (payload.get('attachments_v1') or {}).get('media'))
 

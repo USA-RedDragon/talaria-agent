@@ -57,10 +57,12 @@ def _interactive(authority, session_id):
 def queued_controls(authority, row):
     """The queued-row verbs this owner serves for ``row``: a client shows only these (an older owner
     lists none, so its clients show none)."""
+    from agent.authorship import ALERT_QUEUE
     payload = row.get('payload') or {}
+    display = payload.get('display_v1') or {}
     text = payload.get('text')
     if (row.get('status') != 'queued' or set(payload) - _TEXT_ONLY or not isinstance(text, str) or not text.strip()
-            or (payload.get('display_v1') or {}).get('kind') == 'hidden'
+            or display.get('kind') == 'hidden' or display.get('injected') == ALERT_QUEUE
             or not _interactive(authority, row['target_session_id'])):
         return []
     return ['steer', 'replace']

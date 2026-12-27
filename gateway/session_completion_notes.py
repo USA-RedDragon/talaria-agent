@@ -24,6 +24,8 @@ spend that limit: successful results and process exits, whatever their exit code
 import json
 from functools import partial
 
+from agent import authorship as A
+
 # ``_completion_delivery_identity`` kinds: an async delegation's result, a background process's exit
 # and its watch-pattern notices.
 _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled', 'watch_stalled'})
@@ -31,7 +33,7 @@ _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', '
 # with or without a viewer (#143547 CRON-11), unless its job wakes the chat (``wake``): then it is the
 # chat's turn, so the agent reads the result and acts or reports without waiting for the user.
 # A plugin card (``gateway/plugin_cards.py``) is never a turn either, on a local or a messaging route.
-_ALWAYS_NOTED = frozenset({'cron', 'plugin-card'})
+_ALWAYS_NOTED = frozenset({'cron', 'plugin-card', A.ALERT_QUEUE})
 _NATIVE_NOTED = frozenset({'plugin-card'})
 # Failed-delegation wakes one session may run in a row with nobody watching. A woken parent that
 # re-dispatches into the same failure (billing, a usage limit) would otherwise wake itself forever; past
@@ -48,6 +50,8 @@ def _producer(identity):
 
 def _noted_descriptor(row):
     payload = (row or {}).get('payload', {})
+    if (payload.get('display_v1') or {}).get('injected') == A.ALERT_QUEUE:
+        return {'identity': json.dumps([A.ALERT_QUEUE, row['request_id']])}
     local = payload.get('local_automation_v1')
     if local is not None:
         if local.get('wake') is True:
@@ -134,6 +138,8 @@ async def note_if_unviewed(authority, ref, row):
     metadata = {'completion_note': sorted(set(descriptor.get('identities') or ()) | {descriptor['identity']})}
     metadata.update({key: descriptor[key] for key in ('display_text', 'notification_category', 'plugin_card')
                      if key in descriptor})
+    if _producer(descriptor['identity']) == A.ALERT_QUEUE:
+        metadata = A.metadata(A.injected(A.ALERT_QUEUE), {**metadata, 'submission_id': row['request_id']})
     target = _physical_target(authority, ref.session_id)
     # Keyed by its admission: a claim is never replayed, and this keeps a write retry exact.
     await tracked_write(authority, partial(

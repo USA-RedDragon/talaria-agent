@@ -70,7 +70,9 @@ def digestible(row):
     if isinstance(descriptor, dict):
         return (str(row.get('principal_id', '')).startswith('automation:')
                 and not descriptor.get('heartbeat') and descriptor.get('wake') is not True)
-    return bool(_injected(payload))
+    from agent.authorship import ALERT_QUEUE
+    injected = _injected(payload)
+    return bool(injected) and injected != ALERT_QUEUE
 
 
 def _category(row):
