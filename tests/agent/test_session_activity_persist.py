@@ -316,3 +316,23 @@ def test_compression_transition_provenances_surface_in_activity_summary(monkeypa
         assert summary["provenance"] == provenance.value
         assert summary["last_activity_description"] == desc
         assert summary["last_activity_desc"] == desc
+
+
+def test_stream_liveness_ticks_do_not_resolve_rate_limited_store(monkeypatch):
+    from agent import agent_init_session
+
+    agent = _agent_with_db()
+    agent._delegate_activity_event = MagicMock()
+    resolve = MagicMock(wraps=agent_init_session.agent_interface)
+    monkeypatch.setattr(agent_init_session, "agent_interface", resolve)
+    monkeypatch.setattr(run_agent.time, "monotonic", lambda: 1000.0)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    for _ in range(350):
+        agent._touch_activity("receiving stream response")
+    assert agent._delegate_activity_event.tick.call_count == 350
+    assert agent._turn_liveness_activity_generation == 350
+    assert agent._last_activity_provenance is ActivityProvenance.UNKNOWN
+    assert resolve.call_count == 1
+    agent._touch_activity("forced", force_persist=True)
+    assert resolve.call_count == 2
+    assert agent._session_db.touch_session_activity.call_count == 2
