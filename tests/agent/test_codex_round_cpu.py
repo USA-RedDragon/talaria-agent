@@ -446,3 +446,35 @@ def test_estimate_reuses_only_matching_prefix(replay, monkeypatch):
     assert compare() < before
     assert compare() < before
     assert not visits
+
+
+def test_sdk_scalar_overrides_keep_prefix(replay, monkeypatch):
+    from openai import _base_client
+    from agent.sdk_transform_bypass import bypass_sdk_request_transform
+
+    agent, client, bodies = replay
+    agent.first_seen.set()
+    kwargs, _, _ = request(agent, history()[:13])
+    kwargs.pop("tools")
+    kwargs["extra_body"] = {
+        "stream_options": {"include_usage": True},
+        "service_tier": "default",
+        "parallel_tool_calls": False,
+    }
+    with client.responses.create(
+        **bypass_sdk_request_transform(dict(kwargs, stream=True))
+    ) as stream:
+        stream.response.read()
+    serialized = []
+    dumps = _base_client.openapi_dumps
+
+    def count(value):
+        if isinstance(value, dict) and "input" in value:
+            serialized.append(len(value["input"]))
+        return dumps(value)
+
+    monkeypatch.setattr(_base_client, "openapi_dumps", count)
+    run_codex_stream(agent, kwargs, client)
+    assert bodies[-1] == bodies[-2]
+    if openai.__version__ == "2.54.0":
+        assert not serialized

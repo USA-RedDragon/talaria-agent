@@ -84,13 +84,16 @@ def create_stream(agent, client, kwargs):
         return client.responses.create(**bypass_sdk_request_transform(kwargs))
 
     cache = getattr(agent, "_codex_round_cache", None)
+    extra = kwargs.get("extra_body")
     if (
         type(cache) is not dict
         or getattr(agent, "provider", None) != "openai-codex"
         or getattr(openai, "__version__", None) != "2.54.0"
         or type(client) is not openai.OpenAI
-        or kwargs.get("extra_body") is not None
-        and (type(kwargs["extra_body"]) is not dict or kwargs["extra_body"])
+        or (
+            extra is not None
+            and (type(extra) is not dict or "input" in extra or "tools" in extra)
+        )
         or type(kwargs.get("input")) is not list
         or len(kwargs["input"]) < 8
         or ("tools" in kwargs and type(kwargs["tools"]) is not list)
@@ -121,7 +124,7 @@ def create_stream(agent, client, kwargs):
         return standard()
 
     def post(path, *, body, options, **params):
-        scalars = _merge_mappings(strip_not_given(body), {})
+        scalars = _merge_mappings(strip_not_given(body), strip_not_given(extra or {}))
         if not scalars or "input" in scalars or "tools" in scalars:
             return standard()
         content = b"".join((openapi_dumps(scalars)[:-1], *fragments, b"}"))
