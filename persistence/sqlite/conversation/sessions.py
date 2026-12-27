@@ -15,11 +15,10 @@ from typing import Any, Hashable, Iterator, Mapping, Optional, Sequence
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
-from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
     TrashedIds, TrashedSession, RequeuedPrompt,
-    ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
+    ONBOARDING_RUN_KEY, LiveListingFacts, NewSession, OnboardingAdvance, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
@@ -38,7 +37,7 @@ from ._store import stored_reads
 from ._store.compression import _compression_tip_on, reopen_if_explicitly_closed
 from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
 from ._store.gateway import list_gateway_sessions
-from ._store.local import POLICY_PREFIX
+from ._store.live_listing import live_listing_facts
 from ._store.local_migration import LEGACY_PREFIX
 from ._store.model_config import session_ids_with_model_config_key, update_conversation_model_config_value
 from ._store.portability import (
@@ -1205,36 +1204,8 @@ class SQLiteSessionRepository:
 
     def live_listing_facts(self, session_ids: Sequence[SessionId]) -> LiveListingFacts:
         holder = self._store.holder()
-        ids = json.dumps(list(session_ids))
-        with refusals(holder), holder._read_ctx() as conn:
-            rows = conn.execute(
-                "SELECT s.id, s.source, s.title, s.started_at, s.ended_at, s.message_count, s.model, s.hidden, "
-                "s.archived, s.runtime_revision, s.runtime_generation, "
-                "(SELECT t.ended_at FROM state_meta m JOIN sessions t ON t.id = CASE WHEN json_valid(m.value) "
-                "THEN json_extract(m.value, '$.entry.session_id') END WHERE m.key = ? || s.id) AS target_ended_at "
-                "FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?)) "
-                f"AND {not_trashed_sql('s')}", (POLICY_PREFIX, ids)).fetchall()
-            pending = conn.execute(
-                "SELECT target_session_id, admission_id, seq, status FROM session_admissions "
-                "WHERE target_session_id IN (SELECT value FROM json_each(?)) "
-                "AND status IN ('queued','started','unknown') ORDER BY seq", (ids,)).fetchall()
-        by_session: dict[SessionId, list[PendingAdmissionRef]] = {}
-        for row in pending:
-            by_session.setdefault(SessionId(row['target_session_id']), []).append(
-                PendingAdmissionRef(admission_id=row['admission_id'], seq=int(row['seq']), status=row['status']))
-        return LiveListingFacts(
-            rows={
-                SessionId(row['id']): LiveListingRow(
-                    id=SessionId(row['id']), source=row['source'] or '', title=row['title'],
-                    started_at=float(row['started_at'] or 0.0), ended_at=row['ended_at'],
-                    message_count=row['message_count'], model=row['model'], hidden=bool(row['hidden']),
-                    archived=bool(row['archived']), runtime_revision=int(row['runtime_revision'] or 0),
-                    runtime_generation=int(row['runtime_generation'] or 0), target_ended_at=row['target_ended_at'],
-                )
-                for row in rows
-            },
-            pending={sid: tuple(refs) for sid, refs in by_session.items()},
-        )
+        with refusals(holder):
+            return live_listing_facts(holder, session_ids)
 
 
 register_repository("sessions", SQLiteSessionRepository)
