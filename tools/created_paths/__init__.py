@@ -59,7 +59,8 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from tools.created_paths.cache_paths import (
-    absolute_path, backend_cache_env, cache_roots, command_cache_roots, discover_caches, shell_batches,
+    absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
+    discover_caches, shell_batches,
 )
 from tools.created_paths.command_text import command_candidates, resolve, split_words
 from tools.created_paths.local_append import Run, env_run as env_run, plain_append_home
@@ -1520,10 +1521,21 @@ def _ledger_lane_test(ledger: _Ledger, me: str) -> Callable[[dict], bool]:
     return _lane_test(ledger.data, me, memo)
 
 
-def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
-    data = data if data is not None else load(chat_key(agent))
+def _lane_entries(agent: Any, data: dict) -> Iterable[dict]:
     mine = _lane_test(data, creator_id(agent))
-    return [e for e in data["entries"] if isinstance(e, dict) and mine(e)]
+    return (e for e in data["entries"] if isinstance(e, dict) and mine(e))
+
+
+def lane_entries(agent: Any, data: Optional[dict] = None) -> list[dict]:
+    data = data if data is not None else _snapshot(chat_key(agent))
+    return [_clone_json(e) for e in _lane_entries(agent, data)]
+
+
+def lane_commands(agent: Any) -> Iterable[tuple[str, str]]:
+    """Paths and commands of live rows in the lane, without exposing mutable ledger rows."""
+    for e in _lane_entries(agent, _snapshot(chat_key(agent))):
+        if e.get("exists", True) and (command := e.get("command")) and isinstance(path := e.get("path"), str):
+            yield path, str(command)
 
 
 def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> bool:
@@ -1544,29 +1556,6 @@ def _revisit(e: dict, data: dict, me: str, finished: set, session: str = "") -> 
         return time.time() - float(d.get("time") or 0) >= STALE_KEEP_S
     except (TypeError, ValueError):
         return False
-
-
-def _cached_trace(entry: dict, roots: frozenset) -> bool:
-    path = entry.get("path")
-    return entry.get("source") == "trace" and isinstance(path, str) and bool(roots) and _inside_any(path, roots)
-
-
-@functools.lru_cache(maxsize=256)
-def _prefixes(roots: frozenset) -> frozenset:
-    return frozenset(r.rstrip("/") + "/" for r in roots)
-
-
-def _inside_any(path: str, roots: frozenset) -> bool:
-    """``any(_within(path, root) for root in roots)``, by the path's own prefixes."""
-    if path in roots:
-        return True
-    prefixes = _prefixes(roots)
-    i = path.find("/")
-    while i >= 0:
-        if path[:i + 1] in prefixes:
-            return True
-        i = path.find("/", i + 1)
-    return False
 
 
 @functools.lru_cache(maxsize=8192)
@@ -1776,7 +1765,7 @@ def refresh_now(agent: Any) -> list[dict]:
         return []
     items = refresh(agent, run, pending(agent, run=run))
     if items:
-        inner_items(agent, load(chat_key(agent)), items, run)
+        inner_items(agent, _snapshot(chat_key(agent)), items, run)
     return items
 
 
@@ -2971,14 +2960,17 @@ def record_command(agent: Any, command: str, result: dict, probe: Optional[Comma
 def _record_volumes(agent: Any, volumes: list[dict], command: str) -> None:
     key = chat_key(agent)
     with _LOCK:
-        data = load(key)
+        data = _snapshot(key)
         have = {e.get("path") for e in _all_entries(data)}
+        added = []
         for v in volumes:
             if v["path"] not in have:
-                data["entries"].append({"path": v["path"], "by": creator_id(agent), "tool": "terminal",
-                                        "command": command[:300], "time": time.time(), "size": 0, "dir": False,
-                                        "exists": True, "checked": time.time(), "exact": True, "kind": "volume",
-                                        "source": "command"})
+                added.append({"path": v["path"], "by": creator_id(agent), "tool": "terminal",
+                              "command": command[:300], "time": time.time(), "size": 0, "dir": False,
+                              "exists": True, "checked": time.time(), "exact": True, "kind": "volume",
+                              "source": "command"})
+        if added:
+            data = {**data, "entries": [*data["entries"], *added]}
         _save(key, data)
 
 
@@ -3095,7 +3087,7 @@ def review_request(chat: str) -> Optional[dict]:
     submits it as an injected kind (``agent/authorship.py``), so it never shows as the user's message. ``None``
     when the chat has nothing left to review. Every existing item is listed, decided or not: the user asked."""
     from agent.authorship import LEFTOVERS_REVIEW
-    data = load(chat)
+    data = _snapshot(chat)
     items = [e for e in data["entries"] if e.get("exists", True) and e.get("user") != "keep"]
     if not items:
         return None
@@ -3247,7 +3239,7 @@ def _scan_inner(run: Run, folder: str, budget_s: float = INNER_BUDGET_S) -> Opti
 def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] = None) -> list[dict]:
     """Build output inside the existing recorded folders of ``entries``, as rows of their own (``inside`` names
     the folder). Re-scanned on the backend at most once an hour per folder; cached in the record."""
-    cache = data.setdefault("inner", {})
+    cache = data.get("inner") or {}
     now = time.time()
     changed = False
     rows: list[dict] = []
@@ -3265,6 +3257,8 @@ def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] 
         if run is not None and stale and time.monotonic() - started < INNER_SCAN_DEADLINE_S:
             items = _scan_inner(run, folder)
             if items is not None:
+                if not changed:
+                    cache = dict(cache)
                 got = cache[folder] = {"checked": now, "items": items}
                 changed = True
         for i in (got or {}).get("items") or []:
@@ -3313,7 +3307,7 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         if settle_gone(agent):
             data = _snapshot(key)
         me, names = creator_id(agent), data.get("names") or {}
-        entries = lane_entries(agent, data)
+        entries = list(_lane_entries(agent, data))
         total_size = sum(int(e.get("size") or 0) for e in uncovered_entries(entries))
         rows = []
         for e in entries:
@@ -3329,8 +3323,7 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
                 row["sudo"] = True
             rows.append(row)
         listed = {r["path"] for r in rows}
-        scratch = {**data, "inner": dict(data.get("inner") or {})}
-        for i in inner_items(agent, scratch, [e for e in entries if e.get("exists", True)], agent_run(agent)):
+        for i in inner_items(agent, data, [e for e in entries if e.get("exists", True)], agent_run(agent)):
             if i["path"] in listed:
                 continue
             rows.append({"path": i["path"], "by": i["by"], "size": i["size"], "dir": True, "exists": True,

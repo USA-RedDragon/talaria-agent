@@ -35,6 +35,29 @@ def within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def cached_trace(entry: dict, roots: frozenset) -> bool:
+    path = entry.get("path")
+    return entry.get("source") == "trace" and isinstance(path, str) and bool(roots) and _inside_any(path, roots)
+
+
+@functools.lru_cache(maxsize=256)
+def _prefixes(roots: frozenset) -> frozenset:
+    return frozenset(r.rstrip("/") + "/" for r in roots)
+
+
+def _inside_any(path: str, roots: frozenset) -> bool:
+    """``any(within(path, root) for root in roots)``, by the path's own prefixes."""
+    if path in roots:
+        return True
+    prefixes = _prefixes(roots)
+    i = path.find("/")
+    while i >= 0:
+        if path[:i + 1] in prefixes:
+            return True
+        i = path.find("/", i + 1)
+    return False
+
+
 def absolute_path(value: object) -> bool:
     return isinstance(value, str) and value.startswith("/") and not any(c in value for c in "\0\r\n\t")
 

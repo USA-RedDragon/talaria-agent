@@ -1357,8 +1357,8 @@ def own_worktree_edit(tool_name: str, args: dict, agent) -> JobCheck | None:
         from tools import approval_automode, created_paths
         home = _device_home(agent)
         env_home = home or _base_env().get("HOME") or ""
-        entries = [e for e in created_paths.lane_entries(agent) if e.get("exists", True)]
-        adds = [(w, b, e["path"]) for e in entries for w, b in _worktree_adds(str(e.get("command") or ""), env_home)]
+        adds = [(w, b, path) for path, command in created_paths.lane_commands(agent)
+                for w, b in _worktree_adds(command, env_home)]
         if not adds:
             return None
         targets = []
