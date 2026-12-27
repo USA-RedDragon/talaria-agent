@@ -1709,6 +1709,24 @@ class TestSearchWithinSession:
     instead of silently reading the whole session (the recovery footer the
     context compressor writes uses exactly this shape)."""
 
+    @pytest.mark.parametrize("term", ["steertarget", "调整"])
+    def test_same_session_finds_the_live_user_steer_only(self, db, persistence, term):
+        from agent import authorship as A
+        from agent.prompt_builder import steer_user_row
+
+        sid = seed_session(db, "own", "cli")
+        plain, peer, steer = seed_messages(
+            db, sid, A.user_row(term, A.typed()), steer_user_row(term, A.injected(A.AGENT_MESSAGE)),
+            steer_user_row("change to " + term, A.typed()),
+        )
+        args = dict(session_id=sid, current_session_id=sid, persistence=persistence)
+        assert {hit.message_id for hit in db.search.search_messages(term)} == {plain, peer, steer}
+        result = json.loads(session_search(query=term, limit=1, **args))
+        assert [hit["match_message_id"] for hit in result["results"]] == [steer]
+        assert json.loads(session_search(around_message_id=steer, **args))["mode"] == "scroll"
+        for other in (plain, peer):
+            assert not json.loads(session_search(around_message_id=other, **args))["success"]
+
     def test_query_with_session_id_returns_matches_not_a_read(self, db, persistence):
         _seed_modpack_sessions(db)
         result = json.loads(session_search(query="NeoForge", session_id="s_oldest", persistence=persistence))

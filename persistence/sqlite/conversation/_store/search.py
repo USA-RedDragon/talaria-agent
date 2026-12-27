@@ -16,7 +16,7 @@ from storage_errors import is_fts_scoped_corruption_error, is_malformed_db_error
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables
 from persistence.sqlite._schema_ddl import (
-    FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, fts_trigram_session_sql,
+    FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, _sql_json_extract, fts_trigram_session_sql,
 )
 from persistence.sqlite.conversation._store.messages import _decode_content, _row_to_message_dict, get_messages_around
 from persistence.sqlite.conversation._store.sessions import list_sessions_rich
@@ -193,7 +193,8 @@ def _search_filter_clauses(
     where: list[str], params: list, *, include_inactive: bool, source_filter: Optional[list[str]],
     exclude_sources: Optional[list[str]], role_filter: Optional[list[str]],
     after_ts: Optional[int] = None, before_ts: Optional[int] = None,
-    session_ids: Optional[list[str]] = None, compacted_in_session: Optional[str] = None) -> None:
+    session_ids: Optional[list[str]] = None, compacted_in_session: Optional[str] = None,
+    include_live_steers: bool = False) -> None:
     """Append the visibility/source/role/session-start predicates every search route shares. Live
     rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
     rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
@@ -202,7 +203,11 @@ def _search_filter_clauses(
     keeps only that session's rows that left its live transcript: compaction-archived rows plus
     superseded originals (``SUPERSEDED_ORIGINAL_SQL``)."""
     if compacted_in_session is not None:
-        where.append(f"m.session_id = ? AND (m.compacted = 1 OR {SUPERSEDED_ORIGINAL_SQL})")
+        eligible = f"m.compacted = 1 OR {SUPERSEDED_ORIGINAL_SQL}"
+        if include_live_steers:
+            author = _sql_json_extract("m.display_metadata", "$.authorship.by")
+            eligible += f" OR (m.active = 1 AND m.role = 'user' AND m.display_kind = 'steer' AND {author} = 'user')"
+        where.append(f"m.session_id = ? AND ({eligible})")
         params.append(compacted_in_session)
     elif not include_inactive:
         where.append("(m.active = 1 OR m.compacted = 1)")
@@ -679,7 +684,7 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None, or_relax: bool = True,
+    compacted_in_session: Optional[str] = None, or_relax: bool = True, include_live_steers: bool = False,
 ) -> list[dict[str, Any]]:
     """:meth:`_search_messages_impl` plus one log line per slow search with the routing
     path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
@@ -690,7 +695,7 @@ def search_messages(
             query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
             limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
             after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-            compacted_in_session=compacted_in_session, or_relax=or_relax)
+            compacted_in_session=compacted_in_session, or_relax=or_relax, include_live_steers=include_live_steers)
         return rows
     finally:
         elapsed_ms = (time.time() - started) * 1000.0
@@ -717,7 +722,7 @@ def _search_messages_impl(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None, or_relax: bool = True,
+    compacted_in_session: Optional[str] = None, or_relax: bool = True, include_live_steers: bool = False,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -736,7 +741,7 @@ def _search_messages_impl(
     filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                    exclude_sources=exclude_sources, role_filter=role_filter,
                    after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-                   compacted_in_session=compacted_in_session)
+                   compacted_in_session=compacted_in_session, include_live_steers=include_live_steers)
     # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
     # opt-in full-body path and scans canonical rows via LIKE.
     if role_filter and "tool" in role_filter:
@@ -828,7 +833,7 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
     like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
     filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
-                                     "after_ts", "before_ts", "session_ids", "compacted_in_session")}
+                                     "after_ts", "before_ts", "session_ids", "compacted_in_session", "include_live_steers")}
     _search_filter_clauses(like_where, like_params, **filters)
     # instr() for the snippet uses the first search token.
     return _like_rows(holder, like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],

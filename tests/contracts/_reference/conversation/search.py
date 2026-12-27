@@ -470,13 +470,16 @@ class InMemorySessionSearch:
         with self._authorities_guard:
             return self._authorities.setdefault(scope.hermes_home_key, threading.Lock())
 
-    def _left_live(self, scope: ProfileScope, session_id: str) -> set[int]:
+    def _left_live(self, scope: ProfileScope, session_id: str, include_live_steers: bool) -> set[int]:
         """Ids of the session's rows that left its live transcript: compaction-archived and superseded originals."""
         from .transcript_store import transcripts_of
 
         transcript = transcripts_of(self._backend, scope).get(session_id)
         return {row.id for row in (transcript.rows if transcript else ())
-                if row.visibility is RowVisibility.COMPACTION_ARCHIVED or transcript.superseded(row)}
+                if row.visibility is RowVisibility.COMPACTION_ARCHIVED or transcript.superseded(row)
+                or (include_live_steers and row.visibility is RowVisibility.ACTIVE and row.message.role == "user"
+                    and row.message.display_kind == "steer"
+                    and ((row.message.display_metadata or {}).get("authorship") or {}).get("by") == "user")}
 
     # ── fixture seeding seam ─────────────────────────────────────────────────
 
@@ -548,7 +551,7 @@ class InMemorySessionSearch:
                         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
                         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None,
                         before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None,
-                        compacted_in_session: Optional[str] = None, or_relax: bool = True) -> tuple[SearchHit, ...]:
+                        compacted_in_session: Optional[str] = None, or_relax: bool = True, include_live_steers: bool = False) -> tuple[SearchHit, ...]:
         scope = self._backend.scope
         projection = _search_fields(fields)
         if not query or not query.strip():
@@ -557,7 +560,7 @@ class InMemorySessionSearch:
         if not text:
             return ()
         transcripts = self._transcript_rows(scope)
-        left_live = None if compacted_in_session is None else self._left_live(scope, compacted_in_session)
+        left_live = None if compacted_in_session is None else self._left_live(scope, compacted_in_session, include_live_steers)
         pool = [row for rows in transcripts.values() for row in rows if _eligible(
             row, include_inactive=include_inactive or left_live is not None, source_filter=source_filter,
             exclude_sources=exclude_sources, role_filter=role_filter, after_ts=after_ts, before_ts=before_ts,

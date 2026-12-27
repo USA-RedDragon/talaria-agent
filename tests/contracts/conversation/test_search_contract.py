@@ -258,6 +258,21 @@ def test_session_scope_and_rows_that_left_one_session(backend, scope_a):
     assert {i for i, s in states.items() if s.superseded} == {original, *second}
 
 
+def test_live_steer_opt_in_keeps_only_the_scoped_humans_steer(backend, scope_a):
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from session_rules.authorship import AGENT_MESSAGE, injected, metadata, typed
+
+    store = backend.open(scope_a)
+    for sid in ("near", "own"):
+        store.sessions.create(NewSession(sid, "cli"))
+        for author in (injected(AGENT_MESSAGE), typed()):
+            steer = store.messages.append(sid, NewMessage("user", "scopedsteer", T0, display_kind="steer",
+                                                           display_metadata=metadata(author)))
+    assert not ids(backend, scope_a, "scopedsteer", compacted_in_session="own")
+    assert ids(backend, scope_a, "scopedsteer", compacted_in_session="own", include_live_steers=True) == [steer]
+
+
 def test_source_role_and_session_start_filters(backend, scope_a):
     found = {source: seed_rows(backend, scope_a, f"s-{source}", [("user", "sourced needle row")], source=source, start=i,
                                started_at=T0 + 100 * (i + 2))[0] for i, source in enumerate(("cron", "subagent", "telegram"))}

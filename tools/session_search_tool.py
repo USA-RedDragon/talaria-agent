@@ -767,8 +767,8 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
     """Search-in-session shape: message search scoped in SQL to ``session_id``'s compression lineage.
 
     One result per matching message (no per-session dedup), each with a
-    ``match_message_id``. Inside the caller's own session only rows that left its live
-    transcript match (compaction-archived rows, and the superseded original of a tool
+    ``match_message_id``. Inside the caller's own session match authored user steers
+    and rows that left its live transcript (compaction-archived rows, and the superseded original of a tool
     result demoted at compaction), selected in SQL so live rows can't fill the scan;
     those lead, then the other lineage sessions under the scroll guard's live-context rule.
     """
@@ -781,7 +781,8 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
         return _search_rows(persistence, query, role_filter, scan_limit, sort, after_ts, before_ts, **narrow)
     # The own leg needs no Python filtering, so `limit` rows suffice; the other leg over-fetches for the guard.
     own_sid = current_session_id if current_session_id in scope else None
-    own, err = (_loud(lambda: _search(limit, compacted_in_session=own_sid), "FTS5 search failed: %s", "Search failed")
+    own, err = (_loud(lambda: _search(limit, compacted_in_session=own_sid, include_live_steers=True),
+                      "FTS5 search failed: %s", "Search failed")
                 if own_sid else ((), None))
     if err:
         return err
@@ -1006,8 +1007,11 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     # Locate the anchor BEFORE the current-lineage guard (see _anchor_in_live_context).
     anchor_state = _get_message_storage_state(persistence, around_message_id)
     owning = anchor_state.session_id if anchor_state else None
-    if current_session_id and _anchor_in_live_context(persistence, anchor_state, owning or session_id, current_session_id):
-        return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
+    live = current_session_id and _anchor_in_live_context(
+        persistence, anchor_state, owning or session_id, current_session_id)
+    rejection = "scroll rejected: anchor lives in the current session lineage (already in your active context)"
+    if live and (owning != current_session_id or session_id != owning or anchor_state.visibility is not RowVisibility.ACTIVE):
+        return tool_error(rejection, success=False)
     session_meta = _get_session_meta(persistence, session_id)
     if not session_meta:
         return tool_error(f"session_id not found: {session_id}", success=False)
@@ -1016,6 +1020,11 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     if err:
         return err
     messages = view.window
+    if live:
+        from agent.authorship import is_typed
+        if not any(m.id == around_message_id and m.role == "user" and m.display_kind == "steer"
+                   and is_typed({"display_metadata": m.display_metadata}) for m in messages):
+            return tool_error(rejection, success=False)
     extra = {}
     if not messages and owning and owning != session_id:
         # Lineage rebind: the caller paired a parent session_id with a message id
