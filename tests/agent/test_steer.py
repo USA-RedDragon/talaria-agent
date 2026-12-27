@@ -638,7 +638,7 @@ class TestSteerSurvivesRedirectRebuild:
     STEER_TEXT = "STEER_TEXT_ONE"
     REDIRECT_TEXT = "REDIRECT_TEXT_TWO"
 
-    def _loop_agent(self):
+    def _loop_agent(self, **kwargs):
         from unittest.mock import MagicMock, patch
 
         from run_agent import AIAgent
@@ -657,6 +657,7 @@ class TestSteerSurvivesRedirectRebuild:
             patch("agent.process_bootstrap.OpenAI"),
         ):
             agent = AIAgent(
+                **kwargs,
                 api_key="test-key-1234567890",
                 base_url="https://openrouter.ai/api/v1",
                 quiet_mode=True,
@@ -671,6 +672,69 @@ class TestSteerSurvivesRedirectRebuild:
         agent.compression_enabled = False
         agent.save_trajectories = False
         return agent
+
+    @pytest.mark.parametrize("when", ["tool", "pre_api"])
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_steer_is_durable_before_model_delivery(self, tmp_path, monkeypatch, when, fail):
+        from agent.authorship import authorship_of, call_steer
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.agent.test_plugin_live_notes_delivery import _response
+        from tests.fixtures.storage_read import transcript_rows
+
+        store = open_persistence(profile_scope(home=tmp_path))
+        try:
+            sid = "test-steer"
+            agent = self._loop_agent(persistence=store, session_id=sid)
+            word = "syntheticsteerphrase"
+            requests = []
+            observed = []
+
+            def send():
+                if fail:
+                    flush = agent._flush_messages_to_session_db
+
+                    def fail_steer(messages, *a, **kw):
+                        if any(m.get("display_kind") == "steer" for m in messages):
+                            return False
+                        return flush(messages, *a, **kw)
+
+                    monkeypatch.setattr(agent, "_flush_messages_to_session_db", fail_steer)
+                assert call_steer(agent.steer, word, typed(word))
+
+            def tool(*a, **kw):
+                if when == "tool":
+                    send()
+                return "tool result"
+
+            def model(api_kwargs):
+                requests.append(api_kwargs["messages"])
+                if len(requests) == 1:
+                    reply = _response(tool_call_id="call_1")
+                    reply.choices[0].message.tool_calls[0].function.name = _STEER_SURVIVAL_TOOL
+                    return reply
+                observed.extend(m for m in transcript_rows(store, sid) if m.get("display_kind") == "steer")
+                observed.extend(store.search.search_messages(word, session_ids=[sid], role_filter=["user"]))
+                return _response("finished")
+
+            if when == "pre_api":
+                agent.step_callback = lambda count, previous: send() if previous else None
+            monkeypatch.setattr("model_tools.handle_function_call", tool)
+            monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **kw: None)
+            agent._interruptible_api_call = model
+            result = agent.run_conversation("start", user_authorship=typed())
+            if fail:
+                assert len(requests) == 1 and not result["completed"]
+                assert result["failure_reason"].startswith("session_persistence_failed:")
+                assert result["pending_steer"] == word
+                assert result["pending_steer_authorship"] == typed(word)
+            else:
+                assert len(requests) == 2 and word in str(requests[1])
+                row, hit = observed
+                assert row["id"] == hit.message_id and row["role"] == "user"
+                assert authorship_of(row) == typed(word)
+                assert len(store.search.search_messages(word, session_ids=[sid], role_filter=["user"])) == 1
+        finally:
+            store.close()
 
     def test_steer_accepted_before_redirect_lands_in_rebuilt_payload(self):
         from types import SimpleNamespace
@@ -795,8 +859,8 @@ class TestPreApiCallSteerDrain:
         ]
         agent.steer("second")
         _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer(), turn_user_idx=0)
-        assert messages[3]["role"] == "user" and "second" in messages[3]["content"]
-        assert "first" in messages[4]["content"]
+        assert "first" in messages[3]["content"]
+        assert messages[4]["role"] == "user" and "second" in messages[4]["content"]
         assert agent._pending_steer is None
 
 

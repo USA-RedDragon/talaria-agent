@@ -1706,6 +1706,11 @@ def _run_conversation_turn(
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)
+        if agent._incremental_persistence_failed:
+            s._turn_exit_reason = "session_persistence_failed"
+            s.final_response = ""
+            s.failed = True
+            break
         _run_phase(route_change_offload, agent, s)
         _run_phase(assemble_api_request, agent, s)
         _pg = _run_phase(run_preflight_gate, agent, s)

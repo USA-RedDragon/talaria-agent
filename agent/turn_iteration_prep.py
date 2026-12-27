@@ -84,7 +84,7 @@ def prepare_iteration(
     agent: Any, *, messages: Any, api_call_count: Any, user_message: Any = None, current_turn_user_idx: Any = None,
 ) -> IterationPrep:
     """Prepare ``messages`` for this iteration in the original order. Every mutation here is
-    cache-safe by construction: steer text is appended as a new (not yet persisted) user row, the ghost-row
+    cache-safe by construction: steer text is appended as a new durable user row, the ghost-row
     filter neutralises copies of hidden interrupt placeholders, and repair runs BEFORE the request build."""
     # nous.anthropic_wire=auto: a wire switch decided from the previous response lands here,
     # before this iteration's request is built and with nothing in flight.
@@ -226,9 +226,12 @@ def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text
     for _si in range(len(messages) - 1, _stop, -1):
         _sm = messages[_si]
         if isinstance(_sm, dict) and _sm.get("role") == "tool":
-            from agent.prompt_builder import steer_user_rows
-            messages[_si + 1:_si + 1] = steer_user_rows(agent, steer_text)
-            logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", _si)
+            from agent.agent_runtime_helpers import deliver_drained_steer
+            from agent.prompt_builder import STEER_DISPLAY_KIND
+            index = _si + 1
+            while index < len(messages) and messages[index].get("display_kind") == STEER_DISPLAY_KIND:
+                index += 1
+            deliver_drained_steer(agent, messages, steer_text, index)
             return
     from agent.agent_runtime_helpers import _requeue_pending_steer
     _requeue_pending_steer(agent, steer_text)

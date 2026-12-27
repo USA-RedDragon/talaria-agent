@@ -3205,26 +3205,24 @@ def _requeue_pending_steer(agent, steer_text: str) -> None:
     requeue_drained_steer(agent, steer_text)
 
 
+def deliver_drained_steer(agent, messages: list, steer_text: str, index: int) -> bool:
+    """Publish a steer only after its transcript append, or return the drain to the queue."""
+    from agent.tool_executor import _flush_session_db_after_tool_progress
+
+    rows = steer_user_rows(agent, steer_text)
+    messages[index:index] = rows
+    if getattr(agent, "_session_db", None) is not None and (
+        getattr(agent, "_incremental_persistence_failed", False)
+        or not _flush_session_db_after_tool_progress(agent, messages, stage="steer delivery")
+    ):
+        del messages[index:index + len(rows)]
+        _requeue_pending_steer(agent, steer_text)
+        return False
+    return True
+
+
 def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: int) -> None:
-    """Persist any pending /steer text as a standalone user message.
-
-    Called at the end of a tool-call batch, before the next API call.
-
-    The steer is emitted as a NEW ``role:"user"`` message appended after the
-    last tool result (marker text included), so:
-
-    - the model still sees the self-describing out-of-band marker (same text,
-      same provenance semantics);
-    - message-role alternation stays legal — ``assistant(tool_calls) → tool →
-      user`` is the documented "user jumped in mid-run" pattern that
-      ``repair_message_sequence`` deliberately keeps;
-    - the appended dict carries no ``_DB_PERSISTED_MARKER`` yet, so the next
-      ``_flush_messages_to_session_db`` writes it to the session store — the
-      steer text finally becomes part of the durable transcript instead of
-      being smeared onto an already-persisted tool row that append-only
-      persistence never rewrites (replayed histories then diverge from the
-      live request bytes and break the provider prompt cache).
-    """
+    """Persist a pending steer as standalone rows after the last tool result, before compaction."""
     if num_tool_msgs <= 0 or not messages:
         return
     steer_text = agent._drain_pending_steer()
@@ -3239,7 +3237,8 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
         # user message (which persists like any other user turn).
         _requeue_pending_steer(agent, steer_text)
         return
-    messages.extend(steer_user_rows(agent, steer_text))
+    if not deliver_drained_steer(agent, messages, steer_text, len(messages)):
+        return
     _ra().logger.info(
         "Delivered /steer to agent after tool batch (%d chars) as new user message: %s", len(steer_text),
         steer_text[:120] + ("..." if len(steer_text) > 120 else ""),
