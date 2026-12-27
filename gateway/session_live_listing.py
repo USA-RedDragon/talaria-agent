@@ -44,6 +44,17 @@ def _store_facts(store, session_ids):
     return {sid: asdict(row) for sid, row in facts.rows.items()}, pending
 
 
+def _poll_facts(authority, session_ids):
+    from gateway.session_list_projections import scoped_projection
+    from gateway.session_persistence import authority_persistence
+
+    store = authority_persistence(authority)
+    revision = getattr(store.sessions, 'live_listing_revision', None)
+    return scoped_projection(authority, ('live', tuple(session_ids)),
+                             (lambda: revision(session_ids)) if revision is not None else None,
+                             lambda: _store_facts(store, session_ids))
+
+
 def _unpublished_claim(live, rows):
     claiming = live.claiming
     return (claiming if claiming is not None and any(
@@ -85,8 +96,6 @@ def _readable(authority, actor, session_id) -> bool:
 async def live_entries(authority, actor) -> list[LiveEntry]:
     """Every live session *actor* may read, with its handle, picker row and closed-and-unviewed verdict."""
     from gateway.session_local_close import closed_idle_unviewed
-    from gateway.session_persistence import authority_persistence
-    from gateway.session_poll_cache import stored_value
     entries = []
     snapshot = tuple(authority.sessions)
     for start in range(0, len(snapshot), LISTING_BATCH):
@@ -96,9 +105,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         owners = {sid: authority.sessions[sid] for sid in batch}
         while True:
             returned = [live.returned_claims for live in owners.values()]
-            rows, pending = await asyncio.to_thread(
-                stored_value, authority, ('live', tuple(batch)),
-                lambda: _store_facts(authority_persistence(authority), batch))
+            rows, pending = await asyncio.to_thread(_poll_facts, authority, batch)
             if authority.retiring or authority.retired:
                 return []
             if returned == [live.returned_claims for live in owners.values()]:

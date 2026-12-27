@@ -959,6 +959,24 @@ class SQLiteSessionRepository:
                       for sid, row in segments.items()},
             last_replies={SessionId(sid): reply for sid, reply in replies.items()})
 
+    def stored_picker_revision(self, query: SessionQuery) -> Optional[Hashable]:
+        from ._store.session_list import stored_picker_revision
+        holder = self._store.holder()
+        with refusals(holder):
+            return stored_picker_revision(holder, query)
+
+    def picker_facts_revision(self, session_ids: Sequence[SessionId], *, resolve: bool = False) -> Optional[Hashable]:
+        from ._store.session_list import picker_facts_revision
+        holder = self._store.holder()
+        with refusals(holder):
+            return picker_facts_revision(holder, session_ids, resolve=resolve)
+
+    def live_listing_revision(self, session_ids: Sequence[SessionId]) -> Optional[Hashable]:
+        from ._store.session_list import live_listing_revision
+        holder = self._store.holder()
+        with refusals(holder):
+            return live_listing_revision(holder, session_ids)
+
     def read_generation(self) -> Hashable:
         holder = self._store.attached_holder_nowait()
         return holder.read_generation() if holder is not None else object()

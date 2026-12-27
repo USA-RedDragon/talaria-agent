@@ -399,7 +399,8 @@ def _picker_state(conn, session_ids) -> Optional[tuple[dict, bool]]:
         return {}, False
     try:
         found = conn.execute(
-            "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+            f"SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+            f"({_placeholders(_LISTING_REVISION_TRIGGERS)})), "
             "(SELECT json_group_object(s.id, json_array(COALESCE(r.revision, 0), s.transcript_revision, "
             "CASE WHEN typeof(s.last_activity_at) = 'real' THEN json(printf('%!0.26g', s.last_activity_at)) "
             "ELSE s.last_activity_at END, "
@@ -444,7 +445,8 @@ def _picker_last_replies(conn, memo, revisions, segment_ids):
 
 
 _LISTING_REVISION_TRIGGERS = ('messages_listing_revision_insert', 'messages_listing_revision_delete',
-                              'messages_listing_revision_update')
+                              'messages_listing_revision_update', 'messages_listing_revision_replace_insert',
+                              'messages_listing_revision_replace_update')
 
 
 def _listing_revisions(conn, session_ids) -> Optional[dict[str, tuple]]:
@@ -454,7 +456,8 @@ def _listing_revisions(conn, session_ids) -> Optional[dict[str, tuple]]:
     reused."""
     ids = sorted(session_ids)
     found = conn.execute(
-        "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+        f"SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+        f"({_placeholders(_LISTING_REVISION_TRIGGERS)})), "
         "(SELECT json_group_object(j.value, json_array(COALESCE(r.revision, 0), s.transcript_revision)) "
         "FROM json_each(?) j LEFT JOIN session_listing_revisions r ON r.session_id = j.value "
         "LEFT JOIN sessions s ON s.id = j.value)",

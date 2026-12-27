@@ -1396,6 +1396,18 @@ class SessionRepository(Protocol):
         """The picker's facts in one read: the ``roots`` of ``root_ids``, the picker columns of ``segment_ids`` and the last reply of each of ``reply_ids``."""
         ...
 
+    def stored_picker_revision(self, query: SessionQuery) -> Optional[Hashable]:
+        """Revision of stored picker ranking and listing marks for this query, read in the page snapshot."""
+        ...
+
+    def picker_facts_revision(self, session_ids: Sequence[SessionId], *, resolve: bool = False) -> Optional[Hashable]:
+        """Revision of picker facts for these roots and segments (or their current segments with ``resolve``)."""
+        ...
+
+    def live_listing_revision(self, session_ids: Sequence[SessionId]) -> Optional[Hashable]:
+        """Revision of live listing facts for exactly these sessions, read in the page snapshot."""
+        ...
+
     def read_generation(self) -> Hashable:
         """An opaque token of the store's committed state: two tokens are equal only when nothing committed between
         them, from this process or another, and no write was open when either was taken. A store that cannot tell

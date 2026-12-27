@@ -729,6 +729,19 @@ BEGIN
     WHERE new.session_id IS NOT old.session_id
     ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
 END;
+CREATE TRIGGER IF NOT EXISTS messages_listing_revision_replace_insert BEFORE INSERT ON messages
+BEGIN
+    INSERT INTO session_listing_revisions(session_id, revision)
+    SELECT session_id, 1 FROM messages WHERE id = new.id AND session_id IS NOT new.session_id
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_listing_revision_replace_update BEFORE UPDATE OF id ON messages
+WHEN old.id IS NOT new.id
+BEGIN
+    INSERT INTO session_listing_revisions(session_id, revision)
+    SELECT session_id, 1 FROM messages WHERE id = new.id AND session_id IS NOT new.session_id
+    ON CONFLICT(session_id) DO UPDATE SET revision = revision + 1;
+END;
 DROP TRIGGER IF EXISTS messages_resume_revision_update;
 CREATE TRIGGER IF NOT EXISTS messages_resume_revision_update
 AFTER UPDATE OF id, effect_disposition, token_count, finish_reason, platform_message_id, observed,
@@ -820,6 +833,35 @@ END;
 
 _SESSION_ROW_SQL, SESSION_ROW_OBJECTS = _session_row_revision_sql()
 DEFERRED_INDEX_SQL += _SESSION_ROW_SQL
+
+
+LISTING_META_KEY_REVISION_TRIGGERS = tuple(f'state_meta_listing_key_revision_{op}' for op in ('insert', 'update', 'delete'))
+
+
+def _listing_meta_key_revision_sql() -> str:
+    def keys(alias):
+        return ' OR '.join(f"{alias}.key GLOB '{prefix}'" for prefix in
+                           ('gateway.local_policy.v1:*', 'gateway.local_legacy.v1:*', 'gateway.trash.v1.*'))
+
+    def trigger(name, op, guard, rows):
+        return f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {op} ON state_meta
+WHEN {guard}
+BEGIN
+    INSERT INTO session_listing_meta_revisions(key, revision)
+    SELECT key, 1 FROM ({rows}) WHERE key IS NOT NULL
+    ON CONFLICT(key) DO UPDATE SET revision = revision + 1;
+END;
+"""
+
+    insert, update, delete = LISTING_META_KEY_REVISION_TRIGGERS
+    return ("CREATE TABLE IF NOT EXISTS session_listing_meta_revisions (key TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID;\n"
+            + trigger(insert, 'INSERT', keys('new'), 'SELECT new.key AS key')
+            + trigger(update, 'UPDATE', f'{keys("old")} OR {keys("new")}',
+                      f'SELECT old.key AS key WHERE {keys("old")} UNION SELECT new.key WHERE {keys("new")}')
+            + trigger(delete, 'DELETE', keys('old'), 'SELECT old.key AS key'))
+
+
+DEFERRED_INDEX_SQL += _listing_meta_key_revision_sql()
 
 
 def _session_projection_revision_sql() -> str:

@@ -2,6 +2,7 @@
 
 
 from __future__ import annotations
+import hashlib
 import json
 import sqlite3
 from typing import Any
@@ -70,6 +71,149 @@ def picker_page(holder, prefix, source, suffix, params):
         return [rows[sid] | {'last_active': last_active} for sid, _, last_active in page]
 
     return _in_one_read(holder, read)
+
+
+_ROW_REVISION_TRIGGERS = ('session_row_revision_insert', 'session_row_revision_update')
+_MESSAGE_ROW_TRIGGERS = ('messages_transcript_revision_update', 'messages_display_revision_update',
+                         'messages_resume_revision_update', 'messages_resume_order_update')
+
+
+def _revision(conn, query, params, triggers):
+    count = f"SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ({_placeholders(triggers)})"
+    try:
+        version = conn.execute(f'SELECT ({count}), schema_version, ({query}) FROM pragma_schema_version',
+                               (*triggers, *params)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if any(f'no such table: {table}' == str(exc) for table in
+               ('session_row_revisions', 'session_listing_revisions', 'session_listing_meta_revisions')) or 'JSON cannot hold BLOB values' in str(exc):
+            return None
+        raise
+    if version[0] == len(triggers) and version[2] is not None:
+        return version[1], hashlib.sha256(version[2].encode()).digest()
+    return None
+
+
+def stored_picker_revision(holder, query):
+    """Revision of all possible ranked rows, continuation inputs, reset membership and batch marks.
+
+    Use the same root and compression edges as the rank query, without LIMIT/OFFSET. The local reset
+    index supplies membership changes even when the changed segment itself is outside the filter.
+    """
+    from .local import POLICY_PREFIX, _LISTING_TRIGGERS, _cached_local_lineage_index
+    from .local_migration import LEGACY_PREFIX
+    from .sessions import _chain_search_where, _session_filter_where, _where_sql
+    from .stored_reads import _LISTING_REVISION_TRIGGERS
+    from ..._schema_ddl import LISTING_META_KEY_REVISION_TRIGGERS, _RESET_CHILD_SQL, _sql_json_extract
+    from ..._state.trash import TRASH_PREFIX
+    from ...authority._binding_history import BINDING_PREFIX
+
+    where, params = _session_filter_where(exclude_children=True, exclude_sources=list(query.exclude_sources),
+        exclude_ownerless_sources=list(query.exclude_ownerless_sources), workspace_key=query.workspace_key)
+    if not query.include_hidden:
+        where.append('s.hidden = 0')
+    search = (query.search_text or '').strip().lower()
+    selected, search_params = _chain_search_where('', '', search)
+    seed = 'roots' if search else "roots WHERE end_reason = 'compression'"
+    initial = 'SELECT s.id AS root_id FROM roots s ' + selected
+    sql = f"""
+        WITH RECURSIVE roots AS MATERIALIZED (
+            SELECT s.id, s.end_reason FROM sessions s {_where_sql(where)}
+        ), chain(root_id, cur_id) AS (
+            SELECT id, id FROM {seed}
+            UNION
+            SELECT chain.root_id, child.id FROM chain
+            JOIN sessions parent ON parent.id = chain.cur_id AND parent.end_reason = 'compression'
+            JOIN sessions child ON child.parent_session_id = chain.cur_id
+            WHERE {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
+                AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                AND NOT ({_RESET_CHILD_SQL.format(a='child')}) AND COALESCE(child.source, '') != 'tool'
+        ), matching AS MATERIALIZED (
+            {initial}
+        ), related AS MATERIALIZED (
+            SELECT root_id AS id FROM matching
+            UNION
+            SELECT cur_id FROM chain JOIN matching USING (root_id)
+        ), layout AS MATERIALIZED (
+            SELECT key AS id, value FROM json_each(?)
+        )
+        SELECT json_group_array(json_array(id, row_revision, message_revision, binding, pending, layout, policy, legacy, trash)) FROM (
+                SELECT s.id, r.compact_revision AS row_revision, m.revision AS message_revision,
+                    CASE WHEN COALESCE(s.chat_id, '') = '' THEN
+                        (SELECT value FROM state_meta WHERE key = ? || s.id) END AS binding,
+                    EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.chat_id
+                            AND a.status IN ('queued', 'started', 'unknown')) AS pending,
+                    l.value AS layout, p.revision AS policy, g.revision AS legacy, t.revision AS trash
+                FROM related CROSS JOIN sessions s ON s.id = related.id
+                LEFT JOIN layout l ON l.id = s.id
+                LEFT JOIN session_row_revisions r ON r.session_id = s.id
+                LEFT JOIN session_listing_revisions m ON m.session_id = s.id
+                LEFT JOIN session_listing_meta_revisions p ON p.key = ? || s.chat_id
+                LEFT JOIN session_listing_meta_revisions g ON g.key = ? || s.chat_id
+                LEFT JOIN session_listing_meta_revisions t ON t.key = ? || s.id ORDER BY s.id)
+    """
+    with holder._read_ctx() as conn:
+        superseded, heads = _cached_local_lineage_index(holder, conn)
+        layout = json.dumps(dict.fromkeys(superseded, False) | heads)
+        return _revision(conn, sql, (*params, *search_params, layout, BINDING_PREFIX, POLICY_PREFIX, LEGACY_PREFIX, TRASH_PREFIX),
+                         (*_ROW_REVISION_TRIGGERS, *_LISTING_REVISION_TRIGGERS, *_MESSAGE_ROW_TRIGGERS,
+                          *_LISTING_TRIGGERS, *LISTING_META_KEY_REVISION_TRIGGERS))
+
+
+def picker_facts_revision(holder, session_ids, *, resolve=False):
+    from .local import POLICY_PREFIX
+    from .stored_reads import _LISTING_REVISION_TRIGGERS
+
+    ids = json.dumps(sorted(set(session_ids)))
+    facts = """
+        SELECT json_group_array(json_array(id, row_revision, message_revision)) FROM (
+            SELECT s.id, r.compact_revision AS row_revision, m.revision AS message_revision FROM {ids}
+            JOIN sessions s ON s.id = {id} LEFT JOIN session_row_revisions r ON r.session_id = s.id
+            LEFT JOIN session_listing_revisions m ON m.session_id = s.id ORDER BY s.id)
+    """
+    if resolve:
+        sql = """
+            WITH roots AS MATERIALIZED (
+                SELECT s.id, s.end_reason, (SELECT json_extract(m.value, '$.entry.session_id') FROM state_meta m
+                    WHERE m.key = ? || s.id AND json_valid(m.value)) AS entry
+                FROM json_each(?) j JOIN sessions s ON s.id = j.value
+            ), ids AS (
+                SELECT id FROM roots UNION SELECT entry FROM roots WHERE COALESCE(entry, '') != ''
+            )
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM roots WHERE (end_reason = 'compression' AND COALESCE(entry, '') = '')
+                                     OR (entry IS NOT NULL AND typeof(entry) != 'text')) THEN NULL
+                ELSE json_array((SELECT json_group_array(json_array(id, entry)) FROM (SELECT id, entry FROM roots ORDER BY id)),
+                    ({facts})) END
+        """.format(facts=facts.format(ids='ids', id='ids.id'))
+        params = POLICY_PREFIX, ids
+    else:
+        sql = facts.format(ids='json_each(?) j', id='j.value')
+        params = (ids,)
+    with holder._read_ctx() as conn:
+        return _revision(conn, sql, params, (*_ROW_REVISION_TRIGGERS, *_LISTING_REVISION_TRIGGERS, *_MESSAGE_ROW_TRIGGERS))
+
+
+def live_listing_revision(holder, session_ids):
+    from .local import POLICY_PREFIX
+    from ..._state.trash import not_trashed_sql
+
+    sql = f"""
+        WITH ids AS (SELECT value AS id FROM json_each(?))
+        SELECT json_array(
+            (SELECT json_group_array(json_array(id, revision, target, target_revision)) FROM (
+                SELECT s.id, r.compact_revision AS revision, t.id AS target, tr.compact_revision AS target_revision
+                FROM ids JOIN sessions s USING (id)
+                LEFT JOIN session_row_revisions r ON r.session_id = s.id
+                LEFT JOIN state_meta m ON m.key = ? || s.id
+                LEFT JOIN sessions t ON t.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END
+                LEFT JOIN session_row_revisions tr ON tr.session_id = t.id
+                WHERE {not_trashed_sql('s')} ORDER BY s.id)),
+            (SELECT json_group_array(json_array(target_session_id, admission_id, seq, status)) FROM (
+                SELECT target_session_id, admission_id, seq, status FROM session_admissions
+                WHERE target_session_id IN (SELECT id FROM ids)
+                    AND status IN ('queued', 'started', 'unknown') ORDER BY seq)))
+    """
+    with holder._read_ctx() as conn:
+        return _revision(conn, sql, (json.dumps(list(session_ids)), POLICY_PREFIX), _ROW_REVISION_TRIGGERS)
 
 
 def _picker_tips(db, ids):

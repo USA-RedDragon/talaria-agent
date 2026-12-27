@@ -3,9 +3,11 @@ import base64
 import binascii
 import hashlib
 import collections
+from dataclasses import dataclass
 import itertools
 import json
 import os
+import sys
 import threading
 import time
 
@@ -110,6 +112,15 @@ def _own_profile(store):
     return store_owner_name(store.scope.profile_dir) or 'default'
 
 
+def _route_scope(authority):
+    registry = getattr(authority.runner, 'session_authorities', None)
+    profile = registry.profile_name(authority) if registry is not None else None
+    store = authority.runner.session_store
+    namespace = store._resolve_profile_for_key() if profile is None else (
+        profile if getattr(store.config, 'multiplex_profiles', False) else None)
+    return profile, namespace
+
+
 def _native_reader(authority, actor):
     """The native transport old local rows are offered to: the one that may resume (adopt) them."""
     return (getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor
@@ -188,62 +199,62 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         if audience is not None:
             visible_to(audience, [])  # an audience no hook judges is refused on every path
         return {'sessions': [], 'scope': 'stored', 'next_cursor': None}
-    from gateway.session_poll_cache import cache_for
     from persistence.sqlite.conversation._store.local import snapshot_lineage_index
     store = authority_persistence(authority)
-    cache = cache_for(authority)
+    own_profile = _own_profile(store)
+    route_scope = _route_scope(authority)
+    cache = _page_cache(authority)
 
     def read(key=None):
         generation = store.sessions.read_generation()
+        live = authority.sessions.copy() if key is not None else None
         if key is not None:
-            stamp = _live_stamp(authority)
-            cached = cache.get(key, (generation, stamp))
-            if cached is not None:
-                return cached
-        reads = _CachedReads(store, _read_cache(authority), generation)
+            cached = cache.get(key, generation, live)
+            if cached is not None and _page_visible(authority, actor, cached):
+                return cached.result()
+        revision = None
         with store.messages.read_snapshot() as check, snapshot_lineage_index():
+            incarnation = generation[0] if (isinstance(generation, tuple) and check.pinned
+                                            and (workspace is None or len(workspace) <= 4096)) else None
+            reads = _CachedReads(store, _read_cache(authority), incarnation, live, route_scope)
+            if key is not None:
+                token = reads.ranking_revision(_listing_query(include_hidden, workspace, query, drops))
+                revision = (incarnation, token) if token is not None else None
+                if revision is not None and (cached := cache.get(key, generation, live, revision)) is not None:
+                    if _page_visible(authority, actor, cached):
+                        cached.generation = generation
+                        return cached.result()
             page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                                 workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
-                                audience=audience, session_ids=session_ids, rule=rule, drops=drops)
+                                audience=audience, session_ids=session_ids, rule=rule, drops=drops, own_profile=own_profile)
             if not check():
                 return page
             reads.keep()
-        if key is not None and stamp == _live_stamp(authority):
-            cache.put(key, (generation, stamp), page)
+        if (revision is not None and reads.page_safe and not (authority.retiring or authority.retired)
+                and not reads.examined.intersection(authority.sessions.copy()) and _native_reader(authority, actor)):
+            cache.put(key, generation, revision, reads.examined, page)
         return page
 
-    if audience is not None or session_ids is not None or type(include_hidden) is not bool:
+    if (audience is not None or session_ids is not None or type(include_hidden) is not bool
+            or workspace is not None and len(workspace) > 4096):
         return read()
-    key = ('stored', actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, binding, limit, picker, offset)
-    from gateway import resume_admission
-    if resume_admission.resuming():
-        held = cache.recent(key, _live_stamp(authority), RESUME_STALE_S)
-        if held is not None:
-            return held
+    key = ('stored', actor, rule, binding, limit, picker, offset, own_profile, route_scope)
     with cache.listing_lock:
         return read(key)
 
 
-RESUME_STALE_S = 10.0
-
-
-def _live_stamp(authority):
-    sessions = authority.sessions.copy()
-    from gateway.session_authority import LiveSession
-    if authority.retiring or authority.retired or any(
-            not isinstance(live, LiveSession) or live.claiming or live.settling for live in sessions.values()):
-        return object()
-    return tuple((sid, live.route, live.source and live.source.platform, live.source and live.source.user_id,
-                  bool(live.subscribers), live.detached, live.returned_claims) for sid, live in sessions.items())
+def _page_visible(authority, actor, cached):
+    return (not (authority.retiring or authority.retired) and _native_reader(authority, actor)
+            and not cached.examined.intersection(authority.sessions.copy()))
 
 
 def _stored_page(authority, actor, store, check, *, limit, include_hidden, workspace, picker, query, offset, binding,
-                 audience, session_ids, rule, drops):
+                 audience, session_ids, rule, drops, own_profile=None):
     """``stored_picker_sessions``' page, read inside one ``read_snapshot`` (*check*), so a verdict it keeps for
     later pages (``_judged_closed``) is the one its reads judged."""
     walk, hint_key = {'consumed': 0}, None
     if session_ids is not None:
-        candidates = _asked_candidates(authority, actor, store, session_ids, rule)
+        candidates = _asked_candidates(authority, actor, store, session_ids, rule, own_profile=own_profile)
     else:
         first = _BATCH
         if offset == 0:
@@ -251,7 +262,7 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
             hint_key = (actor.profile_id, actor.subject, binding)
             first = min(max(_BATCH, _walk_hints(authority).get(hint_key, 0)), _BATCH_MAX)
         candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check,
-                                        first_batch=first, walk=walk, rule=rule, drops=drops)
+                                        first_batch=first, walk=walk, rule=rule, drops=drops, own_profile=own_profile)
     sessions, sources, exhausted = [], [], False  # sources: (first row, current segment, listed row)
     scan_started = time.perf_counter()
     while len(sessions) < limit:
@@ -289,20 +300,24 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
             'next_cursor': None if offset is None else _encode_cursor(offset, binding)}
 
 
+def _listing_query(include_hidden, workspace, query, drops):
+    from persistence.conversation.sessions import SessionOrder, SessionQuery
+
+    never, ownerless = drops
+    return SessionQuery(exclude_sources=(*_excluded_sources(), *never), exclude_ownerless_sources=ownerless,
+                        order=SessionOrder.LAST_ACTIVE, include_hidden=include_hidden, workspace_key=workspace,
+                        search_text=query, previews=False, reuse_rows=True, picker_columns=True)
+
+
 def _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check=None, *,
-                       first_batch=_BATCH, walk=None, rule=None, drops=None):
+                       first_batch=_BATCH, walk=None, rule=None, drops=None, own_profile=None):
     """Each stored row the picker may list, newest first, from storage *offset*, as
     ``(row, (first row, current segment, listed row), offset after it, last row of the listing)``.
     *drops*: ``_dropped_labels(rule)``, the rows left out in SQL; offsets count the rows the listing returns."""
-    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
-    own_profile = _own_profile(store)
+    from persistence.conversation.sessions import SessionWindow
+    own_profile = _own_profile(store) if own_profile is None else own_profile
     rule = owner_rule() if rule is None else rule
-    never, ownerless = _dropped_labels(rule) if drops is None else drops
-    # No previews: most listed rows are judged and dropped (another principal's runs outnumber a user's chats),
-    # and the picker reads its page's previews itself (``fill_picker_fields``).
-    listing = SessionQuery(exclude_sources=(*_excluded_sources(), *never), exclude_ownerless_sources=ownerless,
-                           order=SessionOrder.LAST_ACTIVE, include_hidden=include_hidden, workspace_key=workspace,
-                           search_text=query, previews=False, reuse_rows=True, picker_columns=True)
+    listing = _listing_query(include_hidden, workspace, query, _dropped_labels(rule) if drops is None else drops)
     seen, platforms = set(), {}
     memo = _verdict_memo(authority) if check is not None else None
     batch, start = first_batch, offset
@@ -340,10 +355,10 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
             return
 
 
-def _asked_candidates(authority, actor, store, session_ids, rule=None):
+def _asked_candidates(authority, actor, store, session_ids, rule=None, *, own_profile=None):
     """The rows named by *session_ids* the picker offers, as ``_stored_candidates`` yields them, found by id.
     Their storage offset says nothing (``0``) and the last one ends the listing."""
-    own_profile = _own_profile(store)
+    own_profile = _own_profile(store) if own_profile is None else own_profile
     rule = owner_rule() if rule is None else rule
     seen = set()
     rows = [row for sid in dict.fromkeys(session_ids) if (row := store.sessions.get(sid, compact=True)) is not None]
@@ -374,6 +389,7 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             if platforms is not None:
                 platforms[row.source] = messaging
         if not messaging:
+            store.page_safe = False
             return None  # neither a local nor a messaging label (acp, unknown, ...): nothing this picker resumes
     if local and judge is not None:
         closed = _judged_closed(authority, actor, store, row, judge)
@@ -390,6 +406,10 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             # Not ``legacy_readable``: a row that is its own owner has a ``chat_id``, which no legacy row has.
             return None
     root_id = getattr(entry, 'lineage_root_id', None)
+    simple_legacy = (local and root_id is None and row.end_reason != 'compression'
+                     and not row.chat_id and row.source != 'cron')
+    if not simple_legacy:
+        store.page_safe = False
     if root_id is None and row.end_reason != 'compression':
         # Its own tip (``lineage.tip`` follows only compression-ended parents), and not a projected root: the row
         # as the listing (or the lookup) read it is what reading it again by id would answer.
@@ -446,32 +466,91 @@ def _walk_hints(authority):
         return authority.__dict__.setdefault('_stored_listing_walks', _WalkHints())
 
 
+@dataclass
+class _Page:
+    generation: object
+    revision: tuple
+    examined: frozenset
+    encoded: str
+    clean: str
+    size: int
+
+    def result(self):
+        from gateway.session_poll_cache import _decode
+        return _decode(self.encoded, self.clean)
+
+
+class _PageCache:
+    """Encoded stored pages whose verdicts never read a live route or a dynamic audience.
+
+    ``listing_lock`` covers lookup, SQL validation and publication; a generation sampled before the page's
+    first SQLite read cannot match a later request if that read overlapped a commit.
+    """
+
+    def __init__(self):
+        self.listing_lock = threading.Lock()
+        self._held = collections.OrderedDict()
+        self._size = 0
+
+    def get(self, key, generation, live, revision=None):
+        page = self._held.get(key)
+        if page is None or (page.generation != generation and (revision is None or page.revision != revision)):
+            return None
+        if page.examined.intersection(live):
+            return None
+        self._held.move_to_end(key)
+        return page
+
+    def put(self, key, generation, revision, examined, page):
+        from gateway.session_poll_cache import _encode
+        encoded, clean, size = _encode(page, True)
+        examined = frozenset(examined)
+        size += sys.getsizeof(examined) + sum(sys.getsizeof(sid) for sid in examined)
+        if old := self._held.pop(key, None):
+            self._size -= old.size
+        self._held[key] = _Page(generation, revision, examined, encoded, clean, size)
+        self._size += size
+        while len(self._held) > 128 or self._size > 16 * 1024 * 1024:
+            _, old = self._held.popitem(last=False)
+            self._size -= old.size
+
+
+def _page_cache(authority):
+    cache = getattr(authority, '_stored_picker_pages', None)
+    if cache is None:
+        with _memo_lock:
+            cache = authority.__dict__.setdefault('_stored_picker_pages', _PageCache())
+    return cache
+
+
 class _ReadCache:
-    """Store answers a stored page read, under the store generation they were read in (``read_generation``):
-    the hub asks the same page every few seconds, and the store rarely changes between. Store reads only, never
-    a verdict on the asker; a new generation drops them all."""
+    """Bounded pure reads for exact query/row arguments, fenced by their own store dependencies."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._generation = None
-        self._held = {}
+        self._held = collections.OrderedDict()
+        self._rows = 0
 
-    def get(self, generation, key):
+    def get(self, key, revision):
         with self._lock:
-            if self._generation is None or self._generation != generation:
-                return None
-            return self._held.get(key)
+            found = self._held.get(key)
+            if found is not None and found[0] == revision:
+                self._held.move_to_end(key)
+                return found[1]
+        return None
 
-    def put_all(self, generation, found):
+    def put_all(self, found):
         with self._lock:
-            if self._generation is None or self._generation != generation:
-                self._generation, self._held = generation, {}
-            if len(self._held) + len(found) > _READS_MAX:
-                self._held = {}
-            self._held.update(found)
-
-
-_READS_MAX = 256
+            for key, (revision, value) in found.items():
+                size = sum(map(len, key[1])) if key[0] != 'list_sessions' else len(value)
+                if previous := self._held.pop(key, None):
+                    self._rows -= previous[2]
+                self._held[key] = (revision, value, size)
+                self._rows += size
+                self._held.move_to_end(key)
+            while len(self._held) > 128 or self._rows > 16384:
+                _, removed = self._held.popitem(last=False)
+                self._rows -= removed[2]
 
 
 def _read_cache(authority):
@@ -480,29 +559,54 @@ def _read_cache(authority):
 
 
 class _CachedReads:
-    """The page's store, answering its pure store reads from ``_ReadCache`` when the generation still holds. What
-    it reads anew is kept only by ``keep()``, once the page's snapshot proved consistent."""
+    """One page snapshot's pure reads; never memoize the actor's authorization or liveness."""
 
-    def __init__(self, store, cache, generation):
-        self._store, self._cache, self._generation, self._found = store, cache, generation, {}
-        self.sessions = _CachedRepo(self, store.sessions, ('list_sessions', 'picker_session_facts', 'cron_run_jobs'))
+    def __init__(self, store, cache, incarnation, live, route_scope):
+        self._store, self._cache, self._incarnation, self._found = store, cache, incarnation, {}
+        self._rank = None
+        self.initial_live = live
+        self.route_scope = route_scope
+        self.examined = set()
+        self.page_safe = live is not None
+        self.sessions = _CachedRepo(self, store.sessions, ('list_sessions', 'picker_session_facts'))
         self.bindings = _CachedRepo(self, store.bindings, ('listing_marks',))
 
     def __getattr__(self, name):
         return getattr(self._store, name)
 
-    def read(self, key, call):
-        found = self._found.get(key)
-        if found is None:
-            found = self._cache.get(self._generation, key)
+
+    def ranking_revision(self, query):
+        if self._rank is None:
+            token = getattr(self._store.sessions, 'stored_picker_revision', None)
+            self._rank = (token(query) if self._incarnation is not None and token is not None else None,)
+        return self._rank[0]
+
+    def read(self, name, args, kwargs, call):
+        if self._incarnation is None:
+            return call()
+        if name == 'list_sessions':
+            revision = self.ranking_revision(args[0])
+        elif name == 'picker_session_facts':
+            token = getattr(self._store.sessions, 'picker_facts_revision', None)
+            revision = token(tuple(itertools.chain.from_iterable(args))) if token is not None else None
+        else:
+            revision = self._rank[0] if self._rank is not None else None
+        if revision is None:
+            return call()
+        key = (name, _frozen(args), tuple(sorted((k, _frozen(v)) for k, v in kwargs.items())))
+        revision = self._incarnation, revision
+        held = self._found.get(key)
+        if held is not None:
+            return held[1]
+        found = self._cache.get(key, revision)
         if found is None:
             found = call()
-            self._found[key] = found
+            self._found[key] = (revision, found)
         return found
 
     def keep(self):
         if self._found:
-            self._cache.put_all(self._generation, self._found)
+            self._cache.put_all(self._found)
 
 
 def _frozen(value):
@@ -521,8 +625,7 @@ class _CachedRepo:
             return method
 
         def cached(*args, **kwargs):
-            key = (name, _frozen(args), tuple(sorted((k, _frozen(v)) for k, v in kwargs.items())))
-            return self._reads.read(key, lambda: method(*args, **kwargs))
+            return self._reads.read(name, args, kwargs, lambda: method(*args, **kwargs))
         return cached
 
 
@@ -660,13 +763,24 @@ def _judged_closed(authority, actor, store, row, judge):
     if (row.chat_id != sid or sid in marks.stepped or sid in marks.trashed
             or authority.sessions.get(sid) is not None):
         return _SLOW
+    if store.page_safe:
+        store.examined.add(sid)
+        if sid in store.initial_live or row.source == 'cron' or row.end_reason == 'compression':
+            store.page_safe = False
+    route_scope = getattr(store, 'route_scope', None)
     key = (actor.profile_id, actor.subject, frozenset(actor.capabilities), rule, sid, row.session_key, row.user_id,
-           marks.receipts.get(sid), marks.legacy.get(sid), sid in marks.pending)
+           marks.receipts.get(sid), marks.legacy.get(sid), sid in marks.pending,
+           _route_scope(authority) if route_scope is None else route_scope)
     verdict = memo.get(key)
     if verdict is None:
-        verdict = _stored_closed(authority, actor, sid)
+        verdict = _stored_closed(authority, actor, sid) if sid in marks.receipts else False
+        if verdict is None:
+            store.page_safe = False
+            return False
         if _judged_by_its_marks(store, sid, sid in marks.receipts) and check():
             memo.put(key, verdict)
+        else:
+            store.page_safe = False
     return verdict
 
 
@@ -713,7 +827,8 @@ def _stored_closed(authority, actor, owner):
     retired idle (``gateway/session_retirement.py``) keeps ``ended_at`` NULL, and neither feed would
     list it. Boot restores open rows, so only a retired or refused one gets here.
     The stored receipt is judged by the checks a restore runs on it (``restorable_receipt``); the
-    restore's live route check (another session on its route) stays the restore's."""
+    restore's live route check (another session on its route) stays the restore's. None is an unreadable
+    receipt, rather than a proven denial a later listing can reuse."""
     from gateway.session_local_recovery import restorable_receipt
     if actor.profile_id != authority.profile_id or 'session:read' not in actor.capabilities:
         return False
@@ -722,6 +837,6 @@ def _stored_closed(authority, actor, owner):
         receipt, entry = restorable_receipt(authority, owner)
         row = store.sessions.get(entry.session_id, compact=True)
     except (KeyError, TypeError, ValueError, AttributeError):
-        return False
+        return None
     return ((same_owner(receipt['principal_id'], actor.subject) or 'session:operator' in actor.capabilities)
             and row is not None and not store.admissions.list(session_id=owner))

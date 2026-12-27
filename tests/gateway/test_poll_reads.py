@@ -87,7 +87,10 @@ async def test_poll_uses_generation_and_rechecks_title(tmp_path, monkeypatch, ki
         first = await read()
         with monkeypatch.context() as mp, _statements(mp) as queries:
             assert await read() == first
-        assert not queries
+        if kind == 'stored':
+            assert not any('WITH RECURSIVE chain' in sql for sql in queries)
+        else:
+            assert not queries
         store.persistence.sessions.set_title(sid, 'renamed')
         assert (await read())['title'] == 'renamed'
         if kind == 'stored':

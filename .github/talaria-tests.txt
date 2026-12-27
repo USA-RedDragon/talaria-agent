@@ -555,8 +555,10 @@ tests/gateway/test_session_list_cron_job.py
 tests/gateway/test_session_list_cursor.py
 tests/gateway/test_session_list_deep_limit.py
 tests/gateway/test_session_list_dropped_rows.py
+tests/gateway/test_session_list_during_resume.py
 tests/gateway/test_session_list_foreign_rows.py
 tests/gateway/test_session_list_live_hidden.py
+tests/gateway/test_session_list_poll_cache.py
 tests/gateway/test_session_list_scale.py
 tests/gateway/test_session_live_model_swap_boundaries.py
 tests/gateway/test_session_live_swap_resume_model.py

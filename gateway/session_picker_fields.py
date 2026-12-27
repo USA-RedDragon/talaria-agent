@@ -73,15 +73,19 @@ def live_picker_page(authority, sessions, limit, workspace=None, picker=False, a
         sessions = [row for row in sessions if row['session_id'] in kept]
     page = sessions[:limit]
     if picker and page:
-        from gateway.session_poll_cache import stored_value
+        from gateway.session_list_projections import scoped_projection
         ids = tuple(row['session_id'] for row in page)
+        sources = tuple(row.get('source') for row in page)
+        revision = getattr(store.sessions, 'picker_facts_revision', None)
 
         def load():
             segments = current_segments(authority, list(ids))
-            fields = [{'session_id': sid, 'source': row.get('source')} for sid, row in zip(ids, page)]
+            fields = [{'session_id': sid, 'source': source} for sid, source in zip(ids, sources)]
             fill_picker_fields(store, [(row, sid, segments.get(sid, sid), None) for row, sid in zip(fields, ids)])
             return fields
 
-        for row, fields in zip(page, stored_value(authority, ('picker', ids), load)):
+        token = (lambda: revision(ids, resolve=True)) if revision is not None and 'cron' not in sources else None
+        projection = scoped_projection(authority, ('picker', ids, sources), token, load)
+        for row, fields in zip(page, projection):
             row.update(fields)
     return page
