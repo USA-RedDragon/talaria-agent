@@ -91,7 +91,7 @@ def events():
 
 
 @pytest.fixture
-def replay(tmp_path, monkeypatch):
+def replay(tmp_path, monkeypatch, request):
     import run_agent
 
     tools = [
@@ -140,7 +140,7 @@ def replay(tmp_path, monkeypatch):
     agent.late = []
     data = b"".join(
         f"event: {e['type']}\ndata: {json.dumps(dict(e, sequence_number=i))}\n\n".encode()
-        for i, e in enumerate(events())
+        for i, e in enumerate(getattr(request, "param", events)())
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -218,8 +218,10 @@ def request(agent, rows):
 
 def measure(agent, client, rows, extra):
     first = []
+    received = []
 
     def callback(text):
+        received.append(text)
         if not first:
             agent.first_seen.set()
         first.append(time.monotonic())
@@ -234,7 +236,8 @@ def measure(agent, client, rows, extra):
     rows.extend(extra)
     agent._flush_messages_to_session_db(rows)
     done = time.thread_time_ns()
-    assert result.status == "completed" and len(first) == 350
+    assert result.status == "completed" and first
+    assert "".join(received) == result.output_text == " The module is valid." * 70
     assert pressure >= approx > 145_000
     return (
         (built - start) / 1e6,
@@ -507,3 +510,125 @@ def test_prompt_marker_reuses_only_exact_tool_revision(replay, monkeypatch):
     assert len(rendered) == 2
     agent._codex_round_cache = None
     assert request(agent, rows)[0]["prompt_cache_key"] == changed
+
+
+def mixed_events():
+    start, added, *_, completed = events()
+    yield start
+    for i in range(100):
+        yield dict(
+            type="response.reasoning_summary_text.delta",
+            item_id="rs",
+            summary_index=i // 50,
+            output_index=0,
+            delta=" fact",
+        )
+    yield dict(added, output_index=1)
+    for _ in range(120):
+        yield dict(
+            type="response.output_text.delta",
+            delta=" word",
+            item_id="msg_1",
+            output_index=1,
+            content_index=0,
+            logprobs=[],
+        )
+    call = dict(
+        id="fc", type="function_call", call_id="call_1", name="read_0", arguments=""
+    )
+    yield dict(type="response.output_item.added", output_index=2, item=call)
+    for part in ['{"file":"', *(["abcd"] * 128), '"}']:
+        yield dict(
+            type="response.function_call_arguments.delta",
+            item_id="fc",
+            output_index=2,
+            delta=part,
+        )
+    yield dict(completed, response=dict(completed["response"], output=[]))
+
+
+@pytest.mark.skipif(openai.__version__ != "2.54.0", reason="pinned stream decoder")
+@pytest.mark.parametrize("replay", [mixed_events], indirect=True)
+def test_mixed_stream_cpu(replay, monkeypatch):
+    from agent.chat_completion_helpers import build_assistant_message
+    from agent.codex_responses_adapter import _normalize_codex_response
+    from gateway.session_events import SessionEvents
+    from openai._streaming import SSEDecoder
+
+    class CustomDecoder(SSEDecoder):
+        pass
+
+    agent, client, bodies = replay
+    packet, approx, _ = request(agent, history())
+    assert approx > 145_000
+    values = {False: [], True: []}
+    expected = None
+    original = client._make_sse_decoder
+    rows = []
+    for i, batch in enumerate([True, False, False, True] * 5):
+        monkeypatch.setattr(
+            client, "_make_sse_decoder", original if batch else CustomDecoder
+        )
+        frames = SessionEvents()
+        visible, reasoning, first = [], [], []
+
+        def forward(text):
+            if not visible:
+                first.append(time.monotonic())
+                agent.first_seen.set()
+            visible.append(text)
+            frames.publish(agent.session_id, {"text": text}, event_type="message.delta")
+
+        def think(text):
+            reasoning.append(text)
+            frames.publish(
+                agent.session_id, {"text": text}, event_type="reasoning.delta"
+            )
+
+        agent.stream_delta_callback = forward
+        agent.reasoning_callback = think
+        generation = getattr(agent, "_turn_liveness_activity_generation", 0)
+        wall = time.monotonic()
+        start = time.thread_time_ns()
+        result = run_codex_stream(agent, packet, client)
+        agent._finish_reasoning_stream(True)
+        cpu = (time.thread_time_ns() - start) / 1e6
+        assert "".join(visible) == result.output_text == " word" * 120
+        assert "".join(reasoning) == " fact" * 50 + "\n\n" + " fact" * 50
+        assert result.output[1].arguments == '{"file":"' + "abcd" * 128 + '"}'
+        assert result.usage.output_tokens == 350
+        if expected is None:
+            expected = result
+        assert expected == result
+        if i < 2:
+            rows.append(
+                build_assistant_message(agent, *_normalize_codex_response(result))
+            )
+        if i >= 4:
+            values[batch].append(
+                (
+                    cpu,
+                    frames.sequence,
+                    agent._turn_liveness_activity_generation - generation,
+                    (first[0] - wall) * 1000,
+                )
+            )
+        frames.release()
+    agent._flush_messages_to_session_db(rows)
+    saved = [
+        row.as_wire_row()
+        for row in agent.persistence.messages.read_transcript(agent.session_id)
+    ]
+    assert len(saved) == 2
+    assert saved[0]["tool_calls"] and saved[0]["content"] == result.output_text.strip()
+    generated = {"id", "timestamp", "message_uid", "tool_call_uids"}
+    assert {k: v for k, v in saved[0].items() if k not in generated} == {
+        k: v for k, v in saved[1].items() if k not in generated
+    }
+    assert not agent.late and len(set(bodies)) == 1
+    old, new = [list(map(median, zip(*values[k]))) for k in (False, True)]
+    print("stream CPU ms, published, activity, first ms", old, new)
+    assert new[0] < old[0] * 0.85
+    assert new[1] < old[1] / 3
+    assert new[2] < old[2] / 3
+    assert new[3] <= old[3] + 100

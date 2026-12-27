@@ -1198,7 +1198,7 @@ class _CodexResponseAssembler:
 
 def _consume_codex_event_stream(
     event_iter: Any, *, model: str, on_text_delta=None, on_reasoning_delta=None, on_commentary_message=None,
-    on_first_delta=None, on_event=None, interrupt_check=None, on_commentary_delta=None,
+    on_first_delta=None, on_event=None, interrupt_check=None, on_commentary_delta=None, batch=None,
 ) -> SimpleNamespace:
     """Consume a Codex Responses SSE stream into a Response-shaped ``SimpleNamespace`` (see
     :class:`_CodexResponseAssembler`; ``status`` is ``completed`` when the stream ended with content but no
@@ -1213,7 +1213,8 @@ def _consume_codex_event_stream(
     assembler = _CodexResponseAssembler(model=model, on_text_delta=on_text_delta, on_reasoning_delta=on_reasoning_delta,
                                         on_commentary_message=on_commentary_message, on_first_delta=on_first_delta,
                                         on_commentary_delta=on_commentary_delta)
-    for event in event_iter:
+
+    def consume(event):
         if on_event is not None:
             try:
                 on_event(event)
@@ -1221,8 +1222,17 @@ def _consume_codex_event_stream(
                 raise  # watchdog / cancellation control flow must propagate
             except Exception:
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
-        if (interrupt_check is not None and interrupt_check()) or assembler.feed(event):
-            break
+        return (interrupt_check is not None and interrupt_check()) or assembler.feed(event)
+
+    if batch is not None:
+        batch.consume = consume
+    try:
+        for event in event_iter:
+            if consume(event):
+                break
+    finally:
+        if batch is not None:
+            batch.consume = None
     return assembler.result()
 
 
@@ -1307,7 +1317,28 @@ def _codex_delta_stream(stream):
                 return construct_type(type_=model, value=data)
 
     stream._cast_to = DeltaBuilder
+    stream._codex_delta_builder = DeltaBuilder
     return stream
+
+
+def _batch_codex_stream(agent, events):
+    """Relay interceptors must still see every typed provider event."""
+    from agent.relay_llm import ManagedLlmStream
+
+    if getattr(agent, "provider", None) != "openai-codex" or type(events) is not ManagedLlmStream:
+        return None
+    raw = events._raw_stream_resource
+    if raw is None or events._loop is not None or not hasattr(raw, "_codex_delta_builder"):
+        return None
+    import openai
+    from openai._streaming import SSEDecoder
+    from agent.codex_stream_batch import DeltaBatch
+
+    if (type(raw) is not openai.Stream or raw._cast_to is not raw._codex_delta_builder
+            or type(raw._decoder) is not SSEDecoder or getattr(raw._options, "synthesize_event_and_data", False)):
+        return None
+    raw._decoder = DeltaBatch(raw._decoder)
+    return raw._decoder
 
 
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):
@@ -1364,7 +1395,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if _writer_is_current():
             agent._fire_stream_delta(text)
 
-    def _on_event(event: Any) -> None:  # TTFB/activity touch — once per SSE event.
+    def _on_event(event: Any) -> None:
         now = time.time()
         # Lifecycle frames can precede text, so the first accepted parsed event is the Responses
         # equivalent of Chat Completions' first chunk. Preserve the per-attempt reset; the ``_fenced``
@@ -1553,6 +1584,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     on_commentary_message=_live(commentary.finish) if commentary else None,
                     on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                     on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
+                    batch=_batch_codex_stream(agent, event_stream),
                 )
             except transport_errors as exc:
                 if attempt >= max_stream_retries:
