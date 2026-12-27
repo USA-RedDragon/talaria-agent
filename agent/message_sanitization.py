@@ -37,6 +37,12 @@ def _sanitize_surrogates(text: str) -> str:
     # regex scan only runs for the (rare) non-ASCII leaf.
     if text.isascii():
         return text
+    if 256 <= len(text) <= 131072:
+        try:
+            str.encode(text)
+            return text
+        except UnicodeEncodeError:
+            pass
     return _SURROGATE_RE.sub('\ufffd', text)
 
 

@@ -179,3 +179,15 @@ def test_sanitize_surrogates_preserves_valid_astral_pairs():
     """Valid non-BMP text (proper emoji, CJK extension chars) is untouched."""
     text = "ok 😀 你好 𝕏"
     assert _sanitize_surrogates(text) == text
+
+
+def test_long_valid_tool_output_skips_replacement_regex(monkeypatch):
+    from agent import message_sanitization
+    from unittest.mock import Mock
+
+    scan = Mock(wraps=message_sanitization._SURROGATE_RE)
+    monkeypatch.setattr(message_sanitization, "_SURROGATE_RE", scan)
+    source = "有効な応答 🌏\n" * 1024
+    assert _sanitize_surrogates(source) == source
+    scan.sub.assert_not_called()
+    assert _sanitize_surrogates(source + "\udfff") == source + "\ufffd"
