@@ -16,11 +16,68 @@ import shlex
 import signal
 import stat
 import sys
+from collections import OrderedDict
+from functools import lru_cache, wraps
 from itertools import pairwise
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from threading import Lock, local
+from typing import Callable, Iterator, Optional, Sequence
 
 logger = logging.getLogger(__name__)
+
+
+_SHELL_SPELLING_CHARS = "'\"\\"
+_DELETE_SHELL_SPELLING = str.maketrans("", "", _SHELL_SPELLING_CHARS)
+_INTERPRETER_KILL_WORDS = ("kill", "stop-process")
+_LIFECYCLE_WORDS = ("hermes", "launchctl", "systemctl", *_INTERPRETER_KILL_WORDS)
+_MAX_CACHED_COMMAND_CHARS = 16 * 1024
+_MAX_CACHED_COMMANDS = 32
+
+_ShellLine = tuple[str, str]
+_ShellTokens = tuple[str, ...]
+_CommandSegments = tuple[_ShellTokens, ...]
+
+
+class _ShellLexing:
+    def __init__(self) -> None:
+        self.lines: dict[_ShellLine, Optional[_ShellTokens]] = {}
+        self.commands: dict[str, _CommandSegments] = {}
+
+
+_shell_lexing = local()
+_segment_cache: OrderedDict[str, _CommandSegments] = OrderedDict()
+_segment_cache_lock = Lock()
+
+
+def _reuse_shell_lexing(func):
+    """Share the memo across synchronous guard passes, not contexts copied out of the scan."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        if getattr(_shell_lexing, "memo", None) is not None:
+            return func(*args, **kwargs)
+        _shell_lexing.memo = _ShellLexing()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            del _shell_lexing.memo
+
+    return wrapped
+
+
+def _may_contain_words(text: str, words: tuple[str, ...]) -> bool:
+    """Substring upper bound, not a shell parser. Any word shlex assembles is present after
+    deleting its quote/escape characters and line splices. Delete even literal ones: a false
+    positive only keeps the full parser. Non-ASCII always falls back (including regex case folds).
+    """
+    if not text.isascii():
+        return bool(text)
+    lowered = text.lower()
+    if any(word in lowered for word in words):
+        return True
+    if not any(char in lowered for char in _SHELL_SPELLING_CHARS):
+        return False
+    joined = lowered.replace("\\\n", "").translate(_DELETE_SHELL_SPELLING)
+    return any(word in joined for word in words)
 
 
 class GatewayLifecycleBlocked(ValueError):
@@ -146,7 +203,7 @@ def _pattern_reaches_host_interpreter(pattern: str, *, full_cmdline: bool, exact
     return not rest.strip() or bool(_ERE_WILDCARD_ONLY.match(rest)) or "hermes" in rest.lower()
 
 
-def _killer_targets_host_interpreter(name: str, args: list[str]) -> bool:
+def _killer_targets_host_interpreter(name: str, args: Sequence[str]) -> bool:
     """Whether killer/enumerator *name* with argv *args* would select the host interpreter."""
     if name in ("pkill", "pgrep", "killall", "pidof"):
         # pkill/pgrep: ERE anywhere in the name unless -x; killall: exact name unless -r; pidof: exact.
@@ -189,7 +246,7 @@ def _killer_targets_host_interpreter(name: str, args: list[str]) -> bool:
     return any(_is_interpreter_image(part) for value in values for part in value.split(","))
 
 
-def _segment_names_host_interpreter(tokens: list[str], killers: frozenset[str]) -> bool:
+def _segment_names_host_interpreter(tokens: Sequence[str], killers: frozenset[str]) -> bool:
     """Whether a tokenized segment runs one of *killers* against the host interpreter. The
     executable is read at the wrapper-peeled position first, then at the first killer token anywhere
     in the segment (`xargs kill`, Python argv lists)."""
@@ -208,6 +265,8 @@ def contains_host_interpreter_kill(text: str) -> bool:
     name-derived PID feed into one (`pgrep python | xargs kill`, `kill $(pidof python3)`,
     `Get-Process python | Stop-Process`). Segment-tokenized, so quoted/spliced spellings and Python
     argv lists resolve the same way the shell resolves them."""
+    if not _may_contain_words(text, _INTERPRETER_KILL_WORDS):
+        return False
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
     kill_verb_present = bool(_KILL_VERB_RE.search(normalized))
     for segment in _iter_command_segments(normalized):
@@ -395,6 +454,7 @@ def _contains_launchctl_gateway_lifecycle(normalized_text: str) -> bool:
     )
 
 
+@_reuse_shell_lexing
 def contains_gateway_lifecycle_command(text: str) -> bool:
     """Return True if *text* contains a gateway lifecycle command pattern.
 
@@ -414,7 +474,7 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
     ``_contains_unsafe_gateway_action`` calls at every recursion level, so referenced-script and ``sh -c``
     payload scanning inherit the fix automatically.
     """
-    if not text:
+    if not text or not _may_contain_words(text, _LIFECYCLE_WORDS):
         return False
     # Provably inert heredoc bodies (quoted delimiter, data-sink consumer like `cat > f <<'EOF'`)
     # are documentation, not commands. The stripper fails open on ANY ambiguity (unquoted delimiter,
@@ -472,6 +532,8 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
     """
     from tools.shell_heredoc import strip_inert_heredoc_bodies
 
+    if not _may_contain_words(text or "", _LIFECYCLE_WORDS):
+        return None
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", strip_inert_heredoc_bodies(text or ""))
     match = _GATEWAY_LIFECYCLE_PATTERN.search(normalized)
     if match:
@@ -644,45 +706,97 @@ def _split_logical_lines(text: str) -> list[str]:
     return lines
 
 
-def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> list[str]:
-    """POSIX-tokenize one shell line, honoring quotes and `#` comments; raises ValueError."""
+def _read_shlex_tokens(line: str, punctuation_chars: str) -> Optional[_ShellTokens]:
+    if not line.strip(" \t\r\n"):
+        return ()
     lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation_chars)
     lexer.whitespace_split = True
     lexer.commenters = "#"
-    return list(lexer)
+    try:
+        return tuple(lexer)
+    except ValueError:
+        return None
 
 
-def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterator[list[str]]:
+_cached_shlex_tokens = lru_cache(maxsize=256)(_read_shlex_tokens)
+
+
+def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> Optional[_ShellTokens]:
+    """Read exact line tokens (None on malformed input), shared even across different scans of a line."""
+    lexing = getattr(_shell_lexing, "memo", None)
+    if lexing is None:
+        return _read_shlex_tokens(line, punctuation_chars)
+    key = line, punctuation_chars
+    if key not in lexing.lines:
+        read = _cached_shlex_tokens if len(line) <= 256 else _read_shlex_tokens
+        lexing.lines[key] = read(*key)
+    return lexing.lines[key]
+
+
+def _split_segments(tokens: Sequence[str], *, keep_controls: bool = False) -> Iterator[_ShellTokens]:
     """Yield non-empty runs of *tokens* between control-operator tokens; with *keep_controls* each
     control token is also yielded as its own segment so the line can be rebuilt in order."""
     segment: list[str] = []
     for token in tokens:
-        if token and set(token) <= _CONTROL_CHARS:
+        if token and token[0] in _CONTROL_CHARS and set(token) <= _CONTROL_CHARS:
             if segment:
-                yield segment
+                yield tuple(segment)
                 segment = []
             if keep_controls:
-                yield [token]
+                yield (token,)
             continue
         segment.append(token)
     if segment:
-        yield segment
+        yield tuple(segment)
 
 
-def _iter_command_segments(command: str) -> Iterator[list[str]]:
+def _parse_command_segments(command: str) -> Iterator[_ShellTokens]:
     """Yield shell-tokenized command segments per logical line; a line shlex rejects (unbalanced
     quotes) falls back to per-physical-line tokenization."""
     for line in _split_logical_lines(command.replace("\\\n", "")):
-        try:
-            tokens = _shlex_tokens(line)
-        except ValueError:
+        tokens = _shlex_tokens(line)
+        if tokens is None:
             for physical_line in line.splitlines():
-                try:
-                    yield from _split_segments(_shlex_tokens(physical_line))
-                except ValueError:
-                    continue
-            continue
-        yield from _split_segments(tokens)
+                tokens = _shlex_tokens(physical_line)
+                if tokens is not None:
+                    yield from _split_segments(tokens)
+        else:
+            yield from _split_segments(tokens)
+
+
+def _iter_command_segments(command: str) -> Iterator[_ShellTokens]:
+    """Reuse only tokens, never decisions. Large commands stay in the current scan; only a completed
+    small parse enters the shared LRU. Keep the original lazy parse on a miss, including early exits.
+    """
+    lexing = getattr(_shell_lexing, "memo", None)
+    if lexing is not None and command in lexing.commands:
+        yield from lexing.commands[command]
+        return
+    cacheable = len(command) <= _MAX_CACHED_COMMAND_CHARS
+    if cacheable:
+        with _segment_cache_lock:
+            segments = _segment_cache.get(command)
+            if segments is not None:
+                _segment_cache.move_to_end(command)
+        if segments is not None:
+            yield from segments
+            return
+    if not cacheable and lexing is None:
+        yield from _parse_command_segments(command)
+        return
+    parsed = []
+    for segment in _parse_command_segments(command):
+        parsed.append(segment)
+        yield segment
+    segments = tuple(parsed)
+    if lexing is not None:
+        lexing.commands[command] = segments
+    if cacheable:
+        with _segment_cache_lock:
+            _segment_cache[command] = segments
+            _segment_cache.move_to_end(command)
+            if len(_segment_cache) > _MAX_CACHED_COMMANDS:
+                _segment_cache.popitem(last=False)
 
 
 def _executable_name(token: str) -> str:
@@ -692,7 +806,7 @@ def _executable_name(token: str) -> str:
     return Path(token).name or token
 
 
-def _peel_transparent_prefixes(segment: list[str], index: int) -> int:
+def _peel_transparent_prefixes(segment: Sequence[str], index: int) -> int:
     """Index of the command a wrapper chain actually executes. Unchanged if not a wrapper; may be
     ``len(segment)`` when a wrapper has no operand — callers must bounds-check."""
     for _ in range(_MAX_PREFIX_PEELS):
@@ -722,12 +836,12 @@ def _peel_transparent_prefixes(segment: list[str], index: int) -> int:
     return index
 
 
-def _command_token_index(segment: list[str]) -> Optional[int]:
+def _command_token_index(segment: Sequence[str]) -> Optional[int]:
     """Return the executable token index after simple env assignments."""
     return next((i for i, token in enumerate(segment) if not _ENV_ASSIGNMENT.match(token)), None)
 
 
-def _executed_command_index(segment: list[str]) -> Optional[int]:
+def _executed_command_index(segment: Sequence[str]) -> Optional[int]:
     """Index of the command a segment actually executes (env assignments and wrappers peeled)."""
     index = _command_token_index(segment)
     if index is None:
@@ -744,6 +858,8 @@ def contains_launchctl_submit_command(command: str) -> bool:
 
     See #62891.
     """
+    if not _may_contain_words(command, ("launchctl",)):
+        return False
     for segment in _iter_command_segments(command):
         index = _executed_command_index(segment)
         if index is not None and _executable_name(segment[index]) == "launchctl":
@@ -768,9 +884,8 @@ def _mask_data_sink_arguments(text: str) -> str:
         if _PIPE_TO_INTERPRETER.search(line):
             lines_out.append(line)
             continue
-        try:
-            tokens = _shlex_tokens(line)
-        except ValueError:
+        tokens = _shlex_tokens(line)
+        if tokens is None:
             lines_out.append(line)
             continue
 
@@ -837,7 +952,7 @@ def _is_pid_operand(token: str, pid: int, *, group: bool = False) -> bool:
     return token.isascii() and token.isdecimal() and token.lstrip("0") == str(pid)
 
 
-def _kill_targets_pid(args: list[str], pid: int) -> bool:
+def _kill_targets_pid(args: Sequence[str], pid: int) -> bool:
     """Whether POSIX/procps ``kill`` with *args* signals literal *pid* (listings and signal-0 probes
     send nothing). A ``-N`` is a signal number until a signal or ``--`` was given; after that it is
     a process-group target."""
@@ -935,7 +1050,7 @@ def _is_stop_process_whatif_preview(command: str) -> bool:
     return False
 
 
-def _windows_killer_targets_pid(name: str, args: list[str], pid: int, *, whatif_preview: bool = False) -> bool:
+def _windows_killer_targets_pid(name: str, args: Sequence[str], pid: int, *, whatif_preview: bool = False) -> bool:
     """``taskkill /PID n`` (local only: ``/S`` names another host) or ``Stop-Process -Id n`` —
     also ``/PID:n`` / ``-Id:n``, comma lists split across spaces, and Stop-Process's positional Id.
     *whatif_preview*: the whole command is a ``-WhatIf`` preview (``_is_stop_process_whatif_preview``)."""
@@ -970,9 +1085,10 @@ def _windows_killer_targets_pid(name: str, args: list[str], pid: int, *, whatif_
 # are re-scanned for the literal-PID check.
 _PID_SCAN_STRING_RUNNERS = {"eval": None, "powershell": ("-c", "-command"), "pwsh": ("-c", "-command"),
                             "cmd": ("/c", "/k")}
+_PID_SCAN_WORDS = (*_WHATIF_PREVIEW_COMMANDS, "taskkill", *_PID_SCAN_STRING_RUNNERS)
 
 
-def _string_runner_payload(name: str, args: list[str]) -> Optional[str]:
+def _string_runner_payload(name: str, args: Sequence[str]) -> Optional[str]:
     """Command text ``eval …`` / ``powershell -c …`` / ``cmd /c …`` hands to a parser, else None."""
     flags = _PID_SCAN_STRING_RUNNERS[name]
     if flags is None:
@@ -997,6 +1113,8 @@ def _targets_gateway_pid(
     by this check alone: the full walk would fail closed on an inert ``'$(bash /dev/null)'``."""
     from tools.shell_heredoc import strip_inert_heredoc_bodies
 
+    if not _may_contain_words(command, _PID_SCAN_WORDS):
+        return False
     rescan = rescan or (lambda text: _targets_gateway_pid(text, gateway_pid, depth=depth + 1))
     # Only the top-level command can be a preview: a nested payload / script / substitution never is.
     whatif_preview = depth == 0 and _is_stop_process_whatif_preview(command)
@@ -1011,7 +1129,7 @@ def _targets_gateway_pid(
         while offset < len(segment):
             token = segment[offset]
             if token in _PID_SCAN_SYNTAX_PREFIXES:
-                offset += 2 if token == "time" and segment[offset + 1:offset + 2] == ["-p"] else 1
+                offset += 2 if token == "time" and segment[offset + 1:offset + 2] == ("-p",) else 1
             elif redirect := _REDIRECT_OPERATOR_RE.match(token):  # `>/dev/null kill N`
                 offset += 2 if redirect.end() == len(token) else 1  # `> f kill` vs `>f kill`
             else:
@@ -1137,7 +1255,7 @@ def _resolve_script_directory(script_path: str) -> Optional[str]:
 
 # --- referenced-script discovery --------------------------------------------------------------
 
-def _iter_option_values(segment: list[str], start: int, option: str) -> Iterator[str]:
+def _iter_option_values(segment: Sequence[str], start: int, option: str) -> Iterator[str]:
     """Yield values given to *option*, in both ``--opt v`` and ``--opt=v`` form."""
     prefix = option + "="
     for position in range(start + 1, len(segment)):
@@ -1148,7 +1266,7 @@ def _iter_option_values(segment: list[str], start: int, option: str) -> Iterator
             yield token[len(prefix):]
 
 
-def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
+def _references_at(segment: Sequence[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
     """Yield the scripts the token at *index* executes, if any."""
     if index >= len(segment):
         return
@@ -1225,9 +1343,8 @@ def _heredoc_write_targets(unit: str) -> Iterator[str]:
     """Paths a ``cat``/``tee`` heredoc command line writes its body to (``cat > P <<'EOF'``,
     ``cat <<'EOF' | tee -a P``). Redirect operators tokenize apart from words, so attached
     spellings (``cat >P<<'EOF'``, ``cat <<'EOF'>P``) yield P too."""
-    try:
-        tokens = _shlex_tokens(unit, ";&|()<>")
-    except ValueError:
+    tokens = _shlex_tokens(unit, ";&|()<>")
+    if tokens is None:
         return
     for segment in _split_segments(tokens):
         index = _executed_command_index(segment)
@@ -1535,6 +1652,7 @@ def _contains_unsafe_gateway_action(
     return False
 
 
+@_reuse_shell_lexing
 def scan_gateway_lifecycle(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
@@ -1586,6 +1704,7 @@ def contains_gateway_lifecycle_command_or_referenced_script(
     return scan_gateway_lifecycle(command, cwd=cwd, read_remote_script=read_remote_script)[0]
 
 
+@_reuse_shell_lexing
 def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None) -> None:
     """Raise ``GatewayLifecycleBlocked`` if *prompt* or *script* contains a gateway-lifecycle
     command. The script is read from disk and concatenated with the prompt so a command cannot slip

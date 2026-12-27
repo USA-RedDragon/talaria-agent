@@ -288,6 +288,7 @@ tests/cron/test_cron_workdir.py
 tests/cron/test_due_scan_save_failure.py
 tests/cron/test_execution_ledger.py
 tests/cron/test_jobs.py
+tests/cron/test_lifecycle_guard_work.py
 tests/cron/test_restart_safe_worker.py
 tests/cron/test_scheduler.py
 tests/cron/test_scheduler_completion_verification.py
