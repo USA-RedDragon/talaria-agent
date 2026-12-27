@@ -1,0 +1,108 @@
+"""Legacy created-paths base encoding and atomic replacement."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import posixpath
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+
+_BATCH_ROWS = 128
+_JSON_OPTIONS = {"ensure_ascii": False, "separators": (",", ":")}
+
+
+def unpack_covered(data: dict, valid_path: Callable[[object], bool]) -> None:
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or "covered" not in entry:
+            continue
+        children = entry.pop("covered")
+        if not isinstance(children, list) or not valid_path(entry.get("path")):
+            continue
+        prefix = entry["path"].rstrip("/") + "/"
+        entry["covered"] = [{**child, "path": prefix + p} for child in children if isinstance(child, dict)
+                            and isinstance(p := child.get("path"), str) and p and not posixpath.isabs(p)
+                            and posixpath.normpath(p) == p and p not in (".", "..") and not p.startswith("../")]
+        if entry["covered"]:
+            entry["exact"] = True
+
+
+def _relative_children(rows: list[dict], prefix: int) -> list[dict]:
+    return [{**child, "path": child["path"][prefix:]} for child in rows]
+
+
+def _object_chunks(data: dict, stream_key: str, stream: Iterable[str]) -> Iterator[str]:
+    """Stream metadata too, preserving the legacy ordering of fields."""
+    encoder = json.JSONEncoder(**_JSON_OPTIONS)
+    yield "{"
+    for i, (key, value) in enumerate(data.items()):
+        yield ("," if i else "") + encoder.encode(key) + ":"
+        if key == stream_key:
+            yield from stream
+        else:
+            yield from encoder.iterencode(value)
+    yield "}"
+
+
+def _covered_chunks(covered: list[dict], prefix: int) -> Iterator[str]:
+    yield "["
+    for start in range(0, len(covered), _BATCH_ROWS):
+        group = _relative_children(covered[start:start + _BATCH_ROWS], prefix)
+        yield ("," if start else "") + json.dumps(group, **_JSON_OPTIONS)[1:-1]
+    yield "]"
+
+
+def _entry_chunks(entries: list[dict]) -> Iterator[str]:
+    """Bound each C encode by row count, including children of large covered directories."""
+    yield "["
+    batch: list[dict] = []
+    rows = 0
+    sep = ""
+    for entry in entries:
+        covered = entry.get("covered")
+        weight = 1 + (len(covered) if covered else 0)
+        if batch and rows + weight > _BATCH_ROWS:
+            yield sep + json.dumps(batch, **_JSON_OPTIONS)[1:-1]
+            batch.clear()
+            rows = 0
+            sep = ","
+        if not covered:
+            batch.append(entry)
+            rows += 1
+            continue
+        prefix = len(entry["path"].rstrip("/")) + 1
+        if weight <= _BATCH_ROWS:
+            batch.append({**entry, "exact": False, "covered": _relative_children(covered, prefix)})
+            rows += weight
+        else:
+            yield sep
+            yield from _object_chunks({**entry, "exact": False}, "covered", _covered_chunks(covered, prefix))
+            sep = ","
+    if batch:
+        yield sep + json.dumps(batch, **_JSON_OPTIONS)[1:-1]
+    yield "]"
+
+
+def replace_base(path: Path, data: dict, entries: list[dict], token: str, journal_fd: int) -> None:
+    """Commit the replacement base before discarding the journal; the new token fences old lines."""
+    tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    if os.fstat(journal_fd).st_size:
+        os.fsync(journal_fd)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(_object_chunks({**data, "entries": entries, "log": token}, "entries", _entry_chunks(entries)))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    os.ftruncate(journal_fd, 0)

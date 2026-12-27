@@ -58,6 +58,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
+from tools.created_paths.base_store import replace_base, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
     discover_caches, shell_batches,
@@ -554,7 +555,9 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
         with open(_journal(path), "rb") as f:
             f.seek(offset)
             raw = f.read()
-    except OSError:
+    except FileNotFoundError:
+        if log[1]:
+            raise
         raw = b""
     end = raw.rfind(b"\n") + 1
     for line in raw[:end].splitlines():
@@ -630,7 +633,7 @@ def _load_uncached(key: str, empty: dict) -> dict:
     data.setdefault("tree", {})
     data.setdefault("names", {})
     data["chat"] = key
-    _unpack_covered(data)
+    unpack_covered(data, _valid_path)
     entries, _ = _proven_entries(list(_all_entries(data)), key)
     home = data.get("home") or ""
     roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
@@ -807,7 +810,7 @@ def purge_unproven() -> dict:
             if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
                 continue
             counts["chats"] += 1
-            _unpack_covered(raw)
+            unpack_covered(raw, _valid_path)
             original = list(_all_entries(raw))
             before = json.dumps(original, sort_keys=True)
             entries, dropped = _proven_entries(original)
@@ -818,30 +821,6 @@ def purge_unproven() -> dict:
                 raw["entries"] = _compact_entries(entries, _covered_by(raw))
                 _save(f.stem, raw)
     return counts
-
-
-def _unpack_covered(data: dict) -> None:
-    for e in data["entries"]:
-        if not isinstance(e, dict) or "covered" not in e:
-            continue
-        children = e.pop("covered")
-        if not isinstance(children, list) or not _valid_path(e.get("path")):
-            continue
-        prefix = e["path"].rstrip("/") + "/"
-        e["covered"] = [{**child, "path": prefix + p} for child in children if isinstance(child, dict)
-                        and isinstance(p := child.get("path"), str) and p and not posixpath.isabs(p)
-                        and posixpath.normpath(p) == p and p not in (".", "..") and not p.startswith("../")]
-        if e["covered"]:
-            e["exact"] = True
-
-
-def _pack_covered(e: dict) -> dict:
-    """Store relative children; old readers must not recursively delete their parent."""
-    if not (covered := e.get("covered")):
-        return e
-    prefix = len(e["path"].rstrip("/")) + 1
-    return {**e, "exact": False,
-            "covered": [{**child, "path": child["path"][prefix:]} for child in covered]}
 
 
 def _all_entries(data: dict):
@@ -909,15 +888,9 @@ def _save_compact(key: str, data: dict, entries: list[dict]) -> None:
 
 
 def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> str:
-    """Rewrite the whole record under a new journal id, then empty the journal it now holds."""
     path = _file(key)
-    tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    compact = [_pack_covered(e) for e in entries]
     token = secrets.token_hex(8)
-    tmp.write_text(json.dumps({**data, "entries": compact, "log": token}, ensure_ascii=False,
-                              separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, path)
-    os.ftruncate(fd, 0)
+    replace_base(path, data, entries, token, fd)
     _note_change(path)
     return token
 
@@ -997,9 +970,14 @@ FOLD_INTERVAL_S = 30.0
 _FOLDS: dict[str, float] = {}
 
 
+def _journal_due(base_size: int, log_size: int) -> bool:
+    """Charge each automatic base rewrite to at least as many appended journal bytes."""
+    return log_size >= max(_JOURNAL_MIN_BYTES, base_size)
+
+
 def _fold_if_due(key: str, base_size: int, log_size: int) -> None:
     """Fold a long journal into the record file on a worker thread, at most once per ``FOLD_INTERVAL_S`` a chat."""
-    if log_size <= max(_JOURNAL_MIN_BYTES, base_size // 8):
+    if not _journal_due(base_size, log_size):
         return
     now = time.monotonic()
     with _LOADED_LOCK:
@@ -1013,7 +991,7 @@ def _fold_if_due(key: str, base_size: int, log_size: int) -> None:
 def _fold(key: str, store: Path) -> None:
     try:
         if store_dir() == store:
-            compact(key)
+            compact(key, only_if_due=True)
     except Exception:
         logger.warning("created paths: could not fold the journal of %s", key, exc_info=True)
 
@@ -1044,11 +1022,19 @@ def compact_all() -> int:
     return done
 
 
-def compact(key: str) -> None:
+def compact(key: str, *, only_if_due: bool = False) -> None:
     """Fold the chat's journal into its record file."""
     if not key:
         return
-    with _LOCK, _locked(_file(key)) as fd:
+    path = _file(key)
+    with _LOCK, _locked(path) as fd:
+        if only_if_due:
+            try:
+                base_size = path.stat().st_size
+            except FileNotFoundError:
+                return
+            if not _journal_due(base_size, os.fstat(fd).st_size):
+                return
         ledger = _ledger(key)
         if ledger.stamp is not None and (ledger.stamp[1][1] or not ledger.data.get("log")):
             ix = ledger.take_built_index()
