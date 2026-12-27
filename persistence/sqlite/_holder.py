@@ -93,7 +93,7 @@ _READ_BUSY_TIMEOUT_S = 5.0
 
 _SchemaFileRevision = tuple[int, int, int, int, int]
 _READ_SCHEMA_CACHE_LIMIT = 128
-_read_schema_cache: OrderedDict[Path, tuple[_SchemaFileRevision, int]] = OrderedDict()
+_read_schema_cache: OrderedDict[Path, tuple[_SchemaFileRevision, int, bytes]] = OrderedDict()
 _read_schema_cache_lock = threading.Lock()
 
 
@@ -110,6 +110,17 @@ def _schema_file_revision(path: Path) -> Optional[_SchemaFileRevision]:
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
 
+def _read_schema_digest(conn: sqlite3.Connection) -> bytes:
+    digest = hashlib.sha256()
+    for (sql,) in conn.execute(
+        "SELECT CAST(sql AS BLOB) FROM main.sqlite_master "
+        "WHERE type IN ('table', 'view', 'index') AND sql IS NOT NULL ORDER BY rowid"
+    ):
+        digest.update(len(sql).to_bytes(8, "big"))
+        digest.update(sql)
+    return digest.digest()
+
+
 def _checked_read_schema(conn: sqlite3.Connection, path: Path, before_open: Optional[_SchemaFileRevision]) -> Optional[str]:
     """Reuse a proof only for the actual filename, file revision and SQLite schema snapshot."""
     if before_open is None or conn.execute("PRAGMA database_list").fetchone()[2] != os.fspath(path):
@@ -117,17 +128,19 @@ def _checked_read_schema(conn: sqlite3.Connection, path: Path, before_open: Opti
     conn.execute("BEGIN")
     with conn:
         cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
-        revision = before_open, cookie
-        stable_file = _schema_file_revision(path) == before_open
-        if stable_file:
-            with _read_schema_cache_lock:
-                if _read_schema_cache.get(path) == revision:
-                    _read_schema_cache.move_to_end(path)
-                    return None
-        drift = declared_schema_drift(conn, path.parent)
-    if drift is None and stable_file and _schema_file_revision(path) == before_open:
+        if _schema_file_revision(path) != before_open:
+            return declared_schema_drift(conn, path.parent)
         with _read_schema_cache_lock:
-            _read_schema_cache[path] = revision
+            cached = _read_schema_cache.get(path)
+            if cached and cached[0] == before_open and cached[1] == cookie:
+                _read_schema_cache.move_to_end(path)
+                return None
+        digest = _read_schema_digest(conn)
+        same_schema = cached and cached[0][:2] == before_open[:2] and cached[1:] == (cookie, digest)
+        drift = None if same_schema else declared_schema_drift(conn, path.parent)
+    if drift is None and _schema_file_revision(path) == before_open:
+        with _read_schema_cache_lock:
+            _read_schema_cache[path] = before_open, cookie, digest
             _read_schema_cache.move_to_end(path)
             if len(_read_schema_cache) > _READ_SCHEMA_CACHE_LIMIT:
                 _read_schema_cache.popitem(last=False)

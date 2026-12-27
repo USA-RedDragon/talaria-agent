@@ -215,6 +215,7 @@ def _drop_session_column(path, column):
     with closing(sqlite3.connect(path)) as conn:
         # SQLite refuses DROP COLUMN while an index references it; a pre-column store has neither.
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        conn.execute("DROP TRIGGER IF EXISTS sessions_projection_revision_update")
         conn.execute(f"ALTER TABLE sessions DROP COLUMN {column}")
         conn.commit()
 
@@ -287,6 +288,7 @@ def _lagging_store_with_history(home, rows=400):
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        conn.execute("DROP TRIGGER IF EXISTS sessions_projection_revision_update")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -715,6 +717,11 @@ class SlowScan:
         self._conn = conn
     def __getattr__(self, name):
         return getattr(self._conn, name)
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+    def __exit__(self, *args):
+        return self._conn.__exit__(*args)
     def execute(self, sql, *a):
         if sql.startswith("PRAGMA integrity_check"):
             time.sleep(float(sys.argv[2]))
@@ -778,6 +785,13 @@ class _SlowProgress:
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._conn.__exit__(*args)
 
     def set_progress_handler(self, handler, n):
         import time

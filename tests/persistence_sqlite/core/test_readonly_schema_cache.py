@@ -1,11 +1,14 @@
 import os
+import random
 import shutil
 import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from statistics import median
+from threading import Barrier, Lock
 from time import thread_time_ns
 
 import pytest
@@ -41,23 +44,28 @@ def populated_store(tmp_path):
 @pytest.fixture
 def sql_trace(monkeypatch):
     trace = Counter()
+    lock = Lock()
     real_open, real_read_ctx = StoreHolder._connect_read_only, StoreHolder._read_ctx
+
+    def record(site, sql):
+        with lock:
+            trace[site, sql] += 1
 
     def connect(self, timeout):
         conn = real_open(self, timeout)
-        conn.set_trace_callback(lambda sql: trace.update([("open", sql)]))
+        conn.set_trace_callback(lambda sql: record("open", sql))
         return conn
 
     @contextmanager
     def read_ctx(self, **kwargs):
         with real_read_ctx(self, **kwargs) as conn:
             if conn is not None:
-                conn.set_trace_callback(lambda sql: trace.update([("read", sql)]))
+                conn.set_trace_callback(lambda sql: record("read", sql))
             try:
                 yield conn
             finally:
                 if conn is not None:
-                    conn.set_trace_callback(lambda sql: trace.update([("open", sql)]))
+                    conn.set_trace_callback(lambda sql: record("open", sql))
 
     monkeypatch.setattr(StoreHolder, "_connect_read_only", connect)
     monkeypatch.setattr(StoreHolder, "_read_ctx", read_ctx)
@@ -119,6 +127,70 @@ def test_one_shot_readers_skip_repeated_schema_probes(populated_store, sql_trace
     warm_probes = _declaration_queries(sql_trace)
     assert reads == 64
     assert warm_probes == 0, (cold_probes, warm_probes)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_concurrent_readers_reuse_schema_after_main_file_commits(populated_store, sql_trace, mode):
+    path = populated_store
+    start = Barrier(4, timeout=10)
+
+    def read(_):
+        start.wait()
+        return _read_row(path)
+
+    with closing(sqlite3.connect(path)) as writer, ThreadPoolExecutor(max_workers=start.parties) as pool:
+        pragma = "PRAGMA journal_mode=DELETE" if mode == "delete" else "PRAGMA journal_mode=WAL"
+        assert writer.execute(pragma).fetchone()[0] == mode
+        first = _read_row(path)
+        assert _declaration_queries(sql_trace) > 10
+        sql_trace.clear()
+        for i in range(4):
+            writer.execute("UPDATE sessions SET title=? WHERE id='session-1'", (f"Unrelated {i}",))
+            writer.commit()
+            if mode == "wal":
+                assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            assert list(pool.map(read, range(start.parties))) == [first] * start.parties
+
+    assert sql_trace["open", "PRAGMA main.schema_version"] == 16
+    assert _declaration_queries(sql_trace) == 0
+
+
+@pytest.mark.platforms("posix")
+def test_randomized_checked_reads_match_uncached_schema_and_rows(populated_store, sql_trace):
+    path = populated_store
+    actions = ["other", "title", "checkpoint", "rename", "rename", "rollback"] * 6
+    random.Random(292).shuffle(actions)
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        _read_row(path)
+        missing = False
+        for i, action in enumerate(actions):
+            rename = _RESTORE_DECLARED_COLUMN if missing else _DROP_DECLARED_COLUMN
+            if action == "rename":
+                writer.execute(rename)
+                missing = not missing
+            elif action == "rollback":
+                writer.execute("BEGIN")
+                writer.execute(rename)
+                writer.rollback()
+            else:
+                target = "session-0" if action == "title" else "session-1"
+                writer.execute("UPDATE sessions SET title=? WHERE id=?", (f"Update {i}", target))
+                writer.commit()
+                if action == "checkpoint":
+                    assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            reason = open_store_admin(path).schema_drift_reason()
+            assert bool(reason) == missing
+            if reason:
+                with pytest.raises(DeclarativeDrift) as caught:
+                    _read_row(path)
+                assert str(caught.value) == reason
+            else:
+                expected = _read_row(path, check_drift=False)
+                sql_trace.clear()
+                assert _read_row(path) == expected
+                assert (_declaration_queries(sql_trace) > 0) == (action == "rename"), (i, action)
 
 
 @pytest.mark.platforms("posix")

@@ -59,6 +59,7 @@ def _lagging(home: Path) -> Path:
     path = _seeded(home)
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        conn.execute("DROP TRIGGER IF EXISTS sessions_projection_revision_update")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()
     return path
