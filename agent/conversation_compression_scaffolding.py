@@ -20,7 +20,7 @@ _SYNTHETIC_USER_PREFIXES = (
     # A background subagent's result (tools/process_registry_notifications.py).
     "[ASYNC DELEGATION",
     # Another agent's message relayed into this chat by a hub: "[Agent message am_<id> from <sender>]".
-    "[Agent message ",
+    "[Agent message ", "[OUT-OF-BAND AGENT MESSAGE", "[OUT-OF-BAND RUNTIME NOTICE",
     # Gateway notices: a process notification and a subagent resumed after a restart.
     "[INTERNAL NOTIFICATION", "[The gateway restarted while you were working",
     # Harness prompts written before every user-role row carried authorship (agent/authorship.py): the

@@ -592,19 +592,17 @@ STEER_DISPLAY_KIND = "steer"
 
 
 def steer_user_row(steer_text: str, authorship: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """The standalone ``role:user`` row a mid-turn /steer is delivered as (after the newest tool
-    result). Its own row — never smeared onto the already-persisted tool row, which append-only
-    persistence would leave divergent from the live request — and typed so the alternation repair
-    never merges the next real prompt into it and history renderers can label it. ``authorship``
-    (agent/authorship.py): who wrote *steer_text*; the person's own steer keeps its words as
-    ``typed_text``. None leaves it to the store (an unattributed row)."""
-    row = {"role": "user", "content": format_steer_marker(steer_text).lstrip(), "display_kind": STEER_DISPLAY_KIND}
-    if authorship:
-        from agent.authorship import BY_USER, TYPED_TEXT, stamp, typed
-        if authorship.get("by") == BY_USER:
-            authorship = typed(authorship.get(TYPED_TEXT, steer_text))
-        stamp(row, authorship)
-    return row
+    """A standalone steer row. Only the person's words get the trusted marker."""
+    from agent import authorship as A
+    author = A.typed() if authorship is None else A.normalize(authorship) or A.injected(A.UNATTRIBUTED)
+    if author["by"] == A.BY_USER:
+        author = A.typed(author.get(A.TYPED_TEXT, steer_text))
+        content = format_steer_marker(steer_text).lstrip()
+    else:
+        label = "AGENT MESSAGE" if author["kind"] in (A.AGENT_MESSAGE, A.SUBAGENT_RESULT) else "RUNTIME NOTICE"
+        body = steer_text.replace("[OUT-OF-BAND ", "[quoted OUT-OF-BAND ").replace("[/OUT-OF-BAND ", "[quoted /OUT-OF-BAND ")
+        content = f"[OUT-OF-BAND {label} — not the user's words or approval]\n{body}\n[/OUT-OF-BAND {label}]"
+    return A.user_row(content, author, display_kind=STEER_DISPLAY_KIND)
 
 
 def combined_steer_text(parts: list) -> str:
@@ -635,16 +633,28 @@ def steer_parts_metadata(parts: list) -> list[dict[str, Any]]:
 
 
 def steer_user_rows(agent: Any, steer_text: str) -> list[dict[str, Any]]:
-    """The one row for the text the agent's last steer drain returned, with who wrote it. Several steers become
-    one block (``combined_steer_text``) in one marker; the row's ``display_metadata.steer_parts`` keeps each."""
-    from agent.interrupt_control import drained_steer_authorship, drained_steer_parts
-    authorship = drained_steer_authorship(agent, steer_text)
-    parts = drained_steer_parts(agent, steer_text)
-    if len(parts) < 2:
-        return [steer_user_row(steer_text, authorship)]
-    row = steer_user_row(combined_steer_text(parts), authorship)
-    row["display_metadata"] = {**(row.get("display_metadata") or {}), "steer_parts": steer_parts_metadata(parts)}
-    return [row]
+    """Combine consecutive user steers without attributing interleaved notices to the user."""
+    from itertools import groupby
+    from agent import authorship as A
+    from agent.interrupt_control import drained_steer_parts
+
+    parts = drained_steer_parts(agent, steer_text) or [(None, steer_text, None, {})]
+    rows = []
+    for human, group in groupby(parts, lambda part: (A.normalize(part[2]) or {}).get("by") == A.BY_USER):
+        batch = list(group)
+        if human and len(batch) > 1:
+            words = "\n".join(author.get(A.TYPED_TEXT, text) for _, text, author, _ in batch)
+            row = steer_user_row(combined_steer_text(batch), A.typed(words))
+            row["display_metadata"]["steer_parts"] = steer_parts_metadata(batch)
+            rows.append(row)
+        else:
+            for part in batch:
+                _, text, author, _ = part
+                row = steer_user_row(text, author or A.injected(A.UNATTRIBUTED))
+                if len(parts) > 1:
+                    row["display_metadata"]["steer_parts"] = steer_parts_metadata([part])
+                rows.append(row)
+    return rows
 
 
 STEER_CHANNEL_NOTE = (

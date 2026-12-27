@@ -12,6 +12,7 @@ import threading
 import pytest
 
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
+from agent.authorship import typed
 from agent.prompt_builder import STEER_MARKER_OPEN, format_steer_marker
 from run_agent import AIAgent
 from tools.registry import registry
@@ -476,7 +477,7 @@ class TestEmptyHiddenAssistantRehealRegression:
 class TestSteerInjection:
     def test_appends_standalone_user_message_after_tool_results(self):
         agent = _bare_agent()
-        agent.steer("please also check auth.log")
+        agent.steer("please also check auth.log", authorship=typed())
         messages = [
             {"role": "user", "content": "what's in /var/log?"},
             {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]},
@@ -747,7 +748,7 @@ class TestPreApiCallSteerDrain:
             ]},
             tool_row,
         ]
-        agent.steer("focus on error handling")
+        agent.steer("focus on error handling", authorship=typed())
         _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer())
         assert tool_row == before
         assert messages[-2] is tool_row

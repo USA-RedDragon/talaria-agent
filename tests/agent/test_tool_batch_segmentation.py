@@ -24,6 +24,7 @@ from agent.tool_dispatch_helpers import (
     _plan_tool_batch_segments,
     _should_parallelize_tool_batch,
 )
+from agent.authorship import typed
 from agent.prompt_builder import STEER_MARKER_OPEN
 from tools.budget_config import BudgetConfig
 from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
@@ -583,7 +584,7 @@ class TestSegmentedDispatchIntegration:
 
         def fake_handle(name, args, task_id, **kwargs):
             if kwargs["tool_call_id"].endswith("large"):
-                assert agent.steer("preserve this steer after budget enforcement")
+                assert agent.steer("preserve this steer after budget enforcement", authorship=typed())
                 return "L" * 1_000
             return "small"
 
@@ -616,7 +617,7 @@ class TestSegmentedDispatchIntegration:
         )
 
         assert _kinds(_plan_tool_batch_segments(calls)) == ["sequential"]
-        assert agent.steer("preserve malformed-call steer after budget enforcement")
+        assert agent.steer("preserve malformed-call steer after budget enforcement", authorship=typed())
 
         with patch("agent.tool_executor._budget_for_agent", return_value=budget):
             agent._execute_tool_calls(msg, messages, "task-1")

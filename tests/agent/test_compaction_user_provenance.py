@@ -40,6 +40,25 @@ def _user(content, **extra):
     return {"role": "user", "content": content, **extra}
 
 
+def test_pending_agent_message_keeps_its_source_across_compaction():
+    from agent.authorship import AGENT_MESSAGE, call_steer, injected
+    from agent.context_compressor import SUMMARY_PREFIX
+    from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
+    from tests.agent.test_steer import _bare_agent
+
+    agent = _bare_agent()
+    call_steer(agent.steer, AGENT_MSG, injected(AGENT_MESSAGE))
+    messages = [_user(SUMMARY_PREFIX + " earlier work")]
+    _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer())
+    assert len(messages) == 1
+    messages.append({"role": "tool", "content": "result"})
+    _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer())
+    row = messages[-1]
+    assert AGENT_MSG in row["content"] and "OUT-OF-BAND USER MESSAGE" not in row["content"]
+    assert user_authored_text(row) is None
+    assert user_authored_text(_user(row["content"])) is None
+
+
 def test_runtime_rows_hold_no_user_words():
     for content in (AGENT_MSG, DELEGATION, NOTIFICATION, RESTART_RESUME, "Cronjob Response: nightly\nok"):
         assert user_authored_text(_user(content)) is None, content[:30]
