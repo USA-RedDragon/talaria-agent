@@ -27,7 +27,7 @@ from ._store.messages import (
     resolve_resume_target_on,
 )
 from ._store.sessions import (
-    delegate_descendant_ids, delegate_finished_page, delegate_finished_token, delegate_subagent_ids)
+    FinishedPageCache, delegate_descendant_ids, delegate_finished_page, delegate_finished_token, delegate_subagent_ids)
 from ._store.stored_reads import session_current_segments, subagent_pane_token, transcript_lineage_ids
 from ._errors import refusals
 from .messages import _message_dict, _stamp
@@ -42,6 +42,7 @@ class SQLiteLineageRepository:
         self._store = store
         self._resume_targets = SessionReadCache[str]()
         self._subagent_ids = SessionReadCache[tuple]()
+        self._finished_pages = FinishedPageCache()
 
     # ── writes ────────────────────────────────────────────────────────────────
 
@@ -182,9 +183,9 @@ class SQLiteLineageRepository:
         with refusals(holder):
             rows, total, more = delegate_finished_page(
                 holder, [str(sid) for sid in session_ids], limit=limit, after=after,
-                exclude_subagent_ids=[str(sid) for sid in exclude_subagent_ids])
+                exclude_subagent_ids=[str(sid) for sid in exclude_subagent_ids], cache=self._finished_pages)
         return FinishedDelegatePage(
-            rows=tuple(FinishedDelegate(SessionId(sid), key) for sid, key in rows), total=total, more=more)
+            rows=tuple(FinishedDelegate(SessionId(sid), key, token) for sid, key, token in rows), total=total, more=more)
 
     def delegate_finished_token(self, session_ids):
         holder = self._store.holder()

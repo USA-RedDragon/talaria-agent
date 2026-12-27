@@ -289,17 +289,21 @@ def _project(authority, ref, params, kind):
         return {'control': control_snapshot(authority, ref)}
     if kind == 'todos' and not params.get('subagent_id'):
         return todos_snapshot(authority, ref)
-    from gateway.session_poll_cache import stored_value
+    from gateway.session_poll_cache import poll_generation, poll_snapshot, stored_value
     live = authority.sessions[ref.session_id]
     key = ('roster-target', ref.session_id, live.route, live.source and live.source.platform)
-    target = stored_value(authority, key, lambda: physical_target(authority, ref))
+    generation = poll_generation(authority)
+    if generation is None:
+        generation = authority.persistence.sessions.read_generation()
+    with poll_snapshot(authority, generation):
+        target = stored_value(authority, key, lambda: physical_target(authority, ref))
     _require_current_route(authority, ref, target)
     # Every kind reads the roster the chat lists (``subagents``): a process of a waiting subagent belongs to the
     # chat as long as its subagent does, however the parent agent was rebuilt.
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=True, target=target)
     if kind == 'subagents':
         return partial(_finished_roster, authority, target,
-                       [subagent_row(record) for record in records], params)
+                       [subagent_row(record) for record in records], params, generation)
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
     if kind == 'todos':
@@ -307,7 +311,7 @@ def _project(authority, ref, params, kind):
     return _process_page_reader(authority, ref, agent, records, params)
 
 
-def _finished_roster(authority, target, rows, params):
+def _finished_roster(authority, target, rows, params, generation=None):
     from gateway.session_finished_subagents import finished_rows_cache_for, finished_subagents
     from gateway.session_persistence import authority_persistence
     from gateway.session_poll_cache import cache_for
@@ -318,23 +322,30 @@ def _finished_roster(authority, target, rows, params):
     if cursor is not None and not isinstance(cursor, str):
         raise AuthorityRefusal('invalid_cursor', field='finished_after')
     cache = cache_for(authority)
-    with store.messages.read_snapshot() as consistent:
-        conversation = tuple(sorted({target, store.lineage.tip(target) or target}))
-        token = store.lineage.delegate_finished_token([SessionId(sid) for sid in conversation])
-        key = ('finished', target, conversation, active, limit, cursor)
-        kept = cache.get(key, token)
-        if kept is None:
+    row_cache = finished_rows_cache_for(authority)
+    stamp = row_cache.stamp(target, generation) if generation is not None else None
+    key = ('finished', target, active, limit, cursor)
+    kept = cache.get(key, stamp) if stamp is not None else None
+    if kept is None:
+        with store.messages.read_snapshot() as consistent:
+            conversation = tuple(sorted({target, store.lineage.tip(target) or target}))
+            token = store.lineage.delegate_finished_token([SessionId(sid) for sid in conversation])
+            stamp = conversation, token
+            kept = cache.get(key, stamp)
             read_errors = []
 
             def cacheable():
                 return not read_errors and consistent()
 
-            read_rows = (partial(finished_rows_cache_for(authority).read, (target, conversation, token), cacheable)
-                         if consistent.pinned else None)
-            kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor,
-                                      on_read_error=read_errors.append, cached_rows=read_rows)
-            if cacheable():
-                cache.put(key, token, kept)
+            if kept is None:
+                read_rows = (partial(row_cache.read, (target, conversation), token, cacheable)
+                             if consistent.pinned else None)
+                kept = finished_subagents(store, list(conversation), active, scope=target, limit=limit, after=cursor,
+                                          on_read_error=read_errors.append, cached_rows=read_rows)
+                if cacheable():
+                    cache.put(key, stamp, kept)
+            if generation is not None and cacheable():
+                row_cache.remember(target, generation, stamp)
     finished, total, after = kept
     return {'subagents': rows, 'delegations': [], 'finished': finished, 'finished_total': total, 'finished_next': after}
 

@@ -100,14 +100,33 @@ class FinishedRowsCache:
         self.lock = Lock()
         self.entries = OrderedDict()
         self.size = 0
+        self.stamps = OrderedDict()
 
-    def read(self, revision, cacheable, tips, load):
+    def stamp(self, target, generation):
+        with self.lock:
+            entry = self.stamps.get(target)
+            if entry is not None and entry[0] == generation:
+                self.stamps.move_to_end(target)
+                return entry[1]
+        return None
+
+    def remember(self, target, generation, stamp):
+        if _revision_size(stamp) > 32768:
+            return
+        with self.lock:
+            self.stamps[target] = generation, stamp
+            self.stamps.move_to_end(target)
+            if len(self.stamps) > 128:
+                self.stamps.popitem(last=False)
+
+    def read(self, scope, fallback, cacheable, page_rows, load):
+        keys = {r.session_id: (scope, r.row_token if r.row_token is not None else fallback, r.session_id)
+                for r in page_rows}
         if not cacheable():
-            return load(tips)
+            return load(list(keys))
         rows, missing = {}, []
         with self.lock:
-            for tip in tips:
-                key = revision, tip
+            for tip, key in keys.items():
                 entry = self.entries.get(key)
                 if entry is None:
                     missing.append(tip)
@@ -117,10 +136,9 @@ class FinishedRowsCache:
         if missing:
             found = load(missing)
             if not cacheable():
-                return load(tips) if rows else found
+                return load(list(keys)) if rows else found
             rows.update(found)
-            revision_size = _revision_size(revision)
-            additions = [((revision, tip), row, revision_size + sys.getsizeof(tip) + sys.getsizeof(row)
+            additions = [(keys[tip], row, _revision_size(keys[tip]) + sys.getsizeof(row)
                           + sum(map(sys.getsizeof, row.values()) if row is not None else ()))
                          for tip, row in found.items()]
             with self.lock:
@@ -155,7 +173,7 @@ def finished_subagents(store, conversation_ids, live_ids, *, scope, limit=DEFAUL
     def load(missing):
         return _finished_rows(store, missing, on_read_error)
 
-    rows = cached_rows(tips, load) if cached_rows is not None else load(tips)
+    rows = cached_rows(page.rows, load) if cached_rows is not None else load(tips)
     last = page.rows[-1] if page.rows else None
     next_cursor = encode_cursor('subagent', scope, last.sort_time, str(last.session_id)) if page.more and last else None
     return [rows[tip] for tip in tips if rows[tip] is not None], page.total, next_cursor

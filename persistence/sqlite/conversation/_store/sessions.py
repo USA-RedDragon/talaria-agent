@@ -5,7 +5,10 @@ import json
 import logging
 import re
 import sqlite3
+import sys
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from session_rules.activity import ActivityProvenance, bound_activity_description, normalize_activity_provenance
@@ -1784,18 +1787,58 @@ def _delegate_tree_seeds(holder: StoreHolder, session_ids: Sequence[str]) -> str
     return json.dumps(list(seeds))
 
 
+class FinishedPageCache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pages = OrderedDict()
+
+    def get(self, key):
+        with self.lock:
+            if key in self.pages:
+                self.pages.move_to_end(key)
+                return self.pages[key]
+        return None
+
+    def put(self, key, rows, total, more):
+        ids = tuple(row[0] for row in rows)
+        if len(rows) > 200 or len(key[1]) + sum(map(sys.getsizeof, ids)) > 32768:
+            return
+        times = tuple(row[1] for row in rows)
+        with self.lock:
+            self.pages[key] = ids, times, total, more
+            self.pages.move_to_end(key)
+            if len(self.pages) > 128:
+                self.pages.popitem(last=False)
+
+
 def delegate_finished_page(
     holder: StoreHolder, session_ids: Sequence[str], *, limit: int, after: Optional[tuple[float, str]],
-    exclude_subagent_ids: Sequence[str],
-) -> tuple[list[tuple[str, float]], int, bool]:
+    exclude_subagent_ids: Sequence[str], cache: FinishedPageCache,
+) -> tuple[list[tuple[str, float, Optional[tuple]]], int, bool]:
     """``(rows, total, more)``: one keyset page of the delegate subagents under ``session_ids``, newest first.
 
     The owned set is a recursive query over ``idx_sessions_delegate_from`` and ``idx_sessions_parent``; the page walks
     ``idx_sessions_subagent_finished`` (``COALESCE(ended_at, started_at) DESC, id DESC``) in order, keeps the rows in
     that set and stops after ``limit + 1``, so no sort and no row beyond the page is read or returned.
     """
-    seeds = _delegate_tree_seeds(holder, session_ids)
+    instance = holder.__dict__.setdefault('_finished_roster_instance', object())
+    pinned = holder._pinned_read_conn()
     excluded = list(dict.fromkeys(exclude_subagent_ids))
+    page_key = None
+    if pinned is not None and pinned.in_transaction and not holder.read_only:
+        with holder._read_ctx() as conn:
+            versions = _delegate_seed_values(conn.execute(_FINISHED_LAYOUT_SQL, (json.dumps(session_ids),)))
+            page_key = instance, json.dumps([versions, excluded, limit, after])
+            cached = cache.get(page_key)
+            if cached is not None:
+                ids, times, total, more = cached
+                revisions = dict(conn.execute(
+                    "SELECT session_id, revision FROM finished_roster_revisions "
+                    f"WHERE session_id IN ({_session_ids_placeholders(ids)})", ids)) if ids else {}
+                return [(sid, key, (instance, revisions.get(sid, 0))) for sid, key in zip(ids, times)], total, more
+            seeds = json.dumps(list(versions))
+    else:
+        seeds = _delegate_tree_seeds(holder, session_ids)
     exclusion = f" AND COALESCE({_SUBAGENT_ID_SQL}, '') NOT IN ({_session_ids_placeholders(excluded)})" if excluded else ""
     where = f"{_FINISHED_TIP_SQL}{exclusion}"
     with holder._read_ctx() as conn:
@@ -1806,20 +1849,27 @@ def delegate_finished_page(
         if after is not None:
             cursor_sql = f" AND ({_FINISHED_KEY_SQL} < ? OR ({_FINISHED_KEY_SQL} = ? AND s.id < ?))"
             cursor = [after[0], after[0], after[1]]
+        revision = ("NULL" if page_key is None else
+                    "COALESCE((SELECT revision FROM finished_roster_revisions WHERE session_id = s.id), 0)")
         found = conn.execute(
-            f"{_DELEGATE_TREE_SQL} SELECT s.id, {_FINISHED_KEY_SQL} FROM sessions s "
+            f"{_DELEGATE_TREE_SQL} SELECT s.id, {_FINISHED_KEY_SQL}, {revision} FROM sessions s "
             f"INDEXED BY idx_sessions_subagent_finished WHERE s.id IN (SELECT id FROM tree) AND {where}{cursor_sql} ORDER BY {_FINISHED_KEY_SQL} DESC, s.id DESC LIMIT ?",
             [seeds, *excluded, *cursor, limit + 1]).fetchall()
-    rows = [(str(row[0]), float(row[1])) for row in found[:limit]]
+    rows = [(str(sid), float(key), (instance, version) if version is not None else None)
+            for sid, key, version in found[:limit]]
+    if page_key is not None and pinned is not None and pinned.in_transaction:
+        cache.put(page_key, rows, int(total), len(found) > limit)
     return rows, int(total), len(found) > limit
 
 
-_FINISHED_ROSTER_REVISIONS_SQL = (
+_FINISHED_REVISIONS_SQL = (
     _DELEGATE_SEED_WALK_SQL.format(origins="SELECT key, value, 0 FROM json_each(?)")
     + "SELECT up.seed, up.id, s.model_config, COALESCE(r.revision, 0) "
-    + _DELEGATE_SEED_ROWS_SQL + " LEFT JOIN finished_roster_revisions r ON r.session_id = up.id"
+    + _DELEGATE_SEED_ROWS_SQL + " LEFT JOIN {counter} r ON r.session_id = up.id"
     + _DELEGATE_SEED_ORDER_SQL
 )
+_FINISHED_ROSTER_REVISIONS_SQL = _FINISHED_REVISIONS_SQL.format(counter='finished_roster_revisions')
+_FINISHED_LAYOUT_SQL = _FINISHED_REVISIONS_SQL.format(counter='finished_roster_layout')
 
 
 def delegate_finished_token(holder: StoreHolder, session_ids: Sequence[str]) -> tuple:

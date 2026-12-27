@@ -893,12 +893,14 @@ def _finished_roster_revision_sql() -> str:
                 f"SELECT c.id FROM {conflicts} s JOIN sessions c INDEXED BY idx_sessions_parent "
                 "ON c.parent_session_id = s.id WHERE s.source = 'subagent' AND c.source = 'subagent'")
 
-    def add(name, operation, table, when, *dirty):
+    def add(name, operation, table, when, *dirty, layout=False, counter='finished_roster_revisions'):
+        if layout:
+            add(f'layout_{name}', operation, table, when, *dirty, counter='finished_roster_layout')
         seeds = " UNION ".join(dirty)
         triggers.append(f"""CREATE TRIGGER IF NOT EXISTS finished_roster_{name}
 {operation} ON {table} WHEN {when}
 BEGIN
-    INSERT INTO finished_roster_revisions(session_id, revision)
+    INSERT INTO {counter}(session_id, revision)
     SELECT id, 1 FROM (
         WITH RECURSIVE affected(id) AS (
             {seeds}
@@ -951,8 +953,8 @@ END;
     spaces = (*range(33), 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
     whitespace = 'char(' + ','.join(str(i) for i in spaces if chr(i).isspace()) + ')'
     triggers = []
-    updates = ('UPDATE OF id, source, parent_session_id, model_config, end_reason, ended_at, '
-               'started_at, model, tool_call_count')
+    layout_updates = 'UPDATE OF id, source, parent_session_id, model_config, end_reason, ended_at, started_at'
+    updates = layout_updates + ', model, tool_call_count'
     topology = ' OR '.join((columns('id', 'parent_session_id', 'source'), changed(lambda row: marker(row, 'delegate_from')),
                             changed(is_compressed)))
     row_changed = columns('ended_at', 'started_at', 'end_reason', 'model', 'tool_call_count', 'model_config')
@@ -962,16 +964,21 @@ END;
     rowid_columns = "rowid, _rowid_, oid"
     insert_conflicts, insert_children = session_conflicts(exclude_old=False)
     add('session_replace_insert', 'BEFORE INSERT', 'sessions', f"EXISTS ({insert_conflicts})",
-        insert_conflicts, insert_children)
+        insert_conflicts, insert_children, layout=True)
     update_conflicts, update_children = session_conflicts(exclude_old=True)
     add('session_replace_update', f'BEFORE UPDATE OF id, title, {rowid_columns}', 'sessions',
-        f"({columns('id', 'title', 'rowid')}) AND EXISTS ({update_conflicts})", update_conflicts, update_children)
+        f"({columns('id', 'title', 'rowid')}) AND EXISTS ({update_conflicts})", update_conflicts, update_children, layout=True)
     add('session_insert', 'AFTER INSERT', 'sessions', relevant('new'),
-        'SELECT new.id', children('new.id') + " AND new.source = 'subagent'")
+        'SELECT new.id', children('new.id') + " AND new.source = 'subagent'", layout=True)
     add('session_delete', 'BEFORE DELETE', 'sessions', relevant('old'),
-        'SELECT old.id', children('old.id') + " AND old.source = 'subagent'")
-    add('session_before_update', f'BEFORE {updates}', 'sessions', f"({relevant('old')}) AND ({topology})",
-        'SELECT old.id', children('old.id') + " AND old.source = 'subagent' AND old.id IS NOT new.id")
+        'SELECT old.id', children('old.id') + " AND old.source = 'subagent'", layout=True)
+    add('session_before_update', f'BEFORE {layout_updates}', 'sessions', f"({relevant('old')}) AND ({topology})",
+        'SELECT old.id', children('old.id') + " AND old.source = 'subagent' AND old.id IS NOT new.id", layout=True)
+    add('layout_session_update', f'AFTER {layout_updates}', 'sessions',
+        f"(({relevant('old')}) OR ({relevant('new')})) AND (({topology}) OR "
+        f"(new.source = 'subagent' AND ({columns('started_at', 'ended_at')} OR "
+        f"{changed(lambda row: marker(row, 'subagent_id'))})))",
+        'SELECT new.id', counter='finished_roster_layout')
     add('session_update', f'AFTER {updates}', 'sessions',
         f"(({relevant('old')}) OR ({relevant('new')})) AND (({topology}) OR "
         f"((old.source = 'subagent' OR new.source = 'subagent') AND ({row_changed})))",
@@ -1000,6 +1007,10 @@ END;
     add('trash_update', 'AFTER UPDATE OF key', 'state_meta', f"old.key IS NOT new.key AND ({old_trash} OR {new_trash})",
         f"SELECT id FROM ({trash('old.key')}) WHERE {old_trash}", f"SELECT id FROM ({trash('new.key')}) WHERE {new_trash}")
     return f"""
+CREATE TABLE IF NOT EXISTS finished_roster_layout (
+    session_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS finished_roster_revisions (
     session_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL

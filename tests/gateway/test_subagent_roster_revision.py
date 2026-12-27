@@ -1,4 +1,5 @@
 import json
+import random
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -123,6 +124,170 @@ def test_finished_roster_reuses_compact_reads_across_page_shapes(roster_store, m
         store, [parent], {rows[0]['subagent_id']}, scope=parent, limit=26)
 
 
+@pytest.mark.asyncio
+async def test_subagent_list_reuses_siblings_during_same_parent_writes(tmp_path, monkeypatch):
+    from gateway.session_persistence import authority_persistence
+    from tests.gateway.test_session_subagent_finished_roster import _two_chats
+
+    async with _two_chats(tmp_path, monkeypatch) as (connection, authority, mine, _, parent, other):
+        store = authority_persistence(authority)
+        for i in range(48):
+            _child(store, parent, f'child-{i}')
+        _child(store, other, 'foreign')
+        loaded = []
+        compact = type(store.sessions).get_compact_many
+
+        def track(repo, ids, **kwargs):
+            loaded.extend(ids)
+            return compact(repo, ids, **kwargs)
+
+        monkeypatch.setattr(type(store.sessions), 'get_compact_many', track)
+
+        async def poll():
+            reply = await connection.dispatch({'id': 1, 'method': 'subagent.list',
+                                               'params': {'session_id': mine.session_id, 'finished_limit': 32}})
+            result = reply['result']
+            return result['finished'], result['finished_total'], result['finished_next']
+
+        rows, total, cursor = await poll()
+        assert total == 48 and cursor and len(loaded) == 32
+        visible = rows[0]['child_session_id']
+        hidden = next(f'child-{i}' for i in range(48) if f'child-{i}' not in {r['child_session_id'] for r in rows})
+        samples = []
+        with sqlite3.connect(raw_holder(store).db_path) as writer:
+            for child in ('foreign', hidden, visible) * 4:
+                writer.execute('UPDATE sessions SET tool_call_count = tool_call_count + 1 WHERE id = ?', (child,))
+                writer.commit()
+                loaded.clear()
+                with _traced(monkeypatch) as statements:
+                    actual = await poll()
+                samples.append((child, len(_reads(statements)), tuple(loaded)))
+                assert actual == finished_subagents(store, [parent], set(), scope=parent, limit=32)
+        print('subagent.list (child, SQL, hydrated):', [(c, n, len(ids)) for c, n, ids in samples])
+        assert all(ids == ((visible,) if child == visible else ()) for child, _, ids in samples)
+        assert all(n <= (8 if child == visible else 6) for child, n, _ in samples)
+        with store.messages.read_snapshot() as consistent:
+            params = {'finished_limit': 32}
+            previous = _finished_roster(authority, parent, [], params)
+            assert consistent.pinned
+            with sqlite3.connect(raw_holder(store).db_path) as writer:
+                writer.execute("UPDATE sessions SET model = 'newer' WHERE id = ?", (visible,))
+            latest = await poll()
+            assert latest[0][0]['model'] == 'newer'
+            assert _finished_roster(authority, parent, [], params) == previous
+        assert await poll() == latest
+
+
+def test_finished_roster_reuses_page_when_live_children_write(roster_store, monkeypatch):
+    store, authority = roster_store
+    cases = []
+    for i in range(10):
+        parent = f'parent-{i}'
+        seed_session(store, parent, 'cli')
+        for child in range(18):
+            _child(store, parent, f'{parent}-ended-{child}')
+        live = [f'{parent}-live-{j}' for j in range(2)]
+        for child in live:
+            _child(store, parent, child, ended=False)
+        active = [{'subagent_id': f'sa-{child}', 'status': 'running'} for child in live]
+        params = {'finished_limit': 50}
+        expected = _finished_roster(authority, parent, active, params)
+        assert len(expected['finished']) == expected['finished_total'] == 18
+        cases.append((parent, active, expected))
+
+    with sqlite3.connect(raw_holder(store).db_path) as writer, _traced(monkeypatch) as statements:
+        elapsed = 0
+        rounds = 20
+        for _ in range(rounds):
+            writer.execute("UPDATE sessions SET tool_call_count = tool_call_count + 1 WHERE source = 'subagent' "
+                           "AND ended_at IS NULL")
+            writer.commit()
+            for parent, active, expected in cases:
+                start = time.thread_time_ns()
+                result = _finished_roster(authority, parent, active, params)
+                elapsed += time.thread_time_ns() - start
+                assert result == expected
+    reads = _reads(statements)
+    walks = sum('WITH RECURSIVE tree' in sql for sql in reads)
+    compact = sum('SELECT s.* FROM sessions s WHERE' in sql for sql in reads)
+    count = rounds * len(cases)
+    print(f'live writes: {len(reads) / count:.2f} SQL, {walks / count:.2f} tree walks, '
+          f'{compact / count:.2f} compact reads, {elapsed / count / 1000:.1f} us thread CPU/poll')
+    assert walks == compact == 0 and len(reads) <= 4 * count
+    assert sum('SELECT session_id, revision FROM finished_roster_revisions' in sql for sql in reads) == count
+
+
+def test_live_writer_cannot_mix_cached_and_fresh_tips(roster_store, monkeypatch):
+    store, authority = roster_store
+    seed_session(store, 'parent', 'cli')
+    for child in ('a', 'b'):
+        _child(store, 'parent', child)
+    _poll(authority, 'parent')
+    compact = type(store.sessions).get_compact_many
+    with sqlite3.connect(raw_holder(store).db_path) as writer:
+        writer.execute("UPDATE sessions SET model = 'first' WHERE id = 'b'")
+        writer.commit()
+
+        def write_then_read(repo, ids, **kwargs):
+            assert list(ids) == ['b']
+            writer.execute("UPDATE sessions SET model = 'second' WHERE source = 'subagent'")
+            writer.commit()
+            return compact(repo, ids, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(store.sessions), 'get_compact_many', write_then_read)
+            rows = _poll(authority, 'parent')['finished']
+            assert {r['child_session_id']: r['model'] for r in rows} == {'a': 'stub', 'b': 'first'}
+    assert [row['model'] for row in _poll(authority, 'parent')['finished']] == ['second', 'second']
+
+
+def test_finished_roster_random_writes_match_unpinned_rebuild(roster_store):
+    store, authority = roster_store
+    rng = random.Random(292)
+    parents = ('first', 'other')
+    for parent in parents:
+        seed_session(store, parent, 'cli')
+    children = [f'child-{i}' for i in range(12)]
+    for i, child in enumerate(children):
+        _child(store, parents[i % 2], child)
+        seed_messages(store, child, {'role': 'user', 'content': f'brief-{i}'})
+    cursors = dict.fromkeys(parents)
+    with sqlite3.connect(raw_holder(store).db_path) as writer:
+        for step in range(120):
+            child = rng.choice(children)
+            owner = rng.choice([*parents, *children[:2]])
+            agent = f'sa-{child}'
+            sql, args = rng.choice([
+                ("UPDATE sessions SET model = ? WHERE id = ?", (f'model-{step}', child)),
+                ("UPDATE sessions SET ended_at = ? WHERE id = ?", (rng.choice([None, 1, 2]), child)),
+                ("UPDATE sessions SET end_reason = ? WHERE id = ?", (rng.choice(['agent_close', 'compression']), child)),
+                ("UPDATE sessions SET parent_session_id = ? WHERE id = ?", (owner, child)),
+                ("UPDATE sessions SET model_config = json_set(model_config, '$._delegate_from', ?) WHERE id = ?",
+                 (owner, child)),
+                ("UPDATE sessions SET model_config = json_set(model_config, '$._delegate_goal', '') WHERE id = ?",
+                 (child,)),
+                ("UPDATE sessions SET model_config = json_set(model_config, '$._subagent_id', ?) WHERE id = ?",
+                 (rng.choice([agent, 'sa-child-0']), child)),
+                ("UPDATE messages SET content = ? WHERE session_id = ?", (f'edited-{step}', child)),
+                ("INSERT OR REPLACE INTO state_meta(key, value) VALUES (?, '1')", (f'gateway.trash.v1.{child}',)),
+                ("DELETE FROM state_meta WHERE key = ?", (f'gateway.trash.v1.{child}',)),
+                ("INSERT OR REPLACE INTO resumable_subagents "
+                 "(subagent_id, state, pinned, record_json, created_at, updated_at) VALUES (?, 'expired', 0, ?, 1, 1)",
+                 (agent, json.dumps({'outcome': 'failed', 'failure_reason': f'reason-{step}'}))),
+            ])
+            writer.execute(sql, args)
+            writer.commit()
+            for parent in parents:
+                for limit, live, after in ((50, [], None), (3, ['sa-child-0'], rng.choice([None, cursors[parent]]))):
+                    params = {'finished_limit': limit, 'finished_after': after}
+                    result = _finished_roster(authority, parent, [{'subagent_id': sid} for sid in live], params)
+                    actual = result['finished'], result['finished_total'], result['finished_next']
+                    expected = finished_subagents(store, [parent], set(live), scope=parent, limit=limit, after=after)
+                    assert actual == expected, (step, sql, args, parent, params)
+                    if limit == 3:
+                        cursors[parent] = expected[2]
+
+
 def test_finished_roster_does_not_mix_generations_without_a_reader(roster_store, monkeypatch):
     store, authority = roster_store
     seed_session(store, 'parent', 'cli')
@@ -146,6 +311,7 @@ def test_finished_roster_does_not_mix_generations_without_a_reader(roster_store,
 
 def test_finished_rows_cache_byte_limit_includes_ancestor_ids():
     from gateway.session_finished_subagents import FinishedRowsCache
+    from persistence.conversation.lineage import FinishedDelegate
 
     revision = ('parent', ('parent',), (object(), (('ancestor-' + 'x' * (16 * 1024 * 1024), 1),)))
     cache = FinishedRowsCache()
@@ -155,8 +321,9 @@ def test_finished_rows_cache_byte_limit_includes_ancestor_ids():
         loads.append(tips)
         return dict.fromkeys(tips)
 
-    assert cache.read(revision, lambda: True, ['child'], load) == {'child': None}
-    assert cache.read(revision, lambda: True, ['child'], load) == {'child': None}
+    page = (FinishedDelegate(SessionId('child'), 1),)
+    assert cache.read('parent', revision, lambda: True, page, load) == {'child': None}
+    assert cache.read('parent', revision, lambda: True, page, load) == {'child': None}
     assert loads == [['child'], ['child']]
 
 

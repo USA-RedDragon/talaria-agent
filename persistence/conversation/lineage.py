@@ -5,7 +5,7 @@ Sessions form a tree through ``parent_session_id``. A compression continuation i
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Hashable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..core.identity import JsonValue, MessageId, SessionId
@@ -60,6 +60,7 @@ class FinishedDelegate:
 
     session_id: SessionId
     sort_time: float
+    row_token: Optional[Hashable] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
