@@ -18,7 +18,7 @@ CHAT = "chat"
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     tick = itertools.count(1000)
-    monkeypatch.setattr(cp.time, "time", lambda: next(tick))
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=lambda: next(tick), monotonic=cp.time.monotonic))
     cp._LOADED.clear()
     yield tmp_path
     cp._LOADED.clear()
@@ -98,7 +98,7 @@ def test_realistic_commands_append_and_fold_to_the_same_ledger(store, monkeypatc
 
     monkeypatch.setenv("HERMES_HOME", str(store / "reference"))
     tick = itertools.count(1000)
-    monkeypatch.setattr(cp.time, "time", lambda: next(tick))
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=lambda: next(tick), monotonic=cp.time.monotonic))
     _seed(home, n=300)
     cp._LOADED.clear()
     _run(home, monkeypatch, full_fold=True)

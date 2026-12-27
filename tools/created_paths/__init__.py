@@ -1346,30 +1346,89 @@ def _deferred(reason: str) -> bool:
     return temporary_reason(reason) and not _work_product(reason)
 
 
+@dataclass(frozen=True)
+class _Coverage:
+    paths: set[str]
+    prefixes: dict[str, int]
+    ordered: list[str]
+    hidden: set[str]
+
+    @staticmethod
+    def covered(path: str, prefixes: dict[str, int]) -> bool:
+        own = path.rstrip("/")
+        slash = path.find("/")
+        while slash != -1:
+            prefix = path[:slash]
+            if prefixes.get(prefix, 0) > (prefix == own):
+                return True
+            slash = path.find("/", slash + 1)
+        return False
+
+    @classmethod
+    def build(cls, paths: set[str], previous: Optional[_Coverage]) -> _Coverage:
+        if previous is not None:
+            added = paths - previous.paths
+            removed = previous.paths - paths
+            if not (added or removed):
+                return previous
+            if len(added) + len(removed) < len(paths):
+                return previous.update(paths, added, removed)
+        prefixes = cls.count_prefixes(paths)
+        return cls(paths, prefixes, sorted(paths), {p for p in paths if cls.covered(p, prefixes)})
+
+    @staticmethod
+    def count_prefixes(paths: set[str]) -> dict[str, int]:
+        prefixes: dict[str, int] = {}
+        for path in paths:
+            prefix = path.rstrip("/")
+            prefixes[prefix] = prefixes.get(prefix, 0) + 1
+        return prefixes
+
+    def update(self, paths: set[str], added: set[str], removed: set[str]) -> _Coverage:
+        prefixes = self.prefixes.copy()
+        affected = added.copy()
+        changed = {p.rstrip("/") for p in removed | added}
+        for path in removed:
+            prefix = path.rstrip("/")
+            if prefixes[prefix] == 1:
+                del prefixes[prefix]
+            else:
+                prefixes[prefix] -= 1
+        for path in added:
+            prefix = path.rstrip("/")
+            prefixes[prefix] = prefixes.get(prefix, 0) + 1
+        for root in changed:
+            prefix = root + "/"
+            lo = bisect.bisect_left(self.ordered, prefix)
+            hi = bisect.bisect_left(self.ordered, root + "0", lo)
+            affected.update(self.ordered[lo:hi])
+        affected.difference_update(removed)
+        hidden = self.hidden - (affected | removed)
+        hidden.update(p for p in affected if self.covered(p, prefixes))
+        ordered = [p for p in self.ordered if p not in removed] if removed else self.ordered.copy()
+        ordered.extend(added)
+        ordered.sort()
+        return _Coverage(paths, prefixes, ordered, hidden)
+
+
+def _uncovered(entries: list[dict], previous: Optional[_Coverage] = None) -> tuple[list[dict], _Coverage]:
+    live = [e for e in entries if isinstance(e, dict) and e.get("exists", True)]
+    paths = {p for e in live if isinstance(p := e.get("path"), str)}
+    coverage = _Coverage.build(paths, previous)
+    return [e for e in live if not isinstance(p := e.get("path"), str) or p not in coverage.hidden], coverage
+
+
 def uncovered_entries(entries: list[dict]) -> list[dict]:
     """Existing entries not nested in another existing path, in input order."""
-    live = [e for e in entries if isinstance(e, dict) and e.get('exists', True)]
-    paths = tuple(p if isinstance(p := entry.get("path"), str) else None for entry in live)
+    live = [e for e in entries if isinstance(e, dict) and e.get("exists", True)]
+    paths = tuple(p if isinstance(p := e.get("path"), str) else None for e in live)
     return [live[i] for i in _uncovered_positions(paths)]
 
 
 @functools.lru_cache(maxsize=64)
 def _uncovered_positions(paths: tuple[Optional[str], ...]) -> tuple[int, ...]:
-    parents = {}
-    for path in paths:
-        if isinstance(path, str):
-            parents.setdefault(path.rstrip('/'), set()).add(path)
-
-    def covered(path):
-        if not isinstance(path, str):
-            return False
-        for slash in re.finditer('/', path):
-            matches = parents.get(path[:slash.start()])
-            if matches and (len(matches) > 1 or path not in matches):
-                return True
-        return False
-
-    return tuple(i for i, path in enumerate(paths) if not covered(path))
+    prefixes = _Coverage.count_prefixes({p for p in paths if p is not None})
+    return tuple(i for i, p in enumerate(paths) if p is None or not _Coverage.covered(p, prefixes))
 
 
 def _covered(e: dict, data: dict) -> bool:

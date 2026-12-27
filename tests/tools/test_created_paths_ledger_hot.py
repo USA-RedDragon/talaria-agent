@@ -17,7 +17,7 @@ GOAL = "Build and verify lane {n} of the very large multi-subagent job with a lo
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     tick = itertools.count(1000)
-    monkeypatch.setattr(cp.time, "time", lambda: next(tick))
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=lambda: next(tick), monotonic=time.monotonic))
     monkeypatch.setattr(cp, "_running_subagents", set)
     cp._LOADED.clear()
     cp._FOLDS.clear()
@@ -135,7 +135,7 @@ def test_journalled_ledger_matches_a_full_fold_after_a_crash(store, monkeypatch)
     real = cp._ledger
     monkeypatch.setattr(cp, "_ledger", lambda key: dataclasses.replace(real(key), stamp=None))
     tick = itertools.count(1000)
-    monkeypatch.setattr(cp.time, "time", lambda: next(tick))
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=lambda: next(tick), monotonic=time.monotonic))
     _mixed(home)
     monkeypatch.setattr(cp, "_ledger", real)
     cp._LOADED.clear()

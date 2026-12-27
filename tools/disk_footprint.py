@@ -223,6 +223,7 @@ class _Lanes:
     entries: tuple
     members: dict
     sums: dict
+    coverage: cp._Coverage
 
     def lane(self, me: str) -> list[dict]:
         return [self.entries[i] for i in self.members.get(me, ())]
@@ -235,17 +236,36 @@ _SUMMARY: dict[str, _Lanes] = {}
 _BUILDS: dict[str, threading.Thread] = {}
 
 
-def _build(data: dict, cache: Optional[dict], at: float) -> _Lanes:
+def _build(data: dict, cache: Optional[dict], at: float, hit: Optional[_Lanes]) -> _Lanes:
     chat = str(data.get("chat") or "")
-    entries = tuple(cp.uncovered_entries(data["entries"]))
+    uncovered, coverage = cp._uncovered(data["entries"], hit.coverage if hit is not None else None)
+    entries = tuple(uncovered)
     members: dict[str, list] = {}
-    sums: dict[str, int] = {}
+    chains: dict[str, list[str]] = {}
     for i, entry in enumerate(entries):
-        size = _size(entry, cache)
-        for owner in cp._chain(data, entry, chat):
+        creator = str(entry.get("by") or "")
+        chain = chains.get(creator)
+        if chain is None:
+            chain = chains[creator] = cp._chain(data, entry, chat)
+        for owner in chain:
             members.setdefault(owner, []).append(i)
-            sums[owner] = sums.get(owner, 0) + size
-    return _Lanes(data, cache, at, entries, members, sums)
+    return _Lanes(data, cache, at, entries, members, _totals(entries, members, cache), coverage)
+
+
+def _totals(entries: tuple, members: dict, cache: Optional[dict]) -> dict:
+    sizes = [_size(entry, cache) for entry in entries]
+    return {owner: sum(sizes[i] for i in indices) for owner, indices in members.items()}
+
+
+def _update_lanes(data: dict, cache: Optional[dict], at: float, hit: Optional[_Lanes]) -> _Lanes:
+    if hit is None or not (hit.data["entries"] is data["entries"] and hit.data.get("tree") is data.get("tree")
+                           and hit.data.get("chat") == data.get("chat")):
+        return _build(data, cache, at, hit)
+    sums = hit.sums
+    old, new = hit.cache or {}, cache or {}
+    if any(old.get(k) != new.get(k) for k in ("sizes", "gone")):
+        sums = _totals(hit.entries, hit.members, cache)
+    return _Lanes(data, cache, at, hit.entries, hit.members, sums, hit.coverage)
 
 
 def _due(hit: Optional[_Lanes], data: dict, cache: Optional[dict], now: float) -> bool:
@@ -256,12 +276,13 @@ def _due(hit: Optional[_Lanes], data: dict, cache: Optional[dict], now: float) -
 
 def _rebuild(key: str, data: dict, cache: Optional[dict], now: float) -> None:
     with _LOCK:
-        if key in _BUILDS or not _due(_SUMMARY.get(key), data, cache, now):
+        hit = _SUMMARY.get(key)
+        if key in _BUILDS or not _due(hit, data, cache, now):
             return
 
         def work() -> None:
             try:
-                built = _build(data, cache, now)
+                built = _update_lanes(data, cache, now, hit)
                 with _LOCK:
                     _SUMMARY[key] = built
             except Exception:
@@ -297,7 +318,7 @@ def _lanes_of(key: str, data: dict, cache: Optional[dict], now: float) -> Option
             hit = _SUMMARY.get(key)
         if hit is not None and hit.data is data and hit.cache is cache:
             return hit
-        built = _build(data, cache, now)
+        built = _update_lanes(data, cache, now, hit)
         with _LOCK:
             _SUMMARY[key] = built
         return built
