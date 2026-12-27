@@ -139,6 +139,24 @@ def test_summary_window_gives_each_shapes_mean_stages(monkeypatch, caplog):
     assert lines == [f"rpc stages (last 301s, switch {sys.getswitchinterval() * 1000:g}ms): session.list[picker,scope=stored,limit=200] n=2 run:20,cpu:10,rows:800"], lines
 
 
+def test_page_misses_are_exact_bounded_counts_per_shape(monkeypatch, caplog):
+    clock = _fresh(monkeypatch, 1000.0)
+    params = {'order': 'latest', 'cursor': 'private', 'limit': 500}
+    with caplog.at_level(logging.INFO, logger='gateway.rpc_latency'):
+        for reason in ['revision', 'revision', 'private', 'cursor']:
+            with rpc_latency.observe('session.transcript', params):
+                rpc_latency.note_page_hit(False, reason)
+        with rpc_latency.observe('session.transcript', params):
+            rpc_latency.note_page_hit(False, 'cursor')
+            rpc_latency.note_page_hit(True)
+        clock[0] += rpc_latency.SUMMARY_EVERY_S + 1
+        rpc_latency.record('session.list', 0.001)
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith('rpc stages'))
+    assert 'n=5 page_hit_pct:20' in line
+    assert 'miss_revision:2' in line and 'miss_cursor:1' in line and 'miss_other:1' in line
+    assert 'private' not in line
+
+
 def test_transcript_summary_separates_bounded_poll_shapes(monkeypatch, caplog):
     clock = _fresh(monkeypatch, 1000.0)
     with caplog.at_level(logging.INFO, logger="gateway.rpc_latency"):

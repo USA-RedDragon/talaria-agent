@@ -116,10 +116,24 @@ def note_count(name: str, count: int) -> None:
         stages[name] = int(stages.get(name, 0)) + int(count)
 
 
-def note_page_hit(hit: bool) -> None:
+_PAGE_MISSES = frozenset({
+    'cold', 'cursor', 'limit', 'projection', 'revision', 'policy', 'capacity', 'refit', 'unstable',
+    'untracked', 'visibility', 'audience', 'targeted', 'lineage', 'route', 'other',
+})
+
+
+def note_page_hit(hit: bool, reason: str = 'other') -> None:
+    """One final outcome per request, including a retried read or a generation miss rescued by a revision."""
     stages = _stages.get()
-    if stages is not None:
-        stages['page_hit_pct'] = 100 if hit else 0
+    if stages is None:
+        return
+    if 'page_hit_pct' in stages:
+        for key in tuple(stages):
+            if key.startswith('miss_'):
+                del stages[key]
+    stages['page_hit_pct'] = 100 if hit else 0
+    if not hit:
+        stages['miss_' + (reason if reason in _PAGE_MISSES else 'other')] = 1
 
 
 def _shown(value: float) -> int:
@@ -193,9 +207,13 @@ def _stage_summary(sums: dict[str, list]) -> str:
     """Each shape's mean stages: ``key n=N stage:mean,...`` (counts as is, times in ms)."""
     parts = []
     for key, (count, summed) in sorted(sums.items(), key=lambda item: -item[1][0]):
-        means = ",".join(f"{stage}:{_shown(total // count if isinstance(total, int) else total / count)}"
-                         for stage, total in summed.items())
-        parts.append(f"{key} n={count} {means}")
+        def shown(stage, total):
+            if stage.startswith('miss_'):
+                return total
+            return _shown(total // count if isinstance(total, int) else total / count)
+
+        values = ','.join(f'{stage}:{shown(stage, total)}' for stage, total in summed.items())
+        parts.append(f"{key} n={count} {values}")
     return "; ".join(parts)
 
 

@@ -93,7 +93,7 @@ def _revision(conn, query, params, triggers):
     return None
 
 
-def stored_picker_revision(holder, query):
+def stored_picker_revision(holder, query, *, omitted=(), boundary=None):
     """Revision of all possible ranked rows, continuation inputs, reset membership and batch marks.
 
     Use the same root and compression edges as the rank query, without LIMIT/OFFSET. The local reset
@@ -115,6 +115,13 @@ def stored_picker_revision(holder, query):
     selected, search_params = _chain_search_where('', '', search)
     seed = 'roots' if search else "roots WHERE end_reason = 'compression'"
     initial = 'SELECT s.id AS root_id FROM roots s ' + selected
+    mask, mask_params = '0', ()
+    if omitted:
+        mask = f"""CASE WHEN s.id IN (SELECT value FROM json_each(?))
+                     AND s.parent_session_id IS NULL AND s.chat_id = s.id AND l.value IS NULL
+                     AND s.end_reason IS NOT 'compression'
+                     AND (? IS NULL OR {_sql_session_last_active('s')} > ?) THEN 1 ELSE 0 END"""
+        mask_params = json.dumps(list(omitted)), boundary, boundary
     sql = f"""
         WITH RECURSIVE roots AS MATERIALIZED (
             SELECT s.id, s.end_reason FROM sessions s {_where_sql(where)}
@@ -136,8 +143,9 @@ def stored_picker_revision(holder, query):
         ), layout AS MATERIALIZED (
             SELECT key AS id, value FROM json_each(?)
         )
-        SELECT json_group_array(json_array(id, row_revision, message_revision, binding, pending, layout, policy, legacy, trash)) FROM (
-                SELECT s.id, r.compact_revision AS row_revision, m.revision AS message_revision,
+        SELECT json_group_array(CASE WHEN masked THEN json_array(id, source, policy, legacy, trash)
+            ELSE json_array(id, row_revision, message_revision, binding, pending, layout, policy, legacy, trash) END) FROM (
+                SELECT s.id, s.source, {mask} AS masked, r.compact_revision AS row_revision, m.revision AS message_revision,
                     CASE WHEN COALESCE(s.chat_id, '') = '' THEN
                         (SELECT value FROM state_meta WHERE key = ? || s.id) END AS binding,
                     EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.chat_id
@@ -154,7 +162,8 @@ def stored_picker_revision(holder, query):
     with holder._read_ctx() as conn:
         superseded, heads = _cached_local_lineage_index(holder, conn)
         layout = json.dumps(dict.fromkeys(superseded, False) | heads)
-        return _revision(conn, sql, (*params, *search_params, layout, BINDING_PREFIX, POLICY_PREFIX, LEGACY_PREFIX, TRASH_PREFIX),
+        return _revision(conn, sql, (*params, *search_params, layout, *mask_params, BINDING_PREFIX, POLICY_PREFIX,
+                                     LEGACY_PREFIX, TRASH_PREFIX),
                          (*_ROW_REVISION_TRIGGERS, *_LISTING_REVISION_TRIGGERS, *_MESSAGE_ROW_TRIGGERS,
                           *_LISTING_TRIGGERS, *LISTING_META_KEY_REVISION_TRIGGERS))
 

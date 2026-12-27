@@ -181,7 +181,7 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
     generation = store.sessions.read_generation()
     pane = _pane_view(_pane(authority, live, ref, subagent_id, scope, generation))
     for _ in range(3):
-        note_page_hit(False)
+        note_page_hit(False, 'route')
         result = _read_child_page(authority, store, generation, ref, binding, held, limit,
                                   inline_images, tool_details, cursor, scope, pane)
         observed = store.sessions.read_generation()
@@ -230,4 +230,6 @@ def _read_child_page(authority, store, generation, ref, binding, held, limit, in
         if (end := tail.get('cursor')) and end != cursor:
             cache.put(cache_id, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
                       {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})
+    else:
+        note_page_hit(False, 'untracked' if token is None else 'unstable')
     return result

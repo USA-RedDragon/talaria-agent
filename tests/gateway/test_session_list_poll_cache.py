@@ -449,6 +449,8 @@ def test_hub_picker_rechecks_mounted_chats_without_rebuilding(poll_store, monkey
 
 
 def test_stored_page_rechecks_cron_identity_after_unrelated_writes(poll_store, monkeypatch):
+    from gateway import rpc_latency
+
     owner, actor = poll_store
     sid = _chat(owner, actor, 'scheduled')
     holder = raw_holder(owner.persistence)
@@ -462,7 +464,11 @@ def test_stored_page_rechecks_cron_identity_after_unrelated_writes(poll_store, m
         assert _poll(owner, actor) == first
     monkeypatch.setattr(type(owner.persistence.sessions), 'cron_run_jobs', lambda self, ids: {sid: 'later-job'})
     holder._execute_write(lambda conn: conn.execute("UPDATE sessions SET title='noise' WHERE id='child'"))
-    assert _poll(owner, actor)['sessions'][0]['cron_job_id'] == 'later-job'
+    with rpc_latency.observe('session.list', {'scope': 'stored'}):
+        assert _poll(owner, actor)['sessions'][0]['cron_job_id'] == 'later-job'
+        assert {key: value for key, value in rpc_latency.current_stages().items() if key.startswith('miss_')} == {
+            'miss_revision': 1,
+        }
 
 
 def test_mounted_recheck_does_not_reuse_generation_after_a_commit(poll_store, monkeypatch):
@@ -479,6 +485,78 @@ def test_mounted_recheck_does_not_reuse_generation_after_a_commit(poll_store, mo
 
     monkeypatch.setattr(session_listing, '_page_visible', commit)
     assert _poll(owner, actor)['sessions'][0]['title'] == 'new'
+
+
+def test_stored_picker_ignores_a_busy_live_prefix_but_not_a_changed_cursor(poll_store, monkeypatch):
+    from gateway import rpc_latency
+    from persistence.conversation.messages import NewMessage
+
+    owner, actor = poll_store
+    db = owner.persistence
+    old = _chat(owner, actor, 'old')
+    fresh = _chat(owner, actor, 'fresh')
+    sid = create_local_session(owner, actor, {'request_id': 'busy', 'source': 'gui', 'model': 'fixture',
+                                              'toolsets': []}).session_id
+    db.messages.append_batch(sid, [NewMessage(role='assistant', content='first')])
+    before = _poll(owner, actor, limit=1)
+    assert [row['id'] for row in before['sessions']] == [fresh] and before['next_cursor']
+    expected_all = _poll(owner, actor, limit=20000)
+    db.messages.append_batch(sid, [NewMessage(role='assistant', content='second')])
+    assert _direct(owner, actor, limit=1) == before
+    with monkeypatch.context() as mp:
+        mp.setattr(session_listing, '_stored_page', lambda *a, **kw: pytest.fail('live update rebuilt stored page'))
+        for limit, expected in [(1, before), (20000, expected_all)]:
+            with rpc_latency.observe('session.list'):
+                assert _poll(owner, actor, limit=limit) == expected
+                assert rpc_latency.current_stages()['page_hit_pct'] == 100
+    with closing(sqlite3.connect(raw_holder(db).db_path)) as writer, writer:
+        writer.execute('UPDATE messages SET timestamp=1 WHERE session_id=?', (sid,))
+        writer.execute('UPDATE sessions SET last_activity_at=NULL, started_at=1 WHERE id=?', (sid,))
+    after = _poll(owner, actor, limit=1)
+    assert after == _direct(owner, actor, limit=1) and after['next_cursor'] != before['next_cursor']
+    assert [row['id'] for row in _poll(owner, actor, limit=1, cursor=after['next_cursor'])['sessions']] == [old]
+    db.sessions.end(sid, 'tui_close')
+    assert _poll(owner, actor, limit=20000) == _direct(owner, actor, limit=20000) != expected_all
+
+
+@pytest.mark.parametrize('mounted', [True, False])
+def test_picker_revalidates_compressed_owner_across_unrelated_writes(poll_store, monkeypatch, mounted):
+    from dataclasses import replace
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_holder import policy_key
+
+    owner, actor = poll_store
+    db = owner.persistence
+    _chat(owner, actor, 'older')
+    sid = create_local_session(owner, actor, {'request_id': 'owner', 'source': 'gui', 'model': 'fixture',
+                                              'toolsets': []}).session_id
+    assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='fixture')
+    try:
+        db.lineage.publish_compression_child(sid, CompressionChild(session_id='tip', source='gui'),
+            [NewMessage(role='assistant', content='rotated')], compression_lock_holder='fixture')
+    finally:
+        db.coordination.release_compression_lock(session_id=sid, holder='fixture')
+    db.sessions.end('tip', 'tui_close')
+    if not mounted:
+        owner.sessions.pop(sid)
+    peer = replace(actor, transport_id='peer')
+    owner._native_legacy_transports[peer.transport_id] = peer
+    expected = _poll(owner, actor, limit=1)
+    assert expected == _direct(owner, actor, limit=1)
+    assert expected['sessions'][0]['id'] == sid and expected['next_cursor']
+    seed_session(db, 'child', 'subagent', parent_session_id=sid, model_config={'_delegate_from': sid})
+    with monkeypatch.context() as mp:
+        mp.setattr(session_listing, '_stored_page', lambda *a, **kw: pytest.fail('rotated page rebuilt'))
+        assert _poll(owner, peer, limit=1) == expected
+    if mounted:
+        owner.sessions[sid].subscribers['viewer'] = actor
+    else:
+        with closing(sqlite3.connect(raw_holder(db).db_path)) as writer, writer:
+            writer.execute("UPDATE state_meta SET value=json_set(value, '$.principal_id', 'other') WHERE key=?",
+                           (policy_key(sid),))
+    after = _poll(owner, peer, limit=1)
+    assert after == _direct(owner, peer, limit=1) and after != expected
 
 
 def test_picker_reconnect_rechecks_native_transport_before_reuse(poll_store, monkeypatch):

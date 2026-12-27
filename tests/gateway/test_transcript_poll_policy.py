@@ -127,6 +127,80 @@ async def test_authorized_callers_do_not_share_rendered_pages(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_large_unicode_history_walk_stays_inside_the_cache_budget(tmp_path, monkeypatch):
+    from gateway import session_stored_reads
+    from gateway.session_poll_cache import transcript_cache_for
+    from persistence.conversation.messages import NewMessage
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    cache = transcript_cache_for(client.authority)
+    cache.BYTES = 1024 * 1024
+    try:
+        await rpc(client, 'session.resume')
+        db = store.persistence
+        db.messages.append_batch('chat0000', [NewMessage(role='assistant', content=str(i) + '🙂' + 'x' * 1800,
+            reasoning='display ' * 30 if i % 2 else None) for i in range(400)])
+        options = {'order': 'latest', 'limit': 100}
+        expected = []
+        for _ in range(4):
+            page = await rpc(client, 'session.transcript', **options)
+            expected.append((options, page))
+            options = {**options, 'cursor': page['next_cursor']}
+        assert cache.size <= cache.BYTES
+        with monkeypatch.context() as mp:
+            mp.setattr(session_stored_reads, 'read_page', lambda *a, **kw: pytest.fail('wide page reloaded'))
+            for params, page in expected:
+                assert await rpc(client, 'session.transcript', **params) == page
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_repeated_hub_walk_reuses_all_41_pages_after_reconnect(tmp_path, monkeypatch):
+    from gateway import rpc_latency, session_stored_reads
+    from gateway.session_controls import AuthorityConnection
+    from persistence.conversation.messages import NewMessage
+
+    store, owner = await _native(tmp_path, monkeypatch, 2)
+    peer = AuthorityConnection(owner.authority, object(), {'provider': 'local', 'user_id': 'native',
+                               'profile_id': str(tmp_path), 'instance_id': 'owner'})
+
+    async def walk(client):
+        pages = []
+        options = {'order': 'latest', 'limit': 3}
+        for _ in range(41):
+            page = await rpc(client, 'session.transcript', **options)
+            pages.append(page)
+            if not page['next_cursor']:
+                break
+            options['cursor'] = page['next_cursor']
+        return pages
+
+    try:
+        await rpc(owner, 'session.resume')
+        db = store.persistence
+        db.messages.append_batch('chat0000', [NewMessage(role='assistant', content=f'row {i}',
+            display_kind='hidden' if i == 15 else None) for i in range(121)])
+        expected = await walk(owner)
+        assert len(expected) == 41 and not expected[-1]['next_cursor']
+        assert sum(len(p['rows']) for p in expected) == 122
+        append_message(db, 'chat0001', 'assistant', 'unrelated')
+        with monkeypatch.context() as mp:
+            mp.setattr(session_stored_reads, 'read_page', lambda *a, **kw: pytest.fail('walk reloaded'))
+            assert await walk(peer) == expected
+        append_message(db, 'chat0000', 'assistant', 'new')
+        with rpc_latency.observe('session.transcript'):
+            first = await rpc(owner, 'session.transcript', order='latest', limit=3)
+            assert first['rows'][-1]['text'] == 'new'
+            assert rpc_latency.current_stages()['miss_revision'] == 1
+    finally:
+        await peer.close()
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_read_marker_reuses_sensitive_pages_but_reprojects_on_reconnect(tmp_path, monkeypatch):
     from gateway import rpc_latency, session_stored_reads
     from gateway.session_controls import AuthorityConnection

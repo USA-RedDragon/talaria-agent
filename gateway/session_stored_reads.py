@@ -571,7 +571,7 @@ async def transcript(connection, ref, params):
     limit, order, inline_images, subagent_id, cursor, tool_details = _transcript_params(params)
     binding = (ref.session_id, subagent_id, order)
     held = None if cursor is None else _decode_cursor(cursor, binding)
-    note_page_hit(False)
+    note_page_hit(False, 'route')
     if subagent_id is not None:
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
@@ -627,6 +627,8 @@ async def transcript(connection, ref, params):
             if (end := tail.get('cursor')) and end != cursor:
                 remember(key=('transcript', binding, end, limit, inline_images, tool_details),
                          result={'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})
+        elif kept_policy is not None:
+            note_page_hit(False, 'untracked' if token is None else 'unstable')
         return result
     return await asyncio.to_thread(read)
 

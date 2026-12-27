@@ -3,8 +3,11 @@ import json
 import sys
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
+
+from gateway.rpc_latency import note_page_hit
 
 
 _snapshot = threading.local()
@@ -61,8 +64,25 @@ def uses_live_redaction(row):
     return isinstance(row, dict) and ('reasoning' in row or 'reasoning_content' in row or 'codex_message_items' in row)
 
 
+def _pack(text):
+    if 256 * 1024 <= sys.getsizeof(text) <= 8 * 1024 * 1024:
+        return zlib.compress(text.encode('utf-8', 'surrogatepass'), 1)
+    return text
+
+
+def _unpack(value):
+    if isinstance(value, bytes):
+        return zlib.decompress(value).decode('utf-8', 'surrogatepass')
+    return value
+
+
 def _decode_page(page):
     encoded, clean, _, projection = page
+    if isinstance(encoded, bytes):
+        from tui_gateway.frame_encode import CleanText
+        encoded = _unpack(encoded)
+        if clean is not None:
+            clean = CleanText(encoded)
     result = _decode(encoded, clean)
     if projection is None:
         return result
@@ -70,18 +90,29 @@ def _decode_page(page):
     from gateway.session_stored_reads import PAGE_BYTES, _size
 
     home, inputs = projection
-    indexes, messages = zip(*json.loads(inputs))
+    indexes, messages = zip(*json.loads(_unpack(inputs)))
     projected = project_history_commentary(messages, home=home)
     for index, row in zip(indexes, projected, strict=True):
         result['rows'][index] = {**row, 'row_kind': 'message'}
     return result if _size(result['rows']) <= PAGE_BYTES else None
 
 
+def _page_difference(pages, key):
+    if not isinstance(key, tuple) or len(key) != 6:
+        return 'other'
+    for held in reversed(pages):
+        if held[:2] == key[:2] and held[3:] == key[3:]:
+            return 'cursor'
+        if held[:3] == key[:3] and held[4:] == key[4:]:
+            return 'limit'
+    return 'projection'
+
+
 class TranscriptCache:
     """Transcript pages and normalized rotated lineages, scoped to a caller and their read policy."""
 
     SESSIONS = 512
-    PAGES = 16
+    PAGES = 48
     BYTES = 64 * 1024 * 1024
     LINEAGE_BYTES = 24 * 1024 * 1024
     LINEAGE_ROWS = 4000
@@ -120,30 +151,42 @@ class TranscriptCache:
     def get(self, session_id, key, policy, generation, token_of):
         with self.lock:
             entry = self.sessions.get(session_id)
-            if entry is None or entry['policy'] != policy or key not in entry['pages']:
+            if entry is None:
+                note_page_hit(False, 'cold')
+                return None
+            if entry['policy'] != policy:
+                note_page_hit(False, 'policy')
+                return None
+            if key not in entry['pages']:
+                note_page_hit(False, _page_difference(entry['pages'], key))
                 return None
             if entry['generation'] == generation:
                 self.sessions.move_to_end(session_id)
                 page = entry['pages'][key]
             else:
                 page = None
-        if page is not None:
-            return _decode_page(page)
-        current = token_of(entry['lineage'])
-        with self.lock:
-            if self.sessions.get(session_id) is not entry or key not in entry['pages']:
-                return None
-            if current is None or current != entry['token']:
-                self._drop(session_id)
-                return None
-            entry['generation'] = generation
-            self.sessions.move_to_end(session_id)
-            page = entry['pages'][key]
-        return _decode_page(page)
+        if page is None:
+            current = token_of(entry['lineage'])
+            with self.lock:
+                if self.sessions.get(session_id) is not entry or key not in entry['pages']:
+                    note_page_hit(False, 'unstable')
+                    return None
+                if current is None or current != entry['token']:
+                    self._drop(session_id)
+                    note_page_hit(False, 'untracked' if current is None else 'revision')
+                    return None
+                entry['generation'] = generation
+                self.sessions.move_to_end(session_id)
+                page = entry['pages'][key]
+        result = _decode_page(page)
+        if result is None:
+            note_page_hit(False, 'refit')
+        return result
 
     def put(self, session_id, key, policy, generation, lineage, token, result, *, tail=None):
         projection = None
         if tail and tail.get('refit'):
+            note_page_hit(False, 'refit')
             return
         if tail and tail.get('projection'):
             home, inputs = tail['projection']
@@ -151,8 +194,13 @@ class TranscriptCache:
             for index, _ in inputs:
                 rows[index] = None
             result = {**result, 'rows': rows}
-            projection = home, json.dumps(inputs, ensure_ascii=False)
+            projection = home, _pack(json.dumps(inputs, ensure_ascii=False))
         encoded, clean, size = _encode(result, projection is None)
+        if clean is None or clean is encoded:
+            encoded = _pack(encoded)
+            if clean is not None:
+                clean = encoded
+            size = sys.getsizeof(encoded)
         if projection is not None:
             size += sys.getsizeof(projection[1])
         with self.lock:
@@ -172,6 +220,8 @@ class TranscriptCache:
             self.sessions.move_to_end(session_id)
             while self.sessions and (len(self.sessions) > self.SESSIONS or self.size > self.BYTES):
                 self._drop(next(iter(self.sessions)))
+            if session_id not in self.sessions:
+                note_page_hit(False, 'capacity')
 
 
 def transcript_cache_for(authority):

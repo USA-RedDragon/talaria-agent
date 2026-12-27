@@ -203,7 +203,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     store = authority_persistence(authority)
     own_profile = _own_profile(store)
     route_scope = _route_scope(authority)
-    note_page_hit(False)
+    note_page_hit(False, 'cold')
     cache = _page_cache(authority)
 
     def read(key=None):
@@ -211,7 +211,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
         live = authority.sessions.copy() if key is not None else None
         if key is not None:
             cached = cache.get(key, generation, live)
-            if cached is not None and _page_visible(authority, actor, cached):
+            if cached is not None and not cached.recheck and _page_visible(authority, actor, cached):
                 if not cached.mounted or store.sessions.read_generation() == generation:
                     return cached.result()
         revision = None
@@ -220,25 +220,44 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
                                             and (workspace is None or len(workspace) <= 4096)) else None
             reads = _CachedReads(store, _read_cache(authority), incarnation, live, route_scope)
             if key is not None:
-                token = reads.ranking_revision(_listing_query(include_hidden, workspace, query, drops))
-                revision = (incarnation, token) if token is not None else None
+                listing = _listing_query(include_hidden, workspace, query, drops)
+                mask = cache.mask(key)
+                revision = reads.page_revision(listing, mask)
                 if revision is not None and (cached := cache.get(key, generation, live, revision)) is not None:
-                    if cached.jobs_match(store) and _page_visible(authority, actor, cached) and check():
+                    if not cached.jobs_match(store):
+                        note_page_hit(False, 'revision')
+                    elif not _page_visible(authority, actor, cached):
+                        note_page_hit(False, 'visibility')
+                    elif not check():
+                        note_page_hit(False, 'unstable')
+                    else:
                         cached.generation = generation
                         return cached.result()
             page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                                 workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
                                 audience=audience, session_ids=session_ids, rule=rule, drops=drops, own_profile=own_profile)
+            if key is not None and reads.page_safe and reads.mask != mask:
+                revision = reads.page_revision(listing, reads.mask)
             if not check():
+                note_page_hit(False, 'unstable')
                 return page
             reads.keep()
-        if (revision is not None and reads.page_safe and not (authority.retiring or authority.retired)
-                and not reads.examined.intersection(authority.sessions.copy()) and _native_reader(authority, actor)):
-            cache.put(key, generation, revision, reads.examined, reads.mounted, page)
+        if key is None:
+            return page
+        if revision is None:
+            note_page_hit(False, 'untracked')
+        elif not reads.page_safe:
+            note_page_hit(False, 'lineage')
+        elif (authority.retiring or authority.retired or reads.examined.intersection(authority.sessions.copy())
+              or not _native_reader(authority, actor)):
+            note_page_hit(False, 'visibility')
+        else:
+            cache.put(key, generation, revision, reads, page)
         return page
 
     if (audience is not None or session_ids is not None or type(include_hidden) is not bool
             or workspace is not None and len(workspace) > 4096):
+        note_page_hit(False, 'audience' if audience is not None else 'targeted' if session_ids is not None else 'other')
         return read()
     reader = (actor.profile_id, actor.subject, actor.capabilities)
     key = ('stored', reader, rule, binding, limit, picker, offset, own_profile, route_scope)
@@ -247,6 +266,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
 
 
 def _page_visible(authority, actor, cached):
+    if any(_stored_closed(authority, actor, sid) is not offered for sid, offered in cached.recheck.items()):
+        return False
     owners = {sid: authority.sessions.get(sid) for sid in cached.mounted}
     if cached.mounted:
         facts = _live_facts(authority, authority_persistence(authority), cached.mounted)
@@ -300,6 +321,13 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
         offset = None
     if hint_key is not None:
         _walk_hints(authority).put(hint_key, walk['consumed'] + _WALK_SLACK)
+        if store.page_safe and store.omitted and picker and query is None and workspace is None:
+            if len(sessions) < limit:
+                store.mask = tuple(store.omitted), None
+            else:
+                edge = sources[-1][2]
+                if edge.lineage_root_id is None and edge.session.end_reason != 'compression' and edge.last_active is not None:
+                    store.mask = tuple(store.omitted), edge.last_active
     fill_started, fill_cpu = time.perf_counter(), time.thread_time()
     note_stage('scan', fill_started - scan_started)
     if picker and sessions:
@@ -420,8 +448,6 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
     root_id = getattr(entry, 'lineage_root_id', None)
     simple_legacy = (local and root_id is None and row.end_reason != 'compression'
                      and not row.chat_id and row.source != 'cron')
-    if not simple_legacy:
-        store.page_safe = False
     if root_id is None and row.end_reason != 'compression':
         # Its own tip (``lineage.tip`` follows only compression-ended parents), and not a projected root: the row
         # as the listing (or the lookup) read it is what reading it again by id would answer.
@@ -430,8 +456,10 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
         sid = store.lineage.tip(row.session_id)
         tip = store.sessions.get(sid, compact=True)
         if tip is None:
+            store.page_safe = False
             return None
     if not local:
+        store.page_safe = False
         # A messaging conversation, under its lineage root (the cold mount; the listing
         # projects a compressed lineage onto its tip): this profile's rows the mount opens.
         root = root_id or row.session_id
@@ -440,7 +468,19 @@ def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge
             seen.add(root)
             return _picker_row(root, row, tip, root), (root, sid, entry)
         return None
+    live = authority.sessions.get(tip.chat_id) if tip.chat_id else None
     closed = _closed_local_session(authority, actor, row, tip, live_facts)
+    if store.page_safe and not simple_legacy:
+        owner = tip.chat_id
+        if (not owner or sid != row.session_id or tip.end_reason == 'compression'
+                or owner != row.chat_id or store.initial_live.get(owner) is not live
+                or authority.sessions.get(owner) is not live):
+            store.page_safe = False
+        elif live is not None:
+            store.mounted[owner] = closed is not None
+        else:
+            store.examined.add(owner)
+            store.recheck[owner] = closed is not None
     if closed is not None:
         if closed['id'] in seen:
             return None
@@ -482,8 +522,10 @@ def _walk_hints(authority):
 class _Page:
     generation: object
     revision: tuple
+    mask: tuple
     examined: frozenset
     mounted: dict
+    recheck: dict
     cron: dict
     encoded: str
     clean: str
@@ -513,21 +555,32 @@ class _PageCache:
         self._held = collections.OrderedDict()
         self._size = 0
 
+    def mask(self, key):
+        page = self._held.get(key)
+        return page.mask if page is not None else ()
+
     def get(self, key, generation, live, revision=None):
         page = self._held.get(key)
-        if page is None or page.examined.intersection(live):
+        if page is None:
+            return None
+        if page.examined.intersection(live):
+            note_page_hit(False, 'visibility')
             return None
         if revision is None and page.generation != generation:
             return None
         if revision is not None and page.revision != revision:
+            note_page_hit(False, 'revision')
             return None
         self._held.move_to_end(key)
         return page
 
-    def put(self, key, generation, revision, examined, mounted, page):
+    def put(self, key, generation, revision, reads, page):
         from gateway.session_poll_cache import _encode
         encoded, clean, size = _encode(page, True)
-        examined = frozenset(examined)
+        examined, mounted = frozenset(reads.examined), reads.mounted
+        size += sys.getsizeof(reads.recheck) + sys.getsizeof(reads.mask)
+        if reads.mask:
+            size += sys.getsizeof(reads.mask[0])
         size += sys.getsizeof(examined) + sum(sys.getsizeof(sid) for sid in examined)
         size += sys.getsizeof(mounted) + sum(sys.getsizeof(sid) for sid in mounted)
         cron = {row['session_id']: row.get('cron_job_id') for row in page['sessions']
@@ -535,11 +588,13 @@ class _PageCache:
         size += sys.getsizeof(cron) + sum(sys.getsizeof(sid) + sys.getsizeof(job) for sid, job in cron.items())
         if old := self._held.pop(key, None):
             self._size -= old.size
-        self._held[key] = _Page(generation, revision, examined, mounted, cron, encoded, clean, size)
+        self._held[key] = _Page(generation, revision, reads.mask, examined, mounted, reads.recheck, cron, encoded, clean, size)
         self._size += size
         while len(self._held) > 128 or self._size > 16 * 1024 * 1024:
             _, old = self._held.popitem(last=False)
             self._size -= old.size
+        if key not in self._held:
+            note_page_hit(False, 'capacity')
 
 
 def _page_cache(authority):
@@ -595,6 +650,9 @@ class _CachedReads:
         self.route_scope = route_scope
         self.examined = set()
         self.mounted = {}
+        self.recheck = {}
+        self.omitted = []
+        self.mask = ()
         self.page_safe = live is not None
         self.sessions = _CachedRepo(self, store.sessions, ('list_sessions', 'picker_session_facts'))
         self.bindings = _CachedRepo(self, store.bindings, ('listing_marks',))
@@ -602,6 +660,16 @@ class _CachedReads:
     def __getattr__(self, name):
         return getattr(self._store, name)
 
+
+    def page_revision(self, query, mask):
+        if self._incarnation is None:
+            return None
+        if mask:
+            omitted, boundary = mask
+            token = self._store.sessions.stored_picker_revision(query, omitted=omitted, boundary=boundary)
+        else:
+            token = self.ranking_revision(query)
+        return (self._incarnation, token) if token is not None else None
 
     def ranking_revision(self, query):
         if self._rank is None:
@@ -796,6 +864,8 @@ def _judged_closed(authority, actor, store, row, judge, live_facts):
             return _SLOW
         offered = _closed_local_session(authority, actor, row, row, live_facts) is not None
         store.mounted[sid] = offered
+        if not offered and row.source in _LOCAL_SOURCES:
+            store.omitted.append(sid)
         return offered
     if store.page_safe:
         store.examined.add(sid)

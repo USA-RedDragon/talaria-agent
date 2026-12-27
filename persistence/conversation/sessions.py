@@ -1396,8 +1396,11 @@ class SessionRepository(Protocol):
         """The picker's facts in one read: the ``roots`` of ``root_ids``, the picker columns of ``segment_ids`` and the last reply of each of ``reply_ids``."""
         ...
 
-    def stored_picker_revision(self, query: SessionQuery) -> Optional[Hashable]:
-        """Revision of stored picker ranking and listing marks for this query, read in the page snapshot."""
+    def stored_picker_revision(self, query: SessionQuery, *, omitted: Sequence[SessionId] = (),
+                               boundary: Optional[float] = None) -> Optional[Hashable]:
+        """Revision of stored picker ranking and listing marks in the page snapshot. For first-page validation
+        only, omit details of mounted roots the caller rechecks as invisible while they still rank strictly
+        above the page boundary (None for an underfull page). Never use this weaker proof for raw reads."""
         ...
 
     def picker_facts_revision(self, session_ids: Sequence[SessionId], *, resolve: bool = False) -> Optional[Hashable]:

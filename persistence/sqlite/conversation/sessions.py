@@ -959,11 +959,12 @@ class SQLiteSessionRepository:
                       for sid, row in segments.items()},
             last_replies={SessionId(sid): reply for sid, reply in replies.items()})
 
-    def stored_picker_revision(self, query: SessionQuery) -> Optional[Hashable]:
+    def stored_picker_revision(self, query: SessionQuery, *, omitted: Sequence[SessionId] = (),
+                               boundary: Optional[float] = None) -> Optional[Hashable]:
         from ._store.session_list import stored_picker_revision
         holder = self._store.holder()
         with refusals(holder):
-            return stored_picker_revision(holder, query)
+            return stored_picker_revision(holder, query, omitted=omitted, boundary=boundary)
 
     def picker_facts_revision(self, session_ids: Sequence[SessionId], *, resolve: bool = False) -> Optional[Hashable]:
         from ._store.session_list import picker_facts_revision
