@@ -130,3 +130,52 @@ def create_stream(agent, client, kwargs):
     resource = Responses(client)
     resource._post = post
     return resource.create(**request)
+
+
+def _retained_size(value):
+    from sys import getsizeof
+
+    size = getsizeof(value)
+    if type(value) is dict:
+        size += sum(getsizeof(k) + _retained_size(v) for k, v in value.items())
+    elif type(value) is list:
+        size += sum(map(_retained_size, value))
+    return size
+
+
+def estimate_messages(cache, messages, *, charge_stale_thinking):
+    """Reuse cumulative estimates only through the first differing wire row."""
+    from agent.image_token_cost import current_image_token_cost
+    from agent.model_metadata import (
+        _estimate_message_tokens_cached,
+        _strip_stale_thinking_for_estimate,
+    )
+
+    if not charge_stale_thinking:
+        messages = _strip_stale_thinking_for_estimate(messages)
+    cost = current_image_token_cost()
+    price, previous = cache.get("estimate", (None, ()))
+    count = total = size = 0
+    if price == cost:
+        for (saved, tokens, retained), row in zip(previous, messages):
+            if not matches(saved, row):
+                break
+            count += 1
+            total, size = tokens, retained
+    entries = list(previous[:count])
+    for row in messages[count:]:
+        if len(entries) >= _MAX_ITEMS:
+            break
+        try:
+            saved = snapshot(row)
+            size += _retained_size(saved)
+        except (TypeError, RecursionError):
+            break
+        if size > _MAX_BYTES:
+            break
+        total += _estimate_message_tokens_cached(saved, cost)
+        entries.append((saved, total, size))
+    cache["estimate"] = cost, entries
+    return total + sum(
+        _estimate_message_tokens_cached(row, cost) for row in messages[len(entries) :]
+    )

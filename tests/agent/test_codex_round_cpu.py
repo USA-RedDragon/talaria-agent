@@ -401,4 +401,48 @@ def test_sdk_overrides_and_limits(replay, monkeypatch):
             stream.response.read()
         run_codex_stream(agent, packet, client)
         assert bodies[-1] == bodies[-2]
-    assert not agent._codex_round_cache
+    assert not agent._codex_round_cache.keys() & {"input", "tools"}
+
+
+def test_estimate_reuses_only_matching_prefix(replay, monkeypatch):
+    from agent import image_token_cost, model_metadata
+
+    agent, _, _ = replay
+    rows = history()[:31]
+    rows[0]["content"] = [
+        {"type": "text", "text": "pixels"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+    ]
+    original = model_metadata._estimate_message_tokens_cached
+    visits = []
+
+    def count(msg, price):
+        visits.append(msg)
+        return original(msg, price)
+
+    monkeypatch.setattr(model_metadata, "_estimate_message_tokens_cached", count)
+    cache = agent._codex_round_cache
+
+    def compare():
+        agent._codex_round_cache = None
+        expected = request(agent, rows)
+        agent._codex_round_cache = cache
+        visits.clear()
+        assert request(agent, rows) == expected
+        return expected[1]
+
+    before = compare()
+    rows.extend(tool_round(41))
+    assert compare() > before
+    assert len(visits) == 2
+    rows[-1]["content"] += " more text" * 200
+    prior = compare()
+    assert len(visits) == 1
+    monkeypatch.setattr(image_token_cost, "current_image_token_cost", lambda: 4060)
+    assert compare() > prior
+    rows[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"file": "z" * 800})
+    compare()
+    rows[:] = rows[:1] + rows[-10:]
+    assert compare() < before
+    assert compare() < before
+    assert not visits

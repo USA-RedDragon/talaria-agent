@@ -258,7 +258,14 @@ def assemble_api_request(
     # Charge stale thinking only when the active route replays it.
     from agent.turn_context import _agent_stale_thinking_on_wire
 
-    if _agent_stale_thinking_on_wire(agent):
+    cache = getattr(agent, "_codex_round_cache", None)
+    charge_stale = _agent_stale_thinking_on_wire(agent)
+    if (type(cache) is dict and agent.api_mode == "codex_responses" and agent.provider == "openai-codex"
+            and len(api_messages) >= 8):
+        from agent.codex_round import estimate_messages
+
+        approx_tokens = estimate_messages(cache, api_messages, charge_stale_thinking=charge_stale)
+    elif charge_stale:
         if getattr(agent, "api_mode", "") == "anthropic_messages":
             from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
 
