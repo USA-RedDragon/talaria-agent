@@ -7,7 +7,8 @@ import sqlite3
 from typing import Any
 from persistence.sqlite.conversation._store.compression import get_compression_chain
 from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch
-from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders, _sql_session_last_active
+from persistence.sqlite.conversation._store.session_rows import PickerRows
+from persistence.sqlite.conversation._store.sql_common import _id_chunks, _in_one_read, _placeholders, _sql_session_last_active
 
 
 # Keep the full route and origin for legacy checks, including on a projected compression root.
@@ -20,18 +21,55 @@ def picker_rows(conn, query, params, columns):
     sqlite3_step: a competing Python thread can turn 1,500 steps into seconds. Only pack the picker projection,
     not model configs or prompts. Column names and the inner SELECT are store constants, never request values.
     """
+    return [dict(zip(columns, row, strict=True)) for row in _picker_arrays(conn, query, params, columns)]
+
+
+def _picker_arrays(conn, query, params, columns):
     # Older SQLite JSON renders REALs with only 15 significant digits, losing microseconds at epoch scale.
     values = ", ".join(
         f"CASE WHEN typeof({name}) = 'real' THEN json(printf('%!0.26g', {name})) ELSE {name} END"
         if name in ("started_at", "last_active") else name for name in columns)
     try:
         packed = conn.execute(f"SELECT json_group_array(json_array({values})) FROM ({query})", params).fetchone()[0]
-        return [dict(zip(columns, row, strict=True)) for row in json.loads(packed)]
+        return json.loads(packed)
     except sqlite3.OperationalError as exc:
         if "JSON cannot hold BLOB values" not in str(exc):
             raise
         # Legacy BLOB cells cannot be JSON encoded. Preserve the driver's original types on these pages.
-        return [{name: row[name] for name in columns} for row in conn.execute(query, params)]
+        return [tuple(row[name] for name in columns) for row in conn.execute(query, params)]
+
+
+def picker_page(holder, prefix, source, suffix, params):
+    """Read membership, order and message-derived activity fresh; hydrate only changed session rows."""
+    columns = ', '.join(f's.{name}' for name in PICKER_COLUMNS)
+    activity = f"{_sql_session_last_active('s')} AS last_active"
+    full_query = f'{prefix} SELECT {columns}, {activity} {source} {suffix}'
+    cache = PickerRows.for_holder(holder)
+
+    def full_page(conn):
+        return picker_rows(conn, full_query, params, (*PICKER_COLUMNS, 'last_active'))
+
+    if cache is None:
+        return holder._read_retrying_ioerr(full_page)
+
+    def read(conn):
+        page = _picker_arrays(conn,
+            f'{prefix} SELECT s.id, COALESCE(r.compact_revision, 0) AS revision, {activity} {source} '
+            f'LEFT JOIN session_row_revisions r ON r.session_id = s.id {suffix}',
+            params, ('id', 'revision', 'last_active'))
+        if any(not isinstance(sid, str) for sid, _, _ in page):
+            return full_page(conn)
+        rows = cache.hits(page)
+        misses = {sid: revision for sid, revision, _ in page if sid not in rows}
+        for chunk in _id_chunks(misses):
+            sql = f'SELECT {columns} FROM sessions s WHERE s.id IN ({_placeholders(chunk)})'
+            for row in picker_rows(conn, sql, chunk, PICKER_COLUMNS):
+                sid = row['id']
+                cache.put(sid, misses[sid], row)
+                rows[sid] = row
+        return [rows[sid] | {'last_active': last_active} for sid, _, last_active in page]
+
+    return _in_one_read(holder, read)
 
 
 def _picker_tips(db, ids):

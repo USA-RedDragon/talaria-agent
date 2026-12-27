@@ -8,15 +8,18 @@ from persistence.sqlite._schema_ddl import SESSION_ROW_OBJECTS
 
 
 class SessionRows:
+    _holder_key = '_session_rows'
+    _max_rows = 512
+
     @classmethod
     def for_holder(cls, holder):
-        if '_session_rows' not in holder.__dict__:
+        if cls._holder_key not in holder.__dict__:
             supported = not holder.read_only or SESSION_ROW_OBJECTS.issubset(
                 row[0] for row in holder._read_all(
                     "SELECT name FROM sqlite_master WHERE (type='table' AND name='session_row_revisions') "
                     "OR (type='trigger' AND name GLOB 'session_row_revision_*')"))
-            holder.__dict__.setdefault('_session_rows', cls() if supported else None)
-        return holder.__dict__['_session_rows']
+            holder.__dict__.setdefault(cls._holder_key, cls() if supported else None)
+        return holder.__dict__[cls._holder_key]
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -40,5 +43,20 @@ class SessionRows:
                 self._size -= old[2]
             self._rows[key] = revision, row.copy(), size
             self._size += size
-            while len(self._rows) > 512 or self._size > 8 * 1024 * 1024:
+            while len(self._rows) > self._max_rows or self._size > 8 * 1024 * 1024:
                 self._size -= self._rows.popitem(last=False)[1][2]
+
+
+class PickerRows(SessionRows):
+    _holder_key = '_picker_rows'
+    _max_rows = 8192
+
+    def hits(self, page):
+        found = {}
+        with self._lock:
+            for sid, revision, _ in page:
+                entry = self._rows.get(sid)
+                if entry is not None and entry[0] == revision:
+                    self._rows.move_to_end(sid)
+                    found[sid] = entry[1]
+        return found

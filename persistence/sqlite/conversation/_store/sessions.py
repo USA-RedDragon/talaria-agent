@@ -1507,18 +1507,14 @@ def list_sessions_rich(
         # earlier segments leave the page in SQL, before LIMIT/OFFSET, not after it.
         heads = exclude_superseded_segments(holder, where_clauses, params)
     where_sql = _where_sql(where_clauses)
-    # Shared projection head of the three list queries (whitespace is part of the SQL text).
-    preview_col = _sql_preview_raw() if with_preview else "'' AS _preview_raw"
-    if pack:
-        from persistence.sqlite.conversation._store.session_list import PICKER_COLUMNS, picker_rows
-        columns = ", ".join(f"s.{name}" for name in PICKER_COLUMNS)
-    else:
+    if not pack:
         columns = _compact_session_cols(holder.db_path.parent) if compact_rows else 's.*'
-    select_head = (
-        f"SELECT {columns}"
-        + ("" if compact_rows else ", COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved")
-        + f",\n                    {preview_col},\n                    "
-    )
+        preview_col = _sql_preview_raw() if with_preview else "'' AS _preview_raw"
+        select_head = (
+            f"SELECT {columns}"
+            + ("" if compact_rows else ", COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved")
+            + f",\n                    {preview_col},\n                    "
+        )
     prompt_join = (
         "" if compact_rows else "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash"
     )
@@ -1547,7 +1543,7 @@ def list_sessions_rich(
         seed_where = where_sql if (id_needle or search_needle) else _where_sql(where_clauses + [
             "EXISTS (SELECT 1 FROM sessions _seed_c WHERE _seed_c.parent_session_id = s.id)"])
         outer_where, id_params = _chain_search_where(where_sql, id_needle, search_needle)
-        query = f"""
+        prefix = f"""
                 WITH RECURSIVE chain(root_id, cur_id) AS (
                     SELECT s.id, s.id FROM sessions s {seed_where}
                     UNION ALL
@@ -1578,29 +1574,23 @@ def list_sessions_rich(
                     ORDER BY effective_last_active DESC, s.started_at DESC, s.id DESC
                     LIMIT ? OFFSET ?
                 )
-                {select_head}{_sql_session_last_active("s")} AS last_active,
-                    page.effective_last_active AS _effective_last_active
-                FROM page
-                JOIN sessions s ON s.id = page.page_id
-                {prompt_join}
-                ORDER BY _effective_last_active DESC, s.started_at DESC, s.id DESC
             """
+        source_sql = f"FROM page JOIN sessions s ON s.id = page.page_id {prompt_join}"
+        suffix = "ORDER BY page.effective_last_active DESC, s.started_at DESC, s.id DESC"
+        effective = ", page.effective_last_active AS _effective_last_active"
         params = params + params + id_params + [limit, offset]  # WHERE binds twice (seed + outer)
     else:
-        query = f"""
-                {select_head}{_sql_session_last_active("s")} AS last_active
-                {from_sessions}
-                {where_sql}
-                ORDER BY s.started_at DESC
-                LIMIT ? OFFSET ?
-            """
+        prefix, effective = "", ""
+        source_sql = from_sessions
+        suffix = f"{where_sql} ORDER BY s.started_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
     # ``row_memo``: a ``_RowMemo`` that rebuilds only rows it has not seen with these exact values.
     sql_started, sql_cpu = time.perf_counter(), time.thread_time()
     if pack:
-        fetched = holder._read_retrying_ioerr(
-            lambda conn: picker_rows(conn, query, params, (*PICKER_COLUMNS, "last_active")))
+        from persistence.sqlite.conversation._store.session_list import picker_page
+        fetched = picker_page(holder, prefix, source_sql, suffix, params)
     else:
+        query = f'{prefix} {select_head}{_sql_session_last_active("s")} AS last_active{effective} {source_sql} {suffix}'
         fetched = holder._read_all(query, params)
     note_stage("sql", time.perf_counter() - sql_started)
     note_stage("sqlcpu", time.thread_time() - sql_cpu)
