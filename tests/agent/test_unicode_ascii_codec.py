@@ -311,3 +311,21 @@ class TestSanitizeMessagesPersistMarker:
         assert canonical[0]["content"] == "olá ☕"
         assert api_messages[0]["content"] == "olá ☕"
         assert agent._cached_system_prompt == "system ☕"
+
+
+def test_sanitizing_wide_payload_does_not_materialize_index_pairs():
+    import tracemalloc
+
+    values = ["plain"] * 50_000 + ["endé"]
+    payload = {"input": values, "header": "testé"}
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        assert _sanitize_structure_non_ascii(payload)
+        if not tracing:
+            assert tracemalloc.get_traced_memory()[1] < 512 * 1024
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert values[-1] == "end" and payload["header"] == "test"

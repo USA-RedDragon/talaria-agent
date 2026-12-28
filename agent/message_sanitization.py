@@ -89,7 +89,7 @@ def _sanitize_structure(payload: Any, fix: Callable[[str], str]) -> bool:
     while stack:
         node = stack.pop()
         items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
-        for key, value in list(items):
+        for key, value in items if type(node) in (dict, list) else list(items):
             if isinstance(value, str):
                 found |= _fix_str_field(node, key, fix)
             elif isinstance(value, (dict, list)):
