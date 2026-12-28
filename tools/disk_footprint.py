@@ -1,7 +1,7 @@
 """Tell an agent how much disk its files take, before the disk fills.
 
 ``tools/created_paths/`` records what a chat's agents created. This module keeps a lazily refreshed total of it
-(a background ``du`` per recorded path, at most once per ``cache_s``, never in the step itself), the free space
+(a background ``du`` of changed paths, coalesced per chat, never in the step itself), the free space
 of the filesystems those paths live on (``df`` on the device) and the largest regenerable folders (build output,
 dependency folders). At the start of a step, ``inject`` adds one harness note (a Hermes-written user row, not the
 user's words) when
@@ -16,6 +16,8 @@ Each crossing is announced once. Settings: ``leftovers.footprint_*`` in the conf
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import posixpath
@@ -35,6 +37,9 @@ REGENERABLE = ("target", "node_modules", "build", "dist", ".venv", "venv", "__py
 _LOCK = threading.RLock()
 _CACHE: dict[str, dict] = {}
 _INFLIGHT: set[str] = set()
+_NEXT: dict[str, float] = {}
+DEBOUNCE_S = 15.0
+RETRY_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,7 @@ def reset() -> None:
         _CACHE.clear()
         _SUMMARY.clear()
         _INFLIGHT.clear()
+        _NEXT.clear()
 
 
 def fmt(n: float) -> str:
@@ -101,7 +107,7 @@ def _script(paths: list[str], regen_paths: list[str]) -> str:
     q = cp._q
     names = " -o ".join(f"-name {q(n)}" for n in REGENERABLE)
     return (
-        "for p in " + " ".join(q(p) for p in paths) + "; do "
+        "(set -- " + " ".join(q(p) for p in paths) + "; " + _STAT + "; for p do "
         "if [ -e \"$p\" ] || [ -L \"$p\" ]; then "
         "s=$(timeout 300 du -sk -- \"$p\" 2>/dev/null); s=${s%%[[:space:]]*}; "
         "if [ -n \"$s\" ]; then printf 'S\\t%s\\t%s\\n' \"$s\" \"$p\"; else printf 'T\\t0\\t%s\\n' \"$p\"; fi; "
@@ -111,75 +117,155 @@ def _script(paths: list[str], regen_paths: list[str]) -> str:
         "for p in " + " ".join(q(p) for p in regen_paths) + "; do "
         "timeout 300 find \"$p\" -xdev -maxdepth 8 -type d \\( " + names + " \\) -prune -print 2>/dev/null | head -300 | "
         "while IFS= read -r d; do s=$(timeout 120 du -sk -- \"$d\" 2>/dev/null); s=${s%%[[:space:]]*}; "
-        "[ -n \"$s\" ] && printf 'R\\t%s\\t%s\\t%s\\n' \"$s\" \"$p\" \"$d\"; done; done; echo DONE")
+        "[ -n \"$s\" ] && printf 'R\\t%s\\t%s\\t%s\\n' \"$s\" \"$p\" \"$d\"; done; done); echo DONE")
+
+
+def _batches(paths):
+    batch, size = [], 0
+    for path in paths:
+        cost = len(cp._q(path).encode()) + 1
+        if batch and (size + cost > 16384 or len(batch) >= 128):
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += cost
+    if batch:
+        yield batch
+
+
+def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set]:
+    previous = old.get("rows", {})
+    finished = set(data.get("finished") or ()) - set(old.get("data", {}).get("finished") or ())
+    rows, dirty = {}, set()
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or not entry.get("exists", True):
+            continue
+        p = entry.get("path")
+        if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
+            continue
+        rows[p] = entry
+        if full or entry is not previous.get(p) or entry.get("by") in finished:
+            dirty.add(p)
+    if previous and not full:
+        for p in dirty | (previous.keys() - rows.keys()):
+            dirty.update(parent for parent in cp._ancestors(p) if parent in rows)
+    return rows, dirty
+
+
+_STAT = "stat -c 'K\t%f\t%d:%i:%y:%z:%b:%B\t%n' -- \"$@\" 2>/dev/null"
+
+
+def _probe(run, script: str) -> list[str]:
+    code, out = run("echo FOOTPRINT; " + script)
+    lines = out.splitlines()
+    if code or not lines or lines[0] != "FOOTPRINT" or lines[-1] != "DONE":
+        raise OSError("incomplete footprint probe")
+    return lines[1:-1]
+
+
+def _stamps(run, batch: list[str]) -> dict:
+    script = "(set -- " + " ".join(map(cp._q, batch)) + "; " + _STAT + "); echo DONE"
+    stamps = {}
+    for line in _probe(run, script):
+        f = line.split("\t")
+        if len(f) == 4 and f[0] == "K" and f[1].startswith("8"):
+            stamps[f[3]] = f[2]
+    return stamps
+
+
+def _measure(run, batch, big, result):
+    pending = set(batch)
+    for line in _probe(run, _script(batch, [p for p in batch if p in big])):
+        f = line.split("\t")
+        if len(f) == 4 and f[0] == "K" and f[1].startswith("8"):
+            result["stamps"][f[3]] = f[2]
+        if len(f) == 3 and f[0] in ("S", "M", "T"):
+            pending.discard(f[2])
+        try:
+            if f[0] == "S" and len(f) == 3:
+                result["sizes"][f[2]] = int(f[1]) * 1024
+            elif f[0] == "M" and len(f) == 3:
+                result["gone"].add(f[2])
+            elif f[0] == "F" and len(f) == 5 and f[1] and f[2]:
+                result["fs"][f[4]] = (f[3], int(f[1]) * 1024, int(f[2]) * 1024)
+            elif f[0] == "R" and len(f) == 4:
+                result["regen"].setdefault(f[2], []).append((f[3], int(f[1]) * 1024))
+        except ValueError:
+            continue
+    if pending:
+        raise OSError("missing footprint rows")
 
 
 def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
-    """Measure the chat's recorded paths on the backend and keep the result in the cache. False when the probe
-    failed (the cache is left as it was)."""
+    """Publish one complete measurement. Only trust directory sizes until their next descendant edit."""
     key = cp.chat_key(agent)
     if not key or run is None:
         return False
     now = now if now is not None else time.time()
     s = settings()
     data = cp._snapshot(key)
-    entries = [e for e in data["entries"] if isinstance(e, dict) and e.get("exists", True)
-               and cp._valid_path(e.get("path")) and not str(e["path"]).startswith(cp.VOLUME_PREFIX)]
-    paths = [e["path"] for e in entries]
-    big = [e["path"] for e in entries if e.get("dir") and int(e.get("size") or 0) >= s.step_bytes // 5]
-    if not paths:
-        with _LOCK:
-            _CACHE[key] = {"at": now, "sizes": {}, "gone": set(), "fs": {}, "regen": {}, "home": ""}
-        return True
+    with _LOCK:
+        old = _CACHE.get(key, {})
+    expired = not old or now - old["at"] >= s.cache_s
+    full = not old or (expired and old["data"] is data) or s.step_bytes != old["step"]
+    rows, dirty = _changes(data, old, full)
+    big = {p for p in dirty if rows[p].get("dir") and int(rows[p].get("size") or 0) >= s.step_bytes // 5}
+    result = {"at": now, "step": s.step_bytes,
+              "rows": rows, "data": data, "home": old.get("home", "")}
+    for name in ("sizes", "fs", "regen", "stamps"):
+        result[name] = {p: v for p, v in old.get(name, {}).items() if p in rows and p not in dirty}
+    result["gone"] = old.get("gone", set()).intersection(rows) - dirty
     try:
-        _code, out = run(_script(paths, big))
+        for batch in _batches(p for p in rows if p in dirty):
+            candidates = [] if full or expired else [p for p in batch if p in old["stamps"]]
+            stamps = _stamps(run, candidates) if candidates else {}
+            pending = []
+            for p in batch:
+                if (p in stamps and stamps[p] == old["stamps"].get(p)
+                        and p in old["sizes"] and p in old["fs"]):
+                    result["stamps"][p] = stamps[p]
+                    result["sizes"][p] = old["sizes"][p]
+                    result["fs"][p] = old["fs"][p]
+                else:
+                    pending.append(p)
+            if pending:
+                _measure(run, pending, big, result)
+        if rows and (full or not result["home"]):
+            result["home"] = cp._home(run)
     except Exception:
         logger.debug("disk footprint: probe failed", exc_info=True)
         return False
-    if "DONE" not in out:
-        return False
-    sizes, gone, fs, regen = {}, set(), {}, {}
-    for line in out.splitlines():
-        f = line.split("\t")
-        try:
-            if f[0] == "S" and len(f) == 3:
-                sizes[f[2]] = int(f[1]) * 1024
-            elif f[0] == "M" and len(f) == 3:
-                gone.add(f[2])
-            elif f[0] == "F" and len(f) == 5 and f[1] and f[2]:
-                fs[f[4]] = (f[3], int(f[1]) * 1024, int(f[2]) * 1024)
-            elif f[0] == "R" and len(f) == 4:
-                regen.setdefault(f[2], []).append((f[3], int(f[1]) * 1024))
-        except ValueError:
-            continue
-    home = cp._home(run)
     with _LOCK:
-        _CACHE[key] = {"at": now, "sizes": sizes, "gone": gone, "fs": fs, "regen": regen, "home": home}
+        _CACHE[key] = result
     return True
 
 
-def _kick(agent: Any, now: float) -> None:
+def _kick(agent: Any, now: float, data: Optional[dict] = None) -> None:
     from gateway.resume_admission import deferring
     if deferring():
         return
     key = cp.chat_key(agent)
-    run = cp.agent_run(agent)
     with _LOCK:
-        if not key or run is None or key in _INFLIGHT:
+        if not key or key in _INFLIGHT or now < _NEXT.get(key, 0):
+            return
+        if data is not None and _CACHE.get(key, {}).get("data") is data:
             return
         _INFLIGHT.add(key)
 
     @phase_function("gateway.background.disk_footprint")
     def work() -> None:
+        delay = RETRY_S
         try:
-            refresh(agent, run, now=time.time())
+            if refresh(agent, cp.agent_run(agent), now=now):
+                delay = DEBOUNCE_S
         except Exception:
             logger.debug("disk footprint: refresh failed", exc_info=True)
         finally:
             with _LOCK:
+                _NEXT[key] = now + delay
                 _INFLIGHT.discard(key)
 
-    threading.Thread(target=work, name="disk-footprint", daemon=True).start()
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), name="disk-footprint", daemon=True).start()
 
 
 # --- state: what was announced ------------------------------------------------------------------------------
@@ -312,11 +398,19 @@ def join_lanes(timeout: float) -> None:
             return
 
 
+def _on_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _lanes_of(key: str, data: dict, cache: Optional[dict], now: float) -> Optional[_Lanes]:
     """The chat's latest lane summary, rebuilt on a worker thread when the measured sizes changed or the ledger
     changed and the last build is ``LANE_REBUILD_S`` old; None until the first build is in. A small ledger is
-    summed in the step itself, for every new version."""
-    if len(data["entries"]) <= SYNC_ROWS:
+    summed in a synchronous step itself, for every new version."""
+    if len(data["entries"]) <= SYNC_ROWS and not _on_loop():
         with _LOCK:
             hit = _SUMMARY.get(key)
         if hit is not None and hit.data is data and hit.cache is cache:
@@ -382,8 +476,8 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
         data = cp._snapshot(key)
         if not data["entries"]:
             return None  # nothing recorded: no backend is touched
-        if kick and stale(agent, now):
-            _kick(agent, now)
+        if kick:
+            _kick(agent, now, data)
         me = cp.creator_id(agent)
         with _LOCK:
             cache = _CACHE.get(key)

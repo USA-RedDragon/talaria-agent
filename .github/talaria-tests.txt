@@ -9,6 +9,7 @@ tests/agent/test_codex_ttfb_watchdog.py
 tests/tools/test_created_paths_load_cache.py
 tests/tools/test_created_paths_pseudo_fs.py
 tests/tools/test_disk_footprint.py
+tests/tools/test_disk_footprint_events.py
 tests/tools/test_delegate_finish_races_shutdown.py
 tests/hermes_cli/test_auth_codex_quota_probe.py
 tests/hermes_cli/test_config_cache_signature.py
