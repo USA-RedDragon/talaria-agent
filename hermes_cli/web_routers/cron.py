@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.encoders import jsonable_encoder
+from hermes_cli.web_routers import _cron_history as history
 from agent.phase_cpu import phase_function
 
 from hermes_cli.web_deps import late
@@ -227,7 +229,7 @@ def _cron_output_runs_dir(profile: Optional[str], job_id: str) -> Path:
 
 
 @contextmanager
-def _owner_home_scope(profile: Optional[str]):
+def _owner_home_scope(profile: Optional[str], profile_home=None):
     """Keep reads in the owner's profile context for the whole run-history build.
 
     Filename stems, the execution ledger and ``hermes_time``'s configured zone all
@@ -239,12 +241,13 @@ def _owner_home_scope(profile: Optional[str]):
     if not profile:
         yield None
         return
-    try:
-        _, profile_home = _cron_profile_home(profile)
-    except Exception:
-        yield None
-        return
-    if Path(profile_home).resolve() == _get_hermes_home().resolve():
+    if profile_home is None:
+        try:
+            _, profile_home = _cron_profile_home(profile)
+        except Exception:
+            yield None
+            return
+    if profile_home == _get_hermes_home() or Path(profile_home).resolve() == _get_hermes_home().resolve():
         yield None
         return
     token = _set_hermes_home_override(str(profile_home))
@@ -288,14 +291,16 @@ def _output_revision(stream) -> Optional[tuple]:
         return None
     if not info.st_ino or not stat.S_ISREG(info.st_mode):
         return None
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return history.file_stamp(info)
 
 
-def _cron_output_run_preview(path: Path, max_chars: int = 180) -> str:
+def _cron_output_run_preview(path: Path, max_chars: int = 180, *, page=None) -> str:
     """Reuse the bounded preview only after opening the owner's current output for reading."""
     try:
         with path.open(encoding="utf-8-sig", errors="replace") as stream:
             revision = _output_revision(stream) if max_chars == 180 else None
+            if page is not None:
+                page.documents.append((path, revision))
             key = path, revision
             if revision is not None:
                 with _output_previews_lock:
@@ -304,7 +309,11 @@ def _cron_output_run_preview(path: Path, max_chars: int = 180) -> str:
                         return _output_previews[key]
             raw = stream.read()
             stable = revision is not None and _output_revision(stream) == revision
+            if page is not None and not stable:
+                page.valid = False
     except OSError:
+        if page is not None:
+            page.valid = False
         return ""
     preview = re.sub(r"\s+", " ", raw).strip()
     if len(preview) > max_chars:
@@ -371,7 +380,7 @@ def _iso_to_epoch(text: Any) -> Optional[float]:
         return None
 
 
-def _owner_profile_executions(canonical_job_id: str) -> list[dict[str, Any]]:
+def _owner_profile_executions(canonical_job_id: str, *, page=None) -> list[dict[str, Any]]:
     """Terminal execution-ledger rows for the job, newest first.
 
     Each script-only fire creates exactly one ledger row (claimed → completed /
@@ -384,6 +393,8 @@ def _owner_profile_executions(canonical_job_id: str) -> list[dict[str, Any]]:
 
         rows = list_executions(job_id=canonical_job_id, limit=100)
     except Exception:
+        if page is not None:
+            page.valid = False
         return []
     terminal: list[dict[str, Any]] = []
     for row in rows:
@@ -441,6 +452,7 @@ def _list_cron_output_runs(
     canonical_job_id: str,
     profile: Optional[str],
     limit: int,
+    *, page=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """SessionDB-less run records for jobs that never create agent sessions: ``(docs, attempts)``.
 
@@ -458,15 +470,22 @@ def _list_cron_output_runs(
     """
     output_dir = _cron_output_runs_dir(profile, canonical_job_id)
     try:
-        files = sorted(
-            (path for path in output_dir.glob("*.md") if path.is_file()),
-            key=lambda path: path.name,
-            reverse=True,
-        )
+        files = []
+        for path in output_dir.iterdir():
+            if path.match('*.md'):
+                if page is not None and path.is_symlink():
+                    page.valid = False
+                if path.is_file():
+                    files.append(path)
+        files.sort(key=lambda path: path.name, reverse=True)
+    except FileNotFoundError:
+        files = []
     except OSError:
+        if page is not None:
+            page.valid = False
         files = []
 
-    attempts = _owner_profile_executions(canonical_job_id)
+    attempts = _owner_profile_executions(canonical_job_id, page=page)
     docs: list[dict[str, Any]] = []
     for path in files[:limit]:
         started_at = _cron_output_run_timestamp(path)
@@ -475,7 +494,7 @@ def _list_cron_output_runs(
                 started_at = path.stat().st_mtime
             except OSError:
                 started_at = 0.0
-        preview = _cron_output_run_preview(path)
+        preview = _cron_output_run_preview(path, page=page)
         docs.append({
             "id": f"cron_output:{canonical_job_id}:{path.stem}",
             **_cron_output_run_row(started_at, preview or "Script-only run", preview),
@@ -509,17 +528,26 @@ def _list_cron_output_runs(
 _OWNERSHIP_CLAIM_GRACE_SECONDS = 5.0
 
 
-def _live_inflight_execution(canonical_job_id: str) -> Optional[dict[str, Any]]:
+def _live_inflight_execution(canonical_job_id: str, *, page=None) -> Optional[dict[str, Any]]:
     """The job's claimed/running ledger attempt under a live owner, or None (fail closed).
 
     Must run inside the owner-home scope so it reads the OWNER's executions.db.
     """
     try:
-        from cron.executions import live_inflight_execution
+        from cron.executions import _owner_is_live, inflight_attempt
 
-        return live_inflight_execution(canonical_job_id)
+        record = inflight_attempt(canonical_job_id)
+        if record:
+            pid, start = int(record['pid']), record.get('process_started_at')
+            live = _owner_is_live(pid, start)
+            if page is not None:
+                page.owner = pid, start, live
+            if live:
+                return record
     except Exception:
-        return None
+        if page is not None:
+            page.valid = False
+    return None
 
 
 def _run_owned_by(session: dict[str, Any], inflight: Optional[dict[str, Any]]) -> bool:
@@ -565,7 +593,7 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
 
 
 @phase_function("gateway.cron.history")
-def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: int = 20):
+def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: int = 20, *, wire=False):
     """Run history for a cron job, newest first: agent sessions PLUS script-only fires.
 
     Agent runs are ordinary ``source='cron'`` sessions: a legacy
@@ -586,14 +614,23 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
     profile scope so the dashboard's own zone/store is never borrowed
     cross-profile.
     """
-    selected = _job_owner_profile(job_id, profile)
+    if wire:
+        selected, home = history.owner(job_id, profile)
+    else:
+        selected, home = _job_owner_profile(job_id, profile), None
 
     try:
         limit_n = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
         limit_n = 20
 
-    with _owner_home_scope(selected):
+    with _owner_home_scope(selected, home):
+        page = None
+        if wire and selected and (stamp := history.revision(job_id, _get_timezone())):
+            key = _get_hermes_home(), selected, job_id, limit_n
+            if (body := history.lookup(key, stamp, time.time())) is not None:
+                return body
+            page = history.HistoryPage(revision=stamp)
         store = _open_session_db_for_profile(selected, read_only=True)
         try:
             session_runs = [run.as_cron_row() for run in
@@ -602,17 +639,25 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
             store.close()
 
         now = time.time()
-        inflight = _live_inflight_execution(job_id)
+        inflight = _live_inflight_execution(job_id, page=page)
         for s in session_runs:
             s["is_active"] = s.get("ended_at") is None and (now - s.get("last_active", s.get("started_at", 0))) < 300
+            if page is not None and s.get('ended_at') is None:
+                page.active.append((s.get('last_active', s.get('started_at', 0)), s['is_active']))
             s["scheduler_owned"] = _run_owned_by(s, inflight)
             s["archived"] = bool(s.get("archived"))
             if selected:
                 s["profile"] = selected
 
-        docs, attempts = _list_cron_output_runs(job_id, selected, limit_n)
-
-    return {"runs": _reconcile_cron_runs(session_runs, docs, attempts, job_id, limit_n), "limit": limit_n}
+        docs, attempts = _list_cron_output_runs(job_id, selected, limit_n, page=page)
+        result = {"runs": _reconcile_cron_runs(session_runs, docs, attempts, job_id, limit_n), "limit": limit_n}
+        if not wire:
+            return result
+        body = JSONResponse(jsonable_encoder(result)).body
+        if page is not None and page.valid and history.revision(job_id, _get_timezone()) == stamp:
+            page.body = body
+            history.remember(key, page)
+        return body
 
 
 # A doc within this of a session's span can be that session's run's doc (see _doc_matches_session).
@@ -821,8 +866,11 @@ async def get_cron_job(job_id: str, profile: Optional[str] = None):
 
 
 @router.get("/api/cron/jobs/{job_id}/runs")
-async def list_cron_job_runs(job_id: str, profile: Optional[str] = None, limit: int = 20):
-    return await _run_cron_dashboard_io(_list_cron_job_runs_sync, job_id, profile, limit)
+async def list_cron_job_runs(job_id: str, profile: Optional[str] = None, limit: int = 20, request: Request = None):
+    if request is None:
+        return await _run_cron_dashboard_io(_list_cron_job_runs_sync, job_id, profile, limit)
+    body = await _run_cron_dashboard_io(functools.partial(_list_cron_job_runs_sync, wire=True), job_id, profile, limit)
+    return Response(body, media_type='application/json')
 
 
 @router.post("/api/cron/jobs")

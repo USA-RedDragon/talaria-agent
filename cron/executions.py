@@ -70,6 +70,14 @@ def _change_token(path: Path) -> Optional[tuple[Any, ...]]:
     return tuple(token)
 
 
+def history_revision() -> Optional[tuple[Any, ...]]:
+    """Fence in-process transactions including pruning, and independent ledger writers."""
+    with _lock:
+        path = _executions_path()
+        token = _change_token(path)
+        return (path, token) if token else None
+
+
 def _connect() -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
@@ -789,6 +797,13 @@ def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
     heartbeat yet stays owned, while a run whose process died (watchdog kill, crash) does not.
     Read-only — unlike ``recover_interrupted_executions`` it never rewrites a row.
     """
+    record = inflight_attempt(job_id)
+    if record and _owner_is_live(int(record["pid"]), record.get("process_started_at")):
+        return record
+    return None
+
+
+def inflight_attempt(job_id: str) -> Optional[dict[str, Any]]:
     # A ``missed`` row is the due scan's note about skipped slots, not an attempt: one booked while
     # a long run is still live (machine slept through its next slots) must not hide that run.
     with _transaction() as conn:
@@ -799,8 +814,6 @@ def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
         ).fetchone()
     record = dict(row) if row is not None else None
     if not record or record.get("status") not in ("claimed", "running"):
-        return None
-    if not _owner_is_live(int(record["pid"]), record.get("process_started_at")):
         return None
     return record
 

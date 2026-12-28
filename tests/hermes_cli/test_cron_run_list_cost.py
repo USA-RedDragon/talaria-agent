@@ -156,6 +156,66 @@ def test_history_reuses_only_unchanged_readable_output_previews(history, monkeyp
     assert reads == [first] * 3
 
 
+def _time_history_poll(owner, job):
+    from pathlib import Path
+    from persistence_assembly import open_persistence, profile_scope
+
+    home = Path(owner)
+    profiles._get_default_hermes_home = lambda: home.parent.parent
+    profiles._get_profiles_root = lambda: home.parent
+    with open_persistence(profile_scope(home=home), eager=True):
+        def poll():
+            return routes._list_cron_job_runs_sync(job, limit=20, wire=True)
+
+        expected = poll()
+        assert poll() is expected
+        start = time.thread_time_ns()
+        pages = [poll() for _ in range(27)]
+        ms = (time.thread_time_ns() - start) / 27_000_000
+        assert all(page is expected for page in pages)
+        print(f'history: {ms:.3f} CPU ms/poll')
+        assert ms < 1
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file revision stamps')
+def test_history_wire_poll_reuses_the_complete_page(history, monkeypatch):
+    import subprocess
+    import sys
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    from persistence_assembly import open_persistence, profile_scope
+
+    owner, job = history
+    output = owner / 'cron' / 'output' / job
+    output.mkdir(parents=True, exist_ok=True)
+    for i in range(30):
+        (output / f'2026-01-01_00-00-{i:02}.md').write_text('report π' * 5000)
+
+    def poll():
+        return routes._list_cron_job_runs_sync(job, limit=20, wire=True)
+
+    with open_persistence(profile_scope(home=owner), eager=True):
+        expected = JSONResponse(jsonable_encoder(_list_cron_job_runs_sync(job))).body
+        assert poll() == expected
+        with monkeypatch.context() as check:
+            for obj, name in [(executions, '_connect'), (routes, '_open_session_db_for_profile'),
+                              (routes, '_reconcile_cron_runs'), (JSONResponse, 'render'), (jobs, 'load_jobs')]:
+                check.setattr(obj, name, lambda *a, **k: pytest.fail('history rebuilt'))
+            check.setattr(portability, '_cron_stamp', lambda *a: pytest.fail('revision SELECT on idle store'))
+            assert poll() == expected
+        with closing(sqlite3.connect(owner / 'state.db')) as writer, writer:
+            writer.execute('UPDATE sessions SET title=? WHERE id=?', ('Other chat', _sid(1700)))
+        with monkeypatch.context() as check:
+            check.setattr(routes, '_open_session_db_for_profile', lambda *a, **k: pytest.fail('unrelated write'))
+            assert poll() == expected
+        with closing(sqlite3.connect(owner / 'state.db')) as writer, writer:
+            writer.execute('UPDATE sessions SET title=? WHERE id=?', ('Updated', _sid(_AGENT_RUNS - 1)))
+        assert b'Updated' in poll()
+    subprocess.run([sys.executable, '-c',
+                    'import sys; from tests.hermes_cli.test_cron_run_list_cost import _time_history_poll; '
+                    '_time_history_poll(*sys.argv[1:])', str(owner), job], check=True)
+
+
 def test_repeated_run_list_bounds_sql_work_on_a_busy_history(history, monkeypatch):
     def poll():
         return _list_cron_job_runs_sync(history[1], 'reporting', 20)

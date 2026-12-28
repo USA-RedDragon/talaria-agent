@@ -79,6 +79,52 @@ async def _detail(session_id):
 
 
 @pytest.mark.asyncio
+async def test_history_http_matches_uncached_reads_through_fire_and_prune(owner, clock, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(cron_routes.router)
+
+    @app.get('/reference')
+    def reference(job: str, limit: int):
+        return cron_routes._list_cron_job_runs_sync(job, limit=limit)
+
+    job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')['id']
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        async def poll(limit=20):
+            ref = await client.get('/reference', params={'job': job, 'limit': limit})
+            for _ in range(2):
+                page = await client.get(f'/api/cron/jobs/{job}/runs', params={'limit': limit})
+                assert page.status_code == ref.status_code == 200
+                assert page.content == ref.content
+            return page.json()['runs']
+
+        assert await poll() == []
+        session, execution_id, claim = await _start_fire(owner, job)
+        [active] = await poll()
+        assert active['scheduler_owned'] and active['id'] == session
+        with monkeypatch.context() as check:
+            check.setattr(executions, '_owner_is_live', lambda *args: False)
+            assert not (await poll())[0]['scheduler_owned']
+        assert (await poll())[0]['scheduler_owned']
+        _close_run(owner, session, claim)
+        executions.finish_execution(execution_id, success=False, cancelled=True, error='stopped π')
+        [settled] = await poll()
+        assert not settled['scheduler_owned'] and 'stopped π' in settled['title']
+        clock['seconds'] = 500
+        later = executions.create_execution(job, source='test')['id']
+        monkeypatch.setattr(executions, 'MAX_TERMINAL_EXECUTIONS', 1)
+        executions.finish_execution(later, success=False, error='new failure')
+        new, old = await poll()
+        assert 'new failure' in new['title'] and old['title'] != settled['title']
+        assert await poll(1) == [new]
+        with executions._transaction() as conn:
+            conn.execute('DELETE FROM executions WHERE id=?', (later,))
+        assert await poll() == [old]
+
+
+@pytest.mark.asyncio
 async def test_unified_run_is_one_owned_session_row_and_detail_agrees(owner, clock):
     job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')['id']
     other = jobs.create_job(prompt='other report', schedule='every 1h', deliver='local')['id']

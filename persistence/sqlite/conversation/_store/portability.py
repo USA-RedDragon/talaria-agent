@@ -132,6 +132,39 @@ def _cron_stamp(conn: sqlite3.Connection, job: str) -> Optional[tuple]:
     return tuple(row) if row and row[0] else None
 
 
+def history_revision(holder: StoreHolder, job: str) -> Optional[tuple]:
+    """Use the live writer's generation to avoid even the revision SELECT on an idle store."""
+    if not holder._db_file_identity or holder._db_file_was_replaced() or holder._wal_generation_was_lost():
+        return None
+    generation = holder.read_generation()
+    bucket = job.partition(':')[0]
+    with _cron_pages_lock:
+        previous, stamps = getattr(holder, '_history_stamps', (None, {}))
+        if generation != previous:
+            stamps = {}
+            holder._history_stamps = generation, stamps
+        if bucket in stamps:
+            return stamps[bucket]
+    with holder._read_ctx(reopen=False, pooled_only=True) as conn:
+        if conn is None or conn.in_transaction:
+            return None
+        stamp = _cron_stamp(conn, job)
+        if not stamp:
+            return None
+        if getattr(holder, '_history_schema', None) != stamp[1]:
+            present = dict(conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'cron_history_*'"))
+            if present != CRON_HISTORY_TRIGGERS or _cron_stamp(conn, job) != stamp:
+                return None
+            holder._history_schema = stamp[1]
+    token = holder._db_file_identity, stamp
+    with _cron_pages_lock:
+        if len(stamps) >= 256:
+            stamps.clear()
+        stamps[bucket] = token
+    return token
+
+
 def _compact_cron_page(rows: list[dict[str, Any]], job: str) -> int:
     """Share repeated large SQLite cells within a page and charge their retained size once."""
     shared: dict[str | bytes, str | bytes] = {}

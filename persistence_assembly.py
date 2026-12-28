@@ -29,6 +29,7 @@ __all__ = [
     "Persistence",
     "close_all_stores",
     "close_stores_under",
+    "cron_history_revision",
     "live_stores",
     "open_persistence",
     "open_persistence_reader",
@@ -355,6 +356,18 @@ def live_stores() -> Iterator[list[Persistence]]:
         finally:
             for handle in handles:
                 handle.close()
+
+
+def cron_history_revision(path: Path, job: str) -> tuple | None:
+    """A fast fence only for a database already owned by this gateway."""
+    from persistence.sqlite import _registry
+    from persistence.sqlite.conversation._store.portability import history_revision
+
+    with _registry.borrow_live_shared_session_dbs() as holders:
+        for holder in holders:
+            if holder.db_path == path:
+                return history_revision(holder, job)
+    return None
 
 
 def close_stores_under(directory: str | Path) -> int:
