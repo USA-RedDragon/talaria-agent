@@ -83,6 +83,26 @@ def _read_row(path, *, check_drift=True):
         return store.sessions.get(SessionId("session-0"), compact=True)
 
 
+@pytest.mark.platforms('posix')
+@pytest.mark.parametrize('check_drift', [True, False])
+def test_reader_reuses_fts_probes_until_schema_changes(populated_store, sql_trace, check_drift):
+    def flags():
+        with open_persistence_reader(populated_store, check_drift=check_drift) as db:
+            db.ready()
+            holder = raw_holder(db)
+            return holder._fts_enabled, holder._trigram_available
+
+    assert flags() == (True, True)
+    sql_trace.clear()
+    with closing(sqlite3.connect(populated_store)) as writer:
+        for _ in range(4):
+            assert flags() == (True, True)
+        probes = sum(n for (site, sql), n in sql_trace.items() if sql.startswith('SELECT * FROM messages_fts'))
+        assert probes == 0
+        writer.execute('DROP TABLE messages_fts_trigram')
+        assert flags() == (True, False)
+
+
 def _write_elsewhere(path, sql):
     subprocess.run(
         [sys.executable, "-c", "import sqlite3, sys; from contextlib import closing\n"
@@ -311,7 +331,9 @@ def test_transient_symlink_retarget_cannot_borrow_another_files_verdict(same_coo
 
 
 @pytest.mark.platforms("posix")
-def test_cache_hit_preserves_connection_settings(populated_store, sql_trace):
+def test_cache_hit_preserves_connection_settings(populated_store, sql_trace, monkeypatch):
+    monkeypatch.setattr('hermes_cli.config._LOAD_CONFIG_SIG_MEMO', {})
+    monkeypatch.setattr('hermes_cli.config.LOAD_CONFIG_SIG_TTL_S', 0)
     path = populated_store
     assert _read_row(path).title == "Synthetic session 0"
     sql_trace.clear()

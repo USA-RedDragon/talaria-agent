@@ -93,7 +93,7 @@ _READ_BUSY_TIMEOUT_S = 5.0
 
 _SchemaFileRevision = tuple[int, int, int, int, int]
 _READ_SCHEMA_CACHE_LIMIT = 128
-_read_schema_cache: OrderedDict[Path, tuple[_SchemaFileRevision, int, bytes]] = OrderedDict()
+_read_schema_cache: OrderedDict[Path, tuple[_SchemaFileRevision, int, Optional[bytes], bool]] = OrderedDict()
 _read_schema_cache_lock = threading.Lock()
 
 
@@ -121,30 +121,54 @@ def _read_schema_digest(conn: sqlite3.Connection) -> bytes:
     return digest.digest()
 
 
-def _checked_read_schema(conn: sqlite3.Connection, path: Path, before_open: Optional[_SchemaFileRevision]) -> Optional[str]:
-    """Reuse a proof only for the actual filename, file revision and SQLite schema snapshot."""
-    if before_open is None or conn.execute("PRAGMA database_list").fetchone()[2] != os.fspath(path):
-        return declared_schema_drift(conn, path.parent)
-    conn.execute("BEGIN")
+def _checked_read_schema(holder: 'StoreHolder', conn: sqlite3.Connection, before_open: Optional[_SchemaFileRevision]):
+    """Reuse declaration and FTS proofs only for the same file and SQLite schema snapshot."""
+    path = holder.db_path
+
+    def probe():
+        cursor = conn.cursor()
+        holder._fts_enabled = _fts_table_probe(holder, cursor, 'messages_fts') is True
+        holder._trigram_available = holder._fts_enabled and _fts_table_probe(holder, cursor, 'messages_fts_trigram') is True
+
+    def validate():
+        if holder._check_drift and (drift := declared_schema_drift(conn, path.parent)):
+            raise DeclarativeDrift(drift)
+
+    if before_open is None or conn.execute('PRAGMA database_list').fetchone()[2] != os.fspath(path):
+        validate()
+        probe()
+        return
+    conn.execute('BEGIN')
     with conn:
-        cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+        cookie = conn.execute('PRAGMA main.schema_version').fetchone()[0]
         if _schema_file_revision(path) != before_open:
-            return declared_schema_drift(conn, path.parent)
+            validate()
+            probe()
+            return
         with _read_schema_cache_lock:
             cached = _read_schema_cache.get(path)
-            if cached and cached[0] == before_open and cached[1] == cookie:
+            if cached:
                 _read_schema_cache.move_to_end(path)
-                return None
-        digest = _read_schema_digest(conn)
-        same_schema = cached and cached[0][:2] == before_open[:2] and cached[1:] == (cookie, digest)
-        drift = None if same_schema else declared_schema_drift(conn, path.parent)
-    if drift is None and _schema_file_revision(path) == before_open:
+        same_file = cached is not None and cached[0][:2] == before_open[:2] and cached[1] == cookie
+        exact = same_file and cached[0] == before_open
+        digest = cached[2] if exact else None
+        if digest is None and (holder._check_drift or (same_file and cached[2] is not None)):
+            digest = _read_schema_digest(conn)
+            if not same_file or cached[2] != digest:
+                if holder._check_drift:
+                    validate()
+                else:
+                    digest = None
+        if same_file and cached[3] and (exact or (digest is not None and cached[2] == digest)):
+            holder._fts_enabled = holder._trigram_available = True
+        else:
+            probe()
+    if _schema_file_revision(path) == before_open:
         with _read_schema_cache_lock:
-            _read_schema_cache[path] = before_open, cookie, digest
+            _read_schema_cache[path] = before_open, cookie, digest, holder._trigram_available
             _read_schema_cache.move_to_end(path)
             if len(_read_schema_cache) > _READ_SCHEMA_CACHE_LIMIT:
                 _read_schema_cache.popitem(last=False)
-    return drift
 
 
 # Live-DB guard knobs live HERE (not in ``_state.guard``): the hermetic conftest monkeypatches
@@ -529,18 +553,11 @@ class StoreHolder:
         leaked tracked connection cannot block the forensic backup the writable heal takes next."""
         for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
             try:
-                schema_revision = _schema_file_revision(self.db_path) if self._check_drift else None
+                schema_revision = _schema_file_revision(self.db_path)
                 self._conn = conn = self._connect_read_only(timeout=self._read_busy_timeout_s)
                 try:
                     apply_database_pragmas(conn, db_label="state.db")
-                    if self._check_drift and (drift := _checked_read_schema(conn, self.db_path, schema_revision)):
-                        raise DeclarativeDrift(drift)
-                    cursor = conn.cursor()
-                    self._fts_enabled = _fts_table_probe(self, cursor, "messages_fts") is True
-                    if self._fts_enabled:
-                        self._trigram_available = (
-                            _fts_table_probe(self, cursor, "messages_fts_trigram") is True
-                        )
+                    _checked_read_schema(self, conn, schema_revision)
                 except BaseException:
                     self._conn = None
                     self._close_connection_quietly(conn)
