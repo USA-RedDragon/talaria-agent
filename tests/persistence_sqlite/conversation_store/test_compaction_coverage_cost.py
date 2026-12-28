@@ -5,6 +5,55 @@ from persistence.sqlite.conversation._store.messages import append_messages_batc
 from persistence.sqlite.conversation._store.sessions import create_session
 
 
+def test_compaction_proofs_do_not_hold_the_writer(backend, scope_a, monkeypatch):
+    from persistence.sqlite.conversation._store import coverage, messages
+
+    db = backend.open(scope_a).holder()
+    create_session(db, 'history', 'cli')
+    rows = [{'role': 'tool', 'content': f'result {i}: ' + 'line\n' * 1000, 'tool_call_id': str(i)} for i in range(256)]
+    append_messages_batch(db, 'history', rows)
+    held = get_messages_as_conversation(db, 'history', include_row_ids=False)
+    locked = []
+    proof = coverage._coverage_text_matches
+    key = messages._display_dedupe_key
+
+    def match(*args):
+        locked.append(db._lock.locked())
+        return proof(*args)
+
+    def display(holder, row):
+        if 'id' in row.keys() and row['id'] <= rows[-1]['_row_id']:
+            locked.append(db._lock.locked())
+        return key(holder, row)
+
+    monkeypatch.setattr(coverage, '_coverage_text_matches', match)
+    monkeypatch.setattr(messages, '_display_dedupe_key', display)
+    assert messages.archive_and_compact(db, 'history', [{'role': 'user', 'content': 'summary'}],
+                                        covered_ids=[], unresolved_held=held) == 1
+    assert len(locked) == 257
+    assert sum(locked) == 0
+
+
+def test_compaction_rechecks_coverage_after_a_concurrent_append(backend, scope_a, monkeypatch):
+    from persistence.sqlite.conversation._store import messages
+
+    db = backend.open(scope_a).holder()
+    create_session(db, 'history', 'cli')
+    rows = [{'role': 'assistant', 'content': 'answer'}, {'role': 'user', 'content': 'question'}]
+    append_messages_batch(db, 'history', rows)
+    write = db._execute_write
+
+    def raced(fn, **kwargs):
+        monkeypatch.setattr(db, '_execute_write', write)
+        messages.append_message(db, 'history', 'assistant', 'answer')
+        return write(fn, **kwargs)
+
+    monkeypatch.setattr(db, '_execute_write', raced)
+    assert messages.archive_and_compact(db, 'history', [{'role': 'user', 'content': 'summary'}],
+                                        watermark=rows[-1]['_row_id'], covered_ids=[], unresolved_held=rows) == 2
+    assert [m['content'] for m in get_messages_as_conversation(db, 'history')] == ['summary', 'answer']
+
+
 def test_unaddressed_coverage_walks_live_history_once(backend, scope_a):
     db = backend.open(scope_a).holder()
     create_session(db, "history", "cli")
