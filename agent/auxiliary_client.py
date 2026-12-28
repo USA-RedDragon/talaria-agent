@@ -1185,6 +1185,13 @@ class _CodexStreamGuard:
             self.hard_deadline = float(host_deadline)
         self._deadline_lock = threading.Lock()
         self._progress_deadline = self._start + self.no_progress_timeout
+        route = _RELAY_AUX_CALL_CONTEXT.get() or {}
+        provider = route.get("stream_provider") or route.get("provider")
+        compression = route.get("task") == "compression" and provider == "openai-codex"
+        self._compression_marks = {} if compression else None
+        self._prefill_window = (
+            min(180.0, total_timeout) if compression and total_timeout and no_progress_timeout is None else None
+        )
         self.saw_content = threading.Event()
         self.timed_out = threading.Event()
         # Set only when the timeout WON (not when the owner hard-cancelled first): tells the
@@ -1248,7 +1255,7 @@ class _CodexStreamGuard:
         if not self.saw_content.is_set():
             return (
                 "Codex auxiliary Responses stream produced no output "
-                f"within {float(self.no_progress_timeout):.1f}s (no-progress timeout, {elapsed:.1f}s elapsed)")
+                f"within {self._progress_deadline - self._start:.1f}s (no-progress timeout, {elapsed:.1f}s elapsed)")
         return (
             f"Codex auxiliary Responses {CODEX_STREAM_STALL_MARKER}: no new output "
             f"for {float(self.no_progress_timeout):.1f}s ({elapsed:.1f}s elapsed)")
@@ -1345,7 +1352,33 @@ class _CodexStreamGuard:
             self._arm_timer(max(self.effective_deadline() - time.monotonic(), 0.0))
         self.check_cancelled()
 
+    def _note_compression_event(self, event: Any) -> None:
+        marks = self._compression_marks
+        kind = _field(event, "type")
+        if "first_output" in marks and "reasoning" in marks:
+            return
+        now = time.monotonic()
+        elapsed = _elapsed_ms(self._start, now)
+        marks.setdefault("first_event", elapsed)
+        reasoning_start = kind == "response.output_item.added" and _field(_field(event, "item"), "type") == "reasoning"
+        if kind in ("response.created", "response.in_progress") or reasoning_start:
+            key = "reasoning" if reasoning_start else kind.split(".")[1]
+            if key not in marks:
+                marks[key] = elapsed
+                if self._prefill_window and not self.saw_content.is_set():
+                    with self._deadline_lock:
+                        if now < min(self.hard_deadline, self._progress_deadline):
+                            self._progress_deadline = self._start + self._prefill_window
+                    if reasoning_start:
+                        _notify_aux_progress()
+        elif kind in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta") and _field(event, "delta"):
+            marks.setdefault("reasoning", elapsed)
+        elif kind in ("response.output_text.delta", "response.text.delta") and _field(event, "delta"):
+            marks.setdefault("first_output", elapsed)
+
     def on_event(self, _event: Any) -> None:
+        if self._compression_marks is not None:
+            self._note_compression_event(_event)
         # TTFP telemetry records every frame, but forward progress (compression commit fence,
         # no-progress window) counts only substantive payloads — keepalives must not re-arm,
         # so a zombie stream dies at the same window as a dead connection.
@@ -1368,6 +1401,14 @@ class _CodexStreamGuard:
         # client must stay usable for other sessions.
         if self.timeout_release_pending.is_set():
             _close_quietly(self._client, "owner-thread close after timeout failed")
+        if (marks := self._compression_marks) is not None:
+            logger.info(
+                "Codex compression stream: first_event_ms=%d created_ms=%d in_progress_ms=%d "
+                "reasoning_ms=%d first_output_ms=%d total_ms=%d timed_out=%d",
+                marks.get("first_event", -1), marks.get("created", -1), marks.get("in_progress", -1),
+                marks.get("reasoning", -1), marks.get("first_output", -1), _elapsed_ms(self._start),
+                self.timed_out.is_set(),
+            )
 
 
 class _CodexCompletionsAdapter:
