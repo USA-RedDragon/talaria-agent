@@ -112,3 +112,36 @@ def test_response_between_restarts_resets_the_bound(flag):
         restart_count = verdict.restart_count
     assert actions == ["continue"] * (3 * MAX_RETRIES)
     assert agent.steered == []
+
+
+def test_tool_pairing_avoids_suffix_copies_and_simple_id_expansion(monkeypatch):
+    from session_rules import turns
+
+    copies = []
+    expanded = []
+    expand = turns._expand_tool_id_variants
+
+    class History(list):
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                copies.append(len(result))
+            return result
+
+    def observe(values):
+        expanded.append(values)
+        return expand(values)
+
+    monkeypatch.setattr(turns, "_expand_tool_id_variants", observe)
+    rows = History()
+    for i in range(160):
+        rows.extend([
+            {"role": "assistant", "tool_calls": [{"id": f" call_{i} "}]},
+            {"role": "tool", "tool_call_id": f"call_{i}"},
+        ])
+    assert turns._prune_unanswered_tool_calls(rows) == (rows, 0)
+    assert turns.repair_message_sequence(None, rows) == 0
+    assert (sum(copies), len(expanded)) == (0, 0)
+    rows[-2]["tool_calls"] = [{"call_id": "other", "id": " call_159 | fc "}, {"id": "missing"}]
+    assert turns.repair_message_sequence(None, rows) == 1
+    assert rows[-2]["tool_calls"] == [{"call_id": "other", "id": " call_159 | fc "}]

@@ -892,11 +892,19 @@ def _expand_tool_id_variants(values: tuple[Any, ...]) -> frozenset[str]:
 
 def tool_call_id_variants(tc: Any) -> frozenset[str]:
     """Return all pairing-id variants carried by a tool-call entry."""
+    if type(tc) is dict:
+        call, item, response = tc.get("call_id"), tc.get("id"), tc.get("response_item_id")
+        if response is None and (call is None or item is None):
+            return tool_result_id_variants(item if call is None else call)
+        return _expand_tool_id_variants((call, item, response))
     return _expand_tool_id_variants(tuple(_tc_field(tc, k) for k in ("call_id", "id", "response_item_id")))
 
 
 def tool_result_id_variants(tool_call_id: Any) -> frozenset[str]:
     """Return all matching variants for a role=tool ``tool_call_id``."""
+    if type(tool_call_id) is str and "|" not in tool_call_id:
+        value = tool_call_id.strip()
+        return frozenset((value,)) if value else frozenset()
     return _expand_tool_id_variants((tool_call_id,))
 
 
@@ -1284,7 +1292,8 @@ def _prune_unanswered_tool_calls(messages: list[dict]) -> tuple[list[dict], int]
             pruned.append(msg)
             continue
         answered: set = set()
-        for follower in messages[i + 1:]:
+        for j in range(i + 1, len(messages)):
+            follower = messages[j]
             if not (isinstance(follower, dict) and follower.get("role") == "tool"):
                 break
             tid = (follower.get("tool_call_id") or "").strip()
