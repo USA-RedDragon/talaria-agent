@@ -79,19 +79,48 @@ def _connect() -> sqlite3.Connection:
 
     path = _executions_path()
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_ensure_schema)
+    before = _schema_file(path)
+
+    def prepare(conn):
+        if before is None or conn.execute('PRAGMA database_list').fetchone()[2] != os.fspath(path):
+            _ensure_schema(conn)
+            return
+        cookie = conn.execute('PRAGMA main.schema_version').fetchone()[0]
+        if _schema_proofs.get(path) == (before, cookie) and _schema_file(path) == before:
+            return
+        if _ensure_schema(conn) and _schema_file(path) == before:
+            if len(_schema_proofs) >= 128:
+                _schema_proofs.pop(next(iter(_schema_proofs)))
+            _schema_proofs[path] = before, cookie
+
+    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=prepare)
+
+
+_schema_proofs: dict[Path, tuple] = {}
+
+
+def _schema_file(path: Path):
+    if os.name == 'posix':
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        if info.st_dev and info.st_ino:
+            return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+    return None
 
 
 _MIGRATED_COLUMNS = {"handoff_pending", "handoff_started_at", "delivery_outcome", "scheduled_instant", "progress_at"}
 _EXECUTION_INDEXES = {"idx_executions_job_claimed", "idx_executions_status_claimed", "idx_executions_occurrence"}
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
+def _ensure_schema(conn: sqlite3.Connection) -> bool:
     schema = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE tbl_name='executions'"))
     if ("'missed'" in (schema.get("executions") or "") and _EXECUTION_INDEXES <= schema.keys()
             and _MIGRATED_COLUMNS <= {row[1] for row in conn.execute("PRAGMA table_info(executions)")}):
-        return
+        return True
     _initialize_schema(conn)
+    return False
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:

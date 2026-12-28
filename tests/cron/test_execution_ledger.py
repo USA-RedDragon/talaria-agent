@@ -38,6 +38,33 @@ def test_current_ledger_skips_repeat_migrations_and_repairs_schema_changes(monke
     assert len(calls) == 2
 
 
+def test_warm_ledger_opens_skip_schema_walks(monkeypatch, tmp_path):
+    from hermes_cli import sqlite_util
+    from contextlib import closing
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    original = sqlite_util.open_db
+    sql = []
+
+    def traced(*args, initialize, **kwargs):
+        def prepare(conn):
+            conn.set_trace_callback(sql.append)
+            initialize(conn)
+        return original(*args, initialize=prepare, **kwargs)
+
+    monkeypatch.setattr(sqlite_util, 'open_db', traced)
+    first = executions.create_execution('job', source='builtin')
+    assert executions.get_execution(first['id']) == first
+    sql.clear()
+    for _ in range(5):
+        assert executions.get_execution(first['id']) == first
+    assert len([s for s in sql if 'table_info(executions)' in s or 'FROM sqlite_master' in s]) == 0
+    with closing(sqlite3.connect(executions.EXECUTIONS_FILE)) as writer:
+        writer.execute('DROP INDEX idx_executions_occurrence')
+        assert executions.get_execution(first['id']) == first
+        assert writer.execute("SELECT 1 FROM sqlite_master WHERE name='idx_executions_occurrence'").fetchone()
+
+
 def test_execution_transitions_are_durable(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
 
