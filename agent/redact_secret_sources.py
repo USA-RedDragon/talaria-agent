@@ -49,6 +49,12 @@ _SECRET_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 # and startup publishes from load_hermes_dotenv BEFORE hermes_cli/main.py bridges that setting.
 _VALUES_BY_HOME: dict[str, tuple[str, ...] | dict[str, str]] = {}
 _LOCK = threading.Lock()
+_REVISIONS: dict[str, object] = {}
+
+
+def source_revision(home_key):
+    with _LOCK:
+        return _REVISIONS.get(home_key)
 
 
 def _worth_registering(name: str, value: str) -> bool:
@@ -124,6 +130,9 @@ def publish_secret_source_values(hermes_home: str | Path, values: dict[str, str]
     applied = {name: value for name, value in values.items() if isinstance(value, str)}
     key = hermes_home_key(hermes_home)
     with _LOCK:
+        if not applied and key not in _VALUES_BY_HOME:
+            return
+        _REVISIONS[key] = object()
         if applied:
             _VALUES_BY_HOME[key] = applied
         else:  # revoked or never supplied: unregister, and keep the empty-registry fast path

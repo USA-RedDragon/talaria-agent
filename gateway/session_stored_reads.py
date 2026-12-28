@@ -406,7 +406,7 @@ def _entries(rows, handoffs, chosen):
 
 
 def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None,
-              tool_details=0, tail=None, load_lineage=None):
+              tool_details=0, tail=None, load_lineage=None, page_scrubs=None, policy_retry=True):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -426,12 +426,24 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
         roles = [rows[index].get('role') if slot == len(handoffs[index]) else ROW_KIND_COMPACTION
                  for index, slot in items]
 
-        def capture(messages):
+        def capture(messages, enabled):
             from gateway.session_poll_cache import uses_live_redaction
             inputs = [(index, {k: v for k, v in row.items() if k not in ('reasoning_details', 'codex_reasoning_items')})
                       for index, row in enumerate(messages) if row.get('role') == 'assistant' and uses_live_redaction(row)]
-            if inputs and not tail.get('refit'):
-                tail['projection'] = profile_home, inputs
+            if inputs:
+                from agent.redact_phone_policy import display_revision
+                revision = display_revision()
+                if tail.setdefault('display_revision', revision) != revision:
+                    tail['unstable'] = True
+                if enabled is not None and tail.setdefault('commentary', enabled) != enabled:
+                    tail['unstable'] = True
+                tail['home'] = profile_home
+                if not tail.get('refit'):
+                    tail['projection'] = inputs
+                if page_scrubs is not None and not tail.get('unstable'):
+                    if 'scrubs' not in tail:
+                        tail['scrubs'] = page_scrubs(revision)
+                    return tail['scrubs']
 
         def project(taken):
             entries = _entries(rows, handoffs, items[:taken])
@@ -442,6 +454,24 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
         from agent.redact_phone_policy import redaction_batch
         with redaction_batch():
             projected, taken = _fit(project, roles, latest, _take(roles, latest, limit), tail)
+            if tail and 'display_revision' in tail:
+                from agent.reasoning_projection import owning_home
+                from agent.redact_phone_policy import display_revision
+                from agent.history_commentary import commentary_enabled
+                with owning_home(profile_home), redaction_batch({}):
+                    if (('commentary' in tail and tail['commentary'] != commentary_enabled())
+                            or tail['display_revision'] != display_revision()):
+                        tail['unstable'] = True
+                if tail.get('unstable'):
+                    if not policy_retry:
+                        raise AuthorityRefusal('storage_unavailable', detail='the display policy kept changing')
+                    with redaction_batch({}):
+                        return read_page(store, target, order, after, limit, profile_home=profile_home,
+                                         inline_images=inline_images, lineage=lineage, whole=whole,
+                                         tool_details=tool_details, tail=tail, load_lineage=load_lineage,
+                                         policy_retry=False)
+                if 'scrubs' in tail:
+                    tail.pop('scrubs').publish()
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])
         if taken < len(items):
@@ -549,6 +579,9 @@ def read_transcript(store, target, lineage, binding, held, limit, *, profile_hom
     page = {'tool_details': tool_details} if tool_details else {}
     if tail is not None:
         page['tail'] = tail
+        if lineage_cache is not None and binding[2] == 'latest':
+            cache, cache_id, _ = lineage_cache
+            page['page_scrubs'] = partial(cache.page_scrubs, cache_id)
     rows, key, poll, reset, whole = _poll(store, target, lineage, binding[2], held, limit,
                                           profile_home=profile_home, inline_images=inline_images,
                                           lineage_cache=lineage_cache, **page)

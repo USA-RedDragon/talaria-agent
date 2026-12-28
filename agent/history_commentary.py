@@ -144,24 +144,27 @@ def _project_one(message: dict, *, enabled: bool) -> dict:
     return projected
 
 
-def project_history_commentary(messages: list[dict], *, home: Any = None) -> list[dict]:
-    """Project a batch inside the owning profile's config and redaction scope."""
-    if not any(
-        isinstance(message, dict) and message.get("codex_message_items")
-        for message in messages
-    ):
-        return public_history(messages, home)
-    with owning_home(home):
-        from hermes_cli.config import load_config
+def commentary_enabled():
+    from hermes_cli.config import load_config
 
-        try:
-            display = load_config().get("display") or {}
-            enabled = is_truthy_value(
-                display.get("show_commentary"), default=True
-            ) and is_truthy_value(
-                display.get("interim_assistant_messages"), default=True
-            )
-        except Exception:
-            enabled = False  # unreadable policy must not publish raw provider items
-        return public_history(_project_one(message, enabled=enabled) if isinstance(message, dict) else message
-                              for message in messages)
+    try:
+        display = load_config().get("display") or {}
+        return is_truthy_value(display.get("show_commentary"), default=True) and is_truthy_value(
+            display.get("interim_assistant_messages"), default=True)
+    except Exception:
+        return False
+
+
+def project_history_commentary(messages: list[dict], *, home: Any = None, before_projection=None) -> list[dict]:
+    """Project a batch inside the owning profile's config and redaction scope."""
+    with owning_home(home):
+        enabled = commentary_enabled() if any(
+            isinstance(message, dict) and message.get("codex_message_items") for message in messages
+        ) else None
+        memo = before_projection(messages, enabled) if before_projection is not None else None
+        rows = messages if enabled is None else (
+            _project_one(message, enabled=enabled) if isinstance(message, dict) else message for message in messages)
+        if memo is None:
+            return public_history(rows)
+        from agent.reasoning_projection import _public_message
+        return [_public_message(row, memo) for row in rows]

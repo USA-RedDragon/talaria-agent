@@ -83,25 +83,52 @@ def _unpack(value):
     return value
 
 
-def _decode_page(page):
+def _decode_page(page, refresh):
     encoded, clean, _, projection = page
     if isinstance(encoded, bytes):
         from tui_gateway.frame_encode import CleanText
         encoded = _unpack(encoded)
         if clean is not None:
             clean = CleanText(encoded)
-    result = _decode(encoded, clean)
     if projection is None:
-        return result
-    from agent.history_commentary import project_history_commentary
+        return _decode(encoded, clean)
+    from agent.history_commentary import commentary_enabled, project_history_commentary
+    from agent.reasoning_projection import owning_home
+    from agent.redact_phone_policy import display_revision
     from gateway.session_stored_reads import PAGE_BYTES, _size
 
-    home, inputs = projection
-    indexes, messages = zip(*json.loads(_unpack(inputs)))
-    projected = project_history_commentary(messages, home=home)
+    home, inputs, revision, enabled = projection
+    decoded = _decode(encoded, clean)
+    with owning_home(home):
+        current_enabled = commentary_enabled() if enabled is not None else None
+        current = display_revision()
+    if (revision, enabled) == (current, current_enabled):
+        return decoded
+    if inputs is None:
+        return None
+    result = dict(decoded)
+    indexes, originals = zip(*json.loads(_unpack(inputs)))
+    messages = [original if original is not None else result['rows'][index]
+                for index, original in zip(indexes, originals, strict=True)]
+    observed = []
+
+    def capture(rows, commentary):
+        observed.append((commentary, display_revision()))
+
+    from agent.redact_phone_policy import redaction_batch
+    with redaction_batch({}):
+        projected = project_history_commentary(messages, home=home, before_projection=capture)
+    if observed != [(current_enabled, current)]:
+        return None
     for index, row in zip(indexes, projected, strict=True):
         result['rows'][index] = {**row, 'row_kind': 'message'}
-    return result if _size(result['rows']) <= PAGE_BYTES else None
+    if _size(result['rows']) > PAGE_BYTES:
+        return None
+    with owning_home(home):
+        if (enabled is not None and current_enabled != commentary_enabled()) or current != display_revision():
+            return None
+    return refresh(result, {'home': home, 'projection': list(zip(indexes, messages, strict=True)),
+                            'display_revision': current, 'commentary': current_enabled})
 
 
 def _page_difference(pages, key):
@@ -113,6 +140,32 @@ def _page_difference(pages, key):
         if held[:3] == key[:3] and held[4:] == key[4:]:
             return 'limit'
     return 'projection'
+
+
+class _PageScrubs:
+    """Unmodified public strings only. Admit a batch after validating its policy fence."""
+
+    def __init__(self, cache, session_id, revision):
+        self.cache = cache
+        self.scope = session_id, revision
+        self.pending = set()
+
+    def __contains__(self, text):
+        return text in self.pending or (self.scope, text) in self.cache.scrubs
+
+    def add(self, text):
+        self.pending.add(text)
+
+    def publish(self):
+        cache = self.cache
+        with cache.lock:
+            for text in self.pending:
+                key = self.scope, text
+                size = sys.getsizeof(text) + 256
+                if key not in cache.scrubs and size <= cache.BYTES // 4:
+                    cache.scrubs[key] = size
+                    cache.scrub_size += size
+            cache.trim_scrubs()
 
 
 class TranscriptCache:
@@ -130,6 +183,16 @@ class TranscriptCache:
         self.size = 0
         self.lineages = OrderedDict()
         self.lineage_size = 0
+        self.scrubs = OrderedDict()
+        self.scrub_size = 0
+
+    def page_scrubs(self, session_id, revision):
+        return _PageScrubs(self, session_id, revision)
+
+    def trim_scrubs(self):
+        limit = min(self.BYTES // 4, self.BYTES - self.size)
+        while self.scrubs and self.scrub_size > limit:
+            self.scrub_size -= self.scrubs.popitem(last=False)[1]
 
     def lineage(self, session_id, proof, load, valid):
         with self.lock:
@@ -200,25 +263,31 @@ class TranscriptCache:
                 entry['generation'] = generation
                 self.sessions.move_to_end(session_id)
                 page = entry['pages'][key]
-        result = _decode_page(page)
+        def refresh(result, tail):
+            return self.put(session_id, key, policy, generation, entry['lineage'], entry['token'],
+                            result, tail=tail, replace=page)
+
+        result = _decode_page(page, refresh)
         if result is None:
             note_page_hit(False, 'refit')
         return result
 
-    def put(self, session_id, key, policy, generation, lineage, token, result, *, tail=None):
+    def put(self, session_id, key, policy, generation, lineage, token, result, *, tail=None, replace=None):
         reply = result
         projection = None
-        if tail and tail.get('refit'):
-            note_page_hit(False, 'refit')
+        if tail and tail.get('unstable'):
+            note_page_hit(False, 'unstable')
             return reply
-        if tail and tail.get('projection'):
-            home, inputs = tail['projection']
-            rows = list(result['rows'])
-            for index, _ in inputs:
-                rows[index] = None
-            result = {**result, 'rows': rows}
-            projection = home, _pack(json.dumps(inputs, ensure_ascii=False))
-        encoded, clean, size = _encode(result, projection is None)
+        if tail and 'display_revision' in tail:
+            inputs = tail.get('projection')
+            packed = None
+            if inputs:
+                changes = [(index, None if 'codex_message_items' not in row and
+                            {**row, 'row_kind': 'message'} == result['rows'][index] else row)
+                           for index, row in inputs]
+                packed = _pack(json.dumps(changes, ensure_ascii=False))
+            projection = tail['home'], packed, tail['display_revision'], tail.get('commentary')
+        encoded, clean, size = _encode(result, True)
         reply = _with_frame(reply, clean)
         if clean is None or clean is encoded:
             encoded = _pack(encoded)
@@ -229,6 +298,8 @@ class TranscriptCache:
             size += sys.getsizeof(projection[1])
         with self.lock:
             entry = self.sessions.get(session_id)
+            if replace is not None and (entry is None or entry['pages'].get(key) is not replace):
+                return reply
             if entry is None or (entry['policy'], entry['lineage'], entry['token']) != (policy, lineage, token):
                 self._drop(session_id)
                 entry = self.sessions[session_id] = {'policy': policy, 'lineage': lineage, 'token': token,
@@ -244,6 +315,7 @@ class TranscriptCache:
             self.sessions.move_to_end(session_id)
             while self.sessions and (len(self.sessions) > self.SESSIONS or self.size > self.BYTES):
                 self._drop(next(iter(self.sessions)))
+            self.trim_scrubs()
             if session_id not in self.sessions:
                 note_page_hit(False, 'capacity')
         return reply

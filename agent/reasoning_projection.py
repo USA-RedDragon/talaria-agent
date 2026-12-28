@@ -19,7 +19,16 @@ _PRIVATE = ('reasoning_details', 'codex_reasoning_items', 'anthropic_content_blo
             '_anthropic_content_blocks', 'bedrock_content_blocks')
 
 
-def _message_items(value):
+def _scrub(text, memo):
+    if memo is not None and text in memo:
+        return text
+    visible = redact_assistant_reply(text)
+    if memo is not None and visible == text:
+        memo.add(text)
+    return visible
+
+
+def _message_items(value, memo):
     """Keep the visible Responses fallback, never opaque fields. A key can span parts."""
     encoded = isinstance(value, str)
     if encoded:
@@ -38,7 +47,7 @@ def _message_items(value):
             continue
         text = ''.join(part['text'] for part in parts if isinstance(part, dict) and isinstance(part.get('text'), str))
         visible = {'role': 'assistant', 'type': 'message',
-                   'content': [{'type': 'output_text', 'text': redact_assistant_reply(text)}]}
+                   'content': [{'type': 'output_text', 'text': _scrub(text, memo)}]}
         if item.get('phase') in ('commentary', 'final_answer', 'analysis'):
             visible['phase'] = item['phase']
         out.append(visible)
@@ -46,6 +55,10 @@ def _message_items(value):
 
 
 def public_message(row: dict) -> dict:
+    return _public_message(row, None)
+
+
+def _public_message(row, memo):
     """Copy before masking: the caller may hold the same row for the next API request."""
     if not isinstance(row, dict) or row.get('role') != 'assistant':
         return row
@@ -55,9 +68,9 @@ def public_message(row: dict) -> dict:
             del out[key]
     for key in ('reasoning', 'reasoning_content', 'display_reasoning'):
         if out.get(key) is not None:
-            out[key] = redact_assistant_reply(out[key]) if isinstance(out[key], str) else None
+            out[key] = _scrub(out[key], memo) if isinstance(out[key], str) else None
     if out.get('codex_message_items') is not None:
-        out['codex_message_items'] = _message_items(out['codex_message_items'])
+        out['codex_message_items'] = _message_items(out['codex_message_items'], memo)
     return out
 
 

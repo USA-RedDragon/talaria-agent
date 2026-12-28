@@ -20,6 +20,13 @@ import threading
 _VAULT_REDACTION_MAX_PER_PROFILE = 64
 _VAULT_REDACTION_VALUES: dict = {}  # profile home → ordered {value: None}
 _VAULT_REDACTION_LOCK = threading.Lock()
+_REVISIONS: dict[str, object] = {}
+
+
+def vault_revision():
+    home = _vault_scope()
+    with _VAULT_REDACTION_LOCK:
+        return home, _REVISIONS.get(home)
 
 
 def _vault_scope() -> str:
@@ -38,19 +45,25 @@ def register_vault_redaction_value(value) -> None:
         return
     normalized = value.replace("\r", "").replace("\n", "")
     with _VAULT_REDACTION_LOCK:
-        bucket = _VAULT_REDACTION_VALUES.setdefault(_vault_scope(), {})
+        home = _vault_scope()
+        bucket = _VAULT_REDACTION_VALUES.setdefault(home, {})
+        previous = tuple(bucket)
         for v in (value, normalized):
             if v:
                 bucket.pop(v, None)  # re-registering refreshes recency
                 bucket[v] = None
         while len(bucket) > _VAULT_REDACTION_MAX_PER_PROFILE:
             del bucket[next(iter(bucket))]
+        if previous != tuple(bucket):
+            _REVISIONS[home] = object()
 
 
 def clear_vault_redaction_values() -> None:
     """Drop the current profile's registered values (profile teardown / explicit lock)."""
     with _VAULT_REDACTION_LOCK:
-        _VAULT_REDACTION_VALUES.pop(_vault_scope(), None)
+        home = _vault_scope()
+        if _VAULT_REDACTION_VALUES.pop(home, None):
+            _REVISIONS[home] = object()
 
 
 def vault_prefix_start(text: str) -> int:

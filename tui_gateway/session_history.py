@@ -429,9 +429,9 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if m.get("display_metadata"):
             msg["display_metadata"] = m["display_metadata"]
         messages.append(msg)
-    if before_projection is not None:
-        before_projection(messages)
-    return project_history_commentary(messages, home=profile_home)
+    if before_projection is None:
+        return project_history_commentary(messages, home=profile_home)
+    return project_history_commentary(messages, home=profile_home, before_projection=before_projection)
 
 
 def _coerce_seed_history(value: Any) -> list[dict]:

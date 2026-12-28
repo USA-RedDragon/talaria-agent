@@ -84,12 +84,24 @@ _ENV_POLICY_BY_HOME: dict = {}     # home key -> raw HERMES_REDACT_SECRETS from 
 _CONFIG_POLICY_BY_HOME: dict = {}  # home key -> raw security.redact_secrets from its config, or None
 
 
+_POLICY_REVISIONS: dict[str, object] = {}
+_POLICY_LOCK = threading.Lock()
+
+
+def _note_policy(settings, home_key, raw):
+    value = None if raw is None else str(raw)
+    with _POLICY_LOCK:
+        if home_key not in settings or settings[home_key] != value:
+            _POLICY_REVISIONS[home_key] = object()
+            settings[home_key] = value
+
+
 def note_env_policy(home_key: str, raw) -> None:
-    _ENV_POLICY_BY_HOME[home_key] = None if raw is None else str(raw)
+    _note_policy(_ENV_POLICY_BY_HOME, home_key, raw)
 
 
 def note_config_policy(home_key: str, raw) -> None:
-    _CONFIG_POLICY_BY_HOME[home_key] = None if raw is None else str(raw)
+    _note_policy(_CONFIG_POLICY_BY_HOME, home_key, raw)
 
 
 def resolve_profile_policy(home) -> None:
@@ -1910,6 +1922,19 @@ def _has_known_prefix_substring(text: str) -> bool:
 # concern. See #64229.
 _PLUGIN_PREFIX_PATTERNS: dict = {}
 _registry_lock = threading.Lock()
+_PATTERN_REVISION = object()
+
+
+def redaction_revision(home_key):
+    """Opaque change fences, never registry values. Sample around a display projection."""
+    from agent.redact_secret_sources import source_revision
+    from agent.redact_vault_values import vault_revision
+
+    with _registry_lock:
+        patterns = _PATTERN_REVISION
+    with _POLICY_LOCK:
+        policy = _POLICY_REVISIONS.get(home_key)
+    return patterns, policy, vault_revision(), source_revision(home_key), _redact_enabled()
 
 
 def _plugin_patterns() -> list:
@@ -1920,7 +1945,8 @@ def _plugin_patterns() -> list:
 def _rebuild_prefix_matcher() -> None:
     """Recompile the prefix alternation and pre-screen substrings; callers read the
     module globals at call time, so the swap propagates immediately."""
-    global _PREFIX_RE, _PREFIX_SUB_RE, _PREFIX_SUBSTRINGS
+    global _PREFIX_RE, _PREFIX_SUB_RE, _PREFIX_SUBSTRINGS, _PATTERN_REVISION
+    _PATTERN_REVISION = object()
     combined = _PREFIX_PATTERNS + _plugin_patterns()
     _PREFIX_RE = _compile_prefix_matcher(combined)
     _PREFIX_SUB_RE = _compile_prefix_sub_matcher(combined)

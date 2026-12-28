@@ -48,6 +48,14 @@ def _keep_phones() -> bool:
     return batch[home]
 
 
+def display_revision():
+    from agent.redact import redaction_revision
+    from hermes_constants import hermes_home_key
+
+    home = hermes_home_key()
+    return home, _keep_phones(), redaction_revision(home)
+
+
 def chat_keeps_phone_numbers() -> bool:
     """True only when the active profile's config.yaml sets ``security.redact_phone_numbers: false``.
     Any other value, or a config that cannot be read, keeps phone numbers masked (fails closed)."""
