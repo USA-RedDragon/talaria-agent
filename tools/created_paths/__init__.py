@@ -1860,15 +1860,23 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
     return [_clone_json(fresh[e["path"]]) for e in entries if e["path"] in found and e["path"] in fresh]
 
 
-def _settle_candidates(ledger: _Ledger, me: str) -> tuple:
+class _StatPaths(tuple):
+    def __new__(cls, paths: Iterable[str]):
+        return super().__new__(cls, dict.fromkeys(p for p in paths if _valid_path(p)))
+
+    @functools.cached_property
+    def script(self) -> str:
+        return "for p in " + " ".join(map(_q, self)) + "; do " + _STAT_ONE + "done; echo DONE"
+
+
+def _settle_candidates(ledger: _Ledger, me: str) -> _StatPaths:
     """The existing valid paths of ``me``'s lane in this ledger version, in row order, each once."""
     with _LOADED_LOCK:
         hit = ledger.lane_rows.get(("settle", me))
     if hit is not None:
         return hit
     mine = _ledger_lane_test(ledger, me)
-    paths = tuple(dict.fromkeys(p for e in _all_entries(ledger.data)
-                                if e.get("exists", True) and _valid_path(p := e.get("path")) and mine(e)))
+    paths = _StatPaths(e.get("path") for e in _all_entries(ledger.data) if e.get("exists", True) and mine(e))
     with _LOADED_LOCK:
         ledger.lane_rows[("settle", me)] = paths
     return paths
@@ -1884,7 +1892,7 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
     paths = _settle_candidates(_ledger(key), me)
     if not paths:
         return []
-    found = stat_paths(run, list(paths))
+    found = stat_paths(run, paths)
     if found is None:
         return []
     missing = {p for p in paths if p not in found}
@@ -2681,12 +2689,13 @@ def _parse_stats(out: str, paths: Iterable[str]) -> dict[str, dict]:
     return found
 
 
-def stat_paths(run: Run, paths: list[str]) -> Optional[dict[str, dict]]:
+def stat_paths(run: Run, paths: Iterable[str]) -> Optional[dict[str, dict]]:
     """Path -> ``{"dir", "size"}`` for each of ``paths`` that exists; ``None`` when the probe failed."""
-    paths = [p for p in dict.fromkeys(paths) if _valid_path(p)]
+    if not isinstance(paths, _StatPaths):
+        paths = _StatPaths(paths)
     if not paths:
         return {}
-    script = "for p in " + " ".join(_q(p) for p in paths) + "; do " + _STAT_ONE + "done; echo DONE"
+    script = paths.script
     try:
         code, out = run(script)
     except Exception:

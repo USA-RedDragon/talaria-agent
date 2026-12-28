@@ -156,6 +156,30 @@ def test_settle_gone_walks_each_creator_once_per_ledger(store, backend, monkeypa
     assert spent < 1.0
 
 
+def test_settlement_reuses_only_the_probe_not_its_answer(store, monkeypatch):
+    entries = [{"path": f"{HOME}/a file's name {i}", "by": CHAT, "source": "file_tool"} for i in range(2200)]
+    path = cp._file(CHAT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    calls = []
+    paths = [e["path"] for e in entries]
+    expected = "for p in " + " ".join(map(cp._q, paths)) + "; do " + cp._STAT_ONE + "done; echo DONE"
+
+    def run(script):
+        calls.append(script)
+        present = paths if len(calls) == 1 else paths[1:]
+        return 0, "".join(f"f\t1\t{p}\n" for p in present) + "DONE"
+
+    agent = _agent(CHAT)
+    assert cp.settle_gone(agent, run) == []
+    quotes = _count(monkeypatch, cp, "_q")
+    assert cp.settle_gone(agent, run) == paths[:1]
+    assert calls == [expected, expected]
+    assert not quotes
+    assert cp.settle_gone(agent, run) == []
+    assert calls[-1] != expected
+
+
 def test_settle_gone_matches_a_per_row_lane_walk(store, backend):
     rng = random.Random(2)
     ids, tree = _seed(rng, n=4000)
