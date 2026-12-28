@@ -202,7 +202,9 @@ def _search_filter_clauses(
     sessions, both inside the query so LIMIT cannot be filled by out-of-scope hits. ``compacted_in_session``
     keeps only that session's rows that left its live transcript: compaction-archived rows plus
     superseded originals (``SUPERSEDED_ORIGINAL_SQL``)."""
-    if role_filter:
+    if role_filter and len(role_filter) == 1 and role_filter[0] == 'tool':
+        where.append("m.role = 'tool'")
+    elif role_filter:
         where.append(f"m.role IN ({','.join('?' for _ in role_filter)})")
         params.extend(role_filter)
     if compacted_in_session is not None:

@@ -17,6 +17,38 @@ def search_store(tmp_path):
         yield db
 
 
+def test_recent_tool_matches_stop_after_the_requested_page(search_store, monkeypatch):
+    from contextlib import contextmanager
+
+    db = search_store
+    db._write_sql(
+        "INSERT INTO messages(session_id, role, content, timestamp) VALUES ('visible', 'tool', ?, ?)",
+        [('unrelated', i) for i in range(1000)] + [('needle', 1000)] * 3, many=True)
+    with db._read_ctx() as conn:
+        conn.execute('SELECT id FROM messages LIMIT 1').fetchone()
+    steps = 0
+    read = db._read_ctx
+
+    def count():
+        nonlocal steps
+        steps += 10
+        return 0
+
+    @contextmanager
+    def traced(**kwargs):
+        with read(**kwargs) as conn:
+            conn.set_progress_handler(count, 10)
+            try:
+                yield conn
+            finally:
+                conn.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(db, '_read_ctx', traced)
+    hits = search_messages(db, 'needle', role_filter=['tool'], fields=('id',), limit=2, offset=1)
+    assert hits == [{'id': 1002}, {'id': 1001}]
+    assert 0 < steps < 1000, steps
+
+
 def test_tool_substring_search_skips_ineligible_payloads(search_store):
     db = search_store
     noise = "unrelated " * 512
