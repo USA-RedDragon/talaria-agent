@@ -226,7 +226,7 @@ def _read_child_page(authority, store, generation, ref, binding, held, limit, in
              'goal': goal, 'context': context}
     result = {'session_id': ref.session_id, **page, **brief}
     if token is not None and tail.get('proven', True):
-        cache.put(cache_id, key, policy, generation, lineage, token, result, tail=tail)
+        result = cache.put(cache_id, key, policy, generation, lineage, token, result, tail=tail)
         if (end := tail.get('cursor')) and end != cursor:
             cache.put(cache_id, key[:2] + (end,) + key[3:], policy, generation, lineage, token,
                       {'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False, **brief})

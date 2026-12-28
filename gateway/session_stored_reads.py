@@ -593,27 +593,27 @@ async def transcript(connection, ref, params):
     cache_id = (ref.session_id, scope)
     live = authority.sessions.get(ref.session_id)
     key = ('transcript', binding, cursor, limit, inline_images, tool_details)
-    policy = None
+    policy = proof = None
     if live is not None and live.source is not None:
         authorize(connection, ref, params, 'session:read')
         proof = _route_proof(authority, live)
-        if proof is not None:
+        if proof is not None and cache.may_have_page(cache_id, key):
             policy, cached = await asyncio.to_thread(
                 _cached_page, store, cache, cache_id, key, proof)
             if authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live):
-                policy = None
+                policy = proof = None
             elif cached is not None:
                 authorize(connection, ref, params, 'session:read')
                 note_page_hit(True)
                 return cached
     target = await _readable_target(connection, ref, params)
-    if policy is not None and (authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live)):
-        policy = None
+    if proof is not None and (authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live)):
+        policy = proof = None
     live = authority.sessions.get(ref.session_id)
     read_only = live is None or live.source is None
 
     def read():
-        kept_policy = policy
+        kept_policy = page_policy(proof) if policy is None and proof is not None else policy
         generation = store.sessions.read_generation()
         if read_only:
             kept_policy = page_policy(('read-only', target, live and live.route))
@@ -634,7 +634,7 @@ async def transcript(connection, ref, params):
                          and store.messages.transcript_token(lineage) == token))):
             remember = partial(cache.put, cache_id, policy=kept_policy, generation=generation, lineage=lineage,
                                token=token)
-            remember(key=key, result=result, tail=tail)
+            result = remember(key=key, result=result, tail=tail)
             if (end := tail.get('cursor')) and end != cursor:
                 remember(key=('transcript', binding, end, limit, inline_images, tool_details),
                          result={'session_id': ref.session_id, 'rows': [], 'next_cursor': end, 'reset': False})

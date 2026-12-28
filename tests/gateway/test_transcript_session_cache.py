@@ -77,6 +77,79 @@ async def test_a_repeat_read_survives_other_sessions_writes_with_one_statement(t
         store.close_all_db_handles()
 
 
+def test_large_history_pages_use_fast_compression_and_round_trip():
+    zstd = pytest.importorskip('compression.zstd')
+    from gateway.session_poll_cache import TranscriptCache
+
+    cache = TranscriptCache()
+    result = {'rows': [{'text': 'large page 🌍' * 30000}]}
+    cache.put('s', 'page', 'p', 'g', ('s',), 't', result)
+    encoded = cache.sessions['s']['pages']['page'][0]
+    assert 'large page 🌍' in zstd.decompress(encoded).decode()
+    hit = cache.get('s', 'page', 'p', 'g', None)
+    assert hit == result
+    hit['rows'].clear()
+    assert cache.get('s', 'page', 'p', 'g', None) == result
+
+
+@pytest.mark.asyncio
+async def test_new_history_cursor_reuses_the_clean_frame_on_its_first_reply(tmp_path, monkeypatch):
+    import json
+
+    from tui_gateway import frame_encode
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        await rpc(client, 'session.resume')
+        store.persistence.messages.append_batch('chat0000', [
+            NewMessage(role='assistant', content=str(i) + '🌍' * 200) for i in range(510)])
+        first = await _page(client, 'chat0000', order='latest')
+        assert first['next_cursor']
+        second = await _page(client, 'chat0000', order='latest', cursor=first['next_cursor'])
+        assert second['rows']
+
+        async def redundant(*args, **kwargs):
+            pytest.fail('already encoded this page for the cache')
+
+        monkeypatch.setattr(frame_encode, 'encode_sliced', redundant)
+        for result in (first, second):
+            reply = {'jsonrpc': '2.0', 'id': 1, 'result': result}
+            assert await frame_encode.encode_frame_sliced(reply, 'peer', None) == json.dumps(reply, ensure_ascii=False)
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_unseen_history_cursors_skip_the_cache_validation_worker(tmp_path, monkeypatch):
+    from gateway import rpc_latency, session_stored_reads
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        await rpc(client, 'session.resume')
+        append_message(store.persistence, 'chat0000', 'assistant', 'third')
+        probes = []
+        original = session_stored_reads._cached_page
+
+        def validate(*args):
+            probes.append(1)
+            return original(*args)
+
+        monkeypatch.setattr(session_stored_reads, '_cached_page', validate)
+        first = await rpc(client, 'session.transcript', order='latest', limit=1)
+        assert first['next_cursor']
+        params = {'order': 'latest', 'cursor': first['next_cursor'], 'limit': 1}
+        with rpc_latency.observe('session.transcript', params):
+            second = await rpc(client, 'session.transcript', **params)
+            assert rpc_latency.current_stages()['miss_cursor'] == 1
+        assert probes == []
+        assert await rpc(client, 'session.transcript', **params) == second
+        assert probes == [1]
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
 def test_the_cache_is_bounded_per_session_and_in_sessions():
     from gateway.session_poll_cache import TranscriptCache
 

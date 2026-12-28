@@ -3,11 +3,15 @@ import json
 import sys
 import threading
 import time
-import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
 
 from gateway.rpc_latency import note_page_hit
+
+try:
+    from compression import zstd as _page_codec
+except ImportError:
+    import zlib as _page_codec
 
 
 _snapshot = threading.local()
@@ -42,7 +46,10 @@ def _encode(result, frame):
 
 
 def _decode(encoded, clean):
-    result = json.loads(encoded)
+    return _with_frame(json.loads(encoded), clean)
+
+
+def _with_frame(result, clean):
     if clean is not None:
         from tui_gateway.transport import EncodedFrame
         result = EncodedFrame(result)
@@ -66,13 +73,13 @@ def uses_live_redaction(row):
 
 def _pack(text):
     if 256 * 1024 <= sys.getsizeof(text) <= 8 * 1024 * 1024:
-        return zlib.compress(text.encode('utf-8', 'surrogatepass'), 1)
+        return _page_codec.compress(text.encode('utf-8', 'surrogatepass'), 1)
     return text
 
 
 def _unpack(value):
     if isinstance(value, bytes):
-        return zlib.decompress(value).decode('utf-8', 'surrogatepass')
+        return _page_codec.decompress(value).decode('utf-8', 'surrogatepass')
     return value
 
 
@@ -148,6 +155,21 @@ class TranscriptCache:
         if entry is not None:
             self.size -= sum(page[2] for page in entry['pages'].values())
 
+    def may_have_page(self, session_id, key):
+        if not self.lock.acquire(blocking=False):
+            return True
+        try:
+            entry = self.sessions.get(session_id)
+            if entry is None:
+                note_page_hit(False, 'cold')
+                return False
+            if key in entry['pages']:
+                return True
+            note_page_hit(False, _page_difference(entry['pages'], key))
+            return False
+        finally:
+            self.lock.release()
+
     def get(self, session_id, key, policy, generation, token_of):
         with self.lock:
             entry = self.sessions.get(session_id)
@@ -184,10 +206,11 @@ class TranscriptCache:
         return result
 
     def put(self, session_id, key, policy, generation, lineage, token, result, *, tail=None):
+        reply = result
         projection = None
         if tail and tail.get('refit'):
             note_page_hit(False, 'refit')
-            return
+            return reply
         if tail and tail.get('projection'):
             home, inputs = tail['projection']
             rows = list(result['rows'])
@@ -196,6 +219,7 @@ class TranscriptCache:
             result = {**result, 'rows': rows}
             projection = home, _pack(json.dumps(inputs, ensure_ascii=False))
         encoded, clean, size = _encode(result, projection is None)
+        reply = _with_frame(reply, clean)
         if clean is None or clean is encoded:
             encoded = _pack(encoded)
             if clean is not None:
@@ -222,6 +246,7 @@ class TranscriptCache:
                 self._drop(next(iter(self.sessions)))
             if session_id not in self.sessions:
                 note_page_hit(False, 'capacity')
+        return reply
 
 
 def transcript_cache_for(authority):
