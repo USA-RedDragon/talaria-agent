@@ -138,6 +138,41 @@ def test_repeated_deltas_materialize_only_at_boundaries(monkeypatch, sequence_fi
     assert len(objects) <= 2
 
 
+@pytest.mark.parametrize("order", ["dso", "dos", "sod", "sdo", "ods", "osd"])
+def test_padded_arguments_use_the_validated_envelope(order, monkeypatch):
+    monkeypatch.setattr(codex_stream_batch, "time", SimpleNamespace(monotonic=lambda: 0))
+    events = []
+    for i in range(80):
+        fields = {
+            "d": ("delta", '{"file":"x\\y"}\n' if i % 2 else " λ"),
+            "s": ("sequence_number", i),
+            "o": ("obfuscation", f"p{i}"),
+        }
+        event = dict(type="response.function_call_arguments.delta", item_id="fc", output_index=0)
+        event.update(fields[key] for key in order)
+        events.append(event)
+    frames = [b"data: " + json.dumps(e).encode() for e in events]
+    layout = codex_stream_batch._layout(frames[1])
+    assert layout
+    for bad in [b'"bad\\!"', b'"x", "error":1', b'null', b'"\x00"']:
+        assert not codex_stream_batch._continuation(frames[2].replace(b'"p2"', bad), layout)
+    assert not codex_stream_batch._continuation(frames[2].replace(b'"fc"', b'"other"'), layout)
+    original = codex_stream_batch._delta
+    calls = []
+
+    def parse(frame):
+        calls.append(frame)
+        return original(frame)
+
+    monkeypatch.setattr(codex_stream_batch, "_delta", parse)
+    batch = codex_stream_batch.DeltaBatch(SSEDecoder())
+    seen = []
+    batch.consume = lambda event, buffered=False: seen.append(event)
+    assert not list(batch.iter_bytes(iter([b"\n\n".join(frames) + b"\n\n"])))
+    assert seen == [events[0], dict(events[1], delta="".join(e["delta"] for e in events[1:]))]
+    assert calls == frames[:2]
+
+
 @pytest.mark.parametrize("sequence_first", [False, True])
 def test_continuation_requires_the_entire_valid_envelope(sequence_first):
     data = dict(type="response.output_text.delta", item_id="msg", output_index=0)
@@ -163,3 +198,19 @@ def test_continuation_requires_the_entire_valid_envelope(sequence_first):
         b'"\\u0064elta":"extra"',
     ]:
         assert codex_stream_batch._layout(frame[:-1] + b", " + extra + b"}") is None
+
+def test_lifecycle_events_reach_consumer_without_sdk_round_trip():
+    batch = codex_stream_batch.DeltaBatch(SSEDecoder())
+    seen = []
+    batch.consume = lambda event, buffered=False: seen.append((event, buffered))
+    first = dict(type="response.output_text.delta", item_id="m", output_index=0, delta="a")
+    second = dict(first, delta="b")
+    created = dict(type="response.created", response={"id": "r"})
+    done = dict(type="response.output_text.done", text="ab")
+    events = [created, first, second, done, first]
+    chunk = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+    assert not list(batch.iter_bytes(iter([chunk])))
+    assert seen == [(created, False), (first, False), (second, True), (done, False), (first, False)]
+    error = dict(done, error={"message": "bad"})
+    wire = b"data: " + json.dumps(error).encode() + b"\n\n"
+    assert [event.json() for event in batch.iter_bytes(iter([wire]))] == [error]

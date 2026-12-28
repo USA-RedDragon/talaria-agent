@@ -19,6 +19,18 @@ _KINDS = {
 }
 
 
+_LIFECYCLE = {
+    "response.created",
+    "response.in_progress",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.output_text.done",
+    "response.reasoning_summary_part.added",
+    "response.reasoning_summary_part.done",
+    "response.reasoning_summary_text.done",
+    "response.reasoning_text.done",
+}
+
 _DATA_PREFIX = re.compile(rb"(?:event: *+response\.[^\n\x80-\xff]*+\n)?data:[ \t\r]*+")
 _JSON = json.JSONDecoder()
 
@@ -37,7 +49,11 @@ def _delta(frame):
     if (end != len(text) and text[end:].strip(" \t\r")) or data.get("error"):
         return None
     kind = data.get("type")
-    if type(kind) is not str or kind not in _KINDS:
+    if type(kind) is not str:
+        return None
+    if kind in _LIFECYCLE:
+        return data
+    if kind not in _KINDS:
         return None
     delta = data.get("delta")
     if type(delta) is not str or not delta:
@@ -54,13 +70,21 @@ def _delta(frame):
 
 _DELTA_FIELD = re.compile(r'"delta"\s*:\s*"')
 _SEQUENCE_FIELD = re.compile(r'"sequence_number"\s*:\s*(0|[1-9][0-9]*)')
+_PADDING_FIELD = re.compile(r'"obfuscation"\s*:\s*"')
 _UINT = re.compile(r"0|[1-9][0-9]{0,18}")
 
 
 def _layout(frame):
-    """Freeze the exact envelope of a validated record with two unambiguous scalar slots."""
+    """Freeze the exact envelope of a validated record except for unambiguous scalar slots."""
     text = frame.decode("utf-8")
     start = _DATA_PREFIX.match(frame).end()
+    delta = _DELTA_FIELD.search(text, start)
+    if not delta:
+        return None
+    left = delta.end()
+    _, right = json.decoder.scanstring(text, left)
+    text = text[:left] + text[right - 1:]
+    right = left + 1
     if (
         "\\" in text
         or text.count("{", start) != 1
@@ -68,36 +92,39 @@ def _layout(frame):
         or text.count('"sequence_number"', start) != 1
     ):
         return None
-    delta = _DELTA_FIELD.search(text, start)
     seq = _SEQUENCE_FIELD.search(text, start)
-    if not delta or not seq:
+    if not seq:
         return None
-    left, right = delta.end(), text.index('"', delta.end()) + 1
-    if left < seq.start(1):
-        return text[:left], text[right : seq.start(1)], text[seq.end() :], False
-    return text[: seq.start(1)], text[seq.end() : left], text[right:], True
+    slots = [(left, right, "delta"), (seq.start(1), seq.end(), "sequence")]
+    padding = _PADDING_FIELD.search(text, start)
+    if padding and text.count('"obfuscation"', start) == 1:
+        slots.append((padding.end(), text.index('"', padding.end()) + 1, "padding"))
+    pieces = []
+    at = 0
+    for begin, end, kind in sorted(slots):
+        pieces.append((text[at:begin], kind))
+        at = end
+    return pieces, text[at:]
 
 
 def _continuation(frame, layout):
-    prefix, middle, suffix, sequence_first = layout
+    pieces, suffix = layout
     try:
         text = frame.decode("utf-8")
-        if not text.startswith(prefix):
-            return None
-        at = len(prefix)
-        if sequence_first:
-            seq = _UINT.match(text, at)
-            if not seq or not text.startswith(middle, seq.end()):
+        at = 0
+        for literal, kind in pieces:
+            if not text.startswith(literal, at):
                 return None
-            at = seq.end() + len(middle)
-        delta, at = json.decoder.scanstring(text, at)
-        if not sequence_first:
-            if not text.startswith(middle, at):
-                return None
-            seq = _UINT.match(text, at + len(middle))
-            if not seq:
-                return None
-            at = seq.end()
+            at += len(literal)
+            if kind == "sequence":
+                seq = _UINT.match(text, at)
+                if not seq:
+                    return None
+                at = seq.end()
+            else:
+                value, at = json.decoder.scanstring(text, at)
+                if kind == "delta":
+                    delta = value
         if text[at:] == suffix:
             return delta
     except ValueError:
@@ -209,7 +236,7 @@ class DeltaBatch:
 
     Deliver ordinary deltas straight to the same fenced assembler. Keep each
     JSON value isolated; concatenating untrusted payloads into an array would
-    accept invalid frames. Delegate structural, error and unfamiliar records
+    accept invalid frames. Delegate output items, terminal, error and unfamiliar records
     to the SDK. Persistent SSE ids and non-LF framing hand back the whole tail.
     """
 
@@ -331,7 +358,7 @@ class DeltaBatch:
                         self.parts.append(part)
                         continue
                 event = _delta(frame) if self.consume is not None else None
-                if event is not None:
+                if event is not None and event["type"] in _KINDS:
                     if self.add(event, frame):
                         return
                     continue
@@ -339,6 +366,10 @@ class DeltaBatch:
                     return
                 self.blocked = 0
                 self.key = None
+                if event is not None:
+                    if self.consume(event):
+                        return
+                    continue
                 if (
                     frame.startswith(b"id:")
                     or b"\nid:" in frame
