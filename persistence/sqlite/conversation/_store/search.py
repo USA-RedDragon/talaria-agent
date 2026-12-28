@@ -194,14 +194,16 @@ def _search_filter_clauses(
     exclude_sources: Optional[list[str]], role_filter: Optional[list[str]],
     after_ts: Optional[int] = None, before_ts: Optional[int] = None,
     session_ids: Optional[list[str]] = None, compacted_in_session: Optional[str] = None,
-    include_live_steers: bool = False) -> None:
+    include_live_steers: bool = False, like_predicate: Optional[str] = None) -> None:
     """Append the visibility/source/role/session-start predicates every search route shares. Live
     rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
     rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
     ``sessions.started_at`` (inclusive / exclusive) and ``session_ids`` scopes to those
     sessions, both inside the query so LIMIT cannot be filled by out-of-scope hits. ``compacted_in_session``
     keeps only that session's rows that left its live transcript: compaction-archived rows plus
-    superseded originals (``SUPERSEDED_ORIGINAL_SQL``)."""
+    superseded originals (``SUPERSEDED_ORIGINAL_SQL``). For a date or source restriction across
+    sessions, gate the substring scan on session eligibility: SQLite otherwise pushes it before
+    the join. The inner WHEN keeps the boolean terms short-circuiting."""
     if role_filter and len(role_filter) == 1 and role_filter[0] == 'tool':
         where.append("m.role = 'tool'")
     elif role_filter:
@@ -218,22 +220,29 @@ def _search_filter_clauses(
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
-    where.append(not_trashed_sql("s"))  # a trashed chat's messages stay out of every search
+    scope = [not_trashed_sql("s")]
     if source_filter is not None:
-        where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
+        scope.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)
     if exclude_sources is not None:
-        where.append(f"s.source NOT IN ({','.join('?' for _ in exclude_sources)})")
+        scope.append(f"s.source NOT IN ({','.join('?' for _ in exclude_sources)})")
         params.extend(exclude_sources)
     if after_ts is not None:
-        where.append("s.started_at >= ?")
+        scope.append("s.started_at >= ?")
         params.append(int(after_ts))
     if before_ts is not None:
-        where.append("s.started_at < ?")
+        scope.append("s.started_at < ?")
         params.append(int(before_ts))
+    if (like_predicate and role_filter == ["tool"] and session_ids is None
+            and (after_ts is not None or before_ts is not None or source_filter)):
+        where.append(f"CASE WHEN {' AND '.join(scope)} THEN CASE WHEN ({like_predicate}) THEN 1 END END")
+        return
+    where.extend(scope)
     if session_ids is not None:
         where.append(f"m.session_id IN ({','.join('?' for _ in session_ids) or 'NULL'})")
         params.extend(session_ids)
+    if like_predicate:
+        where.append(f"({like_predicate})")
 
 
 _SEARCH_MESSAGE_RESULT_FIELDS = (
@@ -634,8 +643,7 @@ def _search_messages_like_fallback(
         return []
     where: list[str] = []
     params: list = []
-    _search_filter_clauses(where, params, **filters)
-    where.append(f"({predicate})")
+    _search_filter_clauses(where, params, like_predicate=predicate, **filters)
     order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
     return _like_rows(holder, where, [snippet_term, *params, *like_params, limit, offset],
                        order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")

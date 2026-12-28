@@ -49,6 +49,40 @@ def test_recent_tool_matches_stop_after_the_requested_page(search_store, monkeyp
     assert 0 < steps < 1000, steps
 
 
+def test_tool_search_skips_payloads_outside_the_session_scope(search_store, monkeypatch):
+    import sqlite3
+    from contextlib import closing, contextmanager
+
+    db = search_store
+    db._write_sql("INSERT INTO sessions(id, source, started_at) VALUES ('old', 'cli', 10)")
+    db._write_sql(
+        "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'tool', ?, ?)",
+        [(sid, sid * 4096, i) for sid in ('old', 'excluded', 'trashed') for i in range(100)]
+        + [('visible', 'needle', 200)], many=True,
+    )
+    searched = []
+    read = db._read_ctx
+
+    @contextmanager
+    def traced(**kwargs):
+        with read(**kwargs) as conn, closing(sqlite3.connect(":memory:")) as reference:
+            def like(pattern, text, escape):
+                searched.append(len(text))
+                return reference.execute("SELECT like(?, ?, ?)", (pattern, text, escape)).fetchone()[0]
+
+            conn.create_function("like", 3, like)
+            try:
+                yield conn
+            finally:
+                conn.create_function("like", 3, None)
+
+    monkeypatch.setattr(db, "_read_ctx", traced)
+    hits = search_messages(db, "needle", role_filter=["tool"], exclude_sources=["cron"],
+                           after_ts=99, fields=("session_id",))
+    assert hits == [{"session_id": "visible"}]
+    assert searched and max(searched) == len("needle")
+
+
 def test_tool_substring_search_skips_ineligible_payloads(search_store):
     db = search_store
     noise = "unrelated " * 512
