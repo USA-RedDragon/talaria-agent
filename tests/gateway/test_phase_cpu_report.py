@@ -56,6 +56,19 @@ def test_report_replaces_snapshot_with_lifetime_totals_and_window_deltas(tmp_pat
     assert "gateway.rpc.session.transcript" not in lines[1]
 
 
+def test_info_summary_preserves_timing_through_log_redaction(tmp_path, monkeypatch, caplog, reporting_owner):
+    from agent.redact import RedactingFormatter
+    from gateway import phase_cpu_report
+
+    rows = {"turn.post.token_accounting": {"cpu_ns": 100_000_000, "wall_ns": 200_000_000, "count": 3}}
+    monkeypatch.setattr(phase_cpu_report, "snapshot", lambda: rows)
+    with caplog.at_level(logging.INFO, logger="gateway.phase_cpu_report"):
+        phase_cpu_report.write_window(tmp_path / "logs", {}, 300)
+    line = next(record for record in caplog.records if record.name == "gateway.phase_cpu_report")
+    rendered = RedactingFormatter("%(message)s").format(line)
+    assert "turn.post.token_accounting (100.000ms/3)" in rendered
+
+
 @pytest.mark.asyncio
 async def test_periodic_report_publishes_completed_phases_without_any_rpc(tmp_path, monkeypatch, reporting_owner):
     from gateway import phase_cpu_report

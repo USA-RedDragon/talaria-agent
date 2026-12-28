@@ -173,7 +173,7 @@ async def test_early_boundary_turn_resumes_on_the_next_gateway_while_another_sti
         assert after[label]["count"] > before.get(label, {}).get("count", 0)
         assert after[label]["cpu_ns"] > before.get(label, {}).get("cpu_ns", 0)
     messages = [record.getMessage() for record in caplog.records if record.name == "gateway.phase_cpu_report"]
-    assert any(line.startswith("phase cpu (restart carry") and "gateway.restart_carry=" in line for line in messages)
+    assert any(line.startswith("phase cpu (restart carry") and "gateway.restart_carry (" in line for line in messages)
 
 
 @pytest.mark.asyncio
