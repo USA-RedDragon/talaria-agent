@@ -46,6 +46,8 @@ def is_interrupted_tool_result(content: Any) -> bool:
         return False
     output = content
     if content.lstrip().startswith("{"):
+        if "[" not in content and r"\u005" not in content:
+            return False
         try:
             envelope = json.loads(content)
         except ValueError:
@@ -93,13 +95,17 @@ def strip_interrupted_tool_tails(agent_history: list[dict[str, Any]]) -> list[di
             while j < n and agent_history[j].get("role") == "tool":
                 j += 1
             tool_results = agent_history[i + 1:j]
-            if any(is_interrupted_tool_result(m.get("content", "")) for m in tool_results):
+            first = next((k for k, result in enumerate(tool_results)
+                          if is_interrupted_tool_result(result.get("content", ""))), None)
+            if first is None:
+                cleaned.extend(agent_history[i:j])
+            else:
                 calls = msg.get("tool_calls") or []
                 if _any_side_effecting(calls):
                     call_names = {_call_id(call): _call_name(call) for call in calls}
-                    cleaned.append(msg)
-                    for tool_result in tool_results:
-                        if is_interrupted_tool_result(tool_result.get("content", "")):
+                    cleaned.extend(agent_history[i:i + 1 + first])
+                    for k, tool_result in enumerate(tool_results[first:]):
+                        if k == 0 or is_interrupted_tool_result(tool_result.get("content", "")):
                             name = call_names.get(str(tool_result.get("tool_call_id") or ""), "")
                             disposition, content = _orphan_recovery(name, _INTERRUPTED_NOTICES)
                             tool_result = {**tool_result, "effect_disposition": disposition, "content": content}
@@ -107,8 +113,8 @@ def strip_interrupted_tool_tails(agent_history: list[dict[str, Any]]) -> list[di
                 else:
                     logger.debug("Stripping interrupted read-only assistant→tool replay block (indices %d–%d, tool_results=%d)",
                                  i, j - 1, len(tool_results))
-                i = j
-                continue
+            i = j
+            continue
         if msg.get("role") == "tool" and is_interrupted_tool_result(msg.get("content", "")):
             logger.debug("Stripping orphan interrupted tool result from replay history")
         else:

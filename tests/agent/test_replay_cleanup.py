@@ -131,6 +131,33 @@ def _send(agent, history, idx=None):
     return request
 
 
+def test_replay_decodes_only_possible_interrupts_once(monkeypatch):
+    from agent import replay_cleanup
+    from types import SimpleNamespace
+
+    decoded = []
+
+    def loads(text):
+        decoded.append(text)
+        return json.loads(text)
+
+    monkeypatch.setattr(replay_cleanup, "json", SimpleNamespace(loads=loads))
+    ordinary = json.dumps({"output": "a long line\n" * 1000, "exit_code": 1})
+    quoted = json.dumps({"output": "[Command interrupted]", "exit_code": 0})
+    escaped = r'{"output":"line\n\u005bEXECUTION interrupted\u005D","exit_code":-1}'
+    history = [
+        _assistant_tc("terminal"), _tool(ordinary),
+        _assistant_tc("terminal"), _tool(quoted),
+        _assistant_tc("terminal"), _tool(escaped),
+        _user("continue"),
+    ]
+    cleaned = canonicalize_replay_history(history, now=10_000.0)
+    assert cleaned[:5] == history[:5]
+    assert cleaned[5]["effect_disposition"] == "unknown"
+    assert cleaned[6:] == history[6:]
+    assert decoded == [quoted, escaped]
+
+
 def test_send_wire_matches_replay_wire_after_db_round_trip(tmp_path):
     """The bytes a resumed session replays and the bytes the live send path emits for the
     same persisted prefix are identical through the real transport, sidecars applied; the
