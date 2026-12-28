@@ -63,6 +63,30 @@ def _count_visits(monkeypatch):
     return seen
 
 
+def test_cold_foreign_scan_keeps_ownership_without_loading_inactive_chats(store):
+    active = f"{HOME}/active"
+    cold = f"{HOME}/cold"
+    _write("active", [_row(active, "active", 0)])
+    _write("cold", [_row(f"{cold}/{i}", "cold", i) for i in range(1000)])
+    warm = cp._ledger("active")
+    assert cp._other_chat_paths("active", {active, cold}) == {cold}
+    assert cp._LOADED.get("active") is warm
+    assert "cold" not in cp._LOADED
+    memo = cp._FOREIGN[cp.store_dir()]
+    for table in (memo.exact, memo.stripped):
+        assert len({id(owners) for owners in table.values()}) == 2
+    shared = f"{cold}/1"
+    _write("other", [_row(shared, "other", 0)])
+    cp._note_change(cp._file("other"))
+    assert cp._other_chat_paths("cold", {shared, f"{cold}/2"}) == {shared}
+    assert cp._other_chat_paths("other", {shared, shared + "/child"}) == {shared, shared + "/child"}
+    cp.user_mark("cold", [shared], deleted=True)
+    assert cp._other_chat_paths("other", {shared}) == set()
+    assert cp._other_chat_paths("cold", {shared}) == {shared}
+    cp.user_mark("other", [shared], deleted=True)
+    assert not cp._other_chat_paths("active", {shared})
+
+
 def test_put_counts_only_the_changed_paths(store, monkeypatch):
     _seed_big()
     for n in range(OTHERS):

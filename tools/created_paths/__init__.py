@@ -563,7 +563,8 @@ def _log_stat(path: Path) -> tuple:
     return (st.st_ino, st.st_size)
 
 
-def _read_snapshot(key: str, path: Path, empty: dict, load_base: Optional[Callable] = None) -> _Ledger:
+def _read_snapshot(key: str, path: Path, empty: dict, load_base: Optional[Callable] = None, *,
+                   roots_only: bool = False) -> _Ledger:
     if load_base is None:
         load_base = _load_uncached
     try:
@@ -588,8 +589,9 @@ def _read_snapshot(key: str, path: Path, empty: dict, load_base: Optional[Callab
         if data is empty:
             return _Ledger(None, empty)
         ledger = _replay(key, path, data, None, 0, base, log)
-    with _LOADED_LOCK:
-        _LOADED[key] = ledger
+    if not roots_only or (hit is not None and hit.stamp is not None and hit.stamp[0][4] == base[4]):
+        with _LOADED_LOCK:
+            _LOADED[key] = ledger
     return ledger
 
 
@@ -2331,21 +2333,23 @@ class _Foreign:
         self.ino, self.offset = ino, offset
         self.listed: Optional[int] = None
         self.roots: dict[str, tuple] = {}
-        self.exact: dict[str, dict[str, int]] = {}
-        self.stripped: dict[str, dict[str, int]] = {}
+        self.exact: dict[str, frozenset[str]] = {}
+        self.stripped: dict[str, frozenset[str]] = {}
         self.above: dict[str, dict[str, int]] = {}
 
     @staticmethod
     def _count(table: dict, keys: Iterable[str], chat: str, step: int) -> None:
+        """Exact and stripped roots are sets per chat; only ancestors need branch counts."""
+        single = frozenset((chat,))
         for k in keys:
-            owners = table.setdefault(k, {})
-            n = owners.get(chat, 0) + step
-            if n:
-                owners[chat] = n
+            if step > 0:
+                owners = table.setdefault(k, single)
+                if owners is not single:
+                    table[k] = owners | single
+            elif table[k] == single:
+                del table[k]
             else:
-                owners.pop(chat, None)
-                if not owners:
-                    del table[k]
+                table[k] = table[k] - single
 
     def _apply(self, chat: str, exact: Iterable[str], stripped: Iterable[str], step: int) -> None:
         exact = tuple(exact)
@@ -2429,7 +2433,7 @@ def _settled_roots(chat: str, load_base: Optional[Callable] = None) -> tuple:
     path = _file(chat)
     with _read_gate(path):
         empty = {"chat": chat, "entries": [], "tree": {}, "names": {}}
-        return _read_snapshot(chat, path, empty, load_base).live_roots
+        return _read_snapshot(chat, path, empty, load_base, roots_only=True).live_roots
 
 
 def _foreign_index() -> _Foreign:
