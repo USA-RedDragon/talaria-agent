@@ -184,6 +184,33 @@ def test_listing_borrows_the_ledger_instead_of_copying_it(store, backend, monkey
     assert spent < 1.0
 
 
+def test_warm_list_reuses_lane_projection_but_refreshes_age_and_existence(store, backend, monkeypatch):
+    clock = [10_000]
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    ids, tree = _seed(random.Random(33), n=4000)
+    agent = _agent(CHAT)
+    before = json.loads(cp.leftovers_tool(agent=agent))
+    assert before["count"] > 200
+    child = _agent(ids[0], tree)
+    restricted = json.loads(cp.leftovers_tool(agent=child))
+    assert 0 < restricted["count"] < before["count"]
+    coverage = _count(monkeypatch, cp, "uncovered_entries")
+    ages = _count(monkeypatch, cp, "_age")
+    clock[0] += 86400
+    after = json.loads(cp.leftovers_tool(agent=agent))
+    assert after["count"] == before["count"]
+    assert after["total_size"] == before["total_size"]
+    assert [e["path"] for e in after["entries"]] == [e["path"] for e in before["entries"]]
+    assert after["entries"][0]["age"] != before["entries"][0]["age"]
+    assert not coverage
+    assert len(ages) <= 200
+    missing = after["entries"][0]["path"]
+    backend.missing.add(missing)
+    fresh = json.loads(cp.leftovers_tool(agent=agent))
+    assert missing not in {e["path"] for e in fresh["entries"]}
+    assert backend.stats == 4
+
+
 def test_retiring_cache_rows_recompacts_only_what_they_touch(store, backend, monkeypatch):
     rng = random.Random(4)
     _seed(rng)

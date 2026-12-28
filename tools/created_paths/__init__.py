@@ -3386,6 +3386,35 @@ def _forget_inner(data: dict, path: str) -> None:
             got["items"] = [i for i in got["items"] if not _within(str(i.get("path")), path)]
 
 
+@dataclass(frozen=True)
+class _ListPage:
+    total_size: int
+    count: int
+    top: list[dict]
+    listed: set
+    folders: list[dict]
+
+
+def _list_page(agent: Any, data: dict) -> _ListPage:
+    ledger = _published(chat_key(agent), data)
+    key = ("list", creator_id(agent))
+    if ledger is not None:
+        with _LOADED_LOCK:
+            hit = ledger.lane_rows.get(key)
+        if hit is not None:
+            return hit
+    live = [e for e in _lane_entries(agent, data) if e.get("exists", True)]
+    total = sum(int(e.get("size") or 0) for e in uncovered_entries(live))
+    folders = [e for e in live if e.get("dir")]
+    listed = {e.get("path") for e in live} if folders else set()
+    live.sort(key=lambda e: -(e.get("size") or 0))
+    page = _ListPage(total, len(live), live[:200], listed, folders)
+    if ledger is not None:
+        with _LOADED_LOCK:
+            ledger.lane_rows[key] = page
+    return page
+
+
 def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: str = "", agent: Any = None) -> str:
     agent = agent if agent is not None else current_agent()
     key = chat_key(agent)
@@ -3397,12 +3426,9 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         if settle_gone(agent):
             data = _snapshot(key)
         me, names = creator_id(agent), data.get("names") or {}
-        entries = list(_lane_entries(agent, data))
-        total_size = sum(int(e.get("size") or 0) for e in uncovered_entries(entries))
+        page = _list_page(agent, data)
         rows = []
-        for e in entries:
-            if not e.get("exists", True):
-                continue
+        for e in page.top:
             row = {k: e.get(k) for k in ("path", "by", "tool", "size", "dir", "exists", "decision")}
             row["exists"] = True
             row["goal"] = "" if row["by"] == key else str(names.get(row["by"]) or "")
@@ -3412,10 +3438,11 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
             if e.get("sudo") is True:
                 row["sudo"] = True
             rows.append(row)
-        listed = {r["path"] for r in rows}
-        for i in inner_items(agent, data, [e for e in entries if e.get("exists", True)], agent_run(agent)):
-            if i["path"] in listed:
+        count = page.count
+        for i in inner_items(agent, data, page.folders, agent_run(agent)):
+            if i["path"] in page.listed:
                 continue
+            count += 1
             rows.append({"path": i["path"], "by": i["by"], "size": i["size"], "dir": True, "exists": True,
                          "inside": i["inside"], "kind": i["kind"], "mine": i["by"] == me,
                          "creator": "this chat" if i["by"] == key else i["by"],
@@ -3423,7 +3450,7 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         rows.sort(key=lambda r: -(r.get("size") or 0))
         mine = _lane_test(data, me)
         omitted = sum(n for by, n in (data.get("trace_paths_omitted") or {}).items() if mine({"by": by}))
-        result = {"ok": True, "chat": key, "count": len(rows), "total_size": total_size, "entries": rows[:200]}
+        result = {"ok": True, "chat": key, "count": count, "total_size": page.total_size, "entries": rows[:200]}
         if omitted:
             result["trace_paths_omitted"] = omitted
         return json.dumps(result, ensure_ascii=False)
