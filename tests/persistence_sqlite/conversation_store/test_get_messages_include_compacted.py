@@ -433,18 +433,27 @@ class TestDisplayDedupe:
             (sid,),
         ).fetchall()
 
-        changes = db._conn.total_changes
+        conn = db._conn
+        conn.executescript("""
+            CREATE TEMP TABLE updated_messages(id INTEGER NOT NULL);
+            CREATE TEMP TRIGGER audit_message_updates AFTER UPDATE ON main.messages
+            BEGIN INSERT INTO updated_messages VALUES (new.id); END;
+        """)
+        revision_query = "SELECT transcript_revision FROM sessions WHERE id = ?"
+        revision = conn.execute(revision_query, (sid,)).fetchone()[0]
+
         set_message_reaction(db, sid, row_ids[1], "👍", author="user")
-        # The reacted row and its session's transcript_revision (a transcript poller's cursor keys on it).
-        assert db._conn.total_changes - changes == 2
-        assert db._conn.execute(
+
+        assert [row[0] for row in conn.execute("SELECT id FROM updated_messages")] == [row_ids[1]]
+        assert conn.execute(revision_query, (sid,)).fetchone()[0] == revision + 1
+        assert conn.execute(
             "SELECT id, display_order, display_identity FROM messages WHERE session_id = ? ORDER BY id",
             (sid,),
         ).fetchall() == before
 
-        changes = db._conn.total_changes
+        changes = conn.total_changes
         get_messages(db, sid, include_compacted=True)
-        assert db._conn.total_changes == changes
+        assert conn.total_changes == changes
 
     def test_display_backfill_rewrites_only_changed_identity_group(self, db):
         sid = "identity-update"
