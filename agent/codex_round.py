@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from agent import phase_cpu
+from collections import OrderedDict
 from sys import getsizeof
+from threading import RLock
+from weakref import ref
+
+from agent import phase_cpu
 
 from agent.sdk_transform_bypass import (
     bypass_sdk_request_transform,
@@ -66,9 +70,57 @@ _WIRE_EVENTS = {
 }
 
 
+_INPUT_BUDGET = 96 * 1024 * 1024
+_input_lru = OrderedDict()
+_input_lock = RLock()
+
+
+def _forget_input(key):
+    with _input_lock:
+        _input_lru.pop(key, None)
+
+
+class _InputPrefix:
+    __slots__ = ("__weakref__", "entry", "key")
+
+    def __init__(self):
+        self.entry = None
+        self.key = None
+
+    def read(self):
+        with _input_lock:
+            if self.entry is not None:
+                _input_lru.move_to_end(self.key)
+            return self.entry
+
+    def store(self, saved, encoded, row_bytes):
+        weight = getsizeof(encoded) + getsizeof(saved) + row_bytes
+        if weight > _INPUT_BUDGET:
+            return False
+        with _input_lock:
+            if self.key is None:
+                self.key = ref(self, _forget_input)
+            _input_lru.pop(self.key, None)
+            used = sum(_input_lru.values())
+            while used + weight > _INPUT_BUDGET:
+                key, size = _input_lru.popitem(last=False)
+                used -= size
+                oldest = key()
+                if oldest is not None:
+                    oldest.entry = None
+            self.entry = saved, encoded, row_bytes
+            _input_lru[self.key] = weight
+        return True
+
+
 def _array(cache, field, rows, dumps):
     events = _WIRE_EVENTS[field]
-    previous, encoded = cache.get(field, ((), b"[]"))
+    prefix = cache.get(field)
+    if field == "input":
+        entry = prefix.read() if prefix is not None else None
+        previous, encoded, row_bytes = entry or ((), b"[]", 0)
+    else:
+        previous, encoded = prefix or ((), b"[]")
     count = len(previous)
     replace_last = False
     invalidation = None
@@ -107,10 +159,22 @@ def _array(cache, field, rows, dumps):
         else:
             saved = snapshot(rows)
             encoded = dumps(saved)
-        if len(encoded) <= _MAX_BYTES and len(rows) <= _MAX_ITEMS:
-            cache[field] = saved, encoded
-        else:
-            over_bytes = len(encoded) > _MAX_BYTES
+        over_bytes = len(encoded) > (_INPUT_BUDGET if field == "input" else _MAX_BYTES)
+        if not over_bytes and len(rows) <= _MAX_ITEMS:
+            if field == "input":
+                if count:
+                    if replace_last:
+                        row_bytes -= _retained_size(entry[0][-1])
+                    row_bytes += sum(map(_retained_size, tail))
+                else:
+                    row_bytes = sum(map(_retained_size, saved))
+                prefix = prefix or _InputPrefix()
+                over_bytes = not prefix.store(saved, encoded, row_bytes)
+                if not over_bytes:
+                    cache[field] = prefix
+            else:
+                cache[field] = saved, encoded
+        if over_bytes or len(rows) > _MAX_ITEMS:
             phase_cpu.cache_event(events["skip_size" if over_bytes else "skip_items"])
             if cache.pop(field, None) is not None:
                 phase_cpu.cache_event(events["invalidate_size" if over_bytes else "invalidate_items"])

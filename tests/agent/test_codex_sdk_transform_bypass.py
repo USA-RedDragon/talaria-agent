@@ -102,7 +102,7 @@ def test_wire_prefix_reports_cold_hit_append_and_revision():
 def test_wire_prefix_reports_oversize_on_cold_send_and_warm_eviction(monkeypatch):
     from agent import codex_round
 
-    monkeypatch.setattr(codex_round, "_MAX_BYTES", 1024)
+    monkeypatch.setattr(codex_round, "_INPUT_BUDGET", 4096)
     before = phase_cpu.snapshot()
     kwargs = _wire_kwargs()
     rows = [{"role": "user", "content": f"message {i}"} for i in range(8)]
@@ -114,6 +114,31 @@ def test_wire_prefix_reports_oversize_on_cold_send_and_warm_eviction(monkeypatch
     for reason, count in {"skip_size": 3, "invalidate_size": 1, "hit": 1, "miss": 3}.items():
         name = f"request_cache.wire_input.{reason}"
         assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
+
+
+def test_wire_prefix_budget_is_shared_but_snapshots_are_lane_private(monkeypatch):
+    from agent import codex_round as wire
+    from openai._base_client import openapi_dumps
+
+    monkeypatch.setattr(wire, "_INPUT_BUDGET", 11 * 1024 * 1024)
+    lanes = [{}, {}, {}]
+    calls = []
+
+    def dumps(value):
+        calls.append(len(value))
+        return openapi_dumps(value)
+
+    def send(index):
+        rows = [{"content": str(index) + "x" * 2**21}]
+        assert wire._array(lanes[index], "input", rows, dumps) == openapi_dumps(rows)
+
+    for index in (0, 1, 0, 2, 0, 1):
+        send(index)
+    assert calls == [1] * 4
+    lanes[1].clear()
+    send(2)
+    send(0)
+    assert calls == [1] * 5
 
 
 class TestIsPlainJsonData:

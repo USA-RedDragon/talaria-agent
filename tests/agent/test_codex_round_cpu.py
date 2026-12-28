@@ -573,6 +573,7 @@ def test_sdk_overrides_and_limits(replay, monkeypatch):
     agent.first_seen.set()
     kwargs, _, _ = request(agent, history()[:13])
     monkeypatch.setattr(codex_round, "_MAX_BYTES", 256)
+    monkeypatch.setattr(codex_round, "_INPUT_BUDGET", 256)
     for overrides in (
         {},
         {"extra_body": {"input": [dict(role="user", content="override")]}},
