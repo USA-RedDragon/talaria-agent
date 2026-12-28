@@ -1,4 +1,7 @@
-"""Indexed, immutable pages of canonical Leftovers rows. Only the gateway on 3.14+ writes these."""
+"""Indexed, immutable pages of canonical Leftovers rows.
+
+Enable writes only once every overlapping and rollback image can read them.
+"""
 from __future__ import annotations
 
 import bisect
@@ -20,6 +23,7 @@ _TRAILER = struct.Struct('<II')
 _PAGE_ROWS = 4096
 _MIN_ROWS = 50_000
 LEGACY_BYTES = 32 << 20
+WRITE_PACKED = False
 
 
 class InvalidBase(OSError):
@@ -27,7 +31,7 @@ class InvalidBase(OSError):
 
 
 def should_convert(path, legacy):
-    if not legacy and (zstd is None or path.stat().st_size < LEGACY_BYTES):
+    if not legacy and (not WRITE_PACKED or zstd is None or path.stat().st_size < LEGACY_BYTES):
         return False
     with path.open('rb') as f:
         header = f.read(len(MAGIC))
@@ -37,7 +41,7 @@ def should_convert(path, legacy):
 
 
 def large(entries):
-    if zstd is None:
+    if not WRITE_PACKED or zstd is None:
         return False
     if isinstance(entries, Entries):
         return True

@@ -13,6 +13,11 @@ KEY = 'large-ledger'
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 14), reason='stdlib zstd')
 
 
+@pytest.fixture(autouse=True)
+def _enable_packed_writes(monkeypatch):
+    monkeypatch.setattr(cp.packed, 'WRITE_PACKED', True)
+
+
 def _fixture(groups, seed=0):
     rng = random.Random(seed)
     names = {f'worker-{i:012d}': f'Build dependency {i} ' + 'target ' * 16 for i in range(min(4095, groups))}

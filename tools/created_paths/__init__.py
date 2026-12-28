@@ -694,9 +694,11 @@ def _read_base(path: Path):
     if raw.startswith(packed.MAGIC):
         return packed.read(raw, decode_record)
     try:
-        return decode_record(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise packed.InvalidBase("invalid Leftovers base encoding") from exc
+    del raw
+    return decode_record(text)
 
 
 def _proof_context(data: dict, table: str):
