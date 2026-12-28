@@ -180,6 +180,85 @@ def test_carry_does_not_rearm_a_read_pause(monkeypatch):
     assert not agent._interrupt_waiters
 
 
+def test_tls_backlog_stops_at_retirement():
+    from agent.codex_stream_batch import DeltaBatch, _TLSStream
+
+    reads = []
+
+    class Socket:
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def recv(self, size):
+            reads.append(size)
+            return b"abc"
+
+    def check():
+        if len(reads) == 2:
+            raise TimeoutError("retired")
+        return False
+
+    sock = Socket()
+    network = _TLSStream(sock)
+    batch = DeltaBatch(SSEDecoder(), interrupted=check)
+    network.reader.batch = batch
+    batch.consume = lambda *args, **kwargs: False
+    batch.pending = {"delta": "a"}
+    batch.deadline = float("inf")
+    with pytest.raises(TimeoutError, match="retired"):
+        network.read(9, timeout=30)
+    assert reads == [9, 6]
+    assert sock.timeout == 30
+
+
+@pytest.mark.parametrize("stop", ["blocked", "eof", "error", "cancel", "limit"])
+def test_tls_pending_batch_reads_available_records_only(stop, monkeypatch):
+    import httpcore
+
+    monkeypatch.setattr("httpcore._backends.sync.is_socket_readable", lambda sock: False)
+
+    from agent.codex_stream_batch import DeltaBatch, _StopRead, _TLSStream
+
+    calls = []
+    timeouts = []
+
+    class Socket:
+        def settimeout(self, timeout):
+            timeouts.append(timeout)
+
+        def recv(self, size):
+            calls.append(size)
+            if len(calls) <= 2:
+                return b"abc"
+            if stop == "blocked":
+                raise ssl.SSLWantReadError()
+            if stop == "eof":
+                return b""
+            if stop == "error" and len(calls) == 3:
+                raise ConnectionResetError("peer reset")
+            pytest.fail("unexpected extra pull")
+
+    network = _TLSStream(Socket())
+    batch = DeltaBatch(
+        SSEDecoder(), interrupted=lambda: stop == "cancel" and len(calls) >= 2
+    )
+    network.reader.batch = batch
+    batch.consume = lambda *args, **kwargs: False
+    batch.pending = {"delta": "a"}
+    batch.deadline = float("inf")
+    assert network.read(6 if stop == "limit" else 9, timeout=30) == b"abcabc"
+    assert timeouts == [0, 30]
+    if stop == "error":
+        del network.reader.batch
+        assert network.get_extra_info("is_readable")
+        with pytest.raises(httpcore.ReadError, match="peer reset"):
+            network.read(9, timeout=30)
+    elif stop == "cancel":
+        with pytest.raises(_StopRead):
+            network.read(9, timeout=30)
+    assert len(calls) == (2 if stop in ("cancel", "limit") else 3)
+
+
 def test_drain_keeps_sdk_events_after_terminal():
     from agent.codex_stream_batch import DeltaBatch
 
@@ -244,6 +323,8 @@ def test_tls_read_windows(monkeypatch, end):
         def recv(self, size):
             if agent._interrupt_requested:
                 pytest.fail("read after cancellation")
+            if len(reads) == len(payloads):
+                return b""
             due = (len(reads) + 1) * gap
             if due > now[0]:
                 if self.timeout == 0:

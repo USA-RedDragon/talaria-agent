@@ -6,7 +6,7 @@ import threading
 import time
 from itertools import chain
 
-from httpcore import ReadError
+from httpcore import ReadError, ReadTimeout
 from httpcore._backends.sync import SyncStream
 
 
@@ -76,8 +76,53 @@ class _TLSStream(SyncStream):
     def __init__(self, sock):
         super().__init__(sock)
         self.reader = threading.local()
+        self._read_error = None
+
+    def get_extra_info(self, info):
+        if info == "is_readable" and self._read_error is not None:
+            return True
+        return super().get_extra_info(info)
+
+    def _read_ready(self, batch, max_bytes, timeout):
+        try:
+            try:
+                first = super().read(max_bytes, 0.0)
+            except ReadError as exc:
+                if isinstance(
+                    exc.__cause__, (ssl.SSLWantReadError, ssl.SSLWantWriteError)
+                ):
+                    return None
+                raise
+            if not first:
+                return first
+            parts = [first]
+            remaining = max_bytes - len(first)
+            while (
+                remaining > 0
+                and len(parts) < 32
+                and time.monotonic() < batch.deadline
+                and not batch.interrupted()
+            ):
+                try:
+                    data = self._sock.recv(remaining)
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    break
+                except OSError as exc:
+                    self._read_error = exc.with_traceback(None)
+                    break
+                if not data:
+                    break
+                parts.append(data)
+                remaining -= len(data)
+            return b"".join(parts)
+        finally:
+            self._sock.settimeout(timeout)
 
     def read(self, max_bytes, timeout=None):
+        if self._read_error is not None:
+            exc, self._read_error = self._read_error, None
+            error = ReadTimeout if isinstance(exc, TimeoutError) else ReadError
+            raise error(exc) from exc
         batch = getattr(self.reader, "batch", None)
         if batch is None or batch.consume is None:
             return super().read(max_bytes, timeout)
@@ -88,15 +133,9 @@ class _TLSStream(SyncStream):
             if batch.flush() or batch.interrupted():
                 raise _StopRead
         if batch.pending is not None:
-            try:
-                return super().read(max_bytes, 0.0)
-            except ReadError as exc:
-                if not isinstance(
-                    exc.__cause__, (ssl.SSLWantReadError, ssl.SSLWantWriteError)
-                ):
-                    raise
-            finally:
-                self._sock.settimeout(timeout)
+            data = self._read_ready(batch, max_bytes, timeout)
+            if data is not None:
+                return data
             if batch.flush():
                 raise _StopRead
             if batch.blocked >= 3:
