@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from agent import phase_cpu
+from sys import getsizeof
+
 from agent.sdk_transform_bypass import (
     bypass_sdk_request_transform,
     sdk_transform_enabled,
@@ -10,6 +12,7 @@ from agent.sdk_transform_bypass import (
 
 _MAX_BYTES = 2 * 1024 * 1024
 _MAX_ITEMS = 4096
+_ESTIMATE_TEXT_BYTES = 16 * 1024 * 1024
 
 
 def snapshot(value):
@@ -205,8 +208,6 @@ def create_stream(agent, client, kwargs):
 
 
 def _retained_size(value):
-    from sys import getsizeof
-
     size = getsizeof(value)
     if type(value) is dict:
         size += sum(getsizeof(k) + _retained_size(v) for k, v in value.items())
@@ -286,8 +287,36 @@ class RequestPrefix:
         )
 
 
+def _estimate_snapshot(value):
+    """Detach JSON containers and budget borrowed immutable strings separately."""
+    kind = type(value)
+    if kind is str:
+        return value, 0, getsizeof(value)
+    if value is None or kind is bool or kind is int or kind is float:
+        return value, getsizeof(value), 0
+    structure = text = 0
+    if kind is dict:
+        saved = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("not a plain JSON key")
+            saved[key], nested, borrowed = _estimate_snapshot(item)
+            structure += nested
+            text += getsizeof(key) + borrowed
+    elif kind is list:
+        saved = []
+        for item in value:
+            child, nested, borrowed = _estimate_snapshot(item)
+            saved.append(child)
+            structure += nested
+            text += borrowed
+    else:
+        raise TypeError("not plain JSON")
+    return saved, structure + getsizeof(saved), text
+
+
 def estimate_messages(cache, messages, *, charge_stale_thinking):
-    """Reuse cumulative estimates only through the first differing wire row."""
+    """Reprice revised rows independently: a volatile system prompt must not evict history."""
     from agent.image_token_cost import current_image_token_cost
     from agent.model_metadata import (
         _estimate_message_tokens_cached,
@@ -298,37 +327,45 @@ def estimate_messages(cache, messages, *, charge_stale_thinking):
         messages = _strip_stale_thinking_for_estimate(messages)
     cost = current_image_token_cost()
     price, previous = cache.get("estimate", (None, ()))
-    count = total = size = 0
-    if price == cost:
-        for (saved, tokens, retained), row in zip(previous, messages):
-            if not matches(saved, row):
-                break
-            count += 1
-            total, size = tokens, retained
-    phase_cpu.cache_event("estimate.hit" if count else "estimate.miss")
-    if count < len(previous):
-        if price != cost:
-            phase_cpu.cache_event("estimate.invalidate_cost")
-        elif count == len(messages):
-            phase_cpu.cache_event("estimate.invalidate_shortened")
-        else:
-            phase_cpu.cache_event("estimate.invalidate_revision")
-    entries = list(previous[:count])
-    for row in messages[count:]:
-        if len(entries) >= _MAX_ITEMS:
+    entries = []
+    total = size = text = 0
+    hit = revised = False
+    for index, row in enumerate(messages):
+        if index >= _MAX_ITEMS:
             phase_cpu.cache_event("estimate.skip_items")
             break
-        try:
-            saved = snapshot(row)
-            size += _retained_size(saved)
-        except (TypeError, RecursionError):
-            phase_cpu.cache_event("estimate.skip_unsupported")
-            break
-        if size > _MAX_BYTES:
+        prior = previous[index] if index < len(previous) else None
+        if prior is not None and matches(prior[0], row):
+            saved, tokens, retained, borrowed = prior
+            if price != cost:
+                tokens = None
+        else:
+            revised |= prior is not None
+            try:
+                saved, retained, borrowed = _estimate_snapshot(row)
+            except (TypeError, RecursionError):
+                phase_cpu.cache_event("estimate.skip_unsupported")
+                break
+            tokens = None
+        size += retained + 128
+        text += borrowed
+        if size > _MAX_BYTES or text > _ESTIMATE_TEXT_BYTES or retained + borrowed > _MAX_BYTES:
             phase_cpu.cache_event("estimate.skip_size")
             break
-        total += _estimate_message_tokens_cached(saved, cost)
-        entries.append((saved, total, size))
+        if tokens is None:
+            tokens = _estimate_message_tokens_cached(saved, cost)
+            entries.append((saved, tokens, retained, borrowed))
+        else:
+            hit = True
+            entries.append(prior)
+        total += tokens
+    phase_cpu.cache_event("estimate.hit" if hit else "estimate.miss")
+    if previous and price != cost:
+        phase_cpu.cache_event("estimate.invalidate_cost")
+    elif revised:
+        phase_cpu.cache_event("estimate.invalidate_revision")
+    elif len(messages) < len(previous):
+        phase_cpu.cache_event("estimate.invalidate_shortened")
     cache["estimate"] = cost, entries
     return total + sum(
         _estimate_message_tokens_cached(row, cost) for row in messages[len(entries) :]

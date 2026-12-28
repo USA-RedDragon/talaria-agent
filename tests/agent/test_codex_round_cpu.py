@@ -1328,3 +1328,40 @@ def test_prune_skips_unchanged_empty_scan(replay, monkeypatch):
     check()
     check()
     assert len(scans) == 6
+
+
+def test_estimate_reuses_wide_history_across_prompt_and_nested_edits(monkeypatch):
+    from agent import codex_round, model_metadata
+
+    rows = [{"role": "system", "content": "guidance"}, *history()[:81]]
+    for row in rows:
+        if row["role"] == "tool":
+            row["content"] += "🔎" * 16000
+    cache = {}
+    visits = []
+    price = model_metadata._estimate_message_tokens_cached
+
+    def observe(row, cost):
+        visits.append(row)
+        return price(row, cost)
+
+    def check():
+        expected = model_metadata.estimate_messages_tokens_rough(rows)
+        visits.clear()
+        assert codex_round.estimate_messages(cache, rows, charge_stale_thinking=True) == expected
+
+    monkeypatch.setattr(model_metadata, "_estimate_message_tokens_cached", observe)
+    check()
+    rows[0]["content"] += " updated" * 600
+    rows[2]["tool_calls"][0]["function"]["arguments"] = "x" * 800
+    rows.extend(tool_round(89))
+    check()
+    assert visits == [rows[0], rows[2], *rows[-2:]]
+    check()
+    assert not visits
+    monkeypatch.setattr(codex_round, "_ESTIMATE_TEXT_BYTES", 1000)
+    check()
+    assert not cache["estimate"][1]
+    rows[-3]["content"] = "changed"
+    check()
+    assert len(visits) == len(rows)
