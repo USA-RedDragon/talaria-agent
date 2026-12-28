@@ -1277,7 +1277,7 @@ def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dic
 
 
 def _codex_delta_stream(stream):
-    """Select the known SDK delta model before validation, only on this new stream.
+    """Select the known SDK event model before validation, only on this new stream.
 
     openai 2.54 tries the entire Responses union for every token before consulting
     its discriminator. Keep SDK framing, errors, close and typed events (including
@@ -1299,8 +1299,13 @@ def _codex_delta_stream(stream):
     try:
         from openai._models import construct_type
         from openai.types.responses import (
-            ResponseFunctionCallArgumentsDeltaEvent, ResponseReasoningSummaryTextDeltaEvent,
-            ResponseReasoningTextDeltaEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
+            ResponseCompletedEvent, ResponseContentPartAddedEvent, ResponseContentPartDoneEvent,
+            ResponseCreatedEvent, ResponseFunctionCallArgumentsDeltaEvent, ResponseFunctionCallArgumentsDoneEvent,
+            ResponseInProgressEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
+            ResponseReasoningSummaryPartAddedEvent, ResponseReasoningSummaryPartDoneEvent,
+            ResponseReasoningSummaryTextDeltaEvent, ResponseReasoningSummaryTextDoneEvent,
+            ResponseReasoningTextDeltaEvent, ResponseReasoningTextDoneEvent, ResponseStreamEvent,
+            ResponseTextDeltaEvent, ResponseTextDoneEvent,
         )
         from pydantic import ValidationError
     except ImportError:
@@ -1309,6 +1314,19 @@ def _codex_delta_stream(stream):
         return stream
 
     models = {
+        "response.created": ResponseCreatedEvent,
+        "response.in_progress": ResponseInProgressEvent,
+        "response.completed": ResponseCompletedEvent,
+        "response.output_item.added": ResponseOutputItemAddedEvent,
+        "response.output_item.done": ResponseOutputItemDoneEvent,
+        "response.content_part.added": ResponseContentPartAddedEvent,
+        "response.content_part.done": ResponseContentPartDoneEvent,
+        "response.output_text.done": ResponseTextDoneEvent,
+        "response.function_call_arguments.done": ResponseFunctionCallArgumentsDoneEvent,
+        "response.reasoning_summary_part.added": ResponseReasoningSummaryPartAddedEvent,
+        "response.reasoning_summary_part.done": ResponseReasoningSummaryPartDoneEvent,
+        "response.reasoning_summary_text.done": ResponseReasoningSummaryTextDoneEvent,
+        "response.reasoning_text.done": ResponseReasoningTextDoneEvent,
         "response.output_text.delta": ResponseTextDeltaEvent,
         "response.function_call_arguments.delta": ResponseFunctionCallArgumentsDeltaEvent,
         "response.reasoning_summary_text.delta": ResponseReasoningSummaryTextDeltaEvent,

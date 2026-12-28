@@ -17,7 +17,7 @@ def _wire(events):
     yield b"data: [DONE]\n\n"
 
 
-def test_codex_deltas_do_not_validate_every_union_member(monkeypatch):
+def test_codex_common_events_do_not_validate_every_union_member(monkeypatch):
     from openai import _models
 
     common = dict(item_id="item", output_index=0, delta="word", sequence_number=1)
@@ -27,7 +27,11 @@ def test_codex_deltas_do_not_validate_every_union_member(monkeypatch):
         dict(common, type="response.reasoning_summary_text.delta", summary_index=0),
         dict(common, type="response.reasoning_text.delta", content_index=0),
         dict(common, type="response.function_call_arguments.delta"),
-        dict(type="response.completed", sequence_number=6, response=dict(id="r", status="completed", output=[])),
+        dict(type="response.function_call_arguments.done", item_id="fc", name="read", output_index=1,
+             arguments="{}", sequence_number=5),
+        dict(type="response.output_item.done", output_index=1, sequence_number=6,
+             item=dict(type="function_call", call_id="call", name="read", arguments="{}", id="fc")),
+        dict(type="response.completed", sequence_number=7, response=dict(id="r", status="completed", output=[])),
     ]
     responses = []
 
@@ -65,7 +69,34 @@ def test_codex_deltas_do_not_validate_every_union_member(monkeypatch):
     assert [(type(e), e.model_dump(), e.model_fields_set) for e in seen] == [
         (type(e), e.model_dump(), e.model_fields_set) for e in expected
     ]
-    assert validated == ["response.completed"]
+    assert validated == []
+
+
+def test_codex_structural_models_match_stock_sdk_on_partial_and_complete_rows():
+    from tests.agent.test_codex_round_cpu import events, mixed_events
+
+    common = dict(item_id="m", output_index=1, content_index=0, summary_index=0, extra="preserved")
+    sources = [*events(), *mixed_events()]
+    sources.extend(dict(common, type=kind, **fields) for kind, fields in [
+        ("response.in_progress", {"response": sources[0]["response"]}),
+        ("response.reasoning_summary_text.done", {"text": "summary"}),
+        ("response.reasoning_text.done", {"text": "finished"}),
+        ("response.function_call_arguments.done", {"arguments": "{}", "name": "scan"}),
+        *((f"response.content_part.{action}", {"part": {"type": "output_text", "text": "word", "annotations": []}})
+          for action in ("added", "done")),
+        *((f"response.reasoning_summary_part.{action}", {"part": {"type": "summary_text", "text": "fact"}})
+          for action in ("added", "done")),
+    ])
+    frames = [dict(event, sequence_number=i) for i, event in enumerate(sources) if not event["type"].endswith(".delta")]
+    frames.extend({"type": kind, "unexpected": [None]} for kind in sorted({event["type"] for event in frames}))
+
+    def projection(stream):
+        return [(type(event), event.model_dump(warnings=False), event.model_fields_set) for event in stream]
+
+    with _client(b"".join(_wire(frames))) as client:
+        expected = projection(_stream(client))
+        assert len(expected) == len(frames)
+        assert projection(codex_runtime._codex_delta_stream(_stream(client))) == expected
 
 
 def _stream(client):
