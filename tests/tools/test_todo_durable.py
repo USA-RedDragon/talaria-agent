@@ -66,6 +66,63 @@ def test_a_narrowed_subagent_keeps_the_todo_list():
 
 # (2) Durable storage in state.db, never the transcript.
 
+def test_todo_writes_prepare_once_outside_writer(db, monkeypatch):
+    from tests.fixtures.storage_holder import raw_holder
+    from tools import todo_durable
+
+    create_session(db, 'large', source='cli')
+    agent = _agent(db, 'large')
+    holder = raw_holder(db)
+    execute = holder._execute_write
+    writes = []
+    locked = []
+    inside = False
+
+    def trace(fn, *args, **kwargs):
+        def observed(conn):
+            nonlocal inside
+            writes.append(1)
+            inside = True
+            try:
+                return fn(conn)
+            finally:
+                inside = False
+        return execute(observed, *args, **kwargs)
+
+    def mutate(store):
+        locked.append(inside)
+        return store.write([{'id': 'a', 'content': 'plan', 'status': 'pending'}], merge=True)
+
+    monkeypatch.setattr(holder, '_execute_write', trace)
+    todo_durable.transact(db, 'large', agent._todo_store, mutate)
+    todo_durable.transact(db, 'large', agent._todo_store, lambda s: None)
+    assert db.sessions.get_todos('large')['todos'] == agent._todo_store.read()
+    assert (len(writes), locked) == (1, [False])
+
+
+def test_concurrent_todo_change_replays_against_exact_latest_row(db, monkeypatch):
+    import sqlite3
+    from tests.fixtures.storage_holder import raw_holder
+
+    create_session(db, 'race', source='cli')
+    agent = _agent(db, 'race')
+    initial = [{'id': 'a', 'content': 'plan', 'status': 'pending'}]
+    assert _call(agent, todos=initial)['durable']
+    holder = raw_holder(db)
+    execute = holder._execute_write
+    incoming = [dict(initial[0], content='another writer')]
+
+    def race(fn, *args, **kwargs):
+        monkeypatch.setattr(holder, '_execute_write', execute)
+        with sqlite3.connect(holder.db_path) as other:
+            other.execute('UPDATE session_todos SET todos_json=? WHERE session_id=?', (json.dumps(incoming), 'race'))
+        return execute(fn, *args, **kwargs)
+
+    monkeypatch.setattr(holder, '_execute_write', race)
+    assert _call(agent, todos=[{'id': 'a', 'status': 'completed'}], merge=True)['durable']
+    assert db.sessions.get_todos('race')['todos'] == [dict(incoming[0], status='completed')]
+
+
 def test_a_fresh_agent_reads_the_stored_list(db):
     create_session(db, "s1", source="cli")
     first = _agent(db, "s1")

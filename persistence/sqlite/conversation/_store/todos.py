@@ -48,7 +48,7 @@ def _row_dict(row) -> Optional[dict[str, Any]]:
             "updated_at": row["updated_at"]}
 
 
-def _pick(conn, ids: list) -> Optional[dict[str, Any]]:
+def _pick_raw(conn, ids: list):
     """The stored row of the first of *ids* that has one."""
     order = {sid: i for i, sid in enumerate(ids)}
     best = None
@@ -61,7 +61,11 @@ def _pick(conn, ids: list) -> Optional[dict[str, Any]]:
                 best = row
         if best is not None:
             break
-    return _row_dict(best)
+    return best
+
+
+def _pick(conn, ids: list):
+    return _row_dict(_pick_raw(conn, ids))
 
 
 def get_session_todos(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
@@ -92,25 +96,42 @@ def update_session_todos(holder: StoreHolder, session_id: str, fn: Callable[[Opt
     stored under *session_id*, None stores nothing. Returns ``result``. An exception from ``fn`` rolls back."""
     if not session_id:
         raise ValueError("session_id is required")
-    need_lineage = object()
-    ids = None
+    def read(ids):
+        with holder._read_ctx() as conn:
+            try:
+                return _pick_raw(conn, ids)
+            except sqlite3.OperationalError as exc:
+                if 'no such table: session_todos' not in str(exc):
+                    raise
+                return None
 
-    def _do(conn):
-        conn.execute(_TODO_LIST_DDL)
-        row = _pick(conn, ids or [session_id])
-        if row is None and ids is None:
-            return need_lineage
-        result, snapshot = fn(row)
-        if snapshot is not None:
+    def prepare(raw):
+        result, snapshot = fn(_row_dict(raw))
+        if snapshot is None:
+            return result, None
+        return result, (json.dumps(snapshot['todos'], ensure_ascii=False), int(snapshot['revision']))
+
+    ids = [session_id]
+    original = read(ids)
+    if original is None:
+        ids = _lineage_back(holder, session_id)
+        if len(ids) > 1:
+            original = read(ids)
+    prepared = prepare(original) if getattr(fn, 'retryable_todo_change', False) is True else None
+    if prepared is not None and prepared[1] is None:
+        return prepared[0]
+
+    def commit(conn):
+        if original is None:
+            conn.execute(_TODO_LIST_DDL)
+        current = _pick_raw(conn, ids)
+        result, values = prepared if prepared is not None and current == original else prepare(current)
+        if values is not None:
             conn.execute(
                 "INSERT INTO session_todos (session_id, todos_json, revision, updated_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(session_id) DO UPDATE SET todos_json = excluded.todos_json, "
                 "revision = excluded.revision, updated_at = excluded.updated_at",
-                (session_id, json.dumps(snapshot["todos"], ensure_ascii=False), int(snapshot["revision"]), time.time()))
+                (session_id, *values, time.time()))
         return result
 
-    result = holder._execute_write(_do)
-    if result is need_lineage:
-        ids = _lineage_back(holder, session_id)
-        return holder._execute_write(_do)
-    return result
+    return holder._execute_write(commit)

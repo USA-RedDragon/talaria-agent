@@ -1,7 +1,7 @@
 """Durable todo lists: every write lands in state.db (``session_todos``) in one transaction.
 
-The agent's ``TodoStore`` is a cache of the stored list. A write loads the stored list inside the
-write transaction, applies the change and saves it, so a fresh AIAgent (the gateway builds one per
+The agent's ``TodoStore`` is a cache of the stored list. A write prepares the change and validates its input
+inside the write transaction before saving it, so a fresh AIAgent (the gateway builds one per
 message), a resumed or restarted chat, and a subagent that updates its parent's items all work on
 one list. A read loads the stored list when it is newer than the cache. Rows are keyed by session
 segment; a read walks the compression lineage back to the newest stored row, so the list follows a
@@ -119,6 +119,7 @@ def transact(db: Any, session_id: str, store: Any, mutate: Callable[[Any], Any],
             saved["snapshot"] = snap if save else None
             return result, (snap if save else None)
 
+        apply.retryable_todo_change = True
         result = db.sessions.update_todos(session_id, apply)
     if saved.get("snapshot") is not None:
         _notify(session_id, saved["snapshot"], origin)
