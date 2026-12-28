@@ -519,7 +519,9 @@ def _log_stat(path: Path) -> tuple:
     return (st.st_ino, st.st_size)
 
 
-def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
+def _read_snapshot(key: str, path: Path, empty: dict, load_base: Optional[Callable] = None) -> _Ledger:
+    if load_base is None:
+        load_base = _load_uncached
     try:
         st = path.stat()
     except FileNotFoundError:
@@ -527,7 +529,7 @@ def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
     except OSError:
         st = None
     if st is None:
-        return _Ledger(None, _load_uncached(key, empty))
+        return _Ledger(None, load_base(key, empty))
     base = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir())
     log = _log_stat(path)
     with _LOADED_LOCK:
@@ -538,7 +540,7 @@ def _read_snapshot(key: str, path: Path, empty: dict) -> _Ledger:
             and log[1] >= hit.offset):
         ledger = _replay(key, path, hit.data, hit, hit.offset, base, log)
     else:
-        data = _load_uncached(key, empty)
+        data = load_base(key, empty)
         if data is empty:
             return _Ledger(None, empty)
         ledger = _replay(key, path, data, None, 0, base, log)
@@ -621,7 +623,7 @@ def _home_cache_roots(home: str) -> frozenset:
     return frozenset(cache_roots(home))
 
 
-def _load_uncached(key: str, empty: dict) -> dict:
+def _load_uncached(key: str, empty: dict, *, mounts: Optional[Callable[[], str]] = None) -> dict:
     try:
         data = json.loads(_file(key).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -635,7 +637,7 @@ def _load_uncached(key: str, empty: dict) -> dict:
     data.setdefault("names", {})
     data["chat"] = key
     unpack_covered(data, _valid_path)
-    entries, _ = _proven_entries(list(_all_entries(data)), key)
+    entries, _ = _proven_entries(list(_all_entries(data)), key, mounts() if mounts else None)
     home = data.get("home") or ""
     roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
     entries = [e for e in entries if not _cached_trace(e, roots)]
@@ -751,11 +753,12 @@ _PROOFS: collections.OrderedDict[str, tuple[frozenset, dict[str, bool]]] = colle
 _PROOF_CHATS = 16
 
 
-def _proven_entries(entries: list, key: str = "") -> tuple[list[dict], int]:
+def _proven_entries(entries: list, key: str = "", table: Optional[str] = None) -> tuple[list[dict], int]:
     """The entries with evidence (each with its ``source``), and how many were dropped. With the chat's
     ``key``, the kernel-mount answers of its last load under the same mount table are reused."""
     out, dropped = [], 0
-    table = _mount_table()
+    if table is None:
+        table = _mount_table()
     points = _pseudo_mounts(table)[0]
     known: dict[str, bool] = {}
     if key:
@@ -2259,12 +2262,13 @@ def _note_change(path: Path) -> None:
         logger.warning("created paths: could not note a change of %s", path.name, exc_info=True)
 
 
-def _settled_roots(chat: str) -> tuple:
+def _settled_roots(chat: str, load_base: Optional[Callable] = None) -> tuple:
     if not chat:
         return _ledger(chat).live_roots
     path = _file(chat)
     with _read_gate(path):
-        return _read_snapshot(chat, path, {"chat": chat, "entries": [], "tree": {}, "names": {}}).live_roots
+        empty = {"chat": chat, "entries": [], "tree": {}, "names": {}}
+        return _read_snapshot(chat, path, empty, load_base).live_roots
 
 
 def _foreign_index() -> _Foreign:
@@ -2282,6 +2286,7 @@ def _foreign_index() -> _Foreign:
     memo = _FOREIGN.get(store)
     if memo is None:
         memo = _FOREIGN[store] = _Foreign(ino, size)
+    load_base = functools.partial(_load_uncached, mounts=functools.cache(_mount_table))
     rotated = memo.ino != ino or size < memo.offset
     if rotated or memo.listed != listed:
         present = chats()
@@ -2289,7 +2294,7 @@ def _foreign_index() -> _Foreign:
             memo.drop(chat)
         for chat in present:
             if rotated or chat not in memo.roots:
-                memo.put(chat, _settled_roots(chat))
+                memo.put(chat, _settled_roots(chat, load_base))
         memo.listed = listed
         if rotated:
             memo.ino, memo.offset = ino, size
@@ -2304,7 +2309,7 @@ def _foreign_index() -> _Foreign:
         end = raw.rfind(b"\n") + 1
         memo.offset += end
         for chat in dict.fromkeys(raw[:end].decode("utf-8", "replace").split()):
-            memo.put(chat, _settled_roots(chat))
+            memo.put(chat, _settled_roots(chat, load_base))
     return memo
 
 

@@ -92,6 +92,32 @@ def _make(home, names):
     return out
 
 
+def test_cold_foreign_scan_reads_one_mount_snapshot_per_pass(store, monkeypatch):
+    home = Path("/home/u")
+    reads = []
+    table = "proc /home/u/kernel proc rw 0 0\n"
+
+    def mounts():
+        reads.append(table)
+        return table
+
+    monkeypatch.setattr(cp, "_mount_table", mounts)
+    for i in range(80):
+        chat = f"other-{i}"
+        _write(chat, [_row(f"{home}/kernel/{i}", chat, i), _row(f"{home}/work/{i}", chat, i)], home)
+    paths = {f"{home}/kernel", f"{home}/work"}
+    assert cp._other_chat_paths(CHAT, paths) == {f"{home}/work"}
+    assert reads == [table]
+    reads.clear()
+    assert cp._other_chat_paths(CHAT, paths) == {f"{home}/work"}
+    assert not reads
+    table = ""
+    _write("added", [_row(f"{home}/kernel/new", "added", 0)], home)
+    cp._note_change(cp._file("added"))
+    assert cp._other_chat_paths(CHAT, paths) == paths
+    assert reads == [table]
+
+
 def test_delete_does_not_stat_every_other_chat(store, monkeypatch):
     def run(script):
         proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
