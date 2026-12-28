@@ -978,8 +978,17 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
             return None
         proved = _proved_coverage(holder, conn, session_id, covered_ids, unresolved_held, watermark)
         carried = _resolve_carried_row_ids(holder, conn, session_id, carried_messages or [])
-        display = _display_inputs(holder, conn, session_id)
-        return token, proved, carried, display
+        cookie, through = token[-2:]
+        display = _display_inputs(holder, conn, session_id, through)
+        origins = {}
+        if through:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_uid_copies'").fetchone():
+                origins = None
+            else:
+                uids = {uid for _, _, _, uid, summary, _ in display if uid and summary}
+                uids.update(message_uid_or_none(msg) for msg in compacted_messages if msg.get("_compressed_summary"))
+                origins = _prefix_origins(conn, session_id, through, uids)
+        return token, proved, carried, (cookie, through, display, origins)
 
     def commit(conn):
         if prepared and _compaction_token(conn, session_id) != prepared[0]:
@@ -1004,13 +1013,27 @@ class _CompactionChanged(Exception):
 
 
 def _compaction_token(conn, session_id):
+    """Fence the read proof, including the settled display prefix and any gap in its invalidation triggers."""
     from persistence.sqlite.conversation._store.stored_reads import _TRANSCRIPT_TOKEN_TRIGGERS
     row = conn.execute(
         f"SELECT (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN "
         f"({_placeholders(_TRANSCRIPT_TOKEN_TRIGGERS)})), s.transcript_revision, r.revision "
         "FROM sessions s LEFT JOIN session_listing_revisions r ON r.session_id = s.id WHERE s.id = ?",
         (*_TRANSCRIPT_TOKEN_TRIGGERS, session_id)).fetchone()
-    return tuple(row) if row and row[0] == len(_TRANSCRIPT_TOKEN_TRIGGERS) else None
+    if not row or row[0] != len(_TRANSCRIPT_TOKEN_TRIGGERS):
+        return None
+    if conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+        "('messages_prefix_insert','messages_prefix_move','messages_prefix_update','messages_prefix_delete') "
+        "OR type = 'table' AND name = 'compaction_display_prefix_v1' "
+        "OR type = 'index' AND name = 'idx_messages_display_identity'"
+    ).fetchone()[0] != 6:
+        return (*row, None, 0)
+    cookie = conn.execute("PRAGMA schema_version").fetchone()[0]
+    prefix = conn.execute(
+        "SELECT through_id FROM compaction_display_prefix_v1 WHERE session_id = ? AND schema_cookie = ?",
+        (session_id, cookie)).fetchone()
+    return (*row, cookie, prefix[0] if prefix else 0)
 
 
 def _archive_and_compact_on_conn(
@@ -1290,7 +1313,42 @@ def _display_inputs(holder, conn, session_id, after=0):
              _display_identity(_display_dedupe_key(holder, row))) for row in rows]
 
 
-def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prior=None, rewind_ids=()) -> None:
+def _prefix_origins(conn, session_id, through, uids, *, indexed=False):
+    """First non-carrier identities. Without the index, prepare before locking, including not-yet-minted UIDs."""
+    origins = {}
+    if not uids:
+        return origins
+    index = "idx_messages_uid_copies" if indexed else "idx_messages_session_id"
+    if None in uids:
+        where, args = "", ()
+    else:
+        where, args = f"AND message_uid IN ({_placeholders(uids)})", tuple(uids)
+    cursor = conn.execute(
+        f"SELECT message_uid, display_identity FROM messages INDEXED BY {index} WHERE session_id = ? {where} "
+        "AND id BETWEEN 1 AND ? AND (active = 1 OR compacted = 1) "
+        "AND NOT COALESCE(_compressed_summary, 0) ORDER BY id",
+        (session_id, *args, through))
+    cursor.row_factory = None
+    for uid, identity in cursor:
+        if uid:
+            origins.setdefault(uid, identity)
+    return origins
+
+
+def _prefix_slots(conn, session_id, through, rows, origins):
+    identities = list({row[-1] for row in rows} | {origins[row[3]] for row in rows if row[3] in origins})
+    slots = {}
+    for start in range(0, len(identities), 900):
+        batch = identities[start:start + 900]
+        slots.update(conn.execute(
+            "SELECT display_identity, display_order FROM messages INDEXED BY idx_messages_display_identity "
+            f"WHERE session_id = ? AND display_identity IN ({_placeholders(batch)}) "
+            "AND display_identity IS NOT NULL AND (active = 1 OR compacted = 1) AND id BETWEEN 1 AND ?",
+            (session_id, *batch, through)))
+    return slots
+
+
+def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prepared=None, rewind_ids=()) -> None:
     """Re-fold split display generations by the recomputed display key.
 
     A compaction generation that computed the display identity differently (or cloned
@@ -1298,16 +1356,22 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prior=
     and ``GROUP BY display_order`` then projects it twice (#122167). Folding by the same
     recomputed key :meth:`_dedupe_display_generations` uses keeps every display projection
     on one definition of a logical message; the live copy wins its group via the read
-    path's ``ORDER BY candidate.active DESC, candidate.id DESC``. Writes only on drift."""
-    from itertools import chain
-    first_id: dict[bytes, int] = {}
-    uid_identity: dict[str, bytes] = {}
-    prior = prior or []
+    path's ``ORDER BY candidate.active DESC, candidate.id DESC``. Only repair rows on drift.
+
+    A successful fold certifies the pre-insert prefix, now archived. Until a trigger invalidates
+    it, only the first slots and carrier origins touched by the suffix can affect the next fold.
+    Change the proof version if the identity or folding rules change."""
+    cookie, through, prior, uid_identity = prepared or (None, 0, [], {})
     removed = set(rewind_ids)
     shifted = {row[2] for row in prior if row[0] in removed and row[2] is not None}
-    added = _display_inputs(holder, conn, session_id, prior[-1][0] if prior else 0)
+    boundary = prior[-1][0] if prior else through
+    rows = prior + _display_inputs(holder, conn, session_id, boundary)
+    if uid_identity is None:
+        uids = {uid for _, _, _, uid, summary, _ in rows if uid and summary}
+        uid_identity = _prefix_origins(conn, session_id, through, uids, indexed=True)
+    first_id = _prefix_slots(conn, session_id, through, rows, uid_identity) if through else {}
     updates = []
-    for row_id, slot, stored, uid, summary, key in chain(prior, added):
+    for row_id, slot, stored, uid, summary, key in rows:
         if row_id in removed:
             continue
         if stored in shifted:
@@ -1318,6 +1382,11 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prior=
         if order != slot or identity != stored:
             updates.append((order, identity, row_id))
     conn.executemany('UPDATE messages SET display_order = ?, display_identity = ? WHERE id = ?', updates)
+    if cookie is not None and boundary:
+        conn.execute(
+            "INSERT INTO compaction_display_prefix_v1(session_id, through_id, schema_cookie) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET through_id = excluded.through_id, schema_cookie = excluded.schema_cookie",
+            (session_id, boundary, cookie))
 
 
 def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:

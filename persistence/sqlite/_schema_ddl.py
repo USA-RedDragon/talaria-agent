@@ -718,6 +718,33 @@ CREATE TABLE IF NOT EXISTS session_listing_revisions (
     session_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS compaction_display_prefix_v1 (
+    session_id TEXT PRIMARY KEY,
+    through_id INTEGER NOT NULL,
+    schema_cookie INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS messages_prefix_insert BEFORE INSERT ON messages
+WHEN new.id > 0
+BEGIN
+    DELETE FROM compaction_display_prefix_v1
+    WHERE session_id IN (new.session_id, (SELECT session_id FROM messages WHERE id = new.id))
+      AND through_id >= new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_prefix_move BEFORE UPDATE ON messages
+WHEN old.id IS NOT new.id OR old.session_id IS NOT new.session_id
+BEGIN
+    DELETE FROM compaction_display_prefix_v1
+    WHERE session_id IN (new.session_id, (SELECT session_id FROM messages WHERE id = new.id))
+      AND through_id >= new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_prefix_update BEFORE UPDATE ON messages
+BEGIN
+    DELETE FROM compaction_display_prefix_v1 WHERE session_id = old.session_id AND through_id >= old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_prefix_delete BEFORE DELETE ON messages
+BEGIN
+    DELETE FROM compaction_display_prefix_v1 WHERE session_id = old.session_id AND through_id >= old.id;
+END;
 CREATE TRIGGER IF NOT EXISTS messages_listing_revision_insert AFTER INSERT ON messages
 BEGIN
     INSERT INTO session_listing_revisions(session_id, revision) VALUES (new.session_id, 1)
