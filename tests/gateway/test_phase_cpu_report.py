@@ -246,3 +246,27 @@ def test_gateway_reports_gc_as_overlapping_generation_costs(tmp_path, reporting_
         gc.callbacks[:] = original
         if enabled:
             gc.enable()
+
+
+@pytest.mark.parametrize("threshold", [(2000, 10, 10), (0, 10, 10), (700, 10, 10), (2000, 15, 10)])
+def test_gateway_only_tunes_default_gc_threshold(monkeypatch, threshold):
+    import gc
+    from types import SimpleNamespace
+
+    from gateway import rpc_latency, stall_watchdog
+    from gateway.run_startup_liveness import start_cpu_observability
+
+    monkeypatch.setattr(stall_watchdog, "_setting", lambda *_: False)
+    monkeypatch.setattr(rpc_latency, "install_executor", lambda *a, **kw: None)
+    runner = SimpleNamespace(_spawn_supervised=lambda *_: None)
+    original = gc.callbacks.copy()
+    defaults = gc.get_threshold()
+    try:
+        gc.set_threshold(*threshold)
+        for _ in range(2):
+            start_cpu_observability(runner, None)
+            expected = (4000, 10, 10) if threshold == (2000, 10, 10) else threshold
+            assert gc.get_threshold() == expected
+    finally:
+        gc.callbacks[:] = original
+        gc.set_threshold(*defaults)
