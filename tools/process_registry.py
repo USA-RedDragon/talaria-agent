@@ -768,6 +768,14 @@ class _EnvPollMember:
         self.read_at = self.polled_at
         self.due_at = self.polled_at + ENV_POLL_INTERVAL_SECONDS
         self.backed_off = False
+        self.watch = None
+        self.watch_failed = False
+
+    def close_watch(self):
+        if self.watch is not None:
+            with suppress(Exception):
+                self.watch.close()
+            self.watch = None
 
 
 class _EnvPollGroup:
@@ -1796,34 +1804,82 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             group.wake.set()
 
     def _env_group_loop(self, group: "_EnvPollGroup") -> None:
-        """Poll every process of one environment: one exec per tick reads all that are due."""
+        """Drain pushes on wake; one exec per tick reads the processes without a live watch."""
         while True:
             group.wake.clear()
             with _ENV_GROUPS_LOCK:
-                for sid in [sid for sid, m in group.members.items() if m.session.exited or m.session.handed_off]:
-                    del group.members[sid]
-                if not group.members:
+                retired = [m for m in group.members.values() if m.session.exited or m.session.handed_off]
+                for m in retired:
+                    del group.members[m.session.id]
+                members = list(group.members.values())
+                if not members:
                     groups = self.__dict__.get("_env_poll_groups", {})
                     if groups.get(group.key) is group:
                         del groups[group.key]
-                    return
-                members = list(group.members.values())
+            for m in retired:
+                m.close_watch()
+            if not members:
+                return
             now = time.monotonic()
-            due = [m for m in members if m.due_at <= now
-                   or (m.backed_off and m.session._poll_interest_at > m.polled_at)]
+            due = []
+            next_due = None
+            tick = any(m.watch is None and 0 < m.due_at <= now and not m.backed_off for m in members)
+            for m in members:
+                regular = tick and not m.backed_off and not m.session._reattached
+                kicked = m.backed_off and m.session._poll_interest_at > m.polled_at
+                if m.watch is not None or m.due_at <= now or regular or kicked:
+                    if not m.ctx.run(self._read_env_watch, group, m):
+                        due.append(m)
+                        continue
+                    deadline = getattr(m.watch, "deadline", None)
+                else:
+                    deadline = m.due_at
+                if deadline is not None and (next_due is None or deadline < next_due):
+                    next_due = deadline
             if not due:
-                group.wake.wait(max(0.0, min(m.due_at for m in members) - now))
+                group.wake.wait(None if next_due is None else max(0.0, next_due - time.monotonic()))
                 continue
             due.sort(key=lambda m: m.read_at)
             unread = self._poll_env_members(group, due)
+            polled_at = time.monotonic()
             for m in due:
                 if m in unread:
                     m.due_at = 0.0
                     continue
-                m.polled_at = m.read_at = time.monotonic()
+                m.polled_at = m.read_at = polled_at
                 delay = self._env_poll_slices(m.session, m.session._poll_quiet_ticks) * ENV_POLL_INTERVAL_SECONDS / 10
                 m.backed_off = m.session._poll_backed_off
                 m.due_at = m.polled_at + delay
+
+    def _read_env_watch(self, group: "_EnvPollGroup", member: _EnvPollMember) -> bool:
+        """Return False to use a probe at the last committed byte offset.
+
+        An optional backend watch wakes the group on data or loss. Its nonblocking read yields
+        contiguous LogDelta records and raises on loss. A startup deadline can wake a silent watch.
+        """
+        session = member.session
+        if session.exited or session.handed_off:
+            return True
+        if member.watch_failed:
+            return False
+        try:
+            if member.watch is None:
+                if not callable(getattr(type(group.env), "open_process_watch", None)):
+                    return False
+                member.watch = group.env.open_process_watch(member.files, session.env_offset, group.wake.set)
+                if member.watch is None:
+                    return False
+            for reply in member.watch.read():
+                if reply.offset != session.env_offset or reply.size < reply.offset:
+                    raise ValueError("non-contiguous process log")
+                if self._apply_env_poll(session, group.env, member.files[1], member.files[2], reply):
+                    break
+        except Exception:
+            logger.debug("Process watch failed for %s; resuming probes", session.id, exc_info=True)
+            member.close_watch()
+            member.watch_failed = True
+            return session.exited or session.handed_off
+        return True
 
     @phase_function("gateway.process.poll")
     def _poll_env_members(self, group: "_EnvPollGroup", due: list) -> list:
@@ -1958,6 +2014,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         Idempotent: kill_process() and the reader thread can both call this; only
         the FIRST move enqueues the completion notification, so no duplicates.
         Returns True when this call is the one that persisted the session."""
+        if session.env_ref is not None:
+            session._poll_kick.set()
         _strip_output_markers(session)
         with self._lock:
             if session.handed_off:

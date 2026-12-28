@@ -82,6 +82,52 @@ def _drain(q):
             return items
 
 
+def test_push_replaces_probes_and_resumes_from_last_offset_on_loss(registry, tmp_path, monkeypatch):
+    from tools.process_registry_env_log import LogDelta
+
+    opened = threading.Event()
+    closed = threading.Event()
+    consumed = threading.Event()
+    pending = queue.SimpleQueue()
+
+    class Watch:
+        def read(self):
+            while not pending.empty():
+                reply = pending.get()
+                if reply is None:
+                    raise EOFError
+                yield reply
+                consumed.set()
+
+        def close(self):
+            closed.set()
+
+    class Device(ShellDevice):
+        def open_process_watch(self, files, offset, wake):
+            self.wake = wake
+            self.offset = offset
+            opened.set()
+            return Watch()
+
+    env = Device(tmp_path)
+    monkeypatch.setattr(pr, "ENV_POLL_INTERVAL_SECONDS", 0.05)
+    session = registry.spawn_via_env(env, "printf 'héllo'; exit 6", backend="fake")
+    assert opened.wait(2)
+    assert env.offset == 0
+    pending.put(LogDelta(3, 0, None, "hé"))
+    env.wake()
+    assert consumed.wait(2)
+    assert not session._completion_event.wait(0.2)
+    assert session.output_buffer == "hé"
+    assert env.polls == 0
+    pending.put(None)
+    env.wake()
+    assert closed.wait(2)
+    _wait_all([session], 5)
+    assert env.polls == 1
+    assert (session.output_buffer, session.env_offset, session.exit_code) == ("héllo", 6, 6)
+
+
 def test_sixty_processes_on_one_backend_cost_one_exec_per_tick_and_no_thread_each(registry, tmp_path, monkeypatch):
     env = ShellDevice(tmp_path)
     started = []

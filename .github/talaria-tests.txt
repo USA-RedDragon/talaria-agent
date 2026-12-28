@@ -1165,6 +1165,8 @@ tests/tools/test_process_handoff.py
 tests/tools/test_process_heartbeat.py
 tests/tools/test_process_registry.py
 tests/tools/test_process_registry_completion_races.py
+tests/tools/test_process_registry_env_group_poll.py
+tests/tools/test_process_registry_env_poller.py
 tests/tools/test_process_registry_env_spawn_cwd.py
 tests/tools/test_process_registry_import_fence.py
 tests/tools/test_process_registry_lazy_restore.py

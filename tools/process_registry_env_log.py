@@ -42,7 +42,7 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
     header reports the trimmed size. After an exit no poll follows, so nothing is
     held back and a truncated trailing sequence is delivered (decoded as U+FFFD)."""
     return (
-        f'if kill -0 "$(cat {quoted_pid_path} 2>/dev/null)" 2>/dev/null; then T=run; '
+        f'P=$(cat {quoted_pid_path} 2>/dev/null); if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then T=run; '
         f"else T=\"exit:$(cat {quoted_exit_path} 2>/dev/null | tr -dc '0-9')\"; fi; "
         f"O={offset}; "
         f"S=$({{ wc -c < {quoted_log_path}; }} 2>/dev/null | tr -dc '0-9'); "
@@ -77,7 +77,7 @@ def log_batch_command(reads: list[tuple[str, int, str, str]], tag: str, max_read
     are read on a later call. Each reply follows a line ``<tag>_<index>__``, and ``<tag>_end__``
     closes the output."""
     status = "".join(
-        f"P_{i}=; read -r P_{i} <{pid}; if kill -0 \"$P_{i}\"; then T_{i}=run; else E=; read -r E <{exit_path}; "
+        f"P_{i}=; read -r P_{i} <{pid}; if [ -n \"$P_{i}\" ] && kill -0 \"$P_{i}\"; then T_{i}=run; else E=; read -r E <{exit_path}; "
         f"case $E in *[!0-9]*) E=;; esac; T_{i}=exit:$E; fi; "
         for i, (_, _, pid, exit_path) in enumerate(reads))
     logs = " ".join(log for log, _, _, _ in reads)
