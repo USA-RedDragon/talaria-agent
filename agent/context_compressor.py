@@ -747,6 +747,24 @@ def _next_timeout_cooldown(compressor: Any, counter: str = "_consecutive_timeout
     return _TIMEOUT_COOLDOWN_LADDER[min(n, len(_TIMEOUT_COOLDOWN_LADDER)) - 1]
 
 
+def _network_backoff(compressor: Any, delay: int, error: str) -> tuple[int, str]:
+    store = compressor._store_interface()
+    session_id = getattr(compressor, "_session_id", "")
+    if store is None or not session_id:
+        return delay, error
+    try:
+        previous = store.messages.read_compression_cooldown_snapshot(session_id)
+    except (sqlite3.Error, PersistenceError):
+        return delay, error
+    rung = 1
+    if previous.until is not None and previous.until >= time.time() - 600:
+        if (previous.error or "").startswith("backoff:network:1:"):
+            rung = 2
+        elif (previous.error or "").startswith(("backoff:network:2:", "backoff:network:3:")):
+            rung = 3
+    return max(delay, (30, 120, 300)[rung - 1]), f"backoff:network:{rung}: {error}"[:220]
+
+
 _MIN_SUMMARY_TOKENS = 2000
 _SUMMARY_RATIO = 0.20
 # Summaries above ~10K tokens are themselves a context-pressure source.
@@ -4191,7 +4209,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         else:
             _transient_cooldown = 30 if (kind.json_decode or kind.streaming_closed or kind.empty_content) else 60
         err_text = _short_error_text(e)
-        self._record_compression_failure_cooldown(_transient_cooldown, err_text)
+        durable_error = err_text
+        if kind.streaming_closed:
+            _transient_cooldown, durable_error = _network_backoff(self, _transient_cooldown, err_text)
+            _raise_if_stale_attempt(self)
+        self._record_compression_failure_cooldown(_transient_cooldown, durable_error)
         self._last_summary_error = err_text
         # Terminal network/empty-content failure after any fallback: flag so compress() ABORTS
         # and preserves the session; independent of abort_on_summary_failure.
