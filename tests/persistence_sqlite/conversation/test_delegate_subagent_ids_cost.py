@@ -69,6 +69,22 @@ def test_subagent_ids_cost_does_not_grow_with_the_lineage_and_repeat_polls_read_
     assert not [s for s in statements if "sessions" in s], statements
 
 
+def test_other_tree_growth_does_not_rescan_markers(backend, scope_a, monkeypatch):
+    store = backend.open(scope_a)
+    tip = _lineage(store, 2, 40)
+    store.sessions.create(NewSession('other', 'cli'))
+    poll = [SessionId(tip)]
+    first = store.lineage.delegate_subagent_ids(poll)
+    _kid(store, 'sibling', 'other', 'sa-other')
+    with _all_traced(monkeypatch) as statements:
+        assert store.lineage.delegate_subagent_ids(poll) == first
+    assert not [s for s in statements if 'tree(id)' in s or 'count(*)' in s]
+    with sqlite3.connect(store.holder().db_path) as other:
+        other.execute("UPDATE sessions SET model_config = json_set(model_config, '$._subagent_id', 'new') "
+                      "WHERE id = 'kid1'")
+    assert set(store.lineage.delegate_subagent_ids(poll)) == (set(first) - {'sa-1'}) | {'new'}
+
+
 def test_subagent_ids_follow_every_child_change(backend, scope_a):
     store = backend.open(scope_a)
     tip = _lineage(store, 3, 4)

@@ -1852,12 +1852,13 @@ def delegate_finished_page(
     return rows, int(total), len(found) > limit
 
 
-_FINISHED_REVISIONS_SQL = (
-    _DELEGATE_SEED_WALK_SQL.format(origins="SELECT key, value, 0 FROM json_each(?)")
+_SEED_REVISIONS_SQL = (
+    _DELEGATE_SEED_WALK_SQL
     + "SELECT up.seed, up.id, s.model_config, COALESCE(r.revision, 0) "
     + _DELEGATE_SEED_ROWS_SQL + " LEFT JOIN {counter} r ON r.session_id = up.id"
     + _DELEGATE_SEED_ORDER_SQL
 )
+_FINISHED_REVISIONS_SQL = _SEED_REVISIONS_SQL.format(origins='SELECT key, value, 0 FROM json_each(?)', counter='{counter}')
 _FINISHED_ROSTER_REVISIONS_SQL = _FINISHED_REVISIONS_SQL.format(counter='finished_roster_revisions')
 _FINISHED_LAYOUT_SQL = _FINISHED_REVISIONS_SQL.format(counter='finished_roster_layout')
 
@@ -1873,27 +1874,30 @@ def delegate_finished_token(holder: StoreHolder, session_ids: Sequence[str]) -> 
     return instance, tuple(versions.items())
 
 
-_SUBAGENT_MEMBERSHIP_SQL = (
-    "SELECT count(*), max(rowid), (SELECT id FROM sessions WHERE source = 'subagent' ORDER BY rowid DESC LIMIT 1)"
-    " FROM sessions WHERE source = 'subagent'")
+_DELEGATE_LAYOUT_SQL = _SEED_REVISIONS_SQL.format(origins='SELECT 0, ?, 0', counter='finished_roster_layout')
 
 
 def delegate_subagent_ids(holder: StoreHolder, session_ids: Sequence[str]) -> list[str]:
-    """The ``_subagent_id`` markers of the delegate tree under ``session_ids``.
-
-    Markers are written when a subagent row is created, so the result changes only when the seeds change or a
-    subagent row is added or removed (a compression
-    continuation is a new row). The last scan per seed set is kept under that
-    membership token; while it holds, a poll reads the seed walk and the token only."""
+    """Reuse the delegate markers until a seed's roster layout changes."""
     from persistence.sqlite.conversation._store.stored_reads import _SubagentSessionIds
-    seeds = _delegate_tree_seeds(holder, session_ids)
-    token = tuple(holder._read_one(_SUBAGENT_MEMBERSHIP_SQL))
+    if holder.read_only:
+        return _delegate_subagent_ids_scan(holder, session_ids)
+
+    def layout():
+        versions = {}
+        with holder._read_ctx() as conn:
+            for sid in dict.fromkeys(session_ids):
+                versions.update(_delegate_seed_values(conn.execute(_DELEGATE_LAYOUT_SQL, (sid,))))
+        return json.dumps(list(versions)), tuple(versions.values())
+
+    seeds, token = layout()
     cache = holder.__dict__.setdefault('_delegate_subagent_ids', _SubagentSessionIds())
     kept = cache.get(seeds, token)
     if kept is not None:
         return list(kept)
     found = _delegate_subagent_ids_scan(holder, session_ids, seeds)
-    cache.put(seeds, token, tuple(found))
+    if holder._pinned_read_conn() is not None or layout() == (seeds, token):
+        cache.put(seeds, token, tuple(found))
     return found
 
 
