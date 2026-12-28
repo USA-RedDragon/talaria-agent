@@ -6,9 +6,12 @@ claim and execute steps of ``SessionAuthority`` over a fake admission store. Eve
 person's turn goes ahead of automation, and the turns of one chat keep their order.
 """
 import asyncio
+import json
+import math
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from types import MethodType, SimpleNamespace
 
@@ -115,6 +118,84 @@ def test_sixty_carried_units_resume_a_few_at_a_time_and_all_complete():
     assert meter.peak <= resume_admission.DELEGATIONS_AT_ONCE, meter.peak
     print(f"units={UNITS} peak={meter.peak} cpu_s={spent:.2f} runner_cpu_peak_s={meter.peak * BURN_S:.2f}")
     assert resume_admission.deferring()
+
+
+_COVERED = 20000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_first", [False, True])
+async def test_health_during_cold_leftovers_carry(monkeypatch, snapshot_first):
+    import httpx
+    from hermes_cli.web_server import app
+    from tools import created_paths as cp
+
+    names = ["deleg_seed", *(f"deleg_{i:03d}" for i in range(1, 32))]
+    await asyncio.to_thread(_handed_off_units, len(names))
+    key = "restart-cold-paths"
+    path = cp._file(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        f.write('{"entries":[{"path":"/work/root","by":"owner","dir":true,"uid":1000,"source":"command","covered":[')
+        for i in range(_COVERED):
+            f.write((", " if i else "") + f'{{"path":"item-{i}","by":"owner","source":"command","dir":false,"uid":1000,'
+                    '"exists":true,"exact":true,"time":123.4,"size":15,"tool":"terminal"}')
+        f.write(']}],"log":"cold","handed_off":' + json.dumps(names) + '}')
+    monkeypatch.setattr(cp, "chat_key", lambda agent: key)
+    monkeypatch.setattr(cp, "_LOADED", {})
+    reads = []
+    loads = json.loads
+
+    def track(data, *args, **kwargs):
+        if len(data) >= size and data[:10] in ('{"entries"', b'{"entries"'):
+            reads.append(bool(kwargs.get("object_hook")))
+        return loads(data, *args, **kwargs)
+
+    size = path.stat().st_size
+    monkeypatch.setattr(json, "loads", track)
+    done = []
+
+    def make_runner(unit):
+        name = unit["delegation_id"]
+
+        def run():
+            if snapshot_first:
+                cp._snapshot(key)
+            cp.mark_running(SimpleNamespace(_subagent_id=name))
+            done.append(name)
+            return {"results": [_entry(0, "completed", name)]}
+
+        return run, None, None, None
+
+    def carry():
+        assert ad.adopt_handed_off_delegations(make_runner) == len(names)
+        wait_until(lambda: all((ad._records.get(d) or {}).get("status") == "completed" for d in names),
+                   timeout=120, what="all resumed units completed")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/health")).json()["ok"]
+        task = asyncio.create_task(asyncio.to_thread(carry))
+        delays = []
+        due = time.monotonic()
+        while not task.done():
+            due += 0.02
+            await asyncio.sleep(max(0, due - time.monotonic()))
+            assert (await client.get("/api/health")).json()["ok"]
+            delays.append(time.monotonic() - due)
+        await task
+    assert sorted(done) == sorted(names)
+    with closing(sqlite3.connect(get_hermes_home() / "state.db")) as db:
+        rows = db.execute("SELECT delegation_id, result_json FROM async_delegations WHERE state='completed'")
+        assert {name: json.loads(result)["results"] for name, result in rows} == {
+            name: [_entry(0, "completed", name)] for name in names
+        }
+    data = cp._snapshot(key)
+    assert data["handed_off"] == []
+    assert len(data["entries"][0]["covered"]) == _COVERED
+    p99 = sorted(delays)[math.ceil(0.99 * len(delays)) - 1]
+    print(f"units={len(names)} bytes={size} probes={len(delays)} p99={p99:.4f}s max={max(delays):.4f}s")
+    assert max(delays) < 1
+    assert reads == [True], "expect one shared base scan with Python switch points"
 
 
 def test_a_stopped_unit_waiting_for_its_slot_ends_without_running():

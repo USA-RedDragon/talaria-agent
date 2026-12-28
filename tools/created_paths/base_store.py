@@ -14,6 +14,17 @@ _BATCH_ROWS = 128
 _JSON_OPTIONS = {"ensure_ascii": False, "separators": (",", ":")}
 
 
+def _decoded_object(row: dict) -> dict:
+    """Give CPython a thread switch point between objects in an otherwise uninterrupted C scan."""
+    return row
+
+
+def decode_record(raw: str | bytes):
+    if len(raw) < 1 << 20:
+        return json.loads(raw)
+    return json.loads(raw, object_hook=_decoded_object)
+
+
 def unpack_covered(data: dict, valid_path: Callable[[object], bool]) -> None:
     for entry in data["entries"]:
         if not isinstance(entry, dict) or "covered" not in entry:

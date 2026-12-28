@@ -59,7 +59,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from agent.phase_cpu import phase_function
-from tools.created_paths.base_store import replace_base, unpack_covered
+from tools.created_paths.base_store import decode_record, replace_base, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
     discover_caches, shell_batches,
@@ -565,7 +565,7 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
     end = raw.rfind(b"\n") + 1
     for line in raw[:end].splitlines():
         try:
-            op = json.loads(line)
+            op = decode_record(line)
         except ValueError:
             continue
         if isinstance(op, dict) and token and op.get("log") == token:
@@ -625,7 +625,7 @@ def _home_cache_roots(home: str) -> frozenset:
 
 def _load_uncached(key: str, empty: dict, *, mounts: Optional[Callable[[], str]] = None) -> dict:
     try:
-        data = json.loads(_file(key).read_text(encoding="utf-8"))
+        data = decode_record(_file(key).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return empty
     except Exception:
@@ -633,6 +633,10 @@ def _load_uncached(key: str, empty: dict, *, mounts: Optional[Callable[[], str]]
         return empty
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
         return empty
+    return _restore_base(key, data, mounts)
+
+
+def _restore_base(key: str, data: dict, mounts: Optional[Callable[[], str]] = None) -> dict:
     data.setdefault("tree", {})
     data.setdefault("names", {})
     data["chat"] = key
@@ -807,7 +811,7 @@ def purge_unproven() -> dict:
             if _file(f.stem) == f and _log_stat(f)[1]:
                 compact(f.stem)
             try:
-                raw = json.loads(f.read_text(encoding="utf-8"))
+                raw = decode_record(f.read_text(encoding="utf-8"))
             except Exception:
                 logger.warning("created paths: unreadable record %s", f.name)
                 continue
@@ -1476,7 +1480,7 @@ def mark_running(agent: Any) -> None:
     if not key or by == key:
         return
     with _LOCK, _locked(_file(key)):
-        flags = _lane_flags(key)
+        flags = _lane_flags(key, resuming=by)
     if flags is not None and by not in (flags[0] or []) and by not in (flags[1] or []):
         return
     with _editing(key) as edit:
@@ -1489,9 +1493,8 @@ def mark_running(agent: Any) -> None:
 _FLAGS: dict[str, tuple] = {}
 
 
-def _lane_flags(key: str) -> Optional[tuple]:
-    """The record's ``finished`` and ``handed_off`` values, read from the record file and its journal without
-    folding the entries; None when unreadable. The caller holds the record's lock."""
+def _lane_flags(key: str, *, resuming: Optional[str] = None) -> Optional[tuple]:
+    """Read the lane flags under the record lock. Fold the decoded base only if a resume needs to edit it."""
     path = _file(key)
     try:
         st = path.stat()
@@ -1507,7 +1510,7 @@ def _lane_flags(key: str) -> Optional[tuple]:
     if memo is not None and memo[0] == stamp:
         return memo[1]
     try:
-        raw = json.loads(path.read_bytes())
+        raw = decode_record(path.read_text(encoding="utf-8"))
     except Exception:
         return None
     if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
@@ -1522,12 +1525,17 @@ def _lane_flags(key: str) -> Optional[tuple]:
         if b'"set"' not in line:
             continue
         try:
-            op = json.loads(line)
+            op = decode_record(line)
         except ValueError:
             continue
         if isinstance(op, dict) and op.get("log") == token and isinstance(op.get("set"), dict):
             flags.update({k: v for k, v in op["set"].items() if k in flags})
     out = (flags["finished"], flags["handed_off"])
+    cold = hit is None or hit.stamp is None or hit.stamp[0] != stamp[0]
+    if cold and resuming and (resuming in (out[0] or []) or resuming in (out[1] or [])):
+        ledger = _replay(key, path, _restore_base(key, raw), None, 0, *stamp)
+        with _LOADED_LOCK:
+            _LOADED[key] = ledger
     with _LOADED_LOCK:
         _FLAGS[key] = (stamp, out)
     return out

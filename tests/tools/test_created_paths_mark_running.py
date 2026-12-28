@@ -58,6 +58,27 @@ def test_a_finished_child_is_still_withdrawn_from_a_cold_cache(monkeypatch, tmp_
     assert data["finished"] == ["other"] and data["handed_off"] == []
 
 
+def test_a_cold_resume_does_not_publish_old_rows_under_a_replaced_base(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cp, "chat_key", lambda agent: "chat")
+    _write("chat", _record(tmp_path, 1, handed_off=["child"]))
+    _write("replacement", _record(tmp_path, 2, handed_off=["child", "other"]))
+    _cold()
+    decode = cp.decode_record
+
+    def replace_after_read(raw):
+        result = decode(raw)
+        if cp._file("replacement").exists():
+            cp._file("replacement").replace(cp._file("chat"))
+        return result
+
+    monkeypatch.setattr(cp, "decode_record", replace_after_read)
+    cp.mark_running(_child())
+    data = cp.load("chat")
+    assert len(data["entries"]) == 2
+    assert data["handed_off"] == ["other"]
+
+
 def test_a_finish_in_the_journal_is_withdrawn_after_a_restart(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(cp, "chat_key", lambda agent: "chat")
