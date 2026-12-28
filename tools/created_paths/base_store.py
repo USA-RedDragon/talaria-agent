@@ -10,6 +10,8 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
+from tools.created_paths import packed
+
 _BATCH_ROWS = 128
 _JSON_OPTIONS = {"ensure_ascii": False, "separators": (",", ":")}
 
@@ -96,14 +98,24 @@ def _entry_chunks(entries: list[dict]) -> Iterator[str]:
     yield "]"
 
 
-def replace_base(path: Path, data: dict, entries: list[dict], token: str, journal_fd: int) -> None:
+def _encode_metadata(data):
+    return ''.join(json.JSONEncoder(**_JSON_OPTIONS).iterencode(data)).encode()
+
+
+def replace_base(path: Path, data: dict, entries: list[dict], token: str, journal_fd: int, *, proof=None) -> None:
     """Commit the replacement base before discarding the journal; the new token fences old lines."""
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
     if os.fstat(journal_fd).st_size:
         os.fsync(journal_fd)
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(_object_chunks({**data, "entries": entries, "log": token}, "entries", _entry_chunks(entries)))
+        record = {**data, "entries": entries, "log": token}
+        if proof is not None:
+            del record["entries"]
+            chunks = packed.chunks(record, entries, proof, _encode_metadata)
+        else:
+            chunks = (piece.encode() for piece in _object_chunks(record, "entries", _entry_chunks(entries)))
+        with open(tmp, "wb") as f:
+            f.writelines(chunks)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -111,9 +123,13 @@ def replace_base(path: Path, data: dict, entries: list[dict], token: str, journa
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
+    sync_parent(path)
+    os.ftruncate(journal_fd, 0)
+
+
+def sync_parent(path: Path) -> None:
     dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
-    os.ftruncate(journal_fd, 0)

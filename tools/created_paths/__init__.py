@@ -53,13 +53,15 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from agent.phase_cpu import phase_function
-from tools.created_paths.base_store import decode_record, replace_base, unpack_covered
+from tools.created_paths import packed
+from tools.created_paths.base_store import decode_record, replace_base, sync_parent, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
     discover_caches, shell_batches,
@@ -377,6 +379,44 @@ class _Index:
         return True
 
 
+class _JournalRows(Sequence):
+    """An immutable base and the complete matching journal prefix at a cold read's stamp."""
+
+    def __init__(self, data, operations, count):
+        self._base = data
+        self._operations = operations
+        self._count = count
+        self._lock = threading.Lock()
+        self._rows = self._index = None
+
+    def _materialize(self):
+        with self._lock:
+            if self._rows is None:
+                data = {**self._base, "entries": list(self._base["entries"])}
+                ix = _Index(data)
+                for op in self._operations:
+                    ix = _apply(data, ix, op)
+                self._index = ix
+                self._rows = data["entries"]
+                self._base = self._operations = None
+            return self._rows
+
+    def take_index(self):
+        self._materialize()
+        with self._lock:
+            ix, self._index = self._index, None
+            return ix
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __getitem__(self, i):
+        return self._materialize()[i]
+
+    def __len__(self):
+        return self._count if self._rows is None else len(self._rows)
+
+
 @dataclass
 class _Ledger:
     stamp: Optional[tuple]
@@ -386,10 +426,14 @@ class _Ledger:
     retire_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
+    packed_counts: bool = False
+    durable: bool = False
 
     def take_index(self) -> _Index:
         with _LOADED_LOCK:
             ix, self.ix = self.ix, None
+        if ix is None and isinstance(self.data["entries"], _JournalRows):
+            ix = self.data["entries"].take_index()
         return ix if ix is not None else _Index(self.data)
 
     def take_built_index(self) -> Optional[_Index]:
@@ -459,12 +503,12 @@ def count_since(key: str, since: float) -> int:
 
 
 def _clone_json(value):
-    if isinstance(value, list):
+    if isinstance(value, (list, packed.Entries, _JournalRows)):
         return [_clone_json(v) for v in value]
     if isinstance(value, dict):
         result = value.copy()
         for k, v in value.items():
-            if type(v) is dict or type(v) is list:
+            if type(v) is dict or type(v) is list or type(v) is packed.Entries or type(v) is _JournalRows:
                 result[k] = _clone_json(v)
         return result
     return value
@@ -570,23 +614,43 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
             continue
         if isinstance(op, dict) and token and op.get("log") == token:
             lines.append(op)
+    counts = prior.packed_counts if prior is not None else isinstance(data["entries"], packed.Entries)
+    durable = prior is not None and prior.durable
     if not lines:
         ix = prior.take_built_index() if prior is not None else None
-        return _Ledger((base, log), data, offset + end, ix)
-    data = {**data, "entries": list(data["entries"])}
-    ix = prior.take_index() if prior is not None else _Index(data)
+        return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable)
+    changes = [op for op in lines if op.get("put") or op.get("rows") or op.get("drop")]
+    if (prior is None and changes and isinstance(data["entries"], packed.Entries)
+            and all(type(op.get("count")) is int and op["count"] >= 0 for op in changes)):
+        rows = _JournalRows(data, lines, changes[-1]["count"])
+        data = {**data, "entries": rows}
+        for op in lines:
+            _apply_metadata(data, op)
+        return _Ledger((base, log), data, offset + end, packed_counts=True)
+    data = data.copy()
+    if changes:
+        data["entries"] = list(data["entries"])
+        ix = prior.take_index() if prior is not None else _Index(data)
+    else:
+        ix = prior.take_built_index() if prior is not None else None
     for op in lines:
         ix = _apply(data, ix, op)
-    return _Ledger((base, log), data, offset + end, ix)
+    return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable)
 
 
-def _apply(data: dict, ix: Optional[_Index], op: dict) -> Optional[_Index]:
-    """Apply one journal line to ``data`` (its own entries list), as the full record of today would hold it."""
+def _apply_metadata(data: dict, op: dict) -> None:
     for k, name in (("tree", "tree"), ("names", "names"), ("omitted", "trace_paths_omitted")):
         if isinstance(op.get(k), dict):
             data[name] = op[k]
     if isinstance(op.get("set"), dict):
         data.update({k: v for k, v in op["set"].items() if k not in ("entries", "chat", "log")})
+    if isinstance(op.get("inner_update"), dict):
+        data["inner"] = {**(data.get("inner") or {}), **op["inner_update"]}
+
+
+def _apply(data: dict, ix: Optional[_Index], op: dict) -> Optional[_Index]:
+    """Apply one journal line to ``data`` (its own entries list), as the full record of today would hold it."""
+    _apply_metadata(data, op)
     rows = {e["path"]: e for e in op.get("rows") or () if isinstance(e, dict) and isinstance(e.get("path"), str)}
     drops = {(d[0], d[1]) for d in op.get("drop") or () if isinstance(d, list) and len(d) == 2}
     uncover = frozenset(p for p in op.get("uncover") or () if isinstance(p, str))
@@ -623,16 +687,52 @@ def _home_cache_roots(home: str) -> frozenset:
     return frozenset(cache_roots(home))
 
 
+def _read_base(path: Path):
+    raw = path.read_bytes()
+    if not raw:
+        raise packed.InvalidBase("empty Leftovers base")
+    if raw.startswith(packed.MAGIC):
+        return packed.read(raw, decode_record)
+    try:
+        return decode_record(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise packed.InvalidBase("invalid Leftovers base encoding") from exc
+
+
+def _proof_context(data: dict, table: str):
+    home = data.get("home") or ""
+    return [sorted(_pseudo_mounts(table)[0].union(_KERNEL_MOUNTS)),
+            sorted(_home_cache_roots(home)) if isinstance(home, str) else []]
+
+
+def _packing_proof(data, entries):
+    if not packed.large(entries):
+        return None
+    proof = _proof_context(data, _mount_table())
+    if isinstance(entries, packed.Entries) and entries.proof == proof:
+        return proof
+    mounts, caches = map(frozenset, proof)
+    pseudo = tuple(p.rstrip("/") + "/" for p in mounts)
+    roots = tuple(p.rstrip("/") + "/" for p in caches)
+    for e in _all_entries({"entries": entries}):
+        path = e.get("path")
+        if (not isinstance(path, str) or path != posixpath.normpath(path) or "size" not in e
+                or e.get("source") not in SOURCES or path in mounts or path.startswith(pseudo)
+                or e.get("source") == "trace" and (path in caches or path.startswith(roots))
+                or isinstance(e.get("decision"), dict) and e["decision"].get("reason") == "the agent finished without deciding"):
+            return None
+    return proof
+
+
 def _load_uncached(key: str, empty: dict, *, mounts: Optional[Callable[[], str]] = None) -> dict:
     try:
-        data = decode_record(_file(key).read_text(encoding="utf-8"))
+        data = _read_base(_file(key))
     except FileNotFoundError:
         return empty
-    except Exception:
-        logger.warning("created paths: unreadable record for %s", key, exc_info=True)
-        return empty
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-        return empty
+    except ValueError as exc:
+        raise packed.InvalidBase("unreadable Leftovers base") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), (list, packed.Entries)):
+        raise packed.InvalidBase("invalid Leftovers base")
     return _restore_base(key, data, mounts)
 
 
@@ -640,8 +740,13 @@ def _restore_base(key: str, data: dict, mounts: Optional[Callable[[], str]] = No
     data.setdefault("tree", {})
     data.setdefault("names", {})
     data["chat"] = key
-    unpack_covered(data, _valid_path)
-    entries, _ = _proven_entries(list(_all_entries(data)), key, mounts() if mounts else None)
+    table = mounts() if mounts else _mount_table()
+    if isinstance(data["entries"], packed.Entries):
+        if data["entries"].proof == _proof_context(data, table):
+            return data
+    else:
+        unpack_covered(data, _valid_path)
+    entries, _ = _proven_entries(list(_all_entries(data)), key, table)
     home = data.get("home") or ""
     roots = _home_cache_roots(home) if isinstance(home, str) else frozenset()
     entries = [e for e in entries if not _cached_trace(e, roots)]
@@ -811,14 +916,15 @@ def purge_unproven() -> dict:
             if _file(f.stem) == f and _log_stat(f)[1]:
                 compact(f.stem)
             try:
-                raw = decode_record(f.read_text(encoding="utf-8"))
+                raw = _read_base(f)
             except Exception:
                 logger.warning("created paths: unreadable record %s", f.name)
                 continue
-            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), (list, packed.Entries)):
                 continue
             counts["chats"] += 1
-            unpack_covered(raw, _valid_path)
+            if not isinstance(raw["entries"], packed.Entries):
+                unpack_covered(raw, _valid_path)
             original = list(_all_entries(raw))
             before = json.dumps(original, sort_keys=True)
             entries, dropped = _proven_entries(original)
@@ -895,10 +1001,11 @@ def _save_compact(key: str, data: dict, entries: list[dict]) -> None:
         _write_base(key, data, entries, fd)
 
 
-def _write_base(key: str, data: dict, entries: list[dict], fd: int) -> str:
+def _write_base(key: str, data: dict, entries: list[dict], fd: int, *, legacy=False) -> str:
     path = _file(key)
-    token = secrets.token_hex(8)
-    replace_base(path, data, entries, token, fd)
+    proof = None if legacy else _packing_proof(data, entries)
+    token = ("lft1-" if proof is not None else "") + secrets.token_hex(8)
+    replace_base(path, data, entries, token, fd, proof=proof)
     _note_change(path)
     return token
 
@@ -908,7 +1015,8 @@ def _publish_base(key: str, data: dict, token: str, fd: int, ix: Optional[_Index
     path = _file(key)
     st, log = path.stat(), os.fstat(fd)
     base = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, store_dir())
-    ledger = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix)
+    ledger = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix,
+                     packed_counts=bool(token and token.startswith("lft1-")), durable=True)
     with _LOADED_LOCK:
         _LOADED[key] = ledger
     return ledger
@@ -948,7 +1056,6 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
         return
     ledger = edit.ledger
     stamp = ledger.stamp
-    log_size = stamp[1][1] if stamp is not None else 0
     op: dict[str, Any] = {"log": ledger.data.get("log")}
     if edit.rows:
         op["rows"] = list(edit.rows.values())
@@ -956,8 +1063,15 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
         op["drop"] = [list(d) for d in edit.drops]
     if edit.set:
         op["set"] = edit.set
-    data = {**ledger.data, "entries": list(ledger.data["entries"])}
+        if "inner" in edit.set and str(op["log"]).startswith("lft1-"):
+            old = ledger.data.get("inner") or {}
+            inner = edit.set["inner"]
+            if isinstance(inner, dict) and old.keys() <= inner.keys():
+                op["set"] = {k: v for k, v in edit.set.items() if k != "inner"}
+                op["inner_update"] = {k: v for k, v in inner.items() if k not in old or old[k] is not v}
+    data = ledger.data.copy()
     if edit.rows or edit.drops:
+        data["entries"] = list(data["entries"])
         ix: Optional[_Index] = ledger.take_index()
     else:
         ix = ledger.take_built_index()
@@ -965,13 +1079,27 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
     if stamp is None or not op["log"]:
         edit.published = _publish_base(key, data, _write_base(key, data, data["entries"], fd), fd, published)
         return
+    edit.published = _append_op(key, fd, ledger, data, published, op)
+
+
+def _append_op(key, fd, ledger, data, published, op):
+    """A cold writer must fence a previous writer's visible but possibly unsynced rename."""
+    path = _file(key)
+    base, log = ledger.stamp
+    if not ledger.durable:
+        sync_parent(path)
+    if ledger.packed_counts and (op.get("put") or op.get("rows") or op.get("drop")):
+        op["count"] = len(data["entries"])
     line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    os.write(fd, line if log_size == ledger.offset else b"\n" + line)
-    _note_change(_file(key))
+    os.write(fd, line if log[1] == ledger.offset else b"\n" + line)
+    _note_change(path)
     st = os.fstat(fd)
+    result = _Ledger((base, (st.st_ino, st.st_size)), data, st.st_size, published,
+                     packed_counts=ledger.packed_counts, durable=True)
     with _LOADED_LOCK:
-        _LOADED[key] = edit.published = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
-    _fold_if_due(key, stamp[0][2], st.st_size)
+        _LOADED[key] = result
+    _fold_if_due(key, base[2], st.st_size)
+    return result
 
 
 FOLD_INTERVAL_S = 30.0
@@ -986,7 +1114,8 @@ def _journal_due(base_size: int, log_size: int) -> bool:
 def _fold_if_due(key: str, base_size: int, log_size: int) -> None:
     """Fold a long journal into the record file on a worker thread, at most once per ``FOLD_INTERVAL_S`` a chat."""
     if not _journal_due(base_size, log_size):
-        return
+        if base_size < packed.LEGACY_BYTES or not packed.should_convert(_file(key), legacy=False):
+            return
     now = time.monotonic()
     with _LOADED_LOCK:
         last = _FOLDS.get(key)
@@ -1016,20 +1145,40 @@ def _row_index(ledger: _Ledger) -> dict:
     return ix.index if ix is not None else {e.get("path"): e for e in _all_entries(ledger.data)}
 
 
-def compact_all() -> int:
-    """Fold every chat's journal into its record file (before a downgrade, on a clean shutdown)."""
+def compact_all(*, legacy: bool = False) -> int:
+    """Fold journals on clean shutdown. With writers stopped, use legacy=True before a downgrade."""
     done = 0
-    for key in chats():
+    if legacy:
         try:
-            if _log_stat(_file(key))[1]:
-                compact(key)
+            keys = [p.stem for p in store_dir().iterdir() if p.suffix == ".json"]
+        except FileNotFoundError:
+            return 0
+    else:
+        keys = chats()
+    for key in keys:
+        try:
+            path = _file(key)
+            if _log_stat(path)[1] or packed.should_convert(path, legacy):
+                compact(key, legacy=legacy)
                 done += 1
+            if legacy:
+                try:
+                    if _journal(path).stat().st_size:
+                        raise packed.InvalidBase("unfolded Leftovers journal")
+                except FileNotFoundError:
+                    pass
+                data = _read_base(path)
+                if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+                    raise packed.InvalidBase("incomplete Leftovers downgrade")
+                sync_parent(path)
         except Exception:
+            if legacy:
+                raise
             logger.warning("created paths: could not fold the journal of %s", key, exc_info=True)
     return done
 
 
-def compact(key: str, *, only_if_due: bool = False) -> None:
+def compact(key: str, *, only_if_due: bool = False, legacy: bool = False) -> None:
     """Fold the chat's journal into its record file."""
     if not key:
         return
@@ -1040,12 +1189,21 @@ def compact(key: str, *, only_if_due: bool = False) -> None:
                 base_size = path.stat().st_size
             except FileNotFoundError:
                 return
-            if not _journal_due(base_size, os.fstat(fd).st_size):
+            if not _journal_due(base_size, os.fstat(fd).st_size) and not packed.should_convert(path, legacy=False):
                 return
         ledger = _ledger(key)
-        if ledger.stamp is not None and (ledger.stamp[1][1] or not ledger.data.get("log")):
-            ix = ledger.take_built_index()
-            _publish_base(key, ledger.data, _write_base(key, ledger.data, ledger.data["entries"], fd), fd, ix)
+        entries = ledger.data["entries"]
+        if ledger.stamp is None:
+            return
+        if not ledger.stamp[1][1] and ledger.data.get("log") and not legacy:
+            if not packed.large(entries) or not packed.should_convert(path, legacy=False):
+                return
+        ix = ledger.take_built_index()
+        if legacy:
+            token = _write_base(key, ledger.data, entries, fd, legacy=True)
+        else:
+            token = _write_base(key, ledger.data, entries, fd)
+        _publish_base(key, ledger.data, token, fd, ix)
 
 
 def _valid_path(path: Any) -> bool:
@@ -1137,7 +1295,6 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             omitted = data.get("trace_paths_omitted", {})
             data["trace_paths_omitted"] = op["omitted"] = {**omitted, by: omitted.get(by, 0) + trace_paths_omitted}
         stamp = ledger.stamp
-        log_size = stamp[1][1] if stamp is not None else 0
         rescoped = uncovered and any(fresh[p].get(k) != ix.index[p].get(k) for p in fresh if p in ix.index
                                      for k in ("exact", "uid", "sudo"))
         if stamp is None or not op["log"]:
@@ -1161,15 +1318,9 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             put = [e for p, e in fresh.items() if p not in rows]
             if put:
                 op["put"] = put
-            line = (json.dumps(op, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            os.write(fd, line if log_size == ledger.offset else b"\n" + line)
-            _note_change(_file(key))
-            st = os.fstat(fd)
             data["entries"] = list(data["entries"])
             published = _apply(data, ix, op)
-            with _LOADED_LOCK:
-                _LOADED[key] = _Ledger((stamp[0], (st.st_ino, st.st_size)), data, st.st_size, published)
-            _fold_if_due(key, stamp[0][2], st.st_size)
+            _append_op(key, fd, ledger, data, published, op)
     return [fresh[e["path"]] for e in added]
 
 
@@ -1510,10 +1661,10 @@ def _lane_flags(key: str, *, resuming: Optional[str] = None) -> Optional[tuple]:
     if memo is not None and memo[0] == stamp:
         return memo[1]
     try:
-        raw = decode_record(path.read_text(encoding="utf-8"))
+        raw = _read_base(path)
     except Exception:
         return None
-    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), (list, packed.Entries)):
         return None
     flags = {"finished": raw.get("finished"), "handed_off": raw.get("handed_off")}
     token = raw.get("log")
@@ -2315,9 +2466,9 @@ def _foreign_index() -> _Foreign:
             del _FOREIGN[store]
             return _foreign_index()
         end = raw.rfind(b"\n") + 1
-        memo.offset += end
         for chat in dict.fromkeys(raw[:end].decode("utf-8", "replace").split()):
             memo.put(chat, _settled_roots(chat, load_base))
+        memo.offset += end
     return memo
 
 
