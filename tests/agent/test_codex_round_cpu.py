@@ -1122,3 +1122,156 @@ def test_codex_oversized_suffix_keeps_bounded_projection(replay, monkeypatch):
     assert 1 <= len(calls) <= 3
     agent._codex_round_cache = None
     assert actual == request(agent, rows)
+
+
+def test_post_tool_prune_prices_only_revised_rows(replay, monkeypatch):
+    import random
+
+    from agent import context_compressor as cc
+    from agent.conversation_compression_feasibility import (
+        _mark_checked,
+        compression_route_identity,
+    )
+    from agent.turn_preflight import compress_after_tool_results
+    from agent.usage_anchor import capture_usage_anchor
+
+    agent, _, _ = replay
+    rows = compressed_history(agent)
+    compressor = agent.context_compressor
+    compressor.bind_session_state(
+        agent._session_db, agent.session_id, persistence=agent.persistence
+    )
+    compressor.proactive_prune_tokens = 100000
+    compressor._proactive_prune_rearm_tokens = 900000
+    _mark_checked(agent, compression_route_identity())
+    agent._usage_anchor = capture_usage_anchor(
+        205000, 350, rows, round_cache=agent._codex_round_cache
+    )
+    compressor.last_prompt_tokens = 205000
+    rows.extend(tool_round(200))
+    rows[-1]["content"] *= 20
+    priced = []
+    original = cc._estimate_msg_budget_tokens
+
+    def price(row, *args, **kwargs):
+        priced.append(row)
+        return original(row, *args, **kwargs)
+
+    def check():
+        return compress_after_tool_results(
+            agent,
+            messages=rows,
+            system_message=SYSTEM,
+            user_message="Continue",
+            active_system_prompt=SYSTEM,
+            conversation_history=None,
+            compression_attempts=0,
+            max_compression_attempts=3,
+            effective_task_id="task",
+            final_response=None,
+            turn_exit_reason=None,
+            current_turn_user_idx=301,
+        )
+
+    monkeypatch.setattr(cc, "_estimate_msg_budget_tokens", price)
+    assert check().messages is rows
+    assert len(priced) == len(rows)
+    priced.clear()
+    assert check().messages is rows
+    assert not priced
+    rows.extend(tool_round(201))
+    check()
+    assert priced == rows[-2:]
+    scans = []
+
+    def scan(messages, **kwargs):
+        scans.append(True)
+        return messages, 0
+
+    monkeypatch.setattr(compressor, "_prune_old_tool_results", scan)
+    rng = random.Random(397)
+    for index in range(128):
+        row = rows[rng.randrange(1, 301, 2)]
+        value = "x" * rng.randrange(1, 10000)
+        if index % 4 == 0:
+            row["tool_calls"][0]["function"]["arguments"] = value
+        elif index % 4 == 1:
+            row["codex_reasoning_items"] = [{"encrypted_content": value}]
+        elif index % 4 == 2:
+            row["api_content"] = value
+        else:
+            row["reasoning_details"] = [{"text": value}]
+        budget = sum(map(original, rows))
+        compressor._proactive_prune_rearm_tokens = budget + index % 2
+        scans.clear()
+        priced.clear()
+        assert check().messages is rows
+        assert bool(scans) == (index % 2 == 0)
+        assert len(priced) <= 1
+
+
+def test_usage_anchor_skips_unchanged_prefix_digest(monkeypatch):
+    from agent import usage_anchor
+
+    rows = history()
+    cache = {}
+    anchor = usage_anchor.capture_usage_anchor(205000, 350, rows, round_cache=cache)
+    encoded = []
+    dumps = json.dumps
+
+    def encode(value, **kwargs):
+        if type(value) is list:
+            encoded.append(len(value))
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", encode)
+    assert (
+        usage_anchor.anchored_context_tokens(rows, anchor, round_cache=cache) == 205350
+    )
+    assert not encoded
+    rows[1]["tool_calls"][0]["function"]["arguments"] = "{}"
+    assert usage_anchor.anchored_context_tokens(rows, anchor, round_cache=cache) is None
+    assert encoded == [len(rows)]
+
+
+def test_prune_skips_unchanged_empty_scan(replay, monkeypatch):
+    from agent.image_token_cost import image_cost_context
+
+    agent, _, _ = replay
+    rows = compressed_history(agent)
+    compressor = agent.context_compressor
+    compressor.proactive_prune_tokens = 100000
+    compressor.proactive_prune_min_result_chars = 100000
+    compressor.proactive_prune_min_reclaim_tokens = 900000
+    scans = []
+    original = compressor._prune_old_tool_results
+
+    def scan(messages, **kwargs):
+        scans.append(len(messages))
+        return original(messages, **kwargs)
+
+    monkeypatch.setattr(compressor, "_prune_old_tool_results", scan)
+
+    def check():
+        compressor.prune_tool_results_only(
+            rows,
+            current_tokens=205000,
+            turn_start=301,
+            round_cache=agent._codex_round_cache,
+        )
+
+    check()
+    check()
+    assert len(scans) == 1
+    with image_cost_context(2500):
+        check()
+    assert len(scans) == 2
+    check()
+    assert len(scans) == 3
+    rows[1]["tool_calls"][0]["function"]["arguments"] = "{}"
+    check()
+    assert len(scans) == 4
+    compressor.proactive_prune_min_result_chars = 100
+    check()
+    check()
+    assert len(scans) == 6

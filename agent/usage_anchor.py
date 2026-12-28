@@ -84,6 +84,19 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
     return fps
 
 
+def _same_prefix(previous, messages):
+    from agent.codex_round import matches
+
+    for (saved, _, _), msg in zip(previous, messages):
+        if type(msg) is not dict:
+            return False
+        for key, value in saved.items():
+            current = msg.get(key)
+            if value is not current and not matches(value, current):
+                return False
+    return True
+
+
 def _priced_prefix_fingerprint(
     messages: list[dict[str, Any]], base_count: int, round_cache: Optional[dict] = None,
 ) -> Optional[str]:
@@ -96,7 +109,16 @@ def _priced_prefix_fingerprint(
     """
     if base_count <= 0 or len(messages) < base_count:
         return None
-    fps = _cached_fingerprints(messages, base_count, round_cache) if type(round_cache) is dict else []
+    if type(round_cache) is dict:
+        limits = _PREFIX_ROWS, _PREFIX_BYTES, _PREFIX_TEXT_BYTES
+        saved_limits, digest = round_cache.get("usage_digest", (None, None))
+        previous = round_cache.get("usage_prefix", ())
+        if saved_limits == limits and len(previous) == base_count and _same_prefix(previous, messages):
+            return digest
+        round_cache.pop("usage_digest", None)
+        fps = _cached_fingerprints(messages, base_count, round_cache)
+    else:
+        fps = []
     for msg in messages[len(fps):base_count]:
         fp = message_fingerprint(msg)
         if not fp:
@@ -104,7 +126,10 @@ def _priced_prefix_fingerprint(
         role = msg.get("role") if isinstance(msg, dict) else None
         fps.append((role, fp))
     raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+    digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+    if type(round_cache) is dict and len(round_cache["usage_prefix"]) == base_count:
+        round_cache["usage_digest"] = limits, digest
+    return digest
 
 
 def capture_usage_anchor(

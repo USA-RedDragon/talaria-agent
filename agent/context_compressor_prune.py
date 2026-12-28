@@ -87,6 +87,49 @@ def _keep_running_turn(
     return [*pruned[:turn_start], *messages[turn_start:]], _changed_rows(messages[turn_start:], pruned[turn_start:])
 
 
+_PRUNE_CACHE_BYTES = 18 * 1024 * 1024
+
+
+def _prune_budget(messages, cache):
+    from agent.codex_round import _retained_size, matches, snapshot
+    from agent.image_token_cost import current_image_token_cost
+
+    estimate = _cc()._estimate_msg_budget_tokens
+    if type(cache) is not dict:
+        return sum(map(estimate, messages))
+    cost = current_image_token_cost()
+    price, previous = cache.get("prune_budget", (None, ()))
+    if price != cost:
+        previous = ()
+    unchanged = len(previous) == len(messages)
+    entries = []
+    total = size = 0
+    for index, row in enumerate(messages):
+        if index >= 4096:
+            break
+        try:
+            if index < len(previous) and matches(previous[index][0], row):
+                entry = previous[index]
+            else:
+                unchanged = False
+                saved = snapshot(row)
+                retained = _retained_size(saved) + 128
+                if size + retained > _PRUNE_CACHE_BYTES:
+                    break
+                entry = saved, estimate(saved), retained
+        except (TypeError, RecursionError):
+            break
+        size += entry[2]
+        if size > _PRUNE_CACHE_BYTES:
+            break
+        entries.append(entry)
+        total += entry[1]
+    if not unchanged or len(entries) != len(messages):
+        cache.pop("empty_prune", None)
+    cache["prune_budget"] = cost, entries
+    return total + sum(map(estimate, messages[len(entries):]))
+
+
 class ProactivePruneMixin:
     """``ContextCompressor`` mixin: the deterministic, no-LLM tool-result prune and its commit."""
 
@@ -104,7 +147,7 @@ class ProactivePruneMixin:
 
     def prune_tool_results_only(
         self, messages: list[dict[str, Any]], current_tokens: int | None = None, *, cold_cache: bool = False,
-        turn_start: int | None = None,
+        turn_start: int | None = None, round_cache: dict | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Deterministic, no-LLM tool-result prune: on an already-expired provider cache (``cold_cache``,
         on by default), else gated on ``proactive_prune_tokens`` (off by default).
@@ -143,7 +186,7 @@ class ProactivePruneMixin:
             self._warn_reclamation_no_op("prune:tail_only", current_tokens)
             return messages, 0
         _estimate_msg_budget_tokens = _cc()._estimate_msg_budget_tokens
-        before = sum(_estimate_msg_budget_tokens(m) for m in messages)
+        before = _prune_budget(messages, round_cache)
         # Under-threshold runway skip is ordinary hysteresis (silent); above it the lockout is the bug.
         if (not cold_cache and before < self._proactive_prune_rearm_tokens
                 and not self._billed_basis_over_threshold(current_tokens)):
@@ -166,14 +209,22 @@ class ProactivePruneMixin:
         _restore = getattr(self, "_restore_budget", None)
         _keep = keepable_skills(messages, getattr(self, "keep_last_skill_chars", 0),
                                 _restore() if callable(_restore) else 0)
+        keep_skills = frozenset(_keep)
+        scan_key = (turn_start, protect_tail, self.proactive_prune_min_result_chars, keep_skills,
+                    getattr(self, "context_length", None), getattr(self, "max_tokens", None))
+        if type(round_cache) is dict and round_cache.get("empty_prune") == scan_key:
+            self._warn_reclamation_no_op("prune:nothing_eligible", current_tokens)
+            return messages, 0
         pruned_msgs, pruned_count = self._prune_old_tool_results(
             messages, protect_tail_count=protect_tail, protect_tail_tokens=None, min_prune_chars=self.proactive_prune_min_result_chars,
-            keep_skills=frozenset(_keep),
+            keep_skills=keep_skills,
         )
         kept = _keep_running_turn(messages, pruned_msgs, turn_start)
         if kept is None:
             self._warn_reclamation_no_op("prune:running_turn_unknown", current_tokens)
             return messages, 0
+        if not pruned_count and type(round_cache) is dict:
+            round_cache["empty_prune"] = scan_key
         pruned_msgs, restored = kept
         pruned_count -= restored
         if not pruned_count:

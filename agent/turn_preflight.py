@@ -415,7 +415,12 @@ def _proactive_tool_result_prune(
     if getattr(compressor, "prune_needs_session_store", False) and not (
             getattr(compressor, "_session_db", None) is not None and getattr(compressor, "_session_id", "")):
         return messages
+    from agent.context_compressor import ContextCompressor
+    from agent.context_compressor_prune import ProactivePruneMixin
+
     kwargs: dict[str, Any] = {"current_tokens": current_tokens}
+    if type(compressor) is ContextCompressor and getattr(prune, "__func__", None) is ProactivePruneMixin.prune_tool_results_only:
+        kwargs["round_cache"] = getattr(agent, "_codex_round_cache", None)
     if accepts_keyword_argument(prune, "cold_cache"):  # older plugin engines keep their signature
         from agent.prompt_cache_clock import prompt_cache_is_cold
 
