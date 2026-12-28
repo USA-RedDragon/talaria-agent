@@ -90,6 +90,36 @@ def _scratch():
     return fresh
 
 
+def test_siblings_share_ancestor_updates():
+    class Visits(dict):
+        calls = 0
+
+        def setdefault(self, key, default=None):
+            self.calls += 1
+            return super().setdefault(key, default)
+
+    memo = cp._Foreign(None, 0)
+    memo.above = Visits()
+    parent = "/home/u/.cache/build/obj//src/pkg"
+    paths = {f"{parent}/{i}" for i in range(2048)}
+
+    def put(chat, paths):
+        memo.put(chat, (frozenset(paths), frozenset(p.rstrip("/") for p in paths), sorted(paths)))
+
+    put("a", paths)
+    assert memo.held("b", "/home/u/.cache") and not memo.held("a", parent)
+    assert memo.above.calls <= len(paths) + parent.count("/")
+    put("b", {parent, parent + "/", parent + "/0"})
+    put("a", {parent + "/0"})
+    assert memo.held("b", parent)
+    memo.drop("a")
+    assert not memo.held("b", parent) and memo.held("a", "/home/u")
+    put("b", {parent})
+    assert memo.held("a", parent + "/") and memo.held("a", parent + "/0")
+    memo.drop("b")
+    assert not memo.above
+
+
 def test_counts_match_a_scratch_recount(store, monkeypatch):
     monkeypatch.setattr(cp, "_CHANGES_ROTATE_BYTES", 300)
     rng = random.Random(11)

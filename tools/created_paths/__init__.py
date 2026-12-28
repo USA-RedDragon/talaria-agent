@@ -2179,7 +2179,23 @@ class _Foreign:
         exact = tuple(exact)
         self._count(self.exact, exact, chat, step)
         self._count(self.stripped, stripped, chat, step)
-        self._count(self.above, (p[:i] for p in exact for i in range(len(p)) if p[i] == "/"), chat, step)
+        for path in exact:
+            self._count_parents(chat, path, step)
+
+    def _count_parents(self, chat: str, path: str, step: int) -> None:
+        """Count direct paths and nonempty child branches, propagating only ownership transitions."""
+        while (i := path.rfind("/")) >= 0:
+            path = path[:i]
+            owners = self.above.setdefault(path, {})
+            old = owners.get(chat, 0)
+            if count := old + step:
+                owners[chat] = count
+                if old:
+                    break
+            else:
+                del owners[chat]
+                if not owners:
+                    del self.above[path]
 
     def put(self, chat: str, roots: tuple) -> None:
         old = self.roots.get(chat)
