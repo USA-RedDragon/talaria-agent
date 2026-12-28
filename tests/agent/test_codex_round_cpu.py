@@ -549,6 +549,43 @@ def test_sdk_rendered_array_revision(replay, monkeypatch):
             assert sizes == ([1] if i == 6 else [len(kwargs["tools"])])
 
 
+def test_hook_reuses_stable_rows_without_sharing_with_plugins(replay, monkeypatch):
+    agent, _, _ = replay
+    packet = request(agent, history())[0]
+    packet["input"][0]["authorization"] = "private"
+    packet["input"][1]["content"] = "fixture"
+    calls = []
+    original = type(agent)._is_sensitive_hook_key
+
+    def observe(key):
+        calls.append(key)
+        return original(key)
+
+    monkeypatch.setattr(type(agent), "_is_sensitive_hook_key", staticmethod(observe))
+    for i in range(6):
+        if i == 2:
+            packet["input"][1]["content"] = "changed"
+            packet["tools"][0]["parameters"]["properties"].clear()
+        if i == 3:
+            monkeypatch.setenv("HERMES_PLUGIN_PAYLOAD_MAX_CHARS", "2000000")
+        if i == 5:
+            packet["input"] = packet["input"][-6:]
+        packet["input"].append({"role": "user", "content": str(i)})
+        expected = agent._sanitize_hook_payload({
+            "method": "POST", "body": {k: v for k, v in packet.items() if k != "timeout"}
+        })
+        calls.clear()
+        result = agent._api_request_payload_for_hook(packet)
+        assert json.dumps(result) == json.dumps(expected)
+        assert "private" not in str(result)
+        if i == 1:
+            assert calls.count("description") == 0
+            assert calls.count("role") == 0
+        if "body" in result:
+            result["body"]["input"][0].clear()
+            result["body"]["tools"][0].clear()
+
+
 def test_turn_forgets_fragments_on_interrupt(replay, monkeypatch):
     from agent import conversation_loop
 

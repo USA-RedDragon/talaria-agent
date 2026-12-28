@@ -7,6 +7,7 @@ import json
 import os
 import time
 from contextlib import suppress
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -27,6 +28,31 @@ def _model_dump(value: Any) -> Any:
             return value.model_dump(mode="json")
         except TypeError:
             return value.model_dump()
+
+
+def _hook_rows(cls, cache, field, rows, caps, reused):
+    from agent.codex_round import _retained_size, matches, snapshot
+
+    limit = caps.get("max_sequence", 200)
+    key = (field, limit)
+    prefix = rows[:limit]
+    previous, rendered, chars = cache.get(key, (None, None, 0))
+    if previous is None or not matches(previous, prefix):
+        try:
+            saved = snapshot(prefix)
+        except (TypeError, RecursionError):
+            return cls._hook_jsonable(rows, depth=2, **caps)
+        rendered = cls._hook_jsonable(saved, depth=2, **caps)
+        try:
+            chars = len(json.dumps(rendered, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return cls._hook_jsonable(rows, depth=2, **caps)
+        if _retained_size(saved) + _retained_size(rendered) <= 2 * 1024 * 1024:
+            cache[key] = saved, rendered, chars
+    reused[field] = chars
+    if len(rows) > limit:
+        return [*rendered, {"_truncated_items": len(rows) - limit}]
+    return rendered
 
 
 class ApiRequestHooksMixin:
@@ -66,7 +92,7 @@ class ApiRequestHooksMixin:
     @classmethod
     def _hook_jsonable(
         cls, value: Any, *, depth: int = 0, max_depth: int = 8, max_string: int = 8000,
-        max_sequence: int = 200,
+        max_sequence: int = 200, request_rows=None,
     ) -> Any:
         if depth > max_depth:
             return f"<{type(value).__name__} depth limit>"
@@ -82,7 +108,7 @@ class ApiRequestHooksMixin:
         def recurse(item):
             return cls._hook_jsonable(
                 item, depth=depth + 1, max_depth=max_depth, max_string=max_string,
-                max_sequence=max_sequence,
+                max_sequence=max_sequence, request_rows=request_rows if depth == 0 else None,
             )
 
         if isinstance(value, dict):
@@ -92,7 +118,13 @@ class ApiRequestHooksMixin:
                     out["_truncated_items"] = len(value) - max_sequence
                     break
                 str_key = str(key)
-                out[str_key] = "<redacted>" if cls._is_sensitive_hook_key(str_key) else recurse(item)
+                if cls._is_sensitive_hook_key(str_key):
+                    out[str_key] = "<redacted>"
+                elif (request_rows is not None and depth == 1 and type(item) is list
+                      and str_key in ("input", "messages", "tools")):
+                    out[str_key] = request_rows(str_key, item)
+                else:
+                    out[str_key] = recurse(item)
             return out
         if isinstance(value, (list, tuple, set)):
             seq = list(value)
@@ -115,17 +147,31 @@ class ApiRequestHooksMixin:
         return str(value)[:max_string]
 
     @classmethod
-    def _sanitize_hook_payload(cls, value: Any) -> Any:
+    def _sanitize_hook_payload(cls, value: Any, *, request_cache=None) -> Any:
         """JSON-able payload under the size cap: full → reduced caps → truncated preview."""
         limit = cls._hook_payload_max_chars()
         encoded = ""
         for caps in ({}, {"max_string": 1000, "max_sequence": 50}):
-            payload = cls._hook_jsonable(value, **caps)
+            reused = {}
+            request_rows = None
+            if request_cache is not None:
+                request_rows = partial(_hook_rows, cls, request_cache, caps=caps, reused=reused)
+            payload = cls._hook_jsonable(value, request_rows=request_rows, **caps)
+            oversized = not caps and sum(reused.values()) > limit
             try:
+                if oversized:
+                    rest = {k: v for k, v in payload["body"].items() if k not in reused}
+                    json.dumps(rest, ensure_ascii=False, default=str)
+                    continue
                 encoded = json.dumps(payload, ensure_ascii=False, default=str)
             except Exception:
                 return str(payload)[:limit]
             if len(encoded) <= limit:
+                if reused:
+                    from agent.codex_round import snapshot
+
+                    for field in reused:
+                        payload["body"][field] = snapshot(payload["body"][field])
                 return payload
         return {
             "_truncated": True, "original_type": type(value).__name__, "preview": encoded[:limit]
@@ -137,7 +183,11 @@ class ApiRequestHooksMixin:
             for key, value in (api_kwargs or {}).items()
             if key not in {"timeout", "http_client"}
         }
-        return self._sanitize_hook_payload({"method": "POST", "body": body})
+        cache = getattr(self, "_codex_round_cache", None)
+        request_cache = None
+        if type(cache) is dict and all(type(k) is str for k in body):
+            request_cache = cache.setdefault("hook_rows", {})
+        return self._sanitize_hook_payload({"method": "POST", "body": body}, request_cache=request_cache)
 
     def _api_response_payload_for_hook(
         self, response: Any, assistant_message: Any, *, finish_reason: Optional[str]
