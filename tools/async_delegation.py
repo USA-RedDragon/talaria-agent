@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from agent.phase_cpu import phase
 from hermes_constants import get_hermes_home, hermes_home_key
 from persistence import StoreContention
 from persistence.core.context import delegated_work
@@ -1051,7 +1052,8 @@ def _submit_worker(executor, delegation_id: str, runner: Callable[[], dict[str, 
         # leave the scheduling hint on the pool worker for the next dispatch.
         token = delegated_work.set(True)
         try:
-            _run_and_finalize()
+            with phase("gateway.delegation.worker"):
+                _run_and_finalize()
         finally:
             delegated_work.reset(token)
 

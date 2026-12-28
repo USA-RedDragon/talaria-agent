@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
+from agent.phase_cpu import loop_checkpoint
+
 logger = logging.getLogger(__name__)
 
 INTERVAL_S = 0.1
@@ -74,6 +76,7 @@ class LoopLagMonitor:
         self.loop = loop
         self.thread_ident = threading.get_ident()
         self.running = True
+        loop_checkpoint(loop)
         self._arm()
 
     def stop(self) -> None:
@@ -92,6 +95,7 @@ class LoopLagMonitor:
         late = now - due
         late = max(late, 0.0)
         self.record(late, now)
+        loop_checkpoint(self.loop)
         if late > LONG_S:
             from gateway import cpu_sampler
             cpu_sampler.note_loop_stall(late, due - self.interval, now)

@@ -32,6 +32,7 @@ from agent.error_classifier import (
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent import claude_phase_cpu
+from agent.phase_cpu import phase
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
@@ -3776,7 +3777,8 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _run_call(self):
         try:
-            self._call()
+            with phase("model.stream.worker"):
+                self._call()
         finally:
             self._call_done.set()
             wake = getattr(self, '_monitor_wake', None)

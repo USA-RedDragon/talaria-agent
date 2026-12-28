@@ -190,3 +190,39 @@ def test_round_assembly_and_durable_append_charge_production_scopes(replay):
         assert after[name]["count"] - before.get(name, {}).get("count", 0) == count
         assert after[name]["cpu_ns"] > before.get(name, {}).get("cpu_ns", 0)
     assert "Check the modules." not in repr(after)
+
+
+@pytest.mark.asyncio
+async def test_loop_checkpoint_subtracts_nested_steps_before_a_request_completes():
+    from agent import phase_cpu
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    label = 'gateway.loop.between_phases'
+
+    async def handler():
+        with phase_cpu.phase('test.loop.inner'):
+            _burn(4_000_000)
+        _burn(6_000_000)
+        started.set()
+        await release.wait()
+        _burn(3_000_000)
+
+    phase_cpu.loop_checkpoint(loop)
+    before = phase_cpu.snapshot().get(label, {}).get('cpu_ns', 0)
+    task = asyncio.create_task(phase_cpu.async_phase('test.loop.handler', handler()))
+    try:
+        await started.wait()
+        _burn(5_000_000)
+        phase_cpu.loop_checkpoint(loop)
+        first = phase_cpu.snapshot()[label]['cpu_ns']
+        assert first - before == pytest.approx(5_000_000, abs=1_500_000)
+    finally:
+        release.set()
+        await task
+    phase_cpu.loop_checkpoint(loop)
+    after = phase_cpu.snapshot()
+    assert 0 <= after[label]['cpu_ns'] - first < 1_500_000
+    assert after['test.loop.handler']['cpu_ns'] == pytest.approx(9_000_000, abs=1_000_000)
+    assert after['test.loop.inner']['cpu_ns'] == pytest.approx(4_000_000, abs=500_000)

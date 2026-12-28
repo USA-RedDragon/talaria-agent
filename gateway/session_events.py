@@ -190,7 +190,8 @@ class SessionEvents:
         if event_type in {"message.start", "message.complete", "tool.start", "tool.complete"}:
             with phase("turn.post.hub_publish"):
                 return self._publish(session_id, payload, event_type, execution)
-        return self._publish(session_id, payload, event_type, execution)
+        with phase("gateway.events.fanout"):
+            return self._publish(session_id, payload, event_type, execution)
 
     def _publish(self, session_id, payload, event_type, execution):
         # ``execution`` stamps this frame alone; the shared stamp is read without the lock elsewhere.

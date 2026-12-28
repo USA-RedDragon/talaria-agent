@@ -2,6 +2,7 @@
 
 from agent import chat_completion_helpers as h
 from agent import chat_completion_wait_notice as wn
+from agent.phase_cpu import phase_function
 
 
 class _NonStreamRequest:
@@ -64,6 +65,7 @@ class _NonStreamRequest:
             client = self.agent._create_request_openai_client(reason=reason, api_kwargs=self.api_kwargs)
         return self.clients.set_client(client, kind=kind)
 
+    @phase_function("model.request.worker")
     def _call(self):
         watchdog_state_var = watchdog_context_token = None
         try:
@@ -269,6 +271,7 @@ class _NonStreamRequest:
         h._join_worker_for_relay_teardown(self.thread, label="Non-streaming")
         raise InterruptedError("Agent interrupted during API call")
 
+    @phase_function("model.request.watchdog")
     def run(self):
         from agent.turn_boundary_handoff import carrying_child
         agent, wd = self.agent, self.wd

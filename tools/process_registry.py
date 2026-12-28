@@ -24,6 +24,7 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 # systemd scopes are Linux-only; don't use "not Windows" or macOS will try systemd (#70716).
 _IS_LINUX = platform.system() == "Linux"
+from agent.phase_cpu import phase, phase_function
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
 from tools.environments.base_session_env import _split_cwd_marker
 from tools.environments.execute import execute_environment
@@ -1667,20 +1668,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session._poll_kick.clear()
             if session.handed_off or session.exited:
                 return
-            try:
-                # Read only the bytes written since the last poll, plus the process status.
-                # Hermes's own read command, shell-safe as written: the user-command background
-                # rewrite re-scanned all ~850 characters of it every tick and never changes it.
-                raw = execute_environment(  # absolute paths only: "/" survives the job deleting its cwd
-                    env, log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
-                    cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
-                if self._apply_env_poll(session, env, pid_path, exit_path, parse_log_delta_reply(raw)):
+            with phase("gateway.process.poll_single"):
+                try:
+                    # Read only the bytes written since the last poll, plus the process status.
+                    # Hermes's own read command, shell-safe as written: the user-command background
+                    # rewrite re-scanned all ~850 characters of it every tick and never changes it.
+                    raw = execute_environment(  # absolute paths only: "/" survives the job deleting its cwd
+                        env, log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
+                        cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
+                    if self._apply_env_poll(session, env, pid_path, exit_path, parse_log_delta_reply(raw)):
+                        return
+                except Exception:
+                    # Environment might be gone (sandbox reaped, etc.). A kill that already
+                    # settled the session keeps its result.
+                    self._finish_exited(session, -1, reason="lost", source="backend_lost")
                     return
-            except Exception:
-                # Environment might be gone (sandbox reaped, etc.). A kill that already
-                # settled the session keeps its result.
-                self._finish_exited(session, -1, reason="lost", source="backend_lost")
-                return
 
     def _apply_env_poll(self, session: ProcessSession, env: Any, pid_path: str, exit_path: str, reply) -> bool:
         """Apply one ``log_delta_command`` reply (None: unreadable) to *session*; True once polling it is over."""
@@ -1823,6 +1825,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 m.backed_off = m.session._poll_backed_off
                 m.due_at = m.polled_at + delay
 
+    @phase_function("gateway.process.poll")
     def _poll_env_members(self, group: "_EnvPollGroup", due: list) -> list:
         """Read *due* in one exec and apply the replies; returns the members it could not read."""
         try:

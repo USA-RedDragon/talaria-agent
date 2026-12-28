@@ -17,7 +17,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent.phase_cpu import snapshot
+from agent.phase_cpu import loop_checkpoint, snapshot
 from gateway.runtime_ownership import process_ownership
 from hermes_constants import mkdir_under_hermes_home
 
@@ -85,7 +85,10 @@ def _sample_window(logs_dir, previous, started):
 
 async def report_periodically(logs_dir: Path, *, interval_s: float = REPORT_EVERY_S) -> None:
     previous: dict[str, dict[str, int]] = {}
+    loop = asyncio.get_running_loop()
+    loop_checkpoint(loop)
     started = time.monotonic()
     while True:
         await asyncio.sleep(max(0.0, started + interval_s - time.monotonic()))
+        loop_checkpoint(loop)
         previous, started = await asyncio.to_thread(_sample_window, logs_dir, previous, started)

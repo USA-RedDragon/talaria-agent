@@ -210,6 +210,9 @@ async def test_the_deflate_of_a_large_frame_runs_off_the_loop(protocol: str, off
     pytest.importorskip('websockets.sync.client')
     from websockets.sync.client import connect
 
+    from agent.phase_cpu import snapshot
+
+    before = snapshot()
     server, payload = _serve(protocol, 12)
     task = asyncio.ensure_future(server.serve())
     for _ in range(200):
@@ -234,6 +237,9 @@ async def test_the_deflate_of_a_large_frame_runs_off_the_loop(protocol: str, off
                 await asyncio.sleep(0.01)
         assert got['first'] == payload and got['second'] == 'after'  # whole, in wire order
         if offloaded:
+            after = snapshot()
+            for label in ('gateway.ws.receive', 'gateway.ws.send', 'gateway.ws.deflate'):
+                assert after.get(label, {}).get('count', 0) > before.get(label, {}).get('count', 0)
             assert ticker.worst < LOOP_LAG_BOUND_S, ticker.worst
         else:
             assert ticker.worst > 2 * LOOP_LAG_BOUND_S, ('the control no longer stalls the loop', ticker.worst)

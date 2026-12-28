@@ -120,6 +120,8 @@ async def test_detached_jobs_stop_inheriting_finished_request_attribution():
 
     label = "gateway.rpc.process.list.worker"
     before = snapshot().get(label, {}).get("count", 0)
+    background = "gateway.executor.background"
+    old_background = snapshot().get(background, {}).get("count", 0)
     active_worker = loop.run_in_executor(None, hold_worker)
     try:
         async with asyncio.timeout(10):
@@ -136,6 +138,7 @@ async def test_detached_jobs_stop_inheriting_finished_request_attribution():
         release.set()
         detached_start.set()
     assert threads == ["accepted", "masked", "detached"]
+    assert snapshot().get(background, {}).get("count", 0) == old_background + 3
     assert snapshot().get(label, {}).get("count", 0) == before + 1
 
 

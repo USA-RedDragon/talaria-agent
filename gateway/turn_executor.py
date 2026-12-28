@@ -8,6 +8,8 @@ import logging
 import queue
 import threading
 
+from agent.phase_cpu import phase
+
 logger = logging.getLogger(__name__)
 
 # A parked worker exits after this long without work, so a burst's threads do not outlive it by much.
@@ -80,7 +82,10 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
             del item
             if fut.set_running_or_notify_cancel():
                 try:
-                    fut.set_result(contextvars.Context().run(fn, *args, **kwargs))
+                    with phase("gateway.turn.worker"):
+                        result = contextvars.Context().run(fn, *args, **kwargs)
+                    fut.set_result(result)
+                    del result
                 except BaseException as exc:  # health: allow BLE001 -- delivered to the item's future, as ThreadPoolExecutor does
                     fut.set_exception(exc)
             del fut, fn, args, kwargs  # a parked worker must not pin the last item's arguments

@@ -24,6 +24,7 @@ import sys
 import types
 from typing import Any
 
+from agent.phase_cpu import phase_steps
 from gateway.windows_proactor_accept import install_proactor_accept_guard
 
 logger = logging.getLogger(__name__)
@@ -769,6 +770,9 @@ class GatewayRuntimeAPI:
         self.inflight.add(task)
         self.scopes[task] = scope
         try:
+            if scope['type'] in ('http', 'websocket'):
+                name = 'gateway.asgi.websocket' if scope['type'] == 'websocket' else 'gateway.asgi.http'
+                return await phase_steps(name, self._call(scope, receive, send))
             return await self._call(scope, receive, send)
         finally:
             self.inflight.discard(task)

@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
+from agent.phase_cpu import phase_function
 from gateway import loop_lag, rpc_latency
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ class CpuSampler:
         self.rpc_cpu: dict[str, list[int]] = {}
         self.recent_rpc: deque = deque(maxlen=RECENT_SAMPLES)
 
+    @phase_function("gateway.background.cpu_sampler")
     def sample(self) -> None:
         t0 = time.thread_time()
         threads = threading.enumerate()

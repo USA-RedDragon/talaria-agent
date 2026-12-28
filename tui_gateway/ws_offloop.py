@@ -15,10 +15,17 @@ from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 from websockets.exceptions import InvalidState
 
+from agent.phase_cpu import async_phase, phase_function
+
 # Below this a frame compresses in well under a loop tick; it is sent as uvicorn sends it.
 LARGE_FRAME_BYTES = 128 * 1024
 
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ws-deflate')
+
+
+@phase_function('gateway.ws.deflate')
+def _deflate(send_frame, payload):
+    send_frame(payload)
 
 
 class OffLoopDeflateProtocol(WebSocketsSansIOProtocol):
@@ -26,7 +33,14 @@ class OffLoopDeflateProtocol(WebSocketsSansIOProtocol):
         super().__init__(*args, **kwargs)
         self._order = asyncio.Lock()
 
+    @phase_function('gateway.ws.receive')
+    def data_received(self, data):
+        return super().data_received(data)
+
     async def send(self, message) -> None:
+        await async_phase('gateway.ws.send', self._send_ordered(message))
+
+    async def _send_ordered(self, message) -> None:
         async with self._order:
             payload = self._large_payload(message)
             if payload is None:
@@ -36,7 +50,7 @@ class OffLoopDeflateProtocol(WebSocketsSansIOProtocol):
                 raise ClientDisconnected()
             send_frame = self.conn.send_binary if message.get('bytes') is not None else self.conn.send_text
             try:
-                await asyncio.get_running_loop().run_in_executor(_pool, send_frame, payload)
+                await asyncio.get_running_loop().run_in_executor(_pool, _deflate, send_frame, payload)
             except InvalidState:
                 raise ClientDisconnected() from None
             self.transport.write(b''.join(self.conn.data_to_send()))

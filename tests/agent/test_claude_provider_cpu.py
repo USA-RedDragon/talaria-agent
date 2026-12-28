@@ -152,6 +152,7 @@ def test_plugin_returning_buffered_completion_from_stream_create_does_not_record
 
     assert response.choices[0].message.content == "buffered"
     after = snapshot()
+    assert _count(after, "model.stream.worker") - _count(before, "model.stream.worker") == 1
     assert (
         _count(after, "provider.send.claude_pool")
         - _count(before, "provider.send.claude_pool")

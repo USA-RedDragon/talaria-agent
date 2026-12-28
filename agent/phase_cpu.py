@@ -2,6 +2,7 @@ from functools import wraps
 from threading import RLock, local
 from time import monotonic_ns, thread_time_ns
 from types import coroutine
+from weakref import ref
 
 _ENABLED = True
 _LOCAL = local()
@@ -18,11 +19,12 @@ def _merge(target, source):
 
 
 class _ThreadCounters:
-    __slots__ = ("current", "totals")
+    __slots__ = ("current", "loop", "loop_cpu", "loop_wall", "totals")
 
     def __init__(self):
         self.current = None
         self.totals = {}
+        self.loop = None
 
 
 class _ThreadRetirement:
@@ -93,6 +95,9 @@ class _Span:
         if parent is not None:
             parent.child_cpu += cpu
             parent.child_wall += wall
+        elif self.state.loop is not None:
+            self.state.loop_cpu += cpu
+            self.state.loop_wall += wall
         cpu -= self.child_cpu
         if self.deferred:
             self.total_cpu += cpu
@@ -178,6 +183,35 @@ async def async_phase(name, awaitable):
         state = getattr(_LOCAL, "state", None) or _thread_counters()
         wall = monotonic_ns() - start_wall - span.total_child_wall
         _record(state.totals, name, span.total_cpu, wall)
+
+
+async def phase_steps(name, awaitable):
+    """Charge each active step of a long-lived socket immediately, including cancellation."""
+    if not _ENABLED:
+        return await awaitable
+    return await _step_awaitable(awaitable, _Span(name))
+
+
+def loop_checkpoint(loop):
+    """Charge loop-thread gaps between root scopes, never their nested work or other threads.
+
+    Called on the owner thread by existing timers. The baseline advances by each
+    outermost synchronous slice, even if its async operation has not completed.
+    """
+    if not _ENABLED:
+        return
+    state = getattr(_LOCAL, "state", None) or _thread_counters()
+    if state.current is not None:
+        state.loop = None
+        return
+    now = thread_time_ns()
+    wall = monotonic_ns()
+    if state.loop is not None and state.loop() is loop:
+        _record(state.totals, "gateway.loop.between_phases", now - state.loop_cpu, wall - state.loop_wall)
+    else:
+        state.loop = ref(loop)
+    state.loop_cpu = now
+    state.loop_wall = wall
 
 
 def snapshot():

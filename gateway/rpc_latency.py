@@ -110,10 +110,9 @@ class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
 
     def submit(self, fn, /, *args, **kwargs):
         charge = _active_charge()
-        if charge is None or (not self.sample_cpu and charge.worker_phase is None):
-            return super().submit(fn, *args, **kwargs)
-        return super().submit(_charged, charge.method if self.sample_cpu else None,
-                              charge.worker_phase, fn, args, kwargs)
+        method = charge.method if charge is not None and self.sample_cpu else None
+        name = charge.worker_phase if charge is not None else None
+        return super().submit(_charged, method, name or "gateway.executor.background", fn, args, kwargs)
 
 
 def install_executor(loop, *, sample_cpu: bool = True) -> None:

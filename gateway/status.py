@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
+from agent.phase_cpu import phase
 from hermes_dir_acl import make_user_dir
 
 from gateway.status_inline_source import (
@@ -130,7 +131,8 @@ class _RuntimeStatusWriter:
                 self._writing_generation = generation
             error: Optional[BaseException] = None
             try:
-                (self._write_fn or _write_json_file)(path, _merge_over_on_disk(path, payload))
+                with phase("gateway.background.status"):
+                    (self._write_fn or _write_json_file)(path, _merge_over_on_disk(path, payload))
             except BaseException as exc:
                 error = exc
             with self._condition:

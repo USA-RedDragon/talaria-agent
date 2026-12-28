@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 
+from agent.phase_cpu import phase
 from gateway.session_cron_commands import cron_read
 from persistence.core.errors import AuthorityRefusal
 
@@ -295,7 +296,8 @@ async def _on_own_thread(fn):
 
     def run():
         try:
-            fn()
+            with phase("gateway.background.pre_command"):
+                fn()
         except Exception:  # fire_pre_command_hook never raises: anything here is a bug, never the caller's
             logger.exception('pre_command delivery failed')
         finally:

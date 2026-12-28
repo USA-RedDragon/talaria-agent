@@ -102,6 +102,10 @@ class TestEnvPollerIncrementalRead:
         assert session.output_buffer == "already here and new"
 
     def test_second_poll_asks_from_where_the_first_one_stopped(self, registry):
+        from agent.phase_cpu import snapshot
+
+        label = 'gateway.process.poll_single'
+        before = snapshot().get(label, {}).get('count', 0)
         session = _make_session(sid="proc_two_polls")
         session.exited = False
         commands = self._run_poller(
@@ -117,6 +121,7 @@ class TestEnvPollerIncrementalRead:
         # a second time.
         assert "O=11" in commands[1]
         assert session.output_buffer == "first chunk and more"
+        assert snapshot().get(label, {}).get('count', 0) == before + 2
 
     def test_truncated_log_drops_the_stale_buffer(self, registry):
         session = _make_session(sid="proc_rotate")

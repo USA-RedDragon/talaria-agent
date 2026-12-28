@@ -30,6 +30,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
 
+from agent.phase_cpu import phase
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -401,7 +403,8 @@ def start_pooled(fn: Callable[[], Any], name: str) -> PooledCall:
     def _job() -> None:
         threading.current_thread().name = name
         try:
-            fn()
+            with phase("tool.terminal.drain" if name == "terminal-drain" else "gateway.deadline.pooled"):
+                fn()
         except BaseException:
             logger.debug("pooled call %s failed", name, exc_info=True)
         finally:
@@ -439,7 +442,14 @@ def run_bounded_sync(
     def _worker() -> None:
         threading.current_thread().name = f"deadline-{label}"
         try:
-            box["value"] = ctx.run(fn)
+            if label == "terminal.pre-exec-guard":
+                name = "tool.terminal.guard"
+            elif label.startswith("terminal.wait:"):
+                name = "tool.terminal.wait"
+            else:
+                name = "gateway.deadline.worker"
+            with phase(name):
+                box["value"] = ctx.run(fn)
         except BaseException as exc:  # re-raised in caller; must not vanish
             box["exc"] = exc
         finally:
