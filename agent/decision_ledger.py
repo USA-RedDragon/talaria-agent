@@ -38,6 +38,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Iterable, NamedTuple, Optional
 
+from agent.phase_cpu import phase_function
 logger = logging.getLogger(__name__)
 
 LEDGER_HEADING = "## Decision Ledger"
@@ -911,6 +912,7 @@ def _user_entries(messages: list[dict[str, Any]]) -> list[Entry]:
     return list(entries.values())
 
 
+@phase_function("turn.post.decision_ledger")
 def prior_answers(messages: list[dict[str, Any]], question: str, limit: int = 5) -> tuple[list[str], list[str]]:
     """Ledger lines (live and archived) of the user's own words for a clarify *question*: ``(exact, related)``.
     ``exact`` answered this same question before (the same words, by its key). ``related`` share the question's
@@ -933,6 +935,7 @@ def prior_answers(messages: list[dict[str, Any]], question: str, limit: int = 5)
     return exact[:limit], [line for _, _, line in sorted(scored)[:limit]]
 
 
+@phase_function("turn.post.decision_ledger")
 def prior_user_words(messages: list[dict[str, Any]], texts: Iterable[str], limit: int = 5) -> list[str]:
     """Ledger lines holding the user's own words on the questions in *texts*: exact answers first, then
     related ones (``prior_answers``)."""
@@ -943,6 +946,7 @@ def prior_user_words(messages: list[dict[str, Any]], texts: Iterable[str], limit
     return out[:limit]
 
 
+@phase_function("turn.post.decision_ledger")
 def attach(
     summary: str, messages: list[dict[str, Any]], start: int, end: int, max_chars: int, session_id: str = "",
 ) -> str:

@@ -22,12 +22,11 @@ import uuid
 from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
-# systemd transient scopes exist only on Linux; gate every scope-path branch on this
-# (not merely "not Windows") so macOS and other POSIX platforms never touch systemd.
-# See #70716.
+# systemd scopes are Linux-only; don't use "not Windows" or macOS will try systemd (#70716).
 _IS_LINUX = platform.system() == "Linux"
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
 from tools.environments.base_session_env import _split_cwd_marker
+from tools.environments.execute import execute_environment
 from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
@@ -1499,7 +1498,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             f"( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "
             f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) & "
             f"echo $! > {q(pid_path)} && cat {q(pid_path)}")
-        result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False, allow_cwd_fallback=allow_cwd_fallback)
+        result = execute_environment(env, bg_command, backend=backend or None, cwd=cwd or "", timeout=timeout,
+                                     rewrite_compound_background=False, allow_cwd_fallback=allow_cwd_fallback)
         session.cwd = (result.get("cwd_fallback") or {}).get("used") or session.cwd
         output = result.get("output", "").strip()
         session.pid = next((int(ln) for ln in map(str.strip, output.splitlines()) if ln.isdigit()), None)
@@ -1671,8 +1671,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 # Read only the bytes written since the last poll, plus the process status.
                 # Hermes's own read command, shell-safe as written: the user-command background
                 # rewrite re-scanned all ~850 characters of it every tick and never changes it.
-                raw = env.execute(  # absolute paths only: "/" survives the job deleting its cwd
-                    log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
+                raw = execute_environment(  # absolute paths only: "/" survives the job deleting its cwd
+                    env, log_delta_command(q(log_path), session.env_offset, q(pid_path), q(exit_path)),
                     cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
                 if self._apply_env_poll(session, env, pid_path, exit_path, parse_log_delta_reply(raw)):
                     return
@@ -1855,13 +1855,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if len(due) == 1:
             m = due[0]
             read = log_delta_command(q(m.files[0]), m.session.env_offset, q(m.files[1]), q(m.files[2]))
-            raw = env.execute(read, cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
+            raw = execute_environment(env, read, cwd="/", timeout=10, rewrite_compound_background=False).get("output", "")
             return [parse_log_delta_reply(raw)]
         tag = f"__HERMES_POLL_{uuid.uuid4().hex}"
         reads = [(q(m.files[0]), m.session.env_offset, q(m.files[1]), q(m.files[2])) for m in due]
         script = log_batch_command(reads, tag, ENV_POLL_BATCH_READS)
-        raw = env.execute(script, cwd="/", timeout=10 + ENV_POLL_BATCH_READS,
-                          rewrite_compound_background=False).get("output", "")
+        raw = execute_environment(env, script, cwd="/", timeout=10 + ENV_POLL_BATCH_READS,
+                                  rewrite_compound_background=False).get("output", "")
         parts = re.split(rf"(?:^|\n){tag}_(\d+|end)__(?:\n|$)", raw)
         found: dict[int, str] = {}
         ended = False
@@ -2725,7 +2725,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session.env_ref.execute(_env_tree_kill(session.pid), cwd="/", timeout=5)
+            execute_environment(session.env_ref, _env_tree_kill(session.pid), cwd="/", timeout=5)
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an

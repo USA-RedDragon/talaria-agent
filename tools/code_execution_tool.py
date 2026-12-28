@@ -24,6 +24,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from tools.environments.execute import execute_environment
 from tools.thread_context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
@@ -637,7 +638,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
             env, sandbox_dir, "sandbox.env", "exec python3 script.py",
             rpc_dir=f"{sandbox_dir}/rpc", rpc_token=rpc_token)
         logger.info("Executing code on %s backend (task %s)...", env_type, effective_task_id[:8])
-        script_result = env.execute(launch_cmd, timeout=timeout)
+        script_result = execute_environment(env, launch_cmd, backend=env_type, timeout=timeout)
         stdout_text = script_result.get("output", "") or ""
         exit_code = script_result.get("returncode", -1)
         # Backend exit codes: 124 = timeout wrapper, 130 = SIGINT.
@@ -649,7 +650,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
         try:
-            env.execute(f"rm -rf {quoted_sandbox_dir}", cwd="", timeout=15)
+            execute_environment(env, f"rm -rf {quoted_sandbox_dir}", backend=env_type, cwd="", timeout=15)
         except Exception:
             logger.debug("Failed to clean up remote sandbox %s", sandbox_dir)
     result = _remote_result(status, stdout_text, exec_start,
@@ -684,7 +685,9 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="", timeout=15)
+            py_check = execute_environment(
+                env, "command -v python3 >/dev/null 2>&1 && echo OK", backend=env_type, cwd="", timeout=15,
+            )
             py_out = str(py_check.get("output", "") if isinstance(py_check, dict) else py_check or "")
             if "OK" not in py_out:
                 seen = py_out.strip()[:300] or "no output"

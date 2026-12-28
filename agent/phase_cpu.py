@@ -1,0 +1,193 @@
+from functools import wraps
+from threading import RLock, local
+from time import monotonic_ns, thread_time_ns
+from types import coroutine
+
+_ENABLED = True
+_LOCAL = local()
+_REGISTRY_LOCK = RLock()
+_LIVE = {}
+_RETIRED = {}
+_ZERO = (0, 0, 0)
+
+
+def _merge(target, source):
+    for name, (cpu, wall, count) in source.items():
+        old_cpu, old_wall, old_count = target.get(name, _ZERO)
+        target[name] = old_cpu + cpu, old_wall + wall, old_count + count
+
+
+class _ThreadCounters:
+    __slots__ = ("current", "totals")
+
+    def __init__(self):
+        self.current = None
+        self.totals = {}
+
+
+class _ThreadRetirement:
+    __slots__ = ("key",)
+
+    def __init__(self, totals):
+        self.key = id(totals)
+        with _REGISTRY_LOCK:
+            _LIVE[self.key] = totals
+
+    def __del__(self):
+        with _REGISTRY_LOCK:
+            totals = _LIVE.pop(self.key, None)
+            if totals:
+                _merge(_RETIRED, totals)
+
+
+def _thread_counters():
+    state = _ThreadCounters()
+    _LOCAL.retirement = _ThreadRetirement(state.totals)
+    _LOCAL.state = state
+    return state
+
+
+def _record(totals, name, cpu, wall):
+    old_cpu, old_wall, count = totals.get(name, _ZERO)
+    totals[name] = old_cpu + cpu, old_wall + wall, count + 1
+
+
+class _Span:
+    __slots__ = (
+        "child_cpu",
+        "child_wall",
+        "deferred",
+        "name",
+        "parent",
+        "start_cpu",
+        "start_wall",
+        "state",
+        "total_child_wall",
+        "total_cpu",
+    )
+
+    def __init__(self, name, deferred=False):
+        self.name = name
+        self.deferred = deferred
+        if deferred:
+            self.total_cpu = self.total_child_wall = 0
+
+    def __enter__(self):
+        try:
+            state = _LOCAL.state
+        except AttributeError:
+            state = _thread_counters()
+        self.state = state
+        self.parent = state.current
+        state.current = self
+        self.child_cpu = self.child_wall = 0
+        self.start_wall = monotonic_ns()
+        self.start_cpu = thread_time_ns()
+        return self
+
+    def __exit__(self, *_exc):
+        cpu = thread_time_ns() - self.start_cpu
+        wall = monotonic_ns() - self.start_wall
+        parent = self.parent
+        self.state.current = parent
+        if parent is not None:
+            parent.child_cpu += cpu
+            parent.child_wall += wall
+        cpu -= self.child_cpu
+        if self.deferred:
+            self.total_cpu += cpu
+            self.total_child_wall += self.child_wall
+        else:
+            _record(self.state.totals, self.name, cpu, wall - self.child_wall)
+
+
+class _Disabled:
+    __slots__ = ()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        pass
+
+
+_DISABLED = _Disabled()
+
+
+def enabled():
+    return _ENABLED
+
+
+def phase(name):
+    """Measure a synchronous scope; name must be a fixed, content-free label."""
+    return _Span(name) if _ENABLED else _DISABLED
+
+
+def phase_function(name):
+    """Measure a synchronous function using the same exclusive scope semantics."""
+
+    def decorate(func):
+        if not _ENABLED:
+            return func
+
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            with _Span(name):
+                return func(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
+@coroutine
+def _step_awaitable(awaitable, span):
+    iterator = awaitable.__await__()
+    try:
+        with span:
+            yielded = next(iterator)
+        while True:
+            try:
+                sent = yield yielded
+            except GeneratorExit:
+                if (close := getattr(iterator, "close", None)) is not None:
+                    with span:
+                        close()
+                raise
+            except BaseException as exc:
+                if (throw := getattr(iterator, "throw", None)) is None:
+                    raise
+                with span:
+                    yielded = throw(exc)
+            else:
+                with span:
+                    yielded = next(iterator) if sent is None else iterator.send(sent)
+    except StopIteration as done:
+        return done.value
+
+
+async def async_phase(name, awaitable):
+    """Record wall latency once and charge CPU only while this awaitable runs."""
+    if not _ENABLED:
+        return await awaitable
+    start_wall = monotonic_ns()
+    span = _Span(name, deferred=True)
+    try:
+        return await _step_awaitable(awaitable, span)
+    finally:
+        state = getattr(_LOCAL, "state", None) or _thread_counters()
+        wall = monotonic_ns() - start_wall - span.total_child_wall
+        _record(state.totals, name, span.total_cpu, wall)
+
+
+def snapshot():
+    """Return cumulative completed phase totals, including threads that exited."""
+    with _REGISTRY_LOCK:
+        retired = _RETIRED.copy()
+        live = tuple(totals.copy() for totals in _LIVE.values())
+    for totals in live:
+        _merge(retired, totals)
+    return {
+        name: {"cpu_ns": cpu, "wall_ns": wall, "count": count}
+        for name, (cpu, wall, count) in retired.items()
+    }

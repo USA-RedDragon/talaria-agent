@@ -58,6 +58,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
+from agent.phase_cpu import phase_function
 from tools.created_paths.base_store import replace_base, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
@@ -987,14 +988,13 @@ def _fold_if_due(key: str, base_size: int, log_size: int) -> None:
         _FOLDS[key] = now
     threading.Thread(target=_fold, args=(key, store_dir()), name="created-paths-fold", daemon=True).start()
 
-
+@phase_function("turn.post.created_paths")
 def _fold(key: str, store: Path) -> None:
     try:
         if store_dir() == store:
             compact(key, only_if_due=True)
     except Exception:
         logger.warning("created paths: could not fold the journal of %s", key, exc_info=True)
-
 
 @contextlib.contextmanager
 def _editing(key: str):
@@ -1828,12 +1828,12 @@ def refresh_soon(agent: Any) -> None:
             return
         _REFRESHING[key] = now
 
+    @phase_function("gateway.background.leftovers_refresh")
     def work() -> None:
         try:
             refresh_now(agent)
         except Exception:
             logger.debug("created paths: background refresh failed", exc_info=True)
-
     threading.Thread(target=contextvars.copy_context().run, args=(work,), name="leftovers-refresh",
                      daemon=True).start()
 

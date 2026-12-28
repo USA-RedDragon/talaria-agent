@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from agent.phase_cpu import phase_function
 from tools import created_paths as cp
 
 logger = logging.getLogger(__name__)
@@ -168,6 +169,7 @@ def _kick(agent: Any, now: float) -> None:
             return
         _INFLIGHT.add(key)
 
+    @phase_function("gateway.background.disk_footprint")
     def work() -> None:
         try:
             refresh(agent, run, now=time.time())
@@ -280,6 +282,7 @@ def _rebuild(key: str, data: dict, cache: Optional[dict], now: float) -> None:
         if key in _BUILDS or not _due(hit, data, cache, now):
             return
 
+        @phase_function("gateway.background.disk_footprint_lanes")
         def work() -> None:
             try:
                 built = _update_lanes(data, cache, now, hit)

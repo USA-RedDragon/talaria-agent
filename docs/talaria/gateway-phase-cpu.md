@@ -1,0 +1,42 @@
+# Gateway phase CPU
+
+Every 300 seconds the gateway logs the ten phases with the most CPU in that
+window. The `phase cpu` line reports CPU milliseconds and completed span counts.
+A read-only collector can also read `$HERMES_HOME/logs/phase-cpu.json`. It is
+replaced atomically and contains the latest `window` and process `lifetime`
+totals. Use `generated_at` to detect a stale file after startup or restart.
+Lifetime counters reset in the successor; a released carrier may still log its
+own CPU but does not publish the shared file.
+
+Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
+executing the work and is exclusive of nested measured spans. Completed spans
+are counted in the window when they close; a long phase can therefore charge
+CPU to a later window. Divide a window's `cpu_ns` by `window_s` and by 1,000,000
+for mCPU. Wall time is scope duration less measured synchronous child spans;
+async RPC wall time includes suspension, but its CPU excludes work done by other
+tasks while suspended. Wall times can overlap across threads and requests and
+are not process elapsed time. Counts describe the measured boundary, not always
+one model round, tool invocation, or incoming request.
+
+| Phase | Work charged |
+| --- | --- |
+| `model.request_assembly` | History and request preparation, pressure/tip lookups, schemas, cache markers, and fingerprints |
+| `provider.send.*`, `provider.receive.*` | Separate SDK request-open and response-stream envelopes for `openai_codex`, `claude_pool`, and `claude_directsdk` |
+| `model.post`, `turn.post.*`, `turn.other` | Response checks and tool-round bookkeeping; persistence, usage, finalization, hub projection, created paths, and decision ledger; remaining synchronous turn work |
+| `tool.round`, `tool.middleware`, `tool.dispatch`, `tool.programmatic_dispatch`, `device.exec` | Tool scheduling, middleware, authorized dispatch, programmatic tool calls, and gateway-side execute calls into the device backend |
+| `gateway.rpc.*` | Known Hub methods, including separate worker and reply charges where applicable; unrecognized methods share a fixed bucket |
+| `gateway.background.*`, `gateway.cron.*` | Leftovers, disk footprint, change watcher, and cron listing work |
+| `compression.*`, `gateway.restart_carry*` | Compression gates and work, and turn restart/carry work |
+
+The Codex send span covers SDK serialization, transport upload, and opening the
+response (including headers); receive covers body iteration and decoding. For
+Claude adapters that start the actual work lazily, the first pull can include
+transport startup; buffered calls cannot expose an internal send/receive split.
+`device.exec` covers the backend call in this process, including a local fallback
+if selected by the device router. The counters do not measure remote devices,
+child processes (including Claude CLI), or uninstrumented work, and they never
+record requests, messages, tool arguments, or identifiers.
+
+Run `python -m scripts.bench_phase_cpu` on one pinned CPU to reproduce the warm
+boundary microbenchmark. The output separates full scope thread-CPU cost from
+entry and exit wall-clock quantiles, with empty controls subtracted.

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Dict, Optional, Tuple
 
+from agent.phase_cpu import phase_function
 from agent.message_metadata import append_message
 from agent.message_sanitization import normalize_provider_tool_call_ids
 from session_rules.turns import coalesce_tool_call_id
@@ -47,6 +48,7 @@ class ToolRoundVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+@phase_function("model.post")
 def run_tool_round(
     agent: Any, *, assistant_message: Any, finish_reason: Any, messages: Any,
     conversation_history: Any, api_call_count: Any, effective_task_id: Any, user_message: Any,

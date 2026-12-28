@@ -1,0 +1,122 @@
+import asyncio
+import json
+import logging
+import threading
+
+import pytest
+
+from agent.phase_cpu import phase
+from gateway.runtime_ownership import ProfileOwnership
+
+
+@pytest.fixture
+def reporting_owner(tmp_path, monkeypatch):
+    from gateway import phase_cpu_report
+
+    owner = ProfileOwnership()
+    owner.reserve([tmp_path])
+    monkeypatch.setattr(phase_cpu_report, "process_ownership", owner)
+    try:
+        yield owner
+    finally:
+        owner.close()
+
+
+def test_report_replaces_snapshot_with_lifetime_totals_and_window_deltas(tmp_path, monkeypatch, caplog, reporting_owner):
+    from gateway import phase_cpu_report
+
+    first = {
+        "gateway.rpc.session.transcript": {"cpu_ns": 100_000_000, "wall_ns": 1_000_000_000, "count": 4},
+        "gateway.background.change_watcher": {"cpu_ns": 10_000_000, "wall_ns": 20_000_000, "count": 1},
+    }
+    second = {
+        **first,
+        "gateway.background.change_watcher": {"cpu_ns": 30_000_000, "wall_ns": 60_000_000, "count": 3},
+    }
+    reports = iter([first, second])
+    monkeypatch.setattr(phase_cpu_report, "snapshot", lambda: next(reports))
+    logs = tmp_path / "logs"
+    path = logs / "phase-cpu.json"
+    with caplog.at_level(logging.INFO, logger="gateway.phase_cpu_report"):
+        previous = phase_cpu_report.write_window(logs, {}, 300)
+        initial = json.loads(path.read_text())
+        phase_cpu_report.write_window(logs, previous, 300)
+        updated = json.loads(path.read_text())
+
+    assert initial["window_s"] == 300
+    assert initial["lifetime"] == initial["window"] == first
+    assert updated["lifetime"] == second
+    assert updated["window"] == {
+        "gateway.background.change_watcher": {"cpu_ns": 20_000_000, "wall_ns": 40_000_000, "count": 2},
+    }
+    assert sorted(logs.iterdir()) == [path]
+    lines = [record.getMessage() for record in caplog.records if record.name == "gateway.phase_cpu_report"]
+    assert len(lines) == 2
+    assert lines[0].index("gateway.rpc.session.transcript") < lines[0].index("gateway.background.change_watcher")
+    assert "gateway.rpc.session.transcript" not in lines[1]
+
+
+@pytest.mark.asyncio
+async def test_periodic_report_publishes_completed_phases_without_any_rpc(tmp_path, monkeypatch, reporting_owner):
+    from gateway import phase_cpu_report
+
+    loop = asyncio.get_running_loop()
+    written = asyncio.Event()
+    writers = []
+    replace = reporting_owner.replace_if_owned
+    logs = tmp_path / "logs"
+
+    def publish(home, staged, target):
+        replaced = replace(home, staged, target)
+        writers.append(threading.get_ident())
+        loop.call_soon_threadsafe(written.set)
+        return replaced
+
+    monkeypatch.setattr(reporting_owner, "replace_if_owned", publish)
+    with phase("test.phase_cpu_report.completed"):
+        pass
+    task = asyncio.create_task(phase_cpu_report.report_periodically(logs, interval_s=0.01))
+    try:
+        await asyncio.wait_for(written.wait(), 10)
+        report = json.loads((logs / "phase-cpu.json").read_text())
+        assert writers and all(writer != threading.get_ident() for writer in writers)
+        assert report["lifetime"]["test.phase_cpu_report.completed"]["count"] == 1
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_old_report_cannot_replace_successors_file_after_the_profile_lock_moves(tmp_path, monkeypatch, reporting_owner):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gateway import phase_cpu_report
+
+    staged = threading.Event()
+    resume = threading.Event()
+    original_iterencode = json.JSONEncoder.iterencode
+    logs = tmp_path / "logs"
+    path = logs / "phase-cpu.json"
+
+    def hold_after_serializing(encoder, data, *args, **kwargs):
+        yield from original_iterencode(encoder, data, *args, **kwargs)
+        if isinstance(data, dict) and "generated_at" in data:
+            staged.set()
+            assert resume.wait(10)
+
+    successor = ProfileOwnership()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(json.JSONEncoder, "iterencode", hold_after_serializing)
+        old_write = executor.submit(phase_cpu_report.write_window, logs, {}, 300)
+        try:
+            assert staged.wait(10)
+            reporting_owner.release(tmp_path)
+            successor.reserve([tmp_path])
+            path.write_text('{"written_by_successor": true}')
+            resume.set()
+            old_write.result(timeout=10)
+            assert json.loads(path.read_text()) == {"written_by_successor": True}
+            assert sorted(logs.iterdir()) == [path]
+        finally:
+            resume.set()
+            successor.close()

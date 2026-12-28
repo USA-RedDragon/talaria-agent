@@ -1,11 +1,9 @@
 """Context compression: feasibility probe, warning replay, compress, image fix.
 
 Thread-safety contract for extension points: with ``compression.context_timeout_seconds > 0`` (default) the
-whole pass, context engines and memory providers included, runs on a pooled daemon thread. Calls may arrive
-on any pooled thread (never rely on thread-affinity/locals); the message list is a private deep snapshot
-(in-place mutation is invisible to the live conversation unless the pass commits); state is published ONLY
-on an admitted :class:`CompressionCommitFence` commit (work still running after a host timeout is discarded);
-one pass per session at a time (durable lock) but sessions run concurrently, so shared engines must be thread-safe.
+whole pass (including engines and memory providers) runs on any pooled daemon thread; do not rely on thread locals.
+Messages are privately copied and published only on a :class:`CompressionCommitFence` commit; late work is discarded.
+The durable lock allows one pass per session, but sessions share engines concurrently, so engines must be thread-safe.
 """
 
 from __future__ import annotations
@@ -27,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
+from agent.phase_cpu import phase_function
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
@@ -68,8 +67,7 @@ _TERMINAL_COMPRESSION_PROVENANCES = frozenset(
     {ActivityProvenance.AGENT_COMPRESSION_TIMEOUT, ActivityProvenance.AGENT_COMPRESSION_COOLDOWN}
 )
 
-# Split failures are usually transient lease/DB conditions, so use the FIRST
-# timeout-ladder rung (60s), not the 600s summary-provider cooldown.
+# Transient split failures use the first timeout-ladder rung (60s), not the 600s provider cooldown.
 # Cooldown armed when a compression SPLIT fails (session_split_failed / rotation rollback, #97948 symptom
 # B).
 _SPLIT_FAILURE_COOLDOWN_SECONDS = 60
@@ -1136,6 +1134,7 @@ def ruled_compression_attempt(*, mark: bool = False) -> bool:
     return protection.is_set()
 
 
+@phase_function("compression.dispatch")
 def run_compress_context_with_progress_timeout(
     *, worker: Callable[[CompressionCommitFence], tuple[list, str]], messages: list,
     system_prompt_fallback: Any, idle_timeout_seconds: float, total_ceiling_seconds: float,
@@ -4003,6 +4002,7 @@ def _announce_compression_start(
     return _CompactionLifecycle(agent, bool(status))
 
 
+@phase_function("compression.context")
 def compress_context(
     agent: Any, messages: list, system_message: str, *, approx_tokens: Optional[int] = None,
     task_id: str = "default", focus_topic: Optional[str] = None, force: bool = False,

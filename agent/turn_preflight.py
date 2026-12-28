@@ -13,6 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.phase_cpu import phase_function
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
@@ -55,6 +56,7 @@ class PreflightGateVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+@phase_function("compression.preflight")
 def run_preflight_compression(
     agent: Any, v: PreflightGateVerdict, *, compressor: Any, request_pressure_tokens: int,
     provider_overflow_preflight: bool, defer_preflight: Any, moa_prepared_request: Any,
@@ -243,6 +245,7 @@ class PostToolCompressionVerdict:
     current_turn_user_idx: int
 
 
+@phase_function("compression.post_tool_check")
 def compress_after_tool_results(
     agent: Any, *, messages: list[dict[str, Any]], system_message: Any, user_message: Any,
     active_system_prompt: Any, conversation_history: Any, compression_attempts: int,

@@ -213,6 +213,17 @@ class ProfileOwnership:
         with self._mutex:
             return canonical_home(home) in self._handles
 
+    def replace_if_owned(self, home: Path, staged: Path, target: Path) -> bool:
+        """Commit an already-staged file before this process can release the profile lock."""
+        home = canonical_home(home)
+        with self._mutex:
+            with _held_here_mutex:
+                held_here = _held_here.get(home) == os.getpid()
+            if home not in self._handles or not held_here:
+                return False
+            os.replace(staged, target)
+            return True
+
     def release(self, home: Path) -> None:
         from gateway.status import _release_file_lock
         with self._mutex:

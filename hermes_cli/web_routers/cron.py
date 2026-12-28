@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
+from agent.phase_cpu import phase_function
 
 from hermes_cli.web_deps import late
 from hermes_cli.config import cfg_get
@@ -158,6 +159,7 @@ def _found(job):
     return job
 
 
+@phase_function("gateway.cron.list")
 def _list_cron_jobs_sync(profile: str = "all"):
     requested = (profile or "all").strip()
     if requested.lower() != "all":
@@ -527,6 +529,7 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
         return _run_owned_by(session, _live_inflight_execution(job_id))
 
 
+@phase_function("gateway.cron.history")
 def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: int = 20):
     """Run history for a cron job, newest first: agent sessions PLUS script-only fires.
 

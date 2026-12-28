@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Iterator
 
+from agent.phase_cpu import phase
+
 logger = logging.getLogger(__name__)
 
 SLOW_S = 1.0
@@ -35,10 +37,32 @@ _stage_sums: dict[str, list] = {}
 # The stages the current request noted: {stage: seconds}. ``asyncio.to_thread`` copies the context, so a
 # worker thread adds to its request's dict.
 _stages: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar("rpc_stages", default=None)
-_method: contextvars.ContextVar[str | None] = contextvars.ContextVar("rpc_method", default=None)
 EXECUTOR_CPU_METHODS = 64
 _cpu_lock = threading.Lock()
 _executor_cpu: dict[str, list[int]] = {}
+
+
+class _RequestCharge:
+    __slots__ = ("closed", "method", "worker_phase")
+
+    def __init__(self, method: str, worker_phase: str | None):
+        self.method = method
+        self.worker_phase = worker_phase
+        self.closed = False
+
+
+_request_charge: contextvars.ContextVar[_RequestCharge | None] = contextvars.ContextVar("rpc_charge", default=None)
+
+
+def _active_charge() -> _RequestCharge | None:
+    charge = _request_charge.get()
+    return charge if charge is not None and not charge.closed else None
+
+
+def capture_worker_phase() -> str | None:
+    """Capture attribution at submission; inherited task contexts expire with the request."""
+    charge = _active_charge()
+    return charge.worker_phase if charge is not None else None
 
 
 def charge_executor_cpu(method: str, ns: int) -> None:
@@ -62,31 +86,45 @@ def drain_executor_cpu() -> dict[str, list[int]]:
     return drained
 
 
-def _charged(method, fn, args, kwargs):
-    started = time.thread_time_ns()
-    try:
+def run_worker_phase(name, fn, /, *args, **kwargs):
+    """Time actual worker work using the label captured when the job was submitted."""
+    if name is None:
         return fn(*args, **kwargs)
+    with phase(name):
+        return fn(*args, **kwargs)
+
+
+def _charged(method, name, fn, args, kwargs):
+    started = time.thread_time_ns() if method is not None else 0
+    try:
+        return run_worker_phase(name, fn, *args, **kwargs)
     finally:
-        charge_executor_cpu(method, time.thread_time_ns() - started)
+        if method is not None:
+            charge_executor_cpu(method, time.thread_time_ns() - started)
 
 
 class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
-    """The loop's default executor: a job submitted while a request runs charges its thread CPU to that method,
-    so CPU an RPC handler used on a worker that is idle again still has a name. Two clock reads per job."""
+    """Charge RPC work on the worker, not on the loop waiting for it."""
+
+    sample_cpu = True
 
     def submit(self, fn, /, *args, **kwargs):
-        method = _method.get()
-        if method is None:
+        charge = _active_charge()
+        if charge is None or (not self.sample_cpu and charge.worker_phase is None):
             return super().submit(fn, *args, **kwargs)
-        return super().submit(_charged, method, fn, args, kwargs)
+        return super().submit(_charged, charge.method if self.sample_cpu else None,
+                              charge.worker_phase, fn, args, kwargs)
 
 
-def install_executor(loop) -> None:
+def install_executor(loop, *, sample_cpu: bool = True) -> None:
     """Make *loop*'s default executor (``asyncio.to_thread``, ``run_in_executor(None, ...)``) charge RPC CPU."""
     old = getattr(loop, "_default_executor", None)
     if isinstance(old, ChargingExecutor):
+        old.sample_cpu = sample_cpu
         return
-    loop.set_default_executor(ChargingExecutor(thread_name_prefix="asyncio"))
+    executor = ChargingExecutor(thread_name_prefix="asyncio")
+    executor.sample_cpu = sample_cpu
+    loop.set_default_executor(executor)
     if old is not None:
         old.shutdown(wait=False)
 
@@ -290,18 +328,20 @@ async def timed_in_worker(fn, *args, **kwargs):
 
 
 @contextlib.contextmanager
-def observe(method: object, params: object = None) -> Iterator[None]:
+def observe(method: object, params: object = None, *, worker_phase: str | None = None) -> Iterator[None]:
     """Time one request and count it in flight for the stall watchdog's reports."""
     name = method if isinstance(method, str) and method else "?"
     from gateway import stall_watchdog
     started = time.monotonic()
     stages: dict[str, float] = {}
     token = _stages.set(stages)
-    method_token = _method.set(name)
+    charge = _RequestCharge(name, worker_phase)
+    charge_token = _request_charge.set(charge)
     try:
         with stall_watchdog.track_request(name):
             yield
     finally:
-        _method.reset(method_token)
+        charge.closed = True
+        _request_charge.reset(charge_token)
         _stages.reset(token)
         record(name, time.monotonic() - started, params, stages)

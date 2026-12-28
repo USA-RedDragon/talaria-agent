@@ -39,6 +39,8 @@ def _redact_terminal_error_text(value: Any) -> str:
     return redact_sensitive_text("" if value is None else str(value), force=True)
 
 
+from agent.phase_cpu import phase_function
+from tools.environments.execute import execute_environment
 from tools.registry import tool_error
 from tools.terminal_tool_lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
@@ -1485,8 +1487,8 @@ def _run_foreground(
             # Only the session's inherited cwd may fall back (the result tells the model); a
             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
             started = time.monotonic()
-            result = env.execute(
-                command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+            result = execute_environment(
+                env, command, backend=env_type, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
                 allow_cwd_fallback=not workdir,
                 **_yield_kwargs(command, effective_timeout, env_type=env_type, cwd=command_cwd,
                                 effective_task_id=eff, task_id=task_id, session_key=session_key),
@@ -1533,6 +1535,7 @@ def _run_foreground(
     )
 
 
+@phase_function("turn.post.created_paths")
 def _created_probe(command: str, env: Any, cwd: Optional[str], bound: Optional[str]):
     """What ``command`` may create, probed before it runs (tools/created_paths/), for the chat's agent."""
     try:
@@ -1547,6 +1550,7 @@ def _created_probe(command: str, env: Any, cwd: Optional[str], bound: Optional[s
         return None
 
 
+@phase_function("turn.post.created_paths")
 def _record_created(command: str, result: Any, probe: Any) -> None:
     try:
         from tools import created_paths

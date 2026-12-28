@@ -1,4 +1,4 @@
-"""Cron job edit door of the API server: ``PATCH /api/jobs/{job_id}`` and the shared job response.
+"""Cron job listing, edits and the shared job response of the API server.
 
 Split out of ``gateway/platforms/api_server.py``. Store callables and helpers are read from the
 facade at call time, so ``patch("gateway.platforms.api_server._cron_update")`` keeps intercepting.
@@ -7,7 +7,24 @@ import logging
 
 from aiohttp import web
 
+from agent.phase_cpu import phase
+
 logger = logging.getLogger("gateway.platforms.api_server")
+
+
+def handle_list_jobs(adapter, request: web.Request) -> web.Response:
+    """GET /api/jobs — list all cron jobs."""
+    from gateway.platforms import api_server as facade
+    _, err = adapter._cron_request_guard(request)
+    if err:
+        return err
+    try:
+        include_disabled = request.query.get("include_disabled", "").lower() in {"true", "1"}
+        with phase("gateway.cron.list"):
+            return web.json_response({"jobs": facade._cron_list(include_disabled=include_disabled)})
+    except Exception as exc:
+        logger.debug("Cron jobs API list failed", exc_info=True)
+        return adapter._cron_error_response(exc)
 
 
 def job_response(adapter, fn, job_id: str, *, notify: bool, invalid_input=()) -> web.Response:

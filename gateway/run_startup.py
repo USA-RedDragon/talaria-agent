@@ -27,6 +27,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
+from gateway.run_startup_liveness import start_cpu_observability
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
@@ -926,15 +927,7 @@ class GatewayStartupMixin:
                 if getattr(self, "_stall_watchdog", None) is None:
                     from gateway import stall_watchdog
                     self._stall_watchdog = stall_watchdog.start(self._gateway_loop)
-            with _log_suppressed(logging.DEBUG, "Failed to start the gateway CPU sampler", exc_info=True):
-                from gateway import cpu_sampler, stall_watchdog
-                if stall_watchdog._setting("cpu_sampler", True) is not False:
-                    from gateway import rpc_latency
-                    from gateway.run import get_hermes_home
-                    rpc_latency.install_executor(self._gateway_loop)
-                    cpu_sampler.start(get_hermes_home() / "logs")
-                    from gateway import loop_lag
-                    loop_lag.start(self._gateway_loop)
+            start_cpu_observability(self, self._gateway_loop)
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):

@@ -51,6 +51,9 @@ import threading
 import time
 from pathlib import Path
 
+from agent.phase_cpu import async_phase, enabled as phase_cpu_enabled, phase_function, snapshot as phase_cpu_snapshot
+from gateway.phase_cpu_report import log_carry_completion
+
 logger = logging.getLogger(__name__)
 
 LOCK_NAME = ".turn-carry.lock"
@@ -76,6 +79,15 @@ UNITS_HANDED = "turn_carry.units_handed"
 _CARRIED_PLATFORMS = ("local", "api_server")
 
 _released = False
+
+
+@phase_function("gateway.restart_carry.worker")
+def _run_carry_worker(fn, /, *args, **kwargs):
+    return fn(*args, **kwargs)
+
+
+async def _in_carry_worker(fn, /, *args, **kwargs):
+    return await asyncio.to_thread(_run_carry_worker, fn, *args, **kwargs)
 
 
 def released() -> bool:
@@ -118,6 +130,7 @@ def control_path(home, epoch) -> Path:
     return Path(home) / RELAY_DIR / f"{int(epoch)}.control"
 
 
+@phase_function("gateway.restart_carry.alive")
 def carrier_alive(home) -> bool:
     """Whether a carrier holds ``.turn-carry.lock`` in *home* (a flock: it ends with that process)."""
     import fcntl
@@ -319,6 +332,17 @@ def _outside_runs(runner, turns=()) -> list[tuple[str, object]]:
 async def carry_restart(runner) -> bool:
     """The restart wait with the key: release the profile now and carry the running turns to their own
     boundaries. False when this restart cannot carry them (the caller falls back to 0131)."""
+    if not phase_cpu_enabled():
+        return await _carry_restart(runner)
+    started, previous = time.monotonic(), phase_cpu_snapshot()
+    try:
+        return await async_phase("gateway.restart_carry", _carry_restart(runner))
+    finally:
+        if released():
+            log_carry_completion(previous, started)
+
+
+async def _carry_restart(runner) -> bool:
     from gateway import turn_boundary
     from gateway.session_authorities import all_authorities
     from agent import turn_boundary_handoff as boundary
@@ -447,8 +471,8 @@ async def _relay_processes(carry) -> None:
     try:
         from tools.process_registry import process_registry
         backends = configured_handoff_backends()
-        relayed = await asyncio.to_thread(process_registry.relay_to_successor, relay_dir(carry.home, carry.epoch),
-                                          str(lock_path(carry.home)), backends) if backends else []
+        relayed = await _in_carry_worker(process_registry.relay_to_successor, relay_dir(carry.home, carry.epoch),
+                                         str(lock_path(carry.home)), backends) if backends else []
     except Exception:
         logger.warning("Relay of the background processes to the next gateway failed", exc_info=True)
         return
@@ -591,7 +615,7 @@ async def _carry_subagents(carry) -> bool:
         finally:
             marked.set()
 
-    carry.subagents = asyncio.ensure_future(asyncio.to_thread(run))
+    carry.subagents = asyncio.ensure_future(_in_carry_worker(run))
     # The units are handed off in the ledger before the profile is released, as at a stop.
     await asyncio.to_thread(marked.wait, 30.0)
     return True
@@ -636,7 +660,7 @@ async def _stop_cron(runner) -> None:
     provider = getattr(runner, "_cron_provider", None)
     if provider is not None:
         from gateway.run import _stop_cron_provider
-        await asyncio.to_thread(_stop_cron_provider, provider)
+        await _in_carry_worker(_stop_cron_provider, provider)
 
 
 async def _record(carry) -> None:
@@ -660,10 +684,11 @@ async def _record(carry) -> None:
     record = {"pid": os.getpid(), "since": time.time(),
               "turns": {aid: {"session_id": t.session_id, "generation": t.generation}
                         for aid, t in carry.turns.items()}}
-    await asyncio.to_thread(authority_persistence(carry.authority).runtime.begin_turn_carry, epoch=carry.epoch,
-                            record=record)
+    await _in_carry_worker(authority_persistence(carry.authority).runtime.begin_turn_carry, epoch=carry.epoch,
+                           record=record)
 
 
+@phase_function("gateway.restart_carry.frame_write")
 def _write_frame(carry, params) -> None:
     line = json.dumps(params, ensure_ascii=False, default=str)
     carry.events.write(line + "\n")
@@ -681,6 +706,7 @@ def _mirror(carry) -> None:
                                      "payload": prompt, "background": _pid in turn.live.controls.background})
 
 
+@phase_function("gateway.restart_carry.listing_verdicts")
 def _carry_listing_verdicts(runner) -> None:
     """Leave the stored listing's row verdicts for the next gateway: the hub re-reads every chat list the moment it
     reconnects, and judging those rows again cold was the takeover's CPU peak. Never stops the release."""
@@ -1015,7 +1041,7 @@ async def _carry_turns(carry) -> None:
     deadline = carry.started + ceiling_seconds(runner)
     last_log = 0.0
     while True:
-        await _apply_controls(carry)
+        await async_phase("gateway.restart_carry.controls", _apply_controls(carry))
         await _announce_handed_units(carry)
         _publish_subagents(carry)
         handed_processes = await _hand_off_processes_when_idle(carry)
@@ -1029,7 +1055,7 @@ async def _carry_turns(carry) -> None:
                 except Exception:
                     logger.warning("Could not hand off the parked turn of %s", turn.session_id, exc_info=True)
         for aid in remaining:
-            row = admission_row(await asyncio.to_thread(
+            row = admission_row(await _in_carry_worker(
                 authority_persistence(carry.authority).admissions.get, admission_id=aid))
             if row is None or row["status"] != "started" or row["owner_epoch"] != carry.epoch:
                 carry.done.add(aid)
@@ -1256,6 +1282,7 @@ class _Remote:
                 return aid, self.turns[aid]
         return None, None
 
+    @phase_function("gateway.restart_carry.control_write")
     def send(self, op: dict) -> None:
         line = json.dumps(op, ensure_ascii=False, default=str) + "\n"
         fd = os.open(control_path(self.home, self.epoch), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -1317,10 +1344,10 @@ async def _watch(remote: _Remote) -> None:
             if (adopt_all or pending) and _adoption_due(remote, loop.time()):
                 if adopt_all:
                     adopt_all, pending = False, set()
-                    await asyncio.to_thread(_adopt_delegations)
+                    await _in_carry_worker(_adopt_delegations)
                 else:
                     units, pending = pending, set()
-                    await asyncio.to_thread(_adopt_delegations, units)
+                    await _in_carry_worker(_adopt_delegations, units)
             await _pick_up(remote)
             if not await asyncio.to_thread(carrier_alive, remote.home):
                 await _relay_frames(remote)
@@ -1346,6 +1373,7 @@ def _live(authority, session_id):
     return (getattr(authority, "sessions", None) or {}).get(session_id)
 
 
+@phase_function("gateway.restart_carry.read")
 def _read_from(path, offset: int) -> bytes:
     with open(path, "rb") as fh:
         fh.seek(offset)
@@ -1353,6 +1381,10 @@ def _read_from(path, offset: int) -> bytes:
 
 
 async def _relay_frames(remote: _Remote) -> None:
+    await async_phase("gateway.restart_carry.relay", _relay_frames_inner(remote))
+
+
+async def _relay_frames_inner(remote: _Remote) -> None:
     path = events_path(remote.home, remote.epoch)
     try:
         chunk = await asyncio.to_thread(_read_from, path, remote.offset)
@@ -1487,6 +1519,10 @@ def _forward_answer(remote, session_id, generation):
 
 async def _pick_up(remote: _Remote) -> None:
     """A carried turn the carrier handed off is claimed here now; one that ended clears its running state."""
+    await async_phase("gateway.restart_carry.pick_up", _pick_up_inner(remote))
+
+
+async def _pick_up_inner(remote: _Remote) -> None:
     from gateway import turn_boundary
     from gateway.session_contract import SessionRef
     from gateway.session_authority import admission_row
@@ -1497,7 +1533,7 @@ async def _pick_up(remote: _Remote) -> None:
         if now >= until:
             del remote.ending[aid]
     for aid in list(remote.open):
-        row = admission_row(await asyncio.to_thread(authority_persistence(authority).admissions.get, admission_id=aid))
+        row = admission_row(await _in_carry_worker(authority_persistence(authority).admissions.get, admission_id=aid))
         if row is not None and row["status"] == "started" and row["owner_epoch"] == remote.epoch:
             continue
         remote.open.discard(aid)
@@ -1510,7 +1546,7 @@ async def _pick_up(remote: _Remote) -> None:
             continue
         ref = SessionRef(authority.profile_id, session_id)
         if row is not None and row["status"] == "queued":
-            record = await asyncio.to_thread(authority_persistence(authority).admissions.resume_record, admission_id=aid)
+            record = await _in_carry_worker(authority_persistence(authority).admissions.resume_record, admission_id=aid)
             if isinstance(record, dict):
                 turn_boundary._resuming.add(aid)
                 for prompt in record.get("prompts") or []:
@@ -1551,7 +1587,7 @@ async def _finish(remote: _Remote) -> None:
     for aid in left:
         session_id = remote.turns[aid]["session_id"]
         _clear_remote(remote, _live(authority, session_id), session_id)
-    await asyncio.to_thread(authority_persistence(authority).admissions.recover, epoch=authority.epoch)
+    await _in_carry_worker(authority_persistence(authority).admissions.recover, epoch=authority.epoch)
     try:
         from gateway import turn_handoff
         await turn_handoff.continue_handed_off_turns(runner, remote.home)
@@ -1565,10 +1601,10 @@ async def _finish(remote: _Remote) -> None:
     await _reattach_processes(runner)
     from tools.delegate_tool_carried import clear
     clear(str(remote.epoch))  # it runs no subagent any more; those it handed over resume here
-    await asyncio.to_thread(_adopt_delegations)
+    await _in_carry_worker(_adopt_delegations)
     with contextlib.suppress(OSError):
         relay_dir(remote.home, remote.epoch).rmdir()  # once its relayed processes were read (they remove their files)
-    await asyncio.to_thread(authority_persistence(authority).runtime.end_turn_carry, epoch=remote.epoch)
+    await _in_carry_worker(authority_persistence(authority).runtime.end_turn_carry, epoch=remote.epoch)
     for path in (events_path(remote.home, remote.epoch), control_path(remote.home, remote.epoch)):
         path.unlink(missing_ok=True)
     authority._turn_carrier = None
@@ -1578,7 +1614,7 @@ async def _finish(remote: _Remote) -> None:
 async def _reattach_processes(runner) -> None:
     try:
         from tools.process_registry import process_registry
-        recovered = await asyncio.to_thread(process_registry.recover_from_checkpoint)
+        recovered = await _in_carry_worker(process_registry.recover_from_checkpoint)
         watchers = process_registry.pending_watchers
         process_registry.pending_watchers = []
         for watcher in watchers:

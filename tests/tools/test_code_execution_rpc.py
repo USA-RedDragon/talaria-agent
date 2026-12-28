@@ -38,7 +38,7 @@ class _FakeFileRpcEnvironment:
                 input=stdin_data,
                 text=True,
                 capture_output=True,
-                cwd=cwd,
+                cwd=cwd or self.rpc_dir,
                 timeout=timeout,
                 check=False,
             )
@@ -242,6 +242,10 @@ class TestSandboxRpcAuthorization(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
     def test_uds_partial_grant_dispatches_only_the_intersection(self):
+        from agent.phase_cpu import snapshot
+
+        label = "tool.programmatic_dispatch"
+        before = snapshot().get(label, {}).get("count", 0)
         responses, dispatched = self._run_uds_calls(
             ["terminal", "vision_analyze"],
             (
@@ -253,6 +257,8 @@ class TestSandboxRpcAuthorization(unittest.TestCase):
         self.assertIn("mock output for: echo allowed", responses[0].get("output", ""))
         self.assertIn("Available: terminal", responses[1].get("error", ""))
         self.assertEqual([name for name, _ in dispatched], ["terminal"])
+        self.assertEqual(snapshot().get(label, {}).get("count", 0) - before, 1)
+        self.assertNotIn("echo allowed", repr(snapshot()))
 
     def test_file_empty_and_nonoverlapping_grants_reject_both_tools(self):
         for enabled_tools in ([], ["vision_analyze"]):

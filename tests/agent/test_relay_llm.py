@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -139,6 +140,37 @@ async def test_async_execution_uses_canonical_relay_operation_name(
 
     assert result == {"content": "done"}
     assert observed_names == ["openai.responses"]
+
+
+def test_managed_receive_accounts_for_raw_worker_pulls(relay_turn, monkeypatch):
+    from agent.phase_cpu import snapshot
+
+    label = "provider.receive.openai_codex"
+    before = snapshot().get(label, {}).get("count", 0)
+    worker_threads = []
+    caller = threading.get_ident()
+    monkeypatch.setattr(relay_llm, "_codec", lambda *_args, **_kwargs: None)
+
+    def provider(_request):
+        for delta in ("a", "b"):
+            worker_threads.append(threading.get_ident())
+            yield {"delta": delta}
+
+    stream = relay_llm.stream(
+        {"model": "test-model", "input": "hi"},
+        provider,
+        session_id="session-1",
+        name="openai-codex",
+        model_name="test-model",
+        finalizer=lambda: {"output": []},
+        metadata={"api_mode": "codex_responses"},
+        provider_receive_phase=label,
+        measure_unmanaged_receive=False,
+    )
+    with closing(stream):
+        assert list(stream) == [{"delta": "a"}, {"delta": "b"}]
+    assert len(worker_threads) == 2 and caller not in worker_threads
+    assert snapshot()[label]["count"] - before == 3
 
 
 def test_stream_execution_uses_canonical_relay_operation_name(relay_turn, monkeypatch):

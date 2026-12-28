@@ -84,6 +84,10 @@ class TestListJobs:
     @pytest.mark.asyncio
     async def test_list_jobs(self, adapter):
         """GET /api/jobs returns job list."""
+        from agent.phase_cpu import snapshot
+
+        label = "gateway.cron.list"
+        before = snapshot().get(label, {}).get("count", 0)
         app = _create_app(adapter)
         async with TestClient(TestServer(app)) as cli:
             with patch(
@@ -96,6 +100,7 @@ class TestListJobs:
                 data = await resp.json()
                 assert "jobs" in data
                 assert data["jobs"] == [SAMPLE_JOB]
+        assert snapshot().get(label, {}).get("count", 0) == before + 1
 
     # -------------------------------------------------------------------
     # 2. test_list_jobs_include_disabled

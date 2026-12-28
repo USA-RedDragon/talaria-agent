@@ -153,6 +153,18 @@ def replay(tmp_path, monkeypatch, request):
 
         def do_POST(self):
             bodies.append(self.rfile.read(int(self.headers["content-length"])))
+            if (
+                getattr(agent, "reject_first_zstd", False)
+                and len(bodies) == 1
+                and self.headers.get("Content-Encoding") == "zstd"
+            ):
+                body = b'{"detail":"Bad Request"}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             if paced:
@@ -300,6 +312,63 @@ def test_round_cpu(replay):
     assert warm[1] < cold[1] * 0.90
     assert warm[3] < cold[3] * 0.97
     assert warm[4] <= cold[4] * 1.2 + 2
+
+
+@pytest.mark.parametrize(
+    "reject_zstd", [False, True], ids=["one-upload", "plain-replay"]
+)
+def test_codex_provider_cpu_splits_sdk_create_from_stream_consumption(
+    replay, reject_zstd, monkeypatch
+):
+    import httpx
+
+    from agent.phase_cpu import snapshot
+
+    agent, client, bodies = replay
+    if reject_zstd:
+        zstd = pytest.importorskip("compression.zstd")
+    agent.reject_first_zstd = reject_zstd
+    send = "provider.send.openai_codex"
+    receive = "provider.receive.openai_codex"
+    before = snapshot()
+    before_body = []
+    chunks = []
+
+    def count(values, label):
+        return values.get(label, {}).get("count", 0)
+
+    iter_bytes = httpx.Response.iter_bytes
+
+    def observe_sse(response, *args, **kwargs):
+        if response.headers.get("content-type") == "text/event-stream":
+            current = snapshot()
+            before_body.append(
+                (
+                    count(current, send) - count(before, send),
+                    count(current, receive) - count(before, receive),
+                )
+            )
+        yield from iter_bytes(response, *args, **kwargs)
+
+    def on_text(text):
+        chunks.append(text)
+        agent.first_seen.set()
+
+    monkeypatch.setattr(httpx.Response, "iter_bytes", observe_sse)
+    agent._fire_stream_delta = on_text
+    kwargs, _, _ = request(agent, history())
+    response = run_codex_stream(agent, kwargs, client)
+    after = snapshot()
+
+    assert not agent.late
+    assert len(bodies) == (2 if reject_zstd else 1)
+    if reject_zstd:
+        assert zstd.decompress(bodies[0]) == bodies[1]
+    assert "".join(chunks) == response.output_text == " The module is valid." * 70
+    assert before_body == [(1, 0)]
+    assert count(after, send) - count(before, send) == 1
+    assert count(after, receive) - count(before, receive) == 1
+    assert after[receive]["cpu_ns"] > before.get(receive, {}).get("cpu_ns", 0)
 
 
 def test_codex_round_wire(replay, monkeypatch):

@@ -14,6 +14,7 @@ from agent.context_compressor import (
     _strip_persistence_markers, drop_shadowed_checkpoints,
 )
 from session_rules.turns import user_originated_turn_view, sanitize_context
+from agent.phase_cpu import phase_function
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static
 
 from agent.trajectory import save_trajectory as _save_trajectory_to_file
@@ -550,6 +551,7 @@ class SessionPersistenceMixin:
 
     _repair_message_sequence = _forward("session_rules.turns", "repair_message_sequence")
 
+    @phase_function("turn.post.persistence")
     def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
         """Serialize direct and turn-boundary session flushes per agent."""
         with _persist_lock(self):

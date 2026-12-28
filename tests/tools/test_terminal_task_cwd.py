@@ -44,6 +44,38 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
     assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
+def test_foreground_device_backend_measures_its_round_trip_only(monkeypatch):
+    from agent.phase_cpu import snapshot
+
+    calls = []
+
+    class FakeEnv:
+        env = {}
+
+        def execute(self, command, **kwargs):
+            calls.append(command)
+            return {"output": "ok", "returncode": 0}
+
+    task_id = "synthetic-device"
+    monkeypatch.setattr(terminal_tool, "_active_environments", {task_id: FakeEnv()})
+    monkeypatch.setattr(terminal_tool, "_last_activity", {})
+    config = _minimal_terminal_config()
+    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: config)
+    monkeypatch.setattr(terminal_tool, "_check_all_guards", lambda *a, **kw: {"approved": True})
+    command = "printf synthetic-private-arguments"
+    before = snapshot().get("device.exec", {}).get("count", 0)
+    local = json.loads(terminal_tool.terminal_tool(command=command, task_id=task_id))
+    assert local["exit_code"] == 0
+    assert snapshot().get("device.exec", {}).get("count", 0) == before
+    config["env_type"] = "device"
+    remote = json.loads(terminal_tool.terminal_tool(command=command, task_id=task_id))
+    assert remote["exit_code"] == 0
+    assert calls == [command, command]
+    after = snapshot()
+    assert after.get("device.exec", {}).get("count", 0) == before + 1
+    assert "synthetic-private-arguments" not in repr(after)
+
+
 def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
     calls = []
 

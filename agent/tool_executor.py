@@ -1,9 +1,7 @@
 """Tool-call execution: sequential and concurrent dispatch, extracted from AIAgent.
 
-Functions take the parent ``AIAgent`` first; ``run_agent`` keeps thin wrappers and is
-reached lazily via ``_ra()`` so ``run_agent._set_interrupt`` patches still work. Every
-call's identity travels as a ``_ToolCallRef``; both executors end in the same
-observe → commit → project pipeline so the tool-result wire shape is produced once.
+Functions take ``AIAgent`` first; ``run_agent`` is reached via ``_ra()`` so ``_set_interrupt`` patches still work.
+Each call carries a ``_ToolCallRef`` into the shared observe → commit → project pipeline.
 """
 
 from __future__ import annotations
@@ -31,6 +29,7 @@ from agent.display import (
     redact_tool_args_for_display as _redact_tool_args_for_display,
     _detect_tool_failure,
 )
+from agent.phase_cpu import phase_function
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
 from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
 from session_rules.turns import coalesce_tool_call_id
@@ -75,9 +74,8 @@ _skills_tool_dedup = importlib.import_module("tools.skills_tool_dedup")
 release_replaced_skill_view = getattr(_skills_tool_dedup, "release_replaced_skill_view", _noop_release_skill_view)
 release_replaced_skill_views = getattr(_skills_tool_dedup, "release_replaced_skill_views", _noop_release_skill_view)
 
-# A tool result this large (raw stdout, file dumps) is the biggest allocation a turn ever drops.
-# The commit only flags it: the string is still referenced by the publish frames here, so the
-# trim runs once the whole batch has unwound (AIAgent._execute_tool_calls) (#70684).
+# At commit, large results still have publish-frame references; AIAgent._execute_tool_calls
+# trims memory only after the batch unwinds (#70684).
 _LARGE_TOOL_RESULT_TRIM_CHARS = 1_000_000
 
 logger = logging.getLogger(__name__)
@@ -737,6 +735,7 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
     return block_msg, final_args
 
 
+@phase_function("tool.dispatch")
 def _dispatch_authorized_once(
     agent,
     state: _ManagedToolResult,
@@ -820,6 +819,7 @@ def _dispatch_authorized_once(
             state.data_use = frozenset(data_use)
 
 
+@phase_function("tool.middleware")
 def _run_agent_tool_execution_middleware(
     agent,
     *,
