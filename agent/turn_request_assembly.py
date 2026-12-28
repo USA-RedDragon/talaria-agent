@@ -297,6 +297,7 @@ def assemble_api_request(
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.
     _anchored_pressure = anchored_context_tokens(
         messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
+        round_cache=cache,
     )
     agent._request_pressure_anchored = _anchored_pressure is not None
     if _anchored_pressure is not None:
