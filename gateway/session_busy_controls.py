@@ -18,6 +18,10 @@ def handlers(connection):
 
 def authorize(connection, ref, params, capability):
     connection.authority.authorize(connection.actor, ref, capability)
+    check_profile(connection, params)
+
+
+def check_profile(connection, params):
     # The contract's ``profile`` is nullable; null means this owner, as an omitted key does.
     if params.get('profile') is not None:
         from hermes_cli.profiles import profile_matches_home

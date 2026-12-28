@@ -27,6 +27,29 @@ def _session(tmp_path, monkeypatch):
         store.close_all_db_handles()
 
 
+@pytest.mark.asyncio
+async def test_transcript_miss_reads_receipt_off_loop(tmp_path, monkeypatch):
+    import threading
+
+    with _session(tmp_path, monkeypatch) as (db, _authority, owner, ref, target):
+        _append(db, target, 'user', 'question')
+        holder = raw_holder(db)
+        original = holder._read_ctx
+        readers = []
+
+        def checked(*args, **kwargs):
+            readers.append(threading.get_ident())
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(holder, '_read_ctx', checked)
+        try:
+            result = await _call(owner, 'session.transcript', session_id=ref.session_id)
+            assert [row['text'] for row in result['result']['rows']] == ['question']
+            assert readers and readers.count(threading.get_ident()) == 0
+        finally:
+            await owner.close()
+
+
 def _forbid_nested_reads(monkeypatch, db):
     """A read that cannot use the WAL pool runs on the writer under the store holder's ``_lock``, which is not
     reentrant, so a read opened inside another deadlocks (6bb377a51d5). Nesting fails here instead."""

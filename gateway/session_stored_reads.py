@@ -66,7 +66,7 @@ def handlers(connection):
     return {'session.transcript': partial(transcript, connection)}
 
 
-def _readable_target(connection, ref, params):
+async def _readable_target(connection, ref, params):
     """The current physical segment of the conversation *ref* names, once the caller may read it.
 
     The check is ``session.resume``'s (``SessionAuthority.authorize`` for ``session:read``: profile,
@@ -78,18 +78,27 @@ def _readable_target(connection, ref, params):
     judged at its compression tip by the rule the stored feed lists it by and a resume adopts it by,
     and is never adopted."""
     authority = connection.authority
+    from gateway.session_busy_controls import check_profile
     try:
-        authorize(connection, ref, params, 'session:read')
+        live = await authority.aauthorize(connection.actor, ref, 'session:read')
+        check_profile(connection, params)
     except AuthorityRefusal as exc:
         from gateway.session_listing import legacy_readable
         if exc.reason != 'not_found':
             raise
-        tip = authority_persistence(authority).lineage.tip(ref.session_id)
-        if not legacy_readable(authority, connection.actor, tip):
+        def legacy_target():
+            tip = authority_persistence(authority).lineage.tip(ref.session_id)
+            return tip if legacy_readable(authority, connection.actor, tip) else None
+
+        target = await asyncio.to_thread(legacy_target)
+        if target is None or ref.session_id in authority.sessions:
             raise
-        return tip
-    from gateway.session_local_recovery import transcript_target
-    return transcript_target(authority, ref)
+        return target
+    from gateway.session_local_recovery import atranscript_target
+    target = await atranscript_target(authority, ref)
+    if authority.sessions.get(ref.session_id) is not live:
+        raise AuthorityRefusal('not_found')
+    return target
 
 
 def _uint(value):
@@ -597,7 +606,9 @@ async def transcript(connection, ref, params):
                 authorize(connection, ref, params, 'session:read')
                 note_page_hit(True)
                 return cached
-    target = _readable_target(connection, ref, params)
+    target = await _readable_target(connection, ref, params)
+    if policy is not None and (authority.sessions.get(ref.session_id) is not live or proof != _route_proof(authority, live)):
+        policy = None
     live = authority.sessions.get(ref.session_id)
     read_only = live is None or live.source is None
 
