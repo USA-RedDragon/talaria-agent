@@ -70,6 +70,7 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
             return normalized
         if normalized[1] not in _LONG_HANDLERS:
             return handle_request(req)
+        from gateway.rpc_latency import capture_worker_phase, run_worker_phase
         from hermes_cli.backend_retirement import retirement
 
         # Reserve BEFORE enqueueing: a queued handler has accepted work even though no worker runs yet.
@@ -89,7 +90,7 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
                     resp = _err(req.get("id"), -32000, f"handler error: {exc}")
                 if resp is not None:
                     t.write(resp)
-            future = _pool.submit(lambda: ctx.run(run))
+            future = _pool.submit(ctx.run, run_worker_phase, capture_worker_phase(), run)
         except BaseException:
             retirement.release()
             raise

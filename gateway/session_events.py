@@ -8,6 +8,7 @@ import time
 import uuid
 import weakref
 
+from agent.phase_cpu import phase
 from tui_gateway import event_replay
 from tui_gateway.transport import FanoutTransport
 
@@ -186,6 +187,12 @@ class SessionEvents:
             return self.epoch, self.sequence
 
     def publish(self, session_id, payload, *, event_type="message.complete", execution=None):
+        if event_type in {"message.start", "message.complete", "tool.start", "tool.complete"}:
+            with phase("turn.post.hub_publish"):
+                return self._publish(session_id, payload, event_type, execution)
+        return self._publish(session_id, payload, event_type, execution)
+
+    def _publish(self, session_id, payload, event_type, execution):
         # ``execution`` stamps this frame alone; the shared stamp is read without the lock elsewhere.
         with self.lock:
             self.watermark()

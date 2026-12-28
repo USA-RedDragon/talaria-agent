@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from agent import gc_cleanup, relay_runtime
+from agent.phase_cpu import phase
 
 logger = logging.getLogger(__name__)
 
@@ -289,9 +290,12 @@ def _aclose_on_loop(loop: asyncio.AbstractEventLoop, stream: Any) -> bool:
     return True
 
 
-def _next_provider_chunk(callback: Callable[..., Any], raw_iterator: Any) -> tuple[Any, bool]:
+def _next_provider_chunk(callback: Callable[..., Any], raw_iterator: Any, receive_phase: str | None) -> tuple[Any, bool]:
     """Read one synchronous provider chunk without leaking StopIteration through a Future."""
     try:
+        if receive_phase is not None:
+            with phase(receive_phase):
+                return callback(next, raw_iterator), False
         return callback(next, raw_iterator), False
     except StopIteration:
         return None, True
@@ -316,6 +320,7 @@ class ManagedLlmStream(Iterator[Any]):
         chunk_adapter: Callable[[Any], Any] | None = None, accept_chunk: Callable[[Any], bool] | None = None,
         completed_response_predicate: Callable[[Any], bool] | None = None,
         metadata: dict[str, Any] | None = None, defer_logical_completion: bool = False,
+        provider_receive_phase: str | None = None, measure_unmanaged_receive: bool = True,
     ) -> None:
         gc_cleanup.ensure_worker()  # here, not in __del__: a thread start waits
         self._defer_logical_completion = defer_logical_completion
@@ -325,6 +330,8 @@ class ManagedLlmStream(Iterator[Any]):
         self._on_chunk, self._chunk_adapter, self._accept_chunk = on_chunk, chunk_adapter or _namespace, accept_chunk
         self._stream_factory, self._on_stream_created, self._finalizer = stream_factory, on_stream_created, finalizer
         self._completed_response_predicate = completed_response_predicate
+        self._provider_receive_phase = provider_receive_phase
+        self._unmanaged_receive_phase = provider_receive_phase if measure_unmanaged_receive else None
         self._raw_chunks: list[tuple[Any, Any]] = []
         self._prefetched_chunks: list[Any] = []
         attempt = _ManagedAttempt.resolve(session_id, request, metadata, name=name, model_name=model_name)
@@ -364,7 +371,9 @@ class ManagedLlmStream(Iterator[Any]):
                 # Off the loop: Relay pulls the next provider chunk before it hands over the
                 # current one, so a blocking read here withholds each chunk until the provider
                 # sends the next. Text vanishes for every provider pause and a steer aborts it.
-                chunk, exhausted = await asyncio.to_thread(_next_provider_chunk, run_callback, raw_iterator)
+                chunk, exhausted = await asyncio.to_thread(
+                    _next_provider_chunk, run_callback, raw_iterator, self._provider_receive_phase,
+                )
                 if exhausted:
                     break
                 if self._accept_chunk is not None and not run_callback(self._accept_chunk, chunk):
@@ -487,7 +496,11 @@ class ManagedLlmStream(Iterator[Any]):
         if self._prefetched_chunks:
             return self._prefetched_chunks.pop()
         if self._loop is None:
-            chunk = next(self._stream, self)  # self: exhausted sentinel
+            if self._unmanaged_receive_phase is None or self._raw_stream_resource is None:
+                chunk = next(self._stream, self)  # self: exhausted sentinel
+            else:
+                with phase(self._unmanaged_receive_phase):
+                    chunk = next(self._stream, self)
             if chunk is self or (self._accept_chunk is not None and not self._accept_chunk(chunk)):
                 self._close(logical_outcome="cancelled")
                 raise StopIteration

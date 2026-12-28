@@ -18,7 +18,10 @@ from typing import Any, Callable
 
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
+from agent.phase_cpu import async_phase, enabled as phase_cpu_enabled
+from gateway import rpc_latency
 from gateway.session_presence import ClientPresence
+from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.frame_encode import CleanText, encode_frame_sliced
 from tui_gateway.transport import EncodedFrame, serialize_frame
@@ -544,13 +547,17 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        known = isinstance(req_method, str) and (
+            req_method in CANONICAL_METHODS or (req_method in METHODS and req_method in server._methods))
+        method = req_method if known else "unknown"
+        phase_name = f"gateway.rpc.{method}"
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
         try:
-            from gateway import rpc_latency
-            with rpc_latency.observe(req_method, req.get("params") if isinstance(req, dict) else None):
-                resp = await _dispatch_request(authority_connection, req, req_method, transport)
+            with rpc_latency.observe(method, req.get("params") if known else None,
+                                     worker_phase=f"{phase_name}.worker" if phase_cpu_enabled() else None):
+                resp = await async_phase(phase_name, _dispatch_request(authority_connection, req, req_method, transport))
         # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
         except Exception:
             dispatch_crashes += 1
@@ -559,8 +566,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                          "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
             return
         if resp is not None:
-            await _reply(resp, "send_failed_after_response",
-                         "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            await async_phase(f"{phase_name}.reply", _reply(
+                resp, "send_failed_after_response", "ws response send failed peer=%s id=%s method=%s",
+                peer, req_id, req_method))
 
     async def _dispatch_concurrent_read(req: Any) -> None:
         async with concurrent_read_slots:

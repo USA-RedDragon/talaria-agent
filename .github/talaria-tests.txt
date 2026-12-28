@@ -54,6 +54,7 @@ tests/agent/test_bot_chat_toolset_refresh.py
 tests/agent/test_bot_profile_prompt_isolation.py
 tests/agent/test_callable_api_key.py
 tests/agent/test_cascading_interrupt.py
+tests/agent/test_claude_provider_cpu.py
 tests/agent/test_chat_sdk_transform_bypass.py
 tests/agent/test_close_interrupted_tool_sequence.py
 tests/agent/test_codex_cloudflare_headers.py
@@ -165,6 +166,7 @@ tests/agent/test_openrouter_response_cache.py
 tests/agent/test_outer_error_retry_bound.py
 tests/agent/test_phantom_tool_references.py
 tests/agent/test_pinned_rules.py
+tests/agent/test_phase_cpu.py
 tests/agent/test_plugin_live_notes_delivery.py
 tests/agent/test_plugin_llm_task_routing.py
 tests/agent/test_pooled_anthropic_client.py
@@ -456,6 +458,9 @@ tests/gateway/test_peer_dm_bot_chat_headless.py
 tests/gateway/test_pending_publication_fence.py
 tests/gateway/test_local_preclaim_restore.py
 tests/gateway/test_pending_steer_drain.py
+tests/gateway/test_phase_cpu_background.py
+tests/gateway/test_phase_cpu_report.py
+tests/gateway/test_phase_cpu_rpc.py
 tests/gateway/test_planned_stop_watcher.py
 tests/gateway/test_platform_adapter_i18n.py
 tests/gateway/test_platform_reconnect.py

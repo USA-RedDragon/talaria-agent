@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
+from agent.phase_cpu import phase_function
 from agent.message_sanitization import _sanitize_messages_surrogates
 from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
@@ -130,6 +131,7 @@ def plan_request_cache(agent: Any, api_messages: Any, tools: Any) -> Any:
         ),
     )
 
+@phase_function("model.request_assembly")
 def assemble_api_request(
     agent: Any, *, messages: Any, current_turn_user_idx: Any, _ext_prefetch_cache: Any,
     _plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,

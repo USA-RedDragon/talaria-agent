@@ -1,0 +1,91 @@
+"""Gateway phase CPU reporting: ``phase-cpu.json`` and the ``phase cpu`` INFO line.
+
+The JSON holds the latest reporting window and cumulative process-lifetime counters;
+those counters start over on restart. The previous file remains until the new
+owner's first 300-second report. A released restart carrier still logs its windows
+but no longer publishes the shared file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+from agent.phase_cpu import snapshot
+from gateway.runtime_ownership import process_ownership
+from hermes_constants import mkdir_under_hermes_home
+
+logger = logging.getLogger(__name__)
+REPORT_EVERY_S = 300
+_TOP_PHASES = 10
+
+
+def _window_delta(current, previous):
+    return {
+        name: {field: value - previous.get(name, {}).get(field, 0) for field, value in entry.items()}
+        for name, entry in current.items()
+        if entry != previous.get(name)
+    }
+
+
+def _top_summary(window):
+    top = sorted(window, key=lambda name: (-window[name]["cpu_ns"], name))[:_TOP_PHASES]
+    return " ".join(f"{name}={window[name]['cpu_ns'] / 1e6:.3f}ms/{window[name]['count']}"
+                    for name in top) or "idle"
+
+
+def _publish(logs_dir: Path, payload: dict) -> None:
+    target = logs_dir / "phase-cpu.json"
+    mkdir_under_hermes_home(logs_dir)
+    fd, name = tempfile.mkstemp(dir=logs_dir, prefix=".phase-cpu-", suffix=".tmp")
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        process_ownership.replace_if_owned(logs_dir.parent, staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: float) -> dict[str, dict[str, int]]:
+    current = snapshot()
+    window = _window_delta(current, previous)
+    logger.info("phase cpu (last %.0fs): %s", window_s, _top_summary(window))
+    if process_ownership.owns(logs_dir.parent):
+        try:
+            _publish(logs_dir, {
+                "generated_at": datetime.now(UTC).isoformat(),
+                "window_s": window_s,
+                "window": window,
+                "lifetime": current,
+            })
+        except OSError:
+            logger.debug("phase cpu snapshot not written", exc_info=True)
+    return current
+
+
+def log_carry_completion(previous: dict[str, dict[str, int]], started: float) -> None:
+    current = {name: entry for name, entry in snapshot().items()
+               if name == "gateway.restart_carry" or name.startswith("gateway.restart_carry.")}
+    logger.info("phase cpu (restart carry %.1fs): %s", time.monotonic() - started,
+                _top_summary(_window_delta(current, previous)))
+
+
+def _sample_window(logs_dir, previous, started):
+    sampled = time.monotonic()
+    return write_window(logs_dir, previous, sampled - started), sampled
+
+
+async def report_periodically(logs_dir: Path, *, interval_s: float = REPORT_EVERY_S) -> None:
+    previous: dict[str, dict[str, int]] = {}
+    started = time.monotonic()
+    while True:
+        await asyncio.sleep(max(0.0, started + interval_s - time.monotonic()))
+        previous, started = await asyncio.to_thread(_sample_window, logs_dir, previous, started)

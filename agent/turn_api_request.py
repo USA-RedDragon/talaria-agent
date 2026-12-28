@@ -13,6 +13,7 @@ import logging
 import time
 from typing import Any
 
+from agent.phase_cpu import phase_function
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
 from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming, start_in_flight_prompt_cache_warming
 from hermes_cli.observability.shared_metrics_efficiency import observe_request_tools
@@ -183,6 +184,7 @@ def build_request_payload(
     )
 
 
+@phase_function("model.request_assembly")
 def build_api_request(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, messages: Any, original_user_message: Any, approx_tokens: Any,

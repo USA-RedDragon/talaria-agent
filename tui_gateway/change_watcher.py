@@ -605,27 +605,30 @@ _change_broadcast_at: dict[str, float] = {}
 def _broadcast_watched_changes(now: float | None = None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm."""
-    now = time.monotonic() if now is None else now
-    for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
-        if now - _change_checked_at.get(event, -interval) < interval:
-            continue
-        _change_checked_at[event] = now
-        try:
-            sig = sig_fn()
-        except Exception:
-            continue
-        if event not in _change_sigs:
-            _change_sigs[event] = sig
-            continue
-        floor = _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
-        if sig == _change_sigs[event]:
-            continue
-        if floor and now - _change_broadcast_at.get(event, -floor) < floor:
-            continue  # floored: old signature stays so it re-fires when the window opens
-        before, _change_sigs[event] = _change_sigs[event], sig
-        _change_broadcast_at[event] = now
-        with contextlib.suppress(Exception):
-            _broadcast_global_event(event, diff_fn[0](before, sig) if diff_fn else payload_fn())
+    from agent.phase_cpu import phase
+
+    with phase("gateway.background.change_watcher"):
+        now = time.monotonic() if now is None else now
+        for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
+            if now - _change_checked_at.get(event, -interval) < interval:
+                continue
+            _change_checked_at[event] = now
+            try:
+                sig = sig_fn()
+            except Exception:
+                continue
+            if event not in _change_sigs:
+                _change_sigs[event] = sig
+                continue
+            floor = _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
+            if sig == _change_sigs[event]:
+                continue
+            if floor and now - _change_broadcast_at.get(event, -floor) < floor:
+                continue  # floored: old signature stays so it re-fires when the window opens
+            before, _change_sigs[event] = _change_sigs[event], sig
+            _change_broadcast_at[event] = now
+            with contextlib.suppress(Exception):
+                _broadcast_global_event(event, diff_fn[0](before, sig) if diff_fn else payload_fn())
 
 
 _skin_watcher_started = False

@@ -3335,15 +3335,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return err or self._job_response(fn, job_id, notify=notify)
 
     async def _handle_list_jobs(self, request: web.Request) -> web.Response:
-        """GET /api/jobs — list all cron jobs."""
-        _, err = self._cron_request_guard(request)
-        if err:
-            return err
-        try:
-            include_disabled = request.query.get("include_disabled", "").lower() in {"true", "1"}
-            return web.json_response({"jobs": _cron_list(include_disabled=include_disabled)})
-        except Exception as e:
-            return self._cron_error_response(e)
+        from gateway.platforms.api_server_cron_jobs import handle_list_jobs
+        return handle_list_jobs(self, request)
 
     async def _handle_create_job(self, request: web.Request) -> web.Response:
         """POST /api/jobs — create a new cron job."""

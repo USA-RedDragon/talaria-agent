@@ -5,11 +5,13 @@ on the old gateway (the carrier) under its own claims.
 The old owner (``owner``) and the next one share one state.db, as two gateways on one volume do."""
 import asyncio
 import json
+import logging
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from agent.phase_cpu import snapshot
 from gateway import turn_boundary, turn_carry, turn_handoff
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource
@@ -108,7 +110,9 @@ async def _hand_off_at_boundary(owner, row, live):
 
 
 @pytest.mark.asyncio
-async def test_early_boundary_turn_resumes_on_the_next_gateway_while_another_still_runs_on_the_old(owner, tmp_path):
+async def test_early_boundary_turn_resumes_on_the_next_gateway_while_another_still_runs_on_the_old(owner, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="gateway.phase_cpu_report")
+    before = snapshot()
     ownership = _reserve_profile(tmp_path)
     fast, fast_live, fast_agent = _claimed_turn(owner, "fast")
     slow, slow_live, slow_agent = _claimed_turn(owner, "slow")
@@ -162,6 +166,14 @@ async def test_early_boundary_turn_resumes_on_the_next_gateway_while_another_sti
     os.close(runner._turn_carry.lock_fd)  # the carrier process exits
     await asyncio.wait_for(watch, 5.0)
     assert turn_carry_record(owner.persistence) is None
+    after = snapshot()
+    labels = ("gateway.restart_carry.frame_write", "gateway.restart_carry.read",
+              "gateway.restart_carry.relay", "gateway.restart_carry.worker")
+    for label in labels:
+        assert after[label]["count"] > before.get(label, {}).get("count", 0)
+        assert after[label]["cpu_ns"] > before.get(label, {}).get("cpu_ns", 0)
+    messages = [record.getMessage() for record in caplog.records if record.name == "gateway.phase_cpu_report"]
+    assert any(line.startswith("phase cpu (restart carry") and "gateway.restart_carry=" in line for line in messages)
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@
     agent = AIAgent(base_url="http://localhost:30000/v1", model="claude-opus-4-20250514")
     response = agent.run_conversation("Tell me about the latest Python updates")
 """
+from agent.phase_cpu import phase_function
 from agent.authorship import call_turn
 
 # hermes_bootstrap must be the very first import (UTF-8 stdio on Windows; no-op on POSIX).
@@ -1363,6 +1364,7 @@ class AIAgent(
         self._set_tool_guardrail_halt(decision)
         return toolguard_synthetic_result(decision)
 
+    @phase_function("tool.round")
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute the assistant's tool calls and append results to ``messages``.
 

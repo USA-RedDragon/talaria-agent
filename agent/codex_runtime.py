@@ -11,10 +11,11 @@ import logging
 import os
 import threading
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 
+from agent import phase_cpu
 from agent.display import redact_tool_args_for_display
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
@@ -31,6 +32,8 @@ _codex_watchdog_state_var: contextvars.ContextVar[Any | None] = contextvars.Cont
 )
 
 _DEFAULT_STREAM_DRAIN_TIMEOUT = 2.0
+_SEND_PHASE = "provider.send.openai_codex"
+_RECEIVE_PHASE = "provider.receive.openai_codex"
 
 
 def _stream_drain_timeout() -> float:
@@ -1353,6 +1356,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     from agent.host_routing.policy import refuse_unconverted, wire_models
 
     refuse_unconverted("Responses stream", getattr(agent, "model", None), *wire_models(api_kwargs))
+    measure = phase_cpu.enabled() and getattr(agent, "provider", None) == "openai-codex"
+    receive_options = {"provider_receive_phase": _RECEIVE_PHASE, "measure_unmanaged_receive": False} if measure else {}
     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
@@ -1446,7 +1451,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
-        return _codex_delta_stream(create_stream(agent, active_client, stream_kwargs))
+        with phase_cpu.phase(_SEND_PHASE) if measure else nullcontext():
+            raw_stream = create_stream(agent, active_client, stream_kwargs)
+        return _codex_delta_stream(raw_stream)
 
     def _log_failure(exc: BaseException) -> None:
         request_body_bytes, exception_chain = _codex_request_failure_details(exc)
@@ -1577,19 +1584,24 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
                     metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
                               "api_request_id": getattr(agent, "_current_api_request_id", None)},
-                    defer_logical_completion=True,
+                    defer_logical_completion=True, **receive_options,
                 )
                 from agent.commentary_stream import CommentaryStream
                 commentary = CommentaryStream(agent) if wants_commentary else None
-                final = _consume_codex_event_stream(
-                    event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
-                    on_commentary_delta=_live(commentary.feed) if commentary else None,
-                    on_reasoning_delta=_live(agent._fire_reasoning_delta),
-                    on_commentary_message=_live(commentary.finish) if commentary else None,
-                    on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
-                    on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
-                    batch=_batch_codex_stream(agent, event_stream, _interrupt_or_superseded),
+                bulk_receive = (
+                    measure and type(event_stream) is relay_llm.ManagedLlmStream
+                    and event_stream._loop is None and event_stream._raw_stream_resource is not None
                 )
+                with phase_cpu.phase(_RECEIVE_PHASE) if bulk_receive else nullcontext():
+                    final = _consume_codex_event_stream(
+                        event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
+                        on_commentary_delta=_live(commentary.feed) if commentary else None,
+                        on_reasoning_delta=_live(agent._fire_reasoning_delta),
+                        on_commentary_message=_live(commentary.finish) if commentary else None,
+                        on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
+                        on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
+                        batch=_batch_codex_stream(agent, event_stream, _interrupt_or_superseded),
+                    )
             except transport_errors as exc:
                 if attempt >= max_stream_retries:
                     _log_failure(exc)

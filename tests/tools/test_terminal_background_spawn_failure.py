@@ -30,11 +30,15 @@ class _SandboxEnv:
      'exec: "bash": executable file not found'),
     (RuntimeError("container 808ea027557c is not running"), "container 808ea027557c is not running"),
 ])
-def test_failed_sandbox_launch_returns_error_not_started_session(outcome, reason):
+@pytest.mark.parametrize("backend", ["docker", "device"])
+def test_failed_sandbox_launch_returns_error_not_started_session(outcome, reason, backend):
+    from agent.phase_cpu import snapshot
+
     before = set(process_registry._running) | set(process_registry._finished)
+    previous_count = snapshot().get("device.exec", {}).get("count", 0)
 
     result = json.loads(spawn_background_process(
-        command="sleep 30", env=_SandboxEnv(outcome), env_type="docker",
+        command="sleep 30", env=_SandboxEnv(outcome), env_type=backend,
         effective_task_id="bg-fail", task_id="bg-fail", session_key="", workdir=None, cwd="/root",
         effective_pty=False, notify_on_complete=True, watch_patterns=None, approval_note=None,
         pty_disabled_reason=None,
@@ -45,3 +49,4 @@ def test_failed_sandbox_launch_returns_error_not_started_session(outcome, reason
     assert result["output"] != "Background process started"
     assert reason in result["error"]
     assert set(process_registry._running) | set(process_registry._finished) == before
+    assert snapshot().get("device.exec", {}).get("count", 0) - previous_count == (backend == "device")
