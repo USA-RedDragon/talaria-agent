@@ -2,7 +2,7 @@
 import asyncio
 import logging
 
-from agent.phase_cpu import enabled as phase_cpu_enabled
+from agent.phase_cpu import enabled as phase_cpu_enabled, install_gc_timing
 from gateway.phase_cpu_report import report_periodically
 from gateway.run_shutdown import _log_suppressed
 from gateway.shutdown_watchdog import (
@@ -29,6 +29,7 @@ def start_cpu_observability(runner, loop: asyncio.AbstractEventLoop) -> None:
             loop_lag.start(loop)
     if phase_cpu_enabled():
         with _log_suppressed(logging.DEBUG, "Failed to start the gateway phase CPU reporter", exc_info=True):
+            install_gc_timing()
             report_dir = get_hermes_home() / "logs"
             runner._spawn_supervised(lambda: report_periodically(report_dir), "phase-cpu-report")
 

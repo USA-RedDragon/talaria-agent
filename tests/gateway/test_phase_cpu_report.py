@@ -207,3 +207,42 @@ def test_turn_breakdown_closes_with_the_turn(tmp_path, reporting_owner, monkeypa
         assert not any(k.startswith("turn.other.") for k in published[period])
         for field in ("cpu_ns", "wall_ns"):
             assert sum(row[field] for row in parts.values()) == published[period]["turn.other"][field]
+
+
+def test_gateway_reports_gc_as_overlapping_generation_costs(tmp_path, reporting_owner, monkeypatch):
+    import gc
+    from types import SimpleNamespace
+
+    from agent.phase_cpu import snapshot
+    from gateway import phase_cpu_report as report, rpc_latency, stall_watchdog
+    from gateway.run_startup_liveness import start_cpu_observability
+
+    monkeypatch.setattr(stall_watchdog, "_setting", lambda *_: False)
+    monkeypatch.setattr(rpc_latency, "install_executor", lambda *a, **kw: None)
+    runner = SimpleNamespace(_spawn_supervised=lambda *_: None)
+    original = gc.callbacks.copy()
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        start_cpu_observability(runner, None)
+        start_cpu_observability(runner, None)
+        before = snapshot()
+        with phase("test.gc.interrupted"):
+            for generation in range(3):
+                gc.collect(generation)
+        current = report.write_window(tmp_path / "logs", before, 300)
+        published = json.loads((tmp_path / "logs" / "phase-cpu.json").read_text())
+        costs = published["gc"]["window"]
+        assert set(costs) == {"gc.gen0", "gc.gen1", "gc.gen2"}
+        for name, row in costs.items():
+            assert row["count"] == 1
+            assert row["cpu_ns"] > 0 and row["wall_ns"] > 0
+            assert published["gc"]["lifetime"][name] == current[name]
+            assert name not in published["window"] and name not in published["lifetime"]
+        assert sum(row["cpu_ns"] for row in costs.values()) <= published["window"]["test.gc.interrupted"]["cpu_ns"]
+        report.write_window(tmp_path / "logs", current, 300)
+        assert not json.loads((tmp_path / "logs" / "phase-cpu.json").read_text())["gc"]["window"]
+    finally:
+        gc.callbacks[:] = original
+        if enabled:
+            gc.enable()

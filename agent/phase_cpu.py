@@ -1,3 +1,4 @@
+import gc
 from functools import wraps
 from threading import RLock, local
 from time import monotonic_ns, thread_time_ns
@@ -10,6 +11,9 @@ _REGISTRY_LOCK = RLock()
 _LIVE = {}
 _RETIRED = {}
 _ZERO = (0, 0, 0)
+_GC_NAMES = ("gc.gen0", "gc.gen1", "gc.gen2")
+_GC_TOTALS = {}
+_gc_start = None
 
 
 def _merge(target, source):
@@ -52,6 +56,25 @@ def _thread_counters():
 def _record(totals, name, cpu, wall):
     old_cpu, old_wall, count = totals.get(name, _ZERO)
     totals[name] = old_cpu + cpu, old_wall + wall, count + 1
+
+
+def _gc_timing(event, info):
+    """Collections are serialized. Never take a lock or touch thread registration here."""
+    global _gc_start
+    if event == "start":
+        _gc_start = monotonic_ns(), thread_time_ns()
+    elif event == "stop" and _gc_start is not None:
+        wall, cpu = _gc_start
+        _gc_start = None
+        generation = info["generation"]
+        if 0 <= generation < len(_GC_NAMES):
+            _record(_GC_TOTALS, _GC_NAMES[generation], thread_time_ns() - cpu, monotonic_ns() - wall)
+
+
+def install_gc_timing():
+    with _REGISTRY_LOCK:
+        if _ENABLED and _gc_timing not in gc.callbacks:
+            gc.callbacks.append(_gc_timing)
 
 
 class _Span:
@@ -257,6 +280,7 @@ def snapshot():
         live = tuple(totals.copy() for totals in _LIVE.values())
     for totals in live:
         _merge(retired, totals)
+    retired.update(_GC_TOTALS.copy())
     return {
         name: {"cpu_ns": cpu, "wall_ns": wall, "count": count}
         for name, (cpu, wall, count) in retired.items()
