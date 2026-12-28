@@ -11,8 +11,9 @@ import ipaddress
 import os
 import re
 import socket
-from contextlib import suppress
-from functools import lru_cache
+import threading
+from contextlib import contextmanager, suppress
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Optional
 
@@ -265,6 +266,35 @@ def get_nt_namespace_error(path: str, *, verb: str = "Access") -> Optional[str]:
     )
 
 
+_device_policy = threading.local()
+
+
+@contextmanager
+def device_write_policy(snapshot: dict):
+    """Reuse policy inputs during one synchronous device bulk preflight, never per-path verdicts."""
+    previous = getattr(_device_policy, "snapshot", None)
+    _device_policy.snapshot = snapshot
+    try:
+        yield
+    finally:
+        _device_policy.snapshot = previous
+
+
+def _policy_input(build):
+    @wraps(build)
+    def resolve(home):
+        snapshot = getattr(_device_policy, "snapshot", None)
+        if snapshot is None:
+            return build(home)
+        key = build, home
+        if key not in snapshot:
+            snapshot[key] = build(home)
+        return snapshot[key].copy()
+
+    return resolve
+
+
+@_policy_input
 def build_write_denied_paths(home: str) -> set[str]:
     """Return exact sensitive paths that must never be written."""
     # ``~/.ssh/config`` is deliberately NOT hard-denied: no key bytes, and editing
@@ -324,6 +354,7 @@ def resolved_home_credential_stores() -> tuple[set[str], list[str]]:
     return files, dirs
 
 
+@_policy_input
 def build_write_denied_prefixes(home: str) -> list[str]:
     """Return sensitive directory prefixes that must never be written."""
     paths = [
@@ -348,6 +379,7 @@ def get_safe_write_roots() -> set[str]:
 SHELL_RC_FILES: tuple[str, ...] = (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile")
 
 
+@_policy_input
 def _approval_paths_by_key(home: str) -> dict[str, str]:
     """Paths that need human APPROVAL to write but are not hard-denied credentials -> the approval key.
 

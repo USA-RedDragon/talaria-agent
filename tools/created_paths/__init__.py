@@ -2544,12 +2544,15 @@ def _bulk_device_check(session: str) -> Optional[Callable[[str], str]]:
     conn = core.hub().device(res.binding.device_id)
     if conn is None:
         return lambda _: "the device is not connected"
+    from agent.file_safety import device_write_policy
     bound = res.binding.dir
+    policy = {}
 
     def denial(path: str) -> str:
         if bound and _within(bound, path):
             return "it is, or holds, the chat's bound folder"
-        return check(conn, path) or ""
+        with device_write_policy(policy):
+            return check(conn, path) or ""
 
     return denial
 
