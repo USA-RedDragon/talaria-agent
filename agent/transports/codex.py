@@ -728,6 +728,8 @@ class ResponsesApiTransport(ProviderTransport):
             current_issuer_kind=self._resolve_issuer_kind(kwargs, endpoint),
             current_issuer_model=self._last_issuer_model,
             native_compaction_eligible=_native_compaction_active(kwargs.get("context_management")),
+            replay_cache=kwargs.get("replay_cache"),
+            replay_scope=kwargs.get("replay_scope"),
         )
 
     def convert_tools(self, tools: Optional[list[dict[str, Any]]]) -> Any:
@@ -807,6 +809,8 @@ class ResponsesApiTransport(ProviderTransport):
                 payload_messages, is_xai_responses=is_xai_responses, endpoint=endpoint,
                 replay_encrypted_reasoning=replay_encrypted_reasoning, base_url=params.get("base_url"),
                 is_codex_backend=is_codex_backend, context_management=context_management, model=wire_model,
+                replay_cache=params.get("prompt_marker"),
+                replay_scope=(params.get("session_id"), params.get("base_url"), params.get("cache_scope_id")),
             ),
             "store": False,
         }

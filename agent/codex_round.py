@@ -56,19 +56,44 @@ def matches(saved, value):
 def _array(cache, field, rows, dumps):
     previous, encoded = cache.get(field, ([], b"[]"))
     count = len(previous)
-    if not count or count > len(rows) or not all(map(matches, previous, rows)):
-        saved = snapshot(rows)
-        encoded = dumps(saved)
-    elif count < len(rows):
+    end = len(encoded) - 1
+    if count > 1 and field == "input":
+        if count - 1 > len(rows) or not all(map(matches, previous[:-1], rows)):
+            count = 0
+        elif count > len(rows) or not matches(previous[-1], rows[count - 1]):
+            end -= len(dumps(previous[-1])) + 1
+            previous = previous[:-1]
+            count -= 1
+    elif count > len(rows) or not all(map(matches, previous, rows)):
+        count = 0
+    if count and count == len(rows) and end == len(encoded) - 1:
+        return encoded
+    if count:
         tail = snapshot(rows[count:])
         saved = previous + tail
-        encoded = b"".join((memoryview(encoded)[:-1], b",", dumps(tail)[1:]))
+        suffix = b"," + dumps(tail)[1:] if tail else b"]"
+        encoded = b"".join((memoryview(encoded)[:end], suffix))
     else:
-        return encoded
+        saved = snapshot(rows)
+        encoded = dumps(saved)
     if len(encoded) <= _MAX_BYTES and len(rows) <= _MAX_ITEMS:
         cache[field] = saved, encoded
     else:
         cache.pop(field, None)
+    return encoded
+
+
+def _scalars(cache, scalars, dumps):
+    saved, encoded = cache.get("scalars", (None, None))
+    if saved is not None and matches(saved, scalars):
+        return encoded
+    try:
+        saved = snapshot(scalars)
+    except (TypeError, RecursionError):
+        return dumps(scalars)[:-1]
+    encoded = dumps(saved)[:-1]
+    if len(encoded) <= _MAX_BYTES:
+        cache["scalars"] = saved, encoded
     return encoded
 
 
@@ -127,7 +152,7 @@ def create_stream(agent, client, kwargs):
         scalars = _merge_mappings(strip_not_given(body), strip_not_given(extra or {}))
         if not scalars or "input" in scalars or "tools" in scalars:
             return standard()
-        content = b"".join((openapi_dumps(scalars)[:-1], *fragments, b"}"))
+        content = b"".join((_scalars(cache, scalars, openapi_dumps), *fragments, b"}"))
         return client.post(path, content=content, options=options, **params)
 
     resource = Responses(client)
@@ -144,6 +169,55 @@ def _retained_size(value):
     elif type(value) is list:
         size += sum(map(_retained_size, value))
     return size
+
+
+class RequestPrefix:
+    """Project a detached suffix and publish its continuation only after success."""
+
+    def __init__(self, cache, field, key, rows):
+        self.cache, self.field, self.key = cache, field, key
+        self.output, self.state, self.start = [], None, 0
+        self.source, self.size = [], 0
+        prior = cache.get(field)
+        if (
+            prior
+            and prior[0] == key
+            and len(prior[1]) <= len(rows)
+            and all(map(matches, prior[1], rows))
+        ):
+            _, self.source, self.output, self.state, self.size = prior
+            self.start = len(self.source)
+        revision = []
+        for row in rows[self.start : _MAX_ITEMS]:
+            try:
+                saved = snapshot(row)
+                size = self.size + _retained_size(saved)
+            except (TypeError, RecursionError):
+                break
+            if size > _MAX_BYTES:
+                break
+            revision.append(saved)
+            self.size = size
+        self.source = self.source + revision
+        self.end = len(self.source)
+        self.tail = snapshot(revision) + rows[self.end :]
+        if not revision:
+            self.cache = None
+
+    def save(self, output, state=None):
+        if self.cache is None or len(output) > _MAX_ITEMS:
+            return
+        try:
+            rendered = snapshot(output[len(self.output) :])
+        except (TypeError, RecursionError):
+            return
+        self.cache[self.field] = (
+            self.key,
+            self.source,
+            self.output + rendered,
+            state,
+            self.size,
+        )
 
 
 def estimate_messages(cache, messages, *, charge_stale_thinking):

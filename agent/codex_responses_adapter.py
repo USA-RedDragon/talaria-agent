@@ -606,6 +606,12 @@ class _WireCallIds:
         self._seen: dict[str, int] = {}
         self._queue: dict[str, list[str]] = {}
 
+    def copy(self):
+        clone = _WireCallIds()
+        clone._seen = self._seen.copy()
+        clone._queue = {key: ids.copy() for key, ids in self._queue.items() if ids}
+        return clone
+
     def for_call(self, call_id: str) -> str:
         base = _clamp_responses_call_id(call_id)
         n = self._seen.get(base, 0)
@@ -666,6 +672,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
+    replay_cache: Optional[dict] = None, replay_scope: Any = None,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -712,6 +719,24 @@ def _chat_messages_to_responses_input(
     item_sources: list[Optional[dict[str, Any]]] = []
     seen_item_ids: set = set()
     wire_ids = _WireCallIds()
+    prefix = None
+    start = 0
+    if type(replay_cache) is dict and len(messages) >= 8 and not any(
+        isinstance(m, dict) and isinstance(m.get("content"), list) for m in messages
+    ):
+        from agent.codex_round import RequestPrefix, snapshot
+
+        key = (replay_scope, current_issuer_kind, current_issuer_model, replay_encrypted_reasoning,
+               drop_replay_item_ids, native_compaction_eligible)
+        prefix = RequestPrefix(replay_cache, "replay", key, messages)
+        if prefix.state:
+            start = prefix.start
+            items = snapshot(prefix.output)
+            sources, seen, ids = prefix.state
+            item_sources = [messages[i] for i in sources]
+            seen_item_ids = seen.copy()
+            wire_ids = ids.copy()
+    source_tail = []
     # The ChatGPT Codex backend rejects a role message whose ``content`` is a plain string with
     # ``{"detail": "Unsupported content type"}`` (400) — even a single user turn with no replay state
     # (#51512). It accepts only typed parts, so string text goes out as ``input_text``/``output_text``
@@ -720,7 +745,16 @@ def _chat_messages_to_responses_input(
     def emit(new_items: list[dict[str, Any]], msg: dict[str, Any]) -> None:
         items.extend(new_items)
         item_sources.extend([msg] * len(new_items))
-    for msg in messages:
+        if prefix is not None:
+            source_tail.extend([index] * len(new_items))
+    def save_prefix():
+        indices = prefix.state[0] + source_tail if prefix.state else source_tail
+        prefix.save(items, (indices, seen_item_ids.copy(), wire_ids.copy()))
+
+    for index, msg in enumerate(prefix.tail if prefix is not None else messages, start):
+        if prefix is not None and index == prefix.end:
+            save_prefix()
+            prefix = None
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
@@ -763,6 +797,8 @@ def _chat_messages_to_responses_input(
             before_calls = next((i for i, item in enumerate(replay) if item["type"] == "function_call"), len(replay))
             replay.insert(before_calls, _role_message_item("assistant", wire_content(follower), msg.get("phase")))
         emit(replay, msg)
+    if prefix is not None:
+        save_prefix()
     # The server renders nothing placed before a compaction item, so pre-checkpoint history is
     # dead weight and plaintext asks / merged summaries silently vanish. Keep the newest checkpoint
     # first, retain pre-checkpoint USER and SUMMARY messages within a token budget, leave the tail.

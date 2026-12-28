@@ -1538,7 +1538,19 @@ def build_api_messages(
     canonical_messages = replayed_prefix + messages[split:]
 
     api_messages = []
-    for idx, msg in enumerate(canonical_messages):
+    prefix = None
+    cache = getattr(agent, "_codex_round_cache", None)
+    if (type(cache) is dict and agent.provider == "openai-codex" and agent.api_mode == "codex_responses"
+            and len(canonical_messages) >= 8 and not moa_config and not agent._should_sanitize_tool_calls()
+            and not ext_prefetch_cache and not plugin_user_context):
+        from agent.codex_round import RequestPrefix, snapshot
+
+        key = (agent.session_id, agent.model, agent.base_url, agent._reasoning_replay_route(),
+               collapse_enabled(agent), len(replayed_prefix))
+        prefix = RequestPrefix(cache, "history", key, canonical_messages[:-1])
+        api_messages = snapshot(prefix.output)
+    pending = prefix.tail + canonical_messages[-1:] if prefix is not None else canonical_messages
+    for idx, msg in enumerate(pending, len(api_messages)):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
         # persisted history via nested containers; see _clone_message_for_send.
         api_msg = _clone_message_for_send(msg)
@@ -1604,6 +1616,9 @@ def build_api_messages(
         # 'reasoning_details' is shaped by the replay policy above on chat_completions and
         # left intact for the native adapters (anthropic/bedrock rebuild signed blocks from it).
         api_messages.append(api_msg)
+
+    if prefix is not None:
+        prefix.save(api_messages[:prefix.end])
 
     # Rows rebuilt from the session DB carry ``[screenshot]`` lines: re-attach the newest retained
     # images on this wire copy (vision.replay_recent_images; native image input only).

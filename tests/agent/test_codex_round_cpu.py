@@ -226,11 +226,11 @@ def replay(tmp_path, monkeypatch, request):
             agent.close()
 
 
-def request(agent, rows):
+def request(agent, rows, *, current=0):
     assembled = assemble_api_request(
         agent,
         messages=rows,
-        current_turn_user_idx=0,
+        current_turn_user_idx=current,
         _ext_prefetch_cache=None,
         _plugin_user_context=None,
         moa_config=None,
@@ -813,3 +813,268 @@ def test_mixed_stream_cpu(replay, monkeypatch):
     assert new[1] < old[1] / 3
     assert new[2] < old[2] / 3
     assert new[3] <= old[3] + 100
+
+
+def compressed_history(agent):
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage, ReplaceResult, stamp_live
+
+    agent.tools = agent.tools[:40]
+    agent.compression_enabled = True
+    agent.context_compressor.threshold_tokens = 500000
+    rows = history() + [dict(role="user", content="Continue")]
+    for i in range(150, 163):
+        rows.extend(tool_round(i))
+    for n, row in enumerate(rows):
+        row["timestamp"] = 1700000000 + n
+        if row["role"] == "tool":
+            row["content"] = json.dumps(
+                dict(
+                    output="".join(row["content"].splitlines(keepends=True)[:52]),
+                    exit_code=0,
+                ),
+                ensure_ascii=False,
+            )
+    stamps = agent.persistence.lineage.publish_compression_child(
+        agent.session_id,
+        CompressionChild("replay", "cli", model=agent.model),
+        [NewMessage.from_live(row) for row in rows],
+        require_compression_lease=False,
+    )
+    agent.session_id = "replay"
+    stamp_live(rows, ReplaceResult(rows=stamps))
+    return rows
+
+
+def test_incremental_codex_assembly(replay, monkeypatch):
+    from agent import codex_responses_adapter as adapter
+
+    agent, _, _ = replay
+    rows = compressed_history(agent)
+    calls = []
+    convert = adapter._replay_tool_call_items
+
+    def observed(msg, **kwargs):
+        calls.append(msg)
+        return convert(msg, **kwargs)
+
+    monkeypatch.setattr(adapter, "_replay_tool_call_items", observed)
+    replayed = []
+    import agent.turn_context as context
+
+    stamp = context.stamped_reasoning_tokens
+
+    def priced(msg):
+        replayed.append(msg)
+        return stamp(msg)
+
+    monkeypatch.setattr(context, "stamped_reasoning_tokens", priced)
+    first, tokens, _ = request(agent, rows, current=301)
+    assert tokens >= 195000 and len(calls) >= 163
+    first["input"][1]["content"][0]["text"] = "mutated by hook"
+    calls.clear()
+    replayed.clear()
+    rows.extend(tool_round(163))
+    warm = request(agent, rows, current=301)
+    assert len(calls) == 1
+    assert len(replayed) <= 3
+    agent._codex_round_cache = None
+    assert warm == request(agent, rows, current=301)
+
+
+def test_codex_assembly_cpu(replay):
+    agent, _, _ = replay
+    rows = compressed_history(agent)
+    times = {True: [], False: []}
+    cache = agent._codex_round_cache
+    for i, hot in enumerate([True, False, False, True] * 10):
+        agent._codex_round_cache = cache if hot else None
+        start = time.thread_time_ns()
+        request(agent, rows, current=301)
+        if i >= 4:
+            times[hot].append((time.thread_time_ns() - start) / 1e6)
+        rows.extend(tool_round(200 + i))
+    warm, cold = map(median, (times[True], times[False]))
+    print("assembly CPU ms", cold, warm)
+    assert warm < cold * 0.80
+
+
+@pytest.mark.skipif(
+    openai.__version__ != "2.54.0", reason="pinned SDK serialization path"
+)
+def test_codex_instruction_bytes(replay, monkeypatch):
+    from openai import _base_client
+
+    agent, client, bodies = replay
+    agent.first_seen.set()
+    agent.tools = agent.tools[:40]
+    rows = history()[:15]
+    seen = []
+    dumps = _base_client.openapi_dumps
+
+    def observe(value):
+        if isinstance(value, dict) and "instructions" in value:
+            seen.append(value["instructions"])
+        return dumps(value)
+
+    monkeypatch.setattr(_base_client, "openapi_dumps", observe)
+    for i in range(3):
+        rows.extend(tool_round(300 + i))
+        packet = request(agent, rows)[0]
+        if i == 2:
+            packet["instructions"] = "changed"
+        run_codex_stream(agent, packet, client)
+    assert len(bodies) == 3
+    assert seen == [SYSTEM.strip(), "changed"]
+
+
+@pytest.mark.skipif(
+    openai.__version__ != "2.54.0", reason="pinned SDK serialization path"
+)
+def test_codex_replaces_only_volatile_tail(replay, monkeypatch):
+    from openai import _base_client
+    from agent.sdk_transform_bypass import bypass_sdk_request_transform
+
+    agent, client, bodies = replay
+    agent.first_seen.set()
+    rows = history()[:19]
+    counts = []
+    dumps = _base_client.openapi_dumps
+
+    def observe(value):
+        if type(value) is list:
+            counts.append(len(value))
+        return dumps(value)
+
+    monkeypatch.setattr(_base_client, "openapi_dumps", observe)
+    for i in range(4):
+        rows.extend(tool_round(300 + i))
+        packet = request(agent, rows)[0]
+        if i:
+            packet["input"].append(dict(role="user", content=f"reminder {i}"))
+        with client.responses.create(
+            **bypass_sdk_request_transform(dict(packet, stream=True))
+        ) as stream:
+            stream.response.read()
+        counts.clear()
+        run_codex_stream(agent, packet, client)
+        assert bodies[-1] == bodies[-2]
+        if i:
+            assert counts == [4]
+
+
+def test_codex_replay_state_survives_append_and_revalidates():
+    from agent.codex_responses_adapter import (
+        _chat_messages_to_responses_input as convert,
+    )
+
+    rows = history()[:11]
+    rows[1]["codex_reasoning_items"] = [
+        dict(
+            type="reasoning",
+            id="rs_a",
+            encrypted_content="blob",
+            summary=[dict(text="précis")],
+        )
+    ]
+    rows.extend(tool_round(0)[:1])
+    cache = {}
+    flags = dict(current_issuer_kind="codex_backend", current_issuer_model="gpt-5.6")
+    for i in range(10):
+        if i == 1:
+            rows.extend(tool_round(0)[1:])
+            rows.extend(tool_round(0))
+            rows[-2]["codex_reasoning_items"] = rows[1]["codex_reasoning_items"]
+        if i == 2:
+            rows[-2]["codex_reasoning_items"] = [
+                dict(type="compaction", encrypted_content="checkpoint")
+            ]
+            flags["native_compaction_eligible"] = True
+        if i == 3:
+            rows.extend(tool_round(6))
+        if i == 4:
+            flags["replay_encrypted_reasoning"] = False
+        if i == 5:
+            flags.update(
+                replay_encrypted_reasoning=True, native_compaction_eligible=False
+            )
+        if i == 6:
+            rows[1]["codex_reasoning_items"][0]["_issuer_model"] = "gpt-5.6"
+        if i == 7:
+            flags["current_issuer_model"] = "gpt-5.4"
+        if i == 8:
+            rows[0]["content"] = [
+                dict(type="image_url", image_url=dict(url="data:image/png;base64,YQ=="))
+            ]
+        if i == 9:
+            rows[0]["content"][0]["image_url"]["url"] = "data:image/png;base64,Yg=="
+        expected = convert(rows, **flags)
+        actual = convert(rows, replay_cache=cache, **flags)
+        assert json.dumps(actual) == json.dumps(expected)
+        actual[0].clear()
+
+
+def test_codex_history_changed_during_projection(replay, monkeypatch):
+    from agent import turn_context
+
+    agent, _, _ = replay
+    rows = history()[:19]
+    price = turn_context.stamped_reasoning_tokens
+
+    def adjust(row):
+        if row.get("tool_call_id") == "call_0":
+            rows[0]["content"] = "new message"
+        return price(row)
+
+    monkeypatch.setattr(turn_context, "stamped_reasoning_tokens", adjust)
+    request(agent, rows)
+    assert rows[0]["content"] == "new message"
+    assert request(agent, rows)[0]["input"][0]["content"][0]["text"] == "new message"
+
+
+def test_codex_replay_hook_does_not_alias_revision():
+    from agent.codex_responses_adapter import (
+        _chat_messages_to_responses_input as convert,
+    )
+
+    rows = history()[:11]
+    rows[1]["codex_reasoning_items"] = [
+        dict(type="reasoning", encrypted_content="blob", summary=[dict(text="first")])
+    ]
+    cache = {}
+    result = convert(rows, replay_cache=cache)
+    result[1]["summary"][0]["text"] = "second"
+    rows[1]["codex_reasoning_items"][0]["summary"][0]["text"] = "second"
+    assert convert(rows, replay_cache=cache) == convert(rows)
+
+
+def test_codex_oversized_suffix_keeps_bounded_projection(replay, monkeypatch):
+    from agent import codex_round, turn_context
+    from agent import codex_responses_adapter as adapter
+
+    agent, _, _ = replay
+    rows = history()[:27]
+    rows[-3]["content"] = "large" * 100000
+    monkeypatch.setattr(codex_round, "_MAX_BYTES", 150000)
+    request(agent, rows)
+    priced = []
+    calls = []
+    stamp = turn_context.stamped_reasoning_tokens
+    convert = adapter._replay_tool_call_items
+
+    def observe(row):
+        priced.append(row)
+        return stamp(row)
+
+    def render(row, **kwargs):
+        calls.append(row)
+        return convert(row, **kwargs)
+
+    monkeypatch.setattr(turn_context, "stamped_reasoning_tokens", observe)
+    monkeypatch.setattr(adapter, "_replay_tool_call_items", render)
+    rows.extend(tool_round(14))
+    actual = request(agent, rows)
+    assert 1 <= len(priced) <= 5
+    assert 1 <= len(calls) <= 3
+    agent._codex_round_cache = None
+    assert actual == request(agent, rows)
