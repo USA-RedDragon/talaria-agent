@@ -141,7 +141,41 @@ async def across_sign_out(runner, origin, ask):
                 await thief.get("/api/sessions", headers={"Authorization": "Bearer " + access}))
             report["stolen_refresh_token_after"] = _refusal(
                 await thief.post("/auth/native/refresh", json={"refresh_token": refresh}))
+        from websockets.exceptions import InvalidStatus
+        runner.config.restart_turn_handoff = True
+        runner.config.restart_turn_handoff_boundary = True
+        runner.config.restart_turn_handoff_per_turn = True
+        runner.config.restart_wait_plugin_sockets = ['device']
+        runner.config.listener_start_hold_seconds = 0.05
+        runner.config.restart_listener_hold_seconds = 10
+        runner.config.restart_listener_relay_seconds = 2
+        runner.config.restart_listener_handover = True
+        runner.session_runtime_descriptor['state'] = 'starting'
         report["sign_in_again_status"] = await sign_in(browser)
+        url = f"{sockets}/api/ws?native_dial=browser&successor_hint=1"
+        protocols = chat_protocols(await ticket(browser, "gateway"))
+        report['invalid'] = await _upgrade(url, origin=origin, subprotocols=chat_protocols('invalid'))
+        report['foreign'] = await _upgrade(url, origin='https://foreign.example',
+                                           subprotocols=chat_protocols(await ticket(browser, 'gateway')))
+        try:
+            async with connect(url, origin=origin, subprotocols=protocols) as successor:
+                report['upgrade'] = successor.response.status_code
+                report['replay'] = await _upgrade(url, origin=origin, subprotocols=protocols)
+                try:
+                    await asyncio.wait_for(successor.recv(), 0.15)
+                    report['held'] = False
+                except TimeoutError:
+                    report['held'] = True
+                runner.session_runtime_descriptor['state'] = 'ready'
+                report['rpc'] = 'result' in await asyncio.wait_for(rpc(successor, 'session.list'), 5)
+            runner.session_runtime_descriptor['state'] = 'starting'
+            runner.config.restart_listener_hold_seconds = 0.1
+            async with connect(url, origin=origin, subprotocols=chat_protocols(await ticket(browser, 'gateway'))) as stalled:
+                report['expired'] = await _close_code(stalled, seconds=2)
+        except InvalidStatus as exc:
+            report['upgrade'] = exc.response.status_code
+        finally:
+            runner.session_runtime_descriptor['state'] = 'ready'
         report["sessions_after_sign_in_again"] = (await browser.get("/api/sessions")).status_code
     return report
 

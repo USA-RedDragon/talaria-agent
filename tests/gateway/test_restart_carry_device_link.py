@@ -149,13 +149,15 @@ async def test_failed_release_does_not_leave_writers_mirroring_into_a_closed_rel
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("all_ready", [True, False])
-async def test_idle_carry_keeps_device_legs_until_all_replacements_open(owner, tmp_path, monkeypatch, all_ready):
+async def test_idle_carry_keeps_device_legs_until_all_replacements_open(owner, tmp_path, monkeypatch, all_ready, caplog):
     from gateway.run_shutdown import GatewayShutdownMixin
 
+    caplog.set_level('INFO', logger=turn_carry.__name__)
     ready = set()
     if not all_ready:
         monkeypatch.setattr(turn_carry, 'REPLACEMENT_GRACE_S', 0.5)
     device = _Provider()
+    device.replacement_counts = lambda: (len(ready), 3)
     device.replacements_ready = lambda: len(ready) == 3
     _providers(monkeypatch, device=device)
     ownership = _reserve_profile(tmp_path)
@@ -179,6 +181,9 @@ async def test_idle_carry_keeps_device_legs_until_all_replacements_open(owner, t
             ready.add(3)
         assert await asyncio.wait_for(task, 2)
         assert cuts == [(False, 3 if all_ready else 2)]
+        records = [msg for msg in caplog.messages if msg.startswith('Restart: standby wait')]
+        assert len(records) == 1
+        assert f'acknowledged={len(ready)}/3 grace_expired={not all_ready} elapsed_ms=' in records[0]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

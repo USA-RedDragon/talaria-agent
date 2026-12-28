@@ -50,6 +50,13 @@ def test_the_webapp_is_behind_the_sign_in_gate(signed_out):
     assert signed_out["before_sign_in"][0] == 401
 
 
+def test_carry_successor_accepts_authenticated_upgrade_before_recovery(signed_out):
+    assert signed_out['upgrade'] == 101
+    assert signed_out['invalid'] == signed_out['foreign'] == signed_out['replay'] == 403
+    assert signed_out['held'] and signed_out['rpc']
+    assert signed_out['expired'] == 1013
+
+
 def test_a_signed_in_browser_works_before_sign_out(signed_out):
     assert (signed_out["sign_in_status"], signed_out["sessions_before"], signed_out["me_before"]) == (200, 200, 200)
     assert signed_out["chat_open"] is True and signed_out["terminal_open"] is True

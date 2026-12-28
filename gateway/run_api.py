@@ -660,14 +660,22 @@ def _start_hold_health(runner, scope) -> bool:
             and scope.get('path') in _HEALTH_PATHS and not getattr(runner, '_draining', False))
 
 
-def _start_carry_device_request(runner, scope) -> bool:
+def _start_carry_request(runner, scope) -> bool:
     from gateway.turn_carry import configured
     if (not configured(runner) or getattr(runner, '_draining', False)
             or 'device' not in (getattr(runner.config, 'restart_wait_plugin_sockets', None) or ())):
         return False
     path = scope.get('path')
     if scope['type'] == 'websocket':
-        return path == '/api/plugins/device/ws'
+        if path != '/api/ws':
+            return path == '/api/plugins/device/ws'
+        from starlette.requests import HTTPConnection
+        from hermes_cli.web_server_boundary import _gateway_ws_ticket_from_subprotocol
+        ws = HTTPConnection(scope)
+        return (ws.query_params.get('native_dial') == 'browser'
+                and ws.query_params.get('successor_hint') == '1'
+                and 'internal' not in ws.query_params and bool(ws.headers.get('origin'))
+                and _gateway_ws_ticket_from_subprotocol(ws)[1] == 'ok')
     if scope.get('method') == 'GET':
         return path == '/api/plugins/device/info'
     if scope.get('method') != 'POST':
@@ -680,11 +688,17 @@ def _start_carry_device_request(runner, scope) -> bool:
             and parse_qs(scope.get('query_string', b'').decode('latin-1')).get('socket') == [GATEWAY_SOCKET])
 
 
-async def _hold_while_starting(runner, descriptor) -> None:
+class _StartupEnded(Exception):
+    pass
+
+
+async def _hold_while_starting(runner, descriptor, *, successor=False) -> None:
     """``gateway.listener_start_hold_seconds``: a request that reaches a starting gateway waits for
     READY, up to that bound, instead of the not-ready answer. A stop that begins meanwhile ends the
     wait at once."""
     hold = float(getattr(getattr(runner, 'config', None), 'listener_start_hold_seconds', 0) or 0)
+    if successor:
+        hold = max(hold, float(getattr(runner.config, 'restart_listener_hold_seconds', 0) or 0))
     if hold <= 0:
         return
     loop = asyncio.get_running_loop()
@@ -1022,9 +1036,17 @@ class GatewayRuntimeAPI:
             started = True
             accepted = accepted or message.get('type') == 'websocket.accept'
             await send(message)
+            if message.get('type') == 'websocket.accept' and scope.get('hermes.starting_successor'):
+                descriptor = self.runner.session_runtime_descriptor
+                await _hold_while_starting(self.runner, descriptor, successor=True)
+                if descriptor['state'] != 'ready' or self.runner._draining:
+                    await send({'type': 'websocket.close', 'code': 1013})
+                    raise _StartupEnded
 
         try:
             return await self._serve(scope, receive, send_watched)
+        except _StartupEnded:
+            return
         except Exception as exc:
             # Uvicorn answers an upgrade that raised before accept with HTTP 500 and logs it only to
             # its own logger, never gateway.log: the dialing cron worker or managed worker sees a bare
@@ -1046,14 +1068,18 @@ class GatewayRuntimeAPI:
                 # A held start can take seconds (the subagents and processes a predecessor handed over): health
                 # answers now, or the readiness probe fails and the pod leaves the Service meanwhile.
                 return await self.app(scope, receive, send)
-            if _start_carry_device_request(self.runner, scope):
-                scope['hermes.gateway_socket_peer'] = scope.get('client')
-                return await self.app(scope, receive, send)
-            await _hold_while_starting(self.runner, descriptor)
+            if _start_carry_request(self.runner, scope):
+                if scope.get('path') != '/api/ws':
+                    scope['hermes.gateway_socket_peer'] = scope.get('client')
+                    return await self.app(scope, receive, send)
+                scope['hermes.starting_successor'] = True
+            else:
+                await _hold_while_starting(self.runner, descriptor)
         draining_socket = (descriptor['state'] in {'ready', 'draining'}
             and (self.runner._draining or descriptor['state'] == 'draining')
             and scope['type'] == 'websocket' and scope['path'] == '/api/ws')
         if ((descriptor['state'] != 'ready' or self.runner._draining) and not draining_socket
+                and not scope.get('hermes.starting_successor')
                 and not _restart_wait_read(self.runner, scope)
                 and not _handover_read(self.runner, scope)
                 and not _restart_wait_socket_ticket(self.runner, scope)
@@ -1086,6 +1112,9 @@ class GatewayRuntimeAPI:
             # held one (a kanban worker polling its card) would otherwise pin the drain to its cap.
             # With gateway.restart_listener_hold_seconds a Webapp socket opened before the wait is kept
             # too: it already passed the same gate a dial-back in the wait would.
+            if (scope.get('hermes.starting_successor') and message.get('type') == 'websocket.connect'
+                    and descriptor['state'] == 'starting' and not self.runner._draining):
+                return message
             kept_socket = scope.get(KEPT_SCOPE_KEY)
             if kept_socket is not None and kept_socket.is_set():
                 return message  # a carrier's kept socket (the parked receive holds it; never served)

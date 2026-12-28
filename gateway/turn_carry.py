@@ -476,7 +476,8 @@ def _replacement_checks(runner):
         return []
     from tools.process_registry import process_registry
     providers = getattr(process_registry, "_reattach_providers", None) or {}
-    return [check for name in names if callable(check := getattr(providers.get(name), "replacements_ready", None))]
+    return [(name, check, getattr(providers[name], 'replacement_counts', None)) for name in names
+            if callable(check := getattr(providers.get(name), 'replacements_ready', None))]
 
 
 def _waiting_for_replacements(carry) -> bool:
@@ -484,14 +485,26 @@ def _waiting_for_replacements(carry) -> bool:
         return False
     if not _released:
         return True
-    if time.monotonic() >= carry.replacement_deadline:
-        return False
+    now = time.monotonic()
+    expired = now >= carry.replacement_deadline
     try:
-        return not all(check() for check in carry.replacement_checks)
+        if not expired and not all(check() for _, check, _ in carry.replacement_checks):
+            return True
     except Exception:
         logger.warning("Could not check replacement device connections", exc_info=True)
         carry.replacement_checks.clear()
         return False
+    for name, _, counts in carry.replacement_checks:
+        acknowledged = 'unknown'
+        if callable(counts):
+            try:
+                ready, total = counts()
+                acknowledged = f'{ready:d}/{total:d}'
+            except Exception:
+                logger.warning("Could not count standby acknowledgments for %s", name)
+        logger.info("Restart: standby wait plugin=%s acknowledged=%s grace_expired=%s elapsed_ms=%d",
+                    name, acknowledged, expired, (now - carry.replacement_started) * 1000)
+    return False
 
 
 async def _hand_off_processes_when_idle(carry) -> bool:
@@ -705,8 +718,9 @@ async def _release(carry) -> None:
         logger.debug("Host gateway role release failed", exc_info=True)
     logger.info("Restart: profile released to the next gateway; carrying %d running turn(s) to their step "
                 "boundaries (gateway.restart_turn_handoff_per_turn)", len(carry.turns))
+    carry.replacement_started = time.monotonic()
     if successor is not None:
-        carry.replacement_deadline = min(carry.started + ceiling_seconds(runner), time.monotonic() + REPLACEMENT_GRACE_S)
+        carry.replacement_deadline = min(carry.started + ceiling_seconds(runner), carry.replacement_started + REPLACEMENT_GRACE_S)
     _announce_successor(successor)
     from gateway.run_shutdown import GatewayShutdownMixin
     GatewayShutdownMixin._begin_listener_handover(runner)
