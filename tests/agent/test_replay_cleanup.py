@@ -142,7 +142,7 @@ def test_replay_decodes_only_possible_interrupts_once(monkeypatch):
         return json.loads(text)
 
     monkeypatch.setattr(replay_cleanup, "json", SimpleNamespace(loads=loads))
-    ordinary = json.dumps({"output": "a long line\n" * 1000, "exit_code": 1})
+    ordinary = json.dumps({"output": "items[0] = [candidate]\n" * 1000, "exit_code": 1})
     quoted = json.dumps({"output": "[Command interrupted]", "exit_code": 0})
     escaped = r'{"output":"line\n\u005bEXECUTION interrupted\u005D","exit_code":-1}'
     history = [
@@ -156,6 +156,9 @@ def test_replay_decodes_only_possible_interrupts_once(monkeypatch):
     assert cleaned[5]["effect_disposition"] == "unknown"
     assert cleaned[6:] == history[6:]
     assert decoded == [quoted, escaped]
+    mixed = r'{"output":"line\n[ExEcUtIoN i\u006Eterrupted]","exit_code":-1}'
+    assert replay_cleanup.is_interrupted_tool_result(mixed)
+    assert replay_cleanup.is_interrupted_tool_result(json.dumps({"output": "[cOmMaNd InTeRrUpTeD]", "exit_code": 1}))
 
 
 def test_send_wire_matches_replay_wire_after_db_round_trip(tmp_path):

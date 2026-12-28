@@ -34,7 +34,8 @@ _DANGLING_NOTICES = (
 # Every executor ends the killed run's ``output`` with a bracketed marker line: "[Command
 # interrupted]" (tools/environments/, exit 130), "[Command interrupted - Modal ...]"
 # (managed_modal.py, exit 130), "[execution interrupted ...]" (code_execution_tool.py, exit -1).
-_INTERRUPT_MARKER_LINE = re.compile(r"^\[(?:command|execution) interrupted\b[^\n]*\]\s*$", re.IGNORECASE)
+_INTERRUPT_START = re.compile(r"\[(?:command|execution) interrupted", re.IGNORECASE)
+_INTERRUPT_MARKER_LINE = re.compile(rf"^{_INTERRUPT_START.pattern}\b[^\n]*\]\s*$", re.IGNORECASE)
 
 
 def is_interrupted_tool_result(content: Any) -> bool:
@@ -46,7 +47,10 @@ def is_interrupted_tool_result(content: Any) -> bool:
         return False
     output = content
     if content.lstrip().startswith("{"):
-        if "[" not in content and r"\u005" not in content:
+        if "[" not in content:
+            if r"\u005" not in content:
+                return False
+        elif r"\u" not in content and not _INTERRUPT_START.search(content):
             return False
         try:
             envelope = json.loads(content)
