@@ -972,6 +972,10 @@ Spend up to ~{_LEAN_SESSION_LOG_BUDGET_TOKENS} tokens here — this section is t
 # (SHAs, ids, error strings) cannot be paraphrased away; also a session_search map.
 _LEAN_ANCHOR_HEADING = "## Anchor Index (mechanically extracted, exact)"
 _LEAN_ANCHOR_BUDGET_CHARS = 7_000
+_ANCHOR_HINTS = {
+    "branches": ("fix/", "feat/", "docs/", "refactor/", "chore/", "salvage/", "ent/"),
+    "errors": ("Error", "Exception", "ENOSPC", "EACCES", "SIGKILL", "Traceback"),
+}
 _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("PRs/issues", re.compile(r"#\d{3,6}\b"), 120),
     ("commits", re.compile(r"\b[0-9a-f]{9,40}\b"), 40),
@@ -995,6 +999,9 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     sections: list[str] = []
     used = 0
     for label, pattern, cap in _ANCHOR_PATTERNS:
+        hints = _ANCHOR_HINTS.get(label)
+        if hints and not any(hint in text for hint in hints):
+            continue
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
         for n, m in enumerate(pattern.finditer(text)):

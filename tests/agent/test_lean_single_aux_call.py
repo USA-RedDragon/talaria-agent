@@ -168,5 +168,44 @@ class TestSampledSummaryInput:
             assert sum(f"round {i} output: " in p for p in prompts) == 1
 
 
+def test_anchor_index_skips_absent_categories(monkeypatch):
+    import random
+    import time
+    from statistics import median
+
+    from agent import context_compressor as cc
+
+    candidates = [
+        "fix/a.b", "feat/abc", "docs/abc", "refactor/abc", "chore/abc", "salvage/abc", "ent/abc",
+        "XError", "Exception", "ENOSPC", "EACCES", "SIGKILL", "Traceback", "src/app.py", "abc123456",
+        "#1234", "@reviewer", "https://example.test/path",
+    ]
+    rng = random.Random(399)
+    for item in candidates:
+        rows = [{"role": "tool", "content": item + " " + item}]
+        assert item in cc._build_anchor_index(rows)
+    for _ in range(128):
+        rows = [
+            {"role": "tool", "content": " ".join(rng.choices(candidates, k=5))}
+            for _ in range(rng.randrange(1, 30))
+        ]
+        with monkeypatch.context() as mp:
+            mp.setitem(vars(cc), "_ANCHOR_HINTS", {})
+            expected = cc._build_anchor_index(rows)
+        assert cc._build_anchor_index(rows) == expected
+
+    rows = [{"role": "tool", "content": "test_cases/module.py::test_param PASSED 🟢\n" * 13000}]
+    costs = {True: [], False: []}
+    for fast in [True, False, False, True] * 2:
+        with monkeypatch.context() as mp:
+            if not fast:
+                mp.setitem(vars(cc), "_ANCHOR_HINTS", {})
+            start = time.thread_time_ns()
+            result = cc._build_anchor_index(rows)
+            costs[fast].append(time.thread_time_ns() - start)
+            assert "test_cases/module.py(x13000)" in result
+    assert median(costs[True]) < 0.90 * median(costs[False]), costs
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])
