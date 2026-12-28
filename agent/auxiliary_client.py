@@ -188,6 +188,8 @@ def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = Fa
                 "back to the SDK default HTTP client. Run `hermes update` (or "
                 "reinstall the Desktop app) to resync the runtime.")
         client = None
+    if client is not None and not async_mode:
+        client._hermes_aux_transport = True
     return {"http_client": client} if client is not None else {}
 
 
@@ -195,7 +197,8 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     if _aux_probe_active():
         # Availability probe: resolved credentials/base_url are the answer.
         return _AuxProbeClientStub(api_key=api_key, base_url=base_url)
-    kwargs = {**_openai_http_client_kwargs(base_url), **kwargs}
+    if "http_client" not in kwargs:
+        kwargs.update(_openai_http_client_kwargs(base_url))
     _apply_required_codex_headers(kwargs, access_token=api_key, base_url=base_url)
     # Hermes owns aux retry/fallback policy; the SDK default (max_retries=2) would triple
     # wall time on a hung endpoint before Hermes sees one failure.
@@ -1547,7 +1550,17 @@ class _CodexCompletionsAdapter:
         issuer_kind = resp_kwargs.pop("_issuer_kind", None)
         issuer_model = str(resp_kwargs.get("model") or model)
         total_timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
-        guard = _CodexStreamGuard(self._client, total_timeout, no_progress_timeout=kwargs.get("no_progress_timeout"))
+        client = self._client
+        if total_timeout and getattr(getattr(client, "_client", None), "_hermes_aux_transport", False) is True:
+            transport = _openai_http_client_kwargs(str(client.base_url)).get("http_client")
+            if transport is None:
+                raise RuntimeError("Could not isolate Codex auxiliary request transport")
+            try:
+                client = client.copy(http_client=transport)
+            except BaseException:
+                transport.close()
+                raise
+        guard = _CodexStreamGuard(client, total_timeout, no_progress_timeout=kwargs.get("no_progress_timeout"))
         deadline_hit = False
         try:
             guard.start()
@@ -1555,7 +1568,7 @@ class _CodexCompletionsAdapter:
             from agent.sdk_transform_bypass import bypass_sdk_request_transform
             # Keep bulk wire payload out of the SDK's GIL-holding request transform.
             stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})
-            event_stream = self._client.responses.create(**stream_kwargs)
+            event_stream = client.responses.create(**stream_kwargs)
             guard.adopt_stream(event_stream)
             # The timer may fire while responses.create() is blocked; if the cancelled attempt
             # had no stream to close then, close it now that it is attempt-owned — never the shared client.
@@ -1590,6 +1603,8 @@ class _CodexCompletionsAdapter:
             deadline_hit = True
         finally:
             guard.finish()
+            if client is not self._client and not guard.timeout_release_pending.is_set():
+                _close_quietly(client, "attempt client close failed")
         if deadline_hit:  # raised outside the handler, with no context: the deadline is the verdict
             raise TimeoutError(guard.timeout_message())
         # Shape the result like chat.completions.
