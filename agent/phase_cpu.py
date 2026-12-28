@@ -103,7 +103,41 @@ class _Span:
             self.total_cpu += cpu
             self.total_child_wall += self.child_wall
         else:
-            _record(self.state.totals, self.name, cpu, wall - self.child_wall)
+            self._publish(cpu, wall - self.child_wall)
+
+    def _publish(self, cpu, wall):
+        _record(self.state.totals, self.name, cpu, wall)
+
+
+class _TurnSpan(_Span):
+    """Split exclusive time at loop boundaries, publishing only when the whole turn closes."""
+
+    __slots__ = ("last_cpu", "last_wall", "parts", "stage")
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.parts = {}
+        self.stage = "turn.other.setup"
+        self.last_cpu = self.last_wall = 0
+
+    def split(self, cpu, wall):
+        _record(self.parts, self.stage, cpu - self.last_cpu, wall - self.last_wall)
+        self.last_cpu, self.last_wall = cpu, wall
+
+    def _publish(self, cpu, wall):
+        self.split(cpu, wall)
+        with _REGISTRY_LOCK:
+            super()._publish(cpu, wall)
+            _merge(self.state.totals, self.parts)
+
+
+def turn_stage(name):
+    """Begin a fixed-label slice of the current turn, excluding nested phases."""
+    state = getattr(_LOCAL, "state", None)
+    if state is not None and isinstance(span := state.current, _TurnSpan):
+        span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
+                   monotonic_ns() - span.start_wall - span.child_wall)
+        span.stage = name
 
 
 class _Disabled:
@@ -135,9 +169,11 @@ def phase_function(name):
         if not _ENABLED:
             return func
 
+        span_type = _TurnSpan if name == "turn.other" else _Span
+
         @wraps(func)
         def wrapped(*args, **kwargs):
-            with _Span(name):
+            with span_type(name):
                 return func(*args, **kwargs)
 
         return wrapped

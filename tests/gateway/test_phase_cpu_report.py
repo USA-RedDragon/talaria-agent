@@ -169,3 +169,41 @@ def test_old_report_cannot_replace_successors_file_after_the_profile_lock_moves(
         finally:
             resume.set()
             successor.close()
+
+
+def test_turn_breakdown_closes_with_the_turn(tmp_path, reporting_owner, monkeypatch):
+    from agent.phase_cpu import snapshot
+    from gateway import phase_cpu_report as report
+    from tests.agent.test_turn_boundary_handoff import _agent, _db, _response, _run
+
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *args, **kwargs: None)
+    db = _db(tmp_path)
+    agent = _agent(db, "s1")
+    previous = snapshot()
+    observed = []
+
+    def reply(**kwargs):
+        observed.append(report._window_delta(snapshot(), previous))
+        return _response("done")
+
+    agent.client.chat.completions.create.side_effect = reply
+    try:
+        assert _run(agent, "synthetic-private-turn")["final_response"] == "done"
+    finally:
+        agent.close()
+        db.close()
+    assert len(observed) == 1
+    assert not any(name.startswith("turn.other") for name in observed[0])
+    report.write_window(tmp_path / "logs", previous, 300)
+    published = json.loads((tmp_path / "logs" / "phase-cpu.json").read_text())
+    assert published["window"]["turn.other"]["count"] == 1
+    assert "synthetic-private-turn" not in repr(published)
+    for period in ("window", "lifetime"):
+        parts = published["turn_other"][period]
+        assert parts.keys() >= {
+            "turn.other.setup", "turn.other.context", "turn.other.prepare",
+            "turn.other.api", "turn.other.normalize", "turn.other.text", "turn.other.finish",
+        }
+        assert not any(k.startswith("turn.other.") for k in published[period])
+        for field in ("cpu_ns", "wall_ns"):
+            assert sum(row[field] for row in parts.values()) == published[period]["turn.other"][field]

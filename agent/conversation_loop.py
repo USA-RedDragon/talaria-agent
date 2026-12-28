@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
-from agent.phase_cpu import phase_function
+from agent.phase_cpu import phase_function, turn_stage
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
@@ -1489,11 +1489,33 @@ _PHASE_PARAMS: dict[Any, tuple] = {}
 _LATCHED_VERDICT_FIELDS = {"handle_api_error": frozenset({"_provider_overflow_recovery_pending"})}
 
 
+_TURN_STAGES = {
+    begin_iteration: "turn.other.begin",
+    prepare_iteration: "turn.other.prepare",
+    route_change_offload: "turn.other.route",
+    assemble_api_request: "turn.other.assembly",
+    run_preflight_gate: "turn.other.preflight",
+    announce_api_call: "turn.other.announce",
+    nous_rate_limit_guard: "turn.other.rate_limit",
+    build_api_request: "turn.other.build",
+    perform_api_call: "turn.other.api",
+    check_api_response: "turn.other.check",
+    apply_retry_restarts: "turn.other.retry",
+    normalize_model_response: "turn.other.normalize",
+    run_tool_round: "turn.other.tools",
+    finish_text_response: "turn.other.text",
+    handle_api_error: "turn.other.recovery",
+    handle_api_interrupt: "turn.other.interrupt",
+    handle_outer_loop_error: "turn.other.error",
+}
+
+
 def _run_phase(fn, agent, state: _LoopState, **extra):
     """Call phase helper ``fn`` with the loop locals it names, copy its verdict fields back.
 
     ``extra`` supplies non-state arguments (the caught exception). Returns the verdict so
     the caller can act on ``.action`` / ``.result``."""
+    turn_stage(_TURN_STAGES.get(fn, "turn.other.loop"))
     params = _PHASE_PARAMS.get(fn)
     if params is None:
         params = _PHASE_PARAMS[fn] = tuple(p for p in inspect.signature(fn).parameters if p != "agent")
@@ -1645,6 +1667,7 @@ def _run_conversation_turn(
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:
+        turn_stage("turn.other.context")
         _ctx = build_turn_context(
             agent, user_message, system_message, conversation_history, task_id,
             stream_callback, persist_user_message, persist_user_timestamp,
@@ -1669,6 +1692,7 @@ def _run_conversation_turn(
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
     # against the main model, undone in finalize_turn (and run_conversation's finally on early exits).
     from agent.voice_turn_route import begin_voice_turn_route
+    turn_stage("turn.other.prelude")
     _ctx.active_system_prompt = begin_voice_turn_route(agent, _ctx.messages, _ctx.active_system_prompt)
 
     # Per-turn agent state (the gateway caches agents across turns, so none of this may
@@ -1757,6 +1781,7 @@ def _run_conversation_turn(
             if _run_phase(handle_outer_loop_error, agent, s, e=e).action == "break":
                 break
 
+    turn_stage("turn.other.finish")
     if _handoff.handed_off(agent):
         # Not a finished turn: no final text, notice or failure; the next gateway continues it.
         return _handoff.finish(agent, s)

@@ -45,6 +45,12 @@ def _split_dispatch(rows):
     return totals, tools
 
 
+def _split_details(rows):
+    totals, dispatch = _split_dispatch(rows)
+    turns = {name: row for name, row in totals.items() if name.startswith("turn.other.")}
+    return {name: row for name, row in totals.items() if name not in turns}, dispatch, turns
+
+
 def _top_summary(window):
     top = sorted(window, key=lambda name: (-window[name]["cpu_ns"], name))[:_TOP_PHASES]
     return " ".join(f"{name} ({window[name]['cpu_ns'] / 1e6:.3f}ms/{window[name]['count']})"
@@ -67,12 +73,12 @@ def _publish(logs_dir: Path, payload: dict) -> None:
 
 def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: float) -> dict[str, dict[str, int]]:
     current = snapshot()
-    window, dispatch = _split_dispatch(_window_delta(current, previous))
+    window, dispatch, turns = _split_details(_window_delta(current, previous))
     logger.info("phase cpu (last %.0fs): %s", window_s, _top_summary(window))
     if dispatch:
         logger.info("dispatch cpu (last %.0fs): %s", window_s, _top_summary(dispatch))
     if process_ownership.owns(logs_dir.parent):
-        lifetime, all_dispatch = _split_dispatch(current)
+        lifetime, all_dispatch, all_turns = _split_details(current)
         try:
             _publish(logs_dir, {
                 "generated_at": datetime.now(UTC).isoformat(),
@@ -80,6 +86,7 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
                 "window": window,
                 "lifetime": lifetime,
                 "dispatch": {"window": dispatch, "lifetime": all_dispatch},
+                "turn_other": {"window": turns, "lifetime": all_turns},
             })
         except OSError:
             logger.debug("phase cpu snapshot not written", exc_info=True)
