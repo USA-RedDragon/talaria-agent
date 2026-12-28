@@ -1069,6 +1069,7 @@ tests/tools/test_code_execution.py
 tests/tools/test_code_execution_device_cwd.py
 tests/tools/test_code_execution_modes.py
 tests/tools/test_code_kernel.py
+tests/tools/test_code_kernel_channel.py
 tests/tools/test_code_kernel_remote.py
 tests/tools/test_completed_process_results.py
 tests/tools/test_computer_use_approval_isolation.py

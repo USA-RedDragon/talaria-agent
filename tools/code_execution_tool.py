@@ -5,9 +5,9 @@ The LLM writes a Python script that calls Hermes tools via RPC, collapsing
 multi-step tool chains into one inference turn; only the script's stdout returns
 to the LLM. Local backend: a persistent per-conversation session kernel
 (tools/code_kernel.py) over a Unix socket (loopback TCP on Windows). Remote
-backends: a remote session kernel (tools/code_kernel_remote.py) falling open to a
-per-call script ship, tool calls as request files polled via env.execute()
-(needs Python 3 on the backend). Siblings: tools/code_execution_env.py (env
+backends: a remote session kernel (tools/code_kernel_remote.py) over negotiated
+device streams or a file mailbox on run-to-completion backends. Only the latter
+falls back to a per-call script (needs Python 3 on the backend). Siblings: tools/code_execution_env.py (env
 scrubbing, interpreter/cwd), tools/code_execution_rpc.py (RPC servers).
 """
 
@@ -200,8 +200,9 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
 def generate_hermes_tools_module(enabled_tools: list[str],
                                  transport: str = "uds") -> str:
     """Source of the hermes_tools.py stub module for SANDBOX_ALLOWED_TOOLS ∩ *enabled_tools*.
-    ``transport``: ``"uds"`` (local socket client) or ``"file"`` (file RPC, remote backends)."""
-    header = _FILE_TRANSPORT_HEADER if transport == "file" else _UDS_TRANSPORT_HEADER
+    ``transport``: ``"uds"`` (local socket client) or ``"file"`` (remote mailbox) or ``"channel"`` (device)."""
+    header = {"file": _FILE_TRANSPORT_HEADER, "uds": _UDS_TRANSPORT_HEADER,
+              "channel": "import json, shlex, time\n" + _COMMON_HELPERS}[transport]
     return header + "\n".join(
         f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n"
         for name, (sig, doc, args_expr) in sorted(_TOOL_STUBS.items()) if name in set(enabled_tools)
@@ -685,33 +686,31 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = execute_environment(
-                env, "command -v python3 >/dev/null 2>&1 && echo OK", backend=env_type, cwd="", timeout=15,
-            )
-            py_out = str(py_check.get("output", "") if isinstance(py_check, dict) else py_check or "")
-            if "OK" not in py_out:
-                seen = py_out.strip()[:300] or "no output"
-                return _error_result(f"Python 3 is not available in the {env_type} terminal "
-                                     "environment. Install Python to use execute_code with remote backends. "
-                                     f"(Checked `command -v python3` in the environment's working directory; "
-                                     f"exit {py_check.get('returncode') if isinstance(py_check, dict) else '?'}, "
-                                     f"output: {seen})")
-            # Session-kernel path: one persistent kernel per owner on the
-            # run-to-completion transport. Spawn failure falls OPEN to the per-call
-            # path below so a degraded remote host never blocks execution.
+            binding = env.kernel_binding(timeout=timeout) if hasattr(type(env), "kernel_binding") else None
+            if binding is None:
+                py_check = execute_environment(
+                    env, "command -v python3 >/dev/null 2>&1 && echo OK", backend=env_type, cwd="", timeout=15,
+                )
+                py_out = str(py_check.get("output", "") if isinstance(py_check, dict) else py_check or "")
+                if "OK" not in py_out:
+                    seen = py_out.strip()[:300] or "no output"
+                    return _error_result(f"Python 3 is not available in the {env_type} terminal "
+                                         "environment. Install Python to use execute_code with remote backends. "
+                                         f"(Checked `command -v python3` in the environment's working directory; "
+                                         f"exit {py_check.get('returncode') if isinstance(py_check, dict) else '?'}, "
+                                         f"output: {seen})")
             try:
-                # --- Session-kernel path (hermes-agent#96873) ------------------- Same always-on model as
-                # local: one persistent kernel per owner, rebuilt on the run-to-completion transport (detached
-                # runner + file cell protocol).
                 from tools.code_kernel_remote import execute_in_remote_kernel
                 kernel_result = execute_in_remote_kernel(
                     code, env=env, env_type=env_type, task_env_id=effective_task_id,
                     sandbox_tools=frozenset(sandbox_tools), timeout=timeout,
                     max_tool_calls=max_tool_calls, reset=bool(reset),
-                    idle_exit=int(_cfg.get("kernel_idle_timeout", 1800)),
+                    idle_exit=int(_cfg.get("kernel_idle_timeout", 1800)), binding=binding,
                     session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
                 )
             except Exception:
+                if binding is not None:
+                    raise
                 logger.warning("remote session-kernel path failed; falling back to per-call", exc_info=True)
                 kernel_result = None
             if kernel_result is not None:

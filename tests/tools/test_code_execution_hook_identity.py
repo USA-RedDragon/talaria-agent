@@ -98,7 +98,7 @@ def test_both_remote_routes_hand_the_outer_identity_to_the_rpc_dispatch(route, m
         if route == "per_call":
             stack.enter_context(patch("tools.code_kernel_remote.execute_in_remote_kernel", return_value=None))
         result = json.loads(handle_function_call(
-            "execute_code", {"code": "print(1)"}, task_id="task-A", session_id="sess-A", turn_id="turn-A",
+            "execute_code", {"code": "import sys; print(sys.version)"}, task_id="task-A", session_id="sess-A", turn_id="turn-A",
             conversation_id="conv-A", enabled_tools=["execute_code", "read_file"]))
 
     assert result["status"] == "success", result

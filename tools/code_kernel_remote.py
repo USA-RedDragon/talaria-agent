@@ -1,6 +1,8 @@
-"""Session-persistent kernels for REMOTE terminal backends (docker/ssh/modal).
+"""Session-persistent kernels for remote terminal backends.
 
-Remote backends offer one primitive — ``env.execute(cmd)``, run-to-completion
+A device with kernel_input carries both cells and tool calls over a single
+bound exec stream. An ambiguous delivery ends that kernel without replay.
+Other backends offer one primitive — ``env.execute(cmd)``, run-to-completion
 — so the three things the local kernel gets from owning a child are rebuilt:
 a detached runner (``nohup ... &``, PID recorded, ``kill -0`` probed per cell);
 a file-based CELL protocol in the kernel dir (``cell_req_NNNNNN.json`` /
@@ -13,7 +15,7 @@ never a hung poll (every wait is bounded by the cell timeout).
 Same invariants as local: owner = approval session key with the ``::child::``
 qualifier (one resolver in tools.code_kernel), same generated tool stubs, same
 output post-processing in the caller. ``reset=true`` kills and respawns. Spawn
-failure fails OPEN to the per-call path with a note.
+failure on mailbox backends falls back to the per-call path.
 """
 from __future__ import annotations
 
@@ -129,6 +131,9 @@ class RemoteKernel:
     # eviction kill, session-boundary shutdown) may run on another agent's thread or none at all,
     # and its commands reach the sandbox only under the scope that owns it.
     owner_scope: Any = None
+    channel: Any = None
+    binding: Any = None
+    cell_lock: Any = field(default_factory=threading.Lock)
 
     def sh(self, cmd: str, timeout: int = 15) -> str:
         with self._owning_scope():
@@ -163,6 +168,10 @@ class RemoteKernel:
 
     def kill(self) -> None:
         """Best-effort kill of the runner and its subprocesses, then rm -rf."""
+        if self.binding is not None:
+            if self.channel is not None:
+                self.channel.close()
+            return
         q_pid = shlex.quote(self.pid)
         for cmd, failure in (
             # Kill the runner's children if the shell gave it a group, then the PID itself.
@@ -364,7 +373,7 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
 
 def execute_in_remote_kernel(
     code: str, *, env, env_type: str, task_env_id: str, sandbox_tools: frozenset,
-    timeout: int, max_tool_calls: int, reset: bool, idle_exit: int = 1800,
+    timeout: int, max_tool_calls: int, reset: bool, idle_exit: int = 1800, binding=None,
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
 ) -> Optional[dict[str, Any]]:
     """Run one cell in the owner's remote kernel. Returns the raw cell result dict (caller
@@ -372,6 +381,11 @@ def execute_in_remote_kernel(
     per-call). ``state_lost``/``state_reset``/``reused`` ride in the ``kernel`` sub-dict."""
     from tools.code_kernel import _resolve_owner
     owner = _resolve_owner(task_env_id)
+    if binding is not None:
+        return _execute_channel(code, owner=owner, env=env, env_type=env_type, binding=binding,
+                                task_env_id=task_env_id, sandbox_tools=sandbox_tools, timeout=timeout,
+                                max_tool_calls=max_tool_calls, reset=reset, idle_exit=idle_exit,
+                                session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
     kernel, reused, state_reset, state_lost = _acquire_remote_kernel(
         env, env_type, owner, task_env_id, sandbox_tools, reset=reset, idle_exit=idle_exit)
     if kernel is None:
@@ -399,7 +413,6 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
                        reused: bool, state_reset: bool, state_lost: bool,
                        session_id: str | None = None, turn_id: str | None = None,
                        conversation_id: str | None = None) -> dict[str, Any]:
-    from tools.code_execution_rpc import tool_errors_since
     from tools.code_execution_tool import _rpc_poll_loop
     from tools.thread_context import propagate_context_to_thread
     # Clean stale tool-RPC requests from a previous cell before arming this cell's poll loop, so
@@ -432,12 +445,74 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     finally:
         stop_event.set()
         rpc_thread.join(timeout=5)
+    return _cell_result(kernel, key, cell_status, cell_payload, tool_call_counter, tool_call_log,
+                        reused, state_reset, state_lost)
+
+
+def _execute_channel(code, *, owner, env, env_type, binding, task_env_id, sandbox_tools,
+                     reset, idle_exit, **options):
+    from agent.delegation_context import is_delegated_child_context
+    from tools.code_kernel_channel import open_channel, run_channel_cell
+
+    key = (*_kernel_key(owner, env_type, task_env_id, sandbox_tools), binding)
+    with _REGISTRY.lock:
+        doomed = _reap_unlocked(idle_exit)
+        kernel = _REMOTE_KERNELS.get(key)
+        if kernel is None:
+            kernel = RemoteKernel(env, env_type, "", "", "", owner, binding=binding,
+                                  pinned=is_delegated_child_context())
+            _REMOTE_KERNELS[key] = kernel
+        kernel.attached += 1
+        doomed.extend(_evict_over_cap_unlocked(keep=key))
+    try:
+        for old in doomed:
+            old.kill()
+        with kernel.cell_lock:
+            with _REGISTRY.lock:
+                if _REMOTE_KERNELS.get(key) is not kernel:
+                    raise RuntimeError("device kernel was closed")
+            existed = kernel.channel is not None
+            lost = existed and not reset and kernel.channel.poll() is not None
+            reused = existed and not reset and not lost
+            counter, log = [0], []
+            if not reused:
+                kernel.kill()
+                kernel.env = env
+                kernel.rpc_token = secrets.token_urlsafe(32)
+                kernel.execution_count = 0
+                kernel.channel = open_channel(env, binding)
+                with _REGISTRY.lock:
+                    if _REMOTE_KERNELS.get(key) is not kernel:
+                        raise RuntimeError("device kernel was closed during startup")
+            status, payload = run_channel_cell(
+                kernel, code, idle_exit=idle_exit, task_env_id=task_env_id, sandbox_tools=sandbox_tools,
+                counter=counter, log=log, **options,
+            )
+            return _cell_result(kernel, key, status, payload, counter, log, reused, existed and reset, lost)
+    except BaseException:
+        _REGISTRY.discard(key, kernel)
+        raise
+    finally:
+        with _REGISTRY.lock:
+            kernel.attached -= 1
+            kernel.last_used = time.monotonic()
+
+
+def _cell_result(kernel, key, cell_status, cell_payload, tool_call_counter, tool_call_log,
+                 reused, state_reset, state_lost):
+    from tools.code_execution_rpc import tool_errors_since
     kernel_info: dict[str, Any] = {"reused": reused, "remote": True}
     result: dict[str, Any] = {
         "status": "error", "stdout": cell_payload.get("stdout", ""), "stderr": cell_payload.get("stderr", ""),
         "traceback": cell_payload.get("traceback", ""), "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
         "tool_errors": tool_errors_since(tool_call_log),
     }
+    if cell_status == "interrupted":
+        from tools.code_execution_tool import _format_interrupted_output
+        _REGISTRY.discard(key, kernel)
+        result.update(status="interrupted", stdout=_format_interrupted_output(result["stdout"]))
+        kernel_info.update(ended=True, state_lost=True, note="Remote kernel interrupted; state lost.")
+        return result
     if cell_status in ("timeout", "protocol-error", "no-result"):
         # No safe way to interrupt one cell in place (same contract as local): kill, report, respawn.
         _REGISTRY.discard(key, kernel)
