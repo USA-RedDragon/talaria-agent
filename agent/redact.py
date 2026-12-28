@@ -1349,6 +1349,19 @@ def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
     return f'{m.group(1)}: {m.group(2)}"{mask(m.group(4))}{m.group(2)}"'
 
 
+def _assignment_possible(text: str) -> bool:
+    """Necessary substrings for the ENV, config, cookie, JSON, repr and YAML keys below."""
+    equals = "=" in text
+    if not equals and ":" not in text:
+        return False
+    if not text.isascii() and ("İ" in text or "ı" in text or "ſ" in text or "K" in text):
+        return True
+    folded = str.lower(text)
+    if any(word in folded for word in ("key", "token", "secret", "pw", "credential", "auth", "cookie", "bearer")):
+        return True
+    return "pass" in folded and (equals or "passw" in folded or "sshpass" in folded)
+
+
 def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     """ENV / config / JSON / YAML assignment passes (skipped for code files). Passes
     that would match ``token=``/``key=`` URL params skip ``://`` text (web-URL query
@@ -1358,6 +1371,8 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     ``file_read=True`` already uses for prefix-matched credentials. Without it an agent
     that read a secret-bearing file would hold a head/tail mask shaped like a real but
     truncated key and could write it back as a dead credential (#35519)."""
+    if not _assignment_possible(text):
+        return text
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
     if "=" in text:
         text = redact_cookie_assignments(text, mask)
