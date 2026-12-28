@@ -737,13 +737,17 @@ def _compression_tip_on(holder: StoreHolder, conn, session_id: str) -> str:
 
 
 def _is_compression_child_row(holder: StoreHolder, child: dict[str, Any]) -> bool:
+    return _compression_parent(holder, child) is not None
+
+
+def _compression_parent(holder: StoreHolder, child: dict[str, Any]) -> Optional[dict[str, Any]]:
     from persistence.sqlite.conversation._store.sessions import get_session
     parent_id = child.get("parent_session_id")
     # A reset fork of a compression-ended parent is its own conversation, not the continuation (#114271).
     if not parent_id or _is_explicit_fork_child_row(holder, child, include_reset=True):
-        return False
+        return None
     parent = get_session(holder, parent_id, compact=True)
-    return bool(parent and parent.get("end_reason") == "compression")
+    return parent if parent and parent.get("end_reason") == "compression" else None
 
 
 def get_compression_lineage(holder: StoreHolder, session_id: str) -> list[str]:

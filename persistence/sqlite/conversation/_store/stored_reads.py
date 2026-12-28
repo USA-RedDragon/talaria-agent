@@ -39,17 +39,20 @@ from persistence.sqlite.conversation._store.sql_common import (
 # key, then the copies of their uids (including archived, removed and legacy NULL-active rows) on
 # idx_messages_uid_copies when present, otherwise one scan of the selected segments. Each copy
 # is paired with the shown rows after it in Python.
-_HANDOFF_ROW_SQL = (" g.role IN ('user', 'assistant') AND (g._compressed_summary = 1"
-                    " OR instr(g.content, '[CONTEXT COMPACTION') > 0 OR instr(g.content, '[CONTEXT SUMMARY]') > 0)")
+_HANDOFF_ROLE = "g.role IN ('user', 'assistant')"
+_HANDOFF_BODY = ("(g._compressed_summary = 1"
+                 " OR instr(g.content, '[CONTEXT COMPACTION') > 0 OR instr(g.content, '[CONTEXT SUMMARY]') > 0)")
+_HANDOFF_ROW_SQL = f" {_HANDOFF_ROLE} AND {_HANDOFF_BODY}"
 _SHOWN_ROWS_SQL = (
-    "SELECT json_group_array(json_array(g.id, g.message_uid, g.session_id IN (SELECT value FROM json_each(:segments))"
-    " AND" + _HANDOFF_ROW_SQL + ")) FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
+    "SELECT json_group_array(json_array(g.id, g.message_uid, CASE WHEN g.session_id IN (SELECT value FROM json_each(:segments))"
+    f" AND {_HANDOFF_ROLE} THEN {_HANDOFF_BODY} ELSE 0 END)) FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
 # The full rows of the shown rows that can hold a handoff themselves; every other shown row is read for its
 # id, uid and flag only, so an ordinary page never loads its bodies (images, tool results) a second time.
 _HOLDER_ROWS_SQL = "SELECT g.* FROM messages g WHERE g.id IN (SELECT value FROM json_each(:ids))"
 _HANDOFF_COPIES_SQL = (
     "SELECT g.* FROM messages g WHERE g.session_id IN (SELECT value FROM json_each(:segments))"
-    " AND g.message_uid IN (SELECT value FROM json_each(:uids)) AND g.id < :below AND" + _HANDOFF_ROW_SQL)
+    " AND g.message_uid IN (SELECT value FROM json_each(:uids)) AND g.id < :below"
+    " AND g.id NOT IN (SELECT value FROM json_each(:shown)) AND" + _HANDOFF_ROW_SQL)
 
 # The handoff rows (as ``transcript_handoff_rows`` finds them) that a shown row of :sid before slot :before holds:
 # a copy qualifies up to the last shown id of its uid. Partition only the matching rows, isolating each
@@ -194,19 +197,18 @@ def transcript_handoff_rows(holder: StoreHolder, shown_ids: list[int], segment_i
     message that can (``_HANDOFF_ROW_SQL``), decoded as ``_row_to_message_dict`` does."""
     if not shown_ids:
         return {}
-    segments = json.dumps(list(segment_ids))
+    params = {"segments": json.dumps(list(segment_ids)), "shown": json.dumps(sorted(set(shown_ids)))}
     with holder._read_ctx() as conn:
-        shown = json.loads(conn.execute(_SHOWN_ROWS_SQL, {
-            "segments": segments, "shown": json.dumps(sorted(set(shown_ids)))}).fetchone()[0])
+        shown = json.loads(conn.execute(_SHOWN_ROWS_SQL, params).fetchone()[0])
         uids = {uid for _, uid, _ in shown if uid}
         copies = conn.execute(_HANDOFF_COPIES_SQL, {
-            "segments": segments, "uids": json.dumps(sorted(uids)),
+            **params, "uids": json.dumps(sorted(uids)),
             "below": max(row_id for row_id, _, _ in shown)}).fetchall() if uids else []
         holder_ids = sorted(row_id for row_id, _, holds in shown if holds)
         holders = {int(row["id"]): row for row in conn.execute(
             _HOLDER_ROWS_SQL, {"ids": json.dumps(holder_ids)}).fetchall()} if holder_ids else {}
     by_uid: dict[str, list[Any]] = {}
-    for row in sorted(copies, key=lambda row: row["id"]):
+    for row in sorted([*copies, *holders.values()], key=lambda row: row["id"]):
         by_uid.setdefault(row["message_uid"], []).append(row)
     found: dict[int, list[dict[str, Any]]] = {}
     for row_id, uid, holds in sorted(shown):

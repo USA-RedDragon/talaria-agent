@@ -199,3 +199,32 @@ def test_an_ordinary_shown_row_is_read_for_its_id_uid_and_flag_only(tmp_path):
         assert all(f"json_each('{json.dumps([carrier])}')" in sql for sql in by_id if 'g.*' in sql), by_id
     finally:
         store.close()
+
+
+def test_handoff_probe_skips_tool_bodies_and_scans_each_shown_answer_once(tmp_path):
+    store = _open(tmp_path)
+    holder = raw_holder(store)
+    try:
+        seed_session(store, 's', 'cli')
+        tool = _append(store, 's', 'tool', 'tool payload' * 20000)
+        answer = _append(store, 's', 'assistant', 'ordinary answer')
+        carrier = _append(store, 's', 'assistant', SUMMARY_PREFIX + ' old')
+        copy = _append(store, 's', 'assistant', 'unwrapped')
+        holder._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET message_uid = 'shared' WHERE id IN (?, ?)", (carrier, copy)))
+        scanned = []
+
+        def instr(text, marker):
+            scanned.append((len(text), marker))
+            return text.find(marker) + 1
+
+        with store.messages.read_snapshot():
+            conn = holder._pinned_read_conn()
+            conn.create_function('instr', 2, instr)
+            found = transcript_handoff_rows(holder, [tool, answer, carrier, copy], ['s'])
+        assert {key: [m['id'] for m in messages] for key, messages in found.items()} == {
+            carrier: [carrier], copy: [carrier]}
+        assert all(size < 200000 for size, _ in scanned), scanned
+        assert len(scanned) == len(set(scanned)), scanned
+    finally:
+        store.close()

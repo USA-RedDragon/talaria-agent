@@ -510,10 +510,11 @@ def binding_marks(holder, session_id, lineage_of=None):
     from ..conversation._store.local import POLICY_PREFIX, local_lineage_owner
     from ..conversation._store.local_migration import LEGACY_PREFIX
     with holder._read_ctx() as conn:
-        policy = conn.execute('SELECT 1 FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
-        legacy = conn.execute('SELECT 1 FROM state_meta WHERE key=?', (LEGACY_PREFIX + session_id,)).fetchone()
+        policy, legacy = conn.execute(
+            'SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?), EXISTS(SELECT 1 FROM state_meta WHERE key=?)',
+            (POLICY_PREFIX + session_id, LEGACY_PREFIX + session_id)).fetchone()
         owner = local_lineage_owner(conn, lineage_of) if lineage_of and (policy or legacy) else None
-    return policy is not None, legacy is not None, owner
+    return bool(policy), bool(legacy), owner
 
 
 def lineage_owner(holder, session_id):

@@ -1840,22 +1840,18 @@ def _resume_lineage_ids(holder: StoreHolder, session_id: str) -> list[str]:
     The raw parent walker ``_session_lineage_root_to_tip`` is intentionally NOT used here: it crosses
     fork/reset boundaries and misclassifies API forks (parent ended ``branched``, no marker) as
     compression lineages. Shared with the resume guard so it counts exactly what a resume loads."""
-    from persistence.sqlite.conversation._store.compression import _is_compression_child_row
+    from persistence.sqlite.conversation._store.compression import _compression_parent
     from persistence.sqlite.conversation._store.sessions import get_session
     if not session_id:
         return [session_id]
     session = get_session(holder, session_id, compact=True)
     if not session or _is_explicit_fork_child_row(holder, session):
         return [session_id]
-    # _is_compression_child_row is the per-hop gate: the child must not be an explicit
-    # branch/delegate/tool child AND its parent must have ended 'compression'.
     chain = [session_id]
     current = session
     seen = {session_id}
     while len(chain) < 100:  # defensive bound, same as _session_lineage_root_to_tip
-        if not _is_compression_child_row(holder, current):
-            break
-        parent = get_session(holder, current["parent_session_id"], compact=True)
+        parent = _compression_parent(holder, current)
         if not parent or parent["id"] in seen:
             break
         seen.add(parent["id"])
