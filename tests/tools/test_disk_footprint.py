@@ -213,3 +213,29 @@ def test_a_chat_with_no_recorded_paths_never_touches_the_backend(home, monkeypat
     monkeypatch.setattr(cp, "agent_run", lambda _a: touched.append(1))
     assert df.step_note(Agent("empty")) is None
     assert touched == []
+
+def test_steps_read_first_mount_sample_per_lane_without_rescanning_paths(home, monkeypatch):
+    settings(monkeypatch, min_free_bytes=10)
+    parent = Agent("root")
+    child = Agent("root", "child")
+    paths = [str(home / str(i)) for i in range(3)]
+    cp.record(parent, [{"path": paths[0]}], "write_file")
+    cp.record(child, [{"path": p} for p in paths[1:]], "write_file")
+    reads = []
+
+    class Samples(dict):
+        def get(self, path, default=None):
+            reads.append(path)
+            return super().get(path, default)
+
+    samples = Samples(zip(paths, [("/a", 20, 100), ("/a", 2, 100), ("/b", 3, 100)]))
+    df._CACHE["root"] = {"sizes": {}, "gone": set(), "fs": samples}
+    note = df.step_note(parent, kick=False)
+    assert "/b has 3 B" in note and "/a" not in note
+    reads.clear()
+    note = df.step_note(child, kick=False)
+    assert note.index("/a has 2 B") < note.index("/b has 3 B")
+    assert df.step_note(parent, kick=False) is None
+    assert not reads
+    df._CACHE["root"] = {**df._CACHE["root"], "fs": {paths[0]: ("/a", 1, 100)}}
+    assert "/a has 1 B" in df.step_note(parent, kick=False)

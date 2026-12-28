@@ -312,6 +312,7 @@ class _Lanes:
     members: dict
     sums: dict
     coverage: cp._Coverage
+    mounts: dict
 
     def lane(self, me: str) -> list[dict]:
         return [self.entries[i] for i in self.members.get(me, ())]
@@ -337,7 +338,23 @@ def _build(data: dict, cache: Optional[dict], at: float, hit: Optional[_Lanes]) 
             chain = chains[creator] = cp._chain(data, entry, chat)
         for owner in chain:
             members.setdefault(owner, []).append(i)
-    return _Lanes(data, cache, at, entries, members, _totals(entries, members, cache), coverage)
+    return _Lanes(data, cache, at, entries, members, _totals(entries, members, cache), coverage,
+                  _mounts(entries, members, cache))
+
+
+def _mounts(entries: tuple, members: dict, cache: Optional[dict]) -> dict:
+    fs = (cache or {}).get("fs")
+    if not fs:
+        return {}
+    samples = [fs.get(entry["path"]) for entry in entries]
+    mounts = {}
+    for owner, indices in members.items():
+        first = {}
+        for i in indices:
+            if sample := samples[i]:
+                first.setdefault(sample[0], sample)
+        mounts[owner] = tuple(first.values())
+    return mounts
 
 
 def _totals(entries: tuple, members: dict, cache: Optional[dict]) -> dict:
@@ -353,7 +370,8 @@ def _update_lanes(data: dict, cache: Optional[dict], at: float, hit: Optional[_L
     old, new = hit.cache or {}, cache or {}
     if any(old.get(k) != new.get(k) for k in ("sizes", "gone")):
         sums = _totals(hit.entries, hit.members, cache)
-    return _Lanes(data, cache, at, hit.entries, hit.members, sums, hit.coverage)
+    mounts = hit.mounts if old.get("fs") is new.get("fs") else _mounts(hit.entries, hit.members, cache)
+    return _Lanes(data, cache, at, hit.entries, hit.members, sums, hit.coverage, mounts)
 
 
 def _due(hit: Optional[_Lanes], data: dict, cache: Optional[dict], now: float) -> bool:
@@ -490,7 +508,6 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             before = json.dumps(state, sort_keys=True)
             warned = state.setdefault("warned", {})
             home = (cache or {}).get("home", "")
-            lane = lanes.lane(me)
             total = lanes.total(me)
             parts: list[str] = []
 
@@ -498,6 +515,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
             k = f"self:{me}"
             if idx > warned.get(k, 0):
                 parts.append(f"Your files now total {fmt(total)}")
+                lane = lanes.lane(me)
                 big = _regen_lines(lane, cache, home)
                 if not big:
                     top = sorted(lane, key=lambda e: -_size(e, cache))[:3]
@@ -518,12 +536,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
                 warned[ck] = cidx
 
             fs_parts = []
-            seen_mounts = set()
-            for e in lane:
-                hit = (cache or {}).get("fs", {}).get(e["path"])
-                if not hit or hit[0] in seen_mounts:
-                    continue
-                seen_mounts.add(hit[0])
+            for hit in lanes.mounts.get(me, ()):
                 fk = f"fs:{me}:{hit[0]}"
                 if _low(hit, s):
                     if not warned.get(fk):
