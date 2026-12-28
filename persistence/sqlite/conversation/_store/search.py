@@ -202,6 +202,9 @@ def _search_filter_clauses(
     sessions, both inside the query so LIMIT cannot be filled by out-of-scope hits. ``compacted_in_session``
     keeps only that session's rows that left its live transcript: compaction-archived rows plus
     superseded originals (``SUPERSEDED_ORIGINAL_SQL``)."""
+    if role_filter:
+        where.append(f"m.role IN ({','.join('?' for _ in role_filter)})")
+        params.extend(role_filter)
     if compacted_in_session is not None:
         eligible = f"m.compacted = 1 OR {SUPERSEDED_ORIGINAL_SQL}"
         if include_live_steers:
@@ -220,9 +223,6 @@ def _search_filter_clauses(
     if exclude_sources is not None:
         where.append(f"s.source NOT IN ({','.join('?' for _ in exclude_sources)})")
         params.extend(exclude_sources)
-    if role_filter:
-        where.append(f"m.role IN ({','.join('?' for _ in role_filter)})")
-        params.extend(role_filter)
     if after_ts is not None:
         where.append("s.started_at >= ?")
         params.append(int(after_ts))
@@ -626,15 +626,17 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
 
 def _search_messages_like_fallback(
     holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
-    """Search canonical messages while derived FTS state is stale."""
-    predicate, params, snippet_term = _compile_like_boolean_query(query)
+    """Search full canonical text after role and visibility filters reject ineligible rows."""
+    predicate, like_params, snippet_term = _compile_like_boolean_query(query)
     if not predicate or snippet_term is None:
         return []
-    where = [f"({predicate})"]
+    where: list[str] = []
+    params: list = []
     _search_filter_clauses(where, params, **filters)
+    where.append(f"({predicate})")
     order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
-    return _like_rows(holder, where, [snippet_term, *params, limit, offset],
-                           order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")
+    return _like_rows(holder, where, [snippet_term, *params, *like_params, limit, offset],
+                       order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")
 
 
 def _refresh_fts_stale_state(holder: StoreHolder) -> None:
