@@ -1,6 +1,7 @@
 """Fold ordinary Responses deltas without looking ahead into a blocking read."""
 
 import json
+import re
 import ssl
 import threading
 import time
@@ -18,39 +19,90 @@ _KINDS = {
 }
 
 
+_DATA_PREFIX = re.compile(rb"(?:event: *+response\.[^\n\x80-\xff]*+\n)?data:[ \t\r]*+")
+_JSON = json.JSONDecoder()
+
+
 def _delta(frame):
-    if frame.startswith(b"event:"):
-        name, _, frame = frame.partition(b"\n")
-        if (
-            not name.removeprefix(b"event:").lstrip(b" ").startswith(b"response.")
-            or not name.isascii()
-        ):
-            return None
-    if not frame.startswith(b"data:") or b"\n" in frame:
+    if (prefix := _DATA_PREFIX.match(frame)) is None:
+        return None
+    start = prefix.end()
+    if not frame.startswith(b"{", start) or frame.find(b"\n", start) != -1:
         return None
     try:
-        data = json.loads(frame[5:].decode("utf-8"))
+        text = frame.decode("utf-8")
+        data, end = _JSON.raw_decode(text, start)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or data.get("error"):
+    if (end != len(text) and text[end:].strip(" \t\r")) or data.get("error"):
         return None
     kind = data.get("type")
-    if not isinstance(kind, str) or kind not in _KINDS:
+    if type(kind) is not str or kind not in _KINDS:
         return None
-    if not isinstance(data.get("delta"), str) or not data["delta"]:
+    delta = data.get("delta")
+    if type(delta) is not str or not delta:
         return None
     if (
-        not isinstance(data.get("item_id"), str)
+        type(data.get("item_id")) is not str
         or type(data.get("output_index")) is not int
-    ):
-        return None
-    if any(
-        type(data[key]) is not int
-        for key in ("summary_index", "content_index")
-        if key in data
+        or type(data.get("summary_index", 0)) is not int
+        or type(data.get("content_index", 0)) is not int
     ):
         return None
     return data
+
+
+_DELTA_FIELD = re.compile(r'"delta"\s*:\s*"')
+_SEQUENCE_FIELD = re.compile(r'"sequence_number"\s*:\s*(0|[1-9][0-9]*)')
+_UINT = re.compile(r"0|[1-9][0-9]{0,18}")
+
+
+def _layout(frame):
+    """Freeze the exact envelope of a validated record with two unambiguous scalar slots."""
+    text = frame.decode("utf-8")
+    start = _DATA_PREFIX.match(frame).end()
+    if (
+        "\\" in text
+        or text.count("{", start) != 1
+        or text.count('"delta"', start) != 1
+        or text.count('"sequence_number"', start) != 1
+    ):
+        return None
+    delta = _DELTA_FIELD.search(text, start)
+    seq = _SEQUENCE_FIELD.search(text, start)
+    if not delta or not seq:
+        return None
+    left, right = delta.end(), text.index('"', delta.end()) + 1
+    if left < seq.start(1):
+        return text[:left], text[right : seq.start(1)], text[seq.end() :], False
+    return text[: seq.start(1)], text[seq.end() : left], text[right:], True
+
+
+def _continuation(frame, layout):
+    prefix, middle, suffix, sequence_first = layout
+    try:
+        text = frame.decode("utf-8")
+        if not text.startswith(prefix):
+            return None
+        at = len(prefix)
+        if sequence_first:
+            seq = _UINT.match(text, at)
+            if not seq or not text.startswith(middle, seq.end()):
+                return None
+            at = seq.end() + len(middle)
+        delta, at = json.decoder.scanstring(text, at)
+        if not sequence_first:
+            if not text.startswith(middle, at):
+                return None
+            seq = _UINT.match(text, at + len(middle))
+            if not seq:
+                return None
+            at = seq.end()
+        if text[at:] == suffix:
+            return delta
+    except ValueError:
+        pass
+    return None
 
 
 class CodexSyncStream(SyncStream):
@@ -178,6 +230,7 @@ class DeltaBatch:
         self.pending = None
         self.key = None
         self.parts = []
+        self.layout = None
 
     def pause(self):
         from agent.interrupt_control import interrupt_wakeup
@@ -200,7 +253,7 @@ class DeltaBatch:
         self.parts.clear()
         return self.consume(event, buffered=True)
 
-    def add(self, event):
+    def add(self, event, frame=None):
         if self.interrupted is not None and self.interrupted():
             self.flush()
             return True
@@ -219,9 +272,12 @@ class DeltaBatch:
                 return True
         if key != self.key:
             self.key = key
+            self.layout = None
             return self.consume(event)
         if self.pending is None:
             self.pending, self.deadline = event, now + 0.075
+            if self.layout is None and frame is not None:
+                self.layout = _layout(frame)
         self.parts.append(event["delta"])
         return False
 
@@ -258,9 +314,25 @@ class DeltaBatch:
             frames = chunk.split(b"\n\n")
             tail = frames.pop()
             for i, frame in enumerate(frames):
+                if (
+                    self.pending is not None
+                    and self.layout
+                    and self.consume is not None
+                ):
+                    part = _continuation(frame, self.layout)
+                    if (
+                        part
+                        and len(self.parts) < 128
+                        and time.monotonic() < self.deadline
+                    ):
+                        if self.interrupted is not None and self.interrupted():
+                            self.flush()
+                            return
+                        self.parts.append(part)
+                        continue
                 event = _delta(frame) if self.consume is not None else None
                 if event is not None:
-                    if self.add(event):
+                    if self.add(event, frame):
                         return
                     continue
                 if self.flush():

@@ -68,6 +68,7 @@ tests/agent/test_codex_runtime_prompt_handoff.py
 tests/agent/test_codex_sdk_transform_bypass.py
 tests/agent/test_codex_stream_cpu.py
 tests/agent/test_codex_stream_batch.py
+tests/agent/test_codex_stream_parser.py
 tests/agent/test_codex_round_cpu.py
 tests/agent/test_codex_usage_attribution.py
 tests/agent/test_command_token_source.py
