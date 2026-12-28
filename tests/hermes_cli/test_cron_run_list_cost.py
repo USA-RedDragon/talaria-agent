@@ -91,6 +91,71 @@ def history(tmp_path, monkeypatch):
     return owner, job
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file revision stamps')
+def test_history_reuses_only_unchanged_readable_output_previews(history, monkeypatch):
+    from pathlib import Path
+
+    owner, job = history
+    output = owner / 'cron' / 'output' / job
+    output.mkdir(parents=True, exist_ok=True)
+    first = output / '2030-01-02_00-00-00.md'
+    second = output / '2030-01-01_00-00-00.md'
+    first.write_bytes(b'\xef\xbb\xbfhello\tworld\xff')
+    second.write_text('x' * 50000, encoding='utf-8')
+    reads = []
+    denied = set()
+    original = Path.open
+
+    mutate = set()
+
+    def observe(path, *args, **kwargs):
+        if path in denied:
+            raise PermissionError
+        stream = original(path, *args, **kwargs)
+        if path in (first, second) and 'r' in stream.mode:
+            read = stream.read
+
+            def record(*args):
+                reads.append(path)
+                value = read(*args)
+                if path in mutate:
+                    mutate.remove(path)
+                    path.write_text('changed during read!', encoding='utf-8')
+                return value
+
+            stream.read = record
+        return stream
+
+    def poll():
+        return _list_cron_job_runs_sync(job, limit=2)['runs']
+
+    monkeypatch.setattr(Path, 'open', observe)
+    expected = poll()
+    assert [row['preview'] for row in expected] == ['hello world�', 'x' * 179 + '…']
+    assert reads == [first, second]
+    reads.clear()
+    assert poll() == expected
+    assert not reads
+    stamp = first.stat()
+    replacement = output / 'replacement'
+    replacement.write_bytes(b'\xef\xbb\xbffresh\tworld\xff')
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(first)
+    updated = poll()
+    assert updated[0]['preview'] == 'fresh world�'
+    assert updated[1] == expected[1]
+    assert reads == [first]
+    denied.add(first)
+    assert not poll()[0]['preview']
+    denied.clear()
+    assert poll() == updated
+    first.write_text('changed before read', encoding='utf-8')
+    mutate.add(first)
+    assert poll()[0]['preview'] == 'changed before read'
+    assert poll()[0]['preview'] == 'changed during read!'
+    assert reads == [first] * 3
+
+
 def test_repeated_run_list_bounds_sql_work_on_a_busy_history(history, monkeypatch):
     def poll():
         return _list_cron_job_runs_sync(history[1], 'reporting', 20)

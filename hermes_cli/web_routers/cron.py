@@ -8,7 +8,11 @@ late-binding seam so ``monkeypatch.setattr(web_server_cron, ...)`` keeps working
 import asyncio
 import functools
 import math
+import os
 import re
+import stat
+import threading
+from collections import OrderedDict
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -271,15 +275,46 @@ def _cron_output_run_timestamp(path: Path) -> Optional[float]:
     return naive.astimezone().timestamp()
 
 
-def _cron_output_run_preview(path: Path, max_chars: int = 180) -> str:
+_output_previews: OrderedDict[tuple, str] = OrderedDict()
+_output_previews_lock = threading.Lock()
+
+
+def _output_revision(stream) -> Optional[tuple]:
+    if os.name != 'posix':
+        return None
     try:
-        raw = path.read_text(encoding="utf-8-sig", errors="replace")
+        info = os.fstat(stream.fileno())
+    except OSError:
+        return None
+    if not info.st_ino or not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _cron_output_run_preview(path: Path, max_chars: int = 180) -> str:
+    """Reuse the bounded preview only after opening the owner's current output for reading."""
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as stream:
+            revision = _output_revision(stream) if max_chars == 180 else None
+            key = path, revision
+            if revision is not None:
+                with _output_previews_lock:
+                    if key in _output_previews:
+                        _output_previews.move_to_end(key)
+                        return _output_previews[key]
+            raw = stream.read()
+            stable = revision is not None and _output_revision(stream) == revision
     except OSError:
         return ""
     preview = re.sub(r"\s+", " ", raw).strip()
-    if len(preview) <= max_chars:
-        return preview
-    return preview[: max_chars - 1].rstrip() + "…"
+    if len(preview) > max_chars:
+        preview = preview[: max_chars - 1].rstrip() + "…"
+    if stable:
+        with _output_previews_lock:
+            _output_previews[key] = preview
+            if len(_output_previews) > 2048:
+                _output_previews.popitem(last=False)
+    return preview
 
 
 def _cron_job_last_run_timestamp(job: Optional[dict[str, Any]]) -> Optional[float]:
