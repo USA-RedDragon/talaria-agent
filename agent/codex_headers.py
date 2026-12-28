@@ -15,6 +15,7 @@ import os
 from typing import Any, Dict
 from urllib.parse import urlparse
 
+from agent import phase_cpu
 
 CODEX_AUX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
@@ -125,13 +126,14 @@ def codex_request_compression_hooks(base_url: str, *, async_mode: bool = False) 
         if (request.method != "POST" or not request.url.path.endswith("/responses")
                 or "content-encoding" in request.headers or request.extensions.get(_PLAIN_BODY_EXT)):
             return
-        raw = request.read()
-        body = zstd.compress(raw)
-        request.stream = httpx.ByteStream(body)
-        request._content = body
-        request.extensions[_RAW_BODY_EXT] = raw
-        request.headers["Content-Encoding"] = "zstd"
-        request.headers["Content-Length"] = str(len(body))
+        with phase_cpu.detail("body_compression"):
+            raw = request.read()
+            body = zstd.compress(raw)
+            request.stream = httpx.ByteStream(body)
+            request._content = body
+            request.extensions[_RAW_BODY_EXT] = raw
+            request.headers["Content-Encoding"] = "zstd"
+            request.headers["Content-Length"] = str(len(body))
 
     if not async_mode:
         return {"request": [compress]}

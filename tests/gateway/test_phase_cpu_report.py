@@ -270,3 +270,30 @@ def test_gateway_only_tunes_default_gc_threshold(monkeypatch, threshold):
     finally:
         gc.callbacks[:] = original
         gc.set_threshold(*defaults)
+
+
+def test_request_details_publish_atomically_with_exclusive_parent(tmp_path, reporting_owner):
+    from agent import phase_cpu
+    from gateway import phase_cpu_report as report
+
+    previous = phase_cpu.snapshot()
+    for parent in ("model.request_assembly", "provider.send.openai_codex", "provider.receive.openai_codex"):
+        before = phase_cpu.snapshot()
+        with pytest.raises(RuntimeError), phase(parent):
+            with phase_cpu.detail("usage" if "receive" in parent else "serialization"):
+                phase_cpu.cache_event("history.hit")
+                with phase("test.request.nested"):
+                    pass
+            assert parent not in report._window_delta(phase_cpu.snapshot(), before)
+            raise RuntimeError
+    report.write_window(tmp_path / "logs", previous, 300)
+    published = json.loads((tmp_path / "logs" / "phase-cpu.json").read_text())
+    assert published["request_cache"]["window"]["history.hit"] == 3
+    for period in ("window", "lifetime"):
+        for parent in ("model.request_assembly", "provider.send.openai_codex", "provider.receive.openai_codex"):
+            parts = published["request_details"][period]
+            rows = [row for label, row in parts.items() if label.startswith(parent + ".")]
+            assert len(rows) >= 2
+            assert not parts.keys() & published[period].keys()
+            for field in ("cpu_ns", "wall_ns"):
+                assert sum(row[field] for row in rows) == published[period][parent][field]

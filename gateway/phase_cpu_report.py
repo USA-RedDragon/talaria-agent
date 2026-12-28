@@ -4,7 +4,11 @@ The JSON holds the latest reporting window and cumulative process-lifetime count
 those counters start over on restart. The previous file remains until the new
 owner's first 300-second report. A released restart carrier still logs its windows
 but no longer publishes the shared file. The gc section measures pauses overlapping
-any interrupted phase; like dispatch and turn_other details it is not additive.
+any interrupted phase. Dispatch, turn_other and request_details break down existing
+parents; their CPU and wall times are not additive. Request counts are stage visits,
+not calls. request_cache holds outcome counts, including partial hits and bypasses.
+SDK serialization and compression belong to send. Receive excludes separately timed
+fanout, restart frame writes, post-response persistence and usage accounting.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent.phase_cpu import loop_checkpoint, snapshot
+from agent.phase_cpu import REQUEST_PHASES, loop_checkpoint, snapshot
 from gateway.runtime_ownership import process_ownership
 from hermes_constants import mkdir_under_hermes_home
 
@@ -50,8 +54,14 @@ def _split_details(rows):
     totals, dispatch = _split_dispatch(rows)
     turns = {name: row for name, row in totals.items() if name.startswith("turn.other.")}
     collections = {name: row for name, row in totals.items() if name.startswith("gc.")}
-    phases = {name: row for name, row in totals.items() if name not in turns and name not in collections}
-    return phases, dispatch, turns, collections
+    prefixes = tuple(name + "." for name in REQUEST_PHASES)
+    details = {name: row for name, row in totals.items() if name.startswith(prefixes)}
+    cache = {name.removeprefix("request_cache."): row["count"] for name, row in totals.items()
+             if name.startswith("request_cache.")}
+    phases = {name: row for name, row in totals.items()
+              if name not in turns and name not in collections and name not in details
+              and not name.startswith("request_cache.")}
+    return phases, dispatch, turns, collections, details, cache
 
 
 def _top_summary(window):
@@ -76,12 +86,12 @@ def _publish(logs_dir: Path, payload: dict) -> None:
 
 def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: float) -> dict[str, dict[str, int]]:
     current = snapshot()
-    window, dispatch, turns, collections = _split_details(_window_delta(current, previous))
+    window, dispatch, turns, collections, details, cache = _split_details(_window_delta(current, previous))
     logger.info("phase cpu (last %.0fs): %s", window_s, _top_summary(window))
     if dispatch:
         logger.info("dispatch cpu (last %.0fs): %s", window_s, _top_summary(dispatch))
     if process_ownership.owns(logs_dir.parent):
-        lifetime, all_dispatch, all_turns, all_collections = _split_details(current)
+        lifetime, all_dispatch, all_turns, all_collections, all_details, all_cache = _split_details(current)
         try:
             _publish(logs_dir, {
                 "generated_at": datetime.now(UTC).isoformat(),
@@ -91,6 +101,8 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
                 "dispatch": {"window": dispatch, "lifetime": all_dispatch},
                 "turn_other": {"window": turns, "lifetime": all_turns},
                 "gc": {"window": collections, "lifetime": all_collections},
+                "request_details": {"window": details, "lifetime": all_details},
+                "request_cache": {"window": cache, "lifetime": all_cache},
             })
         except OSError:
             logger.debug("phase cpu snapshot not written", exc_info=True)

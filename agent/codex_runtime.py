@@ -1115,20 +1115,21 @@ class _CodexResponseAssembler:
             self.commentary_text_deltas = []
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
-        self.saw_terminal = True
-        resp_obj = _event_field(event, "response")
-        if resp_obj is not None:
-            self.terminal_usage, self.terminal_response_id = _event_field(resp_obj, "usage"), _event_field(resp_obj, "id")
-            self.terminal_service_tier = _event_field(resp_obj, "service_tier")
-            rstatus = _event_field(resp_obj, "status")
-            if isinstance(rstatus, str):
-                self.terminal_status = rstatus
-            if event_type == "response.incomplete":
-                self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
-            elif event_type == "response.failed":
-                self.terminal_error = _event_field(resp_obj, "error")
-        self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
-        self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
+        with phase_cpu.detail("usage", parent=_RECEIVE_PHASE):
+            self.saw_terminal = True
+            resp_obj = _event_field(event, "response")
+            if resp_obj is not None:
+                self.terminal_usage, self.terminal_response_id = _event_field(resp_obj, "usage"), _event_field(resp_obj, "id")
+                self.terminal_service_tier = _event_field(resp_obj, "service_tier")
+                rstatus = _event_field(resp_obj, "status")
+                if isinstance(rstatus, str):
+                    self.terminal_status = rstatus
+                if event_type == "response.incomplete":
+                    self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
+                elif event_type == "response.failed":
+                    self.terminal_error = _event_field(resp_obj, "error")
+            self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
+            self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
         return True
 
     # Exact-type handlers first, then substring-matched ones in priority order. ``error`` frames
@@ -1202,6 +1203,7 @@ class _CodexResponseAssembler:
 def _consume_codex_event_stream(
     event_iter: Any, *, model: str, on_text_delta=None, on_reasoning_delta=None, on_commentary_message=None,
     on_first_delta=None, on_event=None, interrupt_check=None, on_commentary_delta=None, batch=None,
+    measure_dispatch=False,
 ) -> SimpleNamespace:
     """Consume a Codex Responses SSE stream into a Response-shaped ``SimpleNamespace`` (see
     :class:`_CodexResponseAssembler`; ``status`` is ``completed`` when the stream ended with content but no
@@ -1216,20 +1218,26 @@ def _consume_codex_event_stream(
     assembler = _CodexResponseAssembler(model=model, on_text_delta=on_text_delta, on_reasoning_delta=on_reasoning_delta,
                                         on_commentary_message=on_commentary_message, on_first_delta=on_first_delta,
                                         on_commentary_delta=on_commentary_delta)
+    stage = phase_cpu.stage if measure_dispatch else None
 
     def consume(event, *, buffered=False):
-        if on_event is not None:
-            try:
-                on_event(event)
-            except (TimeoutError, InterruptedError):
-                raise  # watchdog / cancellation control flow must propagate
-            except Exception:
-                logger.debug("Codex stream on_event hook raised", exc_info=True)
-        if interrupt_check is not None and interrupt_check():
-            if buffered:
-                assembler.feed(event)
-            return True
-        return assembler.feed(event)
+        previous = stage("delta_dispatch") if stage is not None else None
+        try:
+            if on_event is not None:
+                try:
+                    on_event(event)
+                except (TimeoutError, InterruptedError):
+                    raise  # watchdog / cancellation control flow must propagate
+                except Exception:
+                    logger.debug("Codex stream on_event hook raised", exc_info=True)
+            if interrupt_check is not None and interrupt_check():
+                if buffered:
+                    assembler.feed(event)
+                return True
+            return assembler.feed(event)
+        finally:
+            if previous is not None:
+                stage(previous)
 
     if batch is not None:
         batch.consume = consume
@@ -1240,7 +1248,8 @@ def _consume_codex_event_stream(
     finally:
         if batch is not None:
             batch.consume = None
-    return assembler.result()
+    with phase_cpu.detail("delta_dispatch") if measure_dispatch else nullcontext():
+        return assembler.result()
 
 
 def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -1601,6 +1610,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                         on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
                         batch=_batch_codex_stream(agent, event_stream, _interrupt_or_superseded),
+                        measure_dispatch=bulk_receive,
                     )
             except transport_errors as exc:
                 if attempt >= max_stream_retries:

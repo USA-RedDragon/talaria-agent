@@ -14,7 +14,7 @@ import logging
 import time
 from typing import Any
 
-from agent.phase_cpu import phase_function
+from agent.phase_cpu import phase_function, stage
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
 from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming, start_in_flight_prompt_cache_warming
 from hermes_cli.observability.shared_metrics_efficiency import observe_request_tools
@@ -132,6 +132,7 @@ def build_request_payload(
     # api_messages was built for the primary; a fallback (DeepSeek / Kimi / MiMo) may
     # require reasoning_content — re-apply the echo-back pad (idempotent) and re-render
     # the prompt-cache decoration for the current provider.
+    stage("cache_plan")
     agent._reapply_reasoning_echo_for_provider(api_messages)
     api_messages, _moa_prepared_request, tools_for_api = (
         _redecorate_prompt_cache_for_provider(
@@ -141,12 +142,14 @@ def build_request_payload(
     )
     # A model that rejected image content gets text only; history keeps the images.
     strip_images_for_rejecting_model(agent, api_messages)
+    stage("tool_schema")
     observe_request_tools(agent, tools_for_api)
     if agent.api_mode == "codex_responses":
         from agent.codex_responses_adapter import consume_converted_input
         scope = consume_converted_input()
     else:
         scope = nullcontext()
+    stage("kwargs")
     with scope:
         if tools_for_api == agent.tools:
             api_kwargs = agent._build_api_kwargs(api_messages)
@@ -154,10 +157,12 @@ def build_request_payload(
             api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
         # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
         # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
+        stage("sanitize_kwargs")
         sanitize_outbound_kwargs(agent, api_kwargs)
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
 
+            stage("preflight")
             api_kwargs = agent._get_transport().preflight_kwargs(
                 api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
@@ -166,6 +171,7 @@ def build_request_payload(
     # retry must bypass the cache.
     if agent._empty_content_retries > 0 and agent._is_openrouter_url():
         _set_extra_header(api_kwargs, "X-OpenRouter-Cache", "false")
+    stage("middleware")
     _apply_user_turn_request_headers(agent, api_kwargs)
     try:
         from hermes_cli.middleware import apply_llm_request_middleware
@@ -184,6 +190,7 @@ def build_request_payload(
         _original_api_kwargs = dict(api_kwargs)
         _llm_middleware_trace = []
     from agent.prompt_cache_clock import record_attempt_sent
+    stage("cache_clock")
     record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(
         "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
@@ -208,6 +215,7 @@ def build_api_request(
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
     # The request about to go out keeps its own prefix warm while its reply generates.
+    stage("middleware")
     start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
     _fire_pre_api_request_hook(

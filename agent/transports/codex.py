@@ -433,21 +433,30 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
 
 
 def _render_marker_tools(tools, marker):
+    from agent import phase_cpu
     from agent.codex_round import matches, snapshot
 
     if marker is not None:
         previous, rendered = marker.get("tools", (None, None))
         if previous is not None and matches(previous, tools):
+            phase_cpu.cache_event("marker_tools.hit")
             return rendered
+        phase_cpu.cache_event("marker_tools.miss")
+        if previous is not None:
+            phase_cpu.cache_event("marker_tools.invalidate_revision")
         marker.pop("tools", None)
         try:
             tools = snapshot(tools)
         except (TypeError, RecursionError):
+            phase_cpu.cache_event("marker_tools.skip_unsupported")
             marker = None
     ordered = sorted((t for t in tools if isinstance(t, dict)), key=lambda t: str(t.get("name") or t.get("type") or ""))
     rendered = json.dumps(ordered, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    if marker is not None and len(rendered) <= 256 * 1024:
-        marker["tools"] = tools, rendered
+    if marker is not None:
+        if len(rendered) <= 256 * 1024:
+            marker["tools"] = tools, rendered
+        else:
+            phase_cpu.cache_event("marker_tools.skip_size")
     return rendered
 
 
@@ -791,10 +800,12 @@ class ResponsesApiTransport(ProviderTransport):
         context_management = params.get("context_management")
         native_compaction_active = _native_compaction_active(context_management)
 
+        from agent.phase_cpu import detail
         reasoning_effort, reasoning_enabled = _resolve_reasoning(model, params)
-        response_tools, self._last_wire_aliases = _alias_wire_tools(
-            self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
-        )
+        with detail("tool_schema"):
+            response_tools, self._last_wire_aliases = _alias_wire_tools(
+                self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
+            )
 
         # Lazy: provider plugins import this transport during model_metadata init.
         from agent.model_metadata import strip_codex_context_variant_suffix as _strip_ctx_variant
@@ -826,8 +837,9 @@ class ResponsesApiTransport(ProviderTransport):
         # Content-addressed (instructions + tools) within a logical scope that survives
         # compression rotation; session_id itself stays untouched for transcript isolation.
         _cache_scope = _cache_scope_from_session_id(params.get("cache_scope_id") or session_id)
-        cache_key = _content_cache_key(instructions, response_tools, _cache_scope,
-                                       marker=params.get("prompt_marker")) or _cache_scope
+        with detail("prompt_marker"):
+            cache_key = _content_cache_key(instructions, response_tools, _cache_scope,
+                                           marker=params.get("prompt_marker")) or _cache_scope
         # xAI takes prompt_cache_key in extra_body (below); endpoints declaring
         # ``responses_prompt_cache_key=False`` opt out entirely.
         if endpoint.prompt_cache_key and not is_xai_responses and cache_key:

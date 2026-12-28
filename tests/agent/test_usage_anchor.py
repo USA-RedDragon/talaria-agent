@@ -49,11 +49,14 @@ def _msg(role, content):
 
 
 def test_large_tool_history_reuses_fingerprints_within_turn(monkeypatch):
-    from agent import usage_anchor
+    from agent import phase_cpu, usage_anchor
 
     rows = [_msg("tool", f"{i}: " + "status ▶ " * 2400) for i in range(80)]
     cache = {}
-    anchor = capture_usage_anchor(600000, 300, rows, round_cache=cache)
+    before = phase_cpu.snapshot()
+    assembly = "model.request_assembly"
+    with phase_cpu.phase(assembly):
+        anchor = capture_usage_anchor(600000, 300, rows, round_cache=cache)
     assert anchor == capture_usage_anchor(600000, 300, rows)
     original = usage_anchor.message_fingerprint
     visits = []
@@ -63,26 +66,38 @@ def test_large_tool_history_reuses_fingerprints_within_turn(monkeypatch):
         return original(row)
 
     monkeypatch.setattr(usage_anchor, "message_fingerprint", count)
-    assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
+    with phase_cpu.phase(assembly):
+        assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
     assert len(visits) == 1
     rows[-3]["content"] = rows[-3]["content"][:-1] + "!"
-    assert anchored_context_tokens(rows, anchor, round_cache=cache) is None
+    with phase_cpu.phase(assembly):
+        assert anchored_context_tokens(rows, anchor, round_cache=cache) is None
     assert capture_usage_anchor(600000, 300, rows, round_cache=cache) == capture_usage_anchor(600000, 300, rows)
+    after = phase_cpu.snapshot()
+    for reason, count in {"hit": 1, "miss": 2, "invalidate_revision": 1}.items():
+        name = f"request_cache.usage_digest.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
 
 
 def test_prefix_text_budget_falls_back_without_ignoring_mutations(monkeypatch):
     from sys import getsizeof
 
-    from agent import usage_anchor
+    from agent import phase_cpu, usage_anchor
 
     rows = [_msg("tool", str(i) * 10000) for i in range(4)]
     cache = {}
     anchor = capture_usage_anchor(600000, 300, rows, round_cache=cache)
     monkeypatch.setattr(usage_anchor, "_PREFIX_TEXT_BYTES", getsizeof(rows[0]["content"]))
-    assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
+    before = phase_cpu.snapshot()
+    with phase_cpu.phase("model.request_assembly"):
+        assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
     assert len(cache["usage_prefix"]) == 1
     rows[1]["content"] = "changed"
     assert anchored_context_tokens(rows, anchor, round_cache=cache) is None
+    after = phase_cpu.snapshot()
+    for reason in ("invalidate_limits", "skip_size"):
+        name = f"request_cache.usage_digest.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == 1, name
 
 
 def _image_msg():

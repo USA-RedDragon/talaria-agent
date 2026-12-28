@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, TypeGuard
 
 from agent.message_sanitization import coerce_tool_name, deterministic_call_id
+from agent.phase_cpu import cache_event, detail
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 from hermes_cli.route_identity import normalize_route_base_url
 
@@ -747,9 +748,13 @@ def _chat_messages_to_responses_input(
     wire_ids = _WireCallIds()
     prefix = None
     start = 0
-    if type(replay_cache) is dict and len(messages) >= 8 and not any(
-        isinstance(m, dict) and isinstance(m.get("content"), list) for m in messages
-    ):
+    if type(replay_cache) is not dict:
+        cache_event("replay.bypass_disabled")
+    elif len(messages) < 8:
+        cache_event("replay.bypass_short")
+    elif any(isinstance(m, dict) and isinstance(m.get("content"), list) for m in messages):
+        cache_event("replay.bypass_parts")
+    else:
         from agent.codex_round import RequestPrefix, snapshot
 
         key = (replay_scope, current_issuer_kind, current_issuer_model, replay_encrypted_reasoning,
@@ -1220,20 +1225,22 @@ def _preflight_codex_api_kwargs(
         raw_input, drop_replay_item_ids=drop_replay_item_ids, sanitize_harmony_tokens=sanitize_harmony_tokens,
     )
     normalized: dict[str, Any] = {"model": model.strip()}
-    raw_instructions = _str_or_empty(api_kwargs.get("instructions")).strip()
-    if raw_instructions or not has_developer_message:
-        instructions = raw_instructions or DEFAULT_AGENT_IDENTITY
-        if sanitize_harmony_tokens:
-            instructions = _neutralize_harmony_tokens(instructions)
-        normalized["instructions"] = instructions
+    with detail("instructions"):
+        raw_instructions = _str_or_empty(api_kwargs.get("instructions")).strip()
+        if raw_instructions or not has_developer_message:
+            instructions = raw_instructions or DEFAULT_AGENT_IDENTITY
+            if sanitize_harmony_tokens:
+                instructions = _neutralize_harmony_tokens(instructions)
+            normalized["instructions"] = instructions
     normalized["input"] = input_items
     normalized["store"] = False
     tools = api_kwargs.get("tools")
     if tools is not None:
         if not isinstance(tools, list):
             raise ValueError("Codex Responses request 'tools' must be a list when provided.")
-        normalized_tools = [_preflight_tool(tool, idx) for idx, tool in enumerate(tools)]
-        normalized["tools"] = _neutralize_harmony_structure(normalized_tools) if sanitize_harmony_tokens else normalized_tools
+        with detail("tool_schema"):
+            normalized_tools = [_preflight_tool(tool, idx) for idx, tool in enumerate(tools)]
+            normalized["tools"] = _neutralize_harmony_structure(normalized_tools) if sanitize_harmony_tokens else normalized_tools
     if api_kwargs.get("store", False) is not False:
         raise ValueError("Codex Responses contract requires 'store' to be false.")
     for key, accept, coerce in _PREFLIGHT_OPTIONAL_FIELDS:

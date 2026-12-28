@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
-from agent.phase_cpu import phase_function
+from agent.phase_cpu import phase_function, stage
 from agent.message_sanitization import _sanitize_messages_surrogates
 from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
@@ -151,12 +151,14 @@ def assemble_api_request(
     )
     from agent.delegation_reminder import read_pending_reminder, reminder_tokens
 
+    stage("history")
     api_messages, effective_system = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx,
         ext_prefetch_cache=_ext_prefetch_cache, plugin_user_context=_plugin_user_context,
         moa_config=moa_config, active_system_prompt=active_system_prompt,
     )
 
+    stage("injection")
     if moa_config:
         _append_moa_context(agent, api_messages, moa_config, original_user_message)
 
@@ -181,6 +183,7 @@ def assemble_api_request(
     # Re-apply durable rejection suppression after that final replacement hook.
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
 
+    stage("sanitize")
     apply_rejected_thinking_suppression(agent, api_messages)
 
     # Runs unconditionally (not gated on context_compressor) so orphaned tool
@@ -222,6 +225,7 @@ def assemble_api_request(
     for am in api_messages:
         if isinstance(am.get("content"), str):
             am["content"] = am["content"].strip()
+    stage("canonicalize")
     _canonicalize_api_tool_calls(api_messages)
 
     # Strip lone surrogates (U+D800-U+DFFF) that some Ollama-served models emit;
@@ -236,6 +240,7 @@ def assemble_api_request(
     # Build the request-local cache sections LAST, after every transcript mutation;
     # the canonical tool registry stays undecorated. Marked ``content`` becomes text
     # blocks the whitespace pass skips, so the same row's bytes vary across turns.
+    stage("cache_plan")
     tools_for_api = agent.tools
     if agent._use_prompt_caching and agent.provider != "moa":
         _initial_cache_plan = plan_request_cache(agent, api_messages, tools_for_api)
@@ -260,6 +265,7 @@ def assemble_api_request(
     # Charge stale thinking only when the active route replays it.
     from agent.turn_context import _agent_stale_thinking_on_wire
 
+    stage("estimate")
     cache = getattr(agent, "_codex_round_cache", None)
     charge_stale = _agent_stale_thinking_on_wire(agent)
     if (type(cache) is dict and agent.api_mode == "codex_responses" and agent.provider == "openai-codex"
@@ -292,11 +298,13 @@ def assemble_api_request(
     )
     # This is a snapshot for preflight. Each execution re-reads the inbox so an
     # ack or completion racing a retry doesn't replay stale instructions.
+    stage("injection")
     inbox_tokens = reminder_tokens(read_pending_reminder(agent))
     approx_tokens += inbox_tokens
     request_pressure_tokens += inbox_tokens
     # Usage-anchored override: real prompt_tokens (incl. system + tool schemas) +
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.
+    stage("usage_anchor")
     _anchored_pressure = anchored_context_tokens(
         messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
         round_cache=cache,

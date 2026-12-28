@@ -364,7 +364,7 @@ def test_a_cancelled_request_does_not_stop_the_turn(tmp_path):
     assert _run(agent, "hi")["final_response"] == "done"
 
 
-def test_only_steers_after_compaction_do_not_replace_a_prior_turn():
+def test_only_steers_after_compaction_do_not_replace_a_prior_turn(caplog):
     from agent.authorship import AGENT_MESSAGE, injected, typed, user_row
     from agent.prompt_builder import steer_user_row
     from agent.turn_context import _stage_turn_user_message
@@ -376,7 +376,9 @@ def test_only_steers_after_compaction_do_not_replace_a_prior_turn():
     history = [earlier, summary, steer, notice]
     agent = SimpleNamespace()
     expected = steer["content"]
-    assert boundary.adopt_turn(history, agent) == expected
+    with caplog.at_level("INFO", logger=boundary.__name__):
+        assert boundary.adopt_turn(history, agent) == expected
+    assert caplog.messages == ["Restaged handed-off turn with 2 preserved mid-turn steer(s)"]
     assert history == [earlier, summary]
     assert agent._resume_turn_rows == [notice]
     staged, _ = _stage_turn_user_message(agent, "admission", None, None, None, "notice", {})

@@ -8,7 +8,7 @@ import openai
 import pytest
 from openai.types.responses import ResponseStreamEvent
 
-from agent import codex_runtime
+from agent import codex_runtime, codex_stream_batch, phase_cpu
 
 
 def _wire(events):
@@ -78,6 +78,150 @@ def _client(body, *, strict=False):
 
     return openai.OpenAI(api_key="fixture", base_url="http://127.0.0.1/v1", _strict_response_validation=strict,
                          http_client=httpx.Client(transport=httpx.MockTransport(send)))
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["sdk-pull", "inline-batch"])
+def test_receive_partitions_parser_and_dispatch_cpu(monkeypatch, batch):
+    from openai._streaming import SSEDecoder
+
+    parent = "provider.receive.openai_codex"
+    cpu = 0
+    parse_calls = []
+    deltas = []
+
+    def measured_parser(parse):
+        def invoke(*args):
+            nonlocal cpu
+            cpu += 10
+            parse_calls.append(1)
+            return parse(*args)
+        return invoke
+
+    def dispatch(text):
+        nonlocal cpu
+        cpu += 100
+        deltas.append(text)
+
+    monkeypatch.setattr(phase_cpu, "thread_time_ns", lambda: cpu)
+    monkeypatch.setattr(SSEDecoder, "decode", measured_parser(SSEDecoder.decode))
+    if batch:
+        monkeypatch.setattr(codex_stream_batch, "_delta", measured_parser(codex_stream_batch._delta))
+        monkeypatch.setattr(codex_stream_batch, "time", SimpleNamespace(monotonic=lambda: 0))
+    else:
+        monkeypatch.setattr(codex_runtime, "_batch_codex_stream", lambda *_: None)
+    common = dict(type="response.output_text.delta", item_id="item", output_index=0, content_index=0, logprobs=[])
+    events = [dict(common, sequence_number=i, delta=text) for i, text in enumerate(("A", "B", "C"))]
+    events.append(dict(type="response.completed", response=dict(id="r", status="completed", output=[])))
+    agent = SimpleNamespace(provider="openai-codex", _interrupt_requested=False, _touch_activity=lambda _: None,
+                            _fire_stream_delta=dispatch, _fire_reasoning_delta=lambda _: None,
+                            _client_log_context=lambda: "fixture")
+    before = phase_cpu.snapshot()
+    with _client(b"".join(_wire(events))) as client:
+        result = codex_runtime.run_codex_stream(agent, dict(model="fixture", input="fixture"), client=client)
+    after = phase_cpu.snapshot()
+
+    def change(label, field):
+        return after.get(label, {}).get(field, 0) - before.get(label, {}).get(field, 0)
+
+    assert result.output_text == "ABC"
+    assert deltas == (["A", "BC"] if batch else ["A", "B", "C"])
+    assert parse_calls
+    assert change(parent, "count") == 1
+    assert change(f"{parent}.delta_dispatch", "cpu_ns") == 100 * len(deltas)
+    assert change(f"{parent}.sse_parse", "cpu_ns") == 10 * len(parse_calls)
+
+
+def test_receive_measures_terminal_usage_extraction_once(monkeypatch):
+    label = "provider.receive.openai_codex.usage"
+    cpu = 0
+    field = codex_runtime._event_field
+
+    def terminal_field(obj, name, *args):
+        nonlocal cpu
+        if name in {"usage", "service_tier"} and getattr(obj, "id", None) == "r":
+            cpu += 100
+        return field(obj, name, *args)
+
+    monkeypatch.setattr(phase_cpu, "thread_time_ns", lambda: cpu)
+    monkeypatch.setattr(codex_runtime, "_event_field", terminal_field)
+    agent = SimpleNamespace(provider="openai-codex", _interrupt_requested=False, _touch_activity=lambda _: None,
+                            _fire_stream_delta=lambda _: None, _fire_reasoning_delta=lambda _: None,
+                            _client_log_context=lambda: "fixture")
+    usage = dict(input_tokens=6, output_tokens=2, total_tokens=8)
+    events = [dict(type="response.completed", response=dict(id="r", status="completed", output=[],
+                                                          service_tier="default", usage=usage))]
+    before = phase_cpu.snapshot()
+    with _client(b"".join(_wire(events))) as client:
+        result = codex_runtime.run_codex_stream(agent, dict(model="fixture", input="fixture"), client=client)
+    after = phase_cpu.snapshot()
+    assert result.usage.total_tokens == 8
+    assert result.service_tier == "default"
+    assert after.get(label, {}).get("count", 0) - before.get(label, {}).get("count", 0) == 1
+    assert after[label]["cpu_ns"] - before.get(label, {}).get("cpu_ns", 0) == 200
+
+
+def test_receive_measures_synchronous_hub_publish_exclusive_of_fanout_and_carry(monkeypatch):
+    from io import StringIO
+
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.session_authority import SessionAuthority
+    from gateway.session_events import SessionEvents
+    from gateway.turn_carry import _write_frame
+
+    cpu = 0
+    monkeypatch.setattr(phase_cpu, "thread_time_ns", lambda: cpu)
+    stream = SessionEvents()
+    seen = []
+    note_reply = stream.note_reply
+
+    def retain(*args):
+        nonlocal cpu
+        cpu += 100
+        return note_reply(*args)
+
+    def observe(frame):
+        nonlocal cpu
+        cpu += 200
+        seen.append(frame["params"])
+
+    class CarryFile(StringIO):
+        def write(self, text):
+            nonlocal cpu
+            cpu += 300
+            return super().write(text)
+
+    carry = SimpleNamespace(events=CarryFile())
+    stream.note_reply = retain
+    stream.observers.add(observe)
+    stream.mirror = lambda params: _write_frame(carry, params)
+    authority = SessionAuthority.__new__(SessionAuthority)
+    authority.sessions = {"fixture": SimpleNamespace(event_stream=stream)}
+    authority.executing = {"fixture": 1}
+    runner = TurnRunner.__new__(TurnRunner)
+    runner._approval_owner = (authority, "fixture", 1)
+    runner._ctx = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL), _run_still_current=lambda: True)
+    delta, _ = runner._reply_callbacks()
+    agent = SimpleNamespace(provider="openai-codex", _interrupt_requested=False, _touch_activity=lambda _: None,
+                            _fire_stream_delta=delta, _fire_reasoning_delta=lambda _: None,
+                            _client_log_context=lambda: "fixture")
+    events = [dict(type="response.output_text.delta", item_id="item", output_index=0, content_index=0,
+                   sequence_number=1, delta="Visible text", logprobs=[]),
+              dict(type="response.completed", response=dict(id="r", status="completed", output=[]))]
+    before = phase_cpu.snapshot()
+    with _client(b"".join(_wire(events))) as client:
+        result = codex_runtime.run_codex_stream(agent, dict(model="fixture", input="fixture"), client=client)
+    after = phase_cpu.snapshot()
+
+    def charge(label):
+        return after.get(label, {}).get("cpu_ns", 0) - before.get(label, {}).get("cpu_ns", 0)
+
+    assert result.output_text == stream.reply_for(1) == "Visible text"
+    assert [(frame["type"], frame["payload"]["text"]) for frame in seen] == [("message.delta", "Visible text")]
+    assert json.loads(carry.events.getvalue()) == seen[0]
+    assert charge("provider.receive.openai_codex.hub_publish") == 100
+    assert charge("gateway.events.fanout") == 200
+    assert charge("gateway.restart_carry.frame_write") == 300
 
 
 @pytest.mark.parametrize("drift", ["version", "missing_version", "missing_client", "missing_cast", "missing_strict",

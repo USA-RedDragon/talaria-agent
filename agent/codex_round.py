@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agent import phase_cpu
 from agent.sdk_transform_bypass import (
     bypass_sdk_request_transform,
     sdk_transform_enabled,
@@ -53,47 +54,84 @@ def matches(saved, value):
     return saved == value
 
 
+_WIRE_EVENTS = {
+    field: {reason: f"wire_{field}.{reason}" for reason in (
+        "hit", "miss", "invalidate_shortened", "invalidate_revision", "invalidate_size", "invalidate_items",
+        "skip_size", "skip_items", "skip_unsupported",
+    )}
+    for field in ("input", "tools")
+}
+
+
 def _array(cache, field, rows, dumps):
-    previous, encoded = cache.get(field, ([], b"[]"))
+    events = _WIRE_EVENTS[field]
+    previous, encoded = cache.get(field, ((), b"[]"))
     count = len(previous)
-    end = len(encoded) - 1
-    if count > 1 and field == "input":
-        if count - 1 > len(rows) or not all(map(matches, previous[:-1], rows)):
-            count = 0
-        elif count > len(rows) or not matches(previous[-1], rows[count - 1]):
-            end -= len(dumps(previous[-1])) + 1
-            previous = previous[:-1]
-            count -= 1
-    elif count > len(rows) or not all(map(matches, previous, rows)):
-        count = 0
-    if count and count == len(rows) and end == len(encoded) - 1:
-        return encoded
+    replace_last = False
+    invalidation = None
     if count:
-        tail = snapshot(rows[count:])
-        saved = previous + tail
-        suffix = b"," + dumps(tail)[1:] if tail else b"]"
-        encoded = b"".join((memoryview(encoded)[:end], suffix))
-    else:
-        saved = snapshot(rows)
-        encoded = dumps(saved)
-    if len(encoded) <= _MAX_BYTES and len(rows) <= _MAX_ITEMS:
-        cache[field] = saved, encoded
-    else:
-        cache.pop(field, None)
-    return encoded
+        with phase_cpu.detail("wire_lookup"):
+            if count > 1 and field == "input":
+                if count - 1 > len(rows):
+                    count, invalidation = 0, "invalidate_shortened"
+                elif not all(map(matches, previous[:-1], rows)):
+                    count, invalidation = 0, "invalidate_revision"
+                elif count > len(rows) or not matches(previous[-1], rows[count - 1]):
+                    invalidation = "invalidate_shortened" if count > len(rows) else "invalidate_revision"
+                    count -= 1
+                    replace_last = True
+            elif count > len(rows):
+                count, invalidation = 0, "invalidate_shortened"
+            elif not all(map(matches, previous, rows)):
+                count, invalidation = 0, "invalidate_revision"
+    if invalidation is not None:
+        phase_cpu.cache_event(events[invalidation])
+    phase_cpu.cache_event(events["hit" if count else "miss"])
+    if count and count == len(rows) and not replace_last:
+        with phase_cpu.detail("wire_hit"):
+            return encoded
+    label = "wire_rebuild" if invalidation is not None else "wire_append" if count else "wire_miss"
+    with phase_cpu.detail(label):
+        if count:
+            end = len(encoded) - 1
+            if replace_last:
+                end -= len(dumps(previous[-1])) + 1
+                previous = previous[:-1]
+            tail = snapshot(rows[count:])
+            saved = previous + tail
+            suffix = b"," + dumps(tail)[1:] if tail else b"]"
+            encoded = b"".join((memoryview(encoded)[:end], suffix))
+        else:
+            saved = snapshot(rows)
+            encoded = dumps(saved)
+        if len(encoded) <= _MAX_BYTES and len(rows) <= _MAX_ITEMS:
+            cache[field] = saved, encoded
+        else:
+            over_bytes = len(encoded) > _MAX_BYTES
+            phase_cpu.cache_event(events["skip_size" if over_bytes else "skip_items"])
+            if cache.pop(field, None) is not None:
+                phase_cpu.cache_event(events["invalidate_size" if over_bytes else "invalidate_items"])
+        return encoded
 
 
 def _scalars(cache, scalars, dumps):
     saved, encoded = cache.get("scalars", (None, None))
     if saved is not None and matches(saved, scalars):
+        phase_cpu.cache_event("wire_scalars.hit")
         return encoded
+    phase_cpu.cache_event("wire_scalars.miss")
+    if saved is not None:
+        phase_cpu.cache_event("wire_scalars.invalidate_revision")
     try:
         saved = snapshot(scalars)
     except (TypeError, RecursionError):
+        phase_cpu.cache_event("wire_scalars.skip_unsupported")
         return dumps(scalars)[:-1]
     encoded = dumps(saved)[:-1]
     if len(encoded) <= _MAX_BYTES:
         cache["scalars"] = saved, encoded
+    else:
+        phase_cpu.cache_event("wire_scalars.skip_size")
     return encoded
 
 
@@ -105,26 +143,26 @@ def create_stream(agent, client, kwargs):
     """
     import openai
 
-    def standard():
+    def standard(reason="wire_input.bypass_sdk"):
+        phase_cpu.cache_event(reason)
         return client.responses.create(**bypass_sdk_request_transform(kwargs))
 
     cache = getattr(agent, "_codex_round_cache", None)
     extra = kwargs.get("extra_body")
-    if (
-        type(cache) is not dict
-        or getattr(agent, "provider", None) != "openai-codex"
-        or getattr(openai, "__version__", None) != "2.54.0"
-        or type(client) is not openai.OpenAI
-        or (
-            extra is not None
-            and (type(extra) is not dict or "input" in extra or "tools" in extra)
-        )
-        or type(kwargs.get("input")) is not list
-        or len(kwargs["input"]) < 8
-        or ("tools" in kwargs and type(kwargs["tools"]) is not list)
-        or sdk_transform_enabled()
-    ):
+    if type(cache) is not dict or getattr(agent, "provider", None) != "openai-codex":
+        return standard("wire_input.bypass_disabled")
+    if getattr(openai, "__version__", None) != "2.54.0" or type(client) is not openai.OpenAI:
         return standard()
+    if extra is not None and (type(extra) is not dict or "input" in extra or "tools" in extra):
+        return standard("wire_input.bypass_override")
+    if type(kwargs.get("input")) is not list:
+        return standard("wire_input.bypass_shape")
+    if len(kwargs["input"]) < 8:
+        return standard("wire_input.bypass_short")
+    if "tools" in kwargs and type(kwargs["tools"]) is not list:
+        return standard("wire_tools.bypass_shape")
+    if sdk_transform_enabled():
+        return standard("wire_input.bypass_transform")
     from openai._base_client import _merge_mappings, openapi_dumps
     from openai._utils import strip_not_given
     from openai.resources.responses import Responses
@@ -133,12 +171,14 @@ def create_stream(agent, client, kwargs):
         return standard()
     request = dict(kwargs)
     request.pop("extra_body", None)
+    field = "input"
     try:
         fragments = [
             b',"input":',
             _array(cache, "input", request.pop("input"), openapi_dumps),
         ]
         if "tools" in request:
+            field = "tools"
             fragments.extend(
                 (
                     b',"tools":',
@@ -146,13 +186,17 @@ def create_stream(agent, client, kwargs):
                 )
             )
     except (TypeError, RecursionError):
+        phase_cpu.cache_event(_WIRE_EVENTS[field]["skip_unsupported"])
         return standard()
 
     def post(path, *, body, options, **params):
-        scalars = _merge_mappings(strip_not_given(body), strip_not_given(extra or {}))
-        if not scalars or "input" in scalars or "tools" in scalars:
+        with phase_cpu.detail("wire_serialize"):
+            scalars = _merge_mappings(strip_not_given(body), strip_not_given(extra or {}))
+            content = None
+            if scalars and "input" not in scalars and "tools" not in scalars:
+                content = b"".join((_scalars(cache, scalars, openapi_dumps), *fragments, b"}"))
+        if content is None:
             return standard()
-        content = b"".join((_scalars(cache, scalars, openapi_dumps), *fragments, b"}"))
         return client.post(path, content=content, options=options, **params)
 
     resource = Responses(client)
@@ -171,6 +215,15 @@ def _retained_size(value):
     return size
 
 
+_PREFIX_EVENTS = {
+    field: {reason: f"{field}.{reason}" for reason in (
+        "hit", "miss", "invalidate_scope", "invalidate_shortened", "invalidate_revision",
+        "skip_size", "skip_items", "skip_unsupported", "skip_output_items", "skip_output_unsupported",
+    )}
+    for field in ("history", "replay")
+}
+
+
 class RequestPrefix:
     """Project a detached suffix and publish its continuation only after success."""
 
@@ -179,25 +232,34 @@ class RequestPrefix:
         self.output, self.state, self.start = [], None, 0
         self.source, self.size = [], 0
         prior = cache.get(field)
-        if (
-            prior
-            and prior[0] == key
-            and len(prior[1]) <= len(rows)
-            and all(map(matches, prior[1], rows))
-        ):
-            _, self.source, self.output, self.state, self.size = prior
-            self.start = len(self.source)
+        events = _PREFIX_EVENTS[field]
+        if prior:
+            if prior[0] != key:
+                phase_cpu.cache_event(events["invalidate_scope"])
+            elif len(prior[1]) > len(rows):
+                phase_cpu.cache_event(events["invalidate_shortened"])
+            elif not all(map(matches, prior[1], rows)):
+                phase_cpu.cache_event(events["invalidate_revision"])
+            else:
+                _, self.source, self.output, self.state, self.size = prior
+                self.start = len(self.source)
+        phase_cpu.cache_event(events["hit" if self.start else "miss"])
         revision = []
         for row in rows[self.start : _MAX_ITEMS]:
             try:
                 saved = snapshot(row)
                 size = self.size + _retained_size(saved)
             except (TypeError, RecursionError):
+                phase_cpu.cache_event(events["skip_unsupported"])
                 break
             if size > _MAX_BYTES:
+                phase_cpu.cache_event(events["skip_size"])
                 break
             revision.append(saved)
             self.size = size
+        else:
+            if len(rows) > _MAX_ITEMS:
+                phase_cpu.cache_event(events["skip_items"])
         self.source = self.source + revision
         self.end = len(self.source)
         self.tail = snapshot(revision) + rows[self.end :]
@@ -205,11 +267,15 @@ class RequestPrefix:
             self.cache = None
 
     def save(self, output, state=None):
-        if self.cache is None or len(output) > _MAX_ITEMS:
+        if self.cache is None:
+            return
+        if len(output) > _MAX_ITEMS:
+            phase_cpu.cache_event(_PREFIX_EVENTS[self.field]["skip_output_items"])
             return
         try:
             rendered = snapshot(output[len(self.output) :])
         except (TypeError, RecursionError):
+            phase_cpu.cache_event(_PREFIX_EVENTS[self.field]["skip_output_unsupported"])
             return
         self.cache[self.field] = (
             self.key,
@@ -239,16 +305,27 @@ def estimate_messages(cache, messages, *, charge_stale_thinking):
                 break
             count += 1
             total, size = tokens, retained
+    phase_cpu.cache_event("estimate.hit" if count else "estimate.miss")
+    if count < len(previous):
+        if price != cost:
+            phase_cpu.cache_event("estimate.invalidate_cost")
+        elif count == len(messages):
+            phase_cpu.cache_event("estimate.invalidate_shortened")
+        else:
+            phase_cpu.cache_event("estimate.invalidate_revision")
     entries = list(previous[:count])
     for row in messages[count:]:
         if len(entries) >= _MAX_ITEMS:
+            phase_cpu.cache_event("estimate.skip_items")
             break
         try:
             saved = snapshot(row)
             size += _retained_size(saved)
         except (TypeError, RecursionError):
+            phase_cpu.cache_event("estimate.skip_unsupported")
             break
         if size > _MAX_BYTES:
+            phase_cpu.cache_event("estimate.skip_size")
             break
         total += _estimate_message_tokens_cached(saved, cost)
         entries.append((saved, total, size))

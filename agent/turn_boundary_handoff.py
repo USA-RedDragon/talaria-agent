@@ -181,16 +181,21 @@ def adopt_turn(history: list[dict], agent: Any) -> Any:
     message without a second write, the rows after it are restored by ``play_resume``. Returns the input's
     content (the turn's message), or None when the history holds no input row."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
-    from session_rules.turns import resume_input_index
+    from session_rules.turns import STEER_DISPLAY_KIND, resume_input_index
     idx = resume_input_index(history)
     if idx is None:
         return None
     anchor, tail = history[idx], list(history[idx + 1:])
     del history[idx:]
     anchor[_DB_PERSISTED_MARKER] = True
+    steers = int(anchor.get("display_kind") == STEER_DISPLAY_KIND)
     for row in tail:
         if isinstance(row, dict):
             row[_DB_PERSISTED_MARKER] = True
+            if row.get("role") == "user" and row.get("display_kind") == STEER_DISPLAY_KIND:
+                steers += 1
+    if steers:
+        logger.info("Restaged handed-off turn with %d preserved mid-turn steer(s)", steers)
     agent._pending_cli_user_message = anchor
     agent._resume_turn_rows = tail
     return anchor.get("content")

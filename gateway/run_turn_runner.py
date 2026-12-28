@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
+from agent.phase_cpu import stage
 from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
@@ -276,8 +277,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     def _publish_execution(self, event_type, payload):
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
-            return authority.publish_execution(
-                session_id, generation, event_type, self._stamp_segment(generation, event_type, payload))
+            previous = stage("hub_publish", parent="provider.receive.openai_codex")
+            try:
+                return authority.publish_execution(
+                    session_id, generation, event_type, self._stamp_segment(generation, event_type, payload))
+            finally:
+                if previous is not None:
+                    stage(previous)
         return False
 
     def _stamp_segment(self, generation, event_type, payload):

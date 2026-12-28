@@ -1,4 +1,5 @@
 import gc
+from contextlib import contextmanager
 from functools import wraps
 from threading import RLock, local
 from time import monotonic_ns, thread_time_ns
@@ -132,15 +133,22 @@ class _Span:
         _record(self.state.totals, self.name, cpu, wall)
 
 
-class _TurnSpan(_Span):
-    """Split exclusive time at loop boundaries, publishing only when the whole turn closes."""
+REQUEST_PHASES = {
+    "model.request_assembly": "prepare",
+    "provider.send.openai_codex": "sdk_open",
+    "provider.receive.openai_codex": "sse_parse",
+}
+
+
+class _SplitSpan(_Span):
+    """Publish a parent and its exclusive slices together, only at scope exit."""
 
     __slots__ = ("last_cpu", "last_wall", "parts", "stage")
 
     def __init__(self, name):
         super().__init__(name)
         self.parts = {}
-        self.stage = "turn.other.setup"
+        self.stage = "turn.other.setup" if name == "turn.other" else REQUEST_PHASES[name]
         self.last_cpu = self.last_wall = 0
 
     def split(self, cpu, wall):
@@ -149,18 +157,57 @@ class _TurnSpan(_Span):
 
     def _publish(self, cpu, wall):
         self.split(cpu, wall)
+        parts = self.parts
+        if self.name != "turn.other":
+            parts = {(key if key.startswith("request_cache.") else self.name + "." + key): row
+                     for key, row in parts.items()}
         with _REGISTRY_LOCK:
             super()._publish(cpu, wall)
-            _merge(self.state.totals, self.parts)
+            _merge(self.state.totals, parts)
 
 
 def turn_stage(name):
     """Begin a fixed-label slice of the current turn, excluding nested phases."""
     state = getattr(_LOCAL, "state", None)
-    if state is not None and isinstance(span := state.current, _TurnSpan):
+    if state is not None and isinstance(span := state.current, _SplitSpan) and span.name == "turn.other":
         span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
                    monotonic_ns() - span.start_wall - span.child_wall)
         span.stage = name
+
+
+def _request_span():
+    state = getattr(_LOCAL, "state", None)
+    if state is not None and isinstance(span := state.current, _SplitSpan) and span.name != "turn.other":
+        return span
+    return None
+
+
+def stage(name, *, parent=None):
+    """Switch fixed request detail, returning the previous suffix for nested work."""
+    span = _request_span()
+    if span is None or name is None or (parent is not None and span.name != parent):
+        return None
+    previous = span.stage
+    span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
+               monotonic_ns() - span.start_wall - span.child_wall)
+    span.stage = name
+    return previous
+
+
+@contextmanager
+def detail(name, *, parent=None):
+    previous = stage(name, parent=parent)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            stage(previous)
+
+
+def cache_event(name):
+    """Count a fixed cache outcome only within a measured request."""
+    if (span := _request_span()) is not None:
+        _record(span.parts, "request_cache." + name, 0, 0)
 
 
 class _Disabled:
@@ -182,7 +229,9 @@ def enabled():
 
 def phase(name):
     """Measure a synchronous scope; name must be a fixed, content-free label."""
-    return _Span(name) if _ENABLED else _DISABLED
+    if not _ENABLED:
+        return _DISABLED
+    return _SplitSpan(name) if name in REQUEST_PHASES else _Span(name)
 
 
 def phase_function(name):
@@ -192,7 +241,7 @@ def phase_function(name):
         if not _ENABLED:
             return func
 
-        span_type = _TurnSpan if name == "turn.other" else _Span
+        span_type = _SplitSpan if name == "turn.other" or name in REQUEST_PHASES else _Span
 
         @wraps(func)
         def wrapped(*args, **kwargs):

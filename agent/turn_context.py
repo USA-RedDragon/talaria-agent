@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
+from agent.phase_cpu import cache_event, detail, stage
 from agent.memory_context import build_memory_context_block, sanitize_context
 from agent.memory_provider import is_trivial_prompt
 from session_rules.turns import flatten_message_text
@@ -1537,16 +1538,26 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
+    stage("replay_cleanup")
     replayed_prefix = canonicalize_replay_history(messages[:split], now=turn_now)
+    stage("history")
     canonical_messages = replayed_prefix + messages[split:]
 
     api_messages = []
     prefix = None
     cache = getattr(agent, "_codex_round_cache", None)
-    if (type(cache) is dict and agent.provider == "openai-codex" and agent.api_mode == "codex_responses"
-            and len(canonical_messages) >= 8 and not moa_config and not agent._should_sanitize_tool_calls()
-            and (not (ext_prefetch_cache or plugin_user_context)
-                 or (isinstance(current_turn_message, dict) and extract_api_content_sidecar(current_turn_message)))):
+    if type(cache) is not dict:
+        cache_event("history.bypass_disabled")
+    elif agent.provider != "openai-codex" or agent.api_mode != "codex_responses":
+        cache_event("history.bypass_route")
+    elif len(canonical_messages) < 8:
+        cache_event("history.bypass_short")
+    elif moa_config or agent._should_sanitize_tool_calls():
+        cache_event("history.bypass_transform")
+    elif ((ext_prefetch_cache or plugin_user_context)
+          and not (isinstance(current_turn_message, dict) and extract_api_content_sidecar(current_turn_message))):
+        cache_event("history.bypass_injection")
+    else:
         from agent.codex_round import RequestPrefix, snapshot
 
         key = (agent.session_id, agent.model, agent.base_url, agent._reasoning_replay_route(),
@@ -1579,9 +1590,10 @@ def build_api_messages(
                 api_msg["content"] = _api_content
             else:
                 # Callers that bypass the prologue stamping: compose live.
-                _composed = compose_user_api_content(
-                    api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context
-                )
+                with detail("injection"):
+                    _composed = compose_user_api_content(
+                        api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context
+                    )
                 if _composed is not None:
                     api_msg["content"] = _composed
         elif (
@@ -1628,6 +1640,7 @@ def build_api_messages(
     # images on this wire copy (vision.replay_recent_images; native image input only).
     from agent.image_replay import replay_for_agent
     from agent.todo_receipts import wire_receipts
+    stage("receipts_images")
     api_messages = wire_receipts(api_messages)
     replay_for_agent(agent, api_messages)
 
@@ -1639,6 +1652,7 @@ def build_api_messages(
     # Final system message = cached prompt + ephemeral additions (API-time only).
     # Plugin/recall context goes into the user message, never the system prompt: the
     # prompt is built ONCE per session and replayed verbatim (stable cache prefix).
+    stage("instructions")
     effective_system = active_system_prompt or ""
     if agent.ephemeral_system_prompt:
         effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()

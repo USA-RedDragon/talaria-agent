@@ -190,6 +190,10 @@ def test_round_assembly_and_durable_append_charge_production_scopes(replay):
         assert after[name]["count"] - before.get(name, {}).get("count", 0) == count
         assert after[name]["cpu_ns"] > before.get(name, {}).get("cpu_ns", 0)
     assert "Check the modules." not in repr(after)
+    for suffix in ("prepare", "history", "instructions", "injection", "sanitize", "tool_schema",
+                   "estimate", "usage_anchor", "kwargs", "preflight", "middleware"):
+        label = "model.request_assembly." + suffix
+        assert after[label]["cpu_ns"] > before.get(label, {}).get("cpu_ns", 0)
 
 
 @pytest.mark.asyncio
@@ -226,3 +230,20 @@ async def test_loop_checkpoint_subtracts_nested_steps_before_a_request_completes
     assert 0 <= after[label]['cpu_ns'] - first < 1_500_000
     assert after['test.loop.handler']['cpu_ns'] == pytest.approx(9_000_000, abs=1_000_000)
     assert after['test.loop.inner']['cpu_ns'] == pytest.approx(4_000_000, abs=500_000)
+
+
+def test_round_records_prefix_bypass_reasons(replay):
+    from agent.phase_cpu import snapshot
+
+    agent, _, _ = replay
+    rows = test_codex_round_cpu.history()[:11]
+    before = snapshot()
+    test_codex_round_cpu.request(agent, rows[:3])
+    rows[0]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}]
+    test_codex_round_cpu.request(agent, rows)
+    agent._codex_round_cache = None
+    test_codex_round_cpu.request(agent, rows)
+    after = snapshot()
+    for suffix in ("history.bypass_short", "history.bypass_disabled", "replay.bypass_parts"):
+        key = "request_cache." + suffix
+        assert after[key]["count"] - before.get(key, {}).get("count", 0) == 1

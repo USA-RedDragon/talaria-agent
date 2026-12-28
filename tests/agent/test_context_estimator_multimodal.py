@@ -33,6 +33,29 @@ def test_text_payloads_and_tool_schemas_keep_the_legacy_estimate():
     assert abs(estimate_request_context_tokens(payload) - legacy) < legacy * 0.02
 
 
+def test_request_estimate_cache_reports_reuse_revision_cost_and_budget(monkeypatch):
+    from agent import codex_round, phase_cpu
+
+    monkeypatch.setattr(codex_round, "_MAX_BYTES", 2048)
+    cache = {}
+    messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a"}}]}]
+    revision = [*messages, {"role": "user", "content": "x" * 4096}]
+    before = phase_cpu.snapshot()
+    results = []
+    with phase_cpu.phase("model.request_assembly"):
+        for items, cost in ((messages, 1500), (messages, 1500), (revision, 1500),
+                            ([{"role": "user", "content": "revision"}], 1500), (messages, 4000)):
+            with image_cost_context(cost):
+                results.append(codex_round.estimate_messages(cache, items, charge_stale_thinking=True))
+    assert results[0] == results[1] < results[2]
+    assert results[3] < results[0] < results[4]
+
+    after = phase_cpu.snapshot()
+    for reason, count in {"hit": 2, "miss": 3, "invalidate_revision": 1, "invalidate_cost": 1, "skip_size": 1}.items():
+        name = f"request_cache.estimate.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
+
+
 def test_schema_nodes_with_structured_type_values_keep_the_legacy_estimate():
     """A JSON-Schema ``properties`` dict whose ``type`` KEY holds a sub-schema dict, or a multi-type
     list like ``["string", "null"]``, is payload data — not an image part. The membership test must

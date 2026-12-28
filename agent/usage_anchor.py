@@ -21,6 +21,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from agent import phase_cpu
+
 logger = logging.getLogger(__name__)
 
 USAGE_ANCHOR_MODEL_CONFIG_KEY = "_usage_anchor"
@@ -59,6 +61,7 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
     text_budget = _PREFIX_TEXT_BYTES
     for index, msg in enumerate(messages[:min(base_count, _PREFIX_ROWS)]):
         if type(msg) is not dict:
+            phase_cpu.cache_event("usage_digest.skip_unsupported")
             break
         payload = {k: msg.get(k) for k in _FINGERPRINT_KEYS}
         try:
@@ -69,17 +72,22 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
                 retained = _retained_size(saved) + 192
                 fp = None
         except (TypeError, RecursionError):
+            phase_cpu.cache_event("usage_digest.skip_unsupported")
             break
         content = saved["content"]
         borrowed = getsizeof(content) if type(content) is str else 0
         remaining -= retained - borrowed
         text_budget -= borrowed
         if remaining < 0 or text_budget < 0 or retained > _PREFIX_BYTES:
+            phase_cpu.cache_event("usage_digest.skip_size")
             break
         if fp is None:
             fp = message_fingerprint(saved)
         entries.append((saved, fp, retained))
         fps.append((saved["role"], fp))
+    else:
+        if base_count > _PREFIX_ROWS:
+            phase_cpu.cache_event("usage_digest.skip_items")
     round_cache["usage_prefix"] = entries
     return fps
 
@@ -113,8 +121,17 @@ def _priced_prefix_fingerprint(
         limits = _PREFIX_ROWS, _PREFIX_BYTES, _PREFIX_TEXT_BYTES
         saved_limits, digest = round_cache.get("usage_digest", (None, None))
         previous = round_cache.get("usage_prefix", ())
-        if saved_limits == limits and len(previous) == base_count and _same_prefix(previous, messages):
-            return digest
+        if saved_limits is not None:
+            if saved_limits != limits:
+                phase_cpu.cache_event("usage_digest.invalidate_limits")
+            elif len(previous) != base_count:
+                phase_cpu.cache_event("usage_digest.invalidate_length")
+            elif not _same_prefix(previous, messages):
+                phase_cpu.cache_event("usage_digest.invalidate_revision")
+            else:
+                phase_cpu.cache_event("usage_digest.hit")
+                return digest
+        phase_cpu.cache_event("usage_digest.miss")
         round_cache.pop("usage_digest", None)
         fps = _cached_fingerprints(messages, base_count, round_cache)
     else:

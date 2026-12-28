@@ -80,6 +80,42 @@ def test_build_api_messages_limits_route_work_to_relevant_rows():
     assert (route.call_count, strict.call_count) == (2, 1)
 
 
+@pytest.mark.parametrize("reason", ["size", "items", "unsupported"])
+def test_history_cache_reports_why_it_cannot_retain_the_full_prefix(monkeypatch, reason):
+    from agent import codex_round, phase_cpu
+    from agent.reasoning_params import ReasoningParamsMixin
+    from agent.turn_context import build_api_messages
+
+    class Agent(ReasoningParamsMixin):
+        api_mode = "codex_responses"
+        model, provider, base_url = "gpt-5.4", "openai-codex", "https://chatgpt.com/backend-api/codex"
+        session_id = "cache-test"
+        _current_turn_timestamp, ephemeral_system_prompt = 1.0, ""
+
+    agent = Agent()
+    agent._codex_round_cache = {}
+    rows = [{"role": "user", "content": f"message {i}"} for i in range(8)]
+    if reason == "size":
+        monkeypatch.setattr(codex_round, "_MAX_BYTES", 1024)
+        rows[1]["content"] = "x" * 2048
+    elif reason == "items":
+        monkeypatch.setattr(codex_round, "_MAX_ITEMS", 1)
+    else:
+        rows[1]["_fixture_non_json"] = object()
+
+    before = phase_cpu.snapshot()
+    for _ in range(2):
+        with phase_cpu.phase("model.request_assembly"):
+            wire, _ = build_api_messages(agent, rows, current_turn_user_idx=0, ext_prefetch_cache=None,
+                                         plugin_user_context=None, moa_config=None, active_system_prompt="")
+        assert [msg["content"] for msg in wire] == [msg["content"] for msg in rows]
+
+    after = phase_cpu.snapshot()
+    for outcome, count in {"hit": 1, "miss": 1, f"skip_{reason}": 2}.items():
+        name = f"request_cache.history.{outcome}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
+
+
 class _FakeTodoStore:
     def has_items(self):
         return True

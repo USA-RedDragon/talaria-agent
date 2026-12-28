@@ -9,15 +9,21 @@ fields are therefore routed through ``extra_body``, which the SDK merges
 into the JSON body *after* the transform.
 """
 
+import json
 import sys
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
+import openai
+
 sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
 sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
 sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
+from agent import phase_cpu
+from agent.codex_round import create_stream
 from agent.sdk_transform_bypass import (
     _is_plain_json_data,
     bypass_sdk_request_transform as _bypass_sdk_request_transform,
@@ -37,6 +43,77 @@ def _wire_kwargs():
         "stream": True,
         "timeout": 1800.0,
     }
+
+
+def _send_wire_requests(requests):
+    seen = []
+
+    def capture(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+
+    agent = SimpleNamespace(provider="openai-codex", _codex_round_cache={})
+    with openai.OpenAI(api_key="fixture", base_url="https://example.invalid", max_retries=0,
+                       http_client=httpx.Client(transport=httpx.MockTransport(capture))) as client:
+        for kwargs in requests:
+            with phase_cpu.phase("provider.send.openai_codex"):
+                stream = create_stream(agent, client, kwargs)
+            stream.close()
+    return seen
+
+
+def test_wire_prefix_counts_plain_sdk_fallback():
+    before = phase_cpu.snapshot()
+    kwargs = _wire_kwargs()
+    assert _send_wire_requests([kwargs])[0]["input"] == kwargs["input"]
+    key = "request_cache.wire_input.bypass_short"
+    assert phase_cpu.snapshot()[key]["count"] - before.get(key, {}).get("count", 0) == 1
+
+
+def test_wire_prefix_reports_cold_hit_append_and_revision():
+    send = "provider.send.openai_codex"
+    before = phase_cpu.snapshot()
+    kwargs = _wire_kwargs()
+    rows = [{"role": "user", "content": f"message {i}"} for i in range(8)]
+    appended = [*rows, {"role": "user", "content": "appended"}]
+    changed = [{"role": "user", "content": "changed"}, *appended[1:]]
+    seen = _send_wire_requests({**kwargs, "input": items} for items in (rows, rows, appended, changed))
+    assert [body["input"] for body in seen] == [rows, rows, appended, changed]
+    assert all(body["tools"] == kwargs["tools"] for body in seen)
+    after = phase_cpu.snapshot()
+
+    def count(name):
+        return after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0)
+
+    assert count(f"{send}.wire_miss") == 2
+    assert count(f"{send}.wire_hit") == 4
+    assert count(f"{send}.wire_append") == 1
+    assert count(f"{send}.wire_rebuild") == 1
+    assert count(f"{send}.wire_serialize") == 4
+    assert count("request_cache.wire_input.hit") == 2
+    assert count("request_cache.wire_input.miss") == 2
+    assert count("request_cache.wire_input.invalidate_revision") == 1
+    assert count("request_cache.wire_tools.hit") == 3
+    assert count("request_cache.wire_tools.miss") == 1
+    assert count("request_cache.wire_scalars.hit") == 3
+    assert count("request_cache.wire_scalars.miss") == 1
+
+
+def test_wire_prefix_reports_oversize_on_cold_send_and_warm_eviction(monkeypatch):
+    from agent import codex_round
+
+    monkeypatch.setattr(codex_round, "_MAX_BYTES", 1024)
+    before = phase_cpu.snapshot()
+    kwargs = _wire_kwargs()
+    rows = [{"role": "user", "content": f"message {i}"} for i in range(8)]
+    oversized = [*rows, {"role": "user", "content": "x" * 2048}]
+    sent = (oversized, rows, oversized, oversized)
+    assert [body["input"] for body in _send_wire_requests({**kwargs, "input": items} for items in sent)] == list(sent)
+
+    after = phase_cpu.snapshot()
+    for reason, count in {"skip_size": 3, "invalidate_size": 1, "hit": 1, "miss": 3}.items():
+        name = f"request_cache.wire_input.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
 
 
 class TestIsPlainJsonData:

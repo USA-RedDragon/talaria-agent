@@ -4,6 +4,7 @@ import json
 import pytest
 from types import SimpleNamespace
 
+from agent import phase_cpu
 from agent.transports import get_transport
 from agent.transports.types import NormalizedResponse
 
@@ -31,6 +32,46 @@ class TestCodexTransportBasic:
         assert len(result) == 1
         assert result[0]["type"] == "function"
         assert result[0]["name"] == "terminal"
+
+
+def test_replay_prefix_reports_content_and_scope_invalidation(transport):
+    marker = {}
+    rows = [{"role": "user", "content": f"message {i}"} for i in range(9)]
+    revised = [{"role": "user", "content": "revised"}, *rows[1:]]
+    before = phase_cpu.snapshot()
+
+    with phase_cpu.phase("model.request_assembly"):
+        for messages, session in ((rows, "one"), (rows, "one"), (revised, "one"), (revised, "two"),
+                                  (revised[:-1], "two")):
+            kwargs = transport.build_kwargs(model="gpt-5.4", messages=messages, prompt_marker=marker,
+                                            session_id=session)
+            assert [item["content"] for item in kwargs["input"]] == [row["content"] for row in messages]
+
+    after = phase_cpu.snapshot()
+    expected = {"hit": 1, "miss": 4, "invalidate_revision": 1, "invalidate_scope": 1, "invalidate_shortened": 1}
+    for reason, count in expected.items():
+        name = f"request_cache.replay.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
+
+
+def test_prompt_marker_tools_reports_render_cache_revision(transport):
+    marker = {}
+    rows = [{"role": "user", "content": "check it"}]
+    oversized = "x" * (256 * 1024 + 1)
+    before = phase_cpu.snapshot()
+    keys = []
+    with phase_cpu.phase("model.request_assembly"):
+        for description in ("before", "before", "after", oversized, oversized):
+            tools = [{"type": "function", "function": {"name": "check", "description": description,
+                                                       "parameters": {}}}]
+            kwargs = transport.build_kwargs(model="gpt-5.4", messages=rows, tools=tools, prompt_marker=marker)
+            keys.append(kwargs["prompt_cache_key"])
+    assert keys[0] == keys[1] != keys[2] != keys[3] == keys[4]
+
+    after = phase_cpu.snapshot()
+    for reason, count in {"hit": 1, "miss": 4, "invalidate_revision": 2, "skip_size": 2}.items():
+        name = f"request_cache.marker_tools.{reason}"
+        assert after.get(name, {}).get("count", 0) - before.get(name, {}).get("count", 0) == count, name
 
 
 class TestCodexBuildKwargs:

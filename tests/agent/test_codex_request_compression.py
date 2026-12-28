@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from agent import phase_cpu
 from agent.codex_headers import codex_request_compression_hooks, codex_zstd_replay_client_cls
 from agent.process_bootstrap import build_keepalive_http_client
 
@@ -69,7 +70,11 @@ def test_bare_400_on_zstd_body_is_resent_once_as_plain_json(async_mode):
     """The backend rejects some valid zstd frames with a bare 400 and accepts the same JSON (#148898)."""
     pytest.importorskip("compression.zstd")
     payload = {"model": "gpt-6.1-sol", "input": "x" * 131073}
-    response, seen = _post_against([(400, BARE_400), (200, {"ok": True})], payload, async_mode=async_mode)
+    send = "provider.send.openai_codex"
+    detail = f"{send}.body_compression"
+    before = phase_cpu.snapshot().get(detail, {}).get("count", 0)
+    with phase_cpu.phase(send):
+        response, seen = _post_against([(400, BARE_400), (200, {"ok": True})], payload, async_mode=async_mode)
     zstd = pytest.importorskip("compression.zstd")
     assert response.status_code == 200
     assert [encoding for encoding, *_ in seen] == ["zstd", None]
@@ -77,6 +82,7 @@ def test_bare_400_on_zstd_body_is_resent_once_as_plain_json(async_mode):
     assert plain == zstd.decompress(compressed)
     assert int(length) == len(plain)
     assert json.loads(plain) == payload
+    assert phase_cpu.snapshot().get(detail, {}).get("count", 0) - before == 1
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
