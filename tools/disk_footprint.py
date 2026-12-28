@@ -505,15 +505,24 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
         data, cache = lanes.data, lanes.cache
         with _LOCK:
             state = _load_state(key)
-            before = json.dumps(state, sort_keys=True)
             warned = state.setdefault("warned", {})
+            changed = False
+            missing = object()
+
+            def replace_level(name: str, level: int) -> int:
+                nonlocal changed
+                old = warned.get(name, missing)
+                if type(old) is not int or old != level:
+                    warned[name] = level
+                    changed = True
+                return 0 if old is missing else old
+
             home = (cache or {}).get("home", "")
             total = lanes.total(me)
             parts: list[str] = []
 
             idx = int(total // s.step_bytes) if s.step_bytes > 0 else 0
-            k = f"self:{me}"
-            if idx > warned.get(k, 0):
+            if idx > replace_level(f"self:{me}", idx):
                 parts.append(f"Your files now total {fmt(total)}")
                 lane = lanes.lane(me)
                 big = _regen_lines(lane, cache, home)
@@ -522,32 +531,30 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
                     big = [f"{fmt(_size(e, cache))} at {_tilde(e['path'], home)}" for e in top if _size(e, cache)]
                 if big:
                     parts[-1] += " (largest: " + "; ".join(big) + ")"
-            warned[k] = idx
 
-            for child, parent in sorted((data.get("tree") or {}).items()):
-                if parent != me or child == me:
+            tree = data.get("tree") or {}
+            for child in sorted(tree):
+                if tree[child] != me or child == me:
                     continue
                 ctotal = lanes.total(child)
                 cidx = int(ctotal // s.step_bytes) if s.step_bytes > 0 else 0
-                ck = f"child:{child}"
-                if cidx > warned.get(ck, 0):
+                if cidx > replace_level(f"child:{child}", cidx):
                     name = (data.get("names") or {}).get(child, "")
                     parts.append(f"Subagent {child}" + (f" ({name})" if name else "") + f" now holds {fmt(ctotal)} of files")
-                warned[ck] = cidx
 
             fs_parts = []
             for hit in lanes.mounts.get(me, ()):
                 fk = f"fs:{me}:{hit[0]}"
                 if _low(hit, s):
-                    if not warned.get(fk):
+                    if not replace_level(fk, 1):
                         fs_parts.append(f"{_tilde(hit[0], home)} has {fmt(hit[1])} free of {fmt(hit[2])}")
-                    warned[fk] = 1
-                else:
-                    warned.pop(fk, None)
+                elif fk in warned:
+                    del warned[fk]
+                    changed = True
             if fs_parts:
                 parts.append("; ".join(fs_parts))
 
-            if json.dumps(state, sort_keys=True) != before:
+            if changed:
                 _save_state(key, state)
         if not parts:
             return None

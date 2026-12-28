@@ -214,6 +214,31 @@ def test_a_chat_with_no_recorded_paths_never_touches_the_backend(home, monkeypat
     assert df.step_note(Agent("empty")) is None
     assert touched == []
 
+def test_unchanged_warnings_skip_json_encoding_and_observe_rearm(home, monkeypatch):
+    import json
+
+    settings(monkeypatch, step_bytes=10)
+    parent = Agent("root")
+    child = Agent("root", "child")
+    cp.record(child, [{"path": str(home / "file"), "size": 15}], "write_file")
+    assert "Subagent child" in df.step_note(parent, kick=False)
+    writes = []
+
+    def dumps(*args, **kwargs):
+        writes.append(1)
+        return json.dumps(*args, **kwargs)
+
+    monkeypatch.setattr(df, "json", SimpleNamespace(loads=json.loads, dumps=dumps))
+    assert df.step_note(parent, kick=False) is None
+    assert not writes
+    state = df._state_file("root")
+    state.write_text(json.dumps({"warned": {"self:root": 1, "child:child": 0}}), encoding="utf-8")
+    note = df.step_note(parent, kick=False)
+    assert "Subagent child" in note and "Your files" not in note
+    assert len(writes) == 1
+    assert json.loads(state.read_text(encoding="utf-8"))["warned"]["child:child"] == 1
+
+
 def test_steps_read_first_mount_sample_per_lane_without_rescanning_paths(home, monkeypatch):
     settings(monkeypatch, min_free_bytes=10)
     parent = Agent("root")
