@@ -747,6 +747,9 @@ def _stage_turn_user_message(
     matches this turn (a stale handoff must not replace later input; voice turns
     compare the clean override). Returns ``(user_msg, pending_cli_message)``."""
     pending_cli_message = getattr(agent, "_pending_cli_user_message", None)
+    if (isinstance(pending_cli_message, dict) and getattr(agent, "_resume_turn_rows", None) is not None
+            and pending_cli_message.get("display_kind") == "steer"):
+        return pending_cli_message, pending_cli_message
     expected_persist_content = (
         persist_user_message if persist_user_message is not None else user_message
     )

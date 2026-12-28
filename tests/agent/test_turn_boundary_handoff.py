@@ -364,6 +364,27 @@ def test_a_cancelled_request_does_not_stop_the_turn(tmp_path):
     assert _run(agent, "hi")["final_response"] == "done"
 
 
+def test_only_steers_after_compaction_do_not_replace_a_prior_turn():
+    from agent.authorship import AGENT_MESSAGE, injected, typed, user_row
+    from agent.prompt_builder import steer_user_row
+    from agent.turn_context import _stage_turn_user_message
+
+    earlier = user_row("earlier turn", typed())
+    summary = {"role": "assistant", "content": "summary", "_compressed_summary": True}
+    steer = steer_user_row("> Keep the file?\n\nYes.", typed())
+    notice = steer_user_row("reported by a peer", injected(AGENT_MESSAGE))
+    history = [earlier, summary, steer, notice]
+    agent = SimpleNamespace()
+    expected = steer["content"]
+    assert boundary.adopt_turn(history, agent) == expected
+    assert history == [earlier, summary]
+    assert agent._resume_turn_rows == [notice]
+    staged, _ = _stage_turn_user_message(agent, "admission", None, None, None, "notice", {})
+    assert staged["content"] == expected
+    assert staged["display_kind"] == "steer"
+    assert staged["display_metadata"]["authorship"]["by"] == "user"
+
+
 def test_pending_tool_calls_names_only_unanswered_calls():
     rows = [{"role": "user", "content": "x"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "t", "arguments": "{}"}},

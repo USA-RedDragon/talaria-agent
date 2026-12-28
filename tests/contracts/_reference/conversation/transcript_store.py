@@ -522,8 +522,7 @@ def conversation_dicts(rows: Sequence[_StoredRow], *, include_lineage: bool, rep
     if repair_alternation and messages:
         tail: list = []
         if keep_turn_tail:
-            anchor = next((i for i in range(len(messages) - 1, -1, -1)
-                           if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+            anchor = policy.turns.resume_input_index(messages)
             if anchor is not None:
                 messages, tail = messages[:anchor + 1], messages[anchor + 1:]
         policy.repair_message_sequence(messages)

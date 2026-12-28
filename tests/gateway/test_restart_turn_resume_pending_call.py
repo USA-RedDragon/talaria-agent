@@ -127,6 +127,45 @@ def test_resume_runs_the_stored_call_not_a_new_model_call(tmp_path, name, args):
     assert "Orphan recovery" not in rows[2]["content"]
 
 
+def test_resume_keeps_a_steer_adjacent_to_the_admission_separate(tmp_path):
+    from agent.authorship import typed
+    from agent.prompt_builder import steer_user_row
+
+    db = owner_store(tmp_path)
+    create_session(db, session_id="s1", source="api_server", model="test/model")
+    append_message(db, "s1", "user", "do the thing", display_metadata={"authorship": typed()})
+    live = steer_user_row("> Which one?\n\nThe second.", typed())
+    append_message(db, "s1", **live)
+    agent = _agent(db, "s1", ["web_search"])
+    agent.client.chat.completions.create.side_effect = [_response("done")]
+    result = _resume_through_gateway(db, agent)
+    assert result["final_response"] == "done"
+    sent = agent.client.chat.completions.create.call_args.kwargs["messages"]
+    assert "\n\n".join(m["content"] for m in sent if m["role"] == "user") == "do the thing\n\n" + live["content"]
+    assert [m["role"] for m in conversation(db, "s1")] == ["user", "user", "assistant"]
+
+
+def test_resume_retains_live_steers_without_changing_the_historical_prefix():
+    from agent.authorship import AGENT_MESSAGE, injected, typed, user_row
+    from agent.prompt_builder import steer_user_row
+    from gateway.run import _build_gateway_agent_history
+
+    previous = steer_user_row("previous guidance", typed())
+    previous["timestamp"] = 1700000000
+    prefix = [previous, {"role": "assistant", "content": "Done."}]
+    live = steer_user_row("> Try again?\n\nYes.", typed())
+    live["timestamp"] = 1700000100
+    peer = steer_user_row("peer update", injected(AGENT_MESSAGE))
+    history = prefix + [user_row("new ask", typed()), live, peer]
+    normal, _ = _build_gateway_agent_history(prefix, inject_timestamps=True)
+    resumed, _ = _build_gateway_agent_history(history, inject_timestamps=True, keep_turn_tail=True)
+    assert resumed[:len(prefix)] == normal
+    for actual, original in zip(resumed[-2:], [live, peer], strict=True):
+        assert actual["content"] == original["content"]
+        assert actual["display_metadata"] == original["display_metadata"]
+        assert actual["display_kind"] == "steer"
+
+
 def test_a_normal_turn_still_cleans_a_crash_orphan(tmp_path):
     """Not a resume: the dangling tail of a crashed turn is still answered as an orphan (unchanged)."""
     from gateway.run import _build_gateway_agent_history

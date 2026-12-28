@@ -181,8 +181,8 @@ def adopt_turn(history: list[dict], agent: Any) -> Any:
     message without a second write, the rows after it are restored by ``play_resume``. Returns the input's
     content (the turn's message), or None when the history holds no input row."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
-    idx = next((i for i in range(len(history) - 1, -1, -1)
-                if isinstance(history[i], dict) and history[i].get("role") == "user"), None)
+    from session_rules.turns import resume_input_index
+    idx = resume_input_index(history)
     if idx is None:
         return None
     anchor, tail = history[idx], list(history[idx + 1:])

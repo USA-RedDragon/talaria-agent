@@ -94,6 +94,23 @@ def drop_stale_api_content(msg: dict[str, Any]) -> None:
 STEER_DISPLAY_KIND = "steer"
 
 
+def resume_input_index(messages: list[dict]) -> Optional[int]:
+    """Find the admission, not a mid-turn steer. Never reach behind a compacted turn."""
+    first_steer = None
+    for i in range(len(messages) - 1, -1, -1):
+        row = messages[i]
+        if not isinstance(row, dict):
+            continue
+        if first_steer is not None and row.get("_compressed_summary"):
+            break
+        if row.get("role") != "user":
+            continue
+        if row.get("display_kind") != STEER_DISPLAY_KIND:
+            return i
+        first_steer = i
+    return first_steer
+
+
 PARTIAL_FAILED_TURN_NOTICE = (
     "This turn stopped before it finished. Some actions may already have run; verify their effects. "
     "Your message is kept; I read it with your next message."
@@ -1336,7 +1353,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             and split_user_originated_turn(prev)[0] is None
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
-            and prev.get("display_kind") != STEER_DISPLAY_KIND
+            and prev.get("display_kind") != STEER_DISPLAY_KIND and msg.get("display_kind") != STEER_DISPLAY_KIND
             # Plain-text only, and never a passive (``observed``) row into an addressed turn: the merged
             # row keeps observed=True, so replay would fold the addressed text into the group context.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))

@@ -1862,8 +1862,8 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         from session_rules.turns import repair_message_sequence
         tail: list[dict[str, Any]] = []
         if keep_turn_tail:
-            anchor = next((i for i in range(len(messages) - 1, -1, -1)
-                           if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+            from session_rules.turns import resume_input_index
+            anchor = resume_input_index(messages)
             if anchor is not None:
                 messages, tail = messages[:anchor + 1], messages[anchor + 1:]
         repaired = repair_message_sequence(None, messages)

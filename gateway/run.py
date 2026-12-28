@@ -1253,8 +1253,10 @@ def _build_gateway_agent_history(
     agent_history: list[dict[str, Any]] = []
     observed_group_context: list[str] = []
     separate_observed_context = _uses_telegram_observed_group_context(channel_prompt)
+    from session_rules.turns import STEER_DISPLAY_KIND, resume_input_index
+    resume_start = resume_input_index(history) if keep_turn_tail and history else None
 
-    for msg in history or []:
+    for index, msg in enumerate(history or []):
         role = msg.get("role")
         # session_meta rows are transcript logging, not LLM input; the agent rebuilds its own system prompt.
         if not role or role in {"session_meta", "system"}:
@@ -1287,7 +1289,11 @@ def _build_gateway_agent_history(
                     continue
             # Keep user timestamps for the stale-dangerous-confirmation stripper in agent/replay_cleanup.py.
             entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
-            if inject_timestamps and role == "user" and isinstance(content, str) and not is_compaction_scaffolding(msg):
+            if resume_start is not None and index >= resume_start and msg.get("display_kind") == STEER_DISPLAY_KIND:
+                entry["display_kind"] = msg["display_kind"]
+                if msg.get("display_metadata"):
+                    entry["display_metadata"] = msg["display_metadata"]
+            elif inject_timestamps and role == "user" and isinstance(content, str) and not is_compaction_scaffolding(msg):
                 rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
                 # Preserve only a sidecar matching the complete rendered message,
                 # optionally followed by the normal context separator. Cleanup
@@ -1309,10 +1315,7 @@ def _build_gateway_agent_history(
     # cleanup together so a middle-of-history rewrite cannot break the prefix cache.
     tail: list[dict[str, Any]] = []
     if keep_turn_tail:
-        # gateway.restart_turn_handoff_boundary: the rows after the last user row are a handed-off turn's own
-        # steps. Its last tool calls have no result because they run on resume, not because a crash cut them.
-        anchor = next((i for i in range(len(agent_history) - 1, -1, -1)
-                       if agent_history[i].get("role") == "user"), None)
+        anchor = resume_input_index(agent_history)
         if anchor is not None:
             agent_history, tail = agent_history[:anchor + 1], agent_history[anchor + 1:]
     agent_history = canonicalize_replay_history(agent_history) + tail

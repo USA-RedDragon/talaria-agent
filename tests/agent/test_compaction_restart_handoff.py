@@ -96,11 +96,11 @@ def _call():
     return SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name="web_search", arguments="{}"))
 
 
-def _run(agent, text, history):
+def _run(agent, text, history, **kwargs):
     with patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), \
          patch.object(agent, "_cleanup_task_resources"), \
          patch("model_tools.handle_function_call", return_value="search result"):
-        return agent.run_conversation(text, conversation_history=history)
+        return agent.run_conversation(text, conversation_history=history, **kwargs)
 
 
 def _summaries(db):
@@ -198,6 +198,59 @@ def test_stop_handoff_around_a_compaction_continues_on_the_compacted_chat(db, wi
     _assert_consistent(db, summ, first, second)
     sent = json.dumps(second.client.chat.completions.create.call_args.kwargs["messages"])
     assert sent.count("[CONTEXT COMPACTION") == 1 and sent.count(ASK) == 1
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("steer", [False, True])
+def test_gateway_reclaims_original_input_after_acknowledging_quote(db, window, compact, steer):
+    from agent import decision_ledger
+    from agent.authorship import typed
+    from agent.conversation_compression_scaffolding import user_authored_parts
+    from gateway.run import _build_gateway_agent_history
+    from persistence.conversation.messages import ConversationRequest
+
+    quote = "> Reject a damaged icon?\n\nThat's probably most appropriate.\n\n> Keep the log?\n\nYes."
+    admission = ASK if steer else quote
+    acknowledgement = "I recorded the decision to reject damaged icons."
+    first = _gateway_agent(db)
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs["messages"])
+        if steer and len(calls) == 1:
+            first.steer(quote, authorship=typed())
+            return _response("Checking the inputs.", [_call()], prompt_tokens=OVER if compact else 10)
+        if not steer and compact and len(calls) == 1:
+            return _response("Checking the inputs.", [_call()], prompt_tokens=OVER)
+        boundary.request(first)
+        call = _call()
+        call.id = "record"
+        return _response(acknowledgement, [call])
+
+    first.client.chat.completions.create.side_effect = model
+    with _summarizer():
+        result = _run(first, admission, conversation(db, SID), user_authorship=typed())
+        assert result.get("handed_off")
+        assert len(_summaries(db)) == int(compact)
+        assert any(quote in m["content"] for m in calls[-1] if m["role"] == "user")
+        stored = conversation(db, SID, ConversationRequest(repair_alternation=True, keep_turn_tail=True))
+        assert any(quote in user_authored_parts(m) for m in stored)
+        history, _ = _build_gateway_agent_history(stored, keep_turn_tail=True, inject_timestamps=True)
+        second = _gateway_agent(db)
+        boundary.adopt_turn(history, second)
+        second.client.chat.completions.create.side_effect = [_response("Checked.")]
+        final = _run(second, admission, history, user_authorship=typed())
+
+    assert final["final_response"] == "Checked."
+    sent = second.client.chat.completions.create.call_args.kwargs["messages"]
+    assert any(m.get("content") == acknowledgement for m in sent)
+    assert sum(m["content"].count(quote) for m in sent if m["role"] == "user") == 1
+    rows = final["messages"]
+    assert sum(quote in user_authored_parts(m) for m in rows) == 1
+    if steer:
+        ledger = decision_ledger.capture(decision_ledger.Ledger(), rows, 0, len(rows))
+        assert [entry.text for entry in ledger.entries if entry.kind == "USER" and quote in entry.text] == [quote]
+        assert sum(m["content"].count(admission) for m in sent if m["role"] == "user") == 1
 
 
 def test_positive_control_a_second_compaction_on_the_next_gateway_is_caught(db, window):
