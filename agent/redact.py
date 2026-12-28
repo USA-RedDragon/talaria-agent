@@ -527,7 +527,7 @@ _JSON_FIELD_ESCAPED_RE = re.compile(rf'((\\+)"{_JSON_KEY_NAMES}\2")\s*:\s*\2"([^
 # list above misses affixed names that the ENV and YAML passes already accept (#147240). The callback
 # applies the YAML pass's word set at a word boundary, then the shared assignment gate.
 # The value may carry JSON escapes (``"s3cret\\value"``): ``\\.`` consumes each escape pair whole.
-_JSON_ANY_KEY_FIELD_RE = re.compile(r'("([A-Za-z0-9_.\-]{1,128}+)")\s*+:\s*+"((?:[^"\\\n]|\\.)++)"')
+_JSON_ANY_KEY_FIELD_RE = re.compile(r'("([A-Za-z0-9_.\-]{1,128}+)")\s*+:\s*+"((?:[^"\\\n]++|\\.)++)"')
 # The same field inside a JSON-encoded string (``{"output": "{\\"DB_PASSWORD\\": \\"…\\"}"}``),
 # like _JSON_FIELD_ESCAPED_RE does for the closed key list: group 2 is the escape run.
 _JSON_ANY_KEY_FIELD_ESCAPED_RE = re.compile(

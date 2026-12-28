@@ -305,3 +305,31 @@ def test_compaction_strict_scan_bytes(monkeypatch):
             _force_full_scans(mp)
             expected = c._serialize_for_summary(rows).encode()
         assert c._serialize_for_summary(rows).encode() == expected, seed
+
+
+def test_json_scan_preserves_escaped_values_and_scales():
+    import json
+    import random
+    import re
+    import time
+    from statistics import median
+
+    from agent.redact import _JSON_ANY_KEY_FIELD_RE
+
+    reference = re.compile(r'("([A-Za-z0-9_.\-]{1,128}+)")\s*+:\s*+"((?:[^"\\\n]|\\.)++)"')
+    rng = random.Random(399)
+    for _ in range(512):
+        value = "".join(rng.choices('Aa0"\\\n\t\r🌐', k=rng.randrange(80)))
+        encoded = json.dumps({"DB_PASSWORD": value}, ensure_ascii=False)
+        text = f'{encoded} "a": "{value}" "b":"tail"'
+        assert _JSON_ANY_KEY_FIELD_RE.findall(text) == reference.findall(text)
+
+    log = json.dumps({"output": "test_cases/fixture.py::test_one PASSED\n" * 8000})
+    costs = {True: [], False: []}
+    for fast in [True, False, False, True] * 2:
+        pattern = _JSON_ANY_KEY_FIELD_RE if fast else reference
+        start = time.thread_time_ns()
+        match = pattern.fullmatch(log, 1, len(log) - 1)
+        costs[fast].append(time.thread_time_ns() - start)
+        assert match and match[3] == log[12:-2]
+    assert median(costs[True]) < median(costs[False]) * 0.7, costs
