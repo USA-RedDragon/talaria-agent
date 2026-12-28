@@ -325,6 +325,29 @@ def test_bulk_delete_does_not_walk_each_ledger_paths_ancestors(size, store, back
     assert spent < 2
 
 
+def test_delete_prunes_inner_items_once_for_all_successes(store, backend, monkeypatch):
+    root = f"{HOME}/work"
+    files = [f"{root}/out{i}" for i in range(50)]
+    other = [f"{HOME}/other/{i}" for i in range(2000)]
+    entries = [{"path": p, "by": CHAT, "source": "trace", "time": 1} for p in files + other]
+    inner = {p: {"items": [{"path": p + "/build"}]} for p in other}
+    items = [files[0], files[0] + "//child", files[0] + "0", files[1], files[1] + "/child"]
+    inner[root] = {"items": [{"path": p} for p in items]}
+    path = cp._file(CHAT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"entries": entries, "home": HOME, "inner": inner}), encoding="utf-8")
+    before = cp._snapshot(CHAT)
+    monkeypatch.setattr(cp, "_bulk_unlink", lambda run, batch: set(files[::2]))
+    checks = _count(monkeypatch, cp, "_within")
+    result = cp.delete(_agent(CHAT), [root])
+    assert set(result["deleted"]) == set(files[::2])
+    assert root in result["refused"]
+    assert before["inner"] == inner
+    inner[root]["items"] = [{"path": p} for p in items[2:]]
+    assert cp._snapshot(CHAT)["inner"] == inner
+    assert len(checks) < len(other) * 2
+
+
 def test_command_cache_roots_reads_each_command_once(monkeypatch):
     commands = [f"cd /w/{i} && GOCACHE=/c/gc{i % 5} go build ./... && echo {i}" for i in range(20_000)]
     splits = _count(monkeypatch, cache_paths, "split_words")

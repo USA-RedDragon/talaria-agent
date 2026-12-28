@@ -2503,7 +2503,6 @@ def delete(agent: Any, paths: list[str]) -> dict:
                 continue
             if not inside:  # the folder above stays recorded; it may hold more of the lane's work
                 edit.row(e).update(exists=False, checked=time.time(), deleted_by=me)
-            _forget_inner_edit(edit, p)
             deleted.append(p)
             methods[p] = method
         if bulk_entries:
@@ -2517,9 +2516,10 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     continue
                 if p in index:
                     edit.row(e).update(exists=False, checked=time.time(), deleted_by=me)
-                _forget_inner_edit(edit, p)
                 deleted.append(p)
                 methods[p] = "rmdir" if e.get("dir") else "rm"
+        if deleted:
+            _forget_inner_edit(edit, deleted)
     out = {"ok": bool(deleted or already_gone) and not refused and not unknown, "deleted": deleted,
            "methods": methods, "refused": refused, "unknown": unknown}
     if already_gone:
@@ -3352,14 +3352,27 @@ def inner_items(agent: Any, data: dict, entries: list[dict], run: Optional[Run] 
     return list({r["path"]: r for r in reversed(rows)}.values())[::-1]
 
 
-def _forget_inner_edit(edit: _Edit, path: str) -> None:
-    inner = edit.get("inner") or {}
-    if not isinstance(inner, dict):
+def _forget_inner_edit(edit: _Edit, deleted: list[str]) -> None:
+    inner = edit.get("inner")
+    if not inner or not isinstance(inner, dict):
         return
+    exact = set(deleted)
+    prefixes = {p.rstrip("/") for p in deleted}
+
+    def removed(path: str) -> bool:
+        if path in exact:
+            return True
+        slash = path.rfind("/")
+        while slash >= 0:
+            if path[:slash] in prefixes:
+                return True
+            slash = path.rfind("/", 0, slash)
+        return False
+
     out, changed = {}, False
     for folder, got in inner.items():
         if isinstance(got, dict) and isinstance(got.get("items"), list):
-            kept = [i for i in got["items"] if not _within(str(i.get("path")), path)]
+            kept = [i for i in got["items"] if not removed(str(i.get("path")))]
             if len(kept) != len(got["items"]):
                 got, changed = {**got, "items": kept}, True
         out[folder] = got
