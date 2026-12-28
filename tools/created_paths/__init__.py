@@ -2301,6 +2301,21 @@ def _bulk_unlink(run: Run, items: list[tuple[str, str]]) -> set[str]:
     return deleted
 
 
+def _delete_candidates(ledger: _Ledger, wanted: list[str]) -> Iterable[dict]:
+    ix = ledger.ix
+    if ix is None or not ix.unique:
+        return _all_entries(ledger.data)
+    paths = set(wanted)
+    last = None
+    for prefix in sorted(p.rstrip("/") + "/" for p in wanted if _valid_path(p)):
+        if last is not None and prefix.startswith(last):
+            continue
+        last = prefix
+        paths.update(_ancestors(prefix[:-1]))
+        paths.update(ix.under(prefix))
+    return (ix.index[p] for p in paths if p in ix.index)
+
+
 def delete(agent: Any, paths: list[str]) -> dict:
     """Delete ``paths`` of the agent's own lane (its chat's own and its subagents', recorded as made by an agent
     of the chat) and record them as gone, in one step and without an approval card. Never a path of another
@@ -2337,11 +2352,6 @@ def delete(agent: Any, paths: list[str]) -> dict:
     unknown: list[str] = []
     with _editing(key) as edit:
         data = edit.data
-        real = {id(r): r for r in _all_entries(data)}
-
-        def mut(e: dict) -> dict:
-            return edit.row(e) if real.get(id(e)) is e else e
-
         finished = set(data.get("finished") or [])
         live = _live_below(agent, data, finished) - {me}
         mine = _ledger_lane_test(edit.ledger, me)
@@ -2355,7 +2365,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
             return hit
 
         index, gone, unindexed = {}, {}, []
-        for e in _all_entries(data):
+        for e in _delete_candidates(edit.ledger, wanted):
             p = e.get("path")
             exists = e.get("exists", True)
             if exists:
@@ -2451,7 +2461,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
             if why:
                 refused[p] = why
                 if not inside and not synthetic:
-                    _keep_refused(mut(e), why, me, data, now=time.time())
+                    _keep_refused(edit.row(e), why, me, data, now=time.time())
                 continue
             if p in bulk:
                 bulk_entries[p] = e
@@ -2466,14 +2476,14 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     code, out, method = _delete_path(run, key, p)
             except Exception as exc:
                 refused[p] = str(exc) if isinstance(exc, DeviceRefused) else f"the delete failed: {exc}"
-                None if inside else _keep_refused(mut(e), refused[p], me, data, now=time.time())
+                None if inside else _keep_refused(edit.row(e), refused[p], me, data, now=time.time())
                 continue
             if code != 0 or "GONE" not in out:
                 refused[p] = "it is still there after the delete"
-                None if inside else _keep_refused(mut(e), refused[p], me, data, now=time.time())
+                None if inside else _keep_refused(edit.row(e), refused[p], me, data, now=time.time())
                 continue
             if not inside:  # the folder above stays recorded; it may hold more of the lane's work
-                mut(e).update(exists=False, checked=time.time(), deleted_by=me)
+                edit.row(e).update(exists=False, checked=time.time(), deleted_by=me)
             _forget_inner_edit(edit, p)
             deleted.append(p)
             methods[p] = method
@@ -2484,10 +2494,10 @@ def delete(agent: Any, paths: list[str]) -> dict:
                     refused[p] = ("directory kept: it has remaining contents or could not be safely removed"
                                   if e.get("dir") else "the tracked path could not be safely removed")
                     if p in index:
-                        _keep_refused(mut(e), refused[p], me, data, now=time.time())
+                        _keep_refused(edit.row(e), refused[p], me, data, now=time.time())
                     continue
                 if p in index:
-                    mut(e).update(exists=False, checked=time.time(), deleted_by=me)
+                    edit.row(e).update(exists=False, checked=time.time(), deleted_by=me)
                 _forget_inner_edit(edit, p)
                 deleted.append(p)
                 methods[p] = "rmdir" if e.get("dir") else "rm"

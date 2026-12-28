@@ -59,6 +59,40 @@ def tool(agent, action, paths=None, reason=""):
     return json.loads(cp.leftovers_tool(action, paths=paths, reason=reason, agent=agent))
 
 
+def test_warm_delete_limits_planning_to_requested_subtrees_and_ancestors(home, monkeypatch):
+    agent, sibling = A(subagent_id="sa-1"), A(subagent_id="sa-2")
+    root, blocked = home / "target", home / "blocked"
+    root.mkdir()
+    blocked.mkdir()
+    paths = [root / f"f{i:02d}" for i in range(24)]
+    child, other = blocked / "child", root / "other"
+    for p in [*paths, child, other]:
+        p.touch()
+    cp.record(agent, [{"path": str(root), "dir": True}, *({"path": str(p)} for p in paths)], "write_file")
+    cp.record(sibling, [{"path": str(other)}, {"path": str(blocked), "dir": True}], "write_file")
+    cp.record(agent, [{"path": str(child)}], "write_file")
+    cp.remember_home("chat-1", str(home))
+    ledger = cp._ledger("chat-1")
+    ledger.ix = ledger.take_index()
+    assert ledger.ix.unique and str(paths[0]) in ledger.ix.covered_by
+    cp._settle_candidates(ledger, "sa-1")
+    cp._other_chat_paths("chat-1", {str(root)})
+    scan = cp._all_entries
+
+    def unrelated(data):
+        assert data is not ledger.data, "delete rescanned the whole indexed ledger"
+        return scan(data)
+
+    monkeypatch.setattr(cp, "_all_entries", unrelated)
+    result = tool(agent, "delete", [str(root), str(paths[0]), str(child)])
+    assert result["deleted"] == list(map(str, paths))
+    assert result["refused"] == {
+        str(child): "it is inside a tracked path outside your lane",
+        str(root): "it overlaps a tracked path outside your lane",
+    }
+    assert child.exists() and list(root.iterdir()) == [other]
+
+
 def test_a_parent_deletes_a_finished_subagents_kept_dir_in_one_step(home):
     root, child = A(), A(subagent_id="sa-1", goal="Build the thing\nmore")
     d = made(home, child, "kept")
