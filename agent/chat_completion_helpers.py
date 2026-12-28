@@ -1200,10 +1200,15 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     """
     # The effort floor on the STALE timeout lives inside _compute_non_stream_stale_timeout so the
     # run-budget cap still bounds it; here the floor only raises the TTFB/idle implicit defaults.
-    stale_timeout = agent._compute_non_stream_stale_timeout(api_kwargs)
+    compute = agent._compute_non_stream_stale_timeout
+    if getattr(compute, "accepts_context_estimate", False) is True:
+        est_tokens = estimate_request_context_tokens(api_kwargs)
+        stale_timeout = compute(api_kwargs, est_tokens=est_tokens)
+    else:
+        stale_timeout = compute(api_kwargs)
+        est_tokens = estimate_request_context_tokens(api_kwargs)
     codex = agent.api_mode == "codex_responses"
     openai_codex_backend = _is_openai_codex_backend(agent)
-    est_tokens = estimate_request_context_tokens(api_kwargs)
     effort_floor = _high_effort_silence_floor(agent) if codex else 0.0
     codex_floor = 0.0
     # Local Responses servers keep their configured local stale/TTFB grace: the hosted

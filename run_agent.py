@@ -594,7 +594,7 @@ class AIAgent(
             return reasoning_floor, False
         return 90.0, True
 
-    def _compute_non_stream_stale_timeout(self, api_payload: Any) -> float:
+    def _compute_non_stream_stale_timeout(self, api_payload: Any, *, est_tokens: int | None = None) -> float:
         """Effective non-stream stale timeout for ``api_payload`` (an ``api_kwargs`` dict or legacy ``messages``
         list), scaled by estimated context size and capped by the run budget."""
         stale_base, uses_implicit_default = self._resolved_api_call_stale_timeout_base()
@@ -604,7 +604,8 @@ class AIAgent(
 
         from agent.chat_completion_helpers import _high_effort_silence_floor, cap_to_run_budget, estimate_request_context_tokens
         from agent.output_budget_timeout import output_budget_stale_multiplier
-        est_tokens = estimate_request_context_tokens(api_payload)
+        if est_tokens is None:
+            est_tokens = estimate_request_context_tokens(api_payload)
         explicit = self._stale_timeout_is_explicit()
         # The context tiers raise only an implicit base: an explicit value can shorten patience (#115024).
         timeout = stale_base if explicit else (
@@ -620,6 +621,8 @@ class AIAgent(
         if not explicit:
             timeout = cap_to_run_budget(self, timeout)
         return timeout
+
+    _compute_non_stream_stale_timeout.accepts_context_estimate = True
 
     def _stale_timeout_is_explicit(self) -> bool:
         """True when the user explicitly configured the stale timeout (config or env var); implicit values

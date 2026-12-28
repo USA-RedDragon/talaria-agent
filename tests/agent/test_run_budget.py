@@ -85,6 +85,28 @@ def test_constructor_arg_wins_over_config(monkeypatch, tmp_path):
 
 # ── stale-timeout deadline scaling ─────────────────────────────────────────
 
+def test_watchdogs_share_one_estimate_per_attempt(monkeypatch, tmp_path):
+    from agent import chat_completion_helpers as helpers
+
+    agent = _make_agent(tmp_path, monkeypatch)
+    agent.api_mode = "codex_responses"
+    payload = {"input": [{"type": "input_text", "text": "ok"}]}
+    estimates = []
+    estimate = helpers.estimate_request_context_tokens
+
+    def measure(packet):
+        estimates.append(estimate(packet))
+        return estimates[-1]
+
+    monkeypatch.setattr(helpers, "estimate_request_context_tokens", measure)
+    small = helpers._resolve_nonstream_watchdogs(agent, payload)
+    payload["input"][0]["text"] = "x" * 500_000
+    large = helpers._resolve_nonstream_watchdogs(agent, payload)
+    assert small.est_tokens < 100_000 < large.est_tokens
+    assert small.stale_timeout < large.stale_timeout
+    assert estimates == [small.est_tokens, large.est_tokens]
+
+
 def test_no_budget_stale_timeout_unchanged(monkeypatch, tmp_path):
     """Without a run budget the implicit 90s default is untouched."""
     import run_agent
