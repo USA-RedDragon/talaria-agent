@@ -101,6 +101,23 @@ class TestGatewayPidState:
         assert calls["lock_active"] == 2
 
 
+    def test_status_updates_reuse_process_birth(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+        reads = []
+
+        def birth(pid):
+            reads.append(pid)
+            return 123
+
+        monkeypatch.setattr(status, '_get_process_start_time', birth)
+        monkeypatch.setattr(status, '_runtime_status_state', None)
+        status._prepare_runtime_status_update(load_existing=False)
+        reads.clear()
+        for count in range(10):
+            _, record, _ = status._prepare_runtime_status_update(active_agents=count)
+            assert (record['pid'], record['start_time'], record['active_agents']) == (os.getpid(), 123, count)
+        assert len(reads) == 0
+
     def test_get_running_pid_falls_back_to_live_lock_record(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         pid_path = tmp_path / "gateway.pid"

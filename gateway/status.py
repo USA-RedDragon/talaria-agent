@@ -1103,7 +1103,8 @@ def _prepare_runtime_status_update(
     global _runtime_status_state_path, _runtime_status_state
     path = _get_runtime_status_path()
     with _runtime_status_state_lock:
-        if reload_existing or _runtime_status_state_path != path or _runtime_status_state is None:
+        refresh = reload_existing or _runtime_status_state_path != path or _runtime_status_state is None
+        if refresh:
             _runtime_status_state_path = path
             _runtime_status_state = (
                 (_read_json_file(path) if load_existing else None) or _build_runtime_status_record())
@@ -1111,7 +1112,10 @@ def _prepare_runtime_status_update(
         # submit() copies again, so the previous snapshot can be handed out as-is.
         previous_payload = _runtime_status_state
         payload = copy.deepcopy(previous_payload)
-        current_record = _build_pid_record()
+        if refresh or payload.get('pid') != os.getpid() or payload.get('start_time') is None:
+            current_record = _build_pid_record()
+        else:
+            current_record = dict(pid=os.getpid(), kind=_GATEWAY_KIND, argv=_record_argv(), start_time=payload['start_time'])
         payload.setdefault("platforms", {})
         if not isinstance(payload["platforms"], dict):
             payload["platforms"] = {}
