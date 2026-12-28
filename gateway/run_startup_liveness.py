@@ -18,7 +18,7 @@ def start_cpu_observability(runner, loop: asyncio.AbstractEventLoop) -> None:
     from gateway.run import get_hermes_home
 
     if gc.isenabled() and gc.get_threshold() == (2000, 10, 10):
-        gc.set_threshold(4000, 10, 10)
+        gc.set_threshold(4000, 10, 64)
 
     with _log_suppressed(logging.DEBUG, "Failed to start the gateway CPU sampler", exc_info=True):
         from gateway import cpu_sampler, rpc_latency, stall_watchdog
