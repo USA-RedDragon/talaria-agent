@@ -48,6 +48,43 @@ def _msg(role, content):
     return {"role": role, "content": content}
 
 
+def test_large_tool_history_reuses_fingerprints_within_turn(monkeypatch):
+    from agent import usage_anchor
+
+    rows = [_msg("tool", f"{i}: " + "status ▶ " * 2400) for i in range(80)]
+    cache = {}
+    anchor = capture_usage_anchor(600000, 300, rows, round_cache=cache)
+    assert anchor == capture_usage_anchor(600000, 300, rows)
+    original = usage_anchor.message_fingerprint
+    visits = []
+
+    def count(row):
+        visits.append(row)
+        return original(row)
+
+    monkeypatch.setattr(usage_anchor, "message_fingerprint", count)
+    assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
+    assert len(visits) == 1
+    rows[-3]["content"] = rows[-3]["content"][:-1] + "!"
+    assert anchored_context_tokens(rows, anchor, round_cache=cache) is None
+    assert capture_usage_anchor(600000, 300, rows, round_cache=cache) == capture_usage_anchor(600000, 300, rows)
+
+
+def test_prefix_text_budget_falls_back_without_ignoring_mutations(monkeypatch):
+    from sys import getsizeof
+
+    from agent import usage_anchor
+
+    rows = [_msg("tool", str(i) * 10000) for i in range(4)]
+    cache = {}
+    anchor = capture_usage_anchor(600000, 300, rows, round_cache=cache)
+    monkeypatch.setattr(usage_anchor, "_PREFIX_TEXT_BYTES", getsizeof(rows[0]["content"]))
+    assert anchored_context_tokens(rows, anchor, round_cache=cache) == 600300
+    assert len(cache["usage_prefix"]) == 1
+    rows[1]["content"] = "changed"
+    assert anchored_context_tokens(rows, anchor, round_cache=cache) is None
+
+
 def _image_msg():
     # ~40KB of fake base64 — the rough estimator charges a flat 1500
     # tokens per image part regardless of true provider accounting.

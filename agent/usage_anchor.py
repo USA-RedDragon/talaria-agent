@@ -31,6 +31,7 @@ USAGE_ANCHOR_MODEL_CONFIG_KEY = "_usage_anchor"
 _FINGERPRINT_KEYS = ("role", "content", "api_content", "tool_call_id", "tool_calls")
 _PREFIX_ROWS = 4096
 _PREFIX_BYTES = 2 * 1024 * 1024
+_PREFIX_TEXT_BYTES = 16 * 1024 * 1024
 
 
 def message_fingerprint(msg: Any) -> Optional[str]:
@@ -46,12 +47,16 @@ def message_fingerprint(msg: Any) -> Optional[str]:
 
 
 def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_cache: dict) -> list:
+    """Budget borrowed immutable content separately from detached structure, up to 1M tokens of wide text."""
+    from sys import getsizeof
+
     from agent.codex_round import _retained_size, matches, snapshot
 
     previous = round_cache.get("usage_prefix", ())
     entries = []
     fps = []
     remaining = _PREFIX_BYTES
+    text_budget = _PREFIX_TEXT_BYTES
     for index, msg in enumerate(messages[:min(base_count, _PREFIX_ROWS)]):
         if type(msg) is not dict:
             break
@@ -65,8 +70,11 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
                 fp = None
         except (TypeError, RecursionError):
             break
-        remaining -= retained
-        if remaining < 0:
+        content = saved["content"]
+        borrowed = getsizeof(content) if type(content) is str else 0
+        remaining -= retained - borrowed
+        text_budget -= borrowed
+        if remaining < 0 or text_budget < 0 or retained > _PREFIX_BYTES:
             break
         if fp is None:
             fp = message_fingerprint(saved)
