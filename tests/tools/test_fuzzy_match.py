@@ -5,6 +5,31 @@ import pytest
 from tools.fuzzy_match import IDENTICAL_STRINGS_ERROR, fuzzy_find_and_replace
 
 
+def test_patch_misses_skip_impossible_scores_without_changing_ties(monkeypatch):
+    from tools import fuzzy_match
+
+    calls = []
+    ratio = fuzzy_match.SequenceMatcher.ratio
+
+    def count(matcher):
+        calls.append((matcher.a, matcher.b))
+        return ratio(matcher)
+
+    monkeypatch.setattr(fuzzy_match.SequenceMatcher, 'ratio', count)
+    anchor = 'abcdefghij'
+    lines = ['abcdefghik', 'abcdefghil', 'abcdefghim', 'abcdefghin', 'abcdefghxx']
+    lines.extend(f'xyz{n:07}' for n in range(200))
+    lines.extend(['a', 'x' * 500, anchor])
+    content = '\n'.join(lines)
+    spans = fuzzy_match._strategy_context_aware(content, anchor)
+    assert [content[a:b] for a, b in spans] == lines[:5] + [anchor]
+    assert len(calls) <= 5
+    calls.clear()
+    assert fuzzy_match.find_closest_lines(anchor, content, context_lines=0) == (
+        ' 208| abcdefghij\n---\n   1| abcdefghik\n---\n   2| abcdefghil')
+    assert len(calls) <= 3
+
+
 class TestExactMatch:
     def test_single_replacement(self):
         content = "hello world"

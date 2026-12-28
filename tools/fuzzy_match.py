@@ -10,6 +10,7 @@ still land on the intended region::
 """
 
 import bisect
+import heapq
 import re
 from difflib import SequenceMatcher
 from typing import Callable, Iterable, Optional
@@ -266,21 +267,24 @@ def _strategy_context_aware(content: str, pattern: str) -> list[Span]:
     n = len(pattern_lines)
     if n > len(content_lines):
         return []
-    first_pat = pattern_lines[0].strip()
-    last_pat = pattern_lines[-1].strip()
+    pattern_lines = [line.strip() for line in pattern_lines]
+    bounds = SequenceMatcher(None, '', pattern_lines[0])
 
-    def _sim(a: str, b: str) -> float:
-        return 1.0 if a == b else SequenceMatcher(None, a, b).ratio()
+    def similar(anchor: str, line: str) -> bool:
+        if anchor == line:
+            return True
+        bounds.set_seq2(anchor)
+        bounds.set_seq1(line)
+        return (bounds.real_quick_ratio() >= 0.80 and bounds.quick_ratio() >= 0.80
+                and SequenceMatcher(None, anchor, line).ratio() >= 0.80)
 
     def accept(i: int) -> bool:
-        block_lines = content_lines[i:i + n]
-        if _sim(first_pat, block_lines[0].strip()) < 0.80:
+        if not similar(pattern_lines[0], content_lines[i].strip()):
             return False
-        if _sim(last_pat, block_lines[-1].strip()) < 0.80:
+        if n > 1 and not similar(pattern_lines[-1], content_lines[i + n - 1].strip()):
             return False
-        return all(
-            not p_line.strip() or _sim(p_line.strip(), c_line.strip()) >= 0.80
-            for p_line, c_line in zip(pattern_lines, block_lines))
+        return all(not pattern_lines[j] or similar(pattern_lines[j], content_lines[i + j].strip())
+                   for j in range(1, n - 1))
 
     return _window_spans(content, content_lines, n, accept)
 
@@ -780,9 +784,25 @@ def find_closest_lines(old_string: str, content: str, context_lines: int = 2, ma
     if not anchor:
         return ""
 
-    scored = sorted(((SequenceMatcher(None, anchor, line.strip()).ratio(), i)
-                     for i, line in enumerate(content_lines) if line.strip()), key=lambda x: -x[0])
-    top = [s for s in scored if s[0] > 0.3][:max_results]
+    if not max_results:
+        return ""
+    bounds = SequenceMatcher(None, '', anchor)
+    best = []
+    for i, raw in enumerate(content_lines):
+        line = raw.strip()
+        if not line:
+            continue
+        floor = best[0][0] if len(best) == max_results else 0.3
+        bounds.set_seq1(line)
+        if bounds.real_quick_ratio() <= floor or bounds.quick_ratio() <= floor:
+            continue
+        score = 1.0 if line == anchor else SequenceMatcher(None, anchor, line).ratio()
+        if score > floor:
+            if len(best) == max_results:
+                heapq.heapreplace(best, (score, -i))
+            else:
+                heapq.heappush(best, (score, -i))
+    top = [(score, -i) for score, i in sorted(best, reverse=True)[:max_results]]
     if not top:
         return ""
 
