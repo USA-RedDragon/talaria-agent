@@ -221,3 +221,87 @@ def test_resumed_handoff_summary_redacted_before_iterative_prompt():
     prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
     assert "PREVIOUS SUMMARY:" in prompt
     _assert_clean(prompt)
+
+def _force_full_scans(monkeypatch):
+    import re
+
+    from agent import redact, redact_headers
+
+    always = re.compile("")
+    monkeypatch.setitem(vars(redact), "_DOTTED_TOKEN_GATE", always)
+    monkeypatch.setitem(vars(redact), "_TELEGRAM_GATE", always)
+    monkeypatch.setitem(vars(redact_headers), "_HEADER_SUFFIX", always)
+
+
+def test_compaction_strict_scan_cpu(monkeypatch):
+    import json
+    import time
+    from statistics import median
+
+    from tests.agent.test_codex_round_cpu import history
+
+    rows = history()
+    for i, row in enumerate(rows):
+        if row["role"] == "tool":
+            log = "".join(
+                f"{n}| [task {i}] test_cases/example_{n}.py::test_{i}_row_{n} PASSED 🟢\n"
+                for n in range(90)
+            )
+            row["content"] = json.dumps(dict(output=log, exit_code=0), ensure_ascii=False)
+    calls = []
+
+    def summarize(self, messages, *args, **kwargs):
+        calls.append(messages)
+        return "## Active Task\nReview modules.\n## Progress\n" + "Inspected modules. " * 65
+
+    monkeypatch.setattr(ContextCompressor, "_call_summary_llm", summarize)
+    costs = {True: [], False: []}
+    expected = None
+    for gated in [True, False, False, True, False, True, True, False]:
+        c = _compressor()
+        calls.clear()
+        with monkeypatch.context() as mp:
+            if not gated:
+                _force_full_scans(mp)
+            start = time.thread_time_ns()
+            result = c.compress(rows, current_tokens=205000, force=True)
+            costs[gated].append((time.thread_time_ns() - start) / 1e6)
+        assert calls and len(result) < len(rows)
+        if expected is None:
+            expected = [row["role"] for row in result]
+        assert [row["role"] for row in result] == expected
+    assert median(costs[True]) < 0.85 * median(costs[False]), costs
+
+
+def test_compaction_strict_scan_bytes(monkeypatch):
+    import json
+    import random
+
+    from agent.redact_headers import SECRET_HEADER_NAME_LIST
+
+    c = _compressor()
+    for seed in range(128):
+        rng = random.Random(seed)
+        header = rng.choice((*SECRET_HEADER_NAME_LIST, "Cookie", "Set-Cookie"))
+        header = header.swapcase().replace("I", "İ").replace("K", "K")
+        secret = "opaque-test-value-" + str(seed)
+        nested = json.dumps({"inner": {"MY_API_KEY": secret, "note": 'a\\b"c'}})
+        token = rng.choice([
+            "mfa." + "-" * 84,
+            "a" * 32 + "." + "B" * 16,
+            "bot１２３４５６７８:" + "_" * 30,
+            "12345678:" + "A" * 29,
+            "mfa." + "a" * 83,
+        ])
+        rows = [
+            {"role": "tool", "content": f"{header} \t: {secret}\n{token}"},
+            {"role": "tool", "content": json.dumps({"nested": nested})},
+            {"role": "user", "content": [
+                {"type": "text", "text": OAUTH_URL},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+            ]},
+        ]
+        with monkeypatch.context() as mp:
+            _force_full_scans(mp)
+            expected = c._serialize_for_summary(rows).encode()
+        assert c._serialize_for_summary(rows).encode() == expected, seed

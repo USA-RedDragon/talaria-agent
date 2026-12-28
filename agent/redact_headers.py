@@ -170,13 +170,18 @@ def _redact_header_line_value(m: re.Match) -> str:
     return m.group(1) + "***"
 
 
+_HEADER_END = "".join(
+    "[" + re.escape("".join(sorted({name[i] for name in (*SECRET_HEADER_NAME_LIST, "cookie")}))) + "]"
+    for i in (-2, -1)
+)
+_HEADER_SUFFIX = re.compile(rf"{_HEADER_END}[ \t]*:", re.IGNORECASE)
 _HEADER_GATE = re.compile(rf"(?:{_SECRET_HEADER_NAMES}|cookie)[ \t]*:", re.IGNORECASE)
 
 
 def redact_header_credentials(text: str) -> str:
     """Mask secret-header and cookie-header values in raw, curl and inline forms; the JSON
     forms run with the assignment passes in agent/redact.py."""
-    if not _HEADER_GATE.search(text):
+    if not _HEADER_SUFFIX.search(text) or not _HEADER_GATE.search(text):
         return text
     text = _SECRET_HEADER_LINE_RE.sub(
         _redact_header_line_value,

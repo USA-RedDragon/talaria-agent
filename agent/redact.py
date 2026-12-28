@@ -610,6 +610,8 @@ _AUTH_SCHEME_WORD = r"(?:bearer|basic|bot|token|digest|negotiate|ntlm|oauth)(?=[
 _AUTH_HEADER_RE = re.compile(
     rf"((?:Proxy-)?Authorization:\s*)([A-Za-z][\w.+-]*\s+)?(?!{_AUTH_SCHEME_WORD})([^\s\"']+)", re.IGNORECASE)
 
+_DOTTED_TOKEN_GATE = re.compile(r"\.[A-Za-z0-9_-]{16}")
+
 # Gate for _AUTH_HEADER_RE: the header-name substring in ANY casing. A mixed-case
 # name (aUtHoRiZaTiOn) contains neither the all-lower nor the all-upper run, so
 # plain substring checks would never reach the IGNORECASE regex (issue #108807).
@@ -620,6 +622,7 @@ _AUTH_GATE_RE = re.compile(r"uthorization", re.IGNORECASE)
 # Consume only bounded escape spellings so JSON/repr/URL separators survive
 # verbatim; their last letter/digit is not the token's logical left neighbor.
 # An ANSI CSI control (colored output), raw or JSON/repr-escaped, is a separator too.
+_TELEGRAM_GATE = re.compile(r":[-A-Za-z0-9_]{30}")
 _TELEGRAM_RE = re.compile(
     r"(?P<boundary>\\[nrtbfv]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|"
     r"\\U[0-9a-fA-F]{8}|%[0-9a-fA-F]{2}|(?P<csi>(?:\x1b|\\x1b|\\u001[bB]|\\033)\[[0-?]*[ -/]*[@-~])|(?<![A-Za-z_\d]))"
@@ -1565,7 +1568,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = mask_control_split_tokens(text, _prefix_sub, _PREFIX_RE, _PREFIX_SUB_RE, _is_glued_identifier)
         text = mask_prefix_matches(text, _prefix_sub, _PREFIX_SUB_RE, _is_glued_identifier)
 
-    if "." in text:
+    if "." in text and _DOTTED_TOKEN_GATE.search(text):
         _mask = _mask_token_nonreusable if file_read else _mask_token
         text = _ZHIPU_API_KEY_RE.sub(lambda m: _mask(m.group(1)), text)
         text = _redact_discord_tokens(text, _mask)
@@ -1607,7 +1610,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
 
     if ":" in text:
         text = redact_header_credentials(text)
-        text = _TELEGRAM_RE.sub(_redact_telegram_token, text)
+        if _TELEGRAM_GATE.search(text):
+            text = _TELEGRAM_RE.sub(_redact_telegram_token, text)
 
     # Database connection string passwords. With code_file=True, a password group that is a pure ``{...}``
     # brace expression is an f-string template reference (e.g. f"postgresql://{user}:{pass}@{host}"), not a
