@@ -15,6 +15,24 @@ def _write(key, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def test_large_snapshot_shares_repeated_metadata_but_loads_are_independent(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    data = _record(tmp_path, 2000)
+    for row in data["entries"]:
+        row.update(command="cmd" * 90, decision={"action": "keep", "reason": "item" * 65, "time": 1.0})
+    for row, value in zip(data["entries"], (True, 1, 0.0, -0.0, [1], {"nested": []})):
+        row["decision"]["time"] = value
+    _write("chat", data)
+    snapshot = cp._snapshot("chat")["entries"]
+    assert len({id(row["command"]) for row in snapshot}) == 1
+    assert len({id(row["decision"]) for row in snapshot}) == 7
+    loaded = cp.load("chat")
+    assert json.dumps(loaded) == json.dumps(data)
+    loaded["entries"][-1]["decision"]["reason"] = "private"
+    assert loaded["entries"][-2]["decision"] == data["entries"][-2]["decision"]
+    assert cp.load("chat") == data
+
+
 def test_command_readers_and_unchanged_home_do_not_clone_the_ledger(monkeypatch, tmp_path):
     from types import SimpleNamespace
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))

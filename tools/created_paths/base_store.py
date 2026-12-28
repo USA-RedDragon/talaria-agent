@@ -16,15 +16,30 @@ _BATCH_ROWS = 128
 _JSON_OPTIONS = {"ensure_ascii": False, "separators": (",", ":")}
 
 
-def _decoded_object(row: dict) -> dict:
-    """Give CPython a thread switch point between objects in an otherwise uninterrupted C scan."""
-    return row
-
-
 def decode_record(raw: str | bytes):
+    """Pool repeated strings and copy-on-write decisions within a large read."""
     if len(raw) < 1 << 20:
         return json.loads(raw)
-    return json.loads(raw, object_hook=_decoded_object)
+    strings = {}
+    decisions = {}
+
+    def share(row):
+        if "path" not in row:
+            return row
+        for field in ("by", "command", "tool", "source", "deleted_by"):
+            value = row.get(field)
+            if type(value) is str:
+                if len(strings) >= 65536:
+                    strings.clear()
+                row[field] = strings.setdefault(value, value)
+        decision = row.get("decision")
+        if type(decision) is dict and not any(type(v) in (dict, list) for v in decision.values()):
+            if len(decisions) >= 32768:
+                decisions.clear()
+            row["decision"] = decisions.setdefault(repr(decision), decision)
+        return row
+
+    return json.loads(raw, object_hook=share)
 
 
 def unpack_covered(data: dict, valid_path: Callable[[object], bool]) -> None:
