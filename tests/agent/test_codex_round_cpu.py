@@ -1076,6 +1076,59 @@ def test_codex_history_changed_during_projection(replay, monkeypatch):
     assert request(agent, rows)[0]["input"][0]["content"][0]["text"] == "new message"
 
 
+@pytest.mark.parametrize("model", ["gpt-5.4", "gpt-6.3"])
+def test_preflight_releases_converted_items_but_not_overrides(replay, monkeypatch, model):
+    from agent import codex_responses_adapter as adapter
+
+    agent, _, _ = replay
+    agent.model = model
+    rows = history()[:25]
+    baseline = request(agent, rows)[0]
+    captured = []
+    original = adapter._preflight_codex_input_items
+    handle = adapter._PREFLIGHT_ITEM_HANDLERS["function_call_output"]
+    released = []
+
+    def observe(items, **kwargs):
+        captured.append(items)
+        return original(items, **kwargs)
+
+    def check(item, idx, ctx):
+        released.append(captured[-1][idx - 1] is None)
+        return handle(item, idx, ctx)
+
+    monkeypatch.setattr(adapter, "_preflight_codex_input_items", observe)
+    monkeypatch.setitem(adapter._PREFLIGHT_ITEM_HANDLERS, "function_call_output", check)
+    assert request(agent, rows)[0] == baseline
+    assert released and all(released)
+    override = [{"role": "user", "content": "override"}]
+    agent.request_overrides = {"input": override}
+    result = request(agent, rows)[0]
+    assert override == [{"role": "user", "content": "override"}]
+    assert result["input"][-1]["content"] == "override"
+    assert observe(baseline["input"], sanitize_harmony_tokens=True) == baseline["input"]
+
+
+def test_input_ownership_ends_on_error_and_restores_outer_attempt():
+    from agent import codex_responses_adapter as adapter
+
+    convert = adapter._chat_messages_to_responses_input
+    preflight = adapter._preflight_codex_input_items
+    rows = history()[:3]
+    with adapter.consume_converted_input():
+        with adapter.consume_converted_input():
+            pass
+        outer = convert(rows)
+        with pytest.raises(ValueError, match="must be an object"):
+            with adapter.consume_converted_input():
+                inner = convert(rows)
+                inner[0] = None
+                preflight(inner)
+        assert preflight(outer) and all(item is None for item in outer)
+    standalone = convert(rows)
+    assert preflight(standalone) and standalone == convert(rows)
+
+
 def test_codex_replay_hook_does_not_alias_revision():
     from agent.codex_responses_adapter import (
         _chat_messages_to_responses_input as convert,

@@ -8,6 +8,7 @@ the ``pre_api_request`` hook and the debug dump. Nothing here imports
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import logging
 import time
@@ -141,20 +142,26 @@ def build_request_payload(
     # A model that rejected image content gets text only; history keeps the images.
     strip_images_for_rejecting_model(agent, api_messages)
     observe_request_tools(agent, tools_for_api)
-    if tools_for_api == agent.tools:
-        api_kwargs = agent._build_api_kwargs(api_messages)
-    else:
-        api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
-    # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
-    # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
-    sanitize_outbound_kwargs(agent, api_kwargs)
     if agent.api_mode == "codex_responses":
-        from agent.codex_responses_adapter import drops_replay_item_ids
+        from agent.codex_responses_adapter import consume_converted_input
+        scope = consume_converted_input()
+    else:
+        scope = nullcontext()
+    with scope:
+        if tools_for_api == agent.tools:
+            api_kwargs = agent._build_api_kwargs(api_messages)
+        else:
+            api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
+        # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
+        # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
+        sanitize_outbound_kwargs(agent, api_kwargs)
+        if agent.api_mode == "codex_responses":
+            from agent.codex_responses_adapter import drops_replay_item_ids
 
-        api_kwargs = agent._get_transport().preflight_kwargs(
-            api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
-            sanitize_harmony_tokens=agent._is_codex_backend(),
-        )
+            api_kwargs = agent._get_transport().preflight_kwargs(
+                api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
+                sanitize_harmony_tokens=agent._is_codex_backend(),
+            )
     # OpenRouter caching replays identical responses, even empty ones; an empty-response
     # retry must bypass the cache.
     if agent._empty_content_retries > 0 and agent._is_openrouter_url():

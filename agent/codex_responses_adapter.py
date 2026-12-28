@@ -4,10 +4,12 @@ provider profile that claims the endpoint, see :func:`responses_endpoint_quirks`
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
 import re
+import threading
 import unicodedata
 import uuid
 from types import SimpleNamespace
@@ -668,6 +670,30 @@ def _tool_output_items(msg: dict[str, Any], *, wire_ids: Optional[_WireCallIds] 
     return [{"type": "function_call_output", "call_id": wire_call_id, "output": output_value}]
 
 
+_attempt = threading.local()
+
+
+@contextmanager
+def consume_converted_input():
+    """Only the synchronous turn builder owns its intermediate Responses input list."""
+    missing = object()
+    previous = getattr(_attempt, "input", missing)
+    _attempt.input = None
+    try:
+        yield
+    finally:
+        if previous is missing:
+            del _attempt.input
+        else:
+            _attempt.input = previous
+
+
+def _converted_input(items):
+    if hasattr(_attempt, "input"):
+        _attempt.input = items
+    return items
+
+
 def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
@@ -813,10 +839,10 @@ def _chat_messages_to_responses_input(
     # before the merge rewrote its content. Pruning reads the source message's own up-to-date,
     # provenance-tagged content directly instead of trying to recover it from whatever shape the conversion
     # produced (#90976).
-    if not native_compaction_eligible:
-        return items
-    from agent.native_compaction import prune_pre_checkpoint_items
-    return prune_pre_checkpoint_items(items, item_sources=item_sources)
+    if native_compaction_eligible:
+        from agent.native_compaction import prune_pre_checkpoint_items
+        items = prune_pre_checkpoint_items(items, item_sources=item_sources)
+    return _converted_input(items)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1042,12 +1068,15 @@ def _preflight_codex_input_items(
     sanitize_text = _neutralize_harmony_tokens if sanitize_harmony_tokens else (lambda text: text)
     ctx = _PreflightCtx(sanitize_text, sanitize_harmony_tokens, drop_replay_item_ids, set())
     normalized: list[dict[str, Any]] = []
+    consume = raw_items is getattr(_attempt, "input", None)
     for idx, item in enumerate(raw_items):
         if not isinstance(item, dict):
             raise ValueError(f"Codex Responses input[{idx}] must be an object.")
         item_type = item.get("type")
         handler = _PREFLIGHT_ITEM_HANDLERS.get(item_type) if isinstance(item_type, str) else None
         normalized_item = (handler or _preflight_role_message)(item, idx, ctx)
+        if consume:
+            raw_items[idx] = None
         if normalized_item is not None:
             normalized.append(normalized_item)
     return normalized
@@ -1125,7 +1154,7 @@ def _prepend_developer_instructions(input_items: list[dict[str, Any]], instructi
     ):
         insert_at += 1
     dev_item = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}
-    return [*input_items[:insert_at], dev_item, *input_items[insert_at:]]
+    return _converted_input([*input_items[:insert_at], dev_item, *input_items[insert_at:]])
 
 
 def apply_developer_instructions_if_needed(
