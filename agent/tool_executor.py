@@ -29,7 +29,7 @@ from agent.display import (
     redact_tool_args_for_display as _redact_tool_args_for_display,
     _detect_tool_failure,
 )
-from agent.phase_cpu import phase_function
+from agent.phase_cpu import phase, phase_function
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
 from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
 from session_rules.turns import coalesce_tool_call_id
@@ -735,8 +735,22 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
     return block_msg, final_args
 
 
-@phase_function("tool.dispatch")
-def _dispatch_authorized_once(
+_DISPATCH_PHASES = {
+    name: f"tool.dispatch.{name}" for name in (
+        "terminal", "read_file", "write_file", "patch", "search_files", "execute_code", "process_manage",
+        "delegate_task", "agent_send", "agent_peers", "leftovers", "ledger", "session_search", "todo_list",
+        "skill_manage", "skill_view", "skills_list", "project_memory", "web_search", "web_extract",
+        "vision_analyze", "clarify", "browser_exec", "tool_call", "tool_describe", "hermes_tool_search",
+    )
+}
+
+
+def _dispatch_authorized_once(agent, state, ref: _ToolCallRef, **kwargs):
+    with phase(_DISPATCH_PHASES.get(ref.name, "tool.dispatch.other")):
+        return _dispatch_authorized(agent, state, ref, **kwargs)
+
+
+def _dispatch_authorized(
     agent,
     state: _ManagedToolResult,
     ref: _ToolCallRef,

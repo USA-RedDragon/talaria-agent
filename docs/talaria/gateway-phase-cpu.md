@@ -8,6 +8,12 @@ totals. Use `generated_at` to detect a stale file after startup or restart.
 Lifetime counters reset in the successor; a released carrier may still log its
 own CPU but does not publish the shared file.
 
+`dispatch.window` and `dispatch.lifetime` break down the corresponding
+`tool.dispatch` totals by fixed tool name (`tool.dispatch.terminal`, etc.).
+Unknown and dynamic names share `tool.dispatch.other`. The main tables already
+include this work; do not add the breakdown to them. The `dispatch cpu` INFO
+line lists the busiest dispatch buckets in a nonempty window.
+
 Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
 executing the work and is exclusive of nested measured spans. Completed spans
 are counted in the window when they close; a long phase can therefore charge

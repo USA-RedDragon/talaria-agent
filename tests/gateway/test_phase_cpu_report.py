@@ -22,6 +22,42 @@ def reporting_owner(tmp_path, monkeypatch):
         owner.close()
 
 
+def test_dispatch_breakdown_tracks_only_fixed_names(monkeypatch, tmp_path, reporting_owner):
+    from unittest.mock import MagicMock
+
+    from agent import tool_executor as te
+    from agent.phase_cpu import phase, snapshot
+    from gateway import phase_cpu_report as report
+    from tests.agent.test_tool_activity_heartbeat import _make_agent
+
+    agent = _make_agent(monkeypatch)
+    agent._tool_guardrails = MagicMock(before_call=lambda *_: MagicMock(allows_execution=True))
+
+    def execute(args):
+        with phase("test.dispatch.inner"):
+            return json.dumps(args)
+
+    previous = snapshot()
+    for name in ("read_file", "session_search", "leftovers", "mcp_private_tool", "unknown-secret"):
+        result = te._run_agent_tool_execution_middleware(
+            agent, function_name=name, function_args={}, effective_task_id="task",
+            tool_call_id="tc1", execute=execute,
+        )
+        assert result.result == "{}"
+    report.write_window(tmp_path / "logs", previous, 300)
+    published = json.loads((tmp_path / "logs" / "phase-cpu.json").read_text())
+    assert published["window"]["test.dispatch.inner"]["count"] == 5
+    assert published["window"]["tool.dispatch"]["count"] == 5
+    assert {k: v["count"] for k, v in published["dispatch"]["window"].items()} == {
+        "tool.dispatch.read_file": 1, "tool.dispatch.session_search": 1,
+        "tool.dispatch.leftovers": 1, "tool.dispatch.other": 2,
+    }
+    for period in ("window", "lifetime"):
+        assert not any(k.startswith("tool.dispatch.") for k in published[period])
+        for field, value in published[period]["tool.dispatch"].items():
+            assert sum(row[field] for row in published["dispatch"][period].values()) == value
+
+
 def test_report_replaces_snapshot_with_lifetime_totals_and_window_deltas(tmp_path, monkeypatch, caplog, reporting_owner):
     from gateway import phase_cpu_report
 
