@@ -872,6 +872,91 @@ END;
 DEFERRED_INDEX_SQL += _listing_meta_key_revision_sql()
 
 
+def _picker_revision_sql():
+    from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
+
+    triggers = []
+    sql = """CREATE TABLE IF NOT EXISTS session_picker_revisions (
+    session_scope INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (session_scope, session_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_picker_revision ON session_picker_revisions(revision);
+"""
+
+    def add(name, event, table, guard=None, *, session='NULL'):
+        name = f'picker_revision_{name}'
+        triggers.append(name)
+        when = f'\nWHEN {guard}' if guard else ''
+        return f"""CREATE TRIGGER IF NOT EXISTS {name} {event} ON {table}{when}
+BEGIN
+    INSERT INTO session_picker_revisions(session_scope, session_id, revision)
+    SELECT id IS NOT NULL, COALESCE(id, ''),
+           COALESCE((SELECT MAX(revision) FROM session_picker_revisions), 0) + 1
+    FROM (SELECT {session} AS id) WHERE true
+    ON CONFLICT(session_scope, session_id) DO UPDATE SET revision = excluded.revision;
+END;
+"""
+
+    def candidate(alias):
+        return f"{_sql_json_extract(alias + '.model_config', '$._delegate_from')} IS NULL"
+
+    def message_owner(alias):
+        return f'EXISTS (SELECT 1 FROM sessions s WHERE s.id = {alias}.session_id AND {candidate("s")})'
+
+    def conflicting_message(when):
+        return (f'EXISTS (SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id '
+                f'WHERE m.id = new.id AND {when} AND {candidate("s")})')
+
+    def meta_key(alias):
+        return ' OR '.join(f"{alias}.key GLOB '{key}'" for key in (
+            'gateway.local_policy.v1:*', 'gateway.local_legacy.v1:*', 'gateway.trash.v1.*', 'gateway.history_control.v1.*'))
+
+    moved = ' OR '.join(f'old.{field} IS NOT new.{field}' for field in ('id', 'rowid', 'title', 'end_reason', 'ended_at', 'session_key'))
+    session_fields = ('id', 'rowid', '_rowid_', 'oid', 'source', 'user_id', 'session_key', 'chat_id', 'origin_json',
+                      'profile_name', 'title', 'model', 'ended_at', 'end_reason', 'git_branch', 'pinned', 'hidden',
+                      'archived', 'cwd', 'git_repo_root', 'parent_session_id', 'model_config')
+    message_fields = ('id', 'rowid', '_rowid_', 'oid', 'session_id', 'role', 'content', 'timestamp', 'active',
+                      'compacted', '_compressed_summary', 'display_kind')
+    sql += add('sessions_insert', 'AFTER INSERT', 'sessions')
+    sql += add('sessions_delete', 'AFTER DELETE', 'sessions')
+    sql += add('sessions_update', 'AFTER UPDATE OF ' + ', '.join(session_fields), 'sessions',
+               f'{candidate("old")} OR {candidate("new")} OR {moved}')
+    sql += add('sessions_activity', 'AFTER UPDATE OF started_at, last_activity_at, message_count', 'sessions',
+               f'{candidate("old")} OR {candidate("new")}', session='new.id')
+    replace_insert = conflicting_message('m.session_id IS NOT new.session_id')
+    replace_update = conflicting_message('m.id IS NOT old.id AND m.session_id IS NOT new.session_id')
+    def message_session(other):
+        return f'CASE WHEN {other} THEN NULL ELSE new.session_id END'
+
+    sql += add('messages_insert', 'BEFORE INSERT', 'messages', f'{message_owner("new")} OR {replace_insert}',
+               session=message_session(replace_insert))
+    sql += add('messages_delete', 'AFTER DELETE', 'messages', message_owner('old'), session='old.session_id')
+    sql += add('messages_update', 'BEFORE UPDATE OF ' + ', '.join(message_fields), 'messages',
+               f'{message_owner("old")} OR {message_owner("new")} OR {replace_update}',
+               session=message_session(f'old.session_id IS NOT new.session_id OR {replace_update}'))
+
+    def display_visible(alias):
+        model_only = _sql_json_extract(f'{alias}.display_metadata', '$.' + MODEL_ONLY_DISPLAY_METADATA_KEY)
+        return f'(COALESCE({model_only}, 0) = 0)'
+
+    sql += add('messages_visibility', 'AFTER UPDATE OF display_metadata', 'messages',
+               f"new.role = 'assistant' AND {display_visible('old')} IS NOT {display_visible('new')} AND {message_owner('new')}",
+               session='new.session_id')
+    for event, guard in (('INSERT', meta_key('new')), ('UPDATE', f'{meta_key("old")} OR {meta_key("new")}'),
+                         ('DELETE', meta_key('old'))):
+        sql += add(f'meta_{event.lower()}', f'AFTER {event}', 'state_meta', guard)
+    for event in ('INSERT', 'UPDATE', 'DELETE'):
+        update = 'UPDATE OF seq, admission_id, principal_id, target_session_id, request_id, status'
+        sql += add(f'admissions_{event.lower()}', f'AFTER {update if event == "UPDATE" else event}', 'session_admissions')
+    return sql, tuple(triggers)
+
+
+_PICKER_REVISION_SQL, PICKER_REVISION_TRIGGERS = _picker_revision_sql()
+DEFERRED_INDEX_SQL += _PICKER_REVISION_SQL
+
+
 def _session_projection_revision_sql() -> str:
     from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
 

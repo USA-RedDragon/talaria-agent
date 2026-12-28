@@ -2,9 +2,11 @@
 
 
 from __future__ import annotations
+from collections import OrderedDict
 import hashlib
 import json
 import sqlite3
+import threading
 from typing import Any
 from persistence.sqlite.conversation._store.compression import get_compression_chain
 from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch
@@ -93,12 +95,110 @@ def _revision(conn, query, params, triggers):
     return None
 
 
-def stored_picker_revision(holder, query, *, omitted=(), boundary=None):
-    """Revision of all possible ranked rows, continuation inputs, reset membership and batch marks.
+class _PickerEpoch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.schema = None
+        self.scopes = OrderedDict()
 
-    Use the same root and compression edges as the rank query, without LIMIT/OFFSET. The local reset
-    index supplies membership changes even when the changed segment itself is outside the filter.
-    """
+    def get(self, conn, schema, key):
+        from ..._schema_ddl import PICKER_REVISION_TRIGGERS
+
+        with self.lock:
+            if self.schema is None or self.schema[0] != schema:
+                names = _placeholders(PICKER_REVISION_TRIGGERS)
+                count = conn.execute(f"SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ({names})",
+                                     PICKER_REVISION_TRIGGERS).fetchone()[0]
+                self.schema = schema, count == len(PICKER_REVISION_TRIGGERS)
+            if not self.schema[1]:
+                return False, None
+            found = self.scopes.get(key)
+            if found is not None and found[0] == schema:
+                self.scopes.move_to_end(key)
+                return True, found[1:]
+            return True, None
+
+    def put(self, key, schema, revision, token, masked):
+        with self.lock:
+            self.scopes[key] = schema, revision, token, masked
+            self.scopes.move_to_end(key)
+            if len(self.scopes) > 128:
+                self.scopes.popitem(last=False)
+
+
+_SIMPLE_MASK = "s.parent_session_id IS NULL AND s.chat_id = s.id AND s.end_reason IS NOT 'compression'"
+
+
+def _masked_picker_rows(conn, omitted, boundary):
+    if not omitted:
+        return frozenset()
+    sql = f'SELECT s.id FROM json_each(?) j CROSS JOIN sessions s ON s.id = j.value WHERE {_SIMPLE_MASK}'
+    params = (json.dumps(list(omitted)),)
+    if boundary is not None:
+        sql += f" AND {_sql_session_last_active('s')} > ?"
+        params += (boundary,)
+    return frozenset(row[0] for row in conn.execute(sql, params))
+
+
+_PICKER_EPOCH_SQL = """
+    SELECT schema_version,
+           COALESCE((SELECT MAX(revision) FROM session_picker_revisions INDEXED BY idx_session_picker_revision), 0),
+           (SELECT value FROM state_meta WHERE key = 'store_instance_id')
+    FROM pragma_schema_version
+"""
+
+
+def _picker_changes_are_masked(conn, saved, masked, boundary):
+    if not masked:
+        return False
+    changed = {row[0] for row in conn.execute(
+        'SELECT CASE WHEN session_scope THEN session_id END FROM session_picker_revisions '
+        'INDEXED BY idx_session_picker_revision WHERE revision > ? ORDER BY revision DESC LIMIT ?',
+        (saved, len(masked) + 1))}
+    return bool(changed and changed <= masked and (boundary is None or _masked_picker_rows(conn, changed, boundary) == changed))
+
+
+def stored_picker_revision(holder, query, *, omitted=(), boundary=None):
+    """Read a transactional epoch before revalidating the exact picker scope."""
+    omitted = tuple(omitted)
+    key = query, omitted, boundary
+
+    def read(conn):
+        def exact(*, record_mask=False):
+            return _scanned_picker_revision(holder, conn, query, omitted=omitted, boundary=boundary, record_mask=record_mask)
+
+        if len(key[1]) > 128 or (conn is holder._conn and not holder.read_only):
+            return exact()[0]
+        try:
+            schema_version, revision, identity = conn.execute(_PICKER_EPOCH_SQL).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) not in ('no such table: session_picker_revisions', 'no such index: idx_session_picker_revision'):
+                raise
+            return exact()[0]
+        cache = holder.__dict__.get('_stored_picker_epochs')
+        if cache is None:
+            cache = holder.__dict__.setdefault('_stored_picker_epochs', _PickerEpoch())
+        schema = holder._conn, identity, schema_version
+        supported, memo = cache.get(conn, schema, key)
+        if not supported:
+            return exact()[0]
+        if memo is not None:
+            saved, token, masked = memo
+            if saved == revision:
+                return token
+            if saved < revision and _picker_changes_are_masked(conn, saved, masked, boundary):
+                cache.put(key, schema, revision, token, masked)
+                return token
+        token, masked = exact(record_mask=bool(omitted))
+        if token is not None:
+            cache.put(key, schema, revision, token, masked)
+        return token
+
+    return _in_one_read(holder, read)
+
+
+def _scanned_picker_revision(holder, conn, query, *, omitted, boundary, record_mask):
+    """Revision of all possible ranked rows, continuation inputs, reset membership and batch marks."""
     from .local import POLICY_PREFIX, _LISTING_TRIGGERS, _cached_local_lineage_index
     from .local_migration import LEGACY_PREFIX
     from .sessions import _chain_search_where, _session_filter_where, _where_sql
@@ -118,8 +218,7 @@ def stored_picker_revision(holder, query, *, omitted=(), boundary=None):
     mask, mask_params = '0', ()
     if omitted:
         mask = f"""CASE WHEN s.id IN (SELECT value FROM json_each(?))
-                     AND s.parent_session_id IS NULL AND s.chat_id = s.id AND l.value IS NULL
-                     AND s.end_reason IS NOT 'compression'
+                     AND {_SIMPLE_MASK} AND l.value IS NULL
                      AND (? IS NULL OR {_sql_session_last_active('s')} > ?) THEN 1 ELSE 0 END"""
         mask_params = json.dumps(list(omitted)), boundary, boundary
     sql = f"""
@@ -159,13 +258,13 @@ def stored_picker_revision(holder, query, *, omitted=(), boundary=None):
                 LEFT JOIN session_listing_meta_revisions g ON g.key = ? || s.chat_id
                 LEFT JOIN session_listing_meta_revisions t ON t.key = ? || s.id ORDER BY s.id)
     """
-    with holder._read_ctx() as conn:
-        superseded, heads = _cached_local_lineage_index(holder, conn)
-        layout = json.dumps(dict.fromkeys(superseded, False) | heads)
-        return _revision(conn, sql, (*params, *search_params, layout, *mask_params, BINDING_PREFIX, POLICY_PREFIX,
-                                     LEGACY_PREFIX, TRASH_PREFIX),
-                         (*_ROW_REVISION_TRIGGERS, *_LISTING_REVISION_TRIGGERS, *_MESSAGE_ROW_TRIGGERS,
-                          *_LISTING_TRIGGERS, *LISTING_META_KEY_REVISION_TRIGGERS))
+    superseded, heads = _cached_local_lineage_index(holder, conn)
+    layout = json.dumps(dict.fromkeys(superseded, False) | heads)
+    masked = _masked_picker_rows(conn, set(omitted) - superseded - heads.keys(), boundary) if record_mask else frozenset()
+    return _revision(conn, sql, (*params, *search_params, layout, *mask_params, BINDING_PREFIX, POLICY_PREFIX,
+                                 LEGACY_PREFIX, TRASH_PREFIX),
+                     (*_ROW_REVISION_TRIGGERS, *_LISTING_REVISION_TRIGGERS, *_MESSAGE_ROW_TRIGGERS,
+                      *_LISTING_TRIGGERS, *LISTING_META_KEY_REVISION_TRIGGERS)), masked
 
 
 def picker_facts_revision(holder, session_ids, *, resolve=False):

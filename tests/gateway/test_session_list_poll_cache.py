@@ -53,7 +53,7 @@ def _poll(owner, actor, **fields):
 
 
 @contextmanager
-def _trace(monkeypatch):
+def _trace(monkeypatch, *, steps=None):
     statements, active = [], set()
     original = holder_type()._read_ctx
 
@@ -65,9 +65,13 @@ def _trace(monkeypatch):
                 return
             active.add(conn)
             conn.set_trace_callback(statements.append)
+            if steps is not None:
+                conn.set_progress_handler(lambda: steps.append(1) or 0, 10)
             try:
                 yield conn
             finally:
+                if steps is not None:
+                    conn.set_progress_handler(None, 0)
                 conn.set_trace_callback(None)
                 active.remove(conn)
 
@@ -117,6 +121,132 @@ def test_hub_stored_poll_preserves_page_across_excluded_writes(poll_store, monke
     assert pages == [expected] * polls
     assert not any(scan_counts), scan_counts
     assert max(sql_counts) <= 3, sql_counts
+
+
+@pytest.mark.parametrize(('mounted', 'target'), [(0, 'excluded'), (1, 'excluded'), (1, 'mounted'), (2, 'mounted')])
+def test_picker_epoch_read_does_not_grow_with_store(poll_store, monkeypatch, mounted, target):
+    from persistence.conversation.sessions import SessionQuery
+
+    owner, actor = poll_store
+    db = owner.persistence
+    parent = _chat(owner, actor, 'parent', title='visible parent')
+    seed_session(db, 'noise', 'subagent', parent_session_id=parent, model_config={'_delegate_from': parent})
+    omitted = tuple(create_local_session(owner, actor, {'request_id': f'mount-{i}', 'source': 'gui', 'model': 'fixture',
+                                                       'toolsets': []}).session_id for i in range(mounted))
+    changing = omitted if target == 'mounted' else ('noise',)
+    query = SessionQuery(exclude_sources=session_listing._excluded_sources(), picker_columns=True)
+    counts = []
+    with closing(sqlite3.connect(raw_holder(db).db_path)) as writer:
+        for total in (8, 500):
+            with writer:
+                writer.executemany("INSERT OR IGNORE INTO sessions(id, source, started_at, title) "
+                                   "VALUES (?, 'cli', 946684800, ?)", ((f'row-{i}', f'fixture-{i}') for i in range(total)))
+                writer.execute("UPDATE sessions SET message_count=message_count+1 WHERE id GLOB 'row-*'")
+            expected = _direct(owner, actor, limit=1)
+            assert expected['sessions'][0]['id'] == parent and expected['next_cursor']
+            assert _poll(owner, actor, limit=1) == expected
+            boundary = expected['sessions'][0]['started_at'] if mounted else None
+            with db.messages.read_snapshot():
+                revision = db.sessions.stored_picker_revision(query, omitted=omitted, boundary=boundary)
+            assert revision is not None
+            with writer:
+                writer.executemany('UPDATE sessions SET message_count=message_count+1 WHERE id=?', ((sid,) for sid in changing))
+                writer.executemany("INSERT INTO messages(session_id, role, content, timestamp) "
+                                   "VALUES (?, 'tool', 'synthetic', ?)", ((sid, time.time()) for sid in changing))
+            steps = []
+            with _trace(monkeypatch, steps=steps), db.messages.read_snapshot():
+                assert db.sessions.stored_picker_revision(query, omitted=omitted, boundary=boundary) == revision
+            assert _poll(owner, actor, limit=1) == expected
+            counts.append(len(steps) * 10)
+    print(f'mounted={mounted}: picker VM instructions at 8 and 500 rows (10-instruction sampling): {counts}')
+    assert counts[1] <= counts[0] + 200, counts
+    assert counts[1] < 1000, counts
+
+
+@pytest.mark.parametrize('missing', ['trigger', 'index', 'counter'])
+def test_picker_epoch_survives_schema_downgrade_and_reopen(poll_store, missing):
+    from persistence.conversation.sessions import SessionQuery
+    from persistence.sqlite.conversation._store.session_list import stored_picker_revision
+
+    owner, actor = poll_store
+    db = owner.persistence
+    sid = _chat(owner, actor, 'downgraded', title='before')
+    assert _poll(owner, actor)['sessions'][0]['title'] == 'before'
+    path = raw_holder(db).db_path
+    with closing(sqlite3.connect(path)) as writer:
+        triggers = [name for (name,) in writer.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'picker_revision_*'")]
+        assert 'picker_revision_sessions_update' in triggers
+        with writer:
+            if missing == 'counter':
+                for name in triggers:
+                    writer.execute(f'DROP TRIGGER "{name}"')
+                writer.execute('DROP TABLE session_picker_revisions')
+            elif missing == 'index':
+                writer.execute('DROP INDEX idx_session_picker_revision')
+            else:
+                writer.execute('DROP TRIGGER picker_revision_sessions_update')
+        query = SessionQuery(picker_columns=True)
+        with closing(holder_type()(path, read_only=True)) as reader:
+            revision = stored_picker_revision(reader, query)
+            assert revision is not None
+            with writer:
+                writer.execute('UPDATE sessions SET title=? WHERE id=?', ('after', sid))
+            assert stored_picker_revision(reader, query) != revision
+            assert reader._conn.total_changes == 0
+        expected = _direct(owner, actor)
+        assert _poll(owner, actor) == expected
+        assert expected['sessions'][0]['title'] == 'after'
+        before = writer.execute('SELECT * FROM sessions').fetchall()
+        with closing(holder_type()(path)):
+            pass
+        assert writer.execute('SELECT * FROM sessions').fetchall() == before
+        assert {name for (name,) in writer.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'picker_revision_*'")} == set(triggers)
+        (start,) = writer.execute('SELECT COALESCE(MAX(revision), 0) FROM session_picker_revisions').fetchone()
+        with writer:
+            writer.execute('UPDATE sessions SET title=? WHERE id=?', ('restored', sid))
+        assert writer.execute('SELECT MAX(revision) FROM session_picker_revisions').fetchone() == (start + 1,)
+    assert _poll(owner, actor) == _direct(owner, actor)
+    assert _poll(owner, actor)['sessions'][0]['title'] == 'restored'
+
+
+def test_picker_epoch_does_not_hide_an_earlier_visible_change(poll_store):
+    owner, actor = poll_store
+    cold = _chat(owner, actor, 'visible', title='original')
+    mounts = [create_local_session(owner, actor, {'request_id': f'busy-{i}', 'source': 'gui', 'model': 'fixture',
+                                                'toolsets': []}).session_id for i in range(2)]
+    before = _poll(owner, actor, limit=1)
+    assert before['sessions'][0]['title'] == 'original'
+    with closing(sqlite3.connect(raw_holder(owner.persistence).db_path)) as writer:
+        writer.execute('UPDATE sessions SET title=? WHERE id=?', ('uncommitted', cold))
+        writer.executemany('UPDATE sessions SET message_count=message_count+1 WHERE id=?', ((sid,) for sid in mounts))
+        assert _poll(owner, actor, limit=1) == before
+        writer.rollback()
+        assert _poll(owner, actor, limit=1) == before
+        with writer:
+            writer.execute('UPDATE sessions SET title=? WHERE id=?', ('committed', cold))
+            writer.executemany('UPDATE sessions SET message_count=message_count+1 WHERE id=?', ((sid,) for sid in mounts))
+    after = _poll(owner, actor, limit=1)
+    assert after == _direct(owner, actor, limit=1)
+    assert after['sessions'][0]['title'] == 'committed'
+
+
+def test_stored_picker_epoch_observes_model_only_metadata_rewrites(poll_store):
+    from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
+    from tests.fixtures.storage_seed import seed_messages
+
+    owner, actor = poll_store
+    sid = _chat(owner, actor, 'metadata')
+    _, latest = seed_messages(owner.persistence, sid, {'role': 'assistant', 'content': 'earlier'},
+                              {'role': 'assistant', 'content': 'latest'})
+    assert _poll(owner, actor)['sessions'][0]['last_reply'] == 'latest'
+    with closing(sqlite3.connect(raw_holder(owner.persistence).db_path)) as writer, writer:
+        writer.execute('UPDATE messages SET display_metadata=? WHERE id=?',
+                       (json.dumps({MODEL_ONLY_DISPLAY_METADATA_KEY: True}), latest))
+    page = _poll(owner, actor)
+    assert page == _direct(owner, actor)
+    assert page['sessions'][0]['last_reply'] == 'earlier'
 
 
 def test_stored_poll_does_not_serve_a_revoked_receipt_while_resuming(poll_store):
