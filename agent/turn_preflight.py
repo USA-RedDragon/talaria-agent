@@ -288,6 +288,7 @@ def compress_after_tool_results(
     inbox_tokens = reminder_tokens(read_pending_reminder(agent))
     _anchored = anchored_context_tokens(
         messages, getattr(agent, "_usage_anchor", None), delegation_reminder_tokens=inbox_tokens,
+        round_cache=getattr(agent, "_codex_round_cache", None),
     )
     if _anchored is not None:
         _real_tokens = _anchored

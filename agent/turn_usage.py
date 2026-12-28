@@ -252,6 +252,7 @@ def record_response_usage(
     _new_anchor = capture_usage_anchor(
         context_prompt_tokens or aggregator_usage.prompt_tokens, aggregator_usage.output_tokens, messages,
         delegation_reminder_tokens=delegation_reminder_tokens,
+        round_cache=getattr(agent, "_codex_round_cache", None),
     )
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1, defer=True)

@@ -29,6 +29,8 @@ USAGE_ANCHOR_MODEL_CONFIG_KEY = "_usage_anchor"
 # byte-for-byte. Display/persistence metadata (timestamps, row ids, display kinds) is rewritten
 # on reload and would only ever fail the match closed.
 _FINGERPRINT_KEYS = ("role", "content", "api_content", "tool_call_id", "tool_calls")
+_PREFIX_ROWS = 4096
+_PREFIX_BYTES = 2 * 1024 * 1024
 
 
 def message_fingerprint(msg: Any) -> Optional[str]:
@@ -43,7 +45,40 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) -> Optional[str]:
+def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_cache: dict) -> list:
+    from agent.codex_round import _retained_size, matches, snapshot
+
+    previous = round_cache.get("usage_prefix", ())
+    entries = []
+    fps = []
+    remaining = _PREFIX_BYTES
+    for index, msg in enumerate(messages[:min(base_count, _PREFIX_ROWS)]):
+        if type(msg) is not dict:
+            break
+        payload = {k: msg.get(k) for k in _FINGERPRINT_KEYS}
+        try:
+            if index < len(previous) and matches(previous[index][0], payload):
+                saved, fp, retained = previous[index]
+            else:
+                saved = snapshot(payload)
+                retained = _retained_size(saved) + 192
+                fp = None
+        except (TypeError, RecursionError):
+            break
+        remaining -= retained
+        if remaining < 0:
+            break
+        if fp is None:
+            fp = message_fingerprint(saved)
+        entries.append((saved, fp, retained))
+        fps.append((saved["role"], fp))
+    round_cache["usage_prefix"] = entries
+    return fps
+
+
+def _priced_prefix_fingerprint(
+    messages: list[dict[str, Any]], base_count: int, round_cache: Optional[dict] = None,
+) -> Optional[str]:
     """Stable digest of the whole provider-priced prefix.
 
     The last priced message fingerprint proves only that one row survived at
@@ -53,8 +88,8 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
     """
     if base_count <= 0 or len(messages) < base_count:
         return None
-    fps = []
-    for msg in messages[:base_count]:
+    fps = _cached_fingerprints(messages, base_count, round_cache) if type(round_cache) is dict else []
+    for msg in messages[len(fps):base_count]:
         fp = message_fingerprint(msg)
         if not fp:
             return None
@@ -66,6 +101,7 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
 
 def capture_usage_anchor(
     prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]], *, delegation_reminder_tokens: int = 0,
+    round_cache: Optional[dict] = None,
 ) -> Optional[dict[str, Any]]:
     """Build a usage anchor from provider-reported usage, or None when usage is unusable."""
     try:
@@ -82,12 +118,14 @@ def capture_usage_anchor(
         "base_count": len(messages),
         "base_last_role": last.get("role") if isinstance(last, dict) else None,
         "base_last_fp": message_fingerprint(last),
-        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages)),
+        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages), round_cache),
         **({"delegation_reminder_tokens": delegation_reminder_tokens} if delegation_reminder_tokens else {}),
     }
 
 
-def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> bool:
+def _anchor_matches(
+    messages: list[dict[str, Any]], anchor: dict[str, Any], round_cache: Optional[dict] = None,
+) -> bool:
     try:
         base_count = int(anchor.get("base_count") or 0)
     except (TypeError, ValueError):
@@ -104,20 +142,20 @@ def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> b
     return (
         isinstance(prefix_fp, str)
         and bool(prefix_fp)
-        and _priced_prefix_fingerprint(messages, base_count) == prefix_fp
+        and _priced_prefix_fingerprint(messages, base_count, round_cache) == prefix_fp
     )
 
 
 def anchored_context_tokens(
     messages: list[dict[str, Any]], anchor: Optional[dict[str, Any]], *, charge_stale_thinking: bool = True,
-    delegation_reminder_tokens: Optional[int] = None,
+    delegation_reminder_tokens: Optional[int] = None, round_cache: Optional[dict] = None,
 ) -> Optional[int]:
     """Anchored prompt+completion tokens plus a rough estimate of ONLY the messages appended since;
     None when the anchor is missing or stale. The anchored response's own reply is skipped (already
     in completion_tokens). ``charge_stale_thinking`` is forwarded to the delta estimate.
     If projecting the next request (rather than displaying observed usage), replace the
     previous request's transient delegation reminder estimate with the current one."""
-    if not isinstance(anchor, dict) or not isinstance(messages, list) or not _anchor_matches(messages, anchor):
+    if not isinstance(anchor, dict) or not isinstance(messages, list) or not _anchor_matches(messages, anchor, round_cache):
         return None
     from agent.model_metadata import estimate_messages_tokens_rough
 

@@ -371,6 +371,87 @@ def test_codex_provider_cpu_splits_sdk_create_from_stream_consumption(
     assert after[receive]["cpu_ns"] > before.get(receive, {}).get("cpu_ns", 0)
 
 
+def test_usage_prefix_reused_across_round_checks(replay, monkeypatch):
+    from agent import usage_anchor
+    from agent.turn_preflight import compress_after_tool_results
+    from agent.turn_usage import record_response_usage
+
+    agent, client, _ = replay
+    rows = history()
+    agent.compression_enabled = False
+    agent._fire_stream_delta = lambda text: agent.first_seen.set()
+    result = run_codex_stream(agent, request(agent, rows)[0], client)
+    expected = usage_anchor.capture_usage_anchor(205000, 350, rows)
+    record_response_usage(
+        agent,
+        result,
+        messages=rows,
+        api_call_count=1,
+        api_duration=1,
+        compression_attempts=0,
+        max_compression_attempts=3,
+    )
+    assert agent._usage_anchor == expected
+    rows.extend(tool_round(200))
+    pressure = usage_anchor.anchored_context_tokens(rows, expected)
+    original = usage_anchor.message_fingerprint
+    calls = []
+
+    def count(row):
+        calls.append(1)
+        return original(row)
+
+    monkeypatch.setattr(usage_anchor, "message_fingerprint", count)
+    compress_after_tool_results(
+        agent,
+        messages=rows,
+        system_message=SYSTEM,
+        user_message="continue",
+        active_system_prompt=SYSTEM,
+        conversation_history=None,
+        compression_attempts=0,
+        max_compression_attempts=3,
+        effective_task_id="task",
+        final_response=None,
+        turn_exit_reason=None,
+        current_turn_user_idx=0,
+    )
+    assert request(agent, rows)[2] == pressure
+    assert len(calls) <= 2
+    rows[1]["tool_calls"][0]["function"]["arguments"] = "{}"
+    request(agent, rows)
+    assert not agent._request_pressure_anchored
+
+
+def test_usage_prefix_limits_and_fallback(monkeypatch):
+    from agent import usage_anchor
+
+    rows = history()[:11]
+    cache = {}
+
+    def verify(retained):
+        ref = usage_anchor.capture_usage_anchor(200000, 350, rows)
+        assert (
+            usage_anchor.capture_usage_anchor(200000, 350, rows, round_cache=cache)
+            == ref
+        )
+        assert len(cache["usage_prefix"]) == retained
+        assert (
+            usage_anchor.anchored_context_tokens(rows, ref, round_cache=cache) == 200350
+        )
+        rows[-2]["content"] = str(retained)
+        assert (
+            usage_anchor.anchored_context_tokens(rows, ref, round_cache=cache) is None
+        )
+
+    monkeypatch.setattr(usage_anchor, "_PREFIX_ROWS", 5)
+    verify(5)
+    rows[3]["content"] = ("tuple",)
+    verify(3)
+    rows[1]["content"] = "y" * usage_anchor._PREFIX_BYTES
+    verify(1)
+
+
 def test_codex_round_wire(replay, monkeypatch):
     from openai import _base_client
     from agent.sdk_transform_bypass import bypass_sdk_request_transform
