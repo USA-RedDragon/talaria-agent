@@ -340,6 +340,62 @@ def test_unmigrated_cron_history_reads_through_until_writer_installs_the_fence(t
     assert reads() == 1
 
 
+def _seed_cron_prompt_fanout(path):
+    job_ids = [f'report-{i:02d}' for i in range(25)]
+    prompts = {job: (f'Profile instructions for {job}. ' * 2000) for job in job_ids}
+    with StoreHolder(path):
+        pass
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.executemany('INSERT INTO system_prompts(hash, prompt) VALUES (?, ?)', prompts.items())
+        writer.executemany(
+            "INSERT INTO sessions(id, source, started_at, ended_at, system_prompt_hash) VALUES (?, 'cron', ?, ?, ?)",
+            ((f'cron_{job}_20261227_{i:06d}' if i < 10 else _sid(index * 20 + i),
+              _timestamp(i), _timestamp(i) + 40, job)
+             for index, job in enumerate(job_ids) for i in range(20)),
+        )
+        writer.executemany(
+            'INSERT INTO session_admissions(admission_id, request_id, principal_id, target_session_id, '
+            'lineage_json, payload_json, payload_digest, intent, status) '
+            "VALUES (?, ?, 'cron-owner', ?, '{}', '{}', 'test', 'queue', 'terminal')",
+            ((f'admit-{index}-{i}', f'cron:{job}:{_fire(i)}', _sid(index * 20 + i))
+             for index, job in enumerate(job_ids) for i in range(10, 20)),
+        )
+    return job_ids, prompts
+
+
+def test_cron_poll_fanout_reuses_pages_with_repeated_prompts(tmp_path):
+    path = tmp_path / 'state.db'
+    job_ids, prompts = _seed_cron_prompt_fanout(path)
+
+    def poll(job, statements):
+        with StoreHolder(path, read_only=True) as reader:
+            reader._conn.set_trace_callback(statements.append)
+            return portability.list_cron_job_runs(reader, job)
+
+    with StoreHolder(path, read_only=True) as reader:
+        expected = {job: portability.list_cron_job_runs(reader, job, limit=-1) for job in job_ids}
+    assert sum(map(len, expected.values())) == 500
+    assert all(row['system_prompt'] == prompts[job] for job, rows in expected.items() for row in rows)
+
+    cold = []
+    assert {job: poll(job, cold) for job in job_ids} == expected
+    assert sum('AS cron_execution_id' in sql for sql in cold) == len(job_ids)
+    warm = []
+    assert {job: poll(job, warm) for job in job_ids} == expected
+    rich_queries = sum('AS cron_execution_id' in sql for sql in warm)
+    print(f'cron prompt fanout: {len(warm)} SQL statements, {rich_queries} rich page queries')
+    assert rich_queries == 0
+
+    changed_job = job_ids[0]
+    changed_prompt = prompts[changed_job] + 'Revised instructions.'
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute('UPDATE system_prompts SET prompt=? WHERE hash=?', (changed_prompt, changed_job))
+    expected[changed_job] = [{**row, 'system_prompt': changed_prompt} for row in expected[changed_job]]
+    changed = []
+    assert {job: poll(job, changed) for job in job_ids} == expected
+    assert sum('AS cron_execution_id' in sql for sql in changed) == 1
+
+
 def test_cron_page_parity_across_independent_writes(tmp_path):
     rng = random.Random(292)
     path = tmp_path / 'state.db'

@@ -132,6 +132,20 @@ def _cron_stamp(conn: sqlite3.Connection, job: str) -> Optional[tuple]:
     return tuple(row) if row and row[0] else None
 
 
+def _compact_cron_page(rows: list[dict[str, Any]], job: str) -> int:
+    """Share repeated large SQLite cells within a page and charge their retained size once."""
+    shared: dict[str | bytes, str | bytes] = {}
+    size = sys.getsizeof(job) + sys.getsizeof(rows)
+    for row in rows:
+        size += sys.getsizeof(row)
+        for column, value in row.items():
+            if isinstance(value, (str, bytes)) and len(value) >= 1024:
+                row[column] = shared.setdefault(value, value)
+            else:
+                size += sys.getsizeof(value)
+    return size + sum(map(sys.getsizeof, shared))
+
+
 def _cron_page_rows(holder: StoreHolder, sql: str, params: dict) -> list[dict[str, Any]]:
     """Keep immutable SQLite values across short-lived dashboard readers, not owner or clock projections."""
     job = params['job_id']
@@ -153,7 +167,7 @@ def _cron_page_rows(holder: StoreHolder, sql: str, params: dict) -> list[dict[st
     rows = [_rich_row(row) for row in rows]
     if not stable:
         return rows
-    size = sys.getsizeof(job) + sum(sys.getsizeof(row) + sum(map(sys.getsizeof, row.values())) for row in rows)
+    size = _compact_cron_page(rows, job)
     if size <= _CRON_CACHE_BYTES:
         with _cron_pages_lock:
             _cron_pages[key] = rows, size
