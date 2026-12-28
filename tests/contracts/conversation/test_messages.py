@@ -115,18 +115,19 @@ class Script:
 
 def projection_script() -> Script:
     """The replay fixture list: leading assistant, consecutive user rows, an orphan tool row, api_content beside content, a rewound tail, sidecar columns."""
+    typed = {"authorship": {"by": "user"}}
     return (Script().session(SESSION)
             .msg(SESSION, "assistant", "leading assistant", 0, finish_reason="stop", reasoning="why",
                  reasoning_details=[{"type": "text", "text": "r"}], codex_message_items=[{"id": "m1"}])
             .msg(SESSION, "user", "first ask", 1, api_content="first ask [exact api bytes]", platform_message_id="tg-1",
-                 display_metadata={"gateway_input_owner": "peer-A"})
-            .msg(SESSION, "user", "second ask in a row", 2)
+                 display_metadata={**typed, "gateway_input_owner": "peer-A"})
+            .msg(SESSION, "user", "second ask in a row", 2, display_metadata=typed)
             .msg(SESSION, "tool", "orphan tool result", 3, tool_call_id="call-orphan", tool_name="grep")
             .msg(SESSION, "assistant", "reply", 4, tool_calls=({"id": "call-1", "type": "function", "function": {"name": "f", "arguments": "{}"}},))
             .msg(SESSION, "tool", "answer for call-1", 5, tool_call_id="call-1", tool_name="f")
             .msg(SESSION, "assistant", "final", 6, reasoning_content="", display_kind="final",
                  reasoning_details="[]", codex_reasoning_items='[{"id": "r1"}]', codex_message_items="")
-            .msg(SESSION, "user", [{"type": "text", "text": "multimodal"}, {"type": "image_url", "image_url": {"url": "data:,x"}}], 7)
+            .msg(SESSION, "user", [{"type": "text", "text": "multimodal"}, {"type": "image_url", "image_url": {"url": "data:,x"}}], 7, display_metadata=typed)
             .msg(SESSION, "assistant", "rewound reply", 8)
             .rewind(SESSION, 7))
 
@@ -158,7 +159,7 @@ def test_read_conversation_projection_policy(backend, scope_a):
     wire = [m.as_openai_message() for m in out]
     assert all(w[DB_PERSISTED_MARKER_KEY] is True and "_row_id" not in w for w in wire)
     assert (wire[1]["api_content"], wire[1]["message_id"], wire[1]["display_metadata"]) == (
-        "first ask [exact api bytes]", "tg-1", {"gateway_input_owner": "peer-A"})
+        "first ask [exact api bytes]", "tg-1", {"gateway_input_owner": "peer-A", "authorship": {"by": "user"}})
     assert wire[0]["reasoning_details"] == [{"type": "text", "text": "r"}] and wire[0]["codex_message_items"] == [{"id": "m1"}]
     assert wire[6]["reasoning_content"] == "" and "reasoning_content" not in wire[0]
     # Serialized sidecars replay decoded; a stored "[]" is present as []; an empty string is absent (stored NULL).
@@ -499,7 +500,9 @@ def test_append_delegation_delivery_is_idempotent_by_identity(backend, scope_a):
     assert [r.id for r in rows] == [*ids, first]
     row = rows[-1]
     assert (row.role, row.content, row.display_kind) == ("user", "[delegation d-1 finished]", "async_delegation_complete")
-    assert row.display_metadata == {"delegation_id": "d-1", "kind": "api"}
+    assert row.display_metadata == {
+        "delegation_id": "d-1", "kind": "api", "authorship": {"by": "hermes", "kind": "subagent_result"},
+    }
     assert (totals(backend, scope_a, W)).message_count == 7
     noticed = repo.append_delegation_delivery(W, DelegationDelivery(content="x", metadata={"delegation_id": "d-1", "delivery_notice": "retry"}))
     assert noticed != first
@@ -673,7 +676,8 @@ def test_set_user_message_content_with_display_metadata_merges_it_and_clears_api
     store_a = backend.open(scope_a)
     store_a.sessions.create(NewSession(session_id=W, source="tui"))
     repo = store_a.messages
-    typed = repo.append(W, new("user", "typed", 0, display_metadata={"old": 1, "typed_ask": "typed"}))
+    author = {"by": "user"}
+    typed = repo.append(W, new("user", "typed", 0, display_metadata={"old": 1, "typed_ask": "typed", "authorship": author}))
     reply = repo.append(W, new("assistant", "reply", 1))
     assert repo.set_message_api_content(W, typed, "typed", "typed [api]") is True
     assert [r.emoji for r in repo.set_reaction(W, typed, "👍", author="user")] == ["👍"]
@@ -684,13 +688,14 @@ def test_set_user_message_content_with_display_metadata_merges_it_and_clears_api
         row = repo.read_transcript(W)[0]
         return row.content, row.api_content, {k: v for k, v in (row.display_metadata or {}).items() if k != "reactions"}
 
-    assert stored() == ("[withheld]", None, {"old": 1, "withheld_prompt": "typed"})
+    expected = ("[withheld]", None, {"old": 1, "withheld_prompt": "typed", "authorship": author})
+    assert stored() == expected
     assert repo.read_transcript(W)[1].display_metadata is None
     assert sorted(r.emoji for r in repo.set_reaction(W, typed, "👀", author="agent")) == sorted(["👍", "👀"])
     assert repo.set_user_message_content(W, reply, "x", display_metadata=withheld) is False  # not a user row
     assert repo.set_user_message_content(SessionId("elsewhere"), typed, "x", display_metadata=withheld) is False
     assert repo.set_user_message_content(W, typed, "[withheld]", display_metadata={}) is True
-    assert stored() == ("[withheld]", None, {"old": 1, "withheld_prompt": "typed"})
+    assert stored() == expected
 
 
 def test_set_latest_user_api_content_addresses_only_the_newest_active_user_row(backend, scope_a):

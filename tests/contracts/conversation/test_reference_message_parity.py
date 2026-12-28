@@ -288,7 +288,7 @@ def test_reactions_from_metadata_preserve_other_authors(backend, scope_a, seen):
 
     store_a.sessions.create(NewSession("metadata-reactions", "test"))
     original = {"author": "user", "emoji": "R", "at": STAMP, "seen": seen, "extra": "retained"}
-    metadata = {"other": {"keep": True}, "reactions": [original]}
+    metadata = {"other": {"keep": True}, "authorship": {"by": "user"}, "reactions": [original]}
     message_id = store_a.messages.append("metadata-reactions", NewMessage("user", "preserved", STAMP, display_metadata=metadata))
     (record,) = store_a.messages.read_transcript("metadata-reactions")
     assert record.display_metadata == metadata
@@ -303,10 +303,11 @@ def test_reactions_from_metadata_preserve_other_authors(backend, scope_a, seen):
     (replayed,) = store_a.messages.read_conversation("metadata-reactions", request)
     after = replayed.as_openai_message()["display_metadata"]
     assert after["other"] == {"keep": True}
+    assert after["authorship"] == {"by": "user"}
     assert after["reactions"][0] == {**original, "seen": True}
     store_a.messages.set_reaction("metadata-reactions", message_id, "S", author="agent")
     (replayed,) = store_a.messages.read_conversation("metadata-reactions", request)
-    assert replayed.as_openai_message()["display_metadata"]["reactions"] == [{**original, "seen": True}]
+    assert replayed.as_openai_message()["display_metadata"] == {**metadata, "reactions": [{**original, "seen": True}]}
 
 
 @pytest.mark.parametrize("before, after, keep", [

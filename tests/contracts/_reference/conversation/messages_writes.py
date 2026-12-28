@@ -24,6 +24,7 @@ from persistence.conversation.messages import (
     UnseenReaction,
 )
 from persistence.core.identity import JsonValue, MessageId, SessionId
+from session_rules.authorship import HIDDEN, SUBAGENT_RESULT, injected, stamp_missing
 from session_rules.turns import TYPED_ASK
 
 from . import _turn_policy as policy
@@ -225,7 +226,8 @@ class MessageWritesMixin(MessageBase):
             return (message.display_kind in _DELIVERY_KINDS and meta.get("delegation_id") == delegation_id
                     and ("" if stored_notice is None else stored_notice) == notice)
 
-        return self._append_detached(scope, session_id, delivery.content, kind, delivery.metadata, match)
+        metadata = stamp_missing({"display_metadata": delivery.metadata}, injected(HIDDEN if kind == "hidden" else SUBAGENT_RESULT))
+        return self._append_detached(scope, session_id, delivery.content, kind, metadata["display_metadata"], match)
 
     def append_completion_note(self, session_id: SessionId, admission_id: str, content: str, display_kind: str,
                                metadata: Mapping[str, JsonValue]) -> MessageId:
