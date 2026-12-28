@@ -36,7 +36,7 @@ def _window_delta(current, previous):
 
 def _top_summary(window):
     top = sorted(window, key=lambda name: (-window[name]["cpu_ns"], name))[:_TOP_PHASES]
-    return " ".join(f"{name}={window[name]['cpu_ns'] / 1e6:.3f}ms/{window[name]['count']}"
+    return " ".join(f"{name} ({window[name]['cpu_ns'] / 1e6:.3f}ms/{window[name]['count']})"
                     for name in top) or "idle"
 
 
