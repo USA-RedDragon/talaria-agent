@@ -1014,6 +1014,50 @@ def test_codex_replay_state_survives_append_and_revalidates():
         actual[0].clear()
 
 
+def test_codex_stamped_injection_reuses_history(replay, monkeypatch):
+    from agent import turn_context
+
+    agent, _, _ = replay
+    rows = history()[:15]
+    user = dict(role="user", content="next", api_content="next with guidance")
+    rows.append(user)
+    rows.extend(tool_round(8))
+    stamp = turn_context.stamped_reasoning_tokens
+    visits = []
+
+    def count(row):
+        visits.append(row)
+        return stamp(row)
+
+    def build(note):
+        visits.clear()
+        messages, _ = turn_context.build_api_messages(
+            agent,
+            rows,
+            current_turn_user_idx=15,
+            ext_prefetch_cache="memory",
+            plugin_user_context=note,
+            moa_config=None,
+            active_system_prompt="",
+        )
+        return messages
+
+    monkeypatch.setattr(turn_context, "stamped_reasoning_tokens", count)
+    build("guidance")[1]["tool_calls"].clear()
+    rows.extend(tool_round(9))
+    result = build("new guidance")
+    assert result[1]["tool_calls"]
+    assert result[15]["content"] == "next with guidance"
+    assert len(visits) == 3
+    user["api_content"] = "revised"
+    assert build("more")[15]["content"] == "revised"
+    del user["api_content"]
+    for note in ("one", "two"):
+        assert build(note)[15]["content"] == turn_context.compose_user_api_content(
+            "next", "memory", note
+        )
+
+
 def test_codex_history_changed_during_projection(replay, monkeypatch):
     from agent import turn_context
 

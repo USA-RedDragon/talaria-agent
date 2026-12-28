@@ -1542,7 +1542,8 @@ def build_api_messages(
     cache = getattr(agent, "_codex_round_cache", None)
     if (type(cache) is dict and agent.provider == "openai-codex" and agent.api_mode == "codex_responses"
             and len(canonical_messages) >= 8 and not moa_config and not agent._should_sanitize_tool_calls()
-            and not ext_prefetch_cache and not plugin_user_context):
+            and (not (ext_prefetch_cache or plugin_user_context)
+                 or (isinstance(current_turn_message, dict) and extract_api_content_sidecar(current_turn_message)))):
         from agent.codex_round import RequestPrefix, snapshot
 
         key = (agent.session_id, agent.model, agent.base_url, agent._reasoning_replay_route(),
