@@ -663,7 +663,7 @@ class SessionAuthority:
                 extra = read_extra() if row is not None and read_extra is not None else None
                 # A local viewer needs a different proof: it also reads the binding
                 # and transcript. Never use either token for arbitrary read_extra.
-                view_token = store.admissions.resume_token(session_id=sid) if resume else None
+                view_token = store.admissions.resume_token(session_id=sid, include_lineage=True) if resume else None
                 token = (store.admissions.publication_token(session_id=sid)
                          if publication and not transfer_ids else None)
                 if not consistent():

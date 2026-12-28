@@ -308,14 +308,14 @@ async def _restore_with_item(authority, sid, *, viewer=False):
         if viewer and callable(getattr(db.admissions, 'resume_token', None)):
             with db.messages.read_snapshot() as consistent:
                 item = prepare_local_session(authority, sid, catch_up=False)
-                token = db.admissions.resume_token(session_id=sid)
+                token = db.admissions.resume_token(session_id=sid, include_lineage=True)
                 if not consistent():
                     return None
         else:
             item = prepare_local_session(authority, sid, catch_up=False)
         proof = local_route_proof(authority, item)
         # A stray repair depends on other sessions' history, not just this root.
-        if proof[0] is not None and proof[0][0] != sid:
+        if token is not None and proof[0] is not None and proof[0][0] not in item[0]['lineage']:
             token = None
         return generation, item, proof, token
 

@@ -204,34 +204,47 @@ class SQLiteAdmissionRepository:
                                           admission_id=admission_id, principal_id=principal_id, session_id=session_id)
         return [_record(row) for row in rows]
 
-    def resume_token(self, *, session_id: str) -> object | None:
+    def resume_token(self, *, session_id: str, include_lineage: bool = False) -> object | None:
         holder = self._store.attached_holder_nowait()
         if holder is None or holder._pinned_read_conn() is None:
             return None
-        import json
         try:
             token = self._resume_rows(holder, holder._pinned_read_conn(), session_id)
-            if token is None:
+            return token if token is not None and (include_lineage or not token[-1]) else None
+        except sqlite3.Error:
+            return None
+
+    @staticmethod
+    def _resume_lineage(conn, session_id, root):
+        import json
+        from ..conversation._store.compression import _chain_step_sql
+
+        try:
+            receipt = json.loads(root[0])
+            lineage = receipt.get('lineage', [session_id]) if isinstance(receipt, dict) else None
+            if (not isinstance(lineage, list) or not lineage or lineage[0] != session_id
+                    or receipt['session_id'] != session_id or receipt['entry']['session_id'] != lineage[-1]):
                 return None
-            # Use the receipt reader's JSON semantics (not SQL's first duplicate
-            # key). The refresh compares the exact stored bytes, not just IDs.
-            receipt = json.loads(token[2][0])
-            if (receipt['session_id'] == session_id and receipt['entry']['session_id'] == session_id
-                    and receipt.get('lineage', [session_id]) == [session_id]):
-                return token
-        except (sqlite3.Error, ValueError, TypeError, KeyError):
-            pass
-        return None
+        except (ValueError, TypeError, KeyError):
+            return None
+        if len(lineage) == 1:
+            return () if root['end_reason'] != 'compression' else None
+        rows = conn.execute(f"""SELECT s.id, s.parent_session_id, s.end_reason, s.model_config, s.source,
+                s.session_key, s.chat_id, s.user_id, s.transcript_revision, r.revision,
+                ({_chain_step_sql('s.id')})
+            FROM json_each(?) j JOIN sessions s ON s.id=j.value
+            LEFT JOIN session_listing_revisions r ON r.session_id=s.id
+            WHERE {not_trashed_sql('s')} ORDER BY j.key""", (json.dumps(lineage),))
+        segments = tuple(map(tuple, rows))
+        if len(segments) != len(lineage):
+            return None
+        for index, segment in enumerate(segments):
+            if segment[0] != lineage[index] or (index and segment[1] != lineage[index - 1]):
+                return None
+        return segments
 
     @staticmethod
     def _resume_rows(holder, conn, session_id):
-        # The original read is pinned. On refresh, version() before either
-        # query and unchanged() after both reject even an intervening commit.
-        # Only a plain local root can prove both restore and attach this way: no
-        # ancestor history, no compression step, no other physical target. Compare
-        # the *whole* receipt (including policy), legacy identity, session and
-        # pending row, not the smaller claim publication projection. The two
-        # revision counters cover inserts, deletes, moves and in-place rewrites.
         from ..conversation._store.local import POLICY_PREFIX
         from ..conversation._store.local_migration import LEGACY_PREFIX
         root = conn.execute(f"""SELECT p.value, l.value, e.epoch, e.instance_id, r.revision, s.*
@@ -240,20 +253,23 @@ class SQLiteAdmissionRepository:
             JOIN runtime_epoch e ON e.singleton=1
             LEFT JOIN session_listing_revisions r ON r.session_id=s.id
             WHERE s.id=? AND {not_trashed_sql('s')} AND s.parent_session_id IS NULL
-                AND s.end_reason IS NOT 'compression'
                 AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
                     'messages_listing_revision_insert','messages_listing_revision_delete',
                     'messages_listing_revision_update','messages_transcript_revision_update',
                     'messages_display_revision_update','messages_resume_revision_update',
-                    'messages_resume_order_update'))=7""",
+                    'messages_listing_revision_replace_insert','messages_listing_revision_replace_update',
+                    'messages_resume_order_update'))=9""",
             (POLICY_PREFIX + session_id, LEGACY_PREFIX + session_id, session_id)).fetchone()
         if root is None:
+            return None
+        segments = SQLiteAdmissionRepository._resume_lineage(conn, session_id, root)
+        if segments is None:
             return None
         # Fetch the exact bounded FIFO separately: a join would repeat a large
         # frozen policy and session for every pending input.
         pending = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? "
                                "AND status IN ('queued','started','unknown') ORDER BY seq", (session_id,))
-        return holder, session_id, tuple(root), tuple(map(tuple, pending))
+        return holder, session_id, tuple(root), tuple(map(tuple, pending)), segments
 
     def resume_check(self, *, session_id: str, token: object):
         return self._leased_check(session_id, token, self._resume_rows)

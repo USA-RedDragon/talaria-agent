@@ -499,6 +499,71 @@ async def test_local_resume_proof_rejects_commits_outside_the_handle(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_compressed_resume_progress_under_unrelated_writes(tmp_path, monkeypatch):
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.test_local_resume_compression_child import _compressed, _resume
+
+    compressed = await _compressed(tmp_path, monkeypatch)
+    authority = compressed.warm
+    db = authority.persistence
+    seed_session(db, 'elsewhere', 'cli')
+    assert (await _resume(authority, 'owner', 'child-2'))['result']['session_id'] == compressed.owner
+    token = db.admissions.resume_token
+    reads = []
+
+    def contended(**kwargs):
+        result = token(**kwargs)
+        reads.append(result is not None)
+        if len(reads) <= 16:
+            db.sessions.update_system_prompt('elsewhere', str(len(reads)))
+        return result
+
+    monkeypatch.setattr(db.admissions, 'resume_token', contended)
+    started = time.monotonic()
+    async with asyncio.timeout(5):
+        reply = await _resume(authority, 'owner', 'child-2')
+    print('compressed resume', len(reads), 'reads', sum(reads), 'proofs', time.monotonic() - started, 'seconds')
+    assert reply['result']['session_id'] == compressed.owner
+    assert [m['content'] for m in reply['result']['messages']] == ['retained', 'history']
+    assert 1 <= len(reads) <= 3 and all(reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['ancestor', 'tip', 'owner', 'winner', 'trigger'])
+async def test_compressed_resume_rejects_stale_lineage(tmp_path, monkeypatch, change):
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tests.gateway.test_local_resume_compression_child import _compressed
+
+    compressed = await _compressed(tmp_path, monkeypatch)
+    db = compressed.warm.persistence
+    sid = compressed.owner
+    holder = raw_holder(db)
+
+    def probe():
+        with db.messages.read_snapshot() as consistent:
+            token = db.admissions.resume_token(session_id=sid, include_lineage=True)
+            assert consistent() and token is not None
+        with db.admissions.resume_check(session_id=sid, token=token) as proof:
+            assert proof is not None and proof.unchanged()
+            if change == 'ancestor':
+                holder._execute_write(lambda conn: conn.execute(
+                    "UPDATE messages SET finish_reason='stop' WHERE session_id='child-1'"))
+            elif change == 'tip':
+                seed_messages(db, 'child-2', {'role': 'assistant', 'content': 'new'})
+            elif change == 'owner':
+                holder._execute_write(lambda conn: conn.execute(
+                    "UPDATE sessions SET user_id='another' WHERE id='child-2'"))
+            elif change == 'winner':
+                seed_session(db, 'competitor', 'local', parent_session_id='child-1', end_reason='compression')
+            else:
+                holder._execute_write(lambda conn: conn.execute('DROP TRIGGER messages_listing_revision_replace_insert'))
+            assert not proof.unchanged() and not proof.refresh()
+
+    await asyncio.to_thread(probe)
+
+
+@pytest.mark.asyncio
 async def test_plain_append_keeps_prepared_history_incremental(tmp_path, monkeypatch):
     from gateway.session_local_recovery import prepare_history, local_history
     from tests.fixtures.storage_seed import seed_messages

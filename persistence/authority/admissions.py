@@ -387,7 +387,7 @@ class AdmissionRepository(Protocol):
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
         ...
 
-    def resume_token(self, *, session_id: str) -> object | None:
+    def resume_token(self, *, session_id: str, include_lineage: bool = False) -> object | None:
         """Pinned local root receipt, ownership, lineage, transcript, session, pending and runtime epoch.
         Not for other routes, mounts, transferred admissions, stray repairs or arbitrary extra reads."""
         ...
