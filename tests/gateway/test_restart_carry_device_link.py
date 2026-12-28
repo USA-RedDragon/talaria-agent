@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import socket
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -208,6 +209,53 @@ def _providers(monkeypatch, **providers):
     monkeypatch.setattr(process_registry, "_reattach_providers", dict(providers), raising=False)
 
 
+@pytest.mark.asyncio
+async def test_a_blocked_device_probe_cannot_hold_the_loop_or_extend_grace(owner, tmp_path, monkeypatch, caplog):
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    caplog.set_level('INFO', logger=turn_carry.__name__)
+    monkeypatch.setattr(turn_carry, 'REPLACEMENT_GRACE_S', 0.3)
+    monkeypatch.setattr(turn_carry, '_successor_listener', lambda _runner: ('127.0.0.1', 9120))
+    entered, resume, exited = threading.Event(), threading.Event(), threading.Event()
+    device = _Provider()
+
+    def check():
+        entered.set()
+        try:
+            return resume.wait(3)
+        finally:
+            exited.set()
+
+    device.replacements_ready = check
+    _providers(monkeypatch, device=device)
+    ownership = _reserve_profile(tmp_path)
+    runner = _old_runner(owner, restart_wait_plugin_sockets=['device'])
+    cuts = asyncio.Event()
+
+    async def prepare(_runner):
+        cuts.set()
+
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(prepare))
+    carry = asyncio.create_task(turn_carry.carry_restart(runner))
+    try:
+        await _until(entered.is_set)
+        assert not cuts.is_set() and not exited.is_set()
+        await asyncio.wait_for(cuts.wait(), 1.5)
+        assert not exited.is_set()
+        (report,) = [msg for msg in caplog.messages if msg.startswith('Restart: standby wait')]
+        assert 'acknowledged=unknown grace_expired=True' in report
+        assert await asyncio.wait_for(carry, 2)
+    finally:
+        resume.set()
+        if entered.is_set():
+            await _until(exited.is_set)
+        carry.cancel()
+        await asyncio.gather(carry, return_exceptions=True)
+        ownership.release(tmp_path)
+        if runner._turn_carry and runner._turn_carry.lock_fd is not None:
+            os.close(runner._turn_carry.lock_fd)
+
+
 async def _carry_one(owner, tmp_path, runner):
     row, _live, agent = _claimed_turn(owner, "cmd")
     agent._executing_tools = True  # a carried foreground device command runs: the carrier keeps the device legs
@@ -222,6 +270,54 @@ async def _end(owner, row, carry, runner):
                          generation=row["generation"], outcome="completed")
     await asyncio.wait_for(carry, 5.0)
     os.close(runner._turn_carry.lock_fd)
+
+
+@pytest.mark.asyncio
+async def test_device_ack_lost_before_cut_must_be_reconfirmed_within_grace(owner, tmp_path, monkeypatch, caplog):
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    caplog.set_level('INFO', logger=turn_carry.__name__)
+    monkeypatch.setattr(turn_carry, '_successor_listener', lambda _runner: ('127.0.0.1', 9120))
+    ready, checked_missing = threading.Event(), threading.Event()
+    ready.set()
+    device = _Provider()
+
+    def check():
+        if ready.is_set():
+            return True
+        checked_missing.set()
+        return False
+
+    device.replacements_ready = check
+    device.replacement_counts = lambda: (int(ready.is_set()), 1)
+    _providers(monkeypatch, device=device)
+    ownership = _reserve_profile(tmp_path)
+    runner = _old_runner(owner, restart_wait_plugin_sockets=['device'])
+    cuts = []
+
+    async def prepare(_runner):
+        cuts.append(ready.is_set())
+
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(prepare))
+    row, agent, carry = await _carry_one(owner, tmp_path, runner)
+    try:
+        await _until(lambda: 'acknowledged=1/1 grace_expired=False' in caplog.text)
+        assert not cuts
+        ready.clear()
+        agent._executing_tools = False
+        await _until(lambda: checked_missing.is_set() or cuts)
+        assert checked_missing.is_set() and not cuts
+        ready.set()
+        await _until(lambda: cuts)
+        assert cuts == [True]
+        await _end(owner, row, carry, runner)
+        runner._turn_carry.lock_fd = None
+    finally:
+        carry.cancel()
+        await asyncio.gather(carry, return_exceptions=True)
+        ownership.release(tmp_path)
+        if runner._turn_carry.lock_fd is not None:
+            os.close(runner._turn_carry.lock_fd)
 
 
 @pytest.mark.asyncio

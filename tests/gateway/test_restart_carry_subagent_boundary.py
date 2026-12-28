@@ -109,3 +109,105 @@ async def test_without_subagent_handoff_the_carry_stops_them_as_before(owner, tm
                          generation=row["generation"], outcome="completed")
     await asyncio.wait_for(carry, 5.0)
     os.close(runner._turn_carry.lock_fd)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('all_ready', [True, False])
+async def test_reports_device_acks_while_thirty_delegations_are_still_running(
+        owner, tmp_path, monkeypatch, caplog, all_ready):
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from tests.gateway.test_restart_carry_device_link import _Provider, _providers
+    from tools import async_delegation as ad, delegate_tool_config
+
+    ad._reset_for_tests()
+    monkeypatch.setattr(delegate_tool_config, '_get_restart_handoff', lambda: True)
+    grace = 0.75
+    monkeypatch.setattr(turn_carry, 'REPLACEMENT_GRACE_S', grace)
+    monkeypatch.setattr(turn_carry, '_successor_listener', lambda _runner: ('127.0.0.1', 9120))
+    caplog.set_level('INFO', logger=turn_carry.__name__)
+    boundary = threading.Event()
+    workers_started = [threading.Event() for _ in range(30)]
+    handoffs_started = [threading.Event() for _ in workers_started]
+    ownership = _reserve_profile(tmp_path)
+    runner = _old_runner(owner, restart_wait_plugin_sockets=['device'], restart_turn_carry_ceiling_seconds=90.0)
+    ready = {0, 1}
+    checked_after_boundary = threading.Event()
+    device = _Provider()
+
+    def replacements_ready():
+        if boundary.is_set():
+            checked_after_boundary.set()
+        return len(ready) == 3
+
+    device.replacements_ready = replacements_ready
+    device.replacement_counts = lambda: (len(ready), 3)
+    _providers(monkeypatch, device=device)
+    cuts = []
+
+    async def prepare(_runner):
+        cuts.append((ad.active_count(), len(ready)))
+
+    monkeypatch.setattr(GatewayShutdownMixin, '_stop_hand_off_processes', staticmethod(prepare))
+    carry = None
+    try:
+        for i, (started, handoff_started) in enumerate(zip(workers_started, handoffs_started)):
+            def work(started=started):
+                started.set()
+                assert boundary.wait(10)
+                return {'results': [{'task_index': 0, 'status': 'interrupted'}]}
+
+            def handoff(_deadline, _state, *, boundary_until, started=handoff_started):
+                started.set()
+                assert boundary.wait(10)
+
+            delegation_id = f'deleg_device_{i}'
+            parent = f'parent-{i}'
+            handle = ad.dispatch_async_delegation_batch(
+                goals=['fixture tool call'], context=None, toolsets=None, role='leaf', model='fixture',
+                session_key=f'agent:main:local:{parent}', parent_session_id=parent, runner=work,
+                delegation_id=delegation_id, max_async_children=len(workers_started), handoff_fn=handoff,
+                handoff={'version': 1, 'parent': {'session_id': parent}, 'task_count': 1,
+                         'live_deleg_id': delegation_id, 'children': {'0': {'session_id': f'child-{i}'}}},
+            )
+            assert handle['status'] == 'dispatched'
+        await _until(lambda: all(started.is_set() for started in workers_started))
+        assert ad.active_count() == 30
+
+        carry = asyncio.create_task(turn_carry.carry_restart(runner))
+        await _until(lambda: device.targets and all(started.is_set() for started in handoffs_started))
+        assert not ownership.owns(tmp_path)
+        if all_ready:
+            ready.add(2)
+
+        def reports():
+            return [msg for msg in caplog.messages if msg.startswith('Restart: standby wait')]
+
+        try:
+            await _until(reports, timeout=2 * grace)
+        except AssertionError as exc:
+            raise AssertionError('ACK result was not reported within the release window while busy') from exc
+        assert not carry.done() and not cuts and ad.pending_handoff_count() == 30
+        (report,) = reports()
+        assert f'acknowledged={len(ready)}/3 grace_expired={not all_ready}' in report
+        elapsed = int(report.split('elapsed_ms=', 1)[1].split()[0])
+        assert elapsed < 1500
+        if not all_ready:
+            assert elapsed >= int(grace * 1000)
+
+        boundary.set()
+        assert await asyncio.wait_for(carry, 5)
+        assert cuts == [(0, len(ready))]
+        assert reports() == [report]
+        if not all_ready:
+            assert not checked_after_boundary.is_set(), 'expired ACK window reopened at drain'
+    finally:
+        boundary.set()
+        try:
+            if carry is not None:
+                await asyncio.wait_for(carry, 5)
+            await _until(lambda: ad.active_count() == 0)
+        finally:
+            ad._reset_for_tests()
+            ownership.release(tmp_path)
+            if runner._turn_carry is not None and runner._turn_carry.lock_fd is not None:
+                os.close(runner._turn_carry.lock_fd)

@@ -240,6 +240,7 @@ class _Carry:
         self.processes_deferred = False
         self.replacement_checks = []
         self.replacement_deadline = 0.0
+        self.replacement_monitor: asyncio.Task | None = None
         # Processes relayed to the next gateway before the real handoff (tools/process_registry_relay.py), and
         # whether the next gateway was told to reattach them.
         self.relayed: set[str] = set()
@@ -397,6 +398,9 @@ async def _carry_restart(runner) -> bool:
         await _carry_turns(carry)
     finally:
         _carrying = False
+        if carry.replacement_monitor is not None and not carry.replacement_monitor.done():
+            carry.replacement_monitor.cancel()
+            await asyncio.wait({carry.replacement_monitor})
         if not _released:
             # Bootstrap still holds the profile. The fallback stop is not a carrier:
             # the successor must not wait for a relay that will never start.
@@ -504,31 +508,66 @@ def _replacement_checks(runner):
             if callable(check := getattr(providers.get(name), 'replacements_ready', None))]
 
 
-def _waiting_for_replacements(carry) -> bool:
+def _replacement_status(checks):
+    ready, acknowledged = True, {}
+    for name, check, counts in checks:
+        ready = bool(check()) and ready
+        if callable(counts):
+            try:
+                count, total = counts()
+                acknowledged[name] = f'{count:d}/{total:d}'
+            except Exception:
+                acknowledged[name] = 'unknown'
+    return ready, acknowledged
+
+
+async def _watch_replacements(carry, started: float) -> None:
+    acknowledged = {}
+    deadline = carry.replacement_deadline
+    grace = asyncio.timeout(max(0.0, deadline - time.monotonic()))
+    try:
+        async with grace:
+            while time.monotonic() < deadline:
+                ready, acknowledged = await _in_carry_worker(_replacement_status, carry.replacement_checks)
+                if ready:
+                    break
+                await asyncio.sleep(POLL_S)
+    except Exception:
+        if not grace.expired():
+            logger.warning("Could not check replacement device connections", exc_info=True)
+            carry.replacement_checks.clear()
+            return
+    now = time.monotonic()
+    for name, _, _ in carry.replacement_checks:
+        if acknowledged.get(name) == 'unknown':
+            logger.warning("Could not count standby acknowledgments for %s", name)
+        logger.info("Restart: standby wait plugin=%s acknowledged=%s grace_expired=%s elapsed_ms=%d",
+                    name, acknowledged.get(name, 'unknown'), now >= deadline, (now - started) * 1000)
+
+
+async def _waiting_for_replacements(carry) -> bool:
     if not carry.replacement_checks:
         return False
     if not _released:
         return True
-    now = time.monotonic()
-    expired = now >= carry.replacement_deadline
-    try:
-        if not expired and not all(check() for _, check, _ in carry.replacement_checks):
-            return True
-    except Exception:
-        logger.warning("Could not check replacement device connections", exc_info=True)
-        carry.replacement_checks.clear()
+    monitor = carry.replacement_monitor
+    if monitor is None:
         return False
-    for name, _, counts in carry.replacement_checks:
-        acknowledged = 'unknown'
-        if callable(counts):
-            try:
-                ready, total = counts()
-                acknowledged = f'{ready:d}/{total:d}'
-            except Exception:
-                logger.warning("Could not count standby acknowledgments for %s", name)
-        logger.info("Restart: standby wait plugin=%s acknowledged=%s grace_expired=%s elapsed_ms=%d",
-                    name, acknowledged, expired, (now - carry.replacement_started) * 1000)
-    return False
+    left = carry.replacement_deadline - time.monotonic()
+    if left <= 0:
+        await monitor
+        return False
+    if not monitor.done():
+        return True
+    grace = asyncio.timeout(left)
+    try:
+        async with grace:
+            return not await _in_carry_worker(lambda: all(check() for _, check, _ in carry.replacement_checks))
+    except Exception:
+        if not grace.expired():
+            logger.warning("Could not check replacement device connections", exc_info=True)
+            carry.replacement_checks.clear()
+        return False
 
 
 async def _hand_off_processes_when_idle(carry) -> bool:
@@ -545,7 +584,7 @@ async def _hand_off_processes_when_idle(carry) -> bool:
                         "carried turns' tool calls end (gateway.restart_turn_handoff_per_turn)")
         await _relay_processes(carry)
         return False
-    if _waiting_for_replacements(carry):
+    if await _waiting_for_replacements(carry):
         return False
     from gateway.run_shutdown import GatewayShutdownMixin
     try:
@@ -737,6 +776,7 @@ async def _release(carry) -> None:
     for home in process_ownership.homes:
         process_ownership.release(home)
     _released = True
+    released_at = time.monotonic()
     try:
         from gateway import host_rendezvous as hr
         hr.release_role(hr.ROLE_GATEWAY)
@@ -744,9 +784,9 @@ async def _release(carry) -> None:
         logger.debug("Host gateway role release failed", exc_info=True)
     logger.info("Restart: profile released to the next gateway; carrying %d running turn(s) to their step "
                 "boundaries (gateway.restart_turn_handoff_per_turn)", len(carry.turns))
-    carry.replacement_started = time.monotonic()
-    if successor is not None:
-        carry.replacement_deadline = min(carry.started + ceiling_seconds(runner), carry.replacement_started + REPLACEMENT_GRACE_S)
+    if successor is not None and carry.replacement_checks:
+        carry.replacement_deadline = min(carry.started + ceiling_seconds(runner), released_at + REPLACEMENT_GRACE_S)
+        carry.replacement_monitor = asyncio.create_task(_watch_replacements(carry, released_at))
     _announce_successor(successor)
     from gateway.run_shutdown import GatewayShutdownMixin
     GatewayShutdownMixin._begin_listener_handover(runner)
