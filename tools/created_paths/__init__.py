@@ -2272,16 +2272,19 @@ def _foreign_index() -> _Foreign:
     except OSError:
         listed = None
     memo = _FOREIGN.get(store)
-    if memo is None or memo.ino != ino or size < memo.offset:
+    if memo is None:
         memo = _FOREIGN[store] = _Foreign(ino, size)
-    if memo.listed != listed:
-        memo.listed = listed
+    rotated = memo.ino != ino or size < memo.offset
+    if rotated or memo.listed != listed:
         present = chats()
         for chat in set(memo.roots).difference(present):
             memo.drop(chat)
         for chat in present:
-            if chat not in memo.roots:
+            if rotated or chat not in memo.roots:
                 memo.put(chat, _settled_roots(chat))
+        memo.listed = listed
+        if rotated:
+            memo.ino, memo.offset = ino, size
     if size > memo.offset:
         try:
             with open(changes, "rb") as f:

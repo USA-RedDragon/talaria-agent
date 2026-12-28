@@ -120,6 +120,23 @@ def test_siblings_share_ancestor_updates():
     assert not memo.above
 
 
+def test_rotation_reconciles_missed_changes_without_rebuilding_unchanged_paths(store, monkeypatch):
+    _seed_big()
+    cp.record(_agent("changed"), [{"path": f"{HOME}/before"}], "write_file")
+    cp.record(_agent("removed"), [{"path": f"{HOME}/removed"}], "write_file")
+    probe = {f"{HOME}/{name}" for name in ("before", "after", "removed", "added", "p3")}
+    assert cp._other_chat_paths("observer", probe) == {f"{HOME}/before", f"{HOME}/removed", f"{HOME}/p3"}
+    cp.user_mark("changed", [f"{HOME}/before"], deleted=True)
+    cp.record(_agent("changed"), [{"path": f"{HOME}/after"}], "write_file")
+    cp._file("removed").unlink()
+    monkeypatch.setattr(cp, "_CHANGES_ROTATE_BYTES", 1)
+    cp.record(_agent("added"), [{"path": f"{HOME}/added"}], "write_file")
+    seen = _count_visits(monkeypatch)
+    assert cp._other_chat_paths("observer", probe) == {f"{HOME}/after", f"{HOME}/added", f"{HOME}/p3"}
+    assert seen[0] < 100
+    assert _tables(cp._FOREIGN[cp.store_dir()]) == _tables(_scratch())
+
+
 def test_counts_match_a_scratch_recount(store, monkeypatch):
     monkeypatch.setattr(cp, "_CHANGES_ROTATE_BYTES", 300)
     rng = random.Random(11)
