@@ -205,7 +205,8 @@ def test_seeded_legacy_and_packed_decisions_and_footprints_match(tmp_path, monke
     raw['entries'][2]['exact'] = False
     raw['entries'][4]['path'] += '-π'
     results = {}
-    for arm in ('legacy', 'packed'):
+    for arm in ('legacy', 'cold', 'packed'):
+        monkeypatch.setattr(cp.cold, 'MIN_ROWS', 1 if arm == 'cold' else 1 << 30)
         monkeypatch.setattr(cp.packed, '_MIN_ROWS', 1 if arm == 'packed' else 1 << 30)
         path = _legacy(tmp_path / arm, monkeypatch, raw)
         cp.record(SimpleNamespace(session_id='foreign'), [{'path': raw['entries'][9]['path'] + '/x'}], 'write_file')
@@ -214,7 +215,7 @@ def test_seeded_legacy_and_packed_decisions_and_footprints_match(tmp_path, monke
             assert path.read_bytes().startswith(cp.packed.MAGIC)
             cp._LOADED.clear()
         results[arm] = _exercise(seed, raw)
-    assert results['packed'] == results['legacy']
+    assert results['packed'] == results['legacy'] == results['cold']
 
 
 def test_bounded_covered_blocks_and_metadata_fold_reuses_unchanged_pages(tmp_path, monkeypatch):

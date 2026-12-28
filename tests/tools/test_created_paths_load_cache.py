@@ -33,6 +33,62 @@ def test_large_snapshot_shares_repeated_metadata_but_loads_are_independent(monke
     assert cp.load("chat") == data
 
 
+def test_large_cold_rows_do_not_stay_as_dicts_in_the_index(monkeypatch, tmp_path):
+    import gc
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cp.cold, "MIN_ROWS", 1)
+    data = _record(tmp_path, 600)
+    data["log"] = "abc"
+    root = data["entries"][0]
+    for i, row in enumerate(data["entries"][1:]):
+        row["decision"] = {"reason": "work product"}
+        if i % 2:
+            row["path"] = f'{root["path"]}/child-{i}'
+        else:
+            row["exists"] = False
+    root["decision"] = {"reason": "work product"}
+    _write("chat", data)
+    agent = SimpleNamespace(session_id="chat")
+    expected = cp._compact_entries(data["entries"], {})
+    assert cp.load("chat")["entries"] == expected
+    assert cp._snapshot("chat")["entries"] == expected
+    cp.record(agent, [{"path": f"{tmp_path}/other"}], "write_file")
+    ledger = cp._ledger("chat")
+    assert ledger.ix is not None
+    with monkeypatch.context() as checked:
+        original = cp.cold.read
+
+        def no_cold_reads(raw):
+            assert not isinstance(raw, tuple)
+            return original(raw)
+
+        checked.setattr(cp.cold, "read", no_cold_reads)
+        assert ledger.open_by["traces"]
+        assert len(cp._lane_traces(ledger, "chat")) == 300
+        assert len(cp._settle_candidates(ledger, "chat")) == 301
+        assert len(cp.own_paths(agent)) == 601
+        assert len(cp.own_traced(agent)) == 300
+    todo = [ledger]
+    seen = set()
+    count = 0
+    while todo:
+        item = todo.pop()
+        if id(item) in seen or isinstance(item, type):
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict) and "path" in item:
+            count += 1
+        todo.extend(gc.get_referents(item))
+    assert count < 10
+    cp.compact("chat")
+    fresh = cp.load("chat")
+    cp._LOADED.clear()
+    assert cp.load("chat") == fresh
+    assert fresh["entries"][:-1] == expected
+
+
 def test_command_readers_and_unchanged_home_do_not_clone_the_ledger(monkeypatch, tmp_path):
     from types import SimpleNamespace
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))

@@ -60,7 +60,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from agent.phase_cpu import phase_function
-from tools.created_paths import packed
+from tools.created_paths import cold_rows as cold, packed
 from tools.created_paths.base_store import decode_record, replace_base, sync_parent, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
@@ -179,14 +179,18 @@ class _Index:
     __slots__ = ("clear", "covered_by", "dirs", "index", "keys", "live", "pos", "sorted", "unique")
 
     def __init__(self, data: dict):
-        self.index = {e.get("path"): e for e in _all_entries(data)}
-        self.unique = len(self.index) == sum(1 for _ in _all_entries(data))
+        entries = data["entries"]
+        index = {cold.path_of(e): e for e in cold.records(entries)}
         self.sorted: Optional[list] = None
-        self.covered_by = _covered_by(data)
-        self.keys = [float(i) for i in range(len(data["entries"]))]
-        self.pos = {e.get("path"): float(i) for i, e in enumerate(data["entries"]) if isinstance(e, dict)}
-        self.live = {p: e for e in self.index.values() if isinstance(e, dict) and e.get("exists", True)
-                     and _valid_path(p := e.get("path")) and p == posixpath.normpath(p)}
+        self.covered_by = {cold.path_of(c): cold.path_of(e) for e in cold.stored(entries) for c in cold.children(e)}
+        self.unique = len(index) == len(entries) + sum(len(cold.children(e)) for e in cold.stored(entries))
+        self.keys = [float(i) for i in range(len(entries))]
+        self.pos = {cold.path_of(e): self.keys[i] for i, e in enumerate(cold.stored(entries))}
+        live = {p: e for p, e in index.items() if cold.exists(e) and _valid_path(p) and p == posixpath.normpath(p)}
+        if isinstance(entries, cold.Rows):
+            self.index, self.live = cold.RowMap(index), cold.RowMap(live)
+        else:
+            self.index, self.live = index, live
         self.dirs: set[str] = set()
         for p in self.live:
             self.dirs.update(_ancestors(p))
@@ -360,8 +364,8 @@ class _Index:
                 i, root = self.slot(rp), self.live.get(rp)
                 if i is None or root is None or entries[i] is not root or self.index.get(rp) is not root:
                     return False
-                covered = list(root.get("covered", ()))
-                at = bisect.bisect_right([len(c["path"]) for c in covered], len(p))
+                covered = cold.copy_entries(root.get("covered", ()))
+                at = bisect.bisect_right([len(cold.path_of(c)) for c in cold.stored(covered)], len(p))
                 covered.insert(at, e)
                 grown = {**root, "covered": covered,
                          "size": max(int(root.get("size") or 0), int(e.get("size") or 0))}
@@ -443,43 +447,17 @@ class _Ledger:
 
     @functools.cached_property
     def live_roots(self) -> tuple[frozenset, frozenset, list]:
-        paths = [p for e in self.data["entries"] if _valid_path(p := e.get("path")) and e.get("exists", True)]
+        paths = [p for e in cold.stored(self.data["entries"]) if cold.exists(e) and _valid_path(p := cold.path_of(e))]
         return frozenset(paths), frozenset(p.rstrip("/") for p in paths), sorted(paths)
 
     @functools.cached_property
-    def open_rows(self) -> tuple[list, list]:
-        """Rows a gate may still ask about (existing, and undecided or with a decision that can be revisited), at
-        the top level and among all rows."""
-        return ([e for e in self.data["entries"] if _may_ask(e)],
-                [e for e in _all_entries(self.data) if _may_ask(e)])
-
-    @functools.cached_property
-    def open_by(self) -> dict[str, list]:
-        """``open_rows`` by creator: the top-level rows as (position, row), and the live trace rows among all."""
-        top: dict[str, list] = {}
-        for i, e in enumerate(self.open_rows[0]):
-            by = e.get("by")
-            if type(by) is not str:
-                by = str(by or "")
-            group = top.get(by)
-            if group is None:
-                group = top[by] = []
-            group.append((i, e))
-        traces: dict[str, list] = {}
-        for e in self.open_rows[1]:
-            if e.get("source") == "trace":
-                by = e.get("by")
-                if type(by) is not str:
-                    by = str(by or "")
-                group = traces.get(by)
-                if group is None:
-                    group = traces[by] = []
-                group.append(e)
-        return {"top": top, "traces": traces}
+    def open_by(self) -> dict[str, dict]:
+        """Top-level positions and trace references grouped by creator, in ledger order."""
+        return cold.open_by(self.data["entries"], _may_ask)
 
     @functools.cached_property
     def listing(self):
-        live = uncovered_entries([e for e in self.data["entries"] if e.get("path")])
+        live = uncovered_entries([e for e in cold.stored(self.data["entries"]) if isinstance(e, dict) and e.get("path")])
         return _freeze({"names": self.data["names"], "entries": [
             {k: v for k, v in row.items() if k != "covered"} for row in live
         ]})
@@ -503,12 +481,12 @@ def count_since(key: str, since: float) -> int:
 
 
 def _clone_json(value):
-    if isinstance(value, (list, packed.Entries, _JournalRows)):
+    if isinstance(value, (list, packed.Entries, _JournalRows, cold.Rows)):
         return [_clone_json(v) for v in value]
     if isinstance(value, dict):
         result = value.copy()
         for k, v in value.items():
-            if type(v) is dict or type(v) is list or type(v) is packed.Entries or type(v) is _JournalRows:
+            if type(v) in (dict, list, packed.Entries, _JournalRows, cold.Rows):
                 result[k] = _clone_json(v)
         return result
     return value
@@ -631,7 +609,7 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
         return _Ledger((base, log), data, offset + end, packed_counts=True)
     data = data.copy()
     if changes:
-        data["entries"] = list(data["entries"])
+        data["entries"] = cold.copy_entries(data["entries"])
         ix = prior.take_index() if prior is not None else _Index(data)
     else:
         ix = prior.take_built_index() if prior is not None else None
@@ -758,6 +736,8 @@ def _restore_base(key: str, data: dict, mounts: Optional[Callable[[], str]] = No
         if isinstance(e.get("decision"), dict) and e["decision"].get("reason") == "the agent finished without deciding":
             del e["decision"]
     data["entries"] = _compact_entries(entries, _covered_by(data))
+    if len(entries) >= cold.MIN_ROWS:
+        data["entries"] = cold.compress(data["entries"], _may_ask)
     return data
 
 
@@ -1075,7 +1055,7 @@ def _commit(key: str, edit: _Edit, fd: int) -> None:
                 op["inner_update"] = {k: v for k, v in inner.items() if k not in old or old[k] is not v}
     data = ledger.data.copy()
     if edit.rows or edit.drops:
-        data["entries"] = list(data["entries"])
+        data["entries"] = cold.copy_entries(data["entries"])
         ix: Optional[_Index] = ledger.take_index()
     else:
         ix = ledger.take_built_index()
@@ -1322,7 +1302,7 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             put = [e for p, e in fresh.items() if p not in rows]
             if put:
                 op["put"] = put
-            data["entries"] = list(data["entries"])
+            data["entries"] = cold.copy_entries(data["entries"])
             published = _apply(data, ix, op)
             _append_op(key, fd, ledger, data, published, op)
     return [fresh[e["path"]] for e in added]
@@ -1352,9 +1332,8 @@ def own_paths(agent: Any) -> dict[str, bool]:
     with another command): the chat's own paths for the approval review. A path that is gone stays on the list:
     the chat made it, and a later delete of the same name, made again by it or since, is still its own."""
     data = _snapshot(chat_key(agent))
-    return {e["path"]: bool(e.get("dir")) for e in _all_entries(data)
-            if isinstance(e, dict) and _valid_path(e.get("path")) and e.get("exact", True)
-            and e.get("source") in SOURCES}
+    return {p: bool(folder) for p, _, _, source, exact, folder in map(cold.ownership, cold.records(data["entries"]))
+            if _valid_path(p) and exact and source in SOURCES}
 
 
 def remember_home(key: str, home: str) -> None:
@@ -1380,8 +1359,8 @@ def device_home(agent: Any) -> str:
 def own_traced(agent: Any) -> set[str]:
     """The chat's own paths that a device's trace proved its agents created (and may be root-owned)."""
     data = _snapshot(chat_key(agent))
-    return {e["path"] for e in _all_entries(data) if isinstance(e, dict) and e.get("source") == "trace"
-            and _valid_path(e.get("path")) and e.get("exists", True)}
+    return {p for p, exists, _, source, _, _ in map(cold.ownership, cold.records(data["entries"]))
+            if source == "trace" and exists and _valid_path(p)}
 
 
 def _running_subagents() -> set[str]:
@@ -1574,7 +1553,7 @@ class _Coverage:
 
 
 def _uncovered(entries: list[dict], previous: Optional[_Coverage] = None) -> tuple[list[dict], _Coverage]:
-    live = [e for e in entries if isinstance(e, dict) and e.get("exists", True)]
+    live = [e for e in cold.stored(entries) if isinstance(e, dict) and e.get("exists", True)]
     paths = {p for e in live if isinstance(p := e.get("path"), str)}
     coverage = _Coverage.build(paths, previous)
     return [e for e in live if not isinstance(p := e.get("path"), str) or p not in coverage.hidden], coverage
@@ -1845,15 +1824,14 @@ def _published(key: str, data: dict) -> Optional[_Ledger]:
     return hit if hit is not None and hit.data is data else None
 
 
-def _lane_traces(ledger: _Ledger, me: str) -> tuple:
+def _lane_traces(ledger: _Ledger, me: str) -> Sequence:
     """The existing trace rows of ``me``'s lane with a valid path in this ledger version, in row order."""
     with _LOADED_LOCK:
         hit = ledger.lane_rows.get(("trace", me))
     if hit is not None:
         return hit
     mine = _ledger_lane_test(ledger, me)
-    rows = tuple(e for e in _all_entries(ledger.data) if e.get("source") == "trace" and e.get("exists", True)
-                 and mine(e) and _valid_path(e.get("path")))
+    rows = cold.lane_traces(ledger.data["entries"], mine, _valid_path)
     with _LOADED_LOCK:
         ledger.lane_rows[("trace", me)] = rows
     return rows
@@ -1948,9 +1926,9 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
         return me in chain and not running.intersection(chain[:chain.index(me)])
 
     if grouped is not None:
-        picked = sorted((i, e) for by, group in grouped.items() if lane(by) for i, e in group
-                        if not settled(e) or _revisit(e, data, me, finished, session))
-        return [_clone_json(e) for _, e in picked]
+        picked = sorted(i for by, group in grouped.items() if lane(by) for i in group
+                        if not settled(rows[i]) or _revisit(rows[i], data, me, finished, session))
+        return [_clone_json(rows[i]) for i in picked]
     lanes: dict[str, bool] = {}
     out = []
     for e in rows:
@@ -2042,7 +2020,7 @@ def _settle_candidates(ledger: _Ledger, me: str) -> _StatPaths:
     if hit is not None:
         return hit
     mine = _ledger_lane_test(ledger, me)
-    paths = _StatPaths(e.get("path") for e in _all_entries(ledger.data) if e.get("exists", True) and mine(e))
+    paths = _StatPaths(cold.lane_paths(ledger.data["entries"], mine))
     with _LOADED_LOCK:
         ledger.lane_rows[("settle", me)] = paths
     return paths
