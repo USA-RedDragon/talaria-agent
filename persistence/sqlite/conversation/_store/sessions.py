@@ -946,9 +946,10 @@ def get_session(holder: StoreHolder, session_id: str, *, compact: bool = False,
     """Get a session by ID (drains queued token deltas first so cost readers see exact totals).
     ``compact``: the listing's read: no usage flush and no prompt join, so the row carries the prompt and
     tool-pin hashes, not their text (a stored system prompt is tens of KB, and the join decoded it twice)."""
-    if not compact or fresh_usage:
+    text_id = type(session_id) is str
+    if text_id and (not compact or fresh_usage):
         holder.flush_for_read(session_id)
-    cache = SessionRows.for_holder(holder)
+    cache = SessionRows.for_holder(holder) if text_id else None
     key = (session_id, compact)
     projection = 's.*'
     source = 'sessions s'
