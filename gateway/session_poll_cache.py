@@ -34,12 +34,13 @@ def poll_generation(authority):
     return current[1] if current is not None and current[0] is authority else None
 
 
-def _encode(result, frame, *, rows=None):
+def _encode(result, frame, *, rows=None, row_field='rows'):
     if rows is None:
         encoded = json.dumps(result, ensure_ascii=False)
     else:
-        envelope = json.dumps({**result, 'rows': []}, ensure_ascii=False)
-        encoded = envelope.replace('"rows": []', '"rows": [' + rows + ']', 1)
+        envelope = json.dumps({**result, row_field: []}, ensure_ascii=False)
+        start = f'"{row_field}": ['
+        encoded = envelope.replace(start + ']', start + rows + ']', 1)
     clean = None
     if frame:
         from agent.message_sanitization import _sanitize_surrogates

@@ -209,6 +209,7 @@ class SessionAuthority:
         # replaces, so a Stop that only reached it would let the rebuilt agent run the turn. After
         # it, a Stop goes to this agent, never through a cache that may have evicted it.
         self.adopted = {}
+        self.adoption_epoch = object()
         # Queued admissions whose cancellation may have committed before its observers settled.
         self.cancel_obligations = set()
         # Set by profile retirement (unserve): the drain claims no successor after its running turn.
@@ -1474,6 +1475,7 @@ class SessionAuthority:
         # The turn's executor thread runs this; the stream lock orders it against session.steer's latch.
         with live.event_stream.lock if live is not None else contextlib.nullcontext():
             self.adopted[session_id] = (generation, agent)
+            self.adoption_epoch = object()
             clear = getattr(agent, 'clear_interrupt', None)
             if self.delivered_stops.pop(session_id, generation) != generation and clear is not None:
                 clear()

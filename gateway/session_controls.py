@@ -215,6 +215,12 @@ class AuthorityConnection:
         self.reconnects = set()
         self.handed_back = set()  # sessions this live client detached without closing (the TUI's switcher)
         self._identity, self._operator, self._siblings = identity, operator, {}
+        from os import getenv
+        self.revision_views = None
+        mode = getenv('TALARIA_REVISION_VIEWS')
+        if mode in ('on', 'shadow'):
+            from gateway.revision_views import RevisionViews
+            self.revision_views = RevisionViews(mode)
         self._dispatch_handlers = None
         authority.events[self.actor.transport_id] = transport
 
@@ -348,7 +354,7 @@ class AuthorityConnection:
         handlers.update(stored_read_handlers(self))
         return handlers
 
-    async def dispatch(self, request):
+    async def dispatch(self, request, *, wire=False):
         from gateway.session_server_requests import is_response_frame
         if is_response_frame(request):
             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
@@ -380,7 +386,13 @@ class AuthorityConnection:
                 return {'jsonrpc': '2.0', 'id': rid, 'error': {
                     'code': 4001, 'message': exc.reason, 'data': _refusal_data(exc)}}
             if routed is not None:
-                return await routed.dispatch(request)
+                if not wire:
+                    return await routed.dispatch(request)
+                from gateway.revision_views import PendingView
+                reply = await routed.dispatch(request, wire=wire)
+                if isinstance(reply, PendingView):
+                    reply.bind_route(self, profile)
+                return reply
             # Our own home: the scope is implicit for the strict session verbs, which refuse
             # unknown keys; every other handler validates ``profile`` itself.
             if method in _PROFILE_IMPLICIT:
@@ -391,9 +403,15 @@ class AuthorityConnection:
                 if prioritized:
                     params = {**params, 'for_input': True}
                 return await self._dispatch_routed(rid, method, params)
-        return await self._dispatch_routed(rid, method, params)
+        if not wire:
+            return await self._dispatch_routed(rid, method, params)
+        from gateway.revision_views import PendingView
+        reply = await self._dispatch_routed(rid, method, params, wire=wire)
+        if profile and isinstance(reply, PendingView):
+            reply.bind_route(self, profile)
+        return reply
 
-    async def _dispatch_routed(self, rid, method, params):
+    async def _dispatch_routed(self, rid, method, params, *, wire=False):
         from gateway.session_presence import touch
         try:
             touch(self, method, params)  # the user's own input, even when the request is then refused
@@ -447,11 +465,20 @@ class AuthorityConnection:
                         'code': -32601, 'message': unknown_method_message(method),
                         'data': {'reason': 'unknown_method'}}}
                 else:
-                    result = await handlers[method](ref, params)
+                    if wire and method == 'session.list' and self.revision_views is not None:
+                        result = await self.list_sessions(ref, params, wire=wire)
+                    else:
+                        result = await handlers[method](ref, params)
                     if isinstance(result, DeferredReply):  # answered off the serial dispatch
                         check_params_accepted(contract, original_params)
                         return result.start(self, rid, partial(check_result, contract))
             check_params_accepted(contract, original_params)
+            if wire and method == 'session.list':
+                from gateway.revision_views import PendingView, Rendered
+                if isinstance(result, Rendered):
+                    if result.fresh is not None:
+                        check_result(contract, result.fresh)
+                    return PendingView(self, rid, original_params, result)
             check_result(contract, result)
             return {'jsonrpc': '2.0', 'id': rid, 'result': result}
         except AuthorityRefusal as exc:
@@ -697,7 +724,7 @@ class AuthorityConnection:
             await authority.resolve(self.actor, ref)
         return await snapshot_info(authority, ref, reuse=False)
 
-    async def list_sessions(self, ref, params):
+    async def list_sessions(self, ref, params, *, wire=False):
         if 'session:read' not in self.actor.capabilities:
             raise AuthorityRefusal('permission_denied')
         limit, workspace, picker = params.get('limit', 200), params.get('workspace'), params.get('picker', False)
@@ -714,10 +741,20 @@ class AuthorityConnection:
         check_page_params(params)
         if params.get('scope') == 'stored':
             from gateway.rpc_latency import timed_in_worker
+            if (self.revision_views is not None and wire != 'fallback'
+                    and audience is None and params.get('session_ids') is None
+                    and type(params.get('include_hidden', False)) is bool
+                    and (workspace is None or len(workspace) <= 4096)):
+                views = self.revision_views
+                if wire == 'prepare' and (candidate := views.peek(params)) is not None:
+                    return candidate
+                return await timed_in_worker(views.read, self.authority, self.actor, params, wire=wire,
+                    limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace,
+                    picker=picker, query=params.get('query'), cursor=params.get('cursor'))
             return await timed_in_worker(stored_picker_sessions, self.authority, self.actor,
                 limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace, picker=picker,
                 query=params.get('query'), cursor=params.get('cursor'), audience=audience,
-                session_ids=params.get('session_ids'))
+                session_ids=params.get('session_ids'), uncached=wire == 'fallback')
         if 'title' in params:
             # Title-as-identity lookup (the Bots roster's forever-chat registry): the same
             # resolver `session.resume title=` uses, so a hidden canonical chat answers here
@@ -1159,6 +1196,7 @@ class AuthorityConnection:
             params["prompt_id"], response, kind="clarify")
 
     async def close(self):
+        self.revision_views = None
         self._dispatch_handlers = None  # release the bound methods' references to this viewer
         for sibling in self._siblings.values():
             await sibling.close()

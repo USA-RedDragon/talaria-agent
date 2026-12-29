@@ -977,6 +977,21 @@ class SQLiteSessionRepository:
         with refusals(holder):
             return live_listing_revision(holder, session_ids)
 
+    def picker_view_stamp(self):
+        holder = self._store.attached_holder_nowait()
+        if holder is None or holder._db_file_was_replaced():
+            return None
+        with refusals(holder):
+            generation = holder.read_generation()
+            if not isinstance(generation, tuple):
+                return None
+            row = holder._read_one("""SELECT schema_version, epoch, instance_id,
+                (SELECT value FROM state_meta WHERE key='store_instance_id')
+                FROM pragma_schema_version CROSS JOIN runtime_epoch WHERE singleton=1""")
+            if row is not None and row[3] and generation == holder.read_generation():
+                return generation, tuple(row), holder.db_path
+        return None
+
     def read_generation(self) -> Hashable:
         holder = self._store.attached_holder_nowait()
         return holder.read_generation() if holder is not None else object()

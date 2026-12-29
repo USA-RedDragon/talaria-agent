@@ -328,7 +328,12 @@ class WSTransport:
                 if is_current is not None and index >= unguarded_prefix and not is_current():
                     return
                 if type(line) is _Deferred:
-                    payload = await encode_frame_sliced(line.frame, self._peer, _log)
+                    frame = line.frame
+                    if type(frame) is not dict:
+                        from gateway.revision_views import PendingView
+                        if isinstance(frame, PendingView):
+                            frame = await frame.at_send()
+                    payload = await encode_frame_sliced(frame, self._peer, _log)
                     if self._closed:
                         return
                 else:
@@ -454,7 +459,10 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
     with serving_local_desktop(getattr(transport, "desktop_local", False)):
         if authority_connection is None:
             return await asyncio.to_thread(server.dispatch, req, transport)
-        resp = await authority_connection.dispatch(req)
+        if req_method == "session.list" and getattr(authority_connection, "revision_views", None) is not None:
+            resp = await authority_connection.dispatch(req, wire='prepare')
+        else:
+            resp = await authority_connection.dispatch(req)
         actor = authority_connection.actor
         if (_is_unknown_method(resp) and req_method in server._methods
                 and legacy_fallback_allowed(actor, req_method)):

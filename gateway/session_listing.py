@@ -174,7 +174,7 @@ def visible_to(audience, session_ids):
 
 
 def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, workspace=None, picker=False,
-                           query=None, cursor=None, audience=None, session_ids=None):
+                           query=None, cursor=None, audience=None, session_ids=None, view=None, uncached=False):
     """Offer legacy local rows only to the same native transport that may resume them.
 
     Canonical sessions are already in the live feed. Old local rows have no policy
@@ -204,7 +204,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     own_profile = _own_profile(store)
     route_scope = _route_scope(authority)
     note_page_hit(False, 'cold')
-    cache = _page_cache(authority)
+    cache = _page_cache(authority) if view is None else view.cache
 
     def read(key=None):
         generation = store.sessions.read_generation()
@@ -213,11 +213,13 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             cached = cache.get(key, generation, live)
             if cached is not None and not cached.recheck and _page_visible(authority, actor, cached):
                 if not cached.mounted or store.sessions.read_generation() == generation:
-                    return cached.result()
+                    return cached.result() if view is None else view.hit(cached, scope)
         revision = None
         with store.messages.read_snapshot() as check, snapshot_lineage_index():
             incarnation = generation[0] if (isinstance(generation, tuple) and check.pinned
                                             and (workspace is None or len(workspace) <= 4096)) else None
+            if uncached or (view is not None and key is None):
+                incarnation = None
             reads = _CachedReads(store, _read_cache(authority), incarnation, live, route_scope)
             if key is not None:
                 listing = _listing_query(include_hidden, workspace, query, drops)
@@ -232,7 +234,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
                         note_page_hit(False, 'unstable')
                     else:
                         cached.generation = generation
-                        return cached.result()
+                        return cached.result() if view is None else view.hit(cached, scope)
+            reads.full_rows = uncached or (view is not None and revision is None)
             page = _stored_page(authority, actor, reads, check, limit=limit, include_hidden=include_hidden,
                                 workspace=workspace, picker=picker, query=query, offset=offset, binding=binding,
                                 audience=audience, session_ids=session_ids, rule=rule, drops=drops, own_profile=own_profile)
@@ -252,9 +255,15 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
               or not _native_reader(authority, actor)):
             note_page_hit(False, 'visibility')
         else:
-            cache.put(key, generation, revision, reads, page)
+            saved = cache.put(key, generation, revision, reads, page, retain=view is None or not view.churning)
+            if view is not None and saved is not None:
+                return view.render(page, saved, scope)
         return page
 
+    if uncached:
+        from persistence.conversation.picker_scope import picker_schema
+        with picker_schema(object()):
+            return read()
     if (audience is not None or session_ids is not None or type(include_hidden) is not bool
             or workspace is not None and len(workspace) > 4096):
         note_page_hit(False, 'audience' if audience is not None else 'targeted' if session_ids is not None else 'other')
@@ -262,6 +271,12 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
     reader = (actor.profile_id, actor.subject, actor.capabilities)
     key = ('stored', reader, rule, binding, limit, picker, offset, own_profile, route_scope)
     with cache.listing_lock:
+        if view is not None:
+            scope = view.scope(authority, actor, store, rule, own_profile, route_scope)
+            from persistence.conversation.picker_scope import picker_schema
+            view.select(scope)
+            with picker_schema(scope.schema if scope is not None else object()):
+                return read((*key, scope, cursor) if scope is not None else None)
         return read(key)
 
 
@@ -358,6 +373,9 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
     own_profile = _own_profile(store) if own_profile is None else own_profile
     rule = owner_rule() if rule is None else rule
     listing = _listing_query(include_hidden, workspace, query, _dropped_labels(rule) if drops is None else drops)
+    if getattr(store, 'full_rows', False):
+        from dataclasses import replace
+        listing = replace(listing, picker_columns=False, reuse_rows=False)
     seen, platforms = set(), {}
     memo = _verdict_memo(authority) if check is not None else None
     batch, start = first_batch, offset
@@ -530,6 +548,7 @@ class _Page:
     encoded: str
     clean: str
     size: int
+    fragments: dict | None = None
 
     def jobs_match(self, store):
         if not self.cron:
@@ -550,9 +569,15 @@ class _PageCache:
     first SQLite read cannot match a later request if that read overlapped a commit.
     """
 
+    byte_limit = 16 * 1024 * 1024
+
     def __init__(self):
         self.listing_lock = threading.Lock()
         self._held = collections.OrderedDict()
+        self._size = 0
+
+    def clear(self):
+        self._held.clear()
         self._size = 0
 
     def mask(self, key):
@@ -574,9 +599,12 @@ class _PageCache:
         self._held.move_to_end(key)
         return page
 
-    def put(self, key, generation, revision, reads, page):
+    def encode(self, key, page, retain):
         from gateway.session_poll_cache import _encode
-        encoded, clean, size = _encode(page, True)
+        return (*_encode(page, True), None)
+
+    def put(self, key, generation, revision, reads, page, *, retain=True):
+        encoded, clean, size, fragments = self.encode(key, page, retain)
         examined, mounted = frozenset(reads.examined), reads.mounted
         size += sys.getsizeof(reads.recheck) + sys.getsizeof(reads.mask)
         if reads.mask:
@@ -588,13 +616,17 @@ class _PageCache:
         size += sys.getsizeof(cron) + sum(sys.getsizeof(sid) + sys.getsizeof(job) for sid, job in cron.items())
         if old := self._held.pop(key, None):
             self._size -= old.size
-        self._held[key] = _Page(generation, revision, reads.mask, examined, mounted, reads.recheck, cron, encoded, clean, size)
+        saved = _Page(generation, revision, reads.mask, examined, mounted, reads.recheck, cron, encoded, clean, size, fragments)
+        if not retain:
+            return saved
+        self._held[key] = saved
         self._size += size
-        while len(self._held) > 128 or self._size > 16 * 1024 * 1024:
+        while len(self._held) > 128 or self._size > self.byte_limit:
             _, old = self._held.popitem(last=False)
             self._size -= old.size
         if key not in self._held:
             note_page_hit(False, 'capacity')
+        return self._held.get(key)
 
 
 def _page_cache(authority):
@@ -647,6 +679,7 @@ class _CachedReads:
         self._store, self._cache, self._incarnation, self._found = store, cache, incarnation, {}
         self._rank = None
         self.initial_live = live
+        self.full_rows = False
         self.route_scope = route_scope
         self.examined = set()
         self.mounted = {}

@@ -574,6 +574,9 @@ _message_reads_lock = threading.Lock()
 
 
 def _message_reads(holder) -> _MessageReads:
+    from persistence.conversation.picker_scope import scoped_memo
+    if (memo := scoped_memo(holder, '_listing_scoped_messages', _MessageReads)) is not None:
+        return memo
     with _message_reads_lock:
         return holder.__dict__.setdefault('_listing_message_reads', _MessageReads())
 

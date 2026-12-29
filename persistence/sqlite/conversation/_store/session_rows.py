@@ -4,6 +4,7 @@ import sys
 import threading
 from collections import OrderedDict
 
+from persistence.conversation.picker_scope import scoped_memo
 from persistence.sqlite._schema_ddl import SESSION_ROW_OBJECTS
 
 
@@ -13,6 +14,8 @@ class SessionRows:
 
     @classmethod
     def for_holder(cls, holder):
+        if (memo := scoped_memo(holder, cls._holder_key + '_scoped', cls)) is not None:
+            return memo
         if cls._holder_key not in holder.__dict__:
             supported = not holder.read_only or SESSION_ROW_OBJECTS.issubset(
                 row[0] for row in holder._read_all(
