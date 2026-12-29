@@ -1398,3 +1398,4 @@ tests/gateway/test_resume_input_isolation.py
 tests/tui_gateway/test_ws_resume_isolation.py
 tests/tools/test_archive_list_order.py
 tests/tools/test_await_exit_parked_wakes.py
+tests/agent/test_codex_hook_reuse.py

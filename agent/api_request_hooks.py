@@ -30,31 +30,78 @@ def _model_dump(value: Any) -> Any:
             return value.model_dump()
 
 
+def _plain_hook_tree(value, depth=0):
+    if depth > 8:
+        return True
+    kind = type(value)
+    if kind is dict:
+        for index, (key, item) in enumerate(value.items()):
+            if index == 200:
+                break
+            if type(key) is not str or not _plain_hook_tree(item, depth + 1):
+                return False
+        return True
+    if kind is list:
+        for item in value[:200]:
+            if not _plain_hook_tree(item, depth + 1):
+                return False
+        return True
+    return (value is None or kind is str or kind is bool or kind is float
+            or (kind is int and value.bit_length() <= 256))
+
+
+def _full_hook_exceeds_limit(value, limit):
+    body = value.get("body")
+    if type(body) is not dict or len(body) > 200:
+        return False
+    rows = body.get("input")
+    if type(rows) is not list:
+        return False
+    for row in rows[:200]:
+        if type(row) is dict and len(row) <= 200 and type(output := row.get("output")) is str:
+            limit -= min(len(output), 8000)
+            if limit < 0:
+                return _plain_hook_tree(value)
+    return False
+
+
 def _hook_rows(cls, cache, field, rows, caps, reused):
-    from agent.codex_round import _retained_size, matches, snapshot
+    from agent.codex_round import _MAX_BYTES, _bounded_revision, _match_assembly_row, _retained_size, snapshot
     from agent.phase_cpu import cache_event
 
     limit = caps.get("max_sequence", 200)
     key = (field, limit)
-    prefix = rows[:limit]
-    previous, rendered, chars = cache.get(key, (None, None, 0))
-    if previous is None or not matches(previous, prefix):
-        cache_event(f"hook_{field}.miss")
-        try:
-            saved = snapshot(prefix)
-        except (TypeError, RecursionError):
+    end = min(len(rows), limit)
+    volatile = field != "tools" and 0 < len(rows) <= limit
+    stable = end - int(volatile)
+    saved, rendered, chars, size, text = cache.get(key, ([], [], 0, 0, 0))
+    if len(saved) > stable or not all(map(_match_assembly_row, saved, rows)):
+        cache.pop(key, None)
+        saved, rendered, chars, size, text = [], [], 0, 0, 0
+    cache_event(f"hook_{field}.hit" if saved else f"hook_{field}.miss")
+    if len(saved) < stable:
+        suffix, size, text, skipped = _bounded_revision(rows[:stable], len(saved), size, text)
+        if skipped:
+            cache_event(f"hook_{field}.{skipped}")
             return cls._hook_jsonable(rows, depth=2, **caps)
-        rendered = cls._hook_jsonable(saved, depth=2, **caps)
+        clean = cls._hook_jsonable(suffix, depth=2, **caps)
         try:
-            chars = len(json.dumps(rendered, ensure_ascii=False))
+            chars += len(json.dumps(clean, ensure_ascii=False))
         except (TypeError, ValueError):
             return cls._hook_jsonable(rows, depth=2, **caps)
-        if _retained_size(saved) + _retained_size(rendered) <= 2 * 1024 * 1024:
-            cache[key] = saved, rendered, chars
+        rendered = rendered + clean
+        size += sum(map(_retained_size, clean))
+        if size <= _MAX_BYTES:
+            cache[key] = saved + suffix, rendered, chars, size, text
         else:
             cache_event(f"hook_{field}.skip_size")
-    else:
-        cache_event(f"hook_{field}.hit")
+    if volatile:
+        try:
+            last = cls._hook_jsonable(snapshot(rows[-1:]), depth=2, **caps)
+            chars += len(json.dumps(last, ensure_ascii=False))
+        except (TypeError, ValueError, RecursionError):
+            return cls._hook_jsonable(rows, depth=2, **caps)
+        rendered = rendered + last
     reused[field] = chars
     if len(rows) > limit:
         return [*rendered, {"_truncated_items": len(rows) - limit}]
@@ -158,6 +205,11 @@ class ApiRequestHooksMixin:
         limit = cls._hook_payload_max_chars()
         encoded = ""
         for caps in ({}, {"max_string": 1000, "max_sequence": 50}):
+            if not caps and request_cache is not None and _full_hook_exceeds_limit(value, limit):
+                from agent.phase_cpu import cache_event
+
+                cache_event("hook_input.skip_full")
+                continue
             reused = {}
             request_rows = None
             if request_cache is not None:
