@@ -126,3 +126,55 @@ def test_the_monitor_alone_costs_under_a_millisecond_of_cpu_per_second(fresh):
     assert ticks > 50
     assert own < 0.0005, f"callback {own * 1000:.3f} ms of CPU per second"
     assert total < 0.002, f"loop wakes included {total * 1000:.3f} ms of CPU per second"
+
+
+def test_callback_probe_does_not_inspect_user_callable_properties():
+    from types import MethodType
+
+    class Target:
+        def __call__(self, receiver):
+            pass
+
+        def __getattr__(self, name):
+            raise AssertionError(name)
+
+    assert loop_lag._callback_phase(MethodType(Target(), object())) is None
+
+
+@pytest.mark.asyncio
+async def test_callback_cpu_is_opt_in_exclusive_and_bounded(monkeypatch):
+    import anyio
+    from agent.phase_cpu import phase, snapshot
+
+    loop = asyncio.get_running_loop()
+    original = asyncio.Handle._run
+    monitor = loop_lag.LoopLagMonitor(interval=0.01)
+    monkeypatch.delenv("TALARIA_LOOP_CPU_CALLBACKS", raising=False)
+    monitor.begin(loop)
+    try:
+        assert asyncio.Handle._run is original
+    finally:
+        monitor.stop()
+
+    async def child():
+        with phase("test.callback.nested"):
+            blocking_function_for_the_loop(0.015)
+        await asyncio.sleep(0.025)
+
+    monkeypatch.setenv("TALARIA_LOOP_CPU_CALLBACKS", "1")
+    before = snapshot()
+    monitor.begin(loop)
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(child, name="private-task-name")
+        assert monitor.total_ticks
+    finally:
+        monitor.stop()
+    assert asyncio.Handle._run is original
+    after = snapshot()
+    label = "gateway.loop.anyio"
+    assert after.get(label, {}).get("count", 0) >= before.get(label, {}).get("count", 0) + 2
+    assert after[label]["cpu_ns"] - before.get(label, {}).get("cpu_ns", 0) < 10_000_000
+    assert after["test.callback.nested"]["cpu_ns"] > 0
+    assert after["gateway.loop.between_phases"]["count"] > before.get("gateway.loop.between_phases", {}).get("count", 0)
+    assert "private-task-name" not in repr(after)

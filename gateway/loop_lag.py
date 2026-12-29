@@ -17,9 +17,10 @@ import time
 from collections import Counter, deque
 from datetime import UTC, datetime
 from pathlib import Path
+from types import BuiltinMethodType, CoroutineType, FunctionType, MethodType
 from typing import Optional
 
-from agent.phase_cpu import loop_checkpoint
+from agent.phase_cpu import loop_checkpoint, phase
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,54 @@ _STACKS_KEPT = 64
 _MIN_SEEN_S = 0.05
 
 
+_CALLBACK_PHASES = {
+    "TaskHandle._run_coro": "gateway.loop.anyio",
+    "BaseHTTPMiddleware.__call__.<locals>.call_next.<locals>.coro": "gateway.loop.anyio",
+    "TaskGroup._spawn.<locals>.task_done": "gateway.loop.anyio_done",
+    "_SelectorSocketTransport._read_ready": "gateway.loop.socket_read",
+    "RequestResponseCycle.run_asgi": "gateway.loop.http_protocol",
+    "WebSocketsSansIOProtocol.run_asgi": "gateway.loop.ws_protocol",
+    "start_gateway_api.<locals>.serve": "gateway.loop.uvicorn",
+    "WSTransport._safe_send_many": "gateway.loop.ws_writer",
+    "_set_result_unless_cancelled": "gateway.loop.timer_result",
+}
+
+
+def _callback_phase(callback):
+    if type(callback) is MethodType:
+        callback = callback.__func__
+    if type(callback) is FunctionType:
+        return _CALLBACK_PHASES.get(callback.__code__.co_qualname)
+    kind = type(callback)
+    if kind is BuiltinMethodType or (
+        type(kind) is type and kind.__name__ == "TaskStepMethWrapper" and kind.__module__ in ("_asyncio", "builtins")
+    ):
+        task = getattr(callback, "__self__", None)
+        if type(task) is asyncio.Task:
+            coro = task.get_coro()
+            if type(coro) is CoroutineType:
+                return _CALLBACK_PHASES.get(coro.cr_code.co_qualname)
+    return None
+
+
+def _trace_callbacks(loop):
+    """Opt-in CPython asyncio dispatch probe. Only fixed, recognized owner-loop callbacks get spans."""
+    original = asyncio.Handle._run
+
+    def run(handle):
+        if handle._loop is loop and (label := _callback_phase(handle._callback)):
+            with phase(label):
+                return original(handle)
+        return original(handle)
+
+    def restore():
+        if asyncio.Handle._run is run:
+            asyncio.Handle._run = original
+
+    asyncio.Handle._run = run
+    return restore
+
+
 class LoopLagMonitor:
     def __init__(self, interval: float = INTERVAL_S, window_s: float = WINDOW_S) -> None:
         self.interval = interval
@@ -40,6 +89,7 @@ class LoopLagMonitor:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.handle: Optional[asyncio.Handle] = None
         self.running = False
+        self._restore_callbacks = None
         self.due = 0.0
         self.lates: list[float] = []
         self.window_end = 0.0
@@ -77,11 +127,16 @@ class LoopLagMonitor:
         self.thread_ident = threading.get_ident()
         self.running = True
         loop_checkpoint(loop)
+        if os.getenv("TALARIA_LOOP_CPU_CALLBACKS") == "1" and self._restore_callbacks is None:
+            self._restore_callbacks = _trace_callbacks(loop)
         self._arm()
 
     def stop(self) -> None:
         self.running = False
         self.due = 0.0
+        if self._restore_callbacks is not None:
+            self._restore_callbacks()
+            self._restore_callbacks = None
         if self.handle is not None:
             self.handle.cancel()
 

@@ -433,6 +433,7 @@ tests/gateway/test_local_viewer_secret_prompt.py
 tests/gateway/test_local_viewer_sudo_prompt.py
 tests/gateway/test_local_viewer_usage.py
 tests/gateway/test_loop_command.py
+tests/gateway/test_loop_lag.py
 tests/gateway/test_loop_liveness_watchdog.py
 tests/gateway/test_managed_worker_drain.py
 tests/gateway/test_managed_worker_finished_exit.py
