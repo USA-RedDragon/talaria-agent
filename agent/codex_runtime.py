@@ -1609,6 +1609,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 watchdog_state.last_progress_ts = None
                 logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
                     watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
+        sdk_iterator = None
         intercepted_events: list = []
         writer_token["value"] = writer_token["raw_stream"] = event_stream = None
         writer_token["superseded_logged"] = False
@@ -1633,6 +1634,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     and event_stream._loop is None and event_stream._raw_stream_resource is not None
                 )
                 with phase_cpu.phase(_RECEIVE_PHASE) if bulk_receive else nullcontext():
+                    batch = _batch_codex_stream(agent, event_stream, _interrupt_or_superseded)
+                    if batch is not None:
+                        sdk_iterator = event_stream._raw_stream_resource._iterator
                     final = _consume_codex_event_stream(
                         event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
                         on_commentary_delta=_live(commentary.feed) if commentary else None,
@@ -1640,7 +1644,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         on_commentary_message=_live(commentary.finish) if commentary else None,
                         on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                         on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
-                        batch=_batch_codex_stream(agent, event_stream, _interrupt_or_superseded),
+                        batch=batch,
                         measure_dispatch=bulk_receive,
                     )
             except transport_errors as exc:
@@ -1689,6 +1693,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 _close_event_stream(writer_token.get("raw_stream"))
             else:
                 _close_event_stream(event_stream)
+                if sdk_iterator is not None:
+                    _close_event_stream(sdk_iterator)
 
 
 __all__ = [

@@ -87,6 +87,61 @@ def observe(client, chunks, stop=None):
     return (result, seen, "".join(agent._codex_streamed_text_parts)), len(calls)
 
 
+@pytest.mark.skipif(openai.__version__ != "2.54.0", reason="pinned SDK stream")
+@pytest.mark.parametrize("stop", [False, True])
+def test_undrained_stream_releases_sdk_body_without_reading_ahead(monkeypatch, stop):
+    import gc
+    import weakref
+
+    streams = []
+    reads = []
+    create = codex_runtime.create_stream
+
+    interrupted = []
+
+    def remember(agent, client, kwargs):
+        def interrupt(_):
+            agent._interrupt_requested = True
+            interrupted.append(True)
+
+        if stop:
+            agent._touch_activity = interrupt
+        agent._codex_round_cache = {}
+        kwargs["input"] = [{"role": "user", "content": "x" * 8192} for _ in range(8)]
+        stream = create(agent, client, kwargs)
+        assert len(stream._options.content) >= 65536
+        streams.append(weakref.ref(stream._options))
+        return stream
+
+    def chunks():
+        for i, event in enumerate(mixed_events()):
+            yield (b"id: 1\n" if stop else b"") + wire(dict(event, sequence_number=i))
+        reads.append("past terminal")
+
+    monkeypatch.setattr(codex_runtime, "create_stream", remember)
+    monkeypatch.setattr(codex_runtime, "_stream_drain_timeout", lambda: 0)
+    with openai.OpenAI(
+        api_key="fixture",
+        base_url="http://127.0.0.1/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda _: None)),
+    ) as client:
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            (result, seen, _), _ = observe(client, chunks())
+            released = len(streams) == 1 and streams[0]() is None
+        finally:
+            if enabled:
+                gc.enable()
+        if stop:
+            assert interrupted and not seen
+        else:
+            assert result.output_text == " word" * 120
+        assert not reads
+        assert released
+
+
 def test_fragmented_batches_match_sdk(monkeypatch):
     rnd = random.Random(346)
     events = [dict(e, sequence_number=i) for i, e in enumerate(mixed_events())]
