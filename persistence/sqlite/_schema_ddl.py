@@ -121,6 +121,8 @@ _FTS_OLD_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("old")
 _FTS_TRIGGERS = ("messages_fts_insert", "messages_fts_delete", "messages_fts_update",
                  "messages_fts_trigram_insert", "messages_fts_trigram_delete", "messages_fts_trigram_update")
 
+WATCHER_META_FILTER = "substr(key, 1, 5) COLLATE NOCASE IN ('goal:', 'loop:', 'heart')"
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -315,6 +317,9 @@ CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_state_meta_watchers ON state_meta(key COLLATE NOCASE)
+    WHERE """ + WATCHER_META_FILTER + """;
 
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',

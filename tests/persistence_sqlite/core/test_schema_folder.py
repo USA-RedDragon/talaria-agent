@@ -75,7 +75,8 @@ def test_the_v18_backfill_reads_each_profiles_sessions_json(backend, scope_a, sc
         assert row == (f"{scope.name} name", "agent:main:telegram:dm:42")
 
 
-def test_the_raw_connection_reconciler_caches_in_the_folder_it_is_given(tmp_path):
+def test_the_raw_connection_reconciler_caches_in_the_folder_it_is_given(tmp_path, monkeypatch):
+    monkeypatch.setattr("persistence.sqlite._schema._READ_PROBE_STATEMENTS", None)
     ambient = _plant_cache(get_hermes_home(), "ambient_probe")
     ambient_bytes = ambient.read_bytes()
     folder = tmp_path / "store"

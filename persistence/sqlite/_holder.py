@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 from agent.phase_cpu import phase_function
 from hermes_constants import mkdir_under_hermes_home
 from persistence.commit_hints import has_subscribers, publish_commit
+from persistence.sqlite._schema_ddl import WATCHER_META_FILTER
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
@@ -1618,9 +1619,10 @@ class StoreHolder:
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
         if not prefix:
             return []
-        rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
-        )
+        sql = "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'"
+        if prefix in ("goal:", "loop:", "heartbeat:"):
+            sql += f" AND {WATCHER_META_FILTER} ORDER BY rowid"
+        rows = self._read_all(sql, (_escape_like(prefix) + "%",))
         return [(row[0], row[1]) for row in rows]
 
     def _wait_for_token_capacity_locked(self, timeout: float) -> None:
