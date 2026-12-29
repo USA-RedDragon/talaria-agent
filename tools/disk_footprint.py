@@ -163,8 +163,12 @@ def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
                 unique = False
             rows[p] = entry
     removed = previous.keys() - rows.keys() if previous and rows is not previous and not full else set()
-    if previous and not full:
-        for p in dirty | removed:
+    if previous and not full and len(dirty) < len(rows):
+        parents = set(map(posixpath.dirname, dirty))
+        parents.update(map(posixpath.dirname, removed))
+        for p in parents:
+            if p in rows:
+                dirty.add(p)
             dirty.update(parent for parent in cp._ancestors(p) if parent in rows)
     return rows, dirty, removed, unique
 
