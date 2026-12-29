@@ -192,30 +192,29 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         with daemon(root, home, env, barrier=False) as (_, desc):
             final = asyncio.run(second(desc))
         sid, compacting = before['sid'], before['compacting']
-        order = [r['text'] for r in peer.requests if r['model'] == 'original' and r['text'] in FOLLOWERS]
-        assert order == list(FOLLOWERS), order
+        batch = '\n\n'.join(FOLLOWERS)
+        requests = [r for r in peer.requests if r['model'] == 'original' and any(name in r['text'] for name in FOLLOWERS)]
+        assert [r['text'] for r in requests] == [batch]
         assert executed(compacting['text'][:12]) == before['compacting_requests'], 'compacted turn replayed'
-        for name in FOLLOWERS:
-            wire = next(r['wire'] for r in peer.requests if r['text'] == name)
-            # protect_first_n keeps PRESSURE_0 verbatim; the compacted middle is only inside the summary.
-            turns = [str(m.get('content', '')) for m in json.loads(wire)]
-            assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns), name
+        wire = requests[0]['wire']
+        turns = [str(m.get('content', '')) for m in json.loads(wire)]
+        assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns)
         settled = admissions()
         assert {r['target_session_id'] for r in settled} == {sid}
         assert [r['request_id'] for r in settled][-3:] == list(FOLLOWERS)
-        assert [r['outcome'] for r in settled][-3:] == ['completed'] * 3, settled
+        assert [r['outcome'] for r in settled][-3:] == ['completed', 'steered', 'steered'], settled
         # Compaction state is the one committed before the restart: same single continuation, the root
         # still closed by compression, the summarized transcript a verbatim prefix of the live one.
         assert rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,)) == []
         assert rows('SELECT end_reason FROM sessions WHERE id=?', (sid,)) != [{'end_reason': 'compression'}]
         assert any('SUMMARY_RETAINED_FACTS' in str(c) for _, _, c in before['compacted'])
         assert transcript(before['child'])[:len(before['compacted'])] == before['compacted']
-        stored = rows("SELECT session_id FROM messages WHERE role='user' AND content IN (?,?,?)", FOLLOWERS)
-        assert [r['session_id'] for r in stored] == [before['child']] * 3, stored
+        stored = rows("SELECT session_id, content FROM messages WHERE role='user' AND content LIKE '%FOLLOWER_%'")
+        assert stored == [{'session_id': before['child'], 'content': batch}]
         assert sum(r['model'] == 'summary' for r in peer.requests) == 1
         history = json.dumps(final['messages'])
         assert 'SUMMARY_RETAINED_FACTS' in history and all(name in history for name in FOLLOWERS)
-        print(json.dumps({'admissions': settled, 'follower_order': order, 'child': before['child']}))
+        print(json.dumps({'admissions': settled, 'follower_order': requests[0]['text'].split('\n\n'), 'child': before['child']}))
     finally:
         peer.release.set()
         peer.shutdown()

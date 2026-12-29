@@ -201,10 +201,11 @@ async def test_waiting_ticks_fold_into_one_turn_and_none_outlives_its_process(ga
         '["heartbeat","proc_1","proc_1-tick-1"]': 'completed',
         '["heartbeat","proc_12","proc_12-tick-1"]': 'cancelled',
         '["heartbeat","proc_12","proc_12-tick-2"]': 'cancelled',
-        '["heartbeat","proc_12","typed"]': 'completed', '["heartbeat" typed': 'completed',
+        '["heartbeat","proc_12","typed"]': 'completed', '["heartbeat" typed': 'steered',
         '["heartbeat","proc_1","proc_1-tick-2"]': 'cancelled',
         '["heartbeat","proc_1","proc_1-tick-3"]': 'completed',
         '["completion","proc_12",1.0]': 'completed'}
+    assert [turn.text for turn in gateway.turns if 'typed' in turn.text] == ['typed\n\ntyped']
     assert [_tick_output(turn.text) for turn in gateway.turns if 'heartbeat #' in turn.text] == [
         'proc_1/1\n', '...(1300 earlier characters omitted)\n' + 'a' * 1000 + 'b' * 1000]
 
