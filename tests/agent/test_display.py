@@ -347,6 +347,25 @@ class TestEditDiffPreview:
         assert not any("a/file7.py" in line for line in rendered)
         assert "additional file" in rendered[-1]
 
+    def test_diff_lines_outside_the_preview_are_counted_without_decoration(self, monkeypatch):
+        from agent import display
+
+        calls = []
+        colors = {"file": "F", "hunk": "H", "minus": "M", "plus": "P", "dim": "D"}
+        monkeypatch.setattr(display, "_diff_ansi", lambda: calls.append(None) or colors)
+        monkeypatch.setattr(display, "t", lambda key, **kw: f"{key.rsplit('.', 1)[1]}={kw['count']};")
+        diff = ("--- a/one\n+++ b/one\n@@ hunk\n\n-removed\n+shown\n"
+                + "+hidden\n" * 500
+                + "--- a/two\n+++ b/two\n\nplain\n\n"
+                + "--- \n+++ \n"
+                + "--- a/four\n+++ b/four\n context\n")
+
+        assert display._summarize_rendered_diff_sections(diff, max_files=2, max_lines=4) == [
+            "Fa/one → b/one\x1b[0m", "H@@ hunk\x1b[0m", "M-removed\x1b[0m", "P+shown\x1b[0m",
+            "Homitted_lines=504;omitted_files=4;\x1b[0m",
+        ]
+        assert len(calls) <= 5
+
 
 class TestBuildToolLabel:
     """Friendly human-phrased tool labels for built-in tools."""
@@ -357,6 +376,19 @@ class TestBuildToolLabel:
         set_friendly_tool_labels(True)
         yield
         set_friendly_tool_labels(True)
+
+    def test_skin_is_resolved_only_for_a_call_with_labels(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent import display
+
+        skin = MagicMock(return_value=SimpleNamespace(tool_emojis={"tool_describe": "🧪"}))
+        monkeypatch.setattr(display, "_get_skin", skin)
+        assert display.tool_labels_for_call("read_file", {"path": "fixture.txt"}) == []
+        skin.assert_not_called()
+        (label,) = display.tool_labels_for_call("tool_describe", {"names": ["read_file"]})
+        assert label.emoji == "🧪"
+        skin.assert_called_once_with()
 
 
 

@@ -543,6 +543,8 @@ def tool_labels_for_call(tool_name: str, args: dict | None) -> list:
     except Exception as exc:
         logger.debug("bridge labels failed for %s: %s", tool_name, exc)
         return []
+    if not labels:
+        return []
     skin = _get_skin()
     overrides = (skin.tool_emojis if skin and skin.tool_emojis else None) or {}
     return [replace(label, emoji=overrides[label.name]) if label.name in overrides else label
@@ -740,11 +742,13 @@ def _emit_inline_diff(diff_text: str, print_fn) -> bool:
 _DIFF_LINE_COLORS = (("@@", "hunk"), ("-", "minus"), ("+", "plus"), (" ", "dim"))
 
 
-def _render_inline_unified_diff(diff: str) -> list[str]:
+def _render_inline_unified_diff(lines: list[str], limit: int) -> list[str]:
     """Render unified diff lines in Hermes' inline transcript style."""
     rendered: list[str] = []
     from_file = to_file = None
-    for raw_line in diff.splitlines():
+    for raw_line in lines:
+        if len(rendered) >= limit:
+            break
         if raw_line.startswith("--- "):
             from_file = raw_line[4:].strip()
             continue
@@ -761,14 +765,14 @@ def _render_inline_unified_diff(diff: str) -> list[str]:
     return rendered
 
 
-def _split_unified_diff_sections(diff: str) -> list[str]:
+def _split_unified_diff_sections(diff: str) -> list[list[str]]:
     """Split a unified diff into per-file sections."""
     sections: list[list[str]] = [[]]
     for line in diff.splitlines():
         if line.startswith("--- ") and sections[-1]:
             sections.append([])
         sections[-1].append(line)
-    return ["\n".join(section) for section in sections if section]
+    return [section for section in sections if section]
 
 
 def _summarize_rendered_diff_sections(
@@ -779,21 +783,19 @@ def _summarize_rendered_diff_sections(
     rendered: list[str] = []
     omitted_files = omitted_lines = 0
     for idx, section in enumerate(sections):
-        section_lines = _render_inline_unified_diff(section)
         remaining_budget = max_lines - len(rendered)
+        has_source_header = section[0].startswith("--- ")
+        line_count = len(section) - section.count("") - has_source_header
+        if not has_source_header or not section[0][4:].strip():
+            line_count -= sum(line.startswith("+++ ") and not line[4:].strip() for line in section)
         if idx >= max_files or remaining_budget <= 0:
             omitted_files += 1
-            omitted_lines += len(section_lines)
+            omitted_lines += line_count
             continue
-        if len(section_lines) <= remaining_budget:
-            rendered.extend(section_lines)
-            continue
-        rendered.extend(section_lines[:remaining_budget])
-        omitted_lines += len(section_lines) - remaining_budget
-        omitted_files += 1 + max(0, len(sections) - idx - 1)
-        for leftover in sections[idx + 1:]:
-            omitted_lines += len(_render_inline_unified_diff(leftover))
-        break
+        rendered.extend(_render_inline_unified_diff(section, remaining_budget))
+        if line_count > remaining_budget:
+            omitted_lines += line_count - remaining_budget
+            omitted_files += 1
     if omitted_files or omitted_lines:
         summary = t("display.diff.omitted_lines", count=omitted_lines)
         if omitted_files:
