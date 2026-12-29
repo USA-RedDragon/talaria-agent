@@ -53,7 +53,18 @@ def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
     legacy = recover_session_database(source, legacy_out, **kwargs)
     admin = SQLiteStoreAdmin.recover_transcripts(source, admin_out, **kwargs)
     assert _normalized(admin, admin_out) == _normalized(legacy, legacy_out)
-    assert _database(admin_out) == _database(legacy_out)
+    actual, expected = _database(admin_out), _database(legacy_out)
+    for database in (actual, expected):
+        rows = database['rows']
+        if 'cron_history_revisions' in rows:
+            [(bucket, revision)] = rows['cron_history_revisions']
+            assert bucket is None and isinstance(revision, bytes) and len(revision) == 16
+            rows['cron_history_revisions'] = [(bucket, '<revision>')]
+        for i, (key, value) in enumerate(rows.get('state_meta', [])):
+            if key == 'sessions.compression_tip_schema_epoch':
+                assert len(value) == 32 and bytes.fromhex(value).hex() == value
+                rows['state_meta'][i] = (key, '<epoch>')
+    assert actual == expected
     assert _source_state(source) == before
     return admin
 
