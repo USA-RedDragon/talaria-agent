@@ -4,7 +4,9 @@ A cold record is an exact tuple of ownership fields, gate eligibility, keys and 
 Unlike dicts, tuples of scalars leave CPython's cyclic GC after collection. Live top-level
 rows stay dicts: callers use their identity across revisions to detect changed files.
 """
+import threading
 from collections.abc import MutableMapping, Sequence
+from itertools import chain
 
 MIN_ROWS = 50_000
 
@@ -149,16 +151,38 @@ def open_by(entries, may_ask):
     return {"top": top, "traces": {k: Rows(v) for k, v in traces.items()}}
 
 
-def lane_traces(entries, mine, valid_path):
-    return Rows([raw for raw in records(entries) if exists(raw)
-                 and (raw[3] if type(raw) is tuple else raw.get("source")) == "trace"
-                 and mine({"by": raw[2]} if type(raw) is tuple else raw) and valid_path(path_of(raw))])
+class LiveByCreator:
+    def __init__(self, entries):
+        self._entries = entries
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def matching(self, mine, *, top=False):
+        with self._lock:
+            if top not in self._cache:
+                live, groups = [], {}
+                for raw in stored(self._entries) if top else records(self._entries):
+                    if not exists(raw):
+                        continue
+                    by = raw[2] if type(raw) is tuple else raw.get("by")
+                    groups.setdefault(str(by or ""), []).append(len(live))
+                    live.append(raw)
+                self._cache[top] = live, groups
+            live, groups = self._cache[top]
+        picked = [positions for by, positions in groups.items() if mine({"by": by})]
+        if len(picked) == len(groups):
+            return iter(live)
+        order = picked[0] if len(picked) == 1 else sorted(chain.from_iterable(picked))
+        return map(live.__getitem__, order)
 
 
-def lane_paths(entries, mine, *, valid_path, traces=None):
-    for raw in records(entries):
-        if not exists(raw) or not mine({"by": raw[2]} if type(raw) is tuple else raw):
-            continue
+def lane_traces(rows, valid_path):
+    return Rows([raw for raw in rows if (raw[3] if type(raw) is tuple else raw.get("source")) == "trace"
+                 and valid_path(path_of(raw))])
+
+
+def lane_paths(rows, *, valid_path, traces=None):
+    for raw in rows:
         path = path_of(raw)
         if traces is not None and (raw[3] if type(raw) is tuple else raw.get("source")) == "trace" and valid_path(path):
             traces.append(raw)

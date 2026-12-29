@@ -430,8 +430,23 @@ class _Ledger:
     retire_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
+    live_by_creator: Optional[cold.LiveByCreator] = field(default=None, repr=False, compare=False)
     packed_counts: bool = False
     durable: bool = False
+
+    def inherit_lanes(self, prior: Optional[_Ledger]) -> _Ledger:
+        if prior is not None and self.data["entries"] is prior.data["entries"]:
+            self.live_by_creator = prior.live_by_creator
+            if self.data.get("tree") is prior.data.get("tree"):
+                self.lane_rows = prior.lane_rows
+        return self
+
+    def live_lane(self, me: str, *, top: bool = False) -> Iterable:
+        with _LOADED_LOCK:
+            rows = self.live_by_creator
+            if rows is None:
+                rows = self.live_by_creator = cold.LiveByCreator(self.data["entries"])
+        return rows.matching(_ledger_lane_test(self, me), top=top)
 
     def take_index(self) -> _Index:
         with _LOADED_LOCK:
@@ -598,7 +613,7 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
     durable = prior is not None and prior.durable
     if not lines:
         ix = prior.take_built_index() if prior is not None else None
-        return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable)
+        return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable).inherit_lanes(prior)
     changes = [op for op in lines if op.get("put") or op.get("rows") or op.get("drop")]
     if (prior is None and changes and isinstance(data["entries"], packed.Entries)
             and all(type(op.get("count")) is int and op["count"] >= 0 for op in changes)):
@@ -615,7 +630,7 @@ def _replay(key: str, path: Path, data: dict, prior: Optional[_Ledger], offset: 
         ix = prior.take_built_index() if prior is not None else None
     for op in lines:
         ix = _apply(data, ix, op)
-    return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable)
+    return _Ledger((base, log), data, offset + end, ix, packed_counts=counts, durable=durable).inherit_lanes(prior)
 
 
 def _apply_metadata(data: dict, op: dict) -> None:
@@ -1002,7 +1017,7 @@ def _publish_base(key: str, data: dict, token: str, fd: int, ix: Optional[_Index
     ledger = _Ledger((base, (log.st_ino, log.st_size)), {**data, "log": token}, log.st_size, ix,
                      packed_counts=bool(token and token.startswith("lft1-")), durable=True)
     with _LOADED_LOCK:
-        _LOADED[key] = ledger
+        _LOADED[key] = ledger.inherit_lanes(_LOADED.get(key))
     return ledger
 
 
@@ -1079,7 +1094,7 @@ def _append_op(key, fd, ledger, data, published, op):
     _note_change(path)
     st = os.fstat(fd)
     result = _Ledger((base, (st.st_ino, st.st_size)), data, st.st_size, published,
-                     packed_counts=ledger.packed_counts, durable=True)
+                     packed_counts=ledger.packed_counts, durable=True).inherit_lanes(ledger)
     with _LOADED_LOCK:
         _LOADED[key] = result
     _fold_if_due(key, base[2], st.st_size)
@@ -1830,8 +1845,7 @@ def _lane_traces(ledger: _Ledger, me: str) -> Sequence:
         hit = ledger.lane_rows.get(("trace", me))
     if hit is not None:
         return hit
-    mine = _ledger_lane_test(ledger, me)
-    rows = cold.lane_traces(ledger.data["entries"], mine, _valid_path)
+    rows = cold.lane_traces(ledger.live_lane(me), _valid_path)
     with _LOADED_LOCK:
         ledger.lane_rows[("trace", me)] = rows
     return rows
@@ -2019,9 +2033,8 @@ def _settle_candidates(ledger: _Ledger, me: str, *, collect_traces: bool = False
         hit = ledger.lane_rows.get(("settle", me))
     if hit is not None:
         return hit
-    mine = _ledger_lane_test(ledger, me)
     traces = [] if collect_traces else None
-    paths = _StatPaths(cold.lane_paths(ledger.data["entries"], mine, traces=traces, valid_path=_valid_path))
+    paths = _StatPaths(cold.lane_paths(ledger.live_lane(me), traces=traces, valid_path=_valid_path))
     with _LOADED_LOCK:
         ledger.lane_rows[("settle", me)] = paths
         if traces is not None:
@@ -3569,7 +3582,9 @@ def _list_page(agent: Any, data: dict) -> _ListPage:
             hit = ledger.lane_rows.get(key)
         if hit is not None:
             return hit
-    live = [e for e in _lane_entries(agent, data) if e.get("exists", True)]
+        live = list(map(cold.read, ledger.live_lane(key[1], top=True)))
+    else:
+        live = [e for e in _lane_entries(agent, data) if e.get("exists", True)]
     total = sum(int(e.get("size") or 0) for e in uncovered_entries(live))
     folders = [e for e in live if e.get("dir")]
     listed = {e.get("path") for e in live} if folders else set()
