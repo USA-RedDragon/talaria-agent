@@ -404,6 +404,13 @@ def loop_checkpoint(loop):
         state.loop_wall = wall
 
 
+def count_event(name):
+    if _ENABLED:
+        state = getattr(_LOCAL, 'state', None) or _thread_counters()
+        with state.lock:
+            _record(state.totals, name, 0, 0)
+
+
 def transcript_read(kind, metrics):
     if _ENABLED:
         state = getattr(_LOCAL, 'state', None) or _thread_counters()

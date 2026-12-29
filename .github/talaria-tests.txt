@@ -513,6 +513,7 @@ tests/gateway/test_restart_turn_resume_pending_call.py
 tests/gateway/test_restart_wait_messaging_drain_notice.py
 tests/gateway/test_restart_wait_prompt_reach.py
 tests/gateway/test_restart_wait_ws_reads.py
+tests/gateway/test_revision_view_metrics.py
 tests/gateway/test_resume_display_history.py
 tests/gateway/test_resume_display_window.py
 tests/gateway/test_resume_inflight_reply.py

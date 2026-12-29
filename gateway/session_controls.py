@@ -388,10 +388,11 @@ class AuthorityConnection:
             if routed is not None:
                 if not wire:
                     return await routed.dispatch(request)
-                from gateway.revision_views import PendingView
                 reply = await routed.dispatch(request, wire=wire)
-                if isinstance(reply, PendingView):
-                    reply.bind_route(self, profile)
+                if type(reply) is not dict:
+                    from gateway.revision_views import PendingView
+                    if isinstance(reply, PendingView):
+                        reply.bind_route(self, profile)
                 return reply
             # Our own home: the scope is implicit for the strict session verbs, which refuse
             # unknown keys; every other handler validates ``profile`` itself.
@@ -405,10 +406,11 @@ class AuthorityConnection:
                 return await self._dispatch_routed(rid, method, params)
         if not wire:
             return await self._dispatch_routed(rid, method, params)
-        from gateway.revision_views import PendingView
         reply = await self._dispatch_routed(rid, method, params, wire=wire)
-        if profile and isinstance(reply, PendingView):
-            reply.bind_route(self, profile)
+        if profile and type(reply) is not dict:
+            from gateway.revision_views import PendingView
+            if isinstance(reply, PendingView):
+                reply.bind_route(self, profile)
         return reply
 
     async def _dispatch_routed(self, rid, method, params, *, wire=False):
@@ -430,6 +432,7 @@ class AuthorityConnection:
                 'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params', 'fields': problems}}}
         original_params = dict(params)
         contract = contract or METHODS.get(method)
+        revision_view_wire = wire and method == 'session.list' and self.revision_views is not None
         authority = self.authority
         if (isinstance(ref.session_id, str) and ref.session_id and not getattr(authority, 'retiring', False)
                 and ref.profile_id == getattr(authority, 'profile_id', None)
@@ -465,7 +468,7 @@ class AuthorityConnection:
                         'code': -32601, 'message': unknown_method_message(method),
                         'data': {'reason': 'unknown_method'}}}
                 else:
-                    if wire and method == 'session.list' and self.revision_views is not None:
+                    if revision_view_wire:
                         result = await self.list_sessions(ref, params, wire=wire)
                     else:
                         result = await handlers[method](ref, params)
@@ -473,7 +476,7 @@ class AuthorityConnection:
                         check_params_accepted(contract, original_params)
                         return result.start(self, rid, partial(check_result, contract))
             check_params_accepted(contract, original_params)
-            if wire and method == 'session.list':
+            if revision_view_wire:
                 from gateway.revision_views import PendingView, Rendered
                 if isinstance(result, Rendered):
                     if result.fresh is not None:
@@ -739,22 +742,31 @@ class AuthorityConnection:
             raise AuthorityRefusal('invalid_params')
         from gateway.session_listing import check_page_params, stored_picker_sessions
         check_page_params(params)
+        views = self.revision_views
         if params.get('scope') == 'stored':
             from gateway.rpc_latency import timed_in_worker
-            if (self.revision_views is not None and wire != 'fallback'
-                    and audience is None and params.get('session_ids') is None
-                    and type(params.get('include_hidden', False)) is bool
-                    and (workspace is None or len(workspace) <= 4096)):
-                views = self.revision_views
-                if wire == 'prepare' and (candidate := views.peek(params)) is not None:
-                    return candidate
-                return await timed_in_worker(views.read, self.authority, self.actor, params, wire=wire,
-                    limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace,
-                    picker=picker, query=params.get('query'), cursor=params.get('cursor'))
-            return await timed_in_worker(stored_picker_sessions, self.authority, self.actor,
-                limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace, picker=picker,
-                query=params.get('query'), cursor=params.get('cursor'), audience=audience,
-                session_ids=params.get('session_ids'), uncached=wire == 'fallback')
+            run = timed_in_worker
+            if wire in ('refresh', 'fallback'):
+                from gateway.revision_view_metrics import WORKER_PHASE
+                from gateway.rpc_latency import capture_worker_phase, run_worker_phase
+                if capture_worker_phase() != WORKER_PHASE:
+                    run = partial(timed_in_worker, run_worker_phase, WORKER_PHASE)
+            page_params = dict(limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace,
+                               picker=picker, query=params.get('query'), cursor=params.get('cursor'))
+            reason = None
+            if views is not None and wire != 'fallback':
+                reason = views.stored_skip(self.authority, self.actor, params)
+                if reason is None:
+                    if wire == 'prepare' and views.mode == 'on' and (candidate := views.peek(params)) is not None:
+                        return candidate
+                    return await run(views.read, self.authority, self.actor, params, wire=wire, **page_params)
+            page = await run(stored_picker_sessions, self.authority, self.actor, **page_params,
+                             audience=audience, session_ids=params.get('session_ids'), uncached=wire == 'fallback')
+            if reason is not None:
+                views.skipped(reason, stored=True)
+            return page
+        if views is not None:
+            views.skipped('title_lookup' if 'title' in params else 'non_stored')
         if 'title' in params:
             # Title-as-identity lookup (the Bots roster's forever-chat registry): the same
             # resolver `session.resume title=` uses, so a hidden canonical chat answers here

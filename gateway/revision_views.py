@@ -1,5 +1,6 @@
 """Connection-local subscriptions to proven stored picker pages."""
 import asyncio
+from collections import Counter
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -10,9 +11,29 @@ import weakref
 from persistence.commit_hints import CommitHints
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
 
+from agent.phase_cpu import phase, phase_function
 from gateway import session_listing as listing
+from gateway.revision_view_metrics import SHADOW_PHASE, VIEW_PHASE, WORKER_PHASE, note
 from gateway.rpc_latency import note_page_hit
 from gateway.session_poll_cache import _with_frame
+
+_VIEW_FAILURES = (OSError, AuthorityRefusal, sqlite3.Error, *STORE_FAILURES)
+
+
+def _mismatch(baseline, clean):
+    try:
+        actual = json.loads(clean)
+        expected_ids = [row['session_id'] for row in baseline['sessions']]
+        actual_ids = [row['session_id'] for row in actual['sessions']]
+        if not all(isinstance(sid, str) for sid in actual_ids):
+            return 'fallback_uncertain'
+    except (TypeError, ValueError, KeyError):
+        return 'fallback_uncertain'
+    if Counter(expected_ids) != Counter(actual_ids):
+        return 'membership'
+    if expected_ids != actual_ids:
+        return 'order'
+    return 'field'
 
 
 class _AuthorityFeed:
@@ -105,9 +126,10 @@ class RevisionViews:
             self._latest = None
             self._streak = 0
 
+    @phase_function(VIEW_PHASE)
     def peek(self, params):
         latest = self._latest
-        if self.mode == 'on' and latest is not None:
+        if latest is not None:
             shape, hint, scope, generation, ref = latest
             if shape == params and self.feed.poll() is hint and (page := ref()) is not None:
                 return Rendered(scope, generation, page)
@@ -130,47 +152,123 @@ class RevisionViews:
         return Rendered(scope, page.generation, page, result)
 
     def read(self, authority, actor, shape, *, wire, **params):
-        from agent.message_sanitization import _sanitize_surrogates
         with self._lock:
             self.prepared += 1
-            if self.mode == 'on':
-                hint = self.feed.poll() if self.feed else None
-                previous = self._latest
-                self._latest = None
-                if previous is not None and (previous[0] != shape or previous[1] is hint):
-                    self._streak = 0
-                try:
-                    result = listing.stored_picker_sessions(authority, actor, view=self, **params)
-                    if not isinstance(result, Rendered):
-                        return result
-                    self._latest = (dict(shape), hint or self.feed.poll(), result.scope, result.generation,
-                                    weakref.ref(result.page))
-                    if wire:
-                        return result
-                    if self.valid(authority, actor, result):
-                        self.hits += result.fresh is None
-                        return result.page.result() if result.fresh is None else result.fresh
-                except (OSError, AuthorityRefusal, sqlite3.Error, *STORE_FAILURES):
-                    self._latest = None
-                self.discarded += 1
-                return listing.stored_picker_sessions(authority, actor, uncached=True, **params)
-            baseline = listing.stored_picker_sessions(authority, actor, **params)
+            if self.mode == 'shadow':
+                return self._shadow_read(authority, actor, **params)
+            with phase(VIEW_PHASE):
+                result, reason = self._on_read(authority, actor, shape, wire, params)
+            if result is None:
+                result = listing.stored_picker_sessions(authority, actor, uncached=True, **params)
+            if reason is not None:
+                note('on', 'fallbacks', reason)
+            return result
+
+    @staticmethod
+    def stored_skip(authority, actor, params):
+        if params.get('audience') is not None:
+            return 'audience'
+        if params.get('session_ids') is not None:
+            return 'targeted'
+        if type(params.get('include_hidden', False)) is not bool:
+            return 'include_hidden'
+        if len(params.get('workspace') or '') > 4096:
+            return 'workspace'
+        if not listing._native_reader(authority, actor):
+            return 'non_native'
+        return None
+
+    def read_unproven(self, read):
+        if self.mode == 'on':
+            with phase(WORKER_PHASE):
+                return read()
+        return read()
+
+    def skipped(self, reason, *, stored=False):
+        note(self.mode, 'fallbacks' if stored and self.mode == 'on' else 'skipped', reason)
+
+    def served(self, reused):
+        self.hits += reused
+        note('on', 'served_hits' if reused else 'served_fresh')
+
+    def _on_read(self, authority, actor, shape, wire, params):
+        hint = self.feed.poll() if self.feed else None
+        previous = self._latest
+        self._latest = None
+        if previous is not None and (previous[0] != shape or previous[1] is hint):
+            self._streak = 0
+        try:
+            result = listing.stored_picker_sessions(authority, actor, view=self, **params)
+            if not isinstance(result, Rendered):
+                return result, 'fallback_uncertain'
+            self._latest = (dict(shape), hint or self.feed.poll(), result.scope, result.generation,
+                            weakref.ref(result.page))
+            if wire:
+                return result, None
+            reason = self.invalid_reason(authority, actor, result)
+            if reason is None:
+                page = result.page.result() if result.fresh is None else result.fresh
+                self.served(result.fresh is None)
+                return page, None
+        except _VIEW_FAILURES:
+            self._latest = None
+            reason = 'fallback_uncertain'
+        self.discarded += 1
+        return None, reason
+
+    def _shadow_read(self, authority, actor, **params):
+        with phase(SHADOW_PHASE):
+            from agent.message_sanitization import _sanitize_surrogates
+            from agent.redact_phone_policy import display_revision
+
+            try:
+                policy = display_revision()
+            except _VIEW_FAILURES:
+                policy = None
+        revisions = []
+        baseline = listing.stored_picker_sessions(authority, actor, sample_revision=revisions.append, **params)
+        with phase(SHADOW_PHASE):
+            reason = 'fallback_uncertain'
+            self.comparisons += 1
             try:
                 trial = listing.stored_picker_sessions(authority, actor, view=self, **params)
-                encoded = trial.page.clean if isinstance(trial, Rendered) else _sanitize_surrogates(json.dumps(trial, ensure_ascii=False))
-                self.comparisons += 1
-                self.mismatches += encoded != _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False))
-            except (OSError, AuthorityRefusal, sqlite3.Error, *STORE_FAILURES):
+                if isinstance(trial, Rendered) and revisions and policy is not None:
+                    generation, rule = revisions[0]
+                    encoded = _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False))
+                    if trial.page.clean == encoded:
+                        reason = None
+                    elif trial.scope.rule != rule or trial.scope.display != policy or display_revision() != policy:
+                        reason = 'policy_redaction'
+                    elif trial.generation != generation:
+                        reason = 'revision_race'
+                    else:
+                        reason = _mismatch(baseline, trial.page.clean)
+            except _VIEW_FAILURES:
+                pass
+            if reason is None:
+                note('shadow', 'matches')
+            else:
                 self.mismatches += 1
-            return baseline
+                note('shadow', 'mismatches', reason)
+        return baseline
 
-    def valid(self, authority, actor, rendered):
+    def invalid_reason(self, authority, actor, rendered):
         store = listing.authority_persistence(authority)
-        if not rendered.page.jobs_match(store) or not listing._page_visible(authority, actor, rendered.page):
-            return False
+        if not rendered.page.jobs_match(store):
+            return 'revision_race'
+        if not listing._page_visible(authority, actor, rendered.page):
+            return 'policy_redaction'
         scope = self.scope(authority, actor, store, listing.owner_rule(), listing._own_profile(store),
                            listing._route_scope(authority))
-        return scope == rendered.scope and store.sessions.read_generation() == rendered.generation
+        if scope is None:
+            return 'fallback_uncertain'
+        if scope.rule != rendered.scope.rule or scope.display != rendered.scope.display:
+            return 'policy_redaction'
+        if scope != rendered.scope:
+            return 'authority_changed'
+        if store.sessions.read_generation() != rendered.generation:
+            return 'revision_race'
+        return None
 
 
 class PendingView(dict):
@@ -196,28 +294,41 @@ class PendingView(dict):
                 and not (conn.authority.retired or conn.authority.retiring)
                 and (conn.authority.epoch, conn.authority.instance_id) == scope.schema[1:3])
 
+    @phase_function(VIEW_PHASE)
+    def validate(self, views, authority, actor):
+        return views.invalid_reason(authority, actor, self.rendered)
+
     async def at_send(self):
         from gateway.session_authorities import async_owner_scope
         conn = self.connection
         views = conn.revision_views
         request = {'id': self['id'], 'method': 'session.list', 'params': self.params}
         candidate = self
+        reason = 'authority_changed'
         for attempt in range(2):
             if views is None or views is not conn.revision_views:
+                reason = 'authority_changed'
                 break
             try:
                 async with async_owner_scope(conn.authority):
-                    valid = await asyncio.to_thread(views.valid, conn.authority, conn.actor, candidate.rendered)
-                if valid and views is conn.revision_views and candidate.attached():
-                    views.hits += candidate.reused
-                    if candidate.reused:
-                        views._streak = 0
-                    return {**self, 'result': _with_frame({}, candidate.rendered.page.clean)}
-            except (OSError, AuthorityRefusal, sqlite3.Error, *STORE_FAILURES):
+                    reason = await asyncio.to_thread(candidate.validate, views, conn.authority, conn.actor)
+                with phase(VIEW_PHASE):
+                    if reason is None:
+                        if views is conn.revision_views and candidate.attached():
+                            views.served(candidate.reused)
+                            if candidate.reused:
+                                views._streak = 0
+                            return {**self, 'result': _with_frame({}, candidate.rendered.page.clean)}
+                        reason = 'authority_changed'
+            except _VIEW_FAILURES:
+                reason = 'fallback_uncertain'
                 break
             views.discarded += 1
             if not attempt:
                 candidate = await self.router.dispatch(request, wire='refresh')
                 if not isinstance(candidate, PendingView):
                     return candidate
-        return await self.router.dispatch(request, wire='fallback')
+        reply = await self.router.dispatch(request, wire='fallback')
+        if 'result' in reply:
+            note('on', 'fallbacks', reason)
+        return reply

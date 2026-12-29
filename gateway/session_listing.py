@@ -174,7 +174,8 @@ def visible_to(audience, session_ids):
 
 
 def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, workspace=None, picker=False,
-                           query=None, cursor=None, audience=None, session_ids=None, view=None, uncached=False):
+                           query=None, cursor=None, audience=None, session_ids=None, view=None, uncached=False,
+                           sample_revision=None):
     """Offer legacy local rows only to the same native transport that may resume them.
 
     Canonical sessions are already in the live feed. Old local rows have no policy
@@ -208,6 +209,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
 
     def read(key=None):
         generation = store.sessions.read_generation()
+        if sample_revision is not None:
+            sample_revision((generation, rule))
         live = authority.sessions.copy() if key is not None else None
         if key is not None:
             cached = cache.get(key, generation, live)
@@ -276,7 +279,9 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
             from persistence.conversation.picker_scope import picker_schema
             view.select(scope)
             with picker_schema(scope.schema if scope is not None else object()):
-                return read((*key, scope, cursor) if scope is not None else None)
+                if scope is None:
+                    return view.read_unproven(read)
+                return read((*key, scope, cursor))
         return read(key)
 
 

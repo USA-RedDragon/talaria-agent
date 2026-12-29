@@ -74,7 +74,8 @@ def _split_details(rows):
              if name.startswith("request_cache.")}
     phases = {name: row for name, row in totals.items()
               if name not in turns and name not in collections and name not in details
-              and not name.startswith(("request_cache.", "gateway.rpc.session.transcript.worker."))}
+              and not name.startswith(("request_cache.", "gateway.rpc.session.transcript.worker.",
+                                       "diagnostic.revision_views."))}
     return phases, dispatch, turns, collections, details, cache
 
 
@@ -137,7 +138,7 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
     if process_ownership.owns(logs_dir.parent):
         lifetime, all_dispatch, all_turns, all_collections, all_details, all_cache = _split_details(current)
         try:
-            _publish(logs_dir, {
+            payload = {
                 "generated_at": datetime.fromtimestamp(current.wall_time, UTC).isoformat(),
                 "process_cpu_ns": {
                     "lifetime": process_cpu, "window": process_delta, "pending": excess,
@@ -152,7 +153,14 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
                 "gc": {"window": collections, "lifetime": all_collections},
                 "request_details": {"window": details, "lifetime": all_details},
                 "request_cache": {"window": cache, "lifetime": all_cache},
-            })
+            }
+            mode = os.getenv('TALARIA_REVISION_VIEWS')
+            if mode in ('shadow', 'on'):
+                from gateway.revision_view_metrics import totals
+                payload['revision_views'] = {
+                    'mode': mode, 'window': totals(delta, mode), 'lifetime': totals(current, mode),
+                }
+            _publish(logs_dir, payload)
         except OSError:
             logger.debug("phase cpu snapshot not written", exc_info=True)
     return current
