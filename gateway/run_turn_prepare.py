@@ -405,7 +405,7 @@ class GatewayTurnPrepareMixin:
         # already ran at adapter ingress (``apply_root_dm_topic_transfer`` -> runner hook
         # ``_transfer_telegram_root_dm``), before session keying.
         recovered = (await asyncio.to_thread(self._recover_telegram_lobby_thread_id, source)
-                     if not expected_session_key else None)
+                     if not expected_session_key and self._is_telegram_dm(source) else None)
         if recovered is not None:
             logger.info(
                 "telegram topic recovery: chat=%s user=%s %r -> %s",
@@ -468,7 +468,7 @@ class GatewayTurnPrepareMixin:
                 return
             session_entry = resolved_entry
         self._cache_session_source(session_key, source)
-        if await asyncio.to_thread(self._is_telegram_topic_lane, source):
+        if self._is_telegram_dm(source) and await asyncio.to_thread(self._is_telegram_topic_lane, source):
             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
         from gateway.run_heartbeat_acceptance import resolve_heartbeat_owner
         if not await resolve_heartbeat_owner(self, event, session_entry):
