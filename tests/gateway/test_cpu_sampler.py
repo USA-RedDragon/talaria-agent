@@ -90,6 +90,22 @@ def test_a_sample_never_asks_glibc_for_another_threads_clock(monkeypatch):
     assert any(thread == "burner-thread" for (thread, _stack), _s in sampler.top(50))
 
 
+def test_linux_sampler_uses_native_tid_without_opening_per_thread_files(monkeypatch):
+    import sys
+
+    import pytest
+
+    if sys.platform != "linux":
+        pytest.skip("Linux kernel thread clocks")
+
+    def forbidden(*args):
+        pytest.fail("per-thread file opened")
+
+    monkeypatch.setattr(cpu_sampler, "open", forbidden, raising=False)
+    before = time.thread_time()
+    assert before <= cpu_sampler._thread_clock(threading.get_native_id()) <= time.thread_time()
+
+
 def test_a_thread_that_is_gone_has_no_clock(tmp_path, monkeypatch):
     """``Thread.join`` returns before the kernel retires the task, so a just-joined thread can still have a
     ``/proc`` entry (flaky under load). Gone means no entry: model it with a task directory that lacks the id."""
@@ -97,7 +113,7 @@ def test_a_thread_that_is_gone_has_no_clock(tmp_path, monkeypatch):
     t.start()
     t.join()
     monkeypatch.setattr(cpu_sampler, "_TASKS", str(tmp_path))
-    assert cpu_sampler._thread_clock(t.native_id) is None
+    assert cpu_sampler._schedstat_clock(t.native_id) is None
     assert cpu_sampler._thread_clock(None) is None
 
 
@@ -105,7 +121,7 @@ def test_a_thread_in_the_task_directory_has_a_clock(tmp_path, monkeypatch):
     (tmp_path / "77").mkdir()
     (tmp_path / "77" / "schedstat").write_text("2500000000 3 4\n")
     monkeypatch.setattr(cpu_sampler, "_TASKS", str(tmp_path))
-    assert cpu_sampler._thread_clock(77) == 2.5
+    assert cpu_sampler._schedstat_clock(77) == 2.5
 
 
 _CHURN = r"""

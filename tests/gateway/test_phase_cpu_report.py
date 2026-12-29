@@ -1,12 +1,192 @@
 import asyncio
 import json
 import logging
+import sys
 import threading
 
 import pytest
 
-from agent.phase_cpu import phase
+from agent.phase_cpu import Publication, phase
 from gateway.runtime_ownership import ProfileOwnership
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native kernel thread clocks")
+def test_window_splits_open_phase_cpu_at_the_process_clock_edge(tmp_path, reporting_owner):
+    import time
+
+    from gateway import phase_cpu_report as report
+
+    logs = tmp_path / "logs"
+    path = logs / "phase-cpu.json"
+    previous = report.write_window(logs, {}, 300)
+    with phase("gateway.executor.background"):
+        until = time.thread_time_ns() + 40_000_000
+        while time.thread_time_ns() < until:
+            pass
+        with phase("test.nested.edge"):
+            until = time.thread_time_ns() + 10_000_000
+            while time.thread_time_ns() < until:
+                pass
+            previous = report.write_window(logs, previous, 300)
+            first = json.loads(path.read_text())
+            start = time.process_time_ns()
+    report.write_window(logs, previous, 300)
+    second = json.loads(path.read_text())
+    assert second["window"]["gateway.executor.background"]["cpu_ns"] <= time.process_time_ns() - start
+    for name, duration in (("gateway.executor.background", 40_000_000), ("test.nested.edge", 10_000_000)):
+        assert first["window"][name]["cpu_ns"] == pytest.approx(duration, abs=3_000_000)
+        assert first["window"][name]["count"] == 0
+        assert second["window"][name]["count"] == 1
+    for record in (first, second):
+        assert sum(row["cpu_ns"] for row in record["window"].values()) <= record["process_cpu_ns"]["window"]
+    assert second["process_cpu_ns"]["lifetime"] - first["process_cpu_ns"]["lifetime"] == second["process_cpu_ns"]["window"]
+
+
+@pytest.mark.asyncio
+async def test_suspended_phase_posts_cpu_before_completion(tmp_path, reporting_owner):
+    import time
+
+    from agent.phase_cpu import async_phase
+    from gateway import phase_cpu_report as report
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def handler():
+        until = time.thread_time_ns() + 12_000_000
+        while time.thread_time_ns() < until:
+            pass
+        started.set()
+        await release.wait()
+
+    logs = tmp_path / "logs"
+    task = asyncio.create_task(async_phase("test.async.edge", handler()))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        first = report.write_window(logs, {}, 300)
+    finally:
+        release.set()
+        await task
+    second = report.write_window(logs, first, 300)
+    assert first["test.async.edge"]["cpu_ns"] >= 12_000_000
+    assert first["test.async.edge"]["count"] == 0
+    assert second["test.async.edge"]["count"] == 1
+    assert second["test.async.edge"]["cpu_ns"] - first["test.async.edge"]["cpu_ns"] < 3_000_000
+
+
+def test_non_atomic_clock_skew_is_carried_without_losing_detail(tmp_path, reporting_owner, monkeypatch):
+    from gateway import phase_cpu_report as report
+
+    def edge(cpu):
+        rows = Publication()
+        rows.process_cpu_ns = cpu
+        rows.sampled_at = rows.wall_time = cpu
+        for key in ("model.request_assembly", "model.request_assembly.prepare", "tool.dispatch.patch"):
+            rows[key] = {"cpu_ns": 100, "wall_ns": 200, "count": 1}
+        return rows
+
+    cuts = iter((edge(190), edge(220)))
+    monkeypatch.setattr(report, "publication", lambda: next(cuts))
+    logs = tmp_path / "logs"
+    first = report.write_window(logs, {}, 300)
+    for budget in (190, 30):
+        if budget == 30:
+            report.write_window(logs, first, 300)
+        data = json.loads((logs / "phase-cpu.json").read_text())
+        assert sum(row["cpu_ns"] for row in data["window"].values()) <= budget
+        assert data["process_cpu_ns"]["window"] == budget
+        for parent, section, child in (("model.request_assembly", "request_details", "model.request_assembly.prepare"),
+                                       ("tool.dispatch", "dispatch", "tool.dispatch.patch")):
+            assert data["lifetime"][parent] == data[section]["lifetime"][child]
+    assert data["lifetime"] == {k: {"cpu_ns": 100, "wall_ns": 200, "count": 1}
+                                for k in ("model.request_assembly", "tool.dispatch")}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native kernel thread clocks")
+def test_worker_publish_while_split_is_waiting_to_retire(tmp_path, reporting_owner):
+    import time
+
+    from agent import phase_cpu
+    from gateway import phase_cpu_report as report
+
+    closing, release = threading.Event(), threading.Event()
+    label = "model.request_assembly"
+    logs = tmp_path / "logs"
+    previous = report.write_window(logs, {}, 300)
+
+    def work():
+        with phase(label):
+            with phase_cpu.detail("edge"):
+                until = time.thread_time_ns() + 20_000_000
+                while time.thread_time_ns() < until:
+                    pass
+            closing.set()
+            assert release.wait(5)
+
+    thread = threading.Thread(target=work, name="compaction-digest_11")
+    thread.start()
+    try:
+        assert closing.wait(5)
+        current = report.write_window(logs, previous, 300)
+        first = json.loads((logs / "phase-cpu.json").read_text())
+    finally:
+        release.set()
+        thread.join(5)
+    report.write_window(logs, current, 300)
+    final = json.loads((logs / "phase-cpu.json").read_text())
+    assert first["request_details"]["window"][label + ".edge"]["cpu_ns"] >= 20_000_000
+    assert first["window"][label]["count"] == 0
+    assert final["window"][label]["count"] == 1
+    assert final["window"][label]["cpu_ns"] < 2_000_000
+
+
+def test_clock_skew_does_not_over_defer_after_a_missing_thread_clock():
+    from gateway import phase_cpu_report as report
+
+    delta = {"active": {"cpu_ns": 100}, "unreadable": {"cpu_ns": -40}}
+    current = {"active": {"cpu_ns": 100}, "unreadable": {"cpu_ns": 0}}
+    report._carry_skew(current, delta, delta, {}, 30)
+    assert current["active"]["cpu_ns"] == 70
+    assert current["unreadable"]["cpu_ns"] == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native kernel thread clocks")
+def test_publication_retains_open_credit_when_clock_temporarily_disappears(monkeypatch):
+    from agent import phase_cpu
+    from gateway import phase_cpu_report as report
+
+    name = "test.clock.gap"
+    with phase(name):
+        first = phase_cpu.publication()
+        with monkeypatch.context() as patch:
+            patch.setattr(phase_cpu, "native_cpu_ns", lambda tid: None)
+            missing = phase_cpu.publication()
+        final = phase_cpu.publication()
+    assert missing[name] == first[name]
+    assert report._window_delta(final, missing)[name]["cpu_ns"] == final[name]["cpu_ns"] - first[name]["cpu_ns"]
+
+
+def test_process_cut_brackets_the_non_atomic_native_clock_reads(monkeypatch):
+    import time
+
+    from agent import phase_cpu
+
+    clock = phase_cpu.native_cpu_ns
+    target = threading.get_native_id()
+    used = []
+
+    def cut(tid):
+        now = clock(tid)
+        if tid == target:
+            start = time.thread_time_ns()
+            while time.thread_time_ns() - start < 2_000_000:
+                pass
+            used.append(time.thread_time_ns() - start)
+        return now
+
+    monkeypatch.setattr(phase_cpu, "native_cpu_ns", cut)
+    with phase("test.clock.bounds"):
+        sample = phase_cpu.publication()
+    assert sample.cut_cpu_ns >= used[0]
 
 
 @pytest.fixture
@@ -129,8 +309,10 @@ def test_report_replaces_snapshot_with_lifetime_totals_and_window_deltas(tmp_pat
         **first,
         "gateway.background.change_watcher": {"cpu_ns": 30_000_000, "wall_ns": 60_000_000, "count": 3},
     }
-    reports = iter([first, second])
-    monkeypatch.setattr(phase_cpu_report, "snapshot", lambda: next(reports))
+    reports = [Publication(first), Publication(second)]
+    reports[1].process_cpu_ns = reports[0].process_cpu_ns + 30_000_000
+    reports[1].sampled_at = reports[0].sampled_at + 300
+    monkeypatch.setattr(phase_cpu_report, "publication", lambda: reports.pop(0))
     logs = tmp_path / "logs"
     path = logs / "phase-cpu.json"
     with caplog.at_level(logging.INFO, logger="gateway.phase_cpu_report"):
@@ -157,7 +339,7 @@ def test_info_summary_preserves_timing_through_log_redaction(tmp_path, monkeypat
     from gateway import phase_cpu_report
 
     rows = {"turn.post.token_accounting": {"cpu_ns": 100_000_000, "wall_ns": 200_000_000, "count": 3}}
-    monkeypatch.setattr(phase_cpu_report, "snapshot", lambda: rows)
+    monkeypatch.setattr(phase_cpu_report, "publication", lambda: Publication(rows))
     with caplog.at_level(logging.INFO, logger="gateway.phase_cpu_report"):
         phase_cpu_report.write_window(tmp_path / "logs", {}, 300)
     line = next(record for record in caplog.records if record.name == "gateway.phase_cpu_report")
@@ -190,6 +372,8 @@ async def test_periodic_report_publishes_completed_phases_without_any_rpc(tmp_pa
         report = json.loads((logs / "phase-cpu.json").read_text())
         assert writers and all(writer != threading.get_ident() for writer in writers)
         assert report["lifetime"]["test.phase_cpu_report.completed"]["count"] == 1
+        assert "test.phase_cpu_report.completed" not in report["window"]
+        assert report["process_cpu_ns"]["window"] < report["process_cpu_ns"]["lifetime"]
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

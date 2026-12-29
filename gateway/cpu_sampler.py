@@ -1,6 +1,6 @@
 """``logging.cpu_sampler`` (default on): which code the gateway's threads spend their CPU in, from inside the process.
 
-A daemon thread wakes every ``SAMPLE_S``, reads each thread's CPU time (``/proc/self/task/<tid>/schedstat``) and charges the
+A daemon thread wakes every ``SAMPLE_S``, reads each thread's CPU time (Linux native TID clock, schedstat fallback) and charges the
 CPU a thread used since the last wake to the stack it is in at that moment (file:line and function, innermost
 first; no locals, arguments or text). Over minutes the charges add up to where the CPU goes, by thread group and
 stack. Every ``REPORT_S`` the top stacks of the last window go to ``$HERMES_HOME/logs/cpu-profile.txt``
@@ -18,7 +18,7 @@ the history line and in every burst, which also names each held SQLite writer mu
 
 Never ``time.pthread_getcpuclockid(thread.ident)``: a thread can exit between ``threading.enumerate()`` and the
 call, and glibc then reads a released ``pthread_t`` (its stack may be unmapped), which segfaulted the gateway.
-A tid that is gone just makes the ``/proc`` read fail.
+A tid that is gone makes the kernel clock lookup fail.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
-from agent.phase_cpu import phase_function, sample_unscoped_workers
+from agent.phase_cpu import native_cpu_ns, phase_function, sample_unscoped_workers
 from gateway import loop_lag, rpc_latency
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,12 @@ _TASKS = "/proc/self/task"
 
 
 def _thread_clock(native_id: Optional[int]) -> Optional[float]:
+    if (cpu := native_cpu_ns(native_id)) is not None:
+        return cpu / 1e9
+    return _schedstat_clock(native_id)
+
+
+def _schedstat_clock(native_id: Optional[int]) -> Optional[float]:
     """CPU seconds the kernel thread ``native_id`` has run, or None when it is gone (or there is no /proc)."""
     if not native_id:
         return None

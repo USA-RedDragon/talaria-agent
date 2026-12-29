@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Thread
 from time import thread_time_ns
@@ -69,6 +70,45 @@ def test_live_read_is_coherent_during_retire_and_keeps_totals():
     assert first["test.concurrent"]["count"] == 200
     first["test.concurrent"]["count"] = -1
     assert phase_cpu.snapshot()["test.concurrent"]["count"] == 200
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native kernel thread clocks")
+def test_publication_keeps_open_cpu_when_a_worker_closes_during_sampling(monkeypatch):
+    from agent import phase_cpu
+
+    label = "test.publication.closing"
+    ready = Event()
+    sample = Event()
+    closed = Event()
+    native_cpu_ns = phase_cpu.native_cpu_ns
+    tid = None
+
+    def work():
+        nonlocal tid
+        tid = phase_cpu.get_native_id()
+        with phase_cpu.phase(label):
+            _burn(2_000_000)
+            ready.set()
+            assert sample.wait(timeout=3)
+        closed.set()
+
+    def gated_clock(worker_tid):
+        now = native_cpu_ns(worker_tid)
+        if worker_tid == tid:
+            sample.set()
+            closed.wait(timeout=1)
+        return now
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        pending = workers.submit(work)
+        assert ready.wait(timeout=3)
+        monkeypatch.setattr(phase_cpu, "native_cpu_ns", gated_clock)
+        published = phase_cpu.publication()
+        pending.result(timeout=3)
+
+    assert published.get(label, {}).get("cpu_ns", 0) >= 2_000_000
+    assert published[label]["count"] == published[label]["wall_ns"] == 0
+    assert phase_cpu.snapshot()[label]["count"] == 1
 
 
 def test_worker_gap_excludes_nested_work_and_retains_retirement_tail():

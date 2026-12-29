@@ -1,7 +1,11 @@
 """Gateway phase CPU reporting: ``phase-cpu.json`` and the ``phase cpu`` INFO line.
 
 The JSON holds the latest reporting window and cumulative process-lifetime counters;
-those counters start over on restart. The previous file remains until the new
+those counters start over on restart. On Linux, CPU includes open scopes at the
+same cut as process_cpu_ns; wall and visit counts post on completion. If reading
+individual clocks straddles that cut, process_cpu_ns.cut bounds the CPU spent
+between the clock reads and process_cpu_ns.pending shows CPU held for
+the next window, not dropped or added to process time. The previous file remains until the new
 owner's first 300-second report. A released restart carrier still logs its windows
 but no longer publishes the shared file. The gc section measures pauses overlapping
 any interrupted phase. Dispatch, turn_other and request_details break down existing
@@ -22,7 +26,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent.phase_cpu import REQUEST_PHASES, loop_checkpoint, snapshot
+from agent.phase_cpu import REQUEST_PHASES, Publication, loop_checkpoint, publication, snapshot
 from gateway.runtime_ownership import process_ownership
 from hermes_constants import mkdir_under_hermes_home
 
@@ -74,6 +78,27 @@ def _split_details(rows):
     return phases, dispatch, turns, collections, details, cache
 
 
+def _carry_skew(current, delta, phases, dispatch, excess):
+    """Defer clock-read skew proportionally; raw counters retain every nanosecond."""
+    def defer(names, pending):
+        names = [key for key in names if delta[key]["cpu_ns"] > 0]
+        remaining = sum(delta[key]["cpu_ns"] for key in names)
+        for key in names:
+            if not pending or remaining <= 0:
+                break
+            row = delta[key]
+            amount = pending * row["cpu_ns"] // remaining
+            remaining -= row["cpu_ns"]
+            pending -= amount
+            row["cpu_ns"] -= amount
+            current[key]["cpu_ns"] -= amount
+            if amount and (key == "turn.other" or key in REQUEST_PHASES):
+                defer([part for part in delta if part.startswith(key + ".")], amount)
+
+    names = [name for name in phases if name != "tool.dispatch" or not dispatch]
+    defer(names + list(dispatch), excess)
+
+
 def _top_summary(window):
     top = sorted(window, key=lambda name: (-window[name]["cpu_ns"], name))[:_TOP_PHASES]
     return " ".join(f"{name} ({window[name]['cpu_ns'] / 1e6:.3f}ms/{window[name]['count']})"
@@ -95,9 +120,17 @@ def _publish(logs_dir: Path, payload: dict) -> None:
 
 
 def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: float) -> dict[str, dict[str, int]]:
-    current = snapshot()
+    current = publication()
+    process_cpu = current.process_cpu_ns
+    process_delta = process_cpu - getattr(previous, "process_cpu_ns", 0)
+    if isinstance(previous, Publication):
+        window_s = current.sampled_at - previous.sampled_at
     delta = _window_delta(current, previous)
     window, dispatch, turns, collections, details, cache = _split_details(delta)
+    excess = max(0, sum(row["cpu_ns"] for row in window.values()) - process_delta)
+    if excess:
+        _carry_skew(current, delta, window, dispatch, excess)
+        window, dispatch, turns, collections, details, cache = _split_details(delta)
     logger.info("phase cpu (last %.0fs): %s", window_s, _top_summary(window))
     if dispatch:
         logger.info("dispatch cpu (last %.0fs): %s", window_s, _top_summary(dispatch))
@@ -105,7 +138,11 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
         lifetime, all_dispatch, all_turns, all_collections, all_details, all_cache = _split_details(current)
         try:
             _publish(logs_dir, {
-                "generated_at": datetime.now(UTC).isoformat(),
+                "generated_at": datetime.fromtimestamp(current.wall_time, UTC).isoformat(),
+                "process_cpu_ns": {
+                    "lifetime": process_cpu, "window": process_delta, "pending": excess,
+                    "cut": current.cut_cpu_ns,
+                },
                 "window_s": window_s,
                 "transcript": {"window": _transcript(delta), "lifetime": _transcript(current)},
                 "window": window,
@@ -134,10 +171,10 @@ def _sample_window(logs_dir, previous, started):
 
 
 async def report_periodically(logs_dir: Path, *, interval_s: float = REPORT_EVERY_S) -> None:
-    previous: dict[str, dict[str, int]] = {}
     loop = asyncio.get_running_loop()
     loop_checkpoint(loop)
-    started = time.monotonic()
+    previous = await asyncio.to_thread(publication)
+    started = previous.sampled_at
     while True:
         await asyncio.sleep(max(0.0, started + interval_s - time.monotonic()))
         loop_checkpoint(loop)

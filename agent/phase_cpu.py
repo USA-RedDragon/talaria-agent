@@ -1,7 +1,9 @@
 import gc
-from contextlib import contextmanager
+import sys
+import time
+from contextlib import ExitStack, contextmanager
 from functools import wraps
-from threading import RLock, current_thread, get_native_id, local, main_thread
+from threading import RLock, current_thread, enumerate as threads, get_native_id, local, main_thread
 from time import monotonic_ns, thread_time_ns
 from types import coroutine
 from weakref import ref
@@ -24,6 +26,16 @@ def _merge(target, source):
         target[name] = old_cpu + cpu, old_wall + wall, old_count + count
 
 
+def native_cpu_ns(tid):
+    """Linux MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED), without dereferencing pthread_t."""
+    if sys.platform == "linux" and tid:
+        try:
+            return time.clock_gettime_ns((~tid << 3) | 6)
+        except (OSError, ValueError, OverflowError):
+            return None
+    return None
+
+
 def _worker_label(thread):
     if thread is main_thread():
         return None
@@ -44,58 +56,59 @@ def _worker_label(thread):
     return "gateway.worker.other.unscoped"
 
 
-def sample_unscoped_workers(threads, clocks, seen):
+def sample_unscoped_workers(workers, clocks=None, seen=None):
     """Credit Linux scheduler clocks only until the thread takes over its own accounting."""
     if not _ENABLED:
         return
     with _REGISTRY_LOCK:
-        for thread in threads:
-            if thread.ident not in seen or thread is main_thread():
+        for thread in workers:
+            if (seen is not None and thread.ident not in seen) or thread is main_thread():
                 continue
             attrs = vars(thread)
             previous = attrs.get(_SAMPLED_CPU, 0)
             if previous is None:
                 continue
-            now = round(clocks[thread.ident] * 1e9)
-            if now > previous and thread.is_alive():
+            now = native_cpu_ns(thread.native_id) if clocks is None else round(clocks[thread.ident] * 1e9)
+            if now is not None and now > previous and thread.is_alive():
                 attrs[_SAMPLED_CPU] = now
                 _record(_RETIRED, _worker_label(thread), now - previous, 0)
 
 
 class _ThreadCounters:
-    __slots__ = ("current", "last_cpu", "loop", "loop_cpu", "loop_wall", "totals", "worker")
+    __slots__ = ("current", "last_cpu", "lock", "loop", "loop_cpu", "loop_wall", "published", "tid", "totals", "worker")
 
     def __init__(self):
+        self.tid = get_native_id()
         self.current = None
         self.totals = {}
+        self.published = None
+        self.lock = RLock()
         self.loop = None
         self.worker = _worker_label(current_thread())
         self.last_cpu = 0
 
     def gap(self, now):
         _record(self.totals, self.worker, now - self.last_cpu, 0)
+        self.last_cpu = now
 
 
 class _ThreadRetirement:
-    __slots__ = ("key", "state", "tid")
+    __slots__ = ("state",)
 
     def __init__(self, state):
         self.state = state
-        self.tid = get_native_id()
-        totals = state.totals
-        self.key = id(totals)
         thread = current_thread()
         with _REGISTRY_LOCK:
             state.last_cpu = vars(thread).get(_SAMPLED_CPU) or 0
             vars(thread)[_SAMPLED_CPU] = None
-            _LIVE[self.key] = totals
+            _LIVE[state] = state.totals
 
     def __del__(self):
         state = self.state
-        if state.worker and state.current is None and get_native_id() == self.tid:
-            state.gap(thread_time_ns())
-        with _REGISTRY_LOCK:
-            totals = _LIVE.pop(self.key, None)
+        with _REGISTRY_LOCK, state.lock:
+            if state.worker and state.current is None and get_native_id() == state.tid:
+                state.gap(thread_time_ns())
+            totals = _LIVE.pop(state, None)
             if totals:
                 _merge(_RETIRED, totals)
 
@@ -107,9 +120,9 @@ def _thread_counters():
     return state
 
 
-def _record(totals, name, cpu, wall):
-    old_cpu, old_wall, count = totals.get(name, _ZERO)
-    totals[name] = old_cpu + cpu, old_wall + wall, count + 1
+def _record(totals, name, cpu, wall, count=1):
+    old_cpu, old_wall, old_count = totals.get(name, _ZERO)
+    totals[name] = old_cpu + cpu, old_wall + wall, old_count + count
 
 
 def _gc_timing(event, info):
@@ -142,14 +155,13 @@ class _Span:
         "start_wall",
         "state",
         "total_child_wall",
-        "total_cpu",
     )
 
     def __init__(self, name, deferred=False):
         self.name = name
         self.deferred = deferred
         if deferred:
-            self.total_cpu = self.total_child_wall = 0
+            self.total_child_wall = 0
 
     def __enter__(self):
         try:
@@ -157,16 +169,21 @@ class _Span:
         except AttributeError:
             state = _thread_counters()
         self.state = state
-        self.parent = state.current
-        state.current = self
-        self.child_cpu = self.child_wall = 0
-        self.start_wall = monotonic_ns()
-        self.start_cpu = thread_time_ns()
-        if self.parent is None and state.worker:
-            state.gap(self.start_cpu)
+        with state.lock:
+            self.parent = state.current
+            self.child_cpu = self.child_wall = 0
+            self.start_wall = monotonic_ns()
+            self.start_cpu = thread_time_ns()
+            if self.parent is None and state.worker:
+                state.gap(self.start_cpu)
+            state.current = self
         return self
 
     def __exit__(self, *_exc):
+        with self.state.lock:
+            self._publish()
+
+    def _publish(self):
         now = thread_time_ns()
         cpu = now - self.start_cpu
         wall = monotonic_ns() - self.start_wall
@@ -182,13 +199,12 @@ class _Span:
             self.state.last_cpu = now
         cpu -= self.child_cpu
         if self.deferred:
-            self.total_cpu += cpu
+            _record(self.state.totals, self.name, cpu, 0, count=0)
             self.total_child_wall += self.child_wall
         else:
-            self._publish(cpu, wall - self.child_wall)
-
-    def _publish(self, cpu, wall):
-        _record(self.state.totals, self.name, cpu, wall)
+            wall -= self.child_wall
+            _record(self.state.totals, self.name, cpu, wall)
+        return cpu, wall
 
 
 REQUEST_PHASES = {
@@ -213,24 +229,25 @@ class _SplitSpan(_Span):
         _record(self.parts, self.stage, cpu - self.last_cpu, wall - self.last_wall)
         self.last_cpu, self.last_wall = cpu, wall
 
-    def _publish(self, cpu, wall):
-        self.split(cpu, wall)
-        parts = self.parts
+    def _parts(self, parts):
         if self.name != "turn.other":
             parts = {(key if key.startswith("request_cache.") else self.name + "." + key): row
                      for key, row in parts.items()}
-        with _REGISTRY_LOCK:
-            super()._publish(cpu, wall)
-            _merge(self.state.totals, parts)
+        return parts
+
+    def _publish(self):
+        self.split(*super()._publish())
+        _merge(self.state.totals, self._parts(self.parts))
 
 
 def turn_stage(name):
     """Begin a fixed-label slice of the current turn, excluding nested phases."""
     state = getattr(_LOCAL, "state", None)
     if state is not None and isinstance(span := state.current, _SplitSpan) and span.name == "turn.other":
-        span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
-                   monotonic_ns() - span.start_wall - span.child_wall)
-        span.stage = name
+        with state.lock:
+            span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
+                       monotonic_ns() - span.start_wall - span.child_wall)
+            span.stage = name
 
 
 def _request_span():
@@ -245,10 +262,11 @@ def stage(name, *, parent=None):
     span = _request_span()
     if span is None or name is None or (parent is not None and span.name != parent):
         return None
-    previous = span.stage
-    span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
-               monotonic_ns() - span.start_wall - span.child_wall)
-    span.stage = name
+    with span.state.lock:
+        previous = span.stage
+        span.split(thread_time_ns() - span.start_cpu - span.child_cpu,
+                   monotonic_ns() - span.start_wall - span.child_wall)
+        span.stage = name
     return previous
 
 
@@ -265,7 +283,8 @@ def detail(name, *, parent=None):
 def cache_event(name):
     """Count a fixed cache outcome only within a measured request."""
     if (span := _request_span()) is not None:
-        _record(span.parts, "request_cache." + name, 0, 0)
+        with span.state.lock:
+            _record(span.parts, "request_cache." + name, 0, 0)
 
 
 class _Disabled:
@@ -348,7 +367,8 @@ async def async_phase(name, awaitable):
     finally:
         state = getattr(_LOCAL, "state", None) or _thread_counters()
         wall = monotonic_ns() - start_wall - span.total_child_wall
-        _record(state.totals, name, span.total_cpu, wall)
+        with state.lock:
+            _record(state.totals, name, 0, wall)
 
 
 async def phase_steps(name, awaitable):
@@ -367,34 +387,97 @@ def loop_checkpoint(loop):
     if not _ENABLED:
         return
     state = getattr(_LOCAL, "state", None) or _thread_counters()
-    if state.current is not None:
-        state.loop = None
-        return
-    now = thread_time_ns()
-    wall = monotonic_ns()
-    if state.loop is not None and state.loop() is loop:
-        _record(state.totals, "gateway.loop.between_phases", now - state.loop_cpu, wall - state.loop_wall)
-    else:
-        if state.worker:
-            state.gap(now)
-            state.worker = None
-        state.loop = ref(loop)
-    state.loop_cpu = now
-    state.loop_wall = wall
+    with state.lock:
+        if state.current is not None:
+            state.loop = None
+            return
+        now = thread_time_ns()
+        wall = monotonic_ns()
+        if state.loop is not None and state.loop() is loop:
+            _record(state.totals, "gateway.loop.between_phases", now - state.loop_cpu, wall - state.loop_wall)
+        else:
+            if state.worker:
+                state.gap(now)
+                state.worker = None
+            state.loop = ref(loop)
+        state.loop_cpu = now
+        state.loop_wall = wall
 
 
 def transcript_read(kind, metrics):
     if _ENABLED:
         state = getattr(_LOCAL, 'state', None) or _thread_counters()
         prefix = 'gateway.rpc.session.transcript.worker.' + kind + '.'
-        _merge(state.totals, {prefix + key: (0, 0, value) for key, value in metrics.items()})
+        rows = {prefix + key: (0, 0, value) for key, value in metrics.items()}
+        with state.lock:
+            _merge(state.totals, rows)
+
+
+def _open_cpu(state, now, rows):
+    span = state.current
+    while span is not None:
+        cpu = now - span.start_cpu - span.child_cpu
+        _merge(rows, {span.name: (cpu, 0, 0)})
+        if isinstance(span, _SplitSpan):
+            parts = {key: (value, 0, 0) for key, (value, _, _) in span.parts.items() if value}
+            _merge(parts, {span.stage: (cpu - span.last_cpu, 0, 0)})
+            _merge(rows, span._parts(parts))
+        now = span.start_cpu
+        span = span.parent
+    if state.worker and state.current is None:
+        _merge(rows, {state.worker: (now - state.last_cpu, 0, 0)})
+    elif state.loop is not None:
+        _merge(rows, {"gateway.loop.between_phases": (now - state.loop_cpu, 0, 0)})
+
+
+class Publication(dict):
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        self.process_cpu_ns = time.process_time_ns()
+        self.cut_cpu_ns = 0
+        self.sampled_at = time.monotonic()
+        self.wall_time = time.time()
+
+
+def publication():
+    """Project active CPU through the report edge without closing scopes or counting visits."""
+    workers = threads()
+    with _REGISTRY_LOCK, ExitStack() as locked:
+        states = tuple(_LIVE)
+        for state in states:
+            locked.enter_context(state.lock)
+        before = time.process_time_ns()
+        sample_unscoped_workers(workers)
+        clocks = [native_cpu_ns(state.tid) for state in states]
+        result = Publication()
+        result.cut_cpu_ns = result.process_cpu_ns - before
+        retired = _RETIRED.copy()
+        live = []
+        for state, now in zip(states, clocks):
+            if now is None and state.published is not None:
+                rows = state.published
+            else:
+                rows = state.totals.copy()
+                if now is not None:
+                    _open_cpu(state, now, rows)
+                    state.published = rows
+            live.append(rows)
+    result.update(_combined(retired, live))
+    return result
 
 
 def snapshot():
-    """Return cumulative completed phase totals, including threads that exited."""
+    """Return cumulative closed slices, including suspended tasks and threads that exited."""
     with _REGISTRY_LOCK:
         retired = _RETIRED.copy()
-        live = tuple(totals.copy() for totals in _LIVE.values())
+        live = []
+        for state, totals in _LIVE.items():
+            with state.lock:
+                live.append(totals.copy())
+    return _combined(retired, live)
+
+
+def _combined(retired, live):
     for totals in live:
         _merge(retired, totals)
     retired.update(_GC_TOTALS.copy())
