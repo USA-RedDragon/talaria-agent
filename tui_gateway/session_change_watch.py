@@ -29,10 +29,13 @@ class _WatchedStore:
     fingerprint: tuple[_FileSignature | None, _FileSignature | None] | None = None
     revision: SessionWatchRevision | None = None
     running: frozenset[str] | None = None
+    legacy: tuple | None = None
 
 
 class RevisionSessionWatch:
-    def __init__(self, cap: int) -> None:
+    def __init__(self, cap: int, signatures: dict, legacy_signature: Callable[[Path], tuple | None]) -> None:
+        self.signatures = signatures
+        self.legacy_signature = legacy_signature
         self.cap = cap
         self.hints = CommitHints()
         self.scopes: dict[Path, _WatchedStore] = {}
@@ -114,6 +117,8 @@ class RevisionSessionWatch:
                 continue
             if serves(scope.home):
                 self._sample(path, scope, hinted)
+                if scope.legacy is not None:
+                    scope.due = now
             else:
                 self._invalidate()
         if self.initial_pending:
@@ -157,11 +162,16 @@ class RevisionSessionWatch:
             if (current := _fingerprint(path)) is None or current[:2] != main[:2]:
                 result = None
         if result is None:
-            if scope.announce or old is not None or (before is not None and fingerprint != before):
+            legacy = self.legacy_signature(path) if main is not None else None
+            if scope.announce or old is not None or (before is not None and legacy != scope.legacy):
                 self._invalidate()
+            scope.legacy = legacy
             revision = None
             running = frozenset() if main is None else None
+            if legacy is not None and legacy[0] == 'rows':
+                running = legacy[3] if len(legacy[3]) <= self.cap else None
         else:
+            scope.legacy = None
             revision, rows = result.revision, result.rows
             running = revision.running
             if rows is None or old is None:
