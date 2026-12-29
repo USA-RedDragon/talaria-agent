@@ -506,6 +506,8 @@ def _list_cron_output_runs(
     # No output docs survived (pruned or never written) but the job HAS run:
     # surface one metadata-only row from last_run_at/last_status instead of the
     # bare "No runs" the issue reports.
+    if page is not None:
+        page.uses_job = True
     job = _call_cron_for_profile(profile, "get_job", canonical_job_id) if profile else None
     latest_ts = _cron_job_last_run_timestamp(job)
     if latest_ts is None:
@@ -626,9 +628,18 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
 
     with _owner_home_scope(selected, home):
         page = None
-        if wire and selected and (stamp := history.revision(job_id, _get_timezone())):
+
+        def current_revision():
+            return history.revision(job_id, _get_timezone())
+
+        if wire and selected and (stamp := current_revision()):
             key = _get_hermes_home(), selected, job_id, limit_n
-            if (body := history.lookup(key, stamp, time.time())) is not None:
+
+            def check_executions(probe):
+                return history.execution_key(_live_inflight_execution(job_id, page=probe),
+                                             _owner_profile_executions(job_id, page=probe))
+
+            if (body := history.lookup(key, stamp, time.time(), check_executions, current_revision)) is not None:
                 return body
             page = history.HistoryPage(revision=stamp)
         store = _open_session_db_for_profile(selected, read_only=True)
@@ -654,7 +665,8 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
         if not wire:
             return result
         body = JSONResponse(jsonable_encoder(result)).body
-        if page is not None and page.valid and history.revision(job_id, _get_timezone()) == stamp:
+        if page is not None and page.valid and current_revision() == stamp:
+            page.executions = history.execution_key(inflight, attempts)
             page.body = body
             history.remember(key, page)
         return body

@@ -156,6 +156,56 @@ def test_history_reuses_only_unchanged_readable_output_previews(history, monkeyp
     assert reads == [first] * 3
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file revision stamps')
+def test_history_wire_rechecks_only_this_job_after_other_fires(history, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+
+    owner, job = history
+    builds = []
+    original = routes._open_session_db_for_profile
+
+    def opened(*args, **kwargs):
+        builds.append(args)
+        return original(*args, **kwargs)
+
+    def poll():
+        return _list_cron_job_runs_sync(job, limit=50, wire=True)
+
+    with open_persistence(profile_scope(home=owner), eager=True):
+        expected = poll()
+        monkeypatch.setattr(routes, '_open_session_db_for_profile', opened)
+        with closing(sqlite3.connect(owner / 'cron' / 'executions.db')) as writer:
+            with writer:
+                writer.execute("UPDATE executions SET status='failed' WHERE id=?", (_fire(1500),))
+            os.utime(owner / 'cron' / 'jobs.json')
+            assert poll() == expected
+            assert not builds
+            with writer:
+                writer.execute("UPDATE executions SET status='failed' WHERE id=?", (_fire(1199),))
+            poll()
+            assert len(builds) == 1
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file revision stamps')
+def test_history_fanout_reads_owner_ids_once_per_revision(history, monkeypatch):
+    owner, job = history
+    reads = []
+    original = jobs.load_jobs
+
+    def load():
+        reads.append(1)
+        return original()
+
+    monkeypatch.setattr(jobs, 'load_jobs', load)
+    for ref in (job, 'other-1', 'other-2'):
+        assert routes.history.owner(ref, None) == ('reporting', owner)
+    assert len(reads) == 1
+    with _cron_store_scope(owner):
+        (owner / 'cron' / 'jobs.json').write_text(json.dumps({'jobs': [original()[0]]}))
+    assert routes.history.owner('other-1', None) == (None, None)
+    assert routes.history.owner('Synthetic recurring report', None) == ('reporting', owner)
+
+
 def _time_history_poll(owner, job):
     from pathlib import Path
     from persistence_assembly import open_persistence, profile_scope

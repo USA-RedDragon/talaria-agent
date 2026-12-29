@@ -1,13 +1,27 @@
 """Bounded wire pages for gateway-owned cron history. Never retain an open reader."""
 
+import hashlib
+import json
 import os
 import threading
 from functools import lru_cache
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
+
+
+@dataclass(frozen=True)
+class Revision:
+    scope: tuple
+    ledger: tuple
+    jobs: tuple | None
+
+
+def execution_key(inflight, attempts):
+    active = repr((inflight.get('id'), inflight.get('claimed_at'))) if inflight else None
+    return hashlib.sha256(json.dumps((active, attempts)).encode()).digest()
 
 
 @dataclass
@@ -16,7 +30,9 @@ class HistoryPage:
     documents: list = field(default_factory=list)
     owner: tuple | None = None
     active: list = field(default_factory=list)
-    revision: tuple | None = None
+    revision: Revision | None = None
+    uses_job: bool = False
+    executions: bytes = b''
     body: bytes = b''
 
     def current(self, now):
@@ -63,8 +79,8 @@ def revision(job, timezone):
         state = cron_history_revision(home / 'state.db', job)
         if not state:
             return None
-        return (state, ledger, _stamp(home / 'config.yaml'), _stamp(home / 'cron' / 'jobs.json'),
-                _stamp(home / 'cron' / 'output' / job), timezone, os.getenv('TZ'))
+        scope = state, _stamp(home / 'config.yaml'), _stamp(home / 'cron' / 'output' / job), timezone, os.getenv('TZ')
+        return Revision(scope, ledger, _stamp(home / 'cron' / 'jobs.json'))
     except Exception:
         return None
 
@@ -73,13 +89,26 @@ _pages = OrderedDict()
 _lock = threading.Lock()
 
 
-def lookup(key, revision, now):
+def lookup(key, stamp, now, check_executions, current_revision):
     with _lock:
         page = _pages.get(key)
-        if not page or page.revision != revision:
+        if not page or page.revision.scope != stamp.scope:
+            return None
+        if page.uses_job and page.revision.jobs != stamp.jobs:
             return None
         _pages.move_to_end(key)
-    return page.body if page.current(now) else None
+    if not page.current(now):
+        return None
+    if page.revision.ledger != stamp.ledger:
+        probe = HistoryPage()
+        if check_executions(probe) != page.executions or not probe.valid or probe.owner != page.owner:
+            return None
+        if current_revision() != stamp:
+            return None
+        with _lock:
+            if _pages.get(key) is page:
+                _pages[key] = replace(page, revision=stamp)
+    return page.body
 
 
 def remember(key, page):
@@ -91,11 +120,20 @@ def remember(key, page):
             total -= len(_pages.popitem(last=False)[1].body)
 
 
+@lru_cache(maxsize=16)
+def _owner_ids(home, stamp):
+    from hermes_cli.web_server_cron import _cron_store_scope
+
+    with _cron_store_scope(home) as jobs:
+        ids = (jobs._coerce_job_text(row.get('id'), 'unknown') for row in jobs.load_jobs()[:4096])
+        return frozenset(ref for ref in ids if len(ref) <= 512)
+
+
 @lru_cache(maxsize=512)
 def _matches(profile, home, job, stamp):
     from hermes_cli.web_server_cron import _call_cron_for_profile
 
-    return _call_cron_for_profile(profile, 'has_job_ref', job)
+    return job in _owner_ids(home, stamp) or _call_cron_for_profile(profile, 'has_job_ref', job)
 
 
 def owner(job, profile):
