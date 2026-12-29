@@ -296,9 +296,7 @@ def test_persistent_moa_receipt_reaches_acting_aggregator_without_changing_prepa
     from agent import moa_loop
 
     agent.provider = "moa"
-    completion = moa_loop.MoAChatCompletions.__new__(moa_loop.MoAChatCompletions)
-    completion._pending_trace = None
-    completion._agent = agent
+    completion = moa_loop.MoAChatCompletions("default", agent=agent)
     prepared_requests, aggregator_requests = [], []
 
     def prepare(messages):
