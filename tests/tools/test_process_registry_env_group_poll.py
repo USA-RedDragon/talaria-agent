@@ -83,6 +83,7 @@ def _drain(q):
 
 
 def test_push_replaces_probes_and_resumes_from_last_offset_on_loss(registry, tmp_path, monkeypatch):
+    from tests.waiting import wait_until
     from tools.process_registry_env_log import LogDelta
 
     opened = threading.Event()
@@ -119,6 +120,15 @@ def test_push_replaces_probes_and_resumes_from_last_offset_on_loss(registry, tmp
     assert consumed.wait(2)
     assert not session._completion_event.wait(0.2)
     assert session.output_buffer == "hé"
+    def wrapper_exited():
+        import os
+        try:
+            os.kill(session.pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait_until(wrapper_exited, timeout=5, what="shell wrapper exit before watch loss")
     assert env.polls == 0
     pending.put(None)
     env.wake()
