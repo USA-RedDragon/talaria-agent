@@ -21,6 +21,7 @@ the real cause instead of reading like disk damage.
 import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -199,8 +200,13 @@ def test_open_waits_out_lock_lost_inside_fts_constructor(tmp_path, monkeypatch, 
     # The writer's schema step and the read-only open each probe through their own binding.
     monkeypatch.setattr(_schema, "_fts_table_probe", probe_after_sibling_takes_lock)
     monkeypatch.setattr(_holder, "_fts_table_probe", probe_after_sibling_takes_lock)
+    open_path = db_path
+    if read_only:
+        alias_dir = tmp_path / "alias"
+        alias_dir.mkdir()
+        open_path = alias_dir / ".." / db_path.name
     try:
-        db = StoreHolder(db_path, read_only=read_only)
+        db = StoreHolder(open_path, read_only=read_only)
     finally:
         if started.is_set():
             holder.join(timeout=10.0)
@@ -210,6 +216,29 @@ def test_open_waits_out_lock_lost_inside_fts_constructor(tmp_path, monkeypatch, 
         assert [m["content"] for m in get_messages(db, "s")] == ["needle"]
     finally:
         db.close()
+
+
+def test_read_only_fts_probe_keeps_rollback_snapshot_pinned(tmp_path, monkeypatch):
+    _use_delete_journal_mode(monkeypatch, tmp_path)
+    db_path = (tmp_path / "state.db").resolve()
+    StoreHolder(db_path).close()
+    real_probe = _holder._fts_table_probe
+    observed = []
+
+    with closing(sqlite3.connect(db_path, timeout=0, isolation_level=None)) as sibling:
+        def probe_with_competing_writer(holder, cursor, table_name):
+            if table_name == "messages_fts":
+                with pytest.raises(sqlite3.OperationalError) as refusal:
+                    sibling.execute("BEGIN EXCLUSIVE")
+                observed.append(refusal.value.sqlite_errorcode)
+            return real_probe(holder, cursor, table_name)
+
+        monkeypatch.setattr(_holder, "_fts_table_probe", probe_with_competing_writer)
+        with closing(StoreHolder(db_path, read_only=True)) as reader:
+            assert reader._fts_enabled is True
+            assert observed == [sqlite3.SQLITE_BUSY]
+            sibling.execute("BEGIN EXCLUSIVE")
+            sibling.execute("ROLLBACK")
 
 
 def test_lock_lost_inside_fts_constructor_classifies_as_busy(tmp_path):
