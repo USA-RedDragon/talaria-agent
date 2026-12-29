@@ -9,7 +9,9 @@ import re
 import sqlite3
 import threading
 import weakref
+from itertools import chain, islice
 from pathlib import Path
+from string import hexdigits
 
 from persistence.sqlite._schema_ddl import MESSAGES_CONTENT_CHANGE_TRIGGERS
 from persistence.sqlite._state.keys import prefix_range
@@ -79,13 +81,30 @@ def _mentions_in(rows, references):
 
 
 _MAX_POSTINGS = 250_000
+_INDEX_BATCH = 256
 _DIGEST = re.compile(r'[0-9A-Fa-f]{64}')
-_HEX_RUN = re.compile(r'[0-9A-Fa-f]{64,}')
+_HEX_MAP = bytes.maketrans(hexdigits.encode() + b'\\', b'0' * len(hexdigits) + b'/')
+_PATH_MARKER = b'0' * 64 + b'/'
+
+
+def _digest_rows(rows):
+    """Find both separator spellings in one byte search, preserving offsets into the original digest."""
+    for row_id, content in rows:
+        if content is None or len(content) < len(_PATH_MARKER):
+            continue
+        raw = content if isinstance(content, bytes) else content.encode('utf-8')
+        if b'/' not in raw and b'\\' not in raw:
+            continue
+        shape = raw.translate(_HEX_MAP)
+        pos = shape.find(_PATH_MARKER)
+        while pos >= 0:
+            yield row_id, raw[pos:pos + 64].decode('ascii')
+            pos = shape.find(_PATH_MARKER, pos + len(_PATH_MARKER))
 
 
 class _MentionIndex:
     """Digest -> ids of the rows whose content names it right before a ``/`` or ``\\`` (every needle of
-    ``_history_mentions`` does), for one store file. Covers every row up to ``last_id`` and every content change
+    ``_history_mentions`` does), for one store file. Covers ``unindexed_id < id <= last_id`` and every content change
     logged up to ``change_seq``; postings of rows since rewritten or deleted stay, as each candidate is tested again."""
 
     def __init__(self):
@@ -94,23 +113,22 @@ class _MentionIndex:
 
     def reset(self, key):
         self.key, self.postings, self.size, self.full = key, {}, 0, False
-        self.last_id = self.change_seq = 0
+        self.unindexed_id = self.last_id = self.change_seq = 0
         self.change_mark = None
 
-    def add(self, rows):
-        for row_id, content in rows:
-            if content is None or self.full:
-                continue
-            text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
-            for match in _HEX_RUN.finditer(text):
-                if text[match.end():match.end() + 1] not in ('/', '\\'):
-                    continue
-                ids = self.postings.setdefault(match.group()[-64:], set())
-                if row_id not in ids:
-                    ids.add(row_id)
-                    self.size += 1
+    def add(self, rows, targets=()):
+        matches = set()
+        for row_id, digest in rows:
+            if digest in targets:
+                matches.add(row_id)
+            ids = self.postings.setdefault(digest, set())
+            if row_id not in ids:
+                ids.add(row_id)
+                self.size += 1
             if self.size > _MAX_POSTINGS:
                 self.postings, self.full = {}, True
+                break
+        return matches
 
 
 _indexes = weakref.WeakKeyDictionary()
@@ -148,6 +166,17 @@ def _change_mark(conn, seq):
     return None if row is None else row[0]
 
 
+def _indexed_hits(conn, candidates, references):
+    if not candidates:
+        return set()
+    return _mentions_in(conn.execute('SELECT content FROM messages WHERE id IN (SELECT value FROM json_each(?))',
+                                     (json.dumps(sorted(candidates)),)), references)
+
+
+def _rows(conn, lower, upper):
+    return conn.execute('SELECT id, content FROM messages WHERE id>? AND id<=? ORDER BY id DESC', (lower, upper))
+
+
 def _indexed_mentions(index, conn, references, last_id):
     """``_history_mentions`` on the caller's snapshot, reading only the rows the index names; None when the index
     cannot answer exactly. The caller holds ``index.lock`` from before its snapshot began, so snapshots reach the
@@ -161,34 +190,54 @@ def _indexed_mentions(index, conn, references, last_id):
     if (index.key == key and high >= index.change_seq
             and (low is not None and low <= index.change_seq + 1 or high == index.change_seq)
             and (index.change_seq == 0 or _change_mark(conn, index.change_seq) == index.change_mark)):
-        if high > index.change_seq:
-            index.add(conn.execute('SELECT id, content FROM messages WHERE id IN (SELECT message_id FROM '
-                                   'messages_content_changes WHERE seq>? AND seq<=?) AND id<=?',
-                                   (index.change_seq, high, index.last_id)))
+        if high > index.change_seq and not index.full:
+            changes = conn.execute('SELECT id, content FROM messages WHERE id IN (SELECT message_id FROM '
+                                   'messages_content_changes WHERE seq>? AND seq<=?) AND id>? AND id<=?',
+                                   (index.change_seq, high, index.unindexed_id, index.last_id))
+            index.add(_digest_rows(changes))
     else:
         index.reset(key)
+        index.unindexed_id = index.last_id = last_id
     index.change_seq, index.change_mark = high, _change_mark(conn, high)
+    if index.full:
+        return None
     if last_id > index.last_id:
-        index.add(conn.execute('SELECT id, content FROM messages WHERE id>? AND id<=?', (index.last_id, last_id)))
+        index.add(_digest_rows(_rows(conn, index.last_id, last_id)))
         index.last_id = last_id
     if index.full:
         return None
-    candidates = sorted({row_id for reference in references for row_id in index.postings.get(reference['sha256'], ())})
-    if not candidates:
-        return set()
-    return _mentions_in(conn.execute('SELECT content FROM messages WHERE id IN (SELECT value FROM json_each(?))',
-                                     (json.dumps(candidates),)), references)
+    targets = {ref['sha256'] for ref in references}
+    candidates = {row_id for digest in targets for row_id in index.postings.get(digest, ())}
+    seen = _indexed_hits(conn, candidates, references)
+    if not index.unindexed_id or all(ref['path'] in seen for ref in references):
+        return seen
+    rows = _rows(conn, 0, index.unindexed_id)
+    for first in rows:
+        batch = chain((first,), islice(rows, _INDEX_BATCH - 1))
+        candidates = index.add(_digest_rows(batch), targets)
+        if index.full:
+            return None
+        seen |= _indexed_hits(conn, candidates, references)
+        if candidates and all(ref['path'] in seen for ref in references):
+            index.unindexed_id = next(rows, (0,))[0]
+            return seen
+    index.unindexed_id = 0
+    return seen
 
 
 def history_mentions(holder, references):
     """``(watermark, mentioned)``: the highest ``messages.id`` and the mentioned paths, from one read snapshot.
     The holder's digest index answers when the store's content change log keeps it exact; otherwise every row is
     scanned."""
+    watermark = 'SELECT coalesce(max(id), 0) FROM messages'
+    if not references:
+        with holder._read_ctx() as conn:
+            return conn.execute(watermark).fetchone()[0], set()
     index = _index_for(holder)
     with holder._read_ctx() as conn, index.lock:
         conn.execute('BEGIN')  # one snapshot: the id watermark and the scan agree
         try:
-            last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
+            last_id = conn.execute(watermark).fetchone()[0]
             try:
                 seen = _indexed_mentions(index, conn, references, last_id)
             except BaseException:

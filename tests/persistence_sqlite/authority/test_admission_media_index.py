@@ -223,3 +223,117 @@ def test_an_out_of_order_row_id_is_seen(store):
         "INSERT INTO messages (id, session_id, role, content, timestamp, active) VALUES (?, 'a', 'user', ?, 1, 1)",
         (row - 1, f"restored {image['path']}")))
     assert _mentions(holder, [image]) == {image["path"]}
+
+
+def test_recent_hit_and_repeated_miss_skip_history_across_restart(store, backend, monkeypatch):
+    holder = store.holder()
+    old, latest, missing = _ref(0), _ref(50_000), _ref(60_000)
+    last = _insert(holder, [("archive", _ref(i)["path"] if i % 500 == 0 else _filler(0, i))
+                            for i in range(50_000)] + [("current", latest["path"])])
+    indexed = []
+    add = media._MentionIndex.add
+
+    def count(index, rows, *args):
+        batch = list(rows)
+        indexed.extend(i for i, _ in batch)
+        return add(index, batch, *args)
+
+    monkeypatch.setattr(media._MentionIndex, "add", count)
+    for restart in (False, True):
+        if restart:
+            backend.reopen()
+            assert store.holder() is not holder
+            holder = store.holder()
+            indexed.clear()
+        with _counting_reads(holder) as cold:
+            assert media.history_mentions(holder, [latest]) == (last, {latest["path"]})
+        assert cold["steps"] < 100, cold
+        with _counting_reads(holder) as hit:
+            assert _mentions(holder, [latest]) == {latest["path"]}
+        assert hit["steps"] * 2 < cold["steps"], (hit, cold)
+        assert _mentions(holder, [old, latest, missing]) == {old["path"], latest["path"]}
+        assert len(indexed) == len(set(indexed)) == 101
+        with _counting_reads(holder) as repeated:
+            assert _mentions(holder, [missing, _ref(60_001)]) == set()
+        assert repeated["steps"] < 100, repeated
+    _set_content(holder, last, missing["path"])
+    with _counting_reads(holder) as changed:
+        assert _mentions(holder, [old, latest, missing]) == {old["path"], missing["path"]}
+    assert changed["steps"] < 100, changed
+    assert indexed.count(last) == 2
+
+
+def test_empty_candidates_only_read_the_watermark(store, monkeypatch):
+    holder = store.holder()
+    last = _insert(holder, [("a", _ref(1)["path"])])
+    monkeypatch.setattr(media, "_indexed_mentions", lambda *_: pytest.fail("unexpected index work"))
+    assert media.history_mentions(holder, []) == (last, set())
+
+
+def test_many_copies_are_rechecked_only_once_per_snapshot(store, monkeypatch):
+    holder = store.holder()
+    image, missing = _ref(101), _ref(102)
+    _insert(holder, [("a", image["path"])] * 850)
+    matched = []
+    scan = media._mentions_in
+
+    def count(rows, references):
+        batch = list(rows)
+        matched.extend(batch)
+        return scan(batch, references)
+
+    monkeypatch.setattr(media, "_mentions_in", count)
+    assert _mentions(holder, [image, missing]) == {image["path"]}
+    assert len(matched) <= 850
+
+
+def test_compaction_append_during_read_is_held_by_the_writer_and_next_snapshot(store, monkeypatch):
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    holder = store.holder()
+    before, after, unused = _ref(801), _ref(802), _ref(803)
+    last = _insert(holder, [("origin", before["path"])])
+    state = media._change_log_state
+
+    def compress(conn):
+        monkeypatch.setattr(media, "_change_log_state", state)
+        store.lineage.publish_compression_child(
+            "origin", CompressionChild(session_id="child", source="cli"),
+            [NewMessage(role="assistant", content=after["path"])], require_compression_lease=False)
+        return state(conn)
+
+    refs = [before, after, unused]
+    monkeypatch.setattr(media, "_change_log_state", compress)
+    watermark, seen = store.admissions.history_mentions(refs)
+    assert (watermark, seen) == (last, {before["path"]})
+    found = store.admissions.unheld_media([after, unused], after_id=watermark, retain_history=True, media_root=ROOT)
+    assert found.held == {after["path"]}
+    assert list(found.candidates) == [unused]
+    assert _mentions(holder, refs) == {before["path"], after["path"]}
+
+
+def test_digest_search_covers_binary_nul_and_multiple_spellings(store):
+    holder = store.holder()
+    refs = [_ref(i) for i in range(6)]
+    _insert(holder, [("a", "hidden\0" + refs[0]["path"]),
+                     ("a", b"\xff" + refs[1]["path"].encode()),
+                     ("a", "π" * 4096 + refs[2]["path"]),
+                     ("a", "A" * 70 + refs[3]["sha256"] + "\\pic.png " + refs[4]["path"])])
+    expected = {r["path"] for r in refs[:-1]}
+    assert _full_scan(holder, refs) == expected
+    assert _mentions(holder, refs) == expected
+
+
+def test_posting_limit_falls_back_without_growing_the_discarded_cache(store, monkeypatch):
+    holder = store.holder()
+    monkeypatch.setattr(media, "_MAX_POSTINGS", 1)
+    a, b = _ref(51), _ref(52)
+    last = _insert(holder, [("a", a["path"])])
+    assert _mentions(holder, [a, b]) == {a["path"]}
+    _insert(holder, [("b", b["path"])])
+    assert _mentions(holder, [a, b]) == {a["path"], b["path"]}
+    monkeypatch.setattr(media, "_digest_rows", lambda *_: pytest.fail("postings already discarded"))
+    _set_content(holder, last, b["path"])
+    assert _mentions(holder, [a, b]) == {b["path"]}
+    assert not media._index_for(holder).postings

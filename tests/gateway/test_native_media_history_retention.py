@@ -50,3 +50,19 @@ def test_settled_native_document_named_by_the_transcript_survives_settlement(tmp
         assert not os.path.exists(retained) and list(_media_root().iterdir()) == []
     finally:
         db.close()
+
+
+def test_text_settlement_skips_media_checks_but_still_runs_due_sweep(tmp_path, monkeypatch):
+    from gateway import session_ingress_media as media
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(media, '_last_sweep', {})
+    with storage_handle(tmp_path) as db:
+        seed_session(db, 's', 'telegram')
+        epoch = db.runtime.begin_epoch(instance_id='owner')
+        row, _ = db.admissions.admit(epoch=epoch, principal_id='p', session_id='s', request_id='text',
+                                     payload={'text': 'hello'})
+        db.admissions.cancel(epoch=epoch, admission_id=row.admission_id)
+        monkeypatch.setattr(media, 'release_unheld_media', lambda *_: pytest.fail('no candidates'))
+        assert release_admission_media(db, row.admission_id) == 0
+        assert db.scope.hermes_home_key in media._last_sweep

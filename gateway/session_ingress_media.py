@@ -479,8 +479,11 @@ def release_admission_media(store, admission_id):
     # so they are history context like an API image: they go once no live row and no transcript row
     # names them, never while a follow-up turn can still be told to read them. Session deletion
     # collects them through ``retire_media``; ``sweep_settled_media`` bounds the rest at main's 24 h.
-    released = release_unheld_media(store, admission_media_references(row.payload))
-    released += release_unheld_media(store, hosted_document_references(row.request_id, row.payload))
+    released = 0
+    if native := admission_media_references(row.payload):
+        released += release_unheld_media(store, native)
+    if hosted := hosted_document_references(row.request_id, row.payload):
+        released += release_unheld_media(store, hosted)
     return released + sweep_settled_media(store)
 
 
