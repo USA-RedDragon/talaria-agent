@@ -35,7 +35,7 @@ seams = child_wait.seams
 SID = "sa-0-c0de"
 CHILD = "child-carry"
 
-from tests.waiting import wait_until
+from tests.waiting import async_wait_until, wait_until
 from tools import async_delegation as ad
 from tools import delegate_tool_handoff as handoff
 from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
@@ -441,6 +441,7 @@ def _rows():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", ["fallback-first", "finalize-first", "no-fallback"])
 async def test_writer_timeout_carries_a_waiting_subagent(owner, tmp_path, seams, monkeypatch, order):
+    from errno import ENXIO
     from shlex import quote
 
     from persistence import StoreContention
@@ -505,10 +506,19 @@ async def test_writer_timeout_carries_a_waiting_subagent(owner, tmp_path, seams,
     monkeypatch.setattr(ad, "_hand_off_unsettled", fallback)
     if order != "no-fallback":
         monkeypatch.setattr(ad, "UNIT_SETTLE_SECONDS", 0.0)
-    _reserve_profile(tmp_path)
-    runner = _idle(_old_runner(owner, restart_turn_carry_ceiling_seconds=120.0))
-    fd = os.open(fifo, os.O_RDWR)
-    try:
+
+    def open_writer():
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno != ENXIO:
+                raise
+            return None
+        return os.fdopen(fd, "wb")
+
+    with await async_wait_until(open_writer, what="the job opening its FIFO reader") as writer:
+        _reserve_profile(tmp_path)
+        runner = _idle(_old_runner(owner, restart_turn_carry_ceiling_seconds=120.0))
         await _restart_and_close(runner)
         await asyncio.to_thread(wait_until, lambda: not ad.active_count(), what="the carrier settled")
         assert failed.is_set()
@@ -525,9 +535,7 @@ async def test_writer_timeout_carries_a_waiting_subagent(owner, tmp_path, seams,
         await asyncio.to_thread(wait_until, waiting, what="the adopted child waiting on the same job")
         assert _rows()[run_id][0] == "running"
         assert not resumed.conversations
-    finally:
-        os.write(fd, b"carried-job-done\n")
-        os.close(fd)
+        writer.write(b"carried-job-done\n")
     events = await asyncio.to_thread(wait_until, lambda: _completions(run_id), what="the successor result")
     assert [event["status"] for event in events] == ["completed"]
     assert _rows()[run_id][0] == "completed"
