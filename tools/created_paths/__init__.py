@@ -2013,16 +2013,19 @@ class _StatPaths(tuple):
         return "for p in " + " ".join(map(_q, self)) + "; do " + _STAT_ONE + "done; echo DONE"
 
 
-def _settle_candidates(ledger: _Ledger, me: str) -> _StatPaths:
+def _settle_candidates(ledger: _Ledger, me: str, *, collect_traces: bool = False) -> _StatPaths:
     """The existing valid paths of ``me``'s lane in this ledger version, in row order, each once."""
     with _LOADED_LOCK:
         hit = ledger.lane_rows.get(("settle", me))
     if hit is not None:
         return hit
     mine = _ledger_lane_test(ledger, me)
-    paths = _StatPaths(cold.lane_paths(ledger.data["entries"], mine))
+    traces = [] if collect_traces else None
+    paths = _StatPaths(cold.lane_paths(ledger.data["entries"], mine, traces=traces, valid_path=_valid_path))
     with _LOADED_LOCK:
         ledger.lane_rows[("settle", me)] = paths
+        if traces is not None:
+            ledger.lane_rows[("trace", me)] = cold.Rows(traces)
     return paths
 
 
@@ -2044,9 +2047,13 @@ def settle_gone(agent: Any, run: Optional[Run] = None) -> list[str]:
         return []
     now, settled_paths = time.time(), []
     with _editing(key) as edit:
-        data = edit.data
         mine = _ledger_lane_test(edit.ledger, me)
-        for e in list(_all_entries(data)):
+        ix = edit.ledger.ix
+        if ix is not None and len(missing) * 8 < len(ix.index):
+            candidates = _matching_rows(edit.ledger, missing, set())
+        else:
+            candidates = _all_entries(edit.data)
+        for e in candidates:
             if isinstance(e, dict) and e.get("path") in missing and e.get("exists", True) and mine(e):
                 e = edit.row(e)
                 e["exists"], e["checked"] = False, now
@@ -2077,7 +2084,7 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
         decision["handed_over"] = True
     with _editing(key) as edit:
         data = edit.data
-        for e in _decide_candidates(edit.ledger, wanted, directories):
+        for e in _matching_rows(edit.ledger, wanted, directories):
             if not (isinstance(e.get("path"), str) and e.get("exists", True)):
                 continue
             path = e["path"]
@@ -2094,8 +2101,8 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
     return {"ok": bool(done), "decided": done, "unknown": unknown}
 
 
-def _decide_candidates(ledger: _Ledger, wanted: set, directories: set) -> list:
-    """The rows ``decide`` may match, in ledger order: those at a wanted path or under a wanted folder."""
+def _matching_rows(ledger: _Ledger, wanted: set, directories: set) -> list:
+    """Rows in ledger order at a wanted path or under a wanted folder."""
     with _LOADED_LOCK:
         ix = ledger.ix
         if ix is None:
@@ -3582,7 +3589,9 @@ def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: s
         return json.dumps({"ok": False, "error": "no chat to read"})
     action = (action or "list").strip().lower()
     if action == "list":
-        data = _retire_caches(agent, _snapshot(key))
+        ledger = _ledger(key)
+        _settle_candidates(ledger, creator_id(agent), collect_traces=True)
+        data = _retire_caches(agent, ledger.data)
         if settle_gone(agent):
             data = _snapshot(key)
         me, names = creator_id(agent), data.get("names") or {}

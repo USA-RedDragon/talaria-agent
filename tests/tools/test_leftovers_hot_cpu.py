@@ -443,3 +443,39 @@ def test_command_cache_roots_match_the_uncached_reading():
         command = " ".join(parts)
         for home, cwd in (("/home/a", ""), ("/home/b", "/w"), ("", ""), ("/home/a", "rel")):
             assert cache_paths.command_cache_roots(command, home, cwd) == _old_command_cache_roots(command, home, cwd)
+
+
+def test_sparse_settlement_uses_the_current_index_in_ledger_order(store, backend, monkeypatch):
+    _seed(random.Random(7), n=4000)
+    ledger = cp._ledger(CHAT)
+    ledger.ix = ledger.take_index()
+    assert ledger.ix.unique and ledger.ix.covered_by
+    paths = [row["path"] for row in cp._all_entries(ledger.data) if row.get("exists", True)]
+    covered = next(path for path in paths if path in ledger.ix.covered_by)
+    backend.missing = {covered, paths[0], paths[-1]}
+    expected = [path for path in paths if path in backend.missing]
+    scan = cp._all_entries
+
+    def checked(data):
+        assert data is not ledger.data, "rescanned unrelated rows after probing missing paths"
+        return scan(data)
+
+    monkeypatch.setattr(cp, "_all_entries", checked)
+    assert cp.settle_gone(_agent(CHAT)) == expected
+    assert not set(cp._settle_candidates(cp._ledger(CHAT), CHAT)).intersection(expected)
+
+
+def test_listing_uses_one_lane_walk_for_traces_and_settlement(store, backend, monkeypatch):
+    ids, tree = _seed(random.Random(13), n=4000)
+    agent = _agent(ids[0], tree)
+    ledger = cp._ledger(CHAT)
+    data = ledger.data
+    monkeypatch.setattr(cp, "_cached_trace", lambda *args: False)
+    mine = [e for e in cp._all_entries(data) if e.get("exists", True) and _naive_lane(data, e, ids[0])]
+    expected = [e for e in mine if e.get("source") == "trace"]
+    assert expected
+    walks = _count(monkeypatch, cp.cold, "records")
+    assert json.loads(cp.leftovers_tool(agent=agent))["ok"]
+    assert cp._lane_traces(ledger, ids[0]) == expected
+    assert list(cp._settle_candidates(ledger, ids[0])) == list(dict.fromkeys(e["path"] for e in mine))
+    assert len(walks) == 1

@@ -155,6 +155,11 @@ def lane_traces(entries, mine, valid_path):
                  and mine({"by": raw[2]} if type(raw) is tuple else raw) and valid_path(path_of(raw))])
 
 
-def lane_paths(entries, mine):
-    return (path_of(raw) for raw in records(entries)
-            if exists(raw) and mine({"by": raw[2]} if type(raw) is tuple else raw))
+def lane_paths(entries, mine, *, valid_path, traces=None):
+    for raw in records(entries):
+        if not exists(raw) or not mine({"by": raw[2]} if type(raw) is tuple else raw):
+            continue
+        path = path_of(raw)
+        if traces is not None and (raw[3] if type(raw) is tuple else raw.get("source")) == "trace" and valid_path(path):
+            traces.append(raw)
+        yield path
