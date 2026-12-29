@@ -19,7 +19,7 @@ def _mixed(i):
     return NewMessage(role='assistant', content=f'row {i} 🌐', reasoning=f'reason {i}', tool_calls=calls)
 
 
-async def _walk(client, limit):
+async def _walk(client, limit, *, cap=None, on_page=None):
     cursor = None
     pages = []
     for _ in range(50):
@@ -27,8 +27,10 @@ async def _walk(client, limit):
         encoded = json.dumps(result, ensure_ascii=False)
         assert getattr(result, 'text', encoded) == encoded
         pages.append(encoded)
+        if on_page:
+            on_page(len(pages))
         cursor = result['next_cursor']
-        if not cursor:
+        if not cursor or len(pages) == cap:
             return pages
     pytest.fail('cursor failed to reach the oldest row')
 
@@ -116,6 +118,71 @@ async def test_shift_refits_using_escaped_unicode_width(tmp_path, monkeypatch):
         assert actual == await _walk(client, 50)
         assert details['latest']['rows_encoded'] == 1
         assert details['older']['rows_reused'] > 60
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+def _compacted(i):
+    from agent.context_compressor import SUMMARY_PREFIX
+
+    if i % 27 == 0:
+        return NewMessage(role='assistant', content=f'{SUMMARY_PREFIX}\n## Goal\nsummary {i}', compressed_summary=True)
+    if i % 27 == 1:
+        return NewMessage(role='assistant', content=f'answer {i}')
+    return _mixed(i)
+
+
+@pytest.mark.asyncio
+async def test_shifted_hub_walk_reuses_handoffs_across_page_edges(tmp_path, monkeypatch):
+    from gateway import session_transcript_window
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    try:
+        await rpc(client, 'session.resume')
+        db.messages.append_batch('chat0000', [_compacted(i) for i in range(2100)])
+
+        def append(page):
+            if page in (4, 19):
+                db.messages.append_batch('chat0000', [_mixed(2201 + 3 * page)])
+
+        initial = await _walk(client, 50, cap=40, on_page=append)
+        assert len(initial) == 40
+        assert all('"row_kind": "compaction"' in page for page in initial)
+        db.messages.append_batch('chat0000', [_mixed(i) for i in range(2100, 2106)])
+        previous = snapshot()
+        shifted = await _walk(client, 50, cap=40)
+        details = _transcript(_window_delta(snapshot(), previous))
+        _forget(client)
+        monkeypatch.setattr(session_transcript_window, 'fragments', lambda *args: None)
+        assert shifted == await _walk(client, 50, cap=40)
+        assert details['older'].get('rows_reused', 0) > 1800
+        assert details['latest']['rows_encoded'] == 8
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_shift_retains_large_rows_under_shared_cache_budget(tmp_path, monkeypatch):
+    from gateway.session_poll_cache import TranscriptCache
+
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    db = store.persistence
+    try:
+        await rpc(client, 'session.resume')
+        monkeypatch.setattr(TranscriptCache, 'BYTES', 2 * 1024 * 1024)
+        db.messages.append_batch('chat0000', [NewMessage(role='assistant', content=f'{i} ' + 'x' * 2400)
+                                               for i in range(1200)])
+        await _walk(client, 200)
+        db.messages.append_batch('chat0000', [_mixed(1202)])
+        previous = snapshot()
+        shifted = await _walk(client, 200)
+        details = _transcript(_window_delta(snapshot(), previous))
+        _forget(client)
+        assert shifted == await _walk(client, 200)
+        assert details['older'].get('rows_reused', 0) >= 1000
     finally:
         await client.close()
         store.close_all_db_handles()

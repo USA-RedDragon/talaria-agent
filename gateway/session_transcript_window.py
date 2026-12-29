@@ -13,19 +13,56 @@ class Fragment(NamedTuple):
     width: int
 
 
+class Packed(NamedTuple):
+    key: tuple
+    role: str
+    block: bytes
+    index: int
+    width: int
+
+
+@measure('compression')
+def pack(parts):
+    from gateway.session_poll_cache import _page_codec
+
+    if sum(len(part.wire) for part in parts) < 16384:
+        return parts, 0
+    block = _page_codec.compress(b'\n'.join(part.wire for part in parts), 1)
+    return [Packed(part.key, part.role, block, i, part.width) for i, part in enumerate(parts)], len(block) + 64
+
+
+@measure('compression')
+def unpack(parts):
+    from gateway.session_poll_cache import _page_codec
+
+    block = None
+    for i, part in enumerate(parts):
+        if isinstance(part, Packed):
+            if block is not part.block:
+                block = part.block
+                rows = _page_codec.decompress(block).split(b'\n')
+            parts[i] = Fragment(part.key, part.role, rows[part.index], part.width)
+    return parts
+
+
 @measure('encode')
-def fragments(source, keys, projected):
-    """Only independently movable rows: one display slot each, tools grouped with their call."""
+def fragments(source, keys, handoffs, items, projected):
+    """Each item links to the cursor just after it, including a split carrier's remaining slots."""
     from agent.server_tool_events import SERVER_TOOLS
+    from gateway.session_stored_reads import ROW_KIND_COMPACTION
     from session_rules.turns import is_compaction_summary_message
 
     pending = set()
     result = []
     index = 0
-    for row, key in zip(source, keys, strict=True):
-        role = row.get('role')
+    for i, slot in reversed(items):
+        key = (*keys[i], slot) if slot else keys[i]
+        row = source[i]
+        handoff = slot < len(handoffs[i])
+        role = ROW_KIND_COMPACTION if handoff else row.get('role')
         metadata = row.get('display_metadata')
-        if (isinstance(metadata, dict) and SERVER_TOOLS in metadata) or is_compaction_summary_message(row):
+        if ((isinstance(metadata, dict) and SERVER_TOOLS in metadata)
+                or (row.get('tool_calls') and is_compaction_summary_message(row))):
             return None
         if role == 'tool':
             if not row.get('tool_call_id') or row['tool_call_id'] not in pending:
@@ -34,9 +71,11 @@ def fragments(source, keys, projected):
             pending = {call.get('id') for call in row.get('tool_calls') or ()
                        if role == 'assistant' and isinstance(call, dict)}
         shown = projected[index] if index < len(projected) else None
-        if shown and shown.get('row_kind') == 'message' and shown.get('role') == role and (
+        if handoff and shown is not handoffs[i][slot]:
+            return None
+        if handoff or (shown and shown.get('row_kind') == 'message' and shown.get('role') == role and (
                 (role == 'tool' and row['tool_call_id'] == shown.get('tool_call_id'))
-                or (role != 'tool' and row['_row_id'] == shown.get('row_id'))):
+                or (role != 'tool' and row['_row_id'] == shown.get('row_id')))):
             if shown.get('truncated'):
                 return None
             text = json.dumps(shown, ensure_ascii=False)
@@ -81,12 +120,16 @@ class Window:
             after = part.key
         return found, self.links.get(after, False) is None
 
-    def add(self, after, parts, end, growth):
+    def add(self, after, parts, end, growth, charge):
         if growth:
             self.links[parts[-1].key] = self.links[None]
         for part in parts:
             if after not in self.links or growth:
-                self.size += len(part.wire) + 384
+                if isinstance(part, Packed):
+                    self.size += charge + 384
+                    charge = 0
+                else:
+                    self.size += len(part.wire) + 384
                 self.links[after] = part
             after = part.key
         if end:
@@ -137,6 +180,8 @@ class Shift:
         elif self.growth:
             shift_count('growth_rows', self.growth)
             shift_count('midwalk' if after is not None else 'append')
+        if self.growth and after is not None and after[0] <= self.previous_stamp[4]:
+            self.stamp, self.growth = self.previous_stamp, 0
         if self.growth is None or (self.growth and after is not None):
             return [], False
         with self.cache.lock:
@@ -148,11 +193,12 @@ class Shift:
                 shift_count('gap')
             else:
                 shift_count('available_rows', len(found))
-            return found, end
+        return unpack(found), end
 
     def publish(self, parts, end, *, append=False):
         if not parts or self.stamp is None:
             return
+        parts, charge = pack(parts)
         with self.cache.lock:
             windows = self.cache.windows
             old = windows.by_session.get(self.identity)
@@ -172,7 +218,7 @@ class Shift:
                 windows.size -= old.size
             window.policy = self.policy
             shift_count('saved')
-            window.add(self.after, parts, end, append)
+            window.add(self.after, parts, end, append, charge)
             windows.keep(self.identity, window, self.cache.BYTES - self.cache.size - self.cache.scrub_size)
 
     def matches(self, tail):
@@ -219,7 +265,7 @@ class Shift:
         items = (added + found)[:limit + _TOOL_RUN]
         roles = [part.role for part in items]
         taken = _take(roles, True, limit)
-        if not taken or (not end and taken == len(items)):
+        if not taken or taken == limit + _TOOL_RUN or (not end and taken == len(items)):
             return None
         while True:
             chosen = [part for part in reversed(items[:taken]) if part.wire]
@@ -245,5 +291,5 @@ class Shift:
         tail.update(encoded_rows=body, fresh_rows=sum(bool(part.wire) for part in added))
         if (read := current.get()) is not None:
             read['rows_reused'] += sum(bool(part.wire) for part in found[:max(0, taken - len(added))])
-        more = taken < len(added) + len(found) or not end or taken == limit + _TOOL_RUN
+        more = taken < len(added) + len(found) or not end
         return projected, items[taken - 1].key if more else None, 0

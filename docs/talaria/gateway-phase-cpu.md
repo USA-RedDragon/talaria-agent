@@ -31,13 +31,24 @@ fit checks), and `compression` (cache packing and unpacking). Routing, other
 store work and bookkeeping can leave a residual. Absent counters are zero.
 
 A frame miss can still reuse `rows_reused` rows. A pinned single-segment latest
-walk keeps movable row fragments within the existing page budget. After up to
-64 appends the pager verifies the store revisions, new IDs and slots, the old
+walk keeps movable row fragments within the existing page budget, packing large
+pages together and tracking handoff slots separately from their carrier. After up
+to 64 appends the pager verifies the store revisions, new IDs and slots, the old
 boundary group and the display policy, then refits the requested page with its
-normal tool groups and byte limit. `rows_encoded` counts newly serialized
-output rows, not the boundary check. The full result still has to be materialized
-for the caller. Rotations, mixed handoff pages, unpaired tool results and
-unproven changes fall back to the regular pager.
+normal tool groups and byte limit. Older cursors at or below the proven old edge
+can continue a walk as new rows arrive; they do not advance the edge.
+`rows_encoded` counts newly serialized output rows, not the boundary check. The
+full result still has to be materialized for the caller. Rotations, unpaired tool
+results and unproven changes fall back to the regular pager.
+
+`requested_rows` sums limits. The `shift_*` fields count observations, not
+exclusive miss reasons. `cold`, `scope`, `evicted`, `lineage` and `bypass`
+describe availability. `unverified`, `rewrite`, `nonappend`, `append` and
+`midwalk` describe storage checks; `growth_rows` sums observed growth, which
+can repeat across older cursors. `gap` means no link at this cursor;
+`available_rows` includes lookahead and hidden slots. `boundary` and `policy`
+flag failed replay checks. `normalized`, `handoffs` and `unmovable` describe
+loaded windows. A handoff does not preclude `saved` (publication before trimming).
 
 Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
 executing the work and is exclusive of nested measured spans. Completed spans

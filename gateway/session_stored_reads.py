@@ -427,7 +427,7 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
     if tail is not None:
         tail.clear()
     shift = None
-    if shift_cache is not None and (after is None or len(after) == 2):
+    if shift_cache is not None:
         from gateway.session_transcript_window import Shift
         cache, identity, proof = shift_cache
         scope = (target, proof, inline_images, tool_details, limit)
@@ -511,9 +511,9 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
                     shift_count('normalized')
                 if any(handoffs):
                     shift_count('handoffs')
-            if slots == [len(rows)] and not any(handoffs) and taken:
+            if slots == [len(rows)] and taken:
                 from gateway.session_transcript_window import fragments
-                parts = fragments(rows[-taken:], keys[-taken:], projected)
+                parts = fragments(rows, keys, handoffs, items[:taken], projected)
                 if suffix:
                     tail['parts'] = parts
                 elif shift:
