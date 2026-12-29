@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+
+import pytest
 
 from tui_gateway.ws import WSTransport
 
@@ -69,3 +72,25 @@ def test_progress_then_final_ordering_preserved_on_healthy_socket():
         ]
 
     asyncio.run(_run())
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="3.11 wait_for runs the send in a separate task")
+def test_inline_batch_does_not_schedule_send_timers(monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        timers = []
+        schedule = loop.call_at
+
+        def observe(when, callback, *args, **kwargs):
+            timers.append(when)
+            return schedule(when, callback, *args, **kwargs)
+
+        sock = _FastWS()
+        transport = WSTransport(sock, loop)
+        monkeypatch.setattr(loop, "call_at", observe)
+        frames = [{"method": "event", "params": {"seq": n}} for n in range(40)]
+        assert await transport.write_many_async(frames)
+        assert [json.loads(line) for line in sock.sent] == frames
+        assert not timers
+
+    asyncio.run(run())

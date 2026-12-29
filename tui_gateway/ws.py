@@ -12,8 +12,10 @@ import concurrent.futures
 import json
 import logging
 import socket
+import sys
 import threading
 import time
+import types
 from typing import Any, Callable
 
 from tui_gateway import server
@@ -182,6 +184,39 @@ def _frame_line(obj: dict, peer: str):
     return serialize_frame(obj, peer, _log)
 
 
+@types.coroutine
+def _resume_send(send, pending):
+    while True:
+        try:
+            value = yield pending
+        except GeneratorExit:
+            send.close()
+            raise
+        except BaseException as exc:
+            try:
+                pending = send.throw(exc)
+            except StopIteration:
+                return
+        else:
+            try:
+                pending = send.send(value)
+            except StopIteration:
+                return
+
+
+async def _send_with_deadline(send, loop):
+    """An inline write cannot time out: arm the original deadline only if it actually suspends."""
+    if sys.version_info < (3, 12) or type(send) is not types.CoroutineType or _WS_SEND_DEADLINE_S <= 0:
+        return await asyncio.wait_for(send, timeout=_WS_SEND_DEADLINE_S)
+    deadline = loop.time() + _WS_SEND_DEADLINE_S
+    try:
+        pending = send.send(None)
+    except StopIteration:
+        return
+    async with asyncio.timeout_at(deadline):
+        await _resume_send(send, pending)
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -339,7 +374,7 @@ class WSTransport:
                 else:
                     payload = line if type(line) is CleanText else _sanitize_ws_text(line)
                 try:
-                    await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
+                    await _send_with_deadline(self._ws.send_text(payload), self._loop)
                 except TimeoutError:
                     # The loop is responsive (the timer fired) but the socket never drained: unlike the
                     # loop-stall wait in write(), this is a dead peer. Latch under the writer lock so queued
