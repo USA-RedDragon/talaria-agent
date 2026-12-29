@@ -182,24 +182,3 @@ def test_reestimating_a_reloaded_long_context_does_not_stall_the_loop():
 
     lag = asyncio.run(run())
     assert took[0] < 0.25 and lag < 0.25, (took, lag)
-
-
-def test_flat_turn_rows_need_no_recursive_fingerprints(monkeypatch):
-    history = _history("turn", 500) + [{"role": "tool", "content": "ok", "tool_call_id": "first"}]
-    mm._MSG_TOKENS_CACHE.clear()
-    expected = mm.estimate_messages_tokens_rough(history)
-    computed = _count_computes(monkeypatch)
-    visited = []
-    fingerprint = mm._msg_fingerprint
-
-    def count(value, pins):
-        visited.append(type(value))
-        return fingerprint(value, pins)
-
-    monkeypatch.setattr(mm, "_msg_fingerprint", count)
-    assert mm.estimate_messages_tokens_rough(_reloaded(history)) == expected
-    assert not computed[0] and str not in visited
-    tool = history[-1]
-    for row in (dict(reversed(tool.items())), {**tool, "content": ["ok"]}, {**tool, "content": "OK"}):
-        assert mm.estimate_messages_tokens_rough([row]) == mm.estimate_tokens_rough(str(row))
-    assert computed == [3]

@@ -2551,19 +2551,7 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
     if t is int or t is float:
         return ("n", t.__name__, value)
     if t is dict:
-        fields = []
-        for key, item in value.items():
-            if type(key) is str:
-                pins.append(key)
-                fields.append(key)
-            else:
-                fields.append(_msg_fingerprint(key, pins))
-            if type(item) is str:
-                pins.append(item)
-                fields.append(item)
-            else:
-                fields.append(_msg_fingerprint(item, pins))
-        return ("d", tuple(fields))
+        return ("d", tuple((_msg_fingerprint(k, pins), _msg_fingerprint(v, pins)) for k, v in value.items()))
     if t is list or t is tuple:
         return ("l" if t is list else "t", tuple(_msg_fingerprint(v, pins) for v in value))
     raise ValueError("unfingerprintable message value")
