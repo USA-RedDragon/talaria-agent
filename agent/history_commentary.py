@@ -9,6 +9,7 @@ from typing import Any
 
 from agent.redact import redact_sensitive_text
 from agent.reasoning_projection import owning_home, public_history
+from session_rules.transcript_metrics import measure
 from utils import is_truthy_value
 
 
@@ -155,6 +156,7 @@ def commentary_enabled():
         return False
 
 
+@measure('redaction')
 def project_history_commentary(messages: list[dict], *, home: Any = None, before_projection=None) -> list[dict]:
     """Project a batch inside the owning profile's config and redaction scope."""
     with owning_home(home):

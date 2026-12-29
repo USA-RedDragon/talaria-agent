@@ -30,12 +30,12 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
     # Cold adoption belongs to session.resume, never a child poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    from gateway.session_stored_reads import transcript_scope
+    from gateway.session_stored_reads import measured_result, transcript_scope
 
     authorize(connection, ref, params, 'session:read')
     live = authority.sessions[ref.session_id]
     scope = transcript_scope(connection)
-    result = await asyncio.to_thread(_read, authority, live, ref, binding, held, limit, inline_images,
+    result = await asyncio.to_thread(measured_result, _read, authority, live, ref, binding, held, limit, inline_images,
                                      tool_details, params.get('cursor'), scope)
     if authority.sessions.get(ref.session_id) is not live:
         raise AuthorityRefusal('not_found')

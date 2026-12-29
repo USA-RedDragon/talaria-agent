@@ -33,7 +33,9 @@ import json
 from copy import deepcopy
 from functools import partial
 
+from agent.phase_cpu import transcript_read
 from persistence.core.errors import AuthorityRefusal
+from session_rules.transcript_metrics import Read, current, measure
 
 from gateway.rpc_latency import note_page_hit
 from gateway.session_busy_controls import authorize
@@ -239,6 +241,7 @@ def _whole_lineage(store, target, lineage, *, max_messages=None):
     return bool(whole)
 
 
+@measure('decode')
 def _window(store, target, latest, after, count, lineage, whole=None, load_lineage=None):
     """``(rows, keys, more beyond, edge key, segments read, earlier)``: up to *count* display rows past *after* (from
     it when the key has a third part) in reading order, in display order (see ``_segment_window`` for the
@@ -311,6 +314,7 @@ def _cut(roles, latest, taken):
 _BOUNDED_KEYS = ('row_kind', 'role', 'timestamp', 'row_id', 'display_kind', 'name', 'tool_call_id', 'compacted_messages')
 
 
+@measure('encode')
 def _size(value):
     return len(json.dumps(value, default=str))
 
@@ -369,7 +373,8 @@ def _call_context(store, page, segments):
             wanted.setdefault(row['tool_call_id'], (row['_row_id'], row.get('_tool_call_uid')))
     if not wanted:
         return []
-    found = store.messages.transcript_tool_calls_before(segments, max(first for first, _ in wanted.values()))
+    with measure('sql'):
+        found = store.messages.transcript_tool_calls_before(segments, max(first for first, _ in wanted.values()))
     calls = {}
     for raw_calls, raw_uids in found:  # nearest first
         try:
@@ -421,7 +426,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
         tail.clear()
     while True:
         rows, keys, beyond, edge, segments, earlier = _window(store, target, latest, after, count, lineage, whole, load_lineage)
-        handoffs = page_handoffs(store, rows, segments, earlier)
+        with measure('sql'):
+            handoffs = page_handoffs(store, rows, segments, earlier)
         items = _items(rows, keys, handoffs, latest, after)
         roles = [rows[index].get('role') if slot == len(handoffs[index]) else ROW_KIND_COMPACTION
                  for index, slot in items]
@@ -445,6 +451,7 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
                         tail['scrubs'] = page_scrubs(revision)
                     return tail['scrubs']
 
+        @measure('projection')
         def project(taken):
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
@@ -609,8 +616,36 @@ def _transcript_params(params):
     return limit, order, inline_images, subagent_id, cursor, tool_details
 
 
+def measured_result(load, *args):
+    result = load(*args)
+    if result is not None and (read := current.get()) is not None:
+        with measure('encode'):
+            text = getattr(result, 'text', None)
+            if text is None:
+                from agent.message_sanitization import _sanitize_surrogates
+                text = _sanitize_surrogates(json.dumps(result, ensure_ascii=False))
+                read['rows_encoded'] += len(result['rows'])
+            read['bytes_out'] = len(text) if text.isascii() else len(text.encode('utf-8'))
+    return result
+
+
 async def transcript(connection, ref, params):
     limit, order, inline_images, subagent_id, cursor, tool_details = _transcript_params(params)
+    kind = ('subagent' if subagent_id is not None else 'older' if order == 'latest' and cursor is not None
+            else 'forward' if order == 'oldest' and cursor is not None else 'latest' if order == 'latest' else 'oldest')
+    metrics = Read(reads=1)
+    token = current.set(metrics)
+    try:
+        result = await _transcript(connection, ref, params, limit, order, inline_images, subagent_id, cursor, tool_details)
+        metrics[metrics.outcome] += 1
+        metrics['rows_out'] += len(result['rows'])
+        transcript_read(kind, metrics)
+        return result
+    finally:
+        current.reset(token)
+
+
+async def _transcript(connection, ref, params, limit, order, inline_images, subagent_id, cursor, tool_details):
     binding = (ref.session_id, subagent_id, order)
     held = None if cursor is None else _decode_cursor(cursor, binding)
     note_page_hit(False, 'route')
@@ -674,7 +709,7 @@ async def transcript(connection, ref, params):
         elif kept_policy is not None:
             note_page_hit(False, 'untracked' if token is None else 'unstable')
         return result
-    return await asyncio.to_thread(read)
+    return await asyncio.to_thread(measured_result, read)
 
 
 def transcript_scope(connection):
@@ -705,4 +740,4 @@ def page_policy(proof):
 
 def _cached_page(store, cache, session_id, key, proof):
     policy, generation = page_policy(proof), store.sessions.read_generation()
-    return policy, cache.get(session_id, key, policy, generation, store.messages.transcript_token)
+    return policy, measured_result(cache.get, session_id, key, policy, generation, store.messages.transcript_token)

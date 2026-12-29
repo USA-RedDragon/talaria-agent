@@ -50,6 +50,16 @@ def _split_dispatch(rows):
     return totals, tools
 
 
+def _transcript(rows):
+    reads = {}
+    prefix = 'gateway.rpc.session.transcript.worker.'
+    for name, row in rows.items():
+        if name.startswith(prefix):
+            kind, field = name[len(prefix):].split('.', 1)
+            reads.setdefault(kind, {})[field] = row['count']
+    return reads
+
+
 def _split_details(rows):
     totals, dispatch = _split_dispatch(rows)
     turns = {name: row for name, row in totals.items() if name.startswith("turn.other.")}
@@ -60,7 +70,7 @@ def _split_details(rows):
              if name.startswith("request_cache.")}
     phases = {name: row for name, row in totals.items()
               if name not in turns and name not in collections and name not in details
-              and not name.startswith("request_cache.")}
+              and not name.startswith(("request_cache.", "gateway.rpc.session.transcript.worker."))}
     return phases, dispatch, turns, collections, details, cache
 
 
@@ -86,7 +96,8 @@ def _publish(logs_dir: Path, payload: dict) -> None:
 
 def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: float) -> dict[str, dict[str, int]]:
     current = snapshot()
-    window, dispatch, turns, collections, details, cache = _split_details(_window_delta(current, previous))
+    delta = _window_delta(current, previous)
+    window, dispatch, turns, collections, details, cache = _split_details(delta)
     logger.info("phase cpu (last %.0fs): %s", window_s, _top_summary(window))
     if dispatch:
         logger.info("dispatch cpu (last %.0fs): %s", window_s, _top_summary(dispatch))
@@ -96,6 +107,7 @@ def write_window(logs_dir: Path, previous: dict[str, dict[str, int]], window_s: 
             _publish(logs_dir, {
                 "generated_at": datetime.now(UTC).isoformat(),
                 "window_s": window_s,
+                "transcript": {"window": _transcript(delta), "lifetime": _transcript(current)},
                 "window": window,
                 "lifetime": lifetime,
                 "dispatch": {"window": dispatch, "lifetime": all_dispatch},

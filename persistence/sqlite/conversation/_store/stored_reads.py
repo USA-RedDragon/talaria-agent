@@ -13,6 +13,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Iterable, Optional
 
+from session_rules.transcript_metrics import measure
 from session_rules.turns import flatten_message_text, project_compaction_message_for_display
 
 from persistence.sqlite._holder import StoreHolder
@@ -128,6 +129,7 @@ def transcript_lineage_ids(holder: StoreHolder, session_id: str) -> list[str]:
     return _resume_lineage_ids(holder, session_id)
 
 
+@measure('sql')
 def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: int, lineage_ids: list[str]) -> tuple[int, int, int]:
     """``(live rows, inactive rows, transcript_revision)`` over *lineage_ids*: the session's own live rows with
     id <= *through_id* (only it is appended to) and every live row of its other segments; every inactive row;
@@ -151,6 +153,7 @@ _TRANSCRIPT_TOKEN_TRIGGERS = (
     'state_meta_listing_version_delete')
 
 
+@measure('sql')
 def transcript_token(holder: StoreHolder, lineage_ids: list[str]) -> Optional[str]:
     """An opaque token of what a transcript read of *lineage_ids* depends on, from one statement: each segment's
     message revisions and session row, the sessions continuing any of them, and the local receipt version. Any
@@ -180,6 +183,7 @@ def transcript_token(holder: StoreHolder, lineage_ids: list[str]) -> Optional[st
     return json.dumps(list(found[1:]))
 
 
+@measure('sql')
 def transcript_display_index_complete(holder: StoreHolder, segment: str) -> bool:
     """Whether every displayed row of *segment* has its display slot (``_ensure_display_order``'s check, read
     only, on the caller's ``transcript_read_snapshot`` when one is open). A store without the display columns
@@ -242,6 +246,7 @@ def transcript_handoffs_shown_before(holder: StoreHolder, segment: str, before: 
     return [_row_to_message_dict(holder, row, warn_context="session.transcript", summary_flag=True) for row in rows]
 
 
+@measure('sql')
 def transcript_segment_page(holder: StoreHolder, segment: str, *, latest: bool, after: Optional[tuple[int, int]],
                             count: int, inclusive: bool = False) -> tuple[list[Any], dict[int, int], list[Any]]:
     """``(rows, first durable ids, context row)`` of one keyset page of *segment*'s display index, in one read

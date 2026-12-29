@@ -22,6 +22,66 @@ def reporting_owner(tmp_path, monkeypatch):
         owner.close()
 
 
+@pytest.mark.asyncio
+async def test_transcript_phase_distinguishes_reads_from_worker_jobs(tmp_path, monkeypatch, reporting_owner):
+    from agent.phase_cpu import snapshot
+    from gateway import phase_cpu_report as report, rpc_latency
+    from gateway.session_poll_cache import TranscriptCache
+    from tests.fixtures.legacy_seed import append_message
+    from tests.gateway.test_poll_reads import rpc
+    from tests.gateway.test_session_list_deep_limit import _native
+
+    rpc_latency.install_executor(asyncio.get_running_loop())
+    store, client = await _native(tmp_path, monkeypatch, 1)
+    try:
+        await rpc(client, 'session.resume')
+        monkeypatch.setattr(TranscriptCache, 'PAGES', 1)
+        for n in range(3):
+            append_message(store.persistence, 'chat0000', 'assistant', 'private 🌐' * 32000, reasoning=str(n))
+        worker = 'gateway.rpc.session.transcript.worker'
+        dispatch = client.dispatch
+
+        async def observed(request):
+            with rpc_latency.observe('session.transcript', worker_phase=worker):
+                return await dispatch(request)
+
+        monkeypatch.setattr(client, 'dispatch', observed)
+        previous = snapshot()
+
+        async def latest(**kw):
+            return await rpc(client, 'session.transcript', order='latest', limit=1, **kw)
+
+        one = await latest()
+        assert await latest() == one
+        await latest(cursor=one['next_cursor'])
+        assert await latest() == one
+        append_message(store.persistence, 'chat0000', 'assistant', 'new')
+        changed = await latest()
+        await rpc(client, 'session.transcript', subagent_id='private-child')
+        poll = await rpc(client, 'session.transcript', limit=1)
+        await rpc(client, 'session.transcript', limit=1, cursor=poll['next_cursor'])
+        report.write_window(tmp_path / 'logs', previous, 300)
+        report_data = json.loads((tmp_path / 'logs' / 'phase-cpu.json').read_text())
+        assert report_data['window'][worker]['count'] > 8
+        details = report_data['transcript']['window']
+        assert 'chat0000' not in str(details) and 'private' not in str(details)
+        assert details['latest']['reads'] == 4
+        assert details['latest']['hit'] == 1
+        assert details['latest']['miss_cold'] == details['latest']['miss_evicted'] == 1
+        assert details['latest']['miss_revision'] == 1
+        assert details['latest']['rows_encoded'] == 3
+        assert details['latest']['bytes_out'] == sum(len(page.text.encode()) for page in (one, one, one, changed))
+        for stage in ('sql', 'decode', 'redaction', 'encode', 'compression'):
+            assert details['latest'][stage + '_cpu_ns'] > 0
+        assert details['older']['miss_window_shifted'] == 1
+        assert details['forward']['reads'] == details['subagent']['reads'] == 1
+        assert report_data['transcript']['lifetime']['latest']['reads'] >= 4
+        assert not any(key.startswith(worker + '.') for key in report_data['window'])
+    finally:
+        await client.close()
+        store.close_all_db_handles()
+
+
 def test_dispatch_breakdown_tracks_only_fixed_names(monkeypatch, tmp_path, reporting_owner):
     from unittest.mock import MagicMock
 

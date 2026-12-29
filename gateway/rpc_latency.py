@@ -18,6 +18,7 @@ import time
 from typing import Iterator
 
 from agent.phase_cpu import phase
+from session_rules.transcript_metrics import current
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,15 @@ def _charged(method, name, fn, args, kwargs):
             charge_executor_cpu(method, time.thread_time_ns() - started)
 
 
+def _transcript_job(read, *job):
+    start = time.thread_time_ns()
+    try:
+        return _charged(*job)
+    finally:
+        read['worker_cpu_ns'] += time.thread_time_ns() - start
+        read['jobs'] += 1
+
+
 class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
     """Charge RPC work on the worker, not on the loop waiting for it."""
 
@@ -112,6 +122,8 @@ class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
         charge = _active_charge()
         method = charge.method if charge is not None and self.sample_cpu else None
         name = charge.worker_phase if charge is not None else None
+        if name == 'gateway.rpc.session.transcript.worker' and (read := current.get()) is not None:
+            return super().submit(_transcript_job, read, method, name, fn, args, kwargs)
         return super().submit(_charged, method, name or "gateway.executor.background", fn, args, kwargs)
 
 
@@ -155,12 +167,14 @@ def note_count(name: str, count: int) -> None:
 
 _PAGE_MISSES = frozenset({
     'cold', 'cursor', 'limit', 'projection', 'revision', 'policy', 'capacity', 'refit', 'unstable',
-    'untracked', 'visibility', 'audience', 'targeted', 'lineage', 'route', 'other',
+    'evicted', 'untracked', 'visibility', 'audience', 'targeted', 'lineage', 'route', 'other',
 })
 
 
 def note_page_hit(hit: bool, reason: str = 'other') -> None:
     """One final outcome per request, including a retried read or a generation miss rescued by a revision."""
+    if (read := current.get()) is not None:
+        read.page(hit, reason if reason in _PAGE_MISSES else 'other')
     stages = _stages.get()
     if stages is None:
         return

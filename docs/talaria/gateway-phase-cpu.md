@@ -14,6 +14,22 @@ Unknown and dynamic names share `tool.dispatch.other`. The main tables already
 include this work; do not add the breakdown to them. The `dispatch cpu` INFO
 line lists the busiest dispatch buckets in a nonempty window.
 
+`transcript.window` and `transcript.lifetime` count successful stored reads by
+`latest`, `older` (latest with cursor), `oldest` (initial), `forward` (oldest
+with cursor), or `subagent`. Divide `worker_cpu_ns` by `reads` for CPU per RPC,
+not by `jobs`: the charging executor can run multiple jobs for one read.
+These details post on read completion, not at each individual
+`gateway.rpc.session.transcript.worker` span exit. Do not add them to that phase.
+Each read records `hit` or a `miss_*` reason; `miss_window_shifted` means a
+different cursor, including the first walk. `miss_evicted` uses the last 512
+capacity evictions. `rows_encoded` counts result rows serialized, `rows_out`
+counts returned rows, and `bytes_out` counts UTF-8 result bytes before the RPC
+envelope. Exclusive thread-clock slices (`*_cpu_ns`) cover `sql` (indexed page,
+revision, handoff and call lookups), `decode` (row materialization and cache
+reads), `projection`, `redaction` (including commentary), `encode` (including
+fit checks), and `compression` (cache packing and unpacking). Routing, other
+store work and bookkeeping can leave a residual. Absent counters are zero.
+
 Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
 executing the work and is exclusive of nested measured spans. Completed spans
 are counted in the window when they close; a long phase can therefore charge

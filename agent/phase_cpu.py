@@ -322,6 +322,13 @@ def loop_checkpoint(loop):
     state.loop_wall = wall
 
 
+def transcript_read(kind, metrics):
+    if _ENABLED:
+        state = getattr(_LOCAL, 'state', None) or _thread_counters()
+        prefix = 'gateway.rpc.session.transcript.worker.' + kind + '.'
+        _merge(state.totals, {prefix + key: (0, 0, value) for key, value in metrics.items()})
+
+
 def snapshot():
     """Return cumulative completed phase totals, including threads that exited."""
     with _REGISTRY_LOCK:

@@ -7,6 +7,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 
 from gateway.rpc_latency import note_page_hit
+from session_rules.transcript_metrics import current as current_read, measure
 
 try:
     from compression import zstd as _page_codec
@@ -71,18 +72,21 @@ def uses_live_redaction(row):
     return isinstance(row, dict) and ('reasoning' in row or 'reasoning_content' in row or 'codex_message_items' in row)
 
 
+@measure('compression')
 def _pack(text):
     if 256 * 1024 <= sys.getsizeof(text) <= 8 * 1024 * 1024:
         return _page_codec.compress(text.encode('utf-8', 'surrogatepass'), 1)
     return text
 
 
+@measure('compression')
 def _unpack(value):
     if isinstance(value, bytes):
         return _page_codec.decompress(value).decode('utf-8', 'surrogatepass')
     return value
 
 
+@measure('decode')
 def _decode_page(page, refresh):
     encoded, clean, _, projection = page
     if isinstance(encoded, bytes):
@@ -104,6 +108,8 @@ def _decode_page(page, refresh):
         current = display_revision()
     if (revision, enabled) == (current, current_enabled):
         return decoded
+    if (read := current_read.get()) is not None:
+        read.page(False, 'policy')
     if inputs is None:
         return None
     result = dict(decoded)
@@ -183,6 +189,7 @@ class TranscriptCache:
         self.size = 0
         self.lineages = OrderedDict()
         self.lineage_size = 0
+        self.evicted = OrderedDict()
         self.scrubs = OrderedDict()
         self.scrub_size = 0
 
@@ -218,17 +225,27 @@ class TranscriptCache:
         if entry is not None:
             self.size -= sum(page[2] for page in entry['pages'].values())
 
+    def _evicted(self, session_id, key):
+        self.evicted[session_id, key] = None
+        while len(self.evicted) > self.SESSIONS:
+            self.evicted.popitem(last=False)
+
+    def _miss(self, session_id, key, entry):
+        if (session_id, key) in self.evicted:
+            return 'evicted'
+        return 'cold' if entry is None else _page_difference(entry['pages'], key)
+
     def may_have_page(self, session_id, key):
         if not self.lock.acquire(blocking=False):
             return True
         try:
             entry = self.sessions.get(session_id)
             if entry is None:
-                note_page_hit(False, 'cold')
+                note_page_hit(False, self._miss(session_id, key, entry))
                 return False
             if key in entry['pages']:
                 return True
-            note_page_hit(False, _page_difference(entry['pages'], key))
+            note_page_hit(False, self._miss(session_id, key, entry))
             return False
         finally:
             self.lock.release()
@@ -237,13 +254,13 @@ class TranscriptCache:
         with self.lock:
             entry = self.sessions.get(session_id)
             if entry is None:
-                note_page_hit(False, 'cold')
+                note_page_hit(False, self._miss(session_id, key, entry))
                 return None
             if entry['policy'] != policy:
                 note_page_hit(False, 'policy')
                 return None
             if key not in entry['pages']:
-                note_page_hit(False, _page_difference(entry['pages'], key))
+                note_page_hit(False, self._miss(session_id, key, entry))
                 return None
             if entry['generation'] == generation:
                 self.sessions.move_to_end(session_id)
@@ -272,6 +289,7 @@ class TranscriptCache:
             note_page_hit(False, 'refit')
         return result
 
+    @measure('encode')
     def put(self, session_id, key, policy, generation, lineage, token, result, *, tail=None, replace=None):
         reply = result
         projection = None
@@ -287,6 +305,8 @@ class TranscriptCache:
                            for index, row in inputs]
                 packed = _pack(json.dumps(changes, ensure_ascii=False))
             projection = tail['home'], packed, tail['display_revision'], tail.get('commentary')
+        if (read := current_read.get()) is not None:
+            read['rows_encoded'] += len(result['rows'])
         encoded, clean, size = _encode(result, True)
         reply = _with_frame(reply, clean)
         if clean is None or clean is encoded:
@@ -308,13 +328,19 @@ class TranscriptCache:
             pages = entry['pages']
             if old := pages.pop(key, None):
                 self.size -= old[2]
+            self.evicted.pop((session_id, key), None)
             pages[key] = encoded, clean, size, projection
             self.size += size
             while len(pages) > self.PAGES:
-                self.size -= pages.popitem(last=False)[1][2]
+                removed, victim = pages.popitem(last=False)
+                self._evicted(session_id, removed)
+                self.size -= victim[2]
             self.sessions.move_to_end(session_id)
             while self.sessions and (len(self.sessions) > self.SESSIONS or self.size > self.BYTES):
-                self._drop(next(iter(self.sessions)))
+                oldest = next(iter(self.sessions))
+                for removed in self.sessions[oldest]['pages']:
+                    self._evicted(oldest, removed)
+                self._drop(oldest)
             self.trim_scrubs()
             if session_id not in self.sessions:
                 note_page_hit(False, 'capacity')
