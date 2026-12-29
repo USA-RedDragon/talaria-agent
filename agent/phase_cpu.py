@@ -347,11 +347,16 @@ def _step_awaitable(awaitable, span):
             except BaseException as exc:
                 if (throw := getattr(iterator, "throw", None)) is None:
                     raise
-                with span:
-                    yielded = throw(exc)
+                pending = exc
             else:
                 with span:
                     yielded = next(iterator) if sent is None else iterator.send(sent)
+                continue
+            try:
+                with span:
+                    yielded = throw(pending)
+            finally:
+                del pending
     except StopIteration as done:
         return done.value
 

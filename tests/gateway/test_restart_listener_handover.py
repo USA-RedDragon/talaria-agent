@@ -166,6 +166,53 @@ async def test_end_reads_cancels_a_request_past_the_bound():
     handle.app.close.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_uvicorn_only_skips_expected_read_cancellation(monkeypatch):
+    import logging
+    from unittest.mock import Mock
+
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from uvicorn.protocols.http.h11_impl import RequestResponseCycle
+
+    monkeypatch.setattr("gateway.run_idle_exit.note_client_activity", lambda runner: None)
+    runner = _stopping_runner(HANDOVER_READS)
+    started = asyncio.Event()
+
+    async def dashboard(scope, receive, send):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def dispatch(request, call_next):
+        return await call_next(request)
+
+    monkeypatch.setattr("agent.phase_cpu._ENABLED", True)
+    api = GatewayRuntimeAPI(BaseHTTPMiddleware(dashboard, dispatch), runner, None)
+    handle = SimpleNamespace(api=api, app=SimpleNamespace(close=AsyncMock()), server=None)
+    logger = logging.getLogger("uvicorn.error")
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    monkeypatch.setattr(logger, "handlers", [handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "filters", list(logger.filters))
+    cycle = SimpleNamespace(scope={"type": "http", "method": "GET", "path": "/api/status"},
+                            receive=AsyncMock(), send=AsyncMock(), logger=logger,
+                            response_started=True, response_complete=False, disconnected=False, transport=Mock())
+    request = asyncio.create_task(RequestResponseCycle.run_asgi(cycle, api))
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(end_gateway_api_reads(runner, handle, 0, unwind_timeout=0.2), 1)
+    await asyncio.wait_for(request, 1)
+    assert not api.inflight
+    cycle.transport.close.assert_called_once()
+    assert not [rec.msg for rec in records if rec.levelno > logging.DEBUG]
+    started.clear()
+    request = asyncio.create_task(RequestResponseCycle.run_asgi(cycle, dashboard))
+    await asyncio.wait_for(started.wait(), 2)
+    request.cancel()
+    await request
+    assert sum(rec.levelno == logging.ERROR for rec in records) == 1
+
+
 def _runner_with_listener(restart, enabled):
     task = asyncio.get_running_loop().create_future()
     return SimpleNamespace(_restart_requested=restart, config=GatewayConfig(restart_listener_handover=enabled),

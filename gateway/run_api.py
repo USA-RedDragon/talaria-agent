@@ -528,6 +528,14 @@ def seal_gateway_api(handle: GatewayAPIHandle) -> None:
             logger.debug("Gateway API connection shutdown failed", exc_info=True)
 
 
+_READ_SHUTDOWN = object()
+
+
+def _report_listener_error(record: logging.LogRecord) -> bool:
+    exc = record.exc_info[1] if record.exc_info else None
+    return not (isinstance(exc, asyncio.CancelledError) and exc.args and exc.args[0] is _READ_SHUTDOWN)
+
+
 async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float, *,
                                 unwind_timeout: float | None = None) -> None:
     """``gateway.restart_listener_handover``: before the stores close, the listener stops serving the
@@ -556,10 +564,11 @@ async def end_gateway_api_reads(runner, handle: GatewayAPIHandle, timeout: float
         tasks = {task for task in tasks if not kept(task)}
     if tasks:
         _done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
-        for task in pending:
-            task.cancel()
         if pending:
-            logger.warning("Cancelled %d gateway API request(s) still running before the stores close", len(pending))
+            logging.getLogger("uvicorn.error").addFilter(_report_listener_error)
+            for task in pending:
+                task.cancel(_READ_SHUTDOWN)
+            logger.debug("Cancelled %d gateway API request(s) still running before the stores close", len(pending))
             if unwind_timeout is None:
                 await asyncio.gather(*pending, return_exceptions=True)
             else:
