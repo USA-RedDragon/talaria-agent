@@ -95,6 +95,7 @@ def stale_relay(entry: dict) -> bool:
 class _RelayRead:
     def __init__(self, paths: dict, context: contextvars.Context):
         self.paths, self.context = paths, context
+        self.transition = threading.Lock()
         self.offset = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.holder_gone = False
@@ -252,6 +253,7 @@ class ProcessRelayMixin:
         if not directory or not _paths(directory, session.id)["out"].exists():
             return False
         self._relay_init()
+        session.reattach = state
         session._relay_in = directory
         session._relay_lock = str(state.get("lock") or "")
         session.backend = session.backend or ""
@@ -297,6 +299,8 @@ class ProcessRelayMixin:
     def _relay_read_step(self, session, listed: dict, holders: dict, now: float) -> bool:
         """One look at *session*; True once it is settled."""
         read = session._relay_read
+        if session.handed_off:
+            return True
         if session.exited:  # a kill here settled it
             self._relay_cleanup(read.paths)
             return True
@@ -314,7 +318,9 @@ class ProcessRelayMixin:
             read.every = RELAY_POLL_SECONDS if grew else min(read.every * 2, RELAY_IDLE_POLL_SECONDS)
             read.due = now + read.every
         if ended:
-            self._relay_settle(session, read)
+            with read.transition:
+                if not session.handed_off:
+                    self._relay_settle(session, read)
             return True
         lock = session._relay_lock
         if lock not in holders:
@@ -349,7 +355,8 @@ class ProcessRelayMixin:
             return
         exit_info = _read_json(paths["exit"])
         switch = _read_json(paths["switch"])
-        self._relay_cleanup(paths)
+        if exit_info is not None or switch is None:
+            self._relay_cleanup(paths)
         if exit_info is not None:
             if exit_info.get("consumed"):  # a carried tool call already read its result there
                 self._completion_consumed.add(session.id)
@@ -359,15 +366,21 @@ class ProcessRelayMixin:
                                 source=str(exit_info.get("termination_source") or ""))
             return
         if switch is not None:
-            session._relay_in = ""
             threading.Thread(target=read.context.copy().run, args=(self._relay_take_over, session, switch), daemon=True,
                              name=f"proc-relay-switch-{session.id}").start()
             return
         self._relay_lost(session)
 
     def _relay_take_over(self, session, switch: dict) -> None:
-        if not self._continue_relayed(session, switch):
-            self._relay_lost(session)
+        read = session._relay_read
+        with read.transition:
+            if session.handed_off:
+                return
+            session._relay_in = ""
+            session.reattach = {}
+            self._relay_cleanup(read.paths)
+            if not self._continue_relayed(session, switch):
+                self._relay_lost(session)
 
     def _relay_lost(self, session) -> None:
         logger.info("Relayed process %s was neither ended nor handed over by the carrier; reported lost", session.id)

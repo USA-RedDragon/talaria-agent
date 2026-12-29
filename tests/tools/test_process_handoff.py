@@ -235,6 +235,66 @@ def test_handed_off_process_without_a_provider_is_reported_lost(checkpoint):
     assert json.loads(checkpoint.read_text()) == []
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable", [True, False])
+async def test_failed_successor_leaves_incoming_relay_for_retry(tmp_path, checkpoint, monkeypatch, writable):
+    import fcntl
+    from unittest.mock import AsyncMock, Mock
+
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    carrier, failed, retry = ProcessRegistry(), ProcessRegistry(), ProcessRegistry()
+    session = pr.ProcessSession(id="proc_retry", command="job", backend="device", notify_on_complete=True,
+                                watcher_interval=5, parent_session_id="owner", session_key="chat")
+    carrier._running[session.id] = session
+    monkeypatch.setattr(pr, "process_registry", failed)
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._restart_requested = False
+    runner._start_flush_runtime_status = AsyncMock()
+    failed.kill_process = Mock(return_value={"status": "killed"})
+
+    async def boot():
+        if not writable:
+            runner._start_register_plugins_relay_hooks = Mock()
+            runner._start_relay_provision_retry = Mock()
+            runner._subscribe_plugin_rewire = Mock()
+            runner.hooks = Mock()
+            runner._recover_secondary_process_checkpoints = lambda registry: 0
+            await runner._start_recover_previous_run()
+            pytest.fail("accepted work without a writable checkpoint")
+        assert failed.recover_from_checkpoint() == 1
+        runner._running = True
+        raise OSError(28, "native recovery failed")
+
+    runner._start_impl = boot
+    with (tmp_path / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert carrier.relay_to_successor(tmp_path / "relay", lock.name, ["device"]) == [session.id]
+        try:
+            with monkeypatch.context() as boot_patch:
+                write = Mock(side_effect=OSError(28, "checkpoint full"))
+                if not writable:
+                    boot_patch.setattr("utils.atomic_json_write", write)
+                with pytest.raises(OSError, match="native recovery failed" if writable else "checkpoint full"):
+                    await runner.start()
+                await runner._stop_hand_off_processes()
+                assert failed.kill_all(source="gateway_shutdown") == 0
+                failed.kill_process.assert_not_called()
+                if not writable:
+                    assert write.call_args.args[0] == checkpoint
+            assert retry.recover_from_checkpoint() == 1
+            assert retry.pending_watchers[0]["parent_session_id"] == "owner"
+            carrier._ingest_output(session, "done")
+        finally:
+            carrier._finish_exited(session, 0)
+        assert retry.get(session.id)._completion_event.wait(5)
+        (event,) = _completions(retry)
+        assert event["exit_code"] == 0 and event["output"] == "done"
+        assert not _completions(failed) and not _completions(carrier)
+
+
 @pytest.mark.asyncio
 async def test_gateway_hands_off_only_on_a_restart(monkeypatch):
     from gateway.run_shutdown import GatewayShutdownMixin

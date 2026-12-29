@@ -63,13 +63,36 @@ async def test_gateway_startup_restores_pending_delegation_completions(tmp_path,
     runner = gateway_run.GatewayRunner.__new__(gateway_run.GatewayRunner)
     runner._start_register_plugins_relay_hooks = MagicMock()
     runner.hooks = MagicMock()
+    runner._recover_secondary_process_checkpoints = lambda registry: 0
     runner._recover_unclean_sessions = _async_return((0, 0))
     runner._consume_clean_shutdown_marker = _async_return(0)
     runner._suspend_stuck_loop_sessions = lambda: 0
+    from gateway import turn_carry
+    from tests.gateway.test_startup_adapter_settle import _runner
+
+    adopted = []
+    monkeypatch.setattr(turn_carry, "start_watch", lambda runner: False)
+    monkeypatch.setattr("tools.delegate_tool_handoff.resume_handed_off_delegations",
+                        lambda: adopted.append(True) or 1)
     await runner._start_recover_previous_run()
+    assert not adopted
 
     restored = process_registry.completion_queue.get_nowait()
     assert restored["delegation_id"] == "d-owner" and restored["restored"] is True
+
+    async def failed_recovery(_runner):
+        raise OSError(28, "native recovery failed")
+
+    runner.__dict__.update(vars(_runner({})))
+    monkeypatch.setattr("gateway.shutdown_flush.recover_gateway_pending", lambda runner: 0)
+    monkeypatch.setattr("gateway.run_runtime.recover_gateway_native_sessions", failed_recovery)
+    with pytest.raises(OSError, match="native recovery failed"):
+        await runner._start_finish_wiring(0)
+    assert not adopted
+    monkeypatch.setattr("gateway.run_runtime.recover_gateway_native_sessions", _async_return(None))
+    monkeypatch.setattr("gateway.cron_store_notices.install_cron_store_notices", lambda *args: None)
+    await runner._start_finish_wiring(0)
+    assert adopted == [True]
 
 
 def _async_return(value):

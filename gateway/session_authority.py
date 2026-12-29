@@ -962,10 +962,12 @@ class SessionAuthority:
         store = authority_persistence(self)
         generation = store.sessions.read_generation()
         with store.messages.read_snapshot() as consistent:
-            rows = [admission_row(row) for row in store.admissions.list(session_id=ref.session_id, pending_only=False)]
+            from gateway.session_native_recovery_routes import _latest_native
+            native = _latest_native(self, ref.session_id)
+            rows = [admission_row(row) for row in store.admissions.list(session_id=ref.session_id)]
             target = self.physical_target(ref)
             epoch = store.runtime.current_epoch()
-            return (generation, rows, target, epoch) if consistent() else None
+            return (generation, native, rows, target, epoch) if consistent() else None
 
     async def _native_recovery_route(self, ref, rows, target, native, available_source, adapter):
         from gateway.session_envelope import check_native_route
@@ -993,12 +995,11 @@ class SessionAuthority:
             snapshot = await asyncio.to_thread(self._native_recovery_read, ref)
             if snapshot is None:
                 continue
-            generation, rows, target, epoch = snapshot
+            generation, native, rows, target, epoch = snapshot
             if generation != sessions.read_generation():
                 continue
             if epoch != self.epoch:
                 raise AuthorityRefusal('stale_epoch')
-            native = next((row['payload'] for row in reversed(rows) if 'native_text_v1' in row['payload']), None)
             if native is None:
                 raise AuthorityRefusal('not_found')
             expected_route = native['native_text_v1'].get('route')

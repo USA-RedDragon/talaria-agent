@@ -94,6 +94,15 @@ async def test_submit_persists_viewer_provenance_and_restart_accepts_it(monkeypa
         scheduled = []
         recovered._schedule = lambda ref: scheduled.append(ref.session_id)
 
+        admissions = type(recovered.persistence.admissions)
+        read = admissions.list
+
+        def bounded(self, *, session_id, pending_only=True):
+            if not pending_only:
+                raise OSError(28, "No space for a full-history sort")
+            return read(self, session_id=session_id, pending_only=pending_only)
+
+        monkeypatch.setattr(admissions, "list", bounded)
         result = await recovered.recover_native_sessions([(sid, source, object())])
 
         assert result == {sid: "ready"}

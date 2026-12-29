@@ -2073,9 +2073,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.warning("Background delegation handoff failed; they are interrupted as usual", exc_info=True)
 
     async def _stop_hand_off_processes(self) -> None:
-        """Restart only: hand the background processes of ``terminal.process_handoff_backends`` to
+        """On restart or failed startup, hand the processes of ``terminal.process_handoff_backends`` to
         the next gateway before any kill sweep, so they keep running and it reattaches them."""
-        if not getattr(self, "_restart_requested", False):
+        if not (getattr(self, "_restart_requested", False) or getattr(self, "_startup_cleanup_only", False)):
             return
         from tools.process_registry_restart_handoff import configured_handoff_backends
         backends = configured_handoff_backends()

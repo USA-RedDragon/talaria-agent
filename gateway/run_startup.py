@@ -1171,6 +1171,7 @@ class GatewayStartupMixin:
             return 0
         from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
         from hermes_constants import get_hermes_home
+        from tools.process_registry_checkpoint import CheckpointRecoveryError
         launch_home = get_hermes_home().resolve()
         recovered = 0
         for profile_name, profile_home in _multiplex_profile_homes(self.config):
@@ -1179,6 +1180,8 @@ class GatewayStartupMixin:
             try:
                 with _profile_runtime_scope(Path(profile_home), {}):
                     recovered += process_registry.recover_from_checkpoint()
+            except CheckpointRecoveryError:
+                raise
             except Exception:
                 logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
         return recovered
@@ -1196,31 +1199,22 @@ class GatewayStartupMixin:
         # Recover background processes from checkpoint (crash recovery). ``_checkpoint_path`` is
         # scope-relative, so a served secondary's turn wrote ITS home's processes.json; recover each
         # served profile's file under its scope or those processes are never re-adopted.
-        with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
+        from tools.process_registry_checkpoint import CheckpointRecoveryError
+        try:
             from tools.process_registry import process_registry
             recovered = process_registry.recover_from_checkpoint()
             recovered += self._recover_secondary_process_checkpoints(process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
-        # Background subagents the previous gateway handed off on a graceful restart resume here, after
-        # their background processes were reattached above (delegation.restart_handoff). A carrier
-        # (gateway.restart_turn_handoff_per_turn) may hand its processes over later: they wait for those.
-        from gateway import turn_carry
-        # Even if the carrier has already exited, claiming the units only schedules their paced rebuilds.
+        except CheckpointRecoveryError:
+            raise
+        except Exception as exc:
+            logger.warning("Process checkpoint recovery: %s", exc)
         with _log_suppressed(logging.WARNING, "Could not stage handed-off subagents: %s"):
             from tools.async_delegation import stage_handed_off_delegations
             from tools.delegate_tool_config import _get_restart_handoff
             if _get_restart_handoff():
                 await asyncio.to_thread(stage_handed_off_delegations)
-        if turn_carry.defers_delegations(self, _hermes_home):
-            self._deferred_delegations = True  # adopt after startup recovery if no carrier is left
-            logger.info("Handed-off background delegations resume once the carrying gateway handed over its "
-                        "processes (gateway.restart_turn_handoff_per_turn)")
-        else:
-            with _log_suppressed(logging.WARNING, "Could not resume handed-off background delegations: %s"):
-                from tools.delegate_tool_handoff import resume_handed_off_delegations
-                if resumed := await asyncio.to_thread(resume_handed_off_delegations):
-                    logger.info("Resumed %d background delegation(s) handed off by the previous gateway", resumed)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
@@ -1623,7 +1617,7 @@ class GatewayStartupMixin:
         # and resume each the moment it is handed over.
         from gateway import turn_carry
         with _log_suppressed(logging.WARNING, "Relay of the carrying gateway's turns failed to start: %s"):
-            if not turn_carry.start_watch(self) and getattr(self, "_deferred_delegations", False):
+            if not turn_carry.start_watch(self):
                 await asyncio.to_thread(turn_carry._adopt_delegations)
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
@@ -1725,6 +1719,9 @@ class GatewayStartupMixin:
         """Start the gateway and all configured platform adapters."""
         try:
             return await self._start_impl()
+        except Exception:
+            self._startup_cleanup_only = True
+            raise
         finally:
             # Every startup path (early aborts included) ends here: bound startup on the latest
             # diagnostic snapshot once, instead of flushing at each return.

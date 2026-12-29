@@ -68,12 +68,19 @@ class ProcessHandoffMixin:
         providers = {name: p for name, p in (self._reattach_providers or {}).items() if name in backends}
         with self._lock:
             candidates = [s for s in self._running.values() if not s.exited and not s.handed_off]
+        handed = 0
+        for session in candidates:
+            if session.backend in backends and (read := getattr(session, "_relay_read", None)) is not None:
+                with read.transition:
+                    if session._relay_in and not session.exited:
+                        session.handed_off = True
+                        handed += 1
+        candidates = [s for s in candidates if not s.handed_off]
         # Before any provider prepares: a poller inside a probe finishes it while the backend's
         # connection is still up, instead of waiting out the probe's timeout.
         self._stop_env_pollers([s for s in candidates if self._env_handoff(s, backends)])
         for name, provider in providers.items():
             self._call_provider(name, provider, "prepare")
-        handed = 0
         for session in candidates:
             state = self._detach_session(session, backends, providers)
             if state is None:

@@ -11,6 +11,10 @@ from agent.redact import redact_sensitive_text
 logger = logging.getLogger("tools.process_registry")
 
 
+class CheckpointRecoveryError(OSError):
+    """A successor could not persist its inherited process ownership."""
+
+
 class ProcessCheckpointMixin:
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
@@ -18,7 +22,8 @@ class ProcessCheckpointMixin:
 
     # ----- Checkpoint (crash recovery) -----
 
-    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None):
+    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, *,
+                          recovering_handoff: bool = False):
         """Write running process metadata to the checkpoint file atomically."""
         from tools.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from tools.environments.sandbox_scope import hosted_scope
@@ -69,6 +74,8 @@ class ProcessCheckpointMixin:
                 entries.extend(self._foreign_handoffs(path, known))
                 atomic_json_write(path, entries)
         except Exception as e:
+            if recovering_handoff and isinstance(e, OSError):
+                raise CheckpointRecoveryError(e.errno, e.strerror) from e
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
@@ -109,6 +116,7 @@ class ProcessCheckpointMixin:
         except Exception:
             return 0
         recovered = 0
+        inherited = False
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
@@ -124,6 +132,7 @@ class ProcessCheckpointMixin:
                     continue  # a relay a gateway already settled
                 # Handed off by the last gateway's graceful restart (terminal.process_handoff_backends).
                 if self.reattach_from_checkpoint(entry):
+                    inherited = True
                     recovered += 1
                 self._requeue_watcher(entry["session_id"])
                 continue
@@ -179,7 +188,7 @@ class ProcessCheckpointMixin:
             logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
             # Re-enqueue watcher so gateway can resume notifications
             self._requeue_watcher(session.id)
-        self._write_checkpoint(extra_entries=unresolved_scope_entries)
+        self._write_checkpoint(extra_entries=unresolved_scope_entries, recovering_handoff=inherited)
         return recovered
 
     def _requeue_watcher(self, session_id: str) -> None:
