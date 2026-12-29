@@ -360,3 +360,28 @@ def test_sequential_timeout_stops_abandoned_workers_heartbeat(monkeypatch):
         assert not late, f"abandoned tool kept stamping activity: {late[:3]}"
     finally:
         release.set()
+
+
+def test_tool_round_exclusive_stages(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent import tool_executor as te
+    from agent.phase_cpu import snapshot
+
+    agent = _make_agent(monkeypatch)
+    agent._tool_guardrails = MagicMock(before_call=lambda *_: SimpleNamespace(allows_execution=True))
+    agent._append_guardrail_observation = lambda name, args, result, **kw: result
+    agent.tool_progress_callback = lambda *args, **kwargs: None
+    monkeypatch.setattr("model_tools.handle_function_call", lambda *a, **kw: '{"ok":true}')
+    call = SimpleNamespace(id="one", function=SimpleNamespace(name="read_file", arguments="{}"))
+    messages = []
+    before = snapshot()
+    te.execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[call]), messages, "task")
+    after = snapshot()
+    assert messages[0]["content"] == '{"ok":true}'
+    for stage in (
+        "budget", "arguments", "worker_wait", "pre_hooks", "approval", "progress_start", "post_hooks",
+        "result", "redact_wrap", "persist_result", "transcript", "progress_complete", "finalize", "dispatch.read_file",
+    ):
+        key = f"tool.{stage}"
+        assert after.get(key, {}).get("count", 0) == before.get(key, {}).get("count", 0) + 1, key

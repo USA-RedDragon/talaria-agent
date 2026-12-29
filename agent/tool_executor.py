@@ -124,6 +124,7 @@ def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effe
     )
 
 
+@phase_function("tool.budget")
 def _budget_for_agent(agent) -> BudgetConfig:
     """Tool-result BudgetConfig scaled to the agent's context window. Unknown length goes
     through ``budget_for_context_window(None)`` (not DEFAULT_BUDGET) so the MCP threshold
@@ -206,6 +207,7 @@ def _resolve_concurrent_tool_timeout() -> float | None:
     )
 
 
+@phase_function("tool.transcript")
 def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) -> bool:
     """Flush tool-call progress to the session DB before projecting it to any UI: tool side
     effects can kill/restart the process before turn-end persistence runs."""
@@ -314,6 +316,7 @@ class _ToolCallRef:
             "tool_call_id": self.call_id, "middleware_trace": self.trace,
         }
 
+    @phase_function("tool.post_hooks")
     def emit_post(self, agent, result, *, trace=None, **outcome) -> None:
         """Emit the one terminal ``post_tool_call`` for this call (``outcome`` = status /
         error_type / error_message / duration_ms). Resolved through the module attribute so
@@ -470,6 +473,7 @@ class _ParsedCall:
         return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace)
 
 
+@phase_function("tool.arguments")
 def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _ParsedCall:
     name = _canonical_tool_name(tool_call.function.name)
     args, parse_error = _parse_tool_arguments(tool_call.function.arguments)
@@ -695,6 +699,7 @@ def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_body: dict[str, Any]
     return result
 
 
+@phase_function("tool.pre_hooks")
 def _pre_tool_block(agent, ref: _ToolCallRef):
     """Run ``pre_tool_call`` plugin hooks; returns ``(block_message, final_args)`` with any
     hook-modified args applied. Hook failures never block."""
@@ -725,8 +730,9 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
     if block_msg is None:
         from tools.approval import check_tool_provenance
         try:
-            block_msg = check_tool_provenance(ref.name, final_args if isinstance(final_args, dict) else {},
-                                              ref.task_id or "default")
+            with phase("tool.approval"):
+                block_msg = check_tool_provenance(ref.name, final_args if isinstance(final_args, dict) else {},
+                                                  ref.task_id or "default")
         except Exception:
             logger.warning("Smart approval (provenance) review of %s failed; blocking it", ref.name, exc_info=True)
             from tools.approval_guidance import guided
@@ -802,7 +808,8 @@ def _dispatch_authorized(
 
     guardrail_decision = None
     if block_body is None:
-        guardrail_decision = agent._tool_guardrails.before_call(ref.name, ref.args)
+        with phase("tool.guardrails"):
+            guardrail_decision = agent._tool_guardrails.before_call(ref.name, ref.args)
         if guardrail_decision.allows_execution:
             guardrail_decision = None
 
@@ -1100,6 +1107,7 @@ def _run_sequential_tool_execution_middleware(
             sequential_tool_worker.release(worker, reuse=reuse)
 
 
+@phase_function("tool.progress_frame")
 def _safe_callback(callback, label: str, *args, **kwargs) -> None:
     """Invoke a UI/bridge callback if set; a failing callback is logged, never fatal."""
     if not callback:
@@ -1110,6 +1118,7 @@ def _safe_callback(callback, label: str, *args, **kwargs) -> None:
         logging.debug("%s callback error: %s", label, callback_error)
 
 
+@phase_function("tool.progress_start")
 def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -> None:
     """Run user-visible and checkpoint preflight on final tool arguments."""
     function_name, function_args, effective_task_id, tool_call_id = ref.name, ref.args, ref.task_id, ref.call_id
@@ -1150,6 +1159,7 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
                     agent._checkpoint_mgr.ensure_checkpoint(cwd, f"before terminal: {command[:60]}")
 
 
+@phase_function("tool.progress_complete")
 def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata, blocked: bool) -> None:
     """Fire ``tool_complete_callback`` (unless blocked) then the ``tool.output_risk`` projection."""
     if not blocked and agent.tool_complete_callback:
@@ -1166,6 +1176,7 @@ def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata
         )
 
 
+@phase_function("tool.result")
 def _commit_tool_result(
     agent,
     messages: list,
@@ -1222,19 +1233,20 @@ def _commit_tool_result(
     _status_suffix = " (error)" if is_error else ""
     agent._touch_activity(f"tool completed: {function_name} ({tool_duration:.1f}s){_status_suffix}")
 
-    persisted_result = function_result
-    if _is_multimodal_tool_result(persisted_result):
-        persisted_result = _persist_multimodal_text_parts(
-            persisted_result, function_name, tool_call_id, get_active_env(effective_task_id), budget,
-        )
-    else:
-        persisted_result = maybe_persist_tool_result(
-            content=persisted_result,
-            tool_name=function_name,
-            tool_use_id=tool_call_id,
-            env=get_active_env(effective_task_id),
-            config=budget,
-        )
+    with phase("tool.persist_result"):
+        persisted_result = function_result
+        if _is_multimodal_tool_result(persisted_result):
+            persisted_result = _persist_multimodal_text_parts(
+                persisted_result, function_name, tool_call_id, get_active_env(effective_task_id), budget,
+            )
+        else:
+            persisted_result = maybe_persist_tool_result(
+                content=persisted_result,
+                tool_name=function_name,
+                tool_use_id=tool_call_id,
+                env=get_active_env(effective_task_id),
+                config=budget,
+            )
     _record_persisted_path_for_stub(agent, tool_call_id, persisted_result)
     note_tool_result(agent, function_name, tool_call_id, function_result, persisted_result)
     release_replaced_skill_view(effective_task_id, tool_call_id, persisted_result)
@@ -1250,7 +1262,8 @@ def _commit_tool_result(
     # Multimodal dicts become an OpenAI-style content list; text-only servers get a
     # string-safe fallback so a rejected image result never poisons history.
     _tool_content = agent._tool_result_content_for_active_model(function_name, persisted_result)
-    tool_message = make_tool_result_message(function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition)
+    with phase("tool.redact_wrap"):
+        tool_message = make_tool_result_message(function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition)
     # A plugin that went live during this turn, and late LSP verdicts on this session's earlier edits,
     # are told on this new row (outside any untrusted-data wrapper).
     lsp_deferred.forward_to_agent(agent)
@@ -1262,7 +1275,8 @@ def _commit_tool_result(
     if not blocked and prepare_metadata:
         try:
             display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
-            metadata = prepare_metadata(tool_call_id, function_name, display_args, function_result)
+            with phase("tool.result_metadata"):
+                metadata = prepare_metadata(tool_call_id, function_name, display_args, function_result)
             if metadata:
                 tool_message["display_metadata"] = metadata
         except Exception as callback_error:
@@ -1325,6 +1339,7 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
     return bounded
 
 
+@phase_function("tool.finalize")
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
     """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
     steer marker is never truncated/discarded when enforcement replaces a result."""
@@ -1881,6 +1896,7 @@ def _append_invalid_arguments_result(agent, messages: list, ref: _ToolCallRef, p
     return _flush_session_db_after_tool_progress(agent, messages, stage=f"invalid tool arguments {ref.name}")
 
 
+@phase_function("tool.worker_wait")
 def _run_sequential_call(
     agent,
     dispatch: _SequentialDispatch,
@@ -1935,6 +1951,7 @@ def _run_sequential_call(
     return managed, tool_duration
 
 
+@phase_function("tool.classify")
 def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed: _ManagedToolResult, *, tool_duration: float, index: int, budget: BudgetConfig, transform_applied: bool) -> bool:
     """Terminal hook → observe → commit → completion callbacks/print for one sequential
     result; False when the incremental flush failed (the caller must stop the batch)."""
@@ -1983,6 +2000,9 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+    if len(assistant_message.tool_calls) == 1:
+        return _execute_tool_calls_sequential(agent, assistant_message, messages, effective_task_id, api_call_count, finalize=finalize)
+
     from types import SimpleNamespace
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
@@ -2048,7 +2068,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
                 return
             break
 
-    if finalize:
+    if finalize and not getattr(agent, "_incremental_persistence_failed", False):
         _finalize_tool_batch(agent, messages, effective_task_id, len(tool_calls), _tool_budget)
 
 

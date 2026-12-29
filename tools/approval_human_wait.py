@@ -148,13 +148,11 @@ def human_wait_seconds(session_key: str | None = None) -> float:
     """
     key = _resolve_key(session_key)
     now = time.monotonic()
-    # Resolve the clamp outside the lock: it reads the config cache, which must never nest under _human_wait_lock.
-    ceiling = human_wait_ceiling()
     with _human_wait_lock:
         state = _human_wait_states.get(key)
         if state is None:
             return 0.0
-        total = state.completed_seconds
-        if state.window_started is not None:
-            total += _clamped_window_seconds(state.window_started, now, ceiling)
+        total, started = state.completed_seconds, state.window_started
+    if started is None:
         return total
+    return total + _clamped_window_seconds(started, now, human_wait_ceiling())

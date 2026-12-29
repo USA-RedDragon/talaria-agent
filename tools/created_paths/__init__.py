@@ -3154,6 +3154,7 @@ def _untraced_fallback(items: list[dict], raw: Any, probe: CommandProbe) -> list
             and not any(_within(item["path"], path) or _within(path, item["path"]) for path in seen)]
 
 
+@phase_function("tool.paths.command")
 def record_command(agent: Any, command: str, result: dict, probe: Optional[CommandProbe]) -> None:
     """After a foreground terminal command: what a trace of it, or else its own words, proved it created. With a
     trace (``result["trace"]``) only its items count, even for a command that failed; the command patterns are
@@ -3228,6 +3229,7 @@ def reported_tops(path: str, top: Optional[str]) -> dict[str, str]:
     return {path: top}
 
 
+@phase_function("tool.paths.write")
 def after_write(tool: str, tops: dict[str, str], sizes: Optional[dict[str, int]] = None) -> None:
     agent = current_agent()
     if agent is None or not tops:
@@ -3572,6 +3574,7 @@ def _list_page(agent: Any, data: dict) -> _ListPage:
     return page
 
 
+@phase_function("tool.paths.leftovers")
 def leftovers_tool(action: str = "list", paths: Optional[list] = None, reason: str = "", agent: Any = None) -> str:
     agent = agent if agent is not None else current_agent()
     key = chat_key(agent)

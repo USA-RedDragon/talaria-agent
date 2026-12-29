@@ -315,3 +315,23 @@ class TestApprovalPathsRecordHumanWait:
         )
         assert state is not None
         assert state.pending == 0
+
+
+def test_idle_wait_snapshots_do_not_load_approval_policy(monkeypatch):
+    calls = []
+
+    def timeout():
+        assert not approval_human_wait._human_wait_lock.locked()
+        calls.append(True)
+        return 300
+
+    monkeypatch.setattr(approval_context, "_get_approval_timeout", timeout)
+    gate = _make_gate()
+    assert gate.excluded_seconds() == 0
+    assert len(calls) == 1
+    with approval_human_wait.human_wait_window(SESSION):
+        gate.excluded_seconds()
+        assert len(calls) == 2
+    total = gate.excluded_seconds()
+    assert total >= 0
+    assert len(calls) == 3
