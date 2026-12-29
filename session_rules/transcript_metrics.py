@@ -7,6 +7,11 @@ from time import thread_time_ns
 current = ContextVar('transcript_metrics', default=None)
 
 
+def shift_count(reason, count=1):
+    if (read := current.get()) is not None:
+        read['shift_' + reason] += count
+
+
 class Read(Counter):
     outcome = 'miss_route'
     stage = None

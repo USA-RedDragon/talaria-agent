@@ -3,7 +3,7 @@ import json
 from collections import OrderedDict
 from typing import NamedTuple
 
-from session_rules.transcript_metrics import current, measure
+from session_rules.transcript_metrics import current, measure, shift_count
 
 
 class Fragment(NamedTuple):
@@ -108,6 +108,7 @@ class Windows:
 
     def trim(self, limit):
         while self.by_session and (self.size > limit or len(self.by_session) > 512):
+            shift_count('evicted')
             self.size -= self.by_session.popitem(last=False)[1].size
 
 
@@ -120,6 +121,8 @@ class Shift:
         with cache.lock:
             old = cache.windows.by_session.get(identity)
             self.previous = old if old is not None and old.scope == self.scope else None
+            if self.previous is None:
+                shift_count('cold' if old is None else 'scope')
             self.previous_stamp = self.previous.stamp if self.previous else None
             self.previous_policy = self.previous.policy if self.previous else (None, None)
         self.policy = self.previous_policy
@@ -127,13 +130,25 @@ class Shift:
     def prepare(self, fence, target, after, count):
         self.after = after
         self.stamp, self.growth = fence(target, self.previous_stamp, after)
+        if self.stamp is None:
+            shift_count('unverified')
+        elif self.previous_stamp is not None and self.growth is None:
+            shift_count('rewrite' if self.previous_stamp[:2] != self.stamp[:2] else 'nonappend')
+        elif self.growth:
+            shift_count('growth_rows', self.growth)
+            shift_count('midwalk' if after is not None else 'append')
         if self.growth is None or (self.growth and after is not None):
             return [], False
         with self.cache.lock:
             old = self.previous
             if old is None or (old.stamp, old.policy) != (self.previous_stamp, self.previous_policy):
                 return [], False
-            return old.page(after, count)
+            found, end = old.page(after, count)
+            if not found:
+                shift_count('gap')
+            else:
+                shift_count('available_rows', len(found))
+            return found, end
 
     def publish(self, parts, end, *, append=False):
         if not parts or self.stamp is None:
@@ -156,6 +171,7 @@ class Shift:
             if old is not None:
                 windows.size -= old.size
             window.policy = self.policy
+            shift_count('saved')
             window.add(self.after, parts, end, append)
             windows.keep(self.identity, window, self.cache.BYTES - self.cache.size - self.cache.scrub_size)
 
@@ -192,6 +208,7 @@ class Shift:
             load(length, tail=fresh, suffix=length)
             parts = fresh.get('parts')
             if not parts or not self.matches(fresh) or parts[self.growth:] != found[:boundary]:
+                shift_count('boundary')
                 return None
             added = parts[:self.growth]
         return self.serve(found, end, added, limit, tail)
@@ -219,6 +236,7 @@ class Shift:
             body = b', '.join(part.wire for part in chosen).decode('utf-8', 'surrogatepass')
             projected = json.loads('[' + body + ']')
         if not valid_policy(self.home, self.policy):
+            shift_count('policy')
             return None
         if added:
             tail['publish'] = lambda: self.publish(added, False, append=True)

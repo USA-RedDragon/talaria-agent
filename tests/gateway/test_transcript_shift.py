@@ -50,8 +50,13 @@ async def test_cold_walk_uses_fragment_encoding_for_the_frame(tmp_path, monkeypa
             return encode(result, frame, **kwargs)
 
         monkeypatch.setattr(session_poll_cache, '_encode', counted)
+        previous = snapshot()
         pages = await _walk(client, 35)
+        details = _transcript(_window_delta(snapshot(), previous))
         assert calls == [True] * len(pages)
+        assert details['latest']['shift_cold'] == 1
+        assert details['older']['shift_gap'] == len(pages) - 1
+        assert details['latest']['shift_saved'] == 1
     finally:
         await client.close()
         store.close_all_db_handles()

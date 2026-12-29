@@ -35,7 +35,7 @@ from functools import partial
 
 from agent.phase_cpu import transcript_read
 from persistence.core.errors import AuthorityRefusal
-from session_rules.transcript_metrics import Read, current, measure
+from session_rules.transcript_metrics import Read, current, measure, shift_count
 
 from gateway.rpc_latency import note_page_hit
 from gateway.session_busy_controls import authorize
@@ -506,12 +506,19 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             next_key = (edge if beyond else None) if latest else (edge if edge is not None else after)
             more = beyond
         if projected or not more:
+            if shift:
+                if slots != [len(rows)]:
+                    shift_count('normalized')
+                if any(handoffs):
+                    shift_count('handoffs')
             if slots == [len(rows)] and not any(handoffs) and taken:
                 from gateway.session_transcript_window import fragments
                 parts = fragments(rows[-taken:], keys[-taken:], projected)
                 if suffix:
                     tail['parts'] = parts
                 elif shift:
+                    if not parts:
+                        shift_count('unmovable')
                     shift.capture(tail, parts, not more)
             if tail is not None:
                 tail['at_end'] = not more
@@ -580,6 +587,8 @@ def _poll(store, target, lineage, order, held, limit, *, lineage_cache=None, **p
                         and consistent.pinned and hasattr(store.messages, 'transcript_append_fence')
                         and page.get('tail') is not None and 'page_scrubs' in page and limit > 1):
                     options = {**page, 'shift_cache': lineage_cache}
+                elif order == 'latest':
+                    shift_count('lineage' if len(lineage) > 1 else 'bypass')
                 result = _read(store, target, lineage, order, held, limit, whole, options)
                 if consistent():
                     if publish := (page.get('tail') or {}).pop('publish', None):
@@ -664,7 +673,7 @@ async def transcript(connection, ref, params):
     limit, order, inline_images, subagent_id, cursor, tool_details = _transcript_params(params)
     kind = ('subagent' if subagent_id is not None else 'older' if order == 'latest' and cursor is not None
             else 'forward' if order == 'oldest' and cursor is not None else 'latest' if order == 'latest' else 'oldest')
-    metrics = Read(reads=1)
+    metrics = Read(reads=1, requested_rows=limit)
     token = current.set(metrics)
     try:
         result = await _transcript(connection, ref, params, limit, order, inline_images, subagent_id, cursor, tool_details)
