@@ -6,13 +6,27 @@ conversation, or one of its delegated children (``subagent_id``), from the curso
 """
 from typing import Literal
 
-from .base import Result
+from .base import Params, Result
 from .canonical_sessions import CanonicalSessionParams
 from .common import TranscriptMessage
 from .registry import canonical_method
 
 
+class TranscriptReadKey(Params):
+    row_id: int
+    hash: str
+
+
+class TranscriptSeek(Params):
+    keys: list[TranscriptReadKey] | None = None
+    since_ms: int | None = None
+    anchor: TranscriptReadKey | None = None
+    before: int | None = None
+    after: int | None = None
+
+
 class StoredTranscriptParams(CanonicalSessionParams):
+    seek: TranscriptSeek | None = None
     # A delegated child of ``session_id`` (a ``subagent.list`` row's ``subagent_id``): read its transcript.
     subagent_id: str | None = None
     # ``next_cursor`` of a previous page of this session (and child) in this order; omitted for the first page.
@@ -42,6 +56,11 @@ class StoredTranscriptRow(TranscriptMessage):
 
 
 class StoredTranscriptResult(Result):
+    revision: str | None = None
+    matched: int | None = None
+    next: TranscriptReadKey | None = None
+    has_before: bool | None = None
+    has_after: bool | None = None
     session_id: str
     # Oldest first in either order.
     rows: list[StoredTranscriptRow]
@@ -72,7 +91,16 @@ canonical_method('session.transcript', params=StoredTranscriptParams, result=Sto
                  doc="One page of a stored conversation's display rows across its compression lineage "
                      "(live rows and rows a compaction archived, each logical message once, and each "
                      "compaction handoff as a `row_kind: 'compaction'` row at its position), from the "
-                     "oldest or the newest. Never attaches the caller. A page holds at most `limit` "
+                     "oldest or the newest. Never attaches the caller. With `transcript-seek-v1`, send "
+                     "`seek` in latest order without a cursor: exactly one of `keys` (up to 17, newest "
+                     "first), `since_ms` or `anchor`. A key uses the first 12 hex digits of SHA-256 of "
+                     "role, text and decimal row id joined by NUL in UTF-8. In one revision `matched` "
+                     "is the first verified index or -1; `next` is the first unread reply (from the "
+                     "start if no key verified), or for `anchor` the row itself or nearest predecessor "
+                     "or first row. Pass `before` and `after` (0-500 each) for rows around `next`; "
+                     "`has_before` and `has_after` mark continuation. Seek returns no cursor and at most "
+                     "4 MiB of rows so even a full-size anchor leaves room to advance. "
+                     "An ordinary page holds at most `limit` "
                      "(1-500) rows, compaction rows included, plus up to 64 tool results of the call at its "
                      "edge, and at most 2 MiB "
                      "of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, "

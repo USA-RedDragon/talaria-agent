@@ -1257,6 +1257,14 @@ class MessageRepository(Protocol):
         """An exact short suffix after a whole lineage cursor, or None if the full display set must be read."""
         ...
 
+    def transcript_anchor_id(self, session_id: SessionId, bound: int, *, latest: bool) -> Optional[int]:
+        """Nearest potential history row at or below bound, or at or above it when latest is false."""
+        ...
+
+    def transcript_reply_slot(self, session_id: SessionId, after_id: int, since_ms: Optional[int], start: int) -> Optional[int]:
+        """First display slot at or past start that might hold an assistant reply beyond the id and time fences."""
+        ...
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int, inclusive: bool = False) -> SegmentPage:
         """One keyset page of the segment's display index in one read transaction. ``after``: ``(position, durable_id)`` of the cursor's message; the page starts at that message's current slot (its newest shown copy, else the live summary carrier that wraps it, else the row itself while shown), else at ``position`` when it was rewound or deleted, and holds ``count`` slots past it in reading order (newest first when ``latest``), from it when ``inclusive``."""
         ...

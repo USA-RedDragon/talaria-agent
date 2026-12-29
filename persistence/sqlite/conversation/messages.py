@@ -812,6 +812,16 @@ class SQLiteMessageRepository:
         return tuple(PagedMessage(message=ConversationMessage.from_openai_message(message), position=message['_row_id'],
                                   durable_id=MessageId(message['_row_id'])) for message in found)
 
+    def transcript_anchor_id(self, session_id: SessionId, bound: int, *, latest: bool) -> Optional[int]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return stored_reads.transcript_anchor_id(holder, session_id, bound, latest=latest)
+
+    def transcript_reply_slot(self, session_id: SessionId, after_id: int, since_ms: Optional[int], start: int) -> Optional[int]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return stored_reads.transcript_reply_slot(holder, session_id, after_id, since_ms, start)
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int,
                                 inclusive: bool = False) -> SegmentPage:
         holder = self._store.holder()

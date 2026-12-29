@@ -183,6 +183,12 @@ async def test_every_compaction_is_a_row_when_a_later_one_reuses_a_summary_carri
                  len(held))
         pages = await _pages(owner, ref.session_id, 3, kinds=('compaction',))
         assert _flat(pages) == ['## Goal\nsecond', '## Goal\nfirst'], pages  # each at its position
+        from tests.gateway.test_transcript_seek import key, seek
+        rows = (await _call(owner, 'session.transcript', session_id=ref.session_id))['result']['rows']
+        for index, row in enumerate(rows):
+            window = await seek(owner, ref, anchor=key(row), before=1, after=1)
+            assert window['matched'] == 0 and window['next'] == key(row), (row, window)
+            assert window['rows'] == rows[max(index - 1, 0):index + 2]
     finally:
         await owner.close()
         store.close_all_db_handles()

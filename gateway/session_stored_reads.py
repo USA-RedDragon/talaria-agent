@@ -61,6 +61,7 @@ _STABLE_READS = 4
 TRANSCRIPT_FIELDS = frozenset({'session_id', 'profile', 'subagent_id', 'cursor', 'limit', 'order', 'inline_images'})
 # ``tool_details``: the most chars of a tool result, or of one string argument of a call, that a row carries.
 TRANSCRIPT_FIELDS |= {'tool_details'}
+TRANSCRIPT_FIELDS |= {'seek'}
 MAX_TOOL_DETAILS = 65536
 
 
@@ -653,6 +654,11 @@ def _transcript_params(params):
             or order not in ('oldest', 'latest') or type(inline_images) is not bool
             or not (subagent_id is None or (isinstance(subagent_id, str) and subagent_id))):
         raise AuthorityRefusal('invalid_params')
+    if 'seek' in params:
+        from gateway.session_transcript_seek import validate_seek
+        if cursor is not None or order != 'latest' or inline_images or tool_details:
+            raise AuthorityRefusal('invalid_params', field='seek')
+        validate_seek(params['seek'])
     return limit, order, inline_images, subagent_id, cursor, tool_details
 
 
@@ -696,6 +702,16 @@ async def _transcript(connection, ref, params, limit, order, inline_images, suba
     from gateway.session_poll_cache import transcript_cache_for
     authority = connection.authority
     store = authority_persistence(authority)
+    if 'seek' in params:
+        from gateway.session_transcript_seek import read_seek
+        target = await _readable_target(connection, ref, params)
+        for _ in range(_STABLE_READS):
+            result = await asyncio.to_thread(measured_result, read_seek, store, target, authority.profile_id, params['seek'])
+            current_target = await _readable_target(connection, ref, params)
+            if current_target == target:
+                return {'session_id': ref.session_id, **result}
+            target = current_target
+        raise AuthorityRefusal('storage_unavailable', detail='the transcript target kept changing')
     cache = transcript_cache_for(authority)
     scope = transcript_scope(connection)
     cache_id = (ref.session_id, scope)

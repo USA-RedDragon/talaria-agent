@@ -104,6 +104,19 @@ class StoredReadsMixin(MessageBase):
     def transcript_lineage_suffix(self, session_id, lineage_ids, after_id):
         return None
 
+    def transcript_anchor_id(self, session_id: SessionId, bound: int, *, latest: bool) -> Optional[int]:
+        pairs = rows_of(self._backend, self._backend.scope, [str(session_id)])
+        ids = [row.id for _, (_, row) in display_slots(pairs) if row.message.role != 'tool']
+        if latest:
+            return max((i for i in ids if i <= bound), default=None)
+        return min((i for i in ids if i >= bound), default=None)
+
+    def transcript_reply_slot(self, session_id: SessionId, after_id: int, since_ms: Optional[int], start: int) -> Optional[int]:
+        pairs = rows_of(self._backend, self._backend.scope, [str(session_id)])
+        return next((slot for slot, (_, row) in display_slots(pairs)
+                     if slot >= start and row.id > after_id and row.message.role == 'assistant'
+                     and (since_ms is None or int(row.message.timestamp * 1000) > since_ms)), None)
+
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int,
                                 inclusive: bool = False) -> SegmentPage:
         pairs = rows_of(self._backend, self._backend.scope, [str(session_id)])

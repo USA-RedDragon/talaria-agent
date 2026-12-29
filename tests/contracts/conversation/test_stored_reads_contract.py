@@ -87,6 +87,18 @@ def test_a_fresh_segment_has_its_whole_display_index(backend, scope_a):
     assert store.messages.display_index_complete(S) is True
 
 
+def test_history_anchor_and_reply_positions_use_session_display_slots(backend, scope_a):
+    store, ids = _store(backend, scope_a, "m0", "m1", "m2", "m3")
+    page = store.messages.transcript_segment_page(S, latest=False, after=None, count=4)
+    slots = [m.position for m in page.messages]
+    assert store.messages.transcript_reply_slot(S, ids[0], None, 0) == slots[1]
+    assert store.messages.transcript_reply_slot(S, ids[0], int(ts(1) * 1000), 0) == slots[3]
+    assert store.messages.transcript_reply_slot(S, ids[1], None, slots[1]) == slots[3]
+    assert store.messages.transcript_reply_slot(S, ids[3], None, 0) is None
+    assert store.messages.transcript_anchor_id(S, ids[1], latest=True) == ids[1]
+    assert store.messages.transcript_anchor_id(S, 0, latest=False) == ids[0]
+
+
 def test_segment_pages_walk_the_display_index_both_ways(backend, scope_a):
     store, ids = _store(backend, scope_a, "m0", "m1", "m2", "m3", "m4")
     first = store.messages.transcript_segment_page(S, latest=False, after=None, count=2)

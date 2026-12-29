@@ -36,7 +36,7 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
     live = authority.sessions[ref.session_id]
     scope = transcript_scope(connection)
     result = await asyncio.to_thread(measured_result, _read, authority, live, ref, binding, held, limit, inline_images,
-                                     tool_details, params.get('cursor'), scope)
+                                     tool_details, params.get('cursor'), scope, params.get('seek'))
     if authority.sessions.get(ref.session_id) is not live:
         raise AuthorityRefusal('not_found')
     authorize(connection, ref, params, 'session:read')
@@ -175,7 +175,7 @@ def _pane_view(pane):
     return child, running, lineage, _brief(stored, record)
 
 
-def _read(authority, live, ref, binding, held, limit, inline_images, tool_details, cursor, scope):
+def _read(authority, live, ref, binding, held, limit, inline_images, tool_details, cursor, scope, seek=None):
     store = authority_persistence(authority)
     subagent_id = binding[1]
     generation = store.sessions.read_generation()
@@ -183,7 +183,7 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
     for _ in range(3):
         note_page_hit(False, 'route')
         result = _read_child_page(authority, store, generation, ref, binding, held, limit,
-                                  inline_images, tool_details, cursor, scope, pane)
+                                  inline_images, tool_details, cursor, scope, pane, seek)
         observed = store.sessions.read_generation()
         if observed == generation:
             return result
@@ -195,15 +195,22 @@ def _read(authority, live, ref, binding, held, limit, inline_images, tool_detail
 
 
 def _read_child_page(authority, store, generation, ref, binding, held, limit, inline_images, tool_details, cursor,
-                     scope, pane):
+                     scope, pane, seek=None):
     from gateway.session_poll_cache import transcript_cache_for
     from gateway.session_stored_reads import page_policy, read_transcript
 
     child, running, lineage, (goal, context) = pane
     subagent_id = binding[1]
     if child is None:
-        return unavailable(ref.session_id, subagent_id, running)
+        result = unavailable(ref.session_id, subagent_id, running)
+        if seek is not None:
+            result.update(revision='unavailable', matched=-1, next=None, has_before=False, has_after=False)
+        return result
     lineage = tuple(SessionId(sid) for sid in lineage)
+    if seek is not None:
+        from gateway.session_transcript_seek import read_seek
+        return {'session_id': ref.session_id, 'subagent_id': subagent_id, 'available': True,
+                **read_seek(store, child, authority.profile_id, seek, lineage)}
     cache = transcript_cache_for(authority)
     policy = page_policy((ref.session_id, lineage, running, goal, context))
     cache_id = (child, scope)

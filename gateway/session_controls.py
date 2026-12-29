@@ -640,7 +640,7 @@ class AuthorityConnection:
                 'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1', 'session-list-audience-v1',
-                                 'tool-background-v1', 'transcript-tool-details-v1', 'clarify-card-v1',
+                                 'tool-background-v1', 'transcript-tool-details-v1', 'clarify-card-v1', 'transcript-seek-v1',
                                  # session.resume takes tail_rows / tail_bytes (gateway/session_local_recovery.tail_window).
                                  'resume-tail-window-v1',
                                  'resume-for-input-v1',

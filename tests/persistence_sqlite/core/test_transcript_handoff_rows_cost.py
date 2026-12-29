@@ -42,6 +42,25 @@ def _steps(store, fn):
             conn.set_progress_handler(None, 0)
 
 
+def test_recent_read_positions_do_not_scan_the_display_prefix(tmp_path):
+    from persistence.conversation.messages import NewMessage
+
+    store = _open(tmp_path)
+    try:
+        seed_session(store, 's', 'cli')
+        store.messages.append_batch('s', [NewMessage(role='assistant', content=str(i), timestamp=1.0 + i)
+                                          for i in range(2000)])
+        newest = store.messages.transcript_segment_page('s', latest=True, after=None, count=2).messages
+        for row_id, at, expected in ((newest[-1].message.row_id, None, None),
+                                     (newest[0].message.row_id, None, newest[-1].position),
+                                     (0, 1999000, newest[-1].position), (0, 2000000, None)):
+            slot, steps = _steps(store, lambda: store.messages.transcript_reply_slot('s', row_id, at, 0))
+            assert slot == expected
+            assert steps < 2, steps
+    finally:
+        store.close()
+
+
 def test_a_transcript_page_batches_rows_and_handoff_checks(tmp_path):
     from persistence.conversation.messages import NewMessage
 

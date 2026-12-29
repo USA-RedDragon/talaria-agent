@@ -282,6 +282,33 @@ def transcript_handoffs_shown_before(holder: StoreHolder, segment: str, before: 
 
 
 @measure('sql')
+def transcript_anchor_id(holder, segment, bound, *, latest):
+    comparison, direction = ('<=', 'DESC') if latest else ('>=', 'ASC')
+    row = holder._read_one(
+        f"SELECT id FROM messages INDEXED BY idx_messages_session_id WHERE session_id = ? AND id {comparison} ? "
+        f"AND (active = 1 OR compacted = 1) AND role <> 'tool' ORDER BY id {direction} LIMIT 1", (segment, bound))
+    return row[0] if row else None
+
+
+@measure('sql')
+def transcript_reply_slot(holder, segment, after_id, since_ms, start):
+    index, suffix, bound = 'idx_messages_session_id', 'id > ?', after_id
+    if since_ms is not None:
+        index, suffix, bound = 'idx_messages_session', 'timestamp >= ?', since_ms // 1000
+    with holder._read_ctx() as conn:
+        if conn.execute(f"SELECT 1 FROM messages INDEXED BY {index} WHERE session_id = ? AND {suffix} "
+                        "LIMIT 1 OFFSET 64", (segment, bound)).fetchone():
+            index = 'idx_messages_display_page'
+        row = conn.execute(
+            f"SELECT display_order FROM messages INDEXED BY {index} WHERE session_id = ? AND {suffix} "
+            "AND (active = 1 OR compacted = 1) AND display_order >= ? AND id > ? "
+            "AND role = 'assistant' AND COALESCE(display_kind, '') <> 'hidden' AND content IS NOT NULL AND content <> '' "
+            "AND (? IS NULL OR CAST(timestamp * 1000 AS INTEGER) > ?) ORDER BY display_order LIMIT 1",
+            (segment, bound, start, after_id, since_ms, since_ms)).fetchone()
+    return row[0] if row else None
+
+
+@measure('sql')
 def transcript_segment_page(holder: StoreHolder, segment: str, *, latest: bool, after: Optional[tuple[int, int]],
                             count: int, inclusive: bool = False) -> tuple[list[Any], dict[int, int], list[Any]]:
     """``(rows, first durable ids, context row)`` of one keyset page of *segment*'s display index, in one read
